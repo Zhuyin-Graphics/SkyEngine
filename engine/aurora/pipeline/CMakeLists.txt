@@ -44,8 +44,12 @@ if (SKY_BUILD_TEST)
     # Shard heavy cross-target Slang compilation suite so each CTest process stays well within the 180s CI timeout.
     add_test(NAME Aurora.PipelineTest
         COMMAND Aurora.PipelineTest --gtest_filter=-ShaderTargets/*)
-    add_test(NAME Aurora.PipelineTest.ShaderTargets
-        COMMAND Aurora.PipelineTest --gtest_filter=ShaderTargets/*)
+    foreach(SHARD_IDX RANGE 0 5)
+        add_test(NAME Aurora.PipelineTest.ShaderTargets.${SHARD_IDX}
+            COMMAND Aurora.PipelineTest --gtest_filter=ShaderTargets/*)
+        set_tests_properties(Aurora.PipelineTest.ShaderTargets.${SHARD_IDX} PROPERTIES
+            ENVIRONMENT "GTEST_TOTAL_SHARDS=6;GTEST_SHARD_INDEX=${SHARD_IDX}")
+    endforeach()
     target_compile_definitions(Aurora.PipelineTest PRIVATE
         AURORA_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../assets/shaders"
         AURORA_TEST_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/assets/shaders"
