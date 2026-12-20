@@ -110,10 +110,13 @@ namespace sky {
         std::vector<AnimFloatCurveTrack>       &GetCurvesMutable() noexcept { return curves; }
         float                                   SampleCurve(const Name &curveName, float timeSeconds, float defaultValue = 0.f) const noexcept;
 
-        // Event markers (kept time-sorted).
+        // Event markers (kept time-sorted) and duration notify states (kept startTime-sorted).
         AnimationStatus                                    AddEvent(animation::AnimEventMarker marker);
         void                                               SetEvents(std::vector<animation::AnimEventMarker> inEvents);
         const std::vector<animation::AnimEventMarker>     &GetEvents() const noexcept { return events; }
+        AnimationStatus                                    AddNotifyState(animation::AnimNotifyState state);
+        void                                               SetNotifyStates(std::vector<animation::AnimNotifyState> inStates);
+        const std::vector<animation::AnimNotifyState>     &GetNotifyStates() const noexcept { return notifyStates; }
 
         // Optional hierarchical ACL2 compressed payload.
         bool                           HasCompressedPayload() const noexcept { return compressed.IsValid(); }
@@ -155,6 +158,7 @@ namespace sky {
         std::vector<AnimBoneTrack>                tracks;
         std::vector<AnimFloatCurveTrack>          curves;
         std::vector<animation::AnimEventMarker>   events;
+        std::vector<animation::AnimNotifyState>   notifyStates;
         AnimationCompressedClip                   compressed;
     };
 

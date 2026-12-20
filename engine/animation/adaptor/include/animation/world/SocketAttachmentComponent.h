@@ -5,6 +5,7 @@
 #include <animation/core/AnimationStatus.h>
 #include <framework/world/Component.h>
 
+#include <cmath>
 #include <string>
 
 namespace sky::animation {
@@ -84,14 +85,57 @@ namespace sky::animation {
             data.enabled = v;
             NotifyDataChanged("enabled");
         }
+        void SetSlotName(std::string slot)
+        {
+            data.slotName = std::move(slot);
+            NotifyDataChanged("slotName");
+        }
+        void SetFollowPosition(bool v) noexcept
+        {
+            data.followPosition = v;
+            NotifyDataChanged("followPosition");
+        }
+        void SetFollowRotation(bool v) noexcept
+        {
+            data.followRotation = v;
+            NotifyDataChanged("followRotation");
+        }
+        bool SetBlendDuration(float seconds) noexcept
+        {
+            if (!std::isfinite(seconds) || seconds < 0.f) {
+                return false;
+            }
+            data.blendDuration = seconds;
+            NotifyDataChanged("blendDuration");
+            return true;
+        }
+        void SetSignalBindings(std::vector<AttachmentSignalBinding> bindings)
+        {
+            data.signalBindings = std::move(bindings);
+            NotifyDataChanged("signalBindings");
+        }
 
-        const Uuid             &GetTargetActor() const noexcept { return data.targetActor; }
-        AttachmentTargetKind    GetTargetKind() const noexcept { return data.targetKind; }
-        const std::string      &GetTargetName() const noexcept { return data.targetName; }
-        const Transform        &GetLocalOffset() const noexcept { return data.localOffset; }
-        SocketScaleRule         GetScaleRule() const noexcept { return data.scaleRule; }
-        AttachmentMissingPolicy GetMissingPolicy() const noexcept { return data.missingPolicy; }
-        bool                    IsEnabled() const noexcept { return data.enabled; }
+        const Uuid                                 &GetTargetActor() const noexcept { return data.targetActor; }
+        AttachmentTargetKind                        GetTargetKind() const noexcept { return data.targetKind; }
+        const std::string                          &GetTargetName() const noexcept { return data.targetName; }
+        const Transform                            &GetLocalOffset() const noexcept { return data.localOffset; }
+        SocketScaleRule                             GetScaleRule() const noexcept { return data.scaleRule; }
+        AttachmentMissingPolicy                     GetMissingPolicy() const noexcept { return data.missingPolicy; }
+        bool                                        IsEnabled() const noexcept { return data.enabled; }
+        const std::string                          &GetSlotName() const noexcept { return data.slotName; }
+        bool                                        GetFollowPosition() const noexcept { return data.followPosition; }
+        bool                                        GetFollowRotation() const noexcept { return data.followRotation; }
+        float                                       GetBlendDuration() const noexcept { return data.blendDuration; }
+        const std::vector<AttachmentSignalBinding> &GetSignalBindings() const noexcept { return data.signalBindings; }
+
+        // Non-serialized runtime smooth transition state used during socket/target switches.
+        void BeginTransitionBlend(const Transform &fromWorld, float duration) noexcept;
+        bool IsTransitionBlending() const noexcept { return transitionBlending; }
+        bool SampleTransitionBlend(float dt, const Transform &targetWorld, Transform &outWorld) noexcept;
+        void ClearTransitionBlend() noexcept { transitionBlending = false; transitionElapsed = 0.f; transitionDuration = 0.f; }
+
+        bool IsHiddenByMissingTarget() const noexcept { return hiddenByMissingTarget; }
+        void SetHiddenByMissingTarget(bool hidden) noexcept { hiddenByMissingTarget = hidden; }
 
         // Last resolution diagnostic published by SocketAttachmentResolver (non-serialized).
         const AnimationStatus &GetLastDiagnostic() const noexcept { return lastDiagnostic; }
@@ -101,6 +145,11 @@ namespace sky::animation {
         Uuid            attachmentId;
         AnimationStatus loadStatus;
         AnimationStatus lastDiagnostic;
+        Transform       transitionStartWorld;
+        float           transitionElapsed     = 0.f;
+        float           transitionDuration    = 0.f;
+        bool            transitionBlending    = false;
+        bool            hiddenByMissingTarget = false;
     };
 
 } // namespace sky::animation

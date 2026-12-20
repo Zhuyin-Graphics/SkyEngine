@@ -295,6 +295,7 @@ namespace sky::particle {
 
                 // Multi-burst timeline schedule: always advance missed windows so bursts never stall after pauses.
                 constexpr uint32_t kMaxBurstFiresPerStep = 256u;
+                uint32_t           burstSpawned          = 0u;
                 for (size_t i = 0; i < ctrl.bursts.size(); ++i) {
                     const auto &b = ctrl.bursts[i];
                     uint32_t    stepFires = 0u;
@@ -307,7 +308,9 @@ namespace sky::particle {
                                 const uint32_t span   = b.countMax - b.countMin;
                                 const uint32_t delta  = (span == 0u) ? 0u : (span == UINT32_MAX ? hCount : (hCount % (span + 1u)));
                                 const uint32_t cnt    = b.countMin + delta;
-                                totalReq += static_cast<double>(cnt) * rateScale;
+                                const double   scaled = static_cast<double>(cnt) * rateScale;
+                                totalReq += scaled;
+                                burstSpawned += static_cast<uint32_t>(std::min(scaled, static_cast<double>(MAX_PARTICLE_CAPACITY)));
                             }
                         }
                         ++state.burstFiredCycles[i];
@@ -326,8 +329,10 @@ namespace sky::particle {
                     }
                 }
 
-                if (canSpawn)
-                    requestedSpawn = static_cast<uint32_t>(std::min(totalReq, static_cast<double>(std::min(program.capacity, input.maxSpawnBudget))));
+                if (canSpawn) {
+                    requestedSpawn         = static_cast<uint32_t>(std::min(totalReq, static_cast<double>(std::min(program.capacity, input.maxSpawnBudget))));
+                    output.burstSpawnCount = std::min(burstSpawned, requestedSpawn);
+                }
 
                 // Loop cycle wrap or completion transition.
                 if (state.emitterAge >= ctrl.duration) {

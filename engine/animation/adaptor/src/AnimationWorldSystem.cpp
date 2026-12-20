@@ -16,12 +16,49 @@
 namespace sky::animation {
 
     namespace {
+        constexpr size_t kMaxRecentEvents = 32u;
+
         void FailPending(ActorInstance &inst, AnimationStatus diag)
         {
             inst.pending.active  = false;
             inst.diagnostic      = std::move(diag);
             inst.retainedVersion = (inst.bound != nullptr);
             inst.state           = inst.bound ? AnimationSourceState::Ready : AnimationSourceState::Error;
+        }
+
+        WorldSignalPhase ToWorldSignalPhase(AnimEventPhase phase) noexcept
+        {
+            switch (phase) {
+            case AnimEventPhase::Instant:    return WorldSignalPhase::Instant;
+            case AnimEventPhase::StateBegin: return WorldSignalPhase::StateBegin;
+            case AnimEventPhase::StateTick:  return WorldSignalPhase::StateTick;
+            case AnimEventPhase::StateEnd:   return WorldSignalPhase::StateEnd;
+            case AnimEventPhase::END:        break;
+            }
+            return WorldSignalPhase::Instant;
+        }
+
+        WorldSignalEndReason ToWorldSignalEndReason(AnimEventEndReason reason) noexcept
+        {
+            switch (reason) {
+            case AnimEventEndReason::Completed:   return WorldSignalEndReason::Completed;
+            case AnimEventEndReason::Interrupted: return WorldSignalEndReason::Interrupted;
+            case AnimEventEndReason::Reset:       return WorldSignalEndReason::Reset;
+            case AnimEventEndReason::Detached:    return WorldSignalEndReason::Detached;
+            case AnimEventEndReason::END:         break;
+            }
+            return WorldSignalEndReason::Completed;
+        }
+
+        Uuid ResolveAttachmentTargetActorId(const Actor &actor, const SocketAttachmentComponent &att) noexcept
+        {
+            if (att.GetTargetActor()) {
+                return att.GetTargetActor();
+            }
+            const auto *tr     = actor.GetComponent<TransformComponent>();
+            const auto *parent = tr ? tr->GetParent() : nullptr;
+            const auto *pActor = parent ? parent->GetActor() : nullptr;
+            return pActor ? pActor->GetUuid() : Uuid{};
         }
     } // namespace
 
@@ -161,10 +198,12 @@ namespace sky::animation {
 
     AnimationWorldSystemImpl::~AnimationWorldSystemImpl()
     {
+        signalBinder.Reset();
+        worldEventBinder.Reset();
         if (shared) {
             shared->scheduler.Drain();
         }
-        ClearInstances();
+        ClearInstances(AnimEventEndReason::Detached);
         if (world != nullptr && shared) {
             shared->systems.erase(world);
         }
@@ -175,12 +214,16 @@ namespace sky::animation {
         world                  = &inWorld;
         worldEpoch             = inWorld.GetRuntimeId();
         shared->systems[world] = this;
+        signalBinder.Bind(this, &inWorld);
+        worldEventBinder.Bind(this, &inWorld);
     }
 
     void AnimationWorldSystemImpl::OnDetachFromWorld(World &inWorld)
     {
         shared->scheduler.Drain();
-        ClearInstances();
+        ClearInstances(AnimEventEndReason::Detached);
+        signalBinder.Reset();
+        worldEventBinder.Reset();
         if (world == &inWorld) {
             shared->systems.erase(world);
             world = nullptr;
@@ -190,7 +233,7 @@ namespace sky::animation {
     void AnimationWorldSystemImpl::OnWorldReset(World &inWorld)
     {
         shared->scheduler.Drain();
-        ClearInstances();
+        ClearInstances(AnimEventEndReason::Reset);
         worldEpoch = inWorld.GetRuntimeId();
     }
 
@@ -206,11 +249,168 @@ namespace sky::animation {
     {
         shared->scheduler.Drain();
         simulating = false;
-        ClearInstances();
+        ClearInstances(AnimEventEndReason::Reset);
     }
 
-    void AnimationWorldSystemImpl::ClearInstances()
+    void AnimationWorldSystemImpl::OnActorAttached(Actor *)
     {
+    }
+
+    void AnimationWorldSystemImpl::OnActorDetached(Actor *actor)
+    {
+        if (actor == nullptr) {
+            return;
+        }
+        const auto it = instances.find(actor->GetUuid());
+        if (it != instances.end()) {
+            FlushInstanceNotifyStates(*it->second, AnimEventEndReason::Detached);
+        }
+    }
+
+    void AnimationWorldSystemImpl::OnWorldSignal(const WorldSignal &signal)
+    {
+        if (world == nullptr || !signal.actor || signal.tag.GetStr().empty()) {
+            return;
+        }
+        if (signal.phase != WorldSignalPhase::Instant && signal.phase != WorldSignalPhase::StateBegin) {
+            return;
+        }
+
+        const std::string_view tagStr = signal.tag.GetStr();
+        for (const auto &actorPtr : world->GetActors()) {
+            Actor *actor = actorPtr.get();
+            if (actor == nullptr) {
+                continue;
+            }
+            auto *att = actor->GetComponent<SocketAttachmentComponent>();
+            if (att == nullptr || att->GetSignalBindings().empty()) {
+                continue;
+            }
+            const Uuid targetId = ResolveAttachmentTargetActorId(*actor, *att);
+            if (targetId != signal.actor) {
+                continue;
+            }
+            for (const auto &binding : att->GetSignalBindings()) {
+                if (binding.signalTag != tagStr) {
+                    continue;
+                }
+                auto *tr = actor->GetComponent<TransformComponent>();
+                if (binding.detachOnSignal) {
+                    const Transform savedWorld = tr ? tr->GetWorldTransform() : Transform::GetIdentity();
+                    att->SetEnabled(false);
+                    att->ClearTransitionBlend();
+                    if (binding.keepWorldOnDetach && tr != nullptr) {
+                        if (tr->GetParent() != nullptr) {
+                            tr->SetParent(nullptr);
+                        }
+                        tr->SetWorldTransform(savedWorld);
+                    }
+                } else {
+                    const Transform curWorld = tr ? tr->GetWorldTransform() : Transform::GetIdentity();
+                    att->SetTargetKind(binding.targetKind);
+                    att->SetTargetName(binding.targetName);
+                    if (binding.overrideLocalOffset) {
+                        att->SetLocalOffset(binding.localOffset);
+                    }
+                    att->SetEnabled(true);
+                    const float effBlend = binding.blendDuration > 0.f ? binding.blendDuration : att->GetBlendDuration();
+                    if (effBlend > 0.f && tr != nullptr) {
+                        att->BeginTransitionBlend(curWorld, effBlend);
+                    } else {
+                        att->ClearTransitionBlend();
+                    }
+                }
+                attachmentsDirtyFromSignal = true;
+                break;
+            }
+        }
+    }
+
+    void AnimationWorldSystemImpl::ResolveEventWorldTransform(const Uuid &actorId, AnimFiredEvent &ev) const
+    {
+        Matrix4 baseWorld = Matrix4::Identity();
+        if (world != nullptr) {
+            if (auto *actor = world->GetActorByUuid(actorId)) {
+                if (auto *tr = actor->GetComponent<TransformComponent>()) {
+                    baseWorld = tr->GetWorldMatrix();
+                }
+            }
+        }
+        if (hostQuery != nullptr && ev.targetKind != AnimNotifyTargetKind::ActorRoot && !ev.targetName.GetStr().empty()) {
+            const auto res = (ev.targetKind == AnimNotifyTargetKind::Socket)
+                                 ? hostQuery->QuerySocketTransform(world, actorId, ev.targetName)
+                                 : hostQuery->QueryBoneTransform(world, actorId, ev.targetName);
+            if (res.status) {
+                baseWorld = res.worldMatrix;
+            }
+        }
+        const Matrix4 composed = baseWorld * ev.localOffset.ToMatrix();
+        Transform     outTr;
+        if (DecomposeModelMatrix(composed, outTr)) {
+            ev.worldTransform = outTr;
+        } else {
+            ev.worldTransform = Transform::GetIdentity();
+            ev.worldTransform.translation = {composed[3][0], composed[3][1], composed[3][2]};
+        }
+    }
+
+    void AnimationWorldSystemImpl::DispatchActorEvents(ActorInstance &inst, std::vector<AnimFiredEvent> &events)
+    {
+        for (auto &ev : events) {
+            ResolveEventWorldTransform(inst.actorId, ev);
+            inst.recentEvents.push_back(ev);
+            if (inst.recentEvents.size() > kMaxRecentEvents) {
+                inst.recentEvents.erase(inst.recentEvents.begin(),
+                                        inst.recentEvents.begin() + static_cast<ptrdiff_t>(inst.recentEvents.size() - kMaxRecentEvents));
+            }
+            if (world != nullptr && !ev.name.GetStr().empty()) {
+                WorldSignal sig;
+                sig.actor           = inst.actorId;
+                sig.sourceSystem    = Name(ANIMATION_WORLD_SYSTEM);
+                sig.tag             = ev.name;
+                sig.phase           = ToWorldSignalPhase(ev.phase);
+                sig.endReason       = ToWorldSignalEndReason(ev.endReason);
+                sig.stateInstanceId = ev.stateInstanceId;
+                sig.worldTransform  = ev.worldTransform;
+                sig.intensity       = ev.weight;
+                sig.normalizedTime  = ev.normalizedTime;
+                sig.payloadJson     = ev.payloadJson;
+                world->DispatchSignal(sig);
+            }
+        }
+    }
+
+    void AnimationWorldSystemImpl::FlushInstanceNotifyStates(ActorInstance &inst, AnimEventEndReason reason)
+    {
+        if (!inst.bound) {
+            return;
+        }
+        AnimEventQueue flushQueue;
+        if (inst.spec.mode == AnimationMode::Clip) {
+            inst.bound->player.FlushNotifyStates(reason, &flushQueue);
+        } else if (inst.spec.mode == AnimationMode::Graph && inst.bound->workspace.IsInitialized()) {
+            inst.bound->workspace.FlushActiveNotifyStates(reason, flushQueue);
+        }
+        if (!flushQueue.Empty()) {
+            DispatchActorEvents(inst, flushQueue.events);
+        }
+    }
+
+    void AnimationWorldSystemImpl::ClearInstances(AnimEventEndReason endReason)
+    {
+        if (world != nullptr && !instances.empty()) {
+            std::vector<ActorInstance *> ordered;
+            ordered.reserve(instances.size());
+            for (const auto &[id, inst] : instances) {
+                if (inst) {
+                    ordered.push_back(inst.get());
+                }
+            }
+            std::sort(ordered.begin(), ordered.end(), [](const ActorInstance *a, const ActorInstance *b) { return a->actorId < b->actorId; });
+            for (ActorInstance *inst : ordered) {
+                FlushInstanceNotifyStates(*inst, endReason);
+            }
+        }
         for (const auto &[id, inst] : instances) {
             for (const auto &slot : inst->contributors) {
                 if (slot.tokenId) {
@@ -445,8 +645,33 @@ namespace sky::animation {
         }
     }
 
+    void AnimationWorldSystemImpl::PollPendingMontages(ActorInstance &inst)
+    {
+        if (inst.pendingMontages.empty() || !inst.bound || !inst.bound->workspace.IsInitialized()) {
+            return;
+        }
+        for (auto it = inst.pendingMontages.begin(); it != inst.pendingMontages.end();) {
+            const auto res = it->clipReq.Poll();
+            if (res.state == AnimationSourceState::Pending) {
+                ++it;
+                continue;
+            }
+            if (res.state == AnimationSourceState::Ready && res.resource) {
+                if (const auto s = inst.bound->workspace.PlayMontageSlot(it->slotName, res.resource, it->blendIn, it->blendOut, it->playRate);
+                    s) {
+                    inst.bound->graphClipLeases.push_back(res.assetLease);
+                    inst.dirtyEval = true;
+                }
+            }
+            it = inst.pendingMontages.erase(it);
+        }
+    }
+
     void AnimationWorldSystemImpl::FinalizeCandidate(ActorInstance &inst, std::unique_ptr<BoundRuntime> candidate)
     {
+        if (inst.bound) {
+            FlushInstanceNotifyStates(inst, AnimEventEndReason::Interrupted);
+        }
         inst.bound           = std::move(candidate);
         inst.pending.active  = false;
         inst.state           = AnimationSourceState::Ready;
@@ -497,6 +722,7 @@ namespace sky::animation {
             if (it == instances.end() || it->second->attachmentId != comp->GetAttachmentId() ||
                 !it->second->spec.SameAssetBinding(compData)) {
                 if (it != instances.end()) {
+                    FlushInstanceNotifyStates(*it->second, AnimEventEndReason::Interrupted);
                     for (const auto &slot : it->second->contributors) {
                         if (slot.tokenId) { shared->tokenOwners.erase(slot.tokenId); }
                     }
@@ -581,6 +807,7 @@ namespace sky::animation {
 
         for (auto it = instances.begin(); it != instances.end();) {
             if (it->second->seenTick != tickStamp) {
+                FlushInstanceNotifyStates(*it->second, AnimEventEndReason::Detached);
                 for (const auto &slot : it->second->contributors) {
                     if (slot.tokenId) { shared->tokenOwners.erase(slot.tokenId); }
                 }
@@ -596,6 +823,7 @@ namespace sky::animation {
         for (auto &[id, instPtr] : instances) {
             auto &inst = *instPtr;
             if (inst.pending.active) { PollPending(inst); }
+            if (!inst.pendingMontages.empty()) { PollPendingMontages(inst); }
             if (!inst.bound || !inst.bound->skeleton) { continue; }
 
             bool isAdvancing = false;
@@ -739,23 +967,51 @@ namespace sky::animation {
             }
         }
 
+        auto lookupPose = [this](const Uuid &targetActor, AttachmentTargetPoseView &out) -> bool {
+            const auto it = instances.find(targetActor);
+            if (it == instances.end() || !it->second->bound || !it->second->bound->skeleton) {
+                return false;
+            }
+            const auto &targetInst     = *it->second;
+            out.skeleton               = targetInst.bound->skeleton.Get();
+            out.models                 = &targetInst.frozenModels;
+            out.skeletonLayout         = targetInst.bound->skeleton->GetLayoutSignature();
+            out.skeletonSocketRevision = targetInst.bound->skeleton->GetSocketRevision();
+            out.dynamicSocketVersion   = targetInst.dynamicSocketVersion;
+            out.hasDynamicSockets      = !targetInst.dynamicSockets.empty();
+            return true;
+        };
+
         lastAttachmentCount = 0;
         if (!attachedActors.empty() && hostQuery != nullptr) {
-            auto lookupPose = [this](const Uuid &targetActor, AttachmentTargetPoseView &out) -> bool {
-                const auto it = instances.find(targetActor);
-                if (it == instances.end() || !it->second->bound || !it->second->bound->skeleton) {
-                    return false;
+            lastAttachmentCount = attachmentResolver.Resolve(*world, attachedActors, clampedDt, lookupPose, *hostQuery);
+        }
+
+        // Dispatch resolved animation notifies deterministically by Actor UUID onto WorldSignalEvent.
+        attachmentsDirtyFromSignal = false;
+        for (auto &w : workList) {
+            auto &inst = *w.inst;
+            if (!inst.lastEvents.empty()) {
+                DispatchActorEvents(inst, inst.lastEvents);
+            }
+        }
+
+        // If any attachment signalBinding fired during Phase C dispatch, re-resolve immediately on the same frame.
+        if (attachmentsDirtyFromSignal && hostQuery != nullptr) {
+            attachmentsDirtyFromSignal = false;
+            attachedActors.clear();
+            for (const auto &actorPtr : world->GetActors()) {
+                Actor *actor = actorPtr.get();
+                if (actor == nullptr) {
+                    continue;
                 }
-                const auto &targetInst     = *it->second;
-                out.skeleton               = targetInst.bound->skeleton.Get();
-                out.models                 = &targetInst.frozenModels;
-                out.skeletonLayout         = targetInst.bound->skeleton->GetLayoutSignature();
-                out.skeletonSocketRevision = targetInst.bound->skeleton->GetSocketRevision();
-                out.dynamicSocketVersion   = targetInst.dynamicSocketVersion;
-                out.hasDynamicSockets      = !targetInst.dynamicSockets.empty();
-                return true;
-            };
-            lastAttachmentCount = attachmentResolver.Resolve(*world, attachedActors, lookupPose, *hostQuery);
+                if (auto *att = actor->GetComponent<SocketAttachmentComponent>(); att != nullptr && att->IsEnabled()) {
+                    attachedActors.push_back(actor);
+                }
+            }
+            if (!attachedActors.empty()) {
+                lastAttachmentCount = attachmentResolver.Resolve(*world, attachedActors, 0.f, lookupPose, *hostQuery);
+            }
         }
 
         const auto c1   = std::chrono::steady_clock::now();

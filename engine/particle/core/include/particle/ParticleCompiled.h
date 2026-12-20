@@ -43,6 +43,17 @@ namespace sky::particle {
         float                inheritSizeScale   = 0.5f;
     };
 
+    struct CompiledSignalRule {
+        Name                      tag;
+        ParticleSignalTrigger     trigger            = ParticleSignalTrigger::ON_EMITTER_START;
+        ParticleSignalAggregation aggregation        = ParticleSignalAggregation::CENTROID;
+        float                     minIntervalSeconds = 0.05f;
+        uint32_t                  maxSignalsPerFrame = 2u;
+        float                     intensityScale     = 1.f;
+        uint32_t                  referenceCount     = 8u;
+        std::string               payloadJson;
+    };
+
     struct CompiledBurstEntry {
         float    time        = 0.f;
         uint32_t countMin    = 0u;
@@ -128,6 +139,7 @@ namespace sky::particle {
         ParticleLutAtlas                    lutAtlas;
         std::vector<CompiledRenderer>       renderers;
         std::vector<CompiledSubEmitterRule> subEmitters;
+        std::vector<CompiledSignalRule>     signals;
         uint64_t                            estimatedGpuBytes = 0u;
     };
 

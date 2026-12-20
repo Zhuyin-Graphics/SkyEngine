@@ -11,6 +11,7 @@
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/Interface.h>
 #include <framework/world/TransformComponent.h>
+#include <framework/world/WorldSignal.h>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
@@ -565,4 +566,178 @@ TEST_F(AnimationWorldTest, MixedMainThreadAndWorkerContributorsPreserveStageOrde
 
     ASSERT_TRUE(host->UnregisterPoseContributor(tokPre));
     ASSERT_TRUE(host->UnregisterPoseContributor(tokSec));
+}
+
+TEST_F(AnimationWorldTest, DispatchesSpatialWorldSignalsAndFlushesNotifyStatesOnDetach)
+{
+    AnimClipPtr clip = MakeWalkClip(4.f);
+    AnimEventMarker stepMarker;
+    stepMarker.time       = 0.5f;
+    stepMarker.name       = Name("sfx.footstep");
+    stepMarker.targetKind = AnimNotifyTargetKind::Socket;
+    stepMarker.targetName = Name("hand_r_weapon");
+    ASSERT_TRUE(clip->AddEvent(stepMarker));
+
+    AnimNotifyState swingState;
+    swingState.startTime    = 0.4f;
+    swingState.endTime      = 2.0f;
+    swingState.name         = Name("sfx.swing_loop");
+    swingState.targetKind   = AnimNotifyTargetKind::Socket;
+    swingState.targetName   = Name("hand_r_weapon");
+    swingState.followTarget = true;
+    ASSERT_TRUE(clip->AddNotifyState(swingState));
+
+    const Uuid customClipId = Uuid::Create();
+    clips.Publish(customClipId, clip);
+
+    Actor *hero = world->CreateActor("Hero");
+    hero->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{10.f, 0.f, 0.f});
+    auto *anim = hero->AddComponent<AnimationComponent>();
+    anim->SetSkeletonUuid(rigId);
+    anim->SetClipUuid(customClipId);
+    anim->SetMode(AnimationMode::Clip);
+    anim->SetAutoplay(true);
+
+    struct SignalCollector final : public IWorldSignalListener {
+        std::vector<WorldSignal> signals;
+        void OnWorldSignal(const WorldSignal &s) override { signals.push_back(s); }
+    } collector;
+    EventBinder<IWorldSignalListener> binder;
+    binder.Bind(&collector, world.Get());
+
+    world->StartSimulation();
+    world->Tick(0.f);
+    world->Tick(0.6f);
+
+    bool sawStep       = false;
+    bool sawSwingBegin = false;
+    Uuid swingId;
+    for (const auto &sig : collector.signals) {
+        if (sig.tag == Name("sfx.footstep") && sig.phase == WorldSignalPhase::Instant) {
+            sawStep = true;
+            EXPECT_NEAR(sig.worldTransform.translation.y, 2.5f, 1e-3f);
+            EXPECT_GT(sig.worldTransform.translation.x, 10.f);
+        }
+        if (sig.tag == Name("sfx.swing_loop") && sig.phase == WorldSignalPhase::StateBegin) {
+            sawSwingBegin = true;
+            swingId       = sig.stateInstanceId;
+            EXPECT_NEAR(sig.worldTransform.translation.y, 2.5f, 1e-3f);
+        }
+    }
+    EXPECT_TRUE(sawStep);
+    EXPECT_TRUE(sawSwingBegin);
+    ASSERT_TRUE(static_cast<bool>(swingId));
+
+    // Tick inside window -> StateTick follows moving socket.
+    collector.signals.clear();
+    world->Tick(0.4f);
+    ASSERT_EQ(collector.signals.size(), 1u);
+    EXPECT_EQ(collector.signals[0].phase, WorldSignalPhase::StateTick);
+    EXPECT_EQ(collector.signals[0].stateInstanceId, swingId);
+    EXPECT_GT(collector.signals[0].worldTransform.translation.x, 11.f);
+
+    // Detach actor mid-window -> guaranteed balanced StateEnd(Detached).
+    collector.signals.clear();
+    auto detached = world->DetachFromWorld(hero);
+    ASSERT_NE(detached, nullptr);
+    ASSERT_EQ(collector.signals.size(), 1u);
+    EXPECT_EQ(collector.signals[0].tag, Name("sfx.swing_loop"));
+    EXPECT_EQ(collector.signals[0].phase, WorldSignalPhase::StateEnd);
+    EXPECT_EQ(collector.signals[0].endReason, WorldSignalEndReason::Detached);
+    EXPECT_EQ(collector.signals[0].stateInstanceId, swingId);
+}
+
+TEST_F(AnimationWorldTest, SignalDrivenWeaponSwitchSmoothBlendDetachAndHideAndWarn)
+{
+    SkeletonData skelData;
+    skelData.boneData = {{Name("root"), INVALID_BONE_ID}, {Name("hand_r"), 0}};
+    skelData.refPos.resize(2);
+    skelData.refPos[1].translation = Vector3{0.f, 2.f, 0.f};
+
+    SocketData backSock;
+    backSock.name                    = Name("socket_back");
+    backSock.boneName                = Name("root");
+    backSock.localOffset.translation = Vector3{0.f, 1.f, -1.f};
+    SocketData handSock;
+    handSock.name                    = Name("socket_hand_r");
+    handSock.boneName                = Name("hand_r");
+    handSock.localOffset.translation = Vector3{1.f, 0.f, 0.f};
+    skelData.sockets                 = {backSock, handSock};
+
+    const Uuid weaponRigId = Uuid::Create();
+    auto       weaponRig   = Skeleton::BuildSkeleton(skelData);
+    ASSERT_NE(weaponRig, nullptr);
+    rigs.Publish(weaponRigId, weaponRig, weaponRig->GetLayoutSignature());
+
+    AnimClipPtr equipClip = MakeWalkClip(0.f);
+    ASSERT_TRUE(equipClip->AddEvent({0.25f, Name("weapon.equip_hand"), {}}));
+    const Uuid equipClipId = Uuid::Create();
+    clips.Publish(equipClipId, equipClip);
+
+    Actor *hero = world->CreateActor("Hero");
+    hero->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{5.f, 0.f, 0.f});
+    auto *anim = hero->AddComponent<AnimationComponent>();
+    anim->SetSkeletonUuid(weaponRigId);
+    anim->SetClipUuid(equipClipId);
+    anim->SetMode(AnimationMode::Clip);
+    anim->SetAutoplay(true);
+    anim->SetLoop(false);
+
+    Actor *sword = world->CreateActor("Sword");
+    ASSERT_TRUE(host->Attach(world.Get(), sword->GetUuid(), hero->GetUuid(), AttachmentTargetKind::Socket, "socket_back",
+                             Transform::GetIdentity(), 0.f, "MainWeapon"));
+
+    auto *att = sword->GetComponent<SocketAttachmentComponent>();
+    ASSERT_NE(att, nullptr);
+    AttachmentSignalBinding drawBinding;
+    drawBinding.signalTag     = "weapon.equip_hand";
+    drawBinding.targetKind    = AttachmentTargetKind::Socket;
+    drawBinding.targetName    = "socket_hand_r";
+    drawBinding.blendDuration = 0.2f;
+    att->SetSignalBindings({drawBinding});
+
+    world->StartSimulation();
+    world->Tick(0.f);
+    // Initially on back socket: hero(5,0,0) + back(0,1,-1) = (5,1,-1).
+    EXPECT_NEAR(sword->GetComponent<TransformComponent>()->GetWorldTransform().translation.z, -1.f, 1e-3f);
+
+    // Advance past 0.25s -> signal triggers smooth blend from back to hand_r(6,2,0).
+    world->Tick(0.3f);
+    EXPECT_EQ(att->GetTargetName(), "socket_hand_r");
+    EXPECT_TRUE(att->IsTransitionBlending());
+
+    // Halfway through 0.2s blend (dt = 0.1s): interpolated between (5,1,-1) and (6,2,0).
+    world->Tick(0.1f);
+    const Vector3 midPos = sword->GetComponent<TransformComponent>()->GetWorldTransform().translation;
+    EXPECT_GT(midPos.x, 5.1f);
+    EXPECT_LT(midPos.x, 5.9f);
+
+    // Finish blend (dt = 0.15s): arrives at hand_r socket (6,2,0).
+    world->Tick(0.15f);
+    EXPECT_FALSE(att->IsTransitionBlending());
+    const Vector3 endPos = sword->GetComponent<TransformComponent>()->GetWorldTransform().translation;
+    EXPECT_NEAR(endPos.x, 6.f, 1e-3f);
+    EXPECT_NEAR(endPos.y, 2.f, 1e-3f);
+    EXPECT_NEAR(endPos.z, 0.f, 1e-3f);
+
+    // Detach keeping world transform: moving hero no longer drags sword.
+    ASSERT_TRUE(host->Detach(world.Get(), sword->GetUuid(), true));
+    hero->GetComponent<TransformComponent>()->SetLocalTranslation(Vector3{20.f, 0.f, 0.f});
+    world->Tick(0.05f);
+    const Vector3 droppedPos = sword->GetComponent<TransformComponent>()->GetWorldTransform().translation;
+    EXPECT_NEAR(droppedPos.x, 6.f, 1e-3f);
+    EXPECT_NEAR(droppedPos.y, 2.f, 1e-3f);
+
+    // Re-attach to a missing socket with HideAndWarn -> collapses scale to zero, then recovers on valid socket.
+    ASSERT_TRUE(att->SetMissingPolicy(AttachmentMissingPolicy::HideAndWarn));
+    ASSERT_TRUE(host->SwitchTarget(world.Get(), sword->GetUuid(), AttachmentTargetKind::Socket, "missing_socket", nullptr, 0.f));
+    world->Tick(0.05f);
+    EXPECT_TRUE(att->IsHiddenByMissingTarget());
+    EXPECT_NEAR(sword->GetComponent<TransformComponent>()->GetLocalScale().x, 0.f, 1e-4f);
+
+    ASSERT_TRUE(host->SwitchSlot(world.Get(), hero->GetUuid(), "MainWeapon", AttachmentTargetKind::Socket, "socket_hand_r", nullptr, 0.f));
+    world->Tick(0.05f);
+    EXPECT_FALSE(att->IsHiddenByMissingTarget());
+    EXPECT_NEAR(sword->GetComponent<TransformComponent>()->GetLocalScale().x, 1.f, 1e-4f);
+    EXPECT_NEAR(sword->GetComponent<TransformComponent>()->GetWorldTransform().translation.x, 21.f, 1e-3f);
 }

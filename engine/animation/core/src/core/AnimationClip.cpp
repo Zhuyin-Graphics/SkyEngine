@@ -386,7 +386,10 @@ namespace sky {
 
     AnimationStatus AnimationClip::AddEvent(animation::AnimEventMarker marker)
     {
-        if (marker.name.GetStr().empty() || !std::isfinite(marker.time) || marker.time < 0.f) {
+        if (marker.name.GetStr().empty() || !std::isfinite(marker.time) || marker.time < 0.f ||
+            !animation::IsValidAnimNotifyTargetKind(static_cast<uint32_t>(marker.targetKind)) ||
+            !animation::IsFiniteTransform(marker.localOffset) || !std::isfinite(marker.minWeight) || marker.minWeight < 0.f ||
+            (marker.targetKind != animation::AnimNotifyTargetKind::ActorRoot && marker.targetName.GetStr().empty())) {
             return AnimationStatus::Error(AnimationError::InvalidChannel, "invalid animation event marker");
         }
         events.push_back(std::move(marker));
@@ -404,6 +407,33 @@ namespace sky {
                 return fa;
             }
             return fa ? (a.time < b.time) : false;
+        });
+    }
+
+    AnimationStatus AnimationClip::AddNotifyState(animation::AnimNotifyState state)
+    {
+        if (state.name.GetStr().empty() || !std::isfinite(state.startTime) || !std::isfinite(state.endTime) ||
+            state.startTime < 0.f || state.endTime < state.startTime ||
+            !animation::IsValidAnimNotifyTargetKind(static_cast<uint32_t>(state.targetKind)) ||
+            !animation::IsFiniteTransform(state.localOffset) || !std::isfinite(state.minWeight) || state.minWeight < 0.f ||
+            (state.targetKind != animation::AnimNotifyTargetKind::ActorRoot && state.targetName.GetStr().empty())) {
+            return AnimationStatus::Error(AnimationError::InvalidChannel, "invalid animation notify state");
+        }
+        notifyStates.push_back(std::move(state));
+        std::stable_sort(notifyStates.begin(), notifyStates.end(), [](const auto &a, const auto &b) { return a.startTime < b.startTime; });
+        return AnimationStatus::Ok();
+    }
+
+    void AnimationClip::SetNotifyStates(std::vector<animation::AnimNotifyState> inStates)
+    {
+        notifyStates = std::move(inStates);
+        std::stable_sort(notifyStates.begin(), notifyStates.end(), [](const auto &a, const auto &b) {
+            const bool fa = std::isfinite(a.startTime);
+            const bool fb = std::isfinite(b.startTime);
+            if (fa != fb) {
+                return fa;
+            }
+            return fa ? (a.startTime < b.startTime) : false;
         });
     }
 
@@ -428,6 +458,7 @@ namespace sky {
         tracks.clear();
         curves.clear();
         events.clear();
+        notifyStates.clear();
         compressed.Clear();
     }
 
@@ -442,6 +473,7 @@ namespace sky {
         tracks           = std::move(other.tracks);
         curves           = std::move(other.curves);
         events           = std::move(other.events);
+        notifyStates     = std::move(other.notifyStates);
         compressed       = std::move(other.compressed);
     }
 
@@ -483,8 +515,20 @@ namespace sky {
             return AnimationStatus::Error(AnimationError::InvalidDuration, "explicit clip sourceFrameCount ends before final key");
         }
         for (const auto &e : events) {
-            if (e.name.GetStr().empty() || !std::isfinite(e.time) || e.time < 0.f) {
+            if (e.name.GetStr().empty() || !std::isfinite(e.time) || e.time < 0.f ||
+                !animation::IsValidAnimNotifyTargetKind(static_cast<uint32_t>(e.targetKind)) ||
+                !animation::IsFiniteTransform(e.localOffset) || !std::isfinite(e.minWeight) || e.minWeight < 0.f ||
+                (e.targetKind != animation::AnimNotifyTargetKind::ActorRoot && e.targetName.GetStr().empty())) {
                 return AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event marker in clip");
+            }
+        }
+        for (const auto &st : notifyStates) {
+            if (st.name.GetStr().empty() || !std::isfinite(st.startTime) || !std::isfinite(st.endTime) ||
+                st.startTime < 0.f || st.endTime < st.startTime ||
+                !animation::IsValidAnimNotifyTargetKind(static_cast<uint32_t>(st.targetKind)) ||
+                !animation::IsFiniteTransform(st.localOffset) || !std::isfinite(st.minWeight) || st.minWeight < 0.f ||
+                (st.targetKind != animation::AnimNotifyTargetKind::ActorRoot && st.targetName.GetStr().empty())) {
+                return AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state in clip");
             }
         }
         return AnimationStatus::Ok();

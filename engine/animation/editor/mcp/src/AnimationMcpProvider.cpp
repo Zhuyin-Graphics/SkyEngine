@@ -447,6 +447,126 @@ namespace sky::animation::editor {
                         return;
                     }
                 }
+                if (at.HasMember("slotName")) {
+                    if (!at["slotName"].IsString()) {
+                        fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "attachment.slotName must be string"));
+                        return;
+                    }
+                    if (const auto st = ApplyComponentField(ctx, actorId, compId, "slotName", Any(std::string(at["slotName"].GetString())), executed); !st) {
+                        fail(st);
+                        return;
+                    }
+                }
+                for (const char *bKey : {"followPosition", "followRotation"}) {
+                    if (at.HasMember(bKey)) {
+                        if (!at[bKey].IsBool()) {
+                            fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string("attachment.") + bKey + " must be bool"));
+                            return;
+                        }
+                        if (const auto st = ApplyComponentField(ctx, actorId, compId, bKey, Any(at[bKey].GetBool()), executed); !st) {
+                            fail(st);
+                            return;
+                        }
+                    }
+                }
+                if (at.HasMember("blendDuration")) {
+                    float dur = 0.f;
+                    if (!TryReadFiniteFloat(at["blendDuration"], dur) || dur < 0.f) {
+                        fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "attachment.blendDuration must be finite and non-negative"));
+                        return;
+                    }
+                    if (const auto st = ApplyComponentField(ctx, actorId, compId, "blendDuration", Any(dur), executed); !st) {
+                        fail(st);
+                        return;
+                    }
+                }
+                if (at.HasMember("scaleRule") && at["scaleRule"].IsString()) {
+                    const std::string_view r    = at["scaleRule"].GetString();
+                    SocketScaleRule        rule = SocketScaleRule::InheritBone;
+                    if (r == "InheritBone")          { rule = SocketScaleRule::InheritBone; }
+                    else if (r == "IgnoreBoneScale") { rule = SocketScaleRule::IgnoreBoneScale; }
+                    else if (r == "UnitScale")       { rule = SocketScaleRule::UnitScale; }
+                    else { fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid attachment.scaleRule")); return; }
+                    if (const auto st = ApplyComponentField(ctx, actorId, compId, "scaleRule", Any(rule), executed); !st) { fail(st); return; }
+                }
+                if (at.HasMember("missingPolicy") && at["missingPolicy"].IsString()) {
+                    const std::string_view  p      = at["missingPolicy"].GetString();
+                    AttachmentMissingPolicy policy = AttachmentMissingPolicy::KeepLocal;
+                    if (p == "KeepLocal")               { policy = AttachmentMissingPolicy::KeepLocal; }
+                    else if (p == "SnapToTargetRoot")   { policy = AttachmentMissingPolicy::SnapToTargetRoot; }
+                    else if (p == "HideAndWarn")        { policy = AttachmentMissingPolicy::HideAndWarn; }
+                    else { fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid attachment.missingPolicy")); return; }
+                    if (const auto st = ApplyComponentField(ctx, actorId, compId, "missingPolicy", Any(policy), executed); !st) { fail(st); return; }
+                }
+                if (at.HasMember("signalBindings")) {
+                    if (!at["signalBindings"].IsArray()) {
+                        fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "attachment.signalBindings must be an array"));
+                        return;
+                    }
+                    std::vector<AttachmentSignalBinding> bindings;
+                    for (const auto &bv : at["signalBindings"].GetArray()) {
+                        if (!bv.IsObject() || !bv.HasMember("signalTag") || !bv["signalTag"].IsString() || bv["signalTag"].GetStringLength() == 0) {
+                            fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "signalBinding requires non-empty string 'signalTag'"));
+                            return;
+                        }
+                        AttachmentSignalBinding b;
+                        b.signalTag = bv["signalTag"].GetString();
+                        if (bv.HasMember("targetKind")) {
+                            if (!bv["targetKind"].IsString()) {
+                                fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "signalBinding.targetKind must be Socket or Bone"));
+                                return;
+                            }
+                            const std::string_view k = bv["targetKind"].GetString();
+                            if (k == "Socket")     { b.targetKind = AttachmentTargetKind::Socket; }
+                            else if (k == "Bone")  { b.targetKind = AttachmentTargetKind::Bone; }
+                            else { fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "signalBinding.targetKind must be Socket or Bone")); return; }
+                        }
+                        if (bv.HasMember("targetName") && bv["targetName"].IsString()) {
+                            b.targetName = bv["targetName"].GetString();
+                        }
+                        if (bv.HasMember("overrideLocalOffset") && bv["overrideLocalOffset"].IsBool()) {
+                            b.overrideLocalOffset = bv["overrideLocalOffset"].GetBool();
+                        }
+                        if (bv.HasMember("localOffset") && bv["localOffset"].IsObject()) {
+                            const auto &lo = bv["localOffset"];
+                            if (lo.HasMember("translation") && !TryParseVec3(lo["translation"], b.localOffset.translation)) {
+                                fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid signalBinding.localOffset.translation"));
+                                return;
+                            }
+                            if (lo.HasMember("eulerDeg")) {
+                                Vector3 deg;
+                                if (!TryParseVec3(lo["eulerDeg"], deg)) {
+                                    fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid signalBinding.localOffset.eulerDeg"));
+                                    return;
+                                }
+                                b.localOffset.rotation.FromEulerYZX(deg);
+                            } else if (lo.HasMember("rotation") && !TryParseQuat(lo["rotation"], b.localOffset.rotation)) {
+                                fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid signalBinding.localOffset.rotation"));
+                                return;
+                            }
+                            if (lo.HasMember("scale") && !TryParseVec3(lo["scale"], b.localOffset.scale)) {
+                                fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid signalBinding.localOffset.scale"));
+                                return;
+                            }
+                            b.overrideLocalOffset = true;
+                        }
+                        if (bv.HasMember("blendDuration") && (!TryReadFiniteFloat(bv["blendDuration"], b.blendDuration) || b.blendDuration < 0.f)) {
+                            fail(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid signalBinding.blendDuration"));
+                            return;
+                        }
+                        if (bv.HasMember("detachOnSignal") && bv["detachOnSignal"].IsBool()) {
+                            b.detachOnSignal = bv["detachOnSignal"].GetBool();
+                        }
+                        if (bv.HasMember("keepWorldOnDetach") && bv["keepWorldOnDetach"].IsBool()) {
+                            b.keepWorldOnDetach = bv["keepWorldOnDetach"].GetBool();
+                        }
+                        bindings.push_back(std::move(b));
+                    }
+                    if (const auto st = ApplyComponentField(ctx, actorId, compId, "signalBindings", Any(std::move(bindings)), executed); !st) {
+                        fail(st);
+                        return;
+                    }
+                }
             }
 
             if (!executed.empty()) {
@@ -548,26 +668,67 @@ namespace sky::animation::editor {
             }
             if (args.HasMember("action") && args["action"].IsString()) {
                 const std::string_view act = args["action"].GetString();
-                float                  val = 0.f;
-                if (args.HasMember("value") && !TryReadFiniteFloat(args["value"], val)) {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "preview 'value' must be finite number")));
-                    return;
-                }
-                AnimationControlOp     op  = AnimationControlOp::EvaluateNow;
-                if (act == "play")             { op = AnimationControlOp::Play; }
-                else if (act == "pause")       { op = AnimationControlOp::Pause; }
-                else if (act == "stop")        { op = AnimationControlOp::Stop; }
-                else if (act == "seek")        { op = AnimationControlOp::Seek; }
-                else if (act == "set_rate")    { op = AnimationControlOp::SetRate; }
-                else if (act == "reload")      { op = AnimationControlOp::Reload; }
-                else if (act == "evaluate")    { op = AnimationControlOp::EvaluateNow; }
-                else {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "unknown preview action")));
-                    return;
-                }
-                if (const auto cs = ctrl->Control(status.handle, op, val); !cs) {
-                    done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, cs.message)));
-                    return;
+                if (act == "play_montage") {
+                    if (!args.HasMember("slotName") || !args["slotName"].IsString() || args["slotName"].GetStringLength() == 0 ||
+                        !args.HasMember("clipUuid") || !args["clipUuid"].IsString()) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST,
+                                                                       "play_montage requires 'slotName' and 'clipUuid'")));
+                        return;
+                    }
+                    AnimationMontageRequest req;
+                    req.slotName  = args["slotName"].GetString();
+                    req.clipAsset = Uuid::CreateFromString(args["clipUuid"].GetString());
+                    if (!req.clipAsset) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid montage clipUuid")));
+                        return;
+                    }
+                    if (args.HasMember("blendIn") && (!TryReadFiniteFloat(args["blendIn"], req.blendIn) || req.blendIn < 0.f)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid montage blendIn")));
+                        return;
+                    }
+                    if (args.HasMember("blendOut") && (!TryReadFiniteFloat(args["blendOut"], req.blendOut) || req.blendOut < 0.f)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid montage blendOut")));
+                        return;
+                    }
+                    if (args.HasMember("playRate") && (!TryReadFiniteFloat(args["playRate"], req.playRate) || req.playRate < 0.f)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "invalid montage playRate")));
+                        return;
+                    }
+                    if (const auto ms = ctrl->PlayMontageSlot(status.handle, req); !ms) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, ms.message)));
+                        return;
+                    }
+                } else if (act == "stop_montage") {
+                    if (!args.HasMember("slotName") || !args["slotName"].IsString() || args["slotName"].GetStringLength() == 0) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "stop_montage requires 'slotName'")));
+                        return;
+                    }
+                    if (const auto ms = ctrl->StopMontageSlot(status.handle, args["slotName"].GetString()); !ms) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, ms.message)));
+                        return;
+                    }
+                } else {
+                    float val = 0.f;
+                    if (args.HasMember("value") && !TryReadFiniteFloat(args["value"], val)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "preview 'value' must be finite number")));
+                        return;
+                    }
+                    AnimationControlOp op = AnimationControlOp::EvaluateNow;
+                    if (act == "play")             { op = AnimationControlOp::Play; }
+                    else if (act == "pause")       { op = AnimationControlOp::Pause; }
+                    else if (act == "stop")        { op = AnimationControlOp::Stop; }
+                    else if (act == "seek")        { op = AnimationControlOp::Seek; }
+                    else if (act == "set_rate")    { op = AnimationControlOp::SetRate; }
+                    else if (act == "reload")      { op = AnimationControlOp::Reload; }
+                    else if (act == "evaluate")    { op = AnimationControlOp::EvaluateNow; }
+                    else {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, "unknown preview action")));
+                        return;
+                    }
+                    if (const auto cs = ctrl->Control(status.handle, op, val); !cs) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, cs.message)));
+                        return;
+                    }
                 }
             }
 
@@ -595,6 +756,31 @@ namespace sky::animation::editor {
                     }
                 }
                 out.AddMember("socketWorldPositions", sObj, a);
+            }
+
+            {
+                const auto recent = ctrl->GetRecentActorEvents(world, actorId);
+                JsonValue  evArr(rapidjson::kArrayType);
+                for (const auto &e : recent) {
+                    JsonValue row(rapidjson::kObjectType);
+                    AddStr(row, "name", e.name.GetStr(), a);
+                    AddStr(row, "phase", AnimEventPhaseToString(e.phase), a);
+                    row.AddMember("time", e.time, a);
+                    row.AddMember("weight", e.weight, a);
+                    row.AddMember("normalizedTime", e.normalizedTime, a);
+                    AddStr(row, "payload", e.payloadJson, a);
+                    AddStr(row, "targetKind", AnimNotifyTargetKindToString(e.targetKind), a);
+                    if (!e.targetName.Empty()) {
+                        AddStr(row, "targetName", e.targetName.GetStr(), a);
+                    }
+                    JsonValue wp(rapidjson::kArrayType);
+                    wp.PushBack(e.worldTransform.translation.x, a)
+                        .PushBack(e.worldTransform.translation.y, a)
+                        .PushBack(e.worldTransform.translation.z, a);
+                    row.AddMember("worldPos", wp, a);
+                    evArr.PushBack(row, a);
+                }
+                out.AddMember("recentEvents", evArr, a);
             }
 
             done(McpToolResult::OkJson(ToJson(out)));
@@ -627,8 +813,8 @@ namespace sky::animation::editor {
         ok &= reg.RegisterTool(
             kProviderId,
             McpToolDesc{"animation_preview",
-                        "Control playback (play/pause/stop/seek/set_rate/reload/evaluate), set Graph parameters/triggers, and query live socket world positions",
-                        R"({"type":"object","required":["actorUuid"],"properties":{"actorUuid":{"type":"string"},"action":{"type":"string","enum":["play","pause","stop","seek","set_rate","reload","evaluate"]},"value":{"type":"number"},"parameters":{"type":"object"},"trigger":{"type":"string"},"querySockets":{"type":"array","items":{"type":"string"}}}})",
+                        "Control playback (play/pause/stop/seek/set_rate/reload/evaluate/play_montage/stop_montage), set Graph parameters/triggers, query live socket world positions, and inspect recentEvents",
+                        R"({"type":"object","required":["actorUuid"],"properties":{"actorUuid":{"type":"string"},"action":{"type":"string","enum":["play","pause","stop","seek","set_rate","reload","evaluate","play_montage","stop_montage"]},"value":{"type":"number"},"slotName":{"type":"string"},"clipUuid":{"type":"string"},"blendIn":{"type":"number"},"blendOut":{"type":"number"},"playRate":{"type":"number"},"parameters":{"type":"object"},"trigger":{"type":"string"},"querySockets":{"type":"array","items":{"type":"string"}}}})",
                         McpPermissionTier::EDITOR_SAFE, false, false, false, false, 10000},
             ToolPreview);
 

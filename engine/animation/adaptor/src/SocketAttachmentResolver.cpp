@@ -4,9 +4,12 @@
 #include <animation/core/AnimationMath.h>
 #include <animation/core/Skeleton.h>
 #include <animation/world/SocketAttachmentComponent.h>
+#include <core/logger/Logger.h>
 #include <framework/world/Actor.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
+
+static const char *TAG = "SocketAttachmentResolver";
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +35,7 @@ namespace sky::animation {
 
     uint32_t SocketAttachmentResolver::Resolve(World                     &world,
                                                std::span<Actor *const>    attachedActors,
+                                               float                      deltaTime,
                                                const TargetPoseLookupFn  &lookupPose,
                                                const IAnimationPoseQuery &fallbackQuery)
     {
@@ -70,6 +74,16 @@ namespace sky::animation {
 
             if (target == nullptr) {
                 att->SetLastDiagnostic(AnimationStatus::Error(AnimationError::InvalidSocket, "attachment target actor not found"));
+                if (att->GetMissingPolicy() == AttachmentMissingPolicy::HideAndWarn) {
+                    if (!att->IsHiddenByMissingTarget()) {
+                        LOG_W(TAG, "SocketAttachmentComponent on actor '%s' missing target actor: hiding actor",
+                              actor->GetName().c_str());
+                        att->SetHiddenByMissingTarget(true);
+                    }
+                    Transform hiddenLocal = tr->GetLocalTransform();
+                    hiddenLocal.scale     = VEC3_ZERO;
+                    tr->SetLocalTransform(hiddenLocal);
+                }
                 continue;
             }
             if (target == actor) {
@@ -260,29 +274,70 @@ namespace sky::animation {
                 Matrix4         desiredLocalMat = Matrix4::Identity();
                 if (!resolveModelMatrix(e, modelMat, queryStatus)) {
                     e.attachment->SetLastDiagnostic(queryStatus);
-                    if (e.attachment->GetMissingPolicy() == AttachmentMissingPolicy::SnapToTargetRoot) {
+                    const auto policy = e.attachment->GetMissingPolicy();
+                    if (policy == AttachmentMissingPolicy::SnapToTargetRoot) {
+                        e.attachment->SetHiddenByMissingTarget(false);
                         desiredLocalMat = e.attachment->GetLocalOffset().ToMatrix();
+                    } else if (policy == AttachmentMissingPolicy::HideAndWarn) {
+                        if (!e.attachment->IsHiddenByMissingTarget()) {
+                            LOG_W(TAG, "SocketAttachmentComponent on actor '%s' missing target '%s': hiding actor",
+                                  e.actor->GetName().c_str(), e.attachment->GetTargetName().c_str());
+                            e.attachment->SetHiddenByMissingTarget(true);
+                        }
+                        Transform hiddenLocal = e.transform->GetLocalTransform();
+                        hiddenLocal.scale     = VEC3_ZERO;
+                        waveUpdates.push_back(TransformUpdate{e.transform, hiddenLocal});
+                        waveEntryIndices.push_back(idx);
+                        continue;
                     } else {
                         continue;
                     }
                 } else {
                     e.attachment->SetLastDiagnostic(AnimationStatus::Ok());
+                    e.attachment->SetHiddenByMissingTarget(false);
                     const Matrix4 baseModel = ApplySocketScaleRule(modelMat, e.attachment->GetScaleRule());
                     desiredLocalMat         = baseModel * e.attachment->GetLocalOffset().ToMatrix();
                 }
 
+                const bool needsWorldCompose = !e.isParentedToTarget || !e.attachment->GetFollowPosition() ||
+                                               !e.attachment->GetFollowRotation() || e.attachment->IsTransitionBlending();
+
                 Transform localTarget;
-                if (e.isParentedToTarget) {
+                if (!needsWorldCompose) {
                     if (!DecomposeModelMatrix(desiredLocalMat, localTarget)) {
                         e.attachment->SetLastDiagnostic(
                             AnimationStatus::Error(AnimationError::InvalidSocket, "singular socket matrix cannot decompose to Transform"));
                         continue;
                     }
                 } else {
-                    const auto   *targetTr   = e.target->GetComponent<TransformComponent>();
-                    const Matrix4 targetW    = targetTr ? targetTr->GetWorldMatrix() : Matrix4::Identity();
-                    const Matrix4 desiredW   = targetW * desiredLocalMat;
-                    Matrix4       parentInvW = Matrix4::Identity();
+                    const auto   *targetTr = e.target->GetComponent<TransformComponent>();
+                    const Matrix4 targetW  = targetTr ? targetTr->GetWorldMatrix() : Matrix4::Identity();
+                    Matrix4       desiredW = targetW * desiredLocalMat;
+
+                    if (!e.attachment->GetFollowPosition() || !e.attachment->GetFollowRotation() ||
+                        e.attachment->IsTransitionBlending()) {
+                        Transform desiredWorldTr;
+                        if (!DecomposeModelMatrix(desiredW, desiredWorldTr)) {
+                            e.attachment->SetLastDiagnostic(
+                                AnimationStatus::Error(AnimationError::InvalidSocket, "singular world attachment matrix"));
+                            continue;
+                        }
+                        const Transform currentWorld = e.transform->GetWorldTransform();
+                        if (!e.attachment->GetFollowPosition()) {
+                            desiredWorldTr.translation = currentWorld.translation;
+                        }
+                        if (!e.attachment->GetFollowRotation()) {
+                            desiredWorldTr.rotation = currentWorld.rotation;
+                        }
+                        if (e.attachment->IsTransitionBlending()) {
+                            Transform blendedWorld;
+                            e.attachment->SampleTransitionBlend(deltaTime, desiredWorldTr, blendedWorld);
+                            desiredWorldTr = blendedWorld;
+                        }
+                        desiredW = desiredWorldTr.ToMatrix();
+                    }
+
+                    Matrix4 parentInvW = Matrix4::Identity();
                     if (auto *pTr = e.transform->GetParent()) {
                         const Matrix4 pw = pTr->GetWorldMatrix();
                         if (std::abs(pw.Determinant()) <= 1e-8f) {

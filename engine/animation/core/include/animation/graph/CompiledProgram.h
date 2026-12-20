@@ -126,6 +126,7 @@ namespace sky::animation {
         // Local pose, event queue, root motion, and debug telemetry accessors.
         std::span<const Transform> GetFinalLocalPose() const noexcept;
         const AnimEventQueue      &GetEventQueue() const noexcept;
+        void                       FlushActiveNotifyStates(AnimEventEndReason reason, AnimEventQueue &outQueue);
         const Transform           &GetLastRootDelta() const noexcept;
         GraphDebugState            BuildDebugState() const;
 

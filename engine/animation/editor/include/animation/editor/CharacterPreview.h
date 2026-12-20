@@ -4,15 +4,45 @@
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/IAnimationSkeletonSource.h>
 #include <animation/assets/GraphAsset.h>
+#include <core/math/Transform.h>
 #include <deque>
 #include <editor/core/asset/AssetPreviewProvider.h>
+#include <framework/world/WorldSignal.h>
 
 namespace sky::animation::editor {
+    struct PreviewSignalRecord {
+        std::string tag;
+        std::string phase;
+        std::string payload;
+        float       normalizedTime = 0.f;
+    };
+
     struct CharacterPreviewSettings {
-        Uuid  mesh, skin, skeleton, material;
-        bool  referencePose = false, loop = true, showBones = true, showBounds = true;
-        float rate = 1.f, scrubSeconds = 0.f;
-        bool  operator==(const CharacterPreviewSettings &) const = default;
+        Uuid        mesh, skin, skeleton, material;
+        bool        referencePose = false, loop = true, showBones = true, showBounds = true;
+        float       rate = 1.f, scrubSeconds = 0.f;
+        Uuid        previewAttachmentMesh, previewAttachmentMaterial;
+        std::string previewAttachmentSocket;
+        Transform   previewAttachmentOffset;
+        bool        operator==(const CharacterPreviewSettings &rhs) const noexcept
+        {
+            return mesh == rhs.mesh && skin == rhs.skin && skeleton == rhs.skeleton && material == rhs.material &&
+                   referencePose == rhs.referencePose && loop == rhs.loop && showBones == rhs.showBones &&
+                   showBounds == rhs.showBounds && rate == rhs.rate && scrubSeconds == rhs.scrubSeconds &&
+                   previewAttachmentMesh == rhs.previewAttachmentMesh &&
+                   previewAttachmentMaterial == rhs.previewAttachmentMaterial &&
+                   previewAttachmentSocket == rhs.previewAttachmentSocket &&
+                   previewAttachmentOffset.translation.x == rhs.previewAttachmentOffset.translation.x &&
+                   previewAttachmentOffset.translation.y == rhs.previewAttachmentOffset.translation.y &&
+                   previewAttachmentOffset.translation.z == rhs.previewAttachmentOffset.translation.z &&
+                   previewAttachmentOffset.scale.x == rhs.previewAttachmentOffset.scale.x &&
+                   previewAttachmentOffset.scale.y == rhs.previewAttachmentOffset.scale.y &&
+                   previewAttachmentOffset.scale.z == rhs.previewAttachmentOffset.scale.z &&
+                   previewAttachmentOffset.rotation.x == rhs.previewAttachmentOffset.rotation.x &&
+                   previewAttachmentOffset.rotation.y == rhs.previewAttachmentOffset.rotation.y &&
+                   previewAttachmentOffset.rotation.z == rhs.previewAttachmentOffset.rotation.z &&
+                   previewAttachmentOffset.rotation.w == rhs.previewAttachmentOffset.rotation.w;
+        }
     };
     void            RegisterCharacterPreviewSettings();
     AnimationStatus ApplyImportedCharacterDefaults(CharacterPreviewSettings &settings);
@@ -44,6 +74,10 @@ namespace sky::animation::editor {
         {
             return boneModels;
         }
+        const std::deque<PreviewSignalRecord> &RecentSignals() const
+        {
+            return recentSignals;
+        }
         const std::string &Diagnostic() const
         {
             return inputDiagnostic.empty() ? diagnostic : inputDiagnostic;
@@ -71,12 +105,25 @@ namespace sky::animation::editor {
         }
 
     private:
+        class SignalListener final : public IWorldSignalListener {
+        public:
+            explicit SignalListener(CharacterPreview &owner) : owner(owner) {}
+            void OnWorldSignal(const WorldSignal &signal) override { owner.RecordSignal(signal); }
+
+        private:
+            CharacterPreview &owner;
+        };
+
         bool                                             BuildWorld();
         void                                             ResolveRig();
+        void                                             RecordSignal(const WorldSignal &signal);
         Uuid                                             asset;
         std::string                                      type;
         WorldPtr                                         world;
         Uuid                                             actor;
+        SignalListener                                   signalListener{*this};
+        EventBinder<IWorldSignalListener>                signalBinder;
+        std::deque<PreviewSignalRecord>                  recentSignals;
         CharacterPreviewSettings                         settings;
         bool                                             rebuild      = true;
         bool                                             frameOnReady = true;

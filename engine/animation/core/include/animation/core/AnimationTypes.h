@@ -111,4 +111,29 @@ namespace sky {
         }
     };
 
+    namespace animation {
+        enum class AttachmentTargetKind : uint8_t {
+            Socket = 0,
+            Bone,
+            END
+        };
+
+        constexpr bool IsValidAttachmentTargetKind(uint32_t raw) noexcept
+        {
+            return raw < static_cast<uint32_t>(AttachmentTargetKind::END);
+        }
+
+        enum class AttachmentMissingPolicy : uint8_t {
+            KeepLocal = 0,
+            SnapToTargetRoot,
+            HideAndWarn,
+            END
+        };
+
+        constexpr bool IsValidAttachmentMissingPolicy(uint32_t raw) noexcept
+        {
+            return raw < static_cast<uint32_t>(AttachmentMissingPolicy::END);
+        }
+    } // namespace animation
+
 } // namespace sky

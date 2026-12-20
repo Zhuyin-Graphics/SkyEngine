@@ -1,6 +1,7 @@
 #pragma once
 
 #include <animation/AnimationSourceTypes.h>
+#include <animation/core/AnimationClip.h>
 #include <animation/core/AnimationEvent.h>
 #include <animation/graph/GraphDefinition.h>
 #include <core/math/Transform.h>
@@ -107,6 +108,15 @@ namespace sky {
         std::vector<AnimationInstanceStatus> instances;
     };
 
+    struct AnimationMontageRequest {
+        std::string slotName;
+        Uuid        clipAsset;
+        AnimClipPtr clipOverride;
+        float       blendIn  = 0.1f;
+        float       blendOut = 0.15f;
+        float       playRate = 1.f;
+    };
+
     class IAnimationInstanceControl {
     public:
         virtual ~IAnimationInstanceControl() = default;
@@ -134,11 +144,23 @@ namespace sky {
         {
             return AnimationStatus::Error(AnimationError::Unsupported, "FireTrigger not supported");
         }
+        virtual AnimationStatus PlayMontageSlot(const AnimationInstanceHandle &, const AnimationMontageRequest &)
+        {
+            return AnimationStatus::Error(AnimationError::Unsupported, "PlayMontageSlot not supported");
+        }
+        virtual AnimationStatus StopMontageSlot(const AnimationInstanceHandle &, std::string_view)
+        {
+            return AnimationStatus::Error(AnimationError::Unsupported, "StopMontageSlot not supported");
+        }
         virtual AnimationWorldTelemetry CollectTelemetry(const World *) const
         {
             return {};
         }
         virtual std::vector<animation::AnimFiredEvent> ConsumeActorEvents(const World *, const Uuid &) const
+        {
+            return {};
+        }
+        virtual std::vector<animation::AnimFiredEvent> GetRecentActorEvents(const World *, const Uuid &) const
         {
             return {};
         }

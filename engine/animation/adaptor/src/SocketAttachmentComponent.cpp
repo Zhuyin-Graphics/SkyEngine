@@ -5,6 +5,9 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace sky::animation {
 
     namespace {
@@ -46,6 +49,20 @@ namespace sky::animation {
             }
             if (!IsFiniteTransform(cfg.localOffset)) {
                 return AnimationStatus::Error(AnimationError::InvalidSocket, "SocketAttachmentComponent localOffset must be finite");
+            }
+            if (!std::isfinite(cfg.blendDuration) || cfg.blendDuration < 0.f) {
+                return AnimationStatus::Error(AnimationError::InvalidSocket, "SocketAttachmentComponent blendDuration must be finite and non-negative");
+            }
+            for (const auto &b : cfg.signalBindings) {
+                if (!IsValidAttachmentTargetKind(static_cast<uint32_t>(b.targetKind))) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "AttachmentSignalBinding targetKind out of range");
+                }
+                if (!IsFiniteTransform(b.localOffset)) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "AttachmentSignalBinding localOffset must be finite");
+                }
+                if (!std::isfinite(b.blendDuration) || b.blendDuration < 0.f) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "AttachmentSignalBinding blendDuration must be finite and non-negative");
+                }
             }
             return AnimationStatus::Ok();
         }
@@ -141,14 +158,50 @@ namespace sky::animation {
 
     void SocketAttachmentComponent::OnAttachToWorld()
     {
-        attachmentId   = Uuid::Create();
-        lastDiagnostic = AnimationStatus::Ok();
+        attachmentId          = Uuid::Create();
+        lastDiagnostic        = AnimationStatus::Ok();
+        hiddenByMissingTarget = false;
+        ClearTransitionBlend();
     }
 
     void SocketAttachmentComponent::OnDetachFromWorld()
     {
-        attachmentId   = {};
-        lastDiagnostic = AnimationStatus::Ok();
+        attachmentId          = {};
+        lastDiagnostic        = AnimationStatus::Ok();
+        hiddenByMissingTarget = false;
+        ClearTransitionBlend();
+    }
+
+    void SocketAttachmentComponent::BeginTransitionBlend(const Transform &fromWorld, float duration) noexcept
+    {
+        if (!IsFiniteTransform(fromWorld) || !std::isfinite(duration) || duration <= 0.f) {
+            ClearTransitionBlend();
+            return;
+        }
+        transitionStartWorld = fromWorld;
+        transitionElapsed    = 0.f;
+        transitionDuration   = duration;
+        transitionBlending   = true;
+    }
+
+    bool SocketAttachmentComponent::SampleTransitionBlend(float dt, const Transform &targetWorld, Transform &outWorld) noexcept
+    {
+        if (!transitionBlending || transitionDuration <= 0.f) {
+            outWorld = targetWorld;
+            return false;
+        }
+        if (std::isfinite(dt) && dt > 0.f) {
+            transitionElapsed += dt;
+        }
+        const float u = std::clamp(transitionElapsed / transitionDuration, 0.f, 1.f);
+        if (u >= 1.f) {
+            ClearTransitionBlend();
+            outWorld = targetWorld;
+            return false;
+        }
+        const float smooth = u * u * (3.f - 2.f * u);
+        outWorld           = BlendTransformOverride(transitionStartWorld, targetWorld, smooth);
+        return true;
     }
 
 } // namespace sky::animation

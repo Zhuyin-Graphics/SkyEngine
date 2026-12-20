@@ -49,10 +49,11 @@ namespace sky::particle {
     struct EmitterStepOutput {
         GpuEmitterFrameHeader header;
         std::vector<Vector4>  dynamicArena;
-        bool                  shouldSimulate = false;
-        bool                  resetRequested = false;
-        uint32_t              warmupSubsteps = 0u;
-        float                 warmupSubDt    = 0.f;
+        bool                  shouldSimulate  = false;
+        bool                  resetRequested  = false;
+        uint32_t              burstSpawnCount = 0u;
+        uint32_t              warmupSubsteps  = 0u;
+        float                 warmupSubDt     = 0.f;
     };
 
     // Pure stateless stage kernels: operate only on immutable CompiledEmitterProgram + mutable state.

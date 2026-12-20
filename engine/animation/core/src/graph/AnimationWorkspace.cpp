@@ -34,13 +34,15 @@ namespace sky::animation {
         };
 
         struct MontageSlotRuntime {
-            bool            active   = false;
+            bool            active      = false;
             AnimClipPtr     clip;
             BoundClipLayout layout;
-            float           time     = 0.f;
-            float           blendIn  = 0.1f;
-            float           blendOut = 0.15f;
-            float           playRate = 1.f;
+            Uuid            sourceId;
+            float           time        = 0.f;
+            float           blendIn     = 0.1f;
+            float           blendOut    = 0.15f;
+            float           playRate    = 1.f;
+            bool            atStartZero = true;
         };
 
         template <typename T>
@@ -192,6 +194,7 @@ namespace sky::animation {
         std::vector<Transform> posePool;
         std::vector<Transform> finalLocalPose;
         AnimEventQueue         eventQueue;
+        AnimNotifyStateTracker notifyStateTracker;
         Transform              lastRootDelta;
 
         std::span<Transform> NodePoseSpan(uint32_t nodeIdx) noexcept
@@ -300,6 +303,7 @@ namespace sky::animation {
                     clk.elapsed += step;
                     const double raw        = static_cast<double>(clk.time) + step;
                     bool         loopedWrap = node.loop && (raw >= static_cast<double>(dur));
+                    const bool   reachedEnd = !node.loop && (raw >= static_cast<double>(dur));
                     clk.time = node.loop ? static_cast<float>(std::fmod(raw, static_cast<double>(dur)))
                                          : std::min(dur, static_cast<float>(raw));
                     if (node.syncGroup < syncGroupPhase.size()) {
@@ -313,6 +317,10 @@ namespace sky::animation {
                     if (!binding.clip->GetEvents().empty() && weight > ANIM_BLEND_WEIGHT_THRESHOLD) {
                         CollectCrossedClipMarkers(binding.clip->GetEvents(), prevTime, clk.time, dur, loopedWrap, clk.atStartZero, weight, node.id,
                                                   eventQueue);
+                    }
+                    if (!binding.clip->GetNotifyStates().empty() && weight > ANIM_BLEND_WEIGHT_THRESHOLD) {
+                        notifyStateTracker.CollectFromClip(binding.clip->GetNotifyStates(), prevTime, clk.time, dur, loopedWrap, clk.atStartZero,
+                                                           reachedEnd, weight, node.id, eventQueue);
                     }
                     AccumulateRootDelta(*binding.clip, prevTime, clk.time, loopedWrap, weight);
                     clk.atStartZero = false;
@@ -333,8 +341,9 @@ namespace sky::animation {
                         const float  prevTime = clk.time;
                         const double step     = static_cast<double>(dt) * static_cast<double>(effRate);
                         clk.elapsed += step;
-                        const double raw     = static_cast<double>(clk.time) + step;
-                        bool         wrapped = node.loop && raw >= static_cast<double>(dur);
+                        const double raw        = static_cast<double>(clk.time) + step;
+                        bool         wrapped    = node.loop && raw >= static_cast<double>(dur);
+                        const bool   reachedEnd = !node.loop && raw >= static_cast<double>(dur);
                         clk.time = node.loop ? static_cast<float>(std::fmod(raw, static_cast<double>(dur)))
                                              : std::min(dur, static_cast<float>(raw));
                         if (masterPhase < 0.f && node.syncGroup < syncGroupPhase.size()) {
@@ -355,6 +364,12 @@ namespace sky::animation {
                             if (!binding.clip->GetEvents().empty()) {
                                 CollectCrossedClipMarkers(binding.clip->GetEvents(), prevTime, clk.time, dur, wrapped, clk.atStartZero, sampleW,
                                                           node.id, eventQueue);
+                            }
+                            if (!binding.clip->GetNotifyStates().empty()) {
+                                Uuid sampleSrcId = node.id;
+                                sampleSrcId.u32[3] ^= (c + 1u) * 2654435761u;
+                                notifyStateTracker.CollectFromClip(binding.clip->GetNotifyStates(), prevTime, clk.time, dur, wrapped, clk.atStartZero,
+                                                                   reachedEnd, sampleW, sampleSrcId, eventQueue);
                             }
                             AccumulateRootDelta(*binding.clip, prevTime, clk.time, wrapped, sampleW);
                         }
@@ -824,6 +839,7 @@ namespace sky::animation {
         impl->posePool.assign(p.nodes.size() * impl->numBones, Transform::GetIdentity());
         impl->finalLocalPose = refTransforms;
         impl->eventQueue.Clear();
+        impl->notifyStateTracker.ClearSilent();
         impl->lastRootDelta = Transform::GetIdentity();
         return AnimationStatus::Ok();
     }
@@ -854,11 +870,13 @@ namespace sky::animation {
             ms.lastOutputPose   = refTransforms;
         }
         for (auto &slot : impl->slotStates) {
-            slot.active = false;
-            slot.time   = 0.f;
+            slot.active      = false;
+            slot.time        = 0.f;
+            slot.atStartZero = true;
         }
         impl->finalLocalPose = refTransforms;
         impl->eventQueue.Clear();
+        impl->notifyStateTracker.ClearSilent();
         impl->lastRootDelta = Transform::GetIdentity();
     }
 
@@ -948,14 +966,16 @@ namespace sky::animation {
         if (const auto s = clip->BindToSkeleton(*p.skeleton, layout); !s) {
             return s;
         }
-        auto &slot    = impl->slotStates[it->second];
-        slot.active   = true;
-        slot.clip     = clip;
-        slot.layout   = std::move(layout);
-        slot.time     = 0.f;
-        slot.blendIn  = blendIn;
-        slot.blendOut = blendOut;
-        slot.playRate = playRate;
+        auto &slot       = impl->slotStates[it->second];
+        slot.active      = true;
+        slot.clip        = clip;
+        slot.layout      = std::move(layout);
+        slot.sourceId    = Uuid::Create();
+        slot.time        = 0.f;
+        slot.blendIn     = blendIn;
+        slot.blendOut    = blendOut;
+        slot.playRate    = playRate;
+        slot.atStartZero = true;
         return AnimationStatus::Ok();
     }
 
@@ -1003,10 +1023,39 @@ namespace sky::animation {
             impl->tickStamp = 1;
         }
 
+        const bool advanceNotifyStates = (scaledDt > 0.f);
+        if (advanceNotifyStates) {
+            impl->notifyStateTracker.BeginFrame();
+        }
+
         for (auto &slot : impl->slotStates) {
             if (slot.active && slot.clip && scaledDt > 0.f && slot.playRate > 0.f) {
+                const float prevTime = slot.time;
+                const float dur      = slot.clip->GetDuration();
                 slot.time += scaledDt * slot.playRate;
-                if (slot.time >= slot.clip->GetDuration()) {
+                const bool  reachedEnd  = (dur <= 0.f || slot.time >= dur);
+                const float clampedCurr = dur > 0.f ? std::min(slot.time, dur) : 0.f;
+                float       slotWeight  = 1.f;
+                if (slot.blendIn > 0.f && clampedCurr < slot.blendIn) {
+                    slotWeight = std::clamp(clampedCurr / slot.blendIn, 0.f, 1.f);
+                }
+                if (slot.blendOut > 0.f && dur > 0.f && (dur - clampedCurr) < slot.blendOut) {
+                    slotWeight = std::min(slotWeight, std::clamp((dur - clampedCurr) / slot.blendOut, 0.f, 1.f));
+                }
+                if (slotWeight <= ANIM_BLEND_WEIGHT_THRESHOLD) {
+                    slotWeight = 1.f;
+                }
+                if (!slot.clip->GetEvents().empty()) {
+                    CollectCrossedClipMarkers(slot.clip->GetEvents(), prevTime, clampedCurr, dur, false, slot.atStartZero, slotWeight,
+                                              slot.sourceId, impl->eventQueue);
+                }
+                if (!slot.clip->GetNotifyStates().empty()) {
+                    impl->notifyStateTracker.CollectFromClip(slot.clip->GetNotifyStates(), prevTime, clampedCurr, dur, false, slot.atStartZero,
+                                                             reachedEnd, slotWeight, slot.sourceId, impl->eventQueue);
+                }
+                impl->AccumulateRootDelta(*slot.clip, prevTime, clampedCurr, false, slotWeight);
+                slot.atStartZero = false;
+                if (reachedEnd) {
                     slot.active = false;
                 }
             }
@@ -1015,6 +1064,9 @@ namespace sky::animation {
         const auto &p = impl->program->GetImpl();
         if (p.rootNodeIdx != kInvalidCompiledIdx) {
             impl->TickNodeTree(p.rootNodeIdx, scaledDt, 1.f);
+        }
+        if (advanceNotifyStates) {
+            impl->notifyStateTracker.FinishFrame(impl->eventQueue, AnimEventEndReason::Interrupted);
         }
         return AnimationStatus::Ok();
     }
@@ -1064,6 +1116,12 @@ namespace sky::animation {
     {
         static const AnimEventQueue kEmptyEvents;
         return impl ? impl->eventQueue : kEmptyEvents;
+    }
+    void AnimationInstanceWorkspace::FlushActiveNotifyStates(AnimEventEndReason reason, AnimEventQueue &outQueue)
+    {
+        if (impl) {
+            impl->notifyStateTracker.FlushAll(outQueue, reason);
+        }
     }
     const Transform &AnimationInstanceWorkspace::GetLastRootDelta() const noexcept
     {

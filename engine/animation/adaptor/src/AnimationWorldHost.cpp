@@ -3,6 +3,8 @@
 #include "AnimationWorldInternal.h"
 
 #include <animation/world/AnimationComponent.h>
+#include <animation/world/SocketAttachmentComponent.h>
+#include <framework/interface/Interface.h>
 #include <framework/world/Actor.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
@@ -105,6 +107,8 @@ namespace sky::animation {
                     }
                     return AnimationStatus::Ok();
                 case AnimationControlOp::Stop:
+                    sys->FlushInstanceNotifyStates(*inst, AnimEventEndReason::Reset);
+                    inst->pendingMontages.clear();
                     inst->playingOverride = false;
                     if (inst->bound) {
                         inst->bound->player.Stop();
@@ -222,6 +226,86 @@ namespace sky::animation {
                 return s;
             }
 
+            AnimationStatus PlayMontageSlot(const AnimationInstanceHandle &handle, const AnimationMontageRequest &request) override
+            {
+                if (request.slotName.empty()) {
+                    return AnimationStatus::Error(AnimationError::InvalidPlayback, "montage slotName cannot be empty");
+                }
+                if (!std::isfinite(request.blendIn) || request.blendIn < 0.f || !std::isfinite(request.blendOut) ||
+                    request.blendOut < 0.f || !std::isfinite(request.playRate) || request.playRate < 0.f) {
+                    return AnimationStatus::Error(AnimationError::InvalidPlayback, "montage timing parameters must be finite and non-negative");
+                }
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+                if (inst->spec.mode != AnimationMode::Graph || !inst->bound || !inst->bound->workspace.IsInitialized()) {
+                    return AnimationStatus::Error(AnimationError::InvalidGraph, "PlayMontageSlot requires a ready Graph instance");
+                }
+
+                std::erase_if(inst->pendingMontages, [&](const PendingMontageRequest &p) { return p.slotName == request.slotName; });
+                if (request.clipOverride) {
+                    const auto s = inst->bound->workspace.PlayMontageSlot(request.slotName, request.clipOverride, request.blendIn,
+                                                                          request.blendOut, request.playRate);
+                    if (s) {
+                        inst->dirtyEval = true;
+                    }
+                    return s;
+                }
+                if (!request.clipAsset) {
+                    return AnimationStatus::Error(AnimationError::MissingClip, "PlayMontageSlot requires clipAsset UUID or clipOverride");
+                }
+                auto *clipSrc = Interface<IAnimationClipSource>::Get()->GetApi();
+                if (clipSrc == nullptr) {
+                    return AnimationStatus::Error(AnimationError::MissingProvider, "IAnimationClipSource unavailable");
+                }
+                auto       clipReq = clipSrc->Request(request.clipAsset);
+                const auto polled  = clipReq.Poll();
+                if (polled.state == AnimationSourceState::Ready && polled.resource) {
+                    const auto s = inst->bound->workspace.PlayMontageSlot(request.slotName, polled.resource, request.blendIn,
+                                                                          request.blendOut, request.playRate);
+                    if (s) {
+                        inst->bound->graphClipLeases.push_back(polled.assetLease);
+                        inst->dirtyEval = true;
+                    }
+                    return s;
+                }
+                if (polled.state == AnimationSourceState::Error) {
+                    return polled.status;
+                }
+                PendingMontageRequest pending;
+                pending.slotName  = request.slotName;
+                pending.clipAsset = request.clipAsset;
+                pending.clipReq   = std::move(clipReq);
+                pending.blendIn   = request.blendIn;
+                pending.blendOut  = request.blendOut;
+                pending.playRate  = request.playRate;
+                inst->pendingMontages.push_back(std::move(pending));
+                return AnimationStatus::Ok();
+            }
+
+            AnimationStatus StopMontageSlot(const AnimationInstanceHandle &handle, std::string_view slotName) override
+            {
+                auto *sys = FindSystem(handle.world);
+                if (sys == nullptr || sys->worldEpoch != handle.worldEpoch) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation world epoch");
+                }
+                auto *inst = FindInstance(*sys, handle.actor);
+                if (inst == nullptr || inst->generation != handle.generation) {
+                    return AnimationStatus::Error(AnimationError::StaleGeneration, "stale animation instance generation");
+                }
+                std::erase_if(inst->pendingMontages, [&](const PendingMontageRequest &p) { return p.slotName == slotName; });
+                if (inst->bound && inst->bound->workspace.IsInitialized()) {
+                    inst->bound->workspace.StopMontageSlot(slotName);
+                    inst->dirtyEval = true;
+                }
+                return AnimationStatus::Ok();
+            }
+
             AnimationWorldTelemetry CollectTelemetry(const World *world) const override
             {
                 AnimationWorldTelemetry tel;
@@ -248,6 +332,211 @@ namespace sky::animation {
                 auto *sys  = FindSystem(world);
                 auto *inst = sys ? FindInstance(*sys, actor) : nullptr;
                 return inst ? inst->lastEvents : std::vector<AnimFiredEvent>{};
+            }
+
+            std::vector<AnimFiredEvent> GetRecentActorEvents(const World *world, const Uuid &actor) const override
+            {
+                auto *sys  = FindSystem(world);
+                auto *inst = sys ? FindInstance(*sys, actor) : nullptr;
+                return inst ? inst->recentEvents : std::vector<AnimFiredEvent>{};
+            }
+
+            // -------- IAnimationAttachmentControl --------
+            AnimationStatus Attach(World               *world,
+                                   const Uuid          &attachedActorId,
+                                   const Uuid          &targetActorId,
+                                   AttachmentTargetKind targetKind,
+                                   std::string_view     targetName,
+                                   const Transform     &localOffset,
+                                   float                blendDuration,
+                                   std::string_view     slotName) override
+            {
+                if (world == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "world is null");
+                }
+                if (!attachedActorId || !targetActorId || attachedActorId == targetActorId) {
+                    return AnimationStatus::Error(AnimationError::CycleDetected, "invalid or self-referencing attachment actors");
+                }
+                if (!IsValidAttachmentTargetKind(static_cast<uint32_t>(targetKind)) || targetName.empty()) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "invalid attachment target kind or name");
+                }
+                if (!IsFiniteTransform(localOffset) || !std::isfinite(blendDuration) || blendDuration < 0.f) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "attachment offset and blendDuration must be finite");
+                }
+                Actor *attached = world->GetActorByUuid(attachedActorId);
+                Actor *target   = world->GetActorByUuid(targetActorId);
+                if (attached == nullptr || target == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "attached or target actor not found in world");
+                }
+                auto *att = attached->GetComponent<SocketAttachmentComponent>();
+                if (att == nullptr) {
+                    att = attached->AddComponent<SocketAttachmentComponent>();
+                }
+                if (att == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "failed to create SocketAttachmentComponent");
+                }
+                auto           *tr       = attached->GetComponent<TransformComponent>();
+                const Transform curWorld = tr ? tr->GetWorldTransform() : Transform::GetIdentity();
+
+                att->SetTargetActor(targetActorId);
+                (void)att->SetTargetKind(targetKind);
+                att->SetTargetName(std::string(targetName));
+                (void)att->SetLocalOffset(localOffset);
+                if (!slotName.empty()) {
+                    att->SetSlotName(std::string(slotName));
+                }
+                (void)att->SetBlendDuration(blendDuration);
+                att->SetEnabled(true);
+                if (blendDuration > 0.f && tr != nullptr) {
+                    att->BeginTransitionBlend(curWorld, blendDuration);
+                } else {
+                    att->ClearTransitionBlend();
+                }
+                return AnimationStatus::Ok();
+            }
+
+            AnimationStatus SwitchTarget(World               *world,
+                                         const Uuid          &attachedActorId,
+                                         AttachmentTargetKind targetKind,
+                                         std::string_view     targetName,
+                                         const Transform     *newLocalOffset,
+                                         float                blendDuration) override
+            {
+                if (world == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "world is null");
+                }
+                if (!IsValidAttachmentTargetKind(static_cast<uint32_t>(targetKind)) || targetName.empty()) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "invalid targetKind or targetName");
+                }
+                if (!std::isfinite(blendDuration) || blendDuration < 0.f || (newLocalOffset != nullptr && !IsFiniteTransform(*newLocalOffset))) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "invalid localOffset or blendDuration");
+                }
+                Actor *attached = world->GetActorByUuid(attachedActorId);
+                auto  *att      = attached ? attached->GetComponent<SocketAttachmentComponent>() : nullptr;
+                if (att == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "actor has no SocketAttachmentComponent");
+                }
+                auto           *tr       = attached->GetComponent<TransformComponent>();
+                const Transform curWorld = tr ? tr->GetWorldTransform() : Transform::GetIdentity();
+
+                (void)att->SetTargetKind(targetKind);
+                att->SetTargetName(std::string(targetName));
+                if (newLocalOffset != nullptr) {
+                    (void)att->SetLocalOffset(*newLocalOffset);
+                }
+                att->SetEnabled(true);
+                const float effBlend = blendDuration > 0.f ? blendDuration : att->GetBlendDuration();
+                if (effBlend > 0.f && tr != nullptr) {
+                    att->BeginTransitionBlend(curWorld, effBlend);
+                } else {
+                    att->ClearTransitionBlend();
+                }
+                return AnimationStatus::Ok();
+            }
+
+            AnimationStatus SwitchSlot(World               *world,
+                                       const Uuid          &targetActorId,
+                                       std::string_view     slotName,
+                                       AttachmentTargetKind targetKind,
+                                       std::string_view     targetName,
+                                       const Transform     *newLocalOffset,
+                                       float                blendDuration) override
+            {
+                if (world == nullptr || !targetActorId || slotName.empty()) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "world, targetActor, and slotName are required");
+                }
+                uint32_t switched = 0u;
+                for (const auto &actorPtr : world->GetActors()) {
+                    Actor *actor = actorPtr.get();
+                    if (actor == nullptr) {
+                        continue;
+                    }
+                    auto *att = actor->GetComponent<SocketAttachmentComponent>();
+                    if (att == nullptr || att->GetSlotName() != slotName) {
+                        continue;
+                    }
+                    Uuid resolvedTarget = att->GetTargetActor();
+                    if (!resolvedTarget) {
+                        const auto *tr     = actor->GetComponent<TransformComponent>();
+                        const auto *parent = tr ? tr->GetParent() : nullptr;
+                        resolvedTarget     = (parent && parent->GetActor()) ? parent->GetActor()->GetUuid() : Uuid{};
+                    }
+                    if (resolvedTarget != targetActorId) {
+                        continue;
+                    }
+                    if (const auto s = SwitchTarget(world, actor->GetUuid(), targetKind, targetName, newLocalOffset, blendDuration); !s) {
+                        return s;
+                    }
+                    ++switched;
+                }
+                if (switched == 0u) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "no attachment found for slot: " + std::string(slotName));
+                }
+                return AnimationStatus::Ok();
+            }
+
+            AnimationStatus Detach(World *world, const Uuid &attachedActorId, bool keepWorldTransform) override
+            {
+                if (world == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "world is null");
+                }
+                Actor *attached = world->GetActorByUuid(attachedActorId);
+                auto  *att      = attached ? attached->GetComponent<SocketAttachmentComponent>() : nullptr;
+                if (att == nullptr) {
+                    return AnimationStatus::Error(AnimationError::InvalidSocket, "actor has no SocketAttachmentComponent");
+                }
+                auto           *tr         = attached->GetComponent<TransformComponent>();
+                const Transform savedWorld = tr ? tr->GetWorldTransform() : Transform::GetIdentity();
+
+                att->SetEnabled(false);
+                att->ClearTransitionBlend();
+                att->SetHiddenByMissingTarget(false);
+
+                if (keepWorldTransform && tr != nullptr) {
+                    if (tr->GetParent() != nullptr) {
+                        tr->SetParent(nullptr);
+                    }
+                    tr->SetWorldTransform(savedWorld);
+                }
+                return AnimationStatus::Ok();
+            }
+
+            std::vector<AnimationAttachmentSummary> FindAttachments(const World *world, const Uuid &targetActorId) const override
+            {
+                std::vector<AnimationAttachmentSummary> out;
+                if (world == nullptr || !targetActorId) {
+                    return out;
+                }
+                for (const auto &actorPtr : world->GetActors()) {
+                    const Actor *actor = actorPtr.get();
+                    if (actor == nullptr) {
+                        continue;
+                    }
+                    const auto *att = actor->GetComponent<SocketAttachmentComponent>();
+                    if (att == nullptr) {
+                        continue;
+                    }
+                    Uuid resolvedTarget = att->GetTargetActor();
+                    if (!resolvedTarget) {
+                        const auto *tr     = actor->GetComponent<TransformComponent>();
+                        const auto *parent = tr ? tr->GetParent() : nullptr;
+                        resolvedTarget     = (parent && parent->GetActor()) ? parent->GetActor()->GetUuid() : Uuid{};
+                    }
+                    if (resolvedTarget != targetActorId) {
+                        continue;
+                    }
+                    AnimationAttachmentSummary s;
+                    s.attachedActor = actor->GetUuid();
+                    s.targetActor   = resolvedTarget;
+                    s.slotName      = att->GetSlotName();
+                    s.targetKind    = att->GetTargetKind();
+                    s.targetName    = att->GetTargetName();
+                    s.localOffset   = att->GetLocalOffset();
+                    s.enabled       = att->IsEnabled();
+                    s.blending      = att->IsTransitionBlending();
+                    out.push_back(std::move(s));
+                }
+                return out;
             }
 
             // -------- IAnimationPoseQuery --------

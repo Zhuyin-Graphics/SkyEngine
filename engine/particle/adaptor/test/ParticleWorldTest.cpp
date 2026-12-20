@@ -1,7 +1,9 @@
 #include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <framework/interface/Interface.h>
+#include <framework/world/TransformComponent.h>
 #include <framework/world/World.h>
+#include <framework/world/WorldSignal.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 #include <limits>
@@ -13,6 +15,7 @@
 #include <particle/assets/ParticleEffectAsset.h>
 #include <particle/assets/ParticlePreviewEffectRegistry.h>
 #include <particle/world/ParticleComponent.h>
+#include <particle/world/ParticleCueComponent.h>
 #include <particle/world/ParticleSystem.h>
 #include <particle/world/ParticleWorldConfig.h>
 
@@ -533,5 +536,202 @@ TEST(ParticleWorld, GpuOnceDrainsBeforeCompleteAndPausedParentSuppressesSubEmitt
     Interface<IParticleRenderSink>::Get()->UnRegister();
     Interface<IParticleGpuCapabilityProvider>::Get()->UnRegister();
     ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
+}
+
+TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCueComponent)
+{
+    struct SignalRecorder final : public IWorldSignalListener {
+        std::vector<WorldSignal> signals;
+        void OnWorldSignal(const WorldSignal &signal) override { signals.push_back(signal); }
+    };
+
+    // 1. Source emitter with EMITTER_ACTIVE_STATE, ON_BURST, and ON_PARTICLE_DEATH (CENTROID).
+    ParticleSystemDesc srcDesc;
+    srcDesc.settings.fixedBounds = {{-10.f, -10.f, -10.f}, {10.f, 10.f, 10.f}};
+    auto srcEm                   = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("fire"));
+    srcEm.simTarget              = ParticleSimTarget::CPU;
+    srcEm.simSpace               = ParticleSimSpace::WORLD;
+    srcEm.capacity               = 32u;
+    srcEm.emitterInit            = {ParticleStageOpNode{Name("life"), true,
+                                                        EmitterLifecycleOp{2.0f, 0.f, ParticleLoopMode::INFINITE, 1u}}};
+    srcEm.emitterUpdate          = {ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}}};
+    InitAttributesOp srcInit;
+    srcInit.lifetime  = MakeFloatConst(0.15f);
+    srcInit.size      = MakeFloatConst(0.5f);
+    srcEm.particleSpawn = {ParticleStageOpNode{Name("init"), true, srcInit}};
+    srcEm.solverUpdate.clear();
+
+    ParticleEmitterSignalRule activeRule;
+    activeRule.trigger     = ParticleSignalTrigger::EMITTER_ACTIVE_STATE;
+    activeRule.tag         = Name("sfx.fire_loop");
+    activeRule.payloadJson = "loop";
+
+    ParticleEmitterSignalRule burstRule;
+    burstRule.trigger     = ParticleSignalTrigger::ON_BURST;
+    burstRule.tag         = Name("sfx.fire_burst");
+    burstRule.payloadJson = "burst";
+
+    ParticleEmitterSignalRule deathRule;
+    deathRule.trigger            = ParticleSignalTrigger::ON_PARTICLE_DEATH;
+    deathRule.aggregation        = ParticleSignalAggregation::CENTROID;
+    deathRule.tag                = Name("sfx.fire_pop");
+    deathRule.minIntervalSeconds = 0.f;
+    deathRule.maxSignalsPerFrame = 4u;
+    deathRule.referenceCount     = 4u;
+
+    srcEm.signals = {activeRule, burstRule, deathRule};
+    srcDesc.emitters.push_back(std::move(srcEm));
+    const auto srcData = CompilePreview(srcDesc);
+
+    // 2. Cue effect spawned by ParticleCueComponent upon receiving WorldSignal.
+    ParticleSystemDesc cueDesc;
+    cueDesc.settings.fixedBounds = {{-10.f, -10.f, -10.f}, {10.f, 10.f, 10.f}};
+    auto cueEm                   = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("cue_spark"));
+    cueEm.simTarget              = ParticleSimTarget::CPU;
+    cueEm.capacity               = 32u;
+    cueEm.emitterInit            = {ParticleStageOpNode{Name("life"), true,
+                                                        EmitterLifecycleOp{2.0f, 0.f, ParticleLoopMode::INFINITE, 1u}}};
+    cueEm.emitterUpdate          = {ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.f, 3u, 3u, 1u, 0.f, 1.f}},
+                                    ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(20.f)}}};
+    InitAttributesOp cueInit;
+    cueInit.lifetime    = MakeFloatConst(0.5f);
+    cueEm.particleSpawn = {ParticleStageOpNode{Name("init"), true, cueInit}};
+    cueDesc.emitters.push_back(std::move(cueEm));
+    const auto cueData = CompilePreview(cueDesc);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    EXPECT_EQ(system->GetTickPhase(), WorldSubSystemPhase::Effect);
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+
+    SignalRecorder                         recorder;
+    EventBinder<IWorldSignalListener>      binder;
+    binder.Bind(&recorder, world.Get());
+
+    auto *actor = world->CreateActor("Campfire");
+    ASSERT_TRUE(actor);
+    auto *tx = actor->GetComponent<TransformComponent>();
+    ASSERT_NE(tx, nullptr);
+    tx->SetWorldTranslation(Vector3{3.f, 1.f, -2.f});
+    auto *comp = actor->AddComponent<ParticleComponent>();
+    ASSERT_TRUE(comp);
+    const Uuid srcEffectId = Uuid::Create();
+    comp->SetEffect(srcEffectId);
+
+    auto *cueActor = world->CreateActor("SlashCueHolder");
+    ASSERT_TRUE(cueActor);
+    auto *cueComp = cueActor->AddComponent<ParticleCueComponent>();
+    ASSERT_TRUE(cueComp);
+    const Uuid cueEffectId = Uuid::Create();
+    {
+        ParticleCueBankData bank;
+        bank.listenSelf = true;
+        ParticleCueEntry burstEntry;
+        burstEntry.signalTag     = "vfx.hit_spark";
+        burstEntry.effect        = cueEffectId;
+        burstEntry.mode          = ParticleCueMode::BurstAtSignal;
+        burstEntry.burstDuration = 0.2f;
+        ParticleCueEntry stateEntry;
+        stateEntry.signalTag            = "vfx.sword_trail";
+        stateEntry.effect               = cueEffectId;
+        stateEntry.mode                 = ParticleCueMode::StateWindowFollow;
+        stateEntry.followStateTransform = true;
+        bank.cues.push_back(burstEntry);
+        bank.cues.push_back(stateEntry);
+        cueComp->SetListenSelf(true);
+        cueComp->SetCues(bank.cues);
+
+        std::vector<ComponentAssetReference> cueRefs;
+        CollectPersistentAssetReferences(TypeInfoObj<ParticleCueBankData>::Get()->RtInfo(), &bank, cueRefs);
+        ASSERT_EQ(cueRefs.size(), 1u);
+        EXPECT_EQ(cueRefs[0].uuid, cueEffectId);
+        EXPECT_EQ(cueRefs[0].type, "ParticleEffect");
+    }
+
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), srcEffectId, srcData);
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), cueEffectId, cueData);
+
+    const size_t initialActorCount = world->GetActors().size();
+    world->StartSimulation();
+
+    // Tick 1: emitter spawns 4 particles -> emits EMITTER_ACTIVE_STATE StateBegin + ON_BURST Instant.
+    world->Tick(0.05f);
+    bool sawBegin = false;
+    bool sawBurst = false;
+    for (const auto &s : recorder.signals) {
+        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateBegin)
+            sawBegin = true;
+        if (s.tag == Name("sfx.fire_burst") && s.phase == WorldSignalPhase::Instant)
+            sawBurst = true;
+    }
+    EXPECT_TRUE(sawBegin);
+    EXPECT_TRUE(sawBurst);
+
+    // Tick 2: advance past lifetime=0.15s -> all 4 particles die simultaneously and aggregate into 1 CENTROID signal!
+    recorder.signals.clear();
+    world->Tick(0.2f);
+    uint32_t popCount = 0u;
+    bool     sawTick  = false;
+    for (const auto &s : recorder.signals) {
+        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateTick)
+            sawTick = true;
+        if (s.tag == Name("sfx.fire_pop") && s.phase == WorldSignalPhase::Instant) {
+            ++popCount;
+            EXPECT_NEAR(s.intensity, 1.0f, 1e-4f);
+        }
+    }
+    EXPECT_TRUE(sawTick);
+    EXPECT_EQ(popCount, 1u);
+
+    // Dispatch external WorldSignals to ParticleCueComponent (BurstAtSignal + StateWindowFollow) without creating World actors.
+    WorldSignal hitSig;
+    hitSig.world                      = world.Get();
+    hitSig.actor                      = cueActor->GetUuid();
+    hitSig.tag                        = Name("vfx.hit_spark");
+    hitSig.phase                      = WorldSignalPhase::Instant;
+    hitSig.worldTransform.translation = Vector3{5.f, 2.f, 1.f};
+    world->DispatchSignal(hitSig);
+
+    WorldSignal trailBegin;
+    trailBegin.world                      = world.Get();
+    trailBegin.actor                      = cueActor->GetUuid();
+    trailBegin.tag                        = Name("vfx.sword_trail");
+    trailBegin.phase                      = WorldSignalPhase::StateBegin;
+    trailBegin.stateInstanceId            = Uuid::Create();
+    trailBegin.worldTransform.translation = Vector3{1.f, 1.f, 1.f};
+    world->DispatchSignal(trailBegin);
+
+    world->Tick(0.05f);
+    EXPECT_GT(system->GetActiveParticleCount(), 0u);
+    EXPECT_EQ(world->GetActors().size(), initialActorCount);
+
+    WorldSignal trailTick                 = trailBegin;
+    trailTick.phase                       = WorldSignalPhase::StateTick;
+    trailTick.worldTransform.translation  = Vector3{2.f, 1.f, 1.f};
+    world->DispatchSignal(trailTick);
+
+    WorldSignal trailEnd = trailTick;
+    trailEnd.phase       = WorldSignalPhase::StateEnd;
+    trailEnd.endReason   = WorldSignalEndReason::Completed;
+    world->DispatchSignal(trailEnd);
+
+    // Stop simulation -> emitter active state MUST flush balanced StateEnd(Reset).
+    recorder.signals.clear();
+    world->StopSimulation();
+    bool sawEnd = false;
+    for (const auto &s : recorder.signals) {
+        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateEnd &&
+            s.endReason == WorldSignalEndReason::Reset) {
+            sawEnd = true;
+        }
+    }
+    EXPECT_TRUE(sawEnd);
+    EXPECT_EQ(world->GetActors().size(), initialActorCount);
+
+    binder.Reset();
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), srcEffectId);
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), cueEffectId);
     world.Reset(nullptr);
 }

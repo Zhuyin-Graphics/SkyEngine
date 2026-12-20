@@ -4,6 +4,7 @@
 
 #include <audio/AudioSystem.h>
 #include <audio/AudioWorldHost.h>
+#include <audio/components/AudioCueBankComponent.h>
 #include <audio/components/AudioListenerComponent.h>
 #include <audio/components/AudioSourceComponent.h>
 #include <framework/application/ModuleManager.h>
@@ -20,6 +21,7 @@ namespace sky {
             auto *context = SerializationContext::Get();
             AudioSourceComponent::Reflect(context);
             AudioListenerComponent::Reflect(context);
+            AudioCueBankComponent::Reflect(context);
         }
 
         bool Init(const StartArguments &) override

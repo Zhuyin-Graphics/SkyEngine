@@ -680,3 +680,66 @@ TEST(ParticleCoreTest, SubUvModesPresetsNanSafetyFlickerStabilityAndOnceFinalFra
         EXPECT_FALSE(CompileParticleSystem(coneSys).succeeded);
     }
 }
+
+TEST(ParticleCoreTest, EmitterSignalRulesCompileValidateAndSetEventMask)
+{
+    ParticleSystemDesc sys          = MakeBasicSystem(ParticleSimTarget::CPU);
+    const auto         baseCompiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(baseCompiled.succeeded);
+    EXPECT_EQ(baseCompiled.system.emitters[0].eventTriggerMask, 0u);
+
+    ParticleEmitterSignalRule activeRule;
+    activeRule.trigger     = ParticleSignalTrigger::EMITTER_ACTIVE_STATE;
+    activeRule.tag         = Name("vfx.fire_loop");
+    activeRule.payloadJson = "camp";
+
+    ParticleEmitterSignalRule deathRule;
+    deathRule.trigger            = ParticleSignalTrigger::ON_PARTICLE_DEATH;
+    deathRule.aggregation        = ParticleSignalAggregation::CENTROID;
+    deathRule.tag                = Name("sfx.spark_pop");
+    deathRule.minIntervalSeconds = 0.05f;
+    deathRule.maxSignalsPerFrame = 4u;
+    deathRule.referenceCount     = 4u;
+
+    sys.emitters[0].signals.push_back(activeRule);
+    sys.emitters[0].signals.push_back(deathRule);
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    ASSERT_EQ(compiled.system.emitters[0].signals.size(), 2u);
+    EXPECT_NE(compiled.system.hash, baseCompiled.system.hash);
+    EXPECT_NE(compiled.system.emitters[0].eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_DEATH)), 0u);
+    std::string err;
+    EXPECT_TRUE(ValidateCompiledSystem(compiled.system, err)) << err;
+
+    // GPU emitters compile emitter-level and particle-level signal rules cleanly (supports GPU->CPU fallback).
+    ParticleSystemDesc gpuSys = MakeBasicSystem(ParticleSimTarget::GPU);
+    gpuSys.emitters[0].signals.push_back(activeRule);
+    gpuSys.emitters[0].signals.push_back(deathRule);
+    const auto gpuCompiled = CompileParticleSystem(gpuSys);
+    ASSERT_TRUE(gpuCompiled.succeeded);
+    EXPECT_NE(gpuCompiled.system.emitters[0].eventTriggerMask & (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_DEATH)), 0u);
+
+    // Invalid rule fields must fail compilation.
+    ParticleSystemDesc badEmpty = MakeBasicSystem(ParticleSimTarget::CPU);
+    badEmpty.emitters[0].signals.push_back(ParticleEmitterSignalRule{});
+    EXPECT_FALSE(CompileParticleSystem(badEmpty).succeeded);
+
+    ParticleSystemDesc        badInterval = MakeBasicSystem(ParticleSimTarget::CPU);
+    ParticleEmitterSignalRule negInt      = deathRule;
+    negInt.minIntervalSeconds             = -0.1f;
+    badInterval.emitters[0].signals.push_back(negInt);
+    EXPECT_FALSE(CompileParticleSystem(badInterval).succeeded);
+
+    ParticleSystemDesc        badMaxFrame = MakeBasicSystem(ParticleSimTarget::CPU);
+    ParticleEmitterSignalRule zeroFrame   = deathRule;
+    zeroFrame.maxSignalsPerFrame          = 0u;
+    badMaxFrame.emitters[0].signals.push_back(zeroFrame);
+    EXPECT_FALSE(CompileParticleSystem(badMaxFrame).succeeded);
+
+    ParticleSystemDesc        badRef  = MakeBasicSystem(ParticleSimTarget::CPU);
+    ParticleEmitterSignalRule zeroRef = deathRule;
+    zeroRef.referenceCount            = 0u;
+    badRef.emitters[0].signals.push_back(zeroRef);
+    EXPECT_FALSE(CompileParticleSystem(badRef).succeeded);
+}

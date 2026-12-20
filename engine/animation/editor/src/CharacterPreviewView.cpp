@@ -34,6 +34,10 @@ namespace sky::animation::editor {
         struct PreviewOverrides {
             std::vector<PreviewParameter> parameters;
         };
+        struct PreviewSignalsInspection {
+            uint32_t    count = 0;
+            std::string recentEvents;
+        };
         void RegisterInspection()
         {
             RegisterCharacterPreviewSettings();
@@ -55,6 +59,11 @@ namespace sky::animation::editor {
                 .Member<&PreviewParameter::booleanValue>("booleanValue")
                 .Member<&PreviewParameter::floatValue>("floatValue");
             context->Register<PreviewOverrides>("TemporaryPreviewOverrides").Member<&PreviewOverrides::parameters>("parameters");
+            context->Register<PreviewSignalsInspection>("RecentWorldSignals")
+                .Member<&PreviewSignalsInspection::count>("count")
+                .Property(CommonPropertyKey::READONLY, Any(true))
+                .Member<&PreviewSignalsInspection::recentEvents>("recentEvents")
+                .Property(CommonPropertyKey::READONLY, Any(true));
         }
         void Line(UIPaintContext &context, Vector2 a, Vector2 b, float width, uint32_t color)
         {
@@ -209,6 +218,13 @@ namespace sky::animation::editor {
                                     Line(context, points[i], points[i | axis], m.selectionWidth, theme.colors.gizmoHighlight);
                     }
                 }
+                if (!preview.RecentSignals().empty() && skin.Text()) {
+                    const auto       &last = preview.RecentSignals().back();
+                    const std::string line = "Signal: " + last.tag + " [" + last.phase + "]";
+                    uidraw::Text(context, line, theme.fonts.small,
+                                 {image.left + m.controlPad, image.bottom - m.rowHeight, image.right - m.controlPad, image.bottom},
+                                 theme.colors.accent, skin.Text());
+                }
                 context.PopClip();
                 if (!preview.IsGraph())
                     skin.DrawSlider(context, timeline, preview.Playback().time, 0.f, std::max(.001f, preview.Playback().duration));
@@ -294,6 +310,7 @@ namespace sky::animation::editor {
         CharacterPreviewSettings settings;
         BoneInspection           bone;
         PreviewOverrides         overrides;
+        PreviewSignalsInspection signals;
         CommandService           commands;
         ReflectedFormView       *form            = nullptr;
         bool                     pending         = false;
@@ -343,7 +360,8 @@ namespace sky::animation::editor {
             ReflectedFormContext{impl->commands, EditorCore::GetPropertyEditors(), EditorCore::GetPropertyChanges(), GetDefaultUiTheme()})));
         impl->form->BindGroups(std::array{PropertyObject{&impl->settings, GetTypeNode(TypeInfo<CharacterPreviewSettings>::RegisteredId())},
                                           PropertyObject{&impl->bone, GetTypeNode(TypeInfo<BoneInspection>::RegisteredId())},
-                                          PropertyObject{&impl->overrides, GetTypeNode(TypeInfo<PreviewOverrides>::RegisteredId())}});
+                                          PropertyObject{&impl->overrides, GetTypeNode(TypeInfo<PreviewOverrides>::RegisteredId())},
+                                          PropertyObject{&impl->signals, GetTypeNode(TypeInfo<PreviewSignalsInspection>::RegisteredId())}});
         impl->form->SetOnEdited([this] { impl->pending = true; });
         impl->form->Form().SetEditCommandFactory([this](const PropertyDescriptor &field, Any value) -> UndoCommandPtr {
             const auto before = impl->Read();
@@ -436,6 +454,13 @@ namespace sky::animation::editor {
             } else if (const auto *fVal = std::get_if<float>(&p.value)) {
                 impl->overrides.parameters.push_back({p.id, p.name, false, false, *fVal});
             }
+        }
+        impl->signals.count = static_cast<uint32_t>(impl->preview.RecentSignals().size());
+        impl->signals.recentEvents.clear();
+        for (const auto &rec : impl->preview.RecentSignals()) {
+            if (!impl->signals.recentEvents.empty())
+                impl->signals.recentEvents += "; ";
+            impl->signals.recentEvents += rec.tag + "[" + rec.phase + "]";
         }
         impl->form->Refresh();
         impl->form->SynchronizeLayout();

@@ -75,6 +75,18 @@ namespace sky::animation {
             .Enum(AttachmentMissingPolicy::SnapToTargetRoot, "SnapToTargetRoot")
             .Enum(AttachmentMissingPolicy::HideAndWarn, "HideAndWarn");
 
+        context->Register<AttachmentSignalBinding>("AttachmentSignalBinding")
+            .Member<&AttachmentSignalBinding::signalTag>("signalTag")
+            .Member<&AttachmentSignalBinding::targetKind>("targetKind")
+            .Member<&AttachmentSignalBinding::targetName>("targetName")
+            .Member<&AttachmentSignalBinding::overrideLocalOffset>("overrideLocalOffset")
+            .Member<&AttachmentSignalBinding::localOffset>("localOffset")
+            .Member<&AttachmentSignalBinding::blendDuration>("blendDuration")
+            .Member<&AttachmentSignalBinding::detachOnSignal>("detachOnSignal")
+            .Member<&AttachmentSignalBinding::keepWorldOnDetach>("keepWorldOnDetach")
+            .VerifyAllMembersRegistered();
+
+        const SocketAttachmentComponentData sockDefaults;
         context->Register<SocketAttachmentComponentData>("SocketAttachmentComponentData")
             .Member<&SocketAttachmentComponentData::targetActor>("targetActor")
             .Member<&SocketAttachmentComponentData::targetKind>("targetKind")
@@ -82,7 +94,18 @@ namespace sky::animation {
             .Member<&SocketAttachmentComponentData::localOffset>("localOffset")
             .Member<&SocketAttachmentComponentData::scaleRule>("scaleRule")
             .Member<&SocketAttachmentComponentData::missingPolicy>("missingPolicy")
-            .Member<&SocketAttachmentComponentData::enabled>("enabled");
+            .Member<&SocketAttachmentComponentData::enabled>("enabled")
+            .Member<&SocketAttachmentComponentData::slotName>("slotName")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(sockDefaults.slotName))
+            .Member<&SocketAttachmentComponentData::followPosition>("followPosition")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(sockDefaults.followPosition))
+            .Member<&SocketAttachmentComponentData::followRotation>("followRotation")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(sockDefaults.followRotation))
+            .Member<&SocketAttachmentComponentData::blendDuration>("blendDuration")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(sockDefaults.blendDuration))
+            .Member<&SocketAttachmentComponentData::signalBindings>("signalBindings")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(sockDefaults.signalBindings))
+            .VerifyAllMembersRegistered();
 
         context->Register<AnimationWorldConfig>("AnimationWorldConfig")
             .Member<&AnimationWorldConfig::parallelEval>("parallelEval")

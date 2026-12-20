@@ -7,6 +7,7 @@
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
+#include <framework/world/WorldSignal.h>
 #include <framework/world/WorldStreaming.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 
@@ -34,9 +35,10 @@ namespace sky {
         postTickComponents.clear();
         simulating = false;
 
-        for (auto &sub : subSystems) {
-            sub.second->OnDetachFromWorld(*this);
+        for (auto it = orderedSubSystems.rbegin(); it != orderedSubSystems.rend(); ++it) {
+            it->system->OnDetachFromWorld(*this);
         }
+        orderedSubSystems.clear();
     }
 
     World *World::CreateWorld()
@@ -166,6 +168,7 @@ namespace sky {
                     subSystems.at(it->name)->OnDetachFromWorld(*this);
                     subSystems.erase(it->name);
                 }
+                RebuildSubSystemOrder();
                 return fail("Actor " + actor->GetName() + ": " + error);
             }
         }
@@ -177,8 +180,8 @@ namespace sky {
     {
         if (streaming)
             streaming->Tick();
-        for (auto &sys : subSystems) {
-            sys.second->PreTick(time);
+        for (const auto &entry : orderedSubSystems) {
+            entry.system->PreTick(time);
         }
         {
             SKY_PROFILE_NAME("Actors Tick")
@@ -189,14 +192,20 @@ namespace sky {
 
         {
             SKY_PROFILE_NAME("SubSystem Tick")
-            for (auto &sys : subSystems) {
-                sys.second->Tick(time);
+            for (const auto &entry : orderedSubSystems) {
+                entry.system->Tick(time);
             }
         }
         {
             SKY_PROFILE_NAME("Actors PostTick")
             for (auto *component : postTickComponents) {
                 component->PostTick(time);
+            }
+        }
+        {
+            SKY_PROFILE_NAME("SubSystem PostTick")
+            for (const auto &entry : orderedSubSystems) {
+                entry.system->PostTick(time);
             }
         }
     }
@@ -305,15 +314,41 @@ namespace sky {
         actorIndex.clear();
         tickComponents.clear();
         postTickComponents.clear();
-        for (auto &sub : subSystems) {
-            sub.second->OnWorldReset(*this);
+        for (const auto &entry : orderedSubSystems) {
+            entry.system->OnWorldReset(*this);
         }
     }
 
     void World::AddSubSystem(const Name &name, IWorldSubSystem *sys)
     {
         SKY_ASSERT(subSystems.emplace(name, sys).second);
+        RebuildSubSystemOrder();
         sys->OnAttachToWorld(*this);
+    }
+
+    void World::RebuildSubSystemOrder()
+    {
+        orderedSubSystems.clear();
+        orderedSubSystems.reserve(subSystems.size());
+        for (const auto &[name, sys] : subSystems) {
+            if (sys) {
+                orderedSubSystems.push_back({name, sys.get()});
+            }
+        }
+        std::sort(orderedSubSystems.begin(), orderedSubSystems.end(),
+                  [](const OrderedSubSystemEntry &a, const OrderedSubSystemEntry &b) {
+                      const auto phaseA = static_cast<uint8_t>(a.system->GetTickPhase());
+                      const auto phaseB = static_cast<uint8_t>(b.system->GetTickPhase());
+                      if (phaseA != phaseB) {
+                          return phaseA < phaseB;
+                      }
+                      const int32_t orderA = a.system->GetTickOrder();
+                      const int32_t orderB = b.system->GetTickOrder();
+                      if (orderA != orderB) {
+                          return orderA < orderB;
+                      }
+                      return a.name.GetStr() < b.name.GetStr();
+                  });
     }
 
     IWorldSubSystem *World::GetSubSystem(const Name &name) const
@@ -474,19 +509,45 @@ namespace sky {
         }
     }
 
+    bool World::DispatchSignal(const WorldSignal &signal)
+    {
+        if (signalDispatchDepth >= MAX_WORLD_SIGNAL_DEPTH) {
+            LOG_W(TAG, "WorldSignal '%s' dropped: re-entrant depth limit %u reached", signal.tag.GetStr().data(), MAX_WORLD_SIGNAL_DEPTH);
+            return false;
+        }
+        WorldSignal copy = signal;
+        copy.world       = this;
+        copy.depth       = signalDispatchDepth;
+
+        struct DepthGuard {
+            uint32_t &depth;
+            explicit DepthGuard(uint32_t &inDepth) noexcept : depth(inDepth)
+            {
+                ++depth;
+            }
+            ~DepthGuard() noexcept
+            {
+                --depth;
+            }
+        } guard(signalDispatchDepth);
+
+        WorldSignalEvent::BroadCast(this, &IWorldSignalListener::OnWorldSignal, copy);
+        return true;
+    }
+
     void World::StartSimulation()
     {
         simulating = true;
-        for (auto &sub : subSystems) {
-            sub.second->StartSimulation();
+        for (const auto &entry : orderedSubSystems) {
+            entry.system->StartSimulation();
         }
     }
 
     void World::StopSimulation()
     {
         simulating = false;
-        for (auto &sub : subSystems) {
-            sub.second->StopSimulation();
+        for (const auto &entry : orderedSubSystems) {
+            entry.system->StopSimulation();
         }
     }
 } // namespace sky

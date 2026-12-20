@@ -218,10 +218,13 @@ namespace sky::animation::editor::mcp_internal {
                         alloc);
             AddEnumList(doc, "graphParameterTypes", {"Bool", "Int", "Float", "Trigger", "Vec3"}, alloc);
             AddEnumList(doc, "socketScaleRules", {"InheritBone", "IgnoreBoneScale", "UnitScale"}, alloc);
+            AddEnumList(doc, "attachmentMissingPolicies", {"KeepLocal", "SnapToTargetRoot", "HideAndWarn"}, alloc);
+            AddEnumList(doc, "notifyTargetKinds", {"ActorRoot", "Socket", "Bone"}, alloc);
+            AddEnumList(doc, "eventPhases", {"Instant", "StateBegin", "StateTick", "StateEnd"}, alloc);
 
             // Live reflection schemas generated directly from SerializationContext.
             JsonValue reflected(rapidjson::kObjectType);
-            for (const char *typeName : {"AnimationComponentData", "SocketAttachmentComponentData"}) {
+            for (const char *typeName : {"AnimationComponentData", "SocketAttachmentComponentData", "AttachmentSignalBinding"}) {
                 if (const auto *tn = SerializationContext::Get()->FindType(typeName)) {
                     std::string schemaStr;
                     if (!McpSchemaBuilder::BuildTypeSchemaJson(*tn, schemaStr)) {
@@ -369,9 +372,31 @@ namespace sky::animation::editor::mcp_internal {
                 AddStr(row, "name", e.name.GetStr(), alloc);
                 row.AddMember("time", e.time, alloc);
                 AddStr(row, "payload", e.payloadJson, alloc);
+                AddStr(row, "targetKind", AnimNotifyTargetKindToString(e.targetKind), alloc);
+                if (!e.targetName.Empty()) {
+                    AddStr(row, "targetName", e.targetName.GetStr(), alloc);
+                }
+                row.AddMember("minWeight", e.minWeight, alloc);
                 evArr.PushBack(row, alloc);
             }
             doc.AddMember("events", evArr, alloc);
+
+            JsonValue nsArr(rapidjson::kArrayType);
+            for (const auto &ns : clip.GetNotifyStates()) {
+                JsonValue row(rapidjson::kObjectType);
+                AddStr(row, "name", ns.name.GetStr(), alloc);
+                row.AddMember("startTime", ns.startTime, alloc);
+                row.AddMember("endTime", ns.endTime, alloc);
+                AddStr(row, "payload", ns.payloadJson, alloc);
+                AddStr(row, "targetKind", AnimNotifyTargetKindToString(ns.targetKind), alloc);
+                if (!ns.targetName.Empty()) {
+                    AddStr(row, "targetName", ns.targetName.GetStr(), alloc);
+                }
+                row.AddMember("followTarget", ns.followTarget, alloc);
+                row.AddMember("minWeight", ns.minWeight, alloc);
+                nsArr.PushBack(row, alloc);
+            }
+            doc.AddMember("notifyStates", nsArr, alloc);
             return McpResourceResult::Ok(req.uri, ToJson(doc), "application/json");
         }
 
@@ -454,6 +479,34 @@ namespace sky::animation::editor::mcp_internal {
             return true;
         }
 
+        bool TryParseTransformObject(const JsonValue &lo, Transform &tr, std::string &err)
+        {
+            if (!lo.IsObject()) {
+                err = "localOffset must be an object";
+                return false;
+            }
+            if (lo.HasMember("translation") && !TryParseVec3(lo["translation"], tr.translation)) {
+                err = "invalid localOffset.translation";
+                return false;
+            }
+            if (lo.HasMember("eulerDeg")) {
+                Vector3 deg;
+                if (!TryParseVec3(lo["eulerDeg"], deg)) {
+                    err = "invalid localOffset.eulerDeg";
+                    return false;
+                }
+                tr.rotation.FromEulerYZX(deg);
+            } else if (lo.HasMember("rotation") && !TryParseQuat(lo["rotation"], tr.rotation)) {
+                err = "invalid localOffset.rotation";
+                return false;
+            }
+            if (lo.HasMember("scale") && !TryParseVec3(lo["scale"], tr.scale)) {
+                err = "invalid localOffset.scale";
+                return false;
+            }
+            return true;
+        }
+
         bool ApplyEventsArray(const JsonValue &arr, AnimationClip &clip, std::string &err)
         {
             for (const auto &ev : arr.GetArray()) {
@@ -463,8 +516,86 @@ namespace sky::animation::editor::mcp_internal {
                     err = "invalid event entry";
                     return false;
                 }
-                const std::string payload = (ev.HasMember("payload") && ev["payload"].IsString()) ? ev["payload"].GetString() : "";
-                if (const auto es = clip.AddEvent({evTime, Name(ev["name"].GetString()), payload}); !es) {
+                AnimEventMarker marker;
+                marker.time        = evTime;
+                marker.name        = Name(ev["name"].GetString());
+                marker.payloadJson = (ev.HasMember("payload") && ev["payload"].IsString()) ? ev["payload"].GetString() : "";
+                if (ev.HasMember("targetKind")) {
+                    if (!ev["targetKind"].IsString() || !ParseAnimNotifyTargetKind(ev["targetKind"].GetString(), marker.targetKind)) {
+                        err = "event targetKind must be ActorRoot, Socket, or Bone";
+                        return false;
+                    }
+                }
+                if (ev.HasMember("targetName")) {
+                    if (!ev["targetName"].IsString()) {
+                        err = "event targetName must be string";
+                        return false;
+                    }
+                    marker.targetName = Name(ev["targetName"].GetString());
+                }
+                if (ev.HasMember("localOffset") && !TryParseTransformObject(ev["localOffset"], marker.localOffset, err)) {
+                    return false;
+                }
+                if (ev.HasMember("minWeight")) {
+                    if (!TryReadFiniteFloat(ev["minWeight"], marker.minWeight) || marker.minWeight < 0.f || marker.minWeight > 1.f) {
+                        err = "event minWeight must be finite in [0, 1]";
+                        return false;
+                    }
+                }
+                if (const auto es = clip.AddEvent(std::move(marker)); !es) {
+                    err = es.message;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool ApplyNotifyStatesArray(const JsonValue &arr, AnimationClip &clip, std::string &err)
+        {
+            for (const auto &ns : arr.GetArray()) {
+                float startTime = 0.f;
+                float endTime   = 0.f;
+                if (!ns.IsObject() || !ns.HasMember("name") || !ns["name"].IsString() || !ns.HasMember("startTime") ||
+                    !TryReadFiniteFloat(ns["startTime"], startTime) || !ns.HasMember("endTime") ||
+                    !TryReadFiniteFloat(ns["endTime"], endTime)) {
+                    err = "notifyState entry requires string 'name' and finite 'startTime'/'endTime'";
+                    return false;
+                }
+                AnimNotifyState state;
+                state.startTime   = startTime;
+                state.endTime     = endTime;
+                state.name        = Name(ns["name"].GetString());
+                state.payloadJson = (ns.HasMember("payload") && ns["payload"].IsString()) ? ns["payload"].GetString() : "";
+                if (ns.HasMember("targetKind")) {
+                    if (!ns["targetKind"].IsString() || !ParseAnimNotifyTargetKind(ns["targetKind"].GetString(), state.targetKind)) {
+                        err = "notifyState targetKind must be ActorRoot, Socket, or Bone";
+                        return false;
+                    }
+                }
+                if (ns.HasMember("targetName")) {
+                    if (!ns["targetName"].IsString()) {
+                        err = "notifyState targetName must be string";
+                        return false;
+                    }
+                    state.targetName = Name(ns["targetName"].GetString());
+                }
+                if (ns.HasMember("localOffset") && !TryParseTransformObject(ns["localOffset"], state.localOffset, err)) {
+                    return false;
+                }
+                if (ns.HasMember("followTarget")) {
+                    if (!ns["followTarget"].IsBool()) {
+                        err = "notifyState followTarget must be bool";
+                        return false;
+                    }
+                    state.followTarget = ns["followTarget"].GetBool();
+                }
+                if (ns.HasMember("minWeight")) {
+                    if (!TryReadFiniteFloat(ns["minWeight"], state.minWeight) || state.minWeight < 0.f || state.minWeight > 1.f) {
+                        err = "notifyState minWeight must be finite in [0, 1]";
+                        return false;
+                    }
+                }
+                if (const auto es = clip.AddNotifyState(std::move(state)); !es) {
                     err = es.message;
                     return false;
                 }
@@ -950,6 +1081,15 @@ namespace sky::animation::editor::mcp_internal {
                     }
                 }
             }
+            for (const char *nsKey : {"notifyStates", "upsertNotifyStates"}) {
+                if (args.HasMember(nsKey) && args[nsKey].IsArray()) {
+                    std::string err;
+                    if (!ApplyNotifyStatesArray(args[nsKey], clip, err)) {
+                        done(McpToolResult::FromError(McpStatus::Error(McpErrorCode::INVALID_REQUEST, err)));
+                        return;
+                    }
+                }
+            }
             bool makeLoopable = false;
             ParseOptBool(args, "makeLoopable", false, makeLoopable);
             if (makeLoopable) {
@@ -996,6 +1136,7 @@ namespace sky::animation::editor::mcp_internal {
             out.AddMember("duration", clip.GetDuration(), a);
             out.AddMember("trackCount", static_cast<uint64_t>(clip.GetTracks().size()), a);
             out.AddMember("eventCount", static_cast<uint64_t>(clip.GetEvents().size()), a);
+            out.AddMember("notifyStateCount", static_cast<uint64_t>(clip.GetNotifyStates().size()), a);
             out.AddMember("cookQueued", cookQueued, a);
             done(McpToolResult::OkJson(ToJson(out)));
         }
@@ -1236,8 +1377,8 @@ namespace sky::animation::editor::mcp_internal {
         ok &= reg.RegisterTool(
             ownerId,
             McpToolDesc{"animation_clip",
-                        "Create (.anim via presets/poseKeys/fkEdits) or incrementally edit/post-process (trim/resample/mirror/make_loopable/bake_additive) an animation clip preserving UUID",
-                        R"({"type":"object","properties":{"assetUuid":{"type":"string"},"path":{"type":"string"},"skeletonUuid":{"type":"string"},"name":{"type":"string"},"frameRate":{"type":"number"},"frameCount":{"type":"integer"},"preset":{"type":"string"},"amplitude":{"type":"number"},"poseKeys":{"type":"array"},"bakeDense":{"type":"boolean"},"fkEdits":{"type":"array"},"removeTracks":{"type":"array","items":{"type":"string"}},"events":{"type":"array"},"upsertEvents":{"type":"array"},"op":{"type":"string","enum":["trim","resample","mirror","make_loopable","bake_additive"]},"startFrame":{"type":"integer"},"endFrame":{"type":"integer"},"newFrameRate":{"type":"number"},"blendFrames":{"type":"integer"},"makeLoopable":{"type":"boolean"},"compression":{"type":"object"},"cook":{"type":"boolean"}}})",
+                        "Create (.anim via presets/poseKeys/fkEdits) or incrementally edit/post-process (trim/resample/mirror/make_loopable/bake_additive) an animation clip with spatial events and notifyStates preserving UUID",
+                        R"({"type":"object","properties":{"assetUuid":{"type":"string"},"path":{"type":"string"},"skeletonUuid":{"type":"string"},"name":{"type":"string"},"frameRate":{"type":"number"},"frameCount":{"type":"integer"},"preset":{"type":"string"},"amplitude":{"type":"number"},"poseKeys":{"type":"array"},"bakeDense":{"type":"boolean"},"fkEdits":{"type":"array"},"removeTracks":{"type":"array","items":{"type":"string"}},"events":{"type":"array"},"upsertEvents":{"type":"array"},"notifyStates":{"type":"array"},"upsertNotifyStates":{"type":"array"},"op":{"type":"string","enum":["trim","resample","mirror","make_loopable","bake_additive"]},"startFrame":{"type":"integer"},"endFrame":{"type":"integer"},"newFrameRate":{"type":"number"},"blendFrames":{"type":"integer"},"makeLoopable":{"type":"boolean"},"compression":{"type":"object"},"cook":{"type":"boolean"}}})",
                         McpPermissionTier::EDITOR_SAFE, false, false, false, false, 15000},
             ToolClip);
 

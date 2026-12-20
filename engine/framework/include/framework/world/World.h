@@ -20,8 +20,23 @@ namespace sky {
 
     class World;
     struct WorldDesc;
+    struct WorldSignal;
     class WorldStreaming;
     using WorldPtr = CounterPtr<World>;
+
+    enum class WorldSubSystemPhase : uint8_t {
+        Input = 0,
+        Simulation,
+        Pose,
+        Effect,
+        Presentation,
+        END
+    };
+
+    constexpr bool IsValidWorldSubSystemPhase(uint32_t raw) noexcept
+    {
+        return raw < static_cast<uint32_t>(WorldSubSystemPhase::END);
+    }
 
     class IWorldEvent {
     public:
@@ -58,11 +73,23 @@ namespace sky {
         {
         }
 
+        virtual WorldSubSystemPhase GetTickPhase() const noexcept
+        {
+            return WorldSubSystemPhase::Simulation;
+        }
+        virtual int32_t GetTickOrder() const noexcept
+        {
+            return 0;
+        }
+
         // Publishes committed inputs before actors; peers in this phase have no ordering guarantee.
         virtual void PreTick(float time)
         {
         }
         virtual void Tick(float time)
+        {
+        }
+        virtual void PostTick(float time)
         {
         }
         virtual bool BeginAttachmentGroup(std::span<Actor *const> actors, std::string &error)
@@ -159,6 +186,10 @@ namespace sky {
             return names;
         }
 
+        // Dispatches a domain-neutral WorldSignal to listeners bound to this World.
+        // Returns false when re-entrant depth reaches MAX_WORLD_SIGNAL_DEPTH.
+        bool DispatchSignal(const WorldSignal &signal);
+
         // Iterates the attached subsystems and forwards to the matching
         // IWorldSubSystem hook (used to start/stop a runtime world).
         void StartSimulation();
@@ -173,10 +204,17 @@ namespace sky {
         World() = default;
         void RegisterComponentTick(ComponentBase &component);
         void UnregisterComponentTick(ComponentBase &component);
+        void RebuildSubSystemOrder();
+
+        struct OrderedSubSystemEntry {
+            Name             name;
+            IWorldSubSystem *system = nullptr;
+        };
 
         std::vector<std::unique_ptr<Actor>>                        actors;
         std::unordered_map<Uuid, size_t>                           actorIndex;
         std::unordered_map<Name, std::unique_ptr<IWorldSubSystem>> subSystems;
+        std::vector<OrderedSubSystemEntry>                         orderedSubSystems;
         std::vector<ComponentBase *>                               tickComponents;
         std::vector<ComponentBase *>                               postTickComponents;
 
@@ -184,9 +222,10 @@ namespace sky {
         Uuid runtimeId = Uuid::Create();
 
         std::unique_ptr<WorldDesc>      worldDesc;
-        bool                            membershipLocked = false;
-        bool                            built            = false;
-        bool                            simulating       = false;
+        bool                            membershipLocked    = false;
+        bool                            built               = false;
+        bool                            simulating          = false;
+        uint32_t                        signalDispatchDepth = 0u;
         std::string                     lastError;
         std::unique_ptr<WorldStreaming> streaming;
     };
