@@ -27,6 +27,7 @@ list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.PipelineTest
+        NO_TEST
         SOURCES
             ${TEST_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/../rhi/test/main.cpp
@@ -40,6 +41,11 @@ if (SKY_BUILD_TEST)
             Aurora.ShaderCompiler.Static
             3rdParty::googletest
     )
+    # Shard heavy cross-target Slang compilation suite so each CTest process stays well within the 180s CI timeout.
+    add_test(NAME Aurora.PipelineTest
+        COMMAND Aurora.PipelineTest --gtest_filter=-ShaderTargets/*)
+    add_test(NAME Aurora.PipelineTest.ShaderTargets
+        COMMAND Aurora.PipelineTest --gtest_filter=ShaderTargets/*)
     target_compile_definitions(Aurora.PipelineTest PRIVATE
         AURORA_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../assets/shaders"
         AURORA_TEST_SHADER_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/assets/shaders"
