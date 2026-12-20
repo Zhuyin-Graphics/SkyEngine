@@ -1,4 +1,4 @@
-> **Current status — 2026-11-01: active.** 仅保留真实 terrain+collision→Recast 的测试矩阵；不能用普通碰撞 demo 代替。
+> **Current status — 2026-12-20: implemented & verified (test-only).** 真实 terrain+collision→Recast 集成测试矩阵已在 `plugins/terrain/navigation/recast_test/TerrainNavRecastTest.cpp`（target `NavigationTerrainRecastTest`）完成验证；等待确认后归档。
 > Owner: `navigation-terrain-build-tests`.
 
 ## Why
