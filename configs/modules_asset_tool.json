@@ -16,6 +16,13 @@
       ]
     },
     {
+      "name": "Weather.Builder",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
+      ]
+    },
+    {
       "name": "SkyAudio.Builder",
       "dependencies": [
         "Audio.Metadata"

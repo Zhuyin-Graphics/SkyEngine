@@ -233,10 +233,10 @@ endforeach()
 set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})
 set(SKY_BUILD_WEATHER {"ON" if weather else "OFF"})
 set(SKY_BUILD_PARTICLE {"ON" if particle else "OFF"})
-foreach(module Framework Content.Assets.Static Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Particle.World Particle.Assets Particle.Builder Network.World)
+foreach(module Framework Content.Assets.Static Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder Particle.World Particle.Assets Particle.Builder Network.World)
     add_library(${{module}} INTERFACE)
 endforeach()
-set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Content.Builder.Module Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render)
+set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Content.Builder.Module Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder)
 function(sky_add_exe)
     file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" "int main() {{ return 0; }}\n")
     set_source_files_properties("${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" PROPERTIES GENERATED TRUE)
@@ -259,7 +259,7 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/runtime-directory-$<CONFIG>.txt" CON
                     self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, softbody)
                     self.assertEqual(module in dependencies, softbody)
                 self.assertNotIn("sky_module_create_SoftBody_World", factories)
-                for module in ("Weather.Metadata", "Weather.World", "Weather.Render"):
+                for module in ("Weather.Metadata", "Weather.World", "Weather.Render", "Weather.Builder"):
                     self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, weather)
                     self.assertEqual(module in dependencies, weather)
                 if softbody:

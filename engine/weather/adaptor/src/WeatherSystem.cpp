@@ -7,6 +7,11 @@
 #include <framework/interface/Interface.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <weather/WeatherSession.h>
+#include <weather/world/WeatherVolumeComponent.h>
+
+#include <cstddef>
+#include <unordered_map>
+#include <utility>
 
 namespace sky::weather {
     // Entries are removed before their World is destroyed; discovery and mutation are host-thread-only.
@@ -112,8 +117,17 @@ namespace sky::weather {
             return;
         if (world->GetRuntimeId() != identity)
             ResetSession();
-        if (session)
-            lastError = session->Advance(static_cast<double>(time), running);
+        if (session) {
+            std::vector<WeatherVolume> collected;
+            std::vector<WeatherError>  volumeErrors;
+            WeatherVolumeRegistry::Get()->CollectVolumes(identity, collected, &volumeErrors);
+            WeatherStatus volumeStatus = session->SetVolumes(std::move(collected), false);
+            lastError                  = session->Advance(static_cast<double>(time), running);
+            if (!lastError && volumeStatus)
+                lastError = std::move(volumeStatus);
+            else if (!lastError && !volumeErrors.empty())
+                lastError = std::move(volumeErrors.front());
+        }
     }
 
     const WeatherStatus &WeatherSystem::GetLastError() const

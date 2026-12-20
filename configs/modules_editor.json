@@ -131,6 +131,7 @@
         "SoftBody.Editor",
         "Particle.Editor",
         "Weather.Render",
+        "Weather.Editor",
         "SkyUsd.Editor"
       ]
     },
@@ -241,6 +242,21 @@
       "dependencies": [
         "Weather.Metadata",
         "Aurora.Render"
+      ]
+    },
+    {
+      "name": "Weather.Builder",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata"
+      ]
+    },
+    {
+      "name": "Weather.Editor",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Weather.World"
       ]
     },
     {
