@@ -4,36 +4,55 @@
 
 #include <core/async/Semaphore.h>
 
-#include <climits>
-#include <semaphore>
-#include <stdexcept>
+#include <cerrno>
+#include <semaphore.h>
 
 namespace sky {
 
-    using NativeSemaphore = std::counting_semaphore<INT_MAX>;
-
     Semaphore::Semaphore(int initial)
     {
-        if (initial < 0) {
-            throw std::invalid_argument("Semaphore count must be nonnegative");
+        // Use POSIX sem_t instead of libstdc++ std::counting_semaphore (GCC PR 104928 futex lost wakeup).
+        auto              *sem   = new sem_t{};
+        const unsigned int count = initial > 0 ? static_cast<unsigned int>(initial) : 0u;
+        if (sem_init(sem, 0, count) != 0) {
+            delete sem;
+            handle = nullptr;
+            return;
         }
-        handle = new NativeSemaphore(initial);
+        handle = sem;
     }
 
     Semaphore::~Semaphore()
     {
-        delete static_cast<NativeSemaphore *>(handle);
+        if (handle != nullptr) {
+            auto *sem = static_cast<sem_t *>(handle);
+            sem_destroy(sem);
+            delete sem;
+            handle = nullptr;
+        }
     }
 
     void Semaphore::Wait()
     {
-        static_cast<NativeSemaphore *>(handle)->acquire();
+        if (handle == nullptr) {
+            return;
+        }
+        auto *sem = static_cast<sem_t *>(handle);
+        while (sem_wait(sem) == -1 && errno == EINTR) {
+        }
     }
 
     void Semaphore::Signal(int32_t count)
     {
-        if (count > 0) {
-            static_cast<NativeSemaphore *>(handle)->release(count);
+        if (handle == nullptr || count <= 0) {
+            return;
+        }
+        auto *sem = static_cast<sem_t *>(handle);
+        for (int32_t i = 0; i < count; ++i) {
+            if (sem_post(sem) != 0) {
+                break;
+            }
         }
     }
+
 } // namespace sky
