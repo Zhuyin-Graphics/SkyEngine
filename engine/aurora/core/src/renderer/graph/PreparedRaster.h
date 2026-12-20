@@ -86,5 +86,6 @@ namespace sky::aurora {
                                                                        const PreparedRasterIndex &,
                                                                        Name                 tag,
                                                                        Rect2D               scissor,
-                                                                       const ShaderVariant &pipelineValues = {});
+                                                                       const ShaderVariant &pipelineValues = {},
+                                                                       std::span<const std::shared_ptr<const RenderInstanceData>> instances = {});
 } // namespace sky::aurora

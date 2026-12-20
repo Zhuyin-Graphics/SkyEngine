@@ -240,6 +240,18 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::castShadow>("castShadow")
             .Member<&StaticMeshComponentData::receiveShadow>("receiveShadow");
+        context->Register<InstancedStaticMeshComponentData>("InstancedStaticMeshComponentData")
+            .Member<&InstancedStaticMeshComponentData::mesh>("mesh")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
+            .Member<&InstancedStaticMeshComponentData::material>("material")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
+            .Member<&InstancedStaticMeshComponentData::transforms>("transforms")
+            .Member<&InstancedStaticMeshComponentData::castShadow>("castShadow")
+            .Member<&InstancedStaticMeshComponentData::receiveShadow>("receiveShadow")
+            .Member<&InstancedStaticMeshComponentData::minDrawDistance>("minDrawDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.f))
+            .Member<&InstancedStaticMeshComponentData::maxDrawDistance>("maxDrawDistance")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.f));
         context->Register<LodGroupComponentData>("LodGroupComponentData")
             .Member<&LodGroupComponentData::lodGroup>("lodGroup")
             .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::LodGroup>::ASSET_TYPE))
@@ -324,6 +336,21 @@ namespace sky::aurora {
                                                                  }
                                                                  return true;
                                                              });
+        RegisterPersistentComponent<InstancedStaticMeshComponentData>(
+            "InstancedStaticMeshComponent", [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
+                if (!value) {
+                    error = "Instanced Static Mesh persistent data is missing";
+                    return false;
+                }
+                const auto &data = *static_cast<const InstancedStaticMeshComponentData *>(value);
+                if (data.mesh) {
+                    out.push_back({data.mesh, std::string(AssetTraits<Mesh>::ASSET_TYPE)});
+                }
+                if (data.material) {
+                    out.push_back({data.material, std::string(AssetTraits<Material>::ASSET_TYPE)});
+                }
+                return true;
+            });
         RegisterPersistentComponent<CameraComponentData>(
             "CameraComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
                 if (!value) {

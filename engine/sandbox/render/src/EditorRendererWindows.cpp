@@ -598,6 +598,10 @@ namespace sky::editor {
             return fallbackCamera->position;
         return std::nullopt;
     }
+    uint64_t EditorRenderer::LastSceneBridgeEvaluatedActors() const
+    {
+        return sceneBridge ? sceneBridge->LastAppendEvaluatedActorCount() : 0u;
+    }
     std::string EditorRenderer::GetScenePreparationStatus() const
     {
         if (!sceneWorldBound || !sceneBridge)

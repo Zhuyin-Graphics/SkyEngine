@@ -8,8 +8,10 @@
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <core/math/Matrix4.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -19,6 +21,17 @@ namespace sky::aurora {
         Uuid material;
         bool castShadow    = false;
         bool receiveShadow = false;
+    };
+
+    struct InstancedStaticMeshComponentData {
+        Uuid                 mesh;
+        // Empty uses the mesh material table; an override affects slot zero only.
+        Uuid                 material;
+        std::vector<Matrix4> transforms;
+        bool                 castShadow      = false;
+        bool                 receiveShadow   = false;
+        float                minDrawDistance = 0.f;
+        float                maxDrawDistance = 0.f;
     };
 
     enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation, FollowActorPose, END };

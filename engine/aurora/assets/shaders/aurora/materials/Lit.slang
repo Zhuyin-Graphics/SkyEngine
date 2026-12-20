@@ -13,6 +13,9 @@
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>
 #endif
+#if INSTANCED
+#include <aurora/materials/Instancing.slangh>
+#endif
 
 struct SceneVarying
 {
@@ -24,20 +27,27 @@ struct SceneVarying
 };
 #if SKINNED
 SceneVarying VSMain(float3 position : POSITION, float3 normal : NORMAL, uint4 joints : JOINTS, float4 weights : WEIGHTS)
+#elif INSTANCED
+SceneVarying VSMain(float3 position : POSITION, uint instanceId : SV_InstanceID)
 #else
 SceneVarying VSMain(float3 position : POSITION)
 #endif
 {
     SceneVarying result;
+#if INSTANCED
+    float4x4 drawWorld = mul(gSceneBatch.world, InstanceMatrix(instanceId));
+#else
+    float4x4 drawWorld = gSceneBatch.world;
+#endif
 #if SKINNED
     position = SkinPosition(position, joints, weights);
     float3 localNormal = SkinNormal(normal, joints, weights);
-    float3x3 linearWorld = (float3x3)gSceneBatch.world;
+    float3x3 linearWorld = (float3x3)drawWorld;
     float3x3 cofactor = float3x3(cross(linearWorld[1], linearWorld[2]), cross(linearWorld[2], linearWorld[0]), cross(linearWorld[0], linearWorld[1]));
     float3 cofactorNormal = mul(cofactor, localNormal) * (determinant(linearWorld) < 0 ? -1 : 1);
     result.worldNormal = SkinSafeDirection(cofactorNormal, localNormal);
 #endif
-    float4 world = mul(gSceneBatch.world, float4(position, 1));
+    float4 world = mul(drawWorld, float4(position, 1));
     result.position = mul(gOpaquePass.viewProjection, world);
     result.worldPosition = world.xyz;
     return result;
