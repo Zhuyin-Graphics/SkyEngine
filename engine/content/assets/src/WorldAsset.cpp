@@ -1,6 +1,7 @@
 #include <content/assets/WorldAsset.h>
 
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetRef.h>
 
 #include <core/math/Matrix4.h>
 #include <core/math/Quaternion.h>
@@ -8,6 +9,7 @@
 #include <core/math/Vector3.h>
 #include <core/math/Vector4.h>
 #include <framework/serialization/ArrayVisitor.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/TransformComponent.h>
@@ -206,7 +208,7 @@ namespace sky {
             }
         };
 
-        enum class Kind : uint8_t { INVALID, SCALAR, STRING, UUID, NAME, MATH, ENUM, OBJECT, SEQUENCE, ANY };
+        enum class Kind : uint8_t { INVALID, SCALAR, STRING, UUID, NAME, MATH, ENUM, OBJECT, SEQUENCE, ANY, ASSET_REF };
 
         uint32_t MathCount(const Uuid &id)
         {
@@ -226,6 +228,8 @@ namespace sky {
             if (!type || !type->staticInfo || type->staticInfo->isPointer || type->staticInfo->isAssociativeContainer)
                 return Kind::INVALID;
             const auto &id = type->registeredId;
+            if (GetAssetRefInfo(type) && static_cast<bool>(id))
+                return Kind::ASSET_REF;
             if (id && id == TypeInfo<std::string>::RegisteredId())
                 return Kind::STRING;
             if (id && id == TypeInfo<Uuid>::RegisteredId())
@@ -238,7 +242,7 @@ namespace sky {
                 return Kind::MATH;
             if (type->staticInfo->isArithmetic && id)
                 return Kind::SCALAR;
-            if (type->containerInfo && type->containerInfo->sequenceView && type->containerInfo->GetValueTypeId())
+            if (type->containerInfo && type->containerInfo->sequenceView && ResolveContainerValueTypeInfo(type->containerInfo) != nullptr)
                 return Kind::SEQUENCE;
             const auto *node = id ? GetTypeNode(id) : nullptr;
             if (node && type->staticInfo->isEnum)
@@ -452,6 +456,18 @@ namespace sky {
                     *static_cast<Uuid *>(object) = uuid;
                 break;
             }
+            case Kind::ASSET_REF: {
+                Uuid uuid;
+                if (!value.Id(uuid))
+                    return false;
+                if (object) {
+                    const auto *refInfo = GetAssetRefInfo(type);
+                    if (!refInfo || !refInfo->writeUuid)
+                        return Fail(reader.error, "World AssetRef type has no UUID writer");
+                    refInfo->writeUuid(object, uuid);
+                }
+                break;
+            }
             case Kind::STRING:
             case Kind::NAME: {
                 std::string_view text;
@@ -499,7 +515,7 @@ namespace sky {
                 uint32_t count = 0;
                 if (!value.Count(count, WorldAssetData::MAX_ELEMENTS, VALUE_HEADER))
                     return false;
-                const auto     *elementType = FindType(type->containerInfo->GetValueTypeId());
+                const auto     *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
                 SequenceVisitor visitor(type->containerInfo, object);
                 if (object) {
                     visitor.Clear();
@@ -580,6 +596,10 @@ namespace sky {
                 if (!writer.Id(*static_cast<const Uuid *>(object)))
                     return false;
                 break;
+            case Kind::ASSET_REF:
+                if (const auto *refInfo = GetAssetRefInfo(type); !refInfo || !refInfo->readUuid || !writer.Id(refInfo->readUuid(object)))
+                    return false;
+                break;
             case Kind::STRING:
                 if (!writer.Text(*static_cast<const std::string *>(object)))
                     return false;
@@ -621,7 +641,7 @@ namespace sky {
                 const auto      count = visitor.Count();
                 if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
                     return Fail(writer.error, "World sequence is too large");
-                const auto *elementType = FindType(type->containerInfo->GetValueTypeId());
+                const auto *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
                 for (size_t i = 0; i < count; ++i)
                     if (!CaptureValue(writer, elementType, visitor.GetByIndex(i), budget, depth + 1))
                         return false;
@@ -676,6 +696,16 @@ namespace sky {
                     return false;
                 break;
             }
+            case Kind::ASSET_REF: {
+                Uuid uuid;
+                if (json.IsObject() && json.HasMember("$asset") && json.MemberCount() == 1) {
+                    if (!ParseUuid(json["$asset"], uuid, writer.error) || !writer.Id(uuid))
+                        return false;
+                } else if (!ParseUuid(json, uuid, writer.error) || !writer.Id(uuid)) {
+                    return false;
+                }
+                break;
+            }
             case Kind::STRING:
             case Kind::NAME:
                 if (!json.IsString() || (kind == Kind::NAME && std::memchr(json.GetString(), 0, json.GetStringLength())) ||
@@ -703,7 +733,7 @@ namespace sky {
                 if (!json.IsArray() || json.Size() > WorldAssetData::MAX_ELEMENTS || !writer.Integer(json.Size(), 4))
                     return Fail(writer.error, "Invalid World sequence");
                 for (const auto &element : json.GetArray())
-                    if (!JsonValue(writer, FindType(type->containerInfo->GetValueTypeId()), element, budget, depth + 1))
+                    if (!JsonValue(writer, ResolveContainerValueTypeInfo(type->containerInfo), element, budget, depth + 1))
                         return false;
                 break;
             case Kind::ANY: {

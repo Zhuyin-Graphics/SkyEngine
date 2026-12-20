@@ -353,14 +353,14 @@ namespace sky::softbody {
 
     bool SoftBodyComponent::SetRig(const Uuid &rig)
     {
-        if (data.rig == rig && resources && resources->productSerial == AssetManager::Get()->GetProductChangeSerial())
+        if (data.rig.GetId() == rig && resources && resources->productSerial == AssetManager::Get()->GetProductChangeSerial())
             return true;
         if (!rig && state) {
             status = state->Disable();
             if (!status)
                 return false;
         }
-        data.rig = rig;
+        data.rig = TaggedAssetRef<"SoftBody">(rig);
         CancelPreparation();
         status = {};
         if (!rig) {
@@ -370,20 +370,15 @@ namespace sky::softbody {
         resources->Start(rig);
         return resources->result != ComponentPreparation::Failed;
     }
-    void SoftBodyComponent::CollectAssetReferences(std::vector<ComponentAssetReference> &out) const
-    {
-        if (data.rig)
-            out.push_back({data.rig, std::string(SOFT_BODY_ASSET_TYPE)});
-    }
     ComponentPreparation SoftBodyComponent::PrepareForWorld(World &, std::string &error)
     {
         if (!data.rig) {
             error.clear();
             return ComponentPreparation::Ready;
         }
-        if (!resources || resources->requested != data.rig) {
+        if (!resources || resources->requested != data.rig.GetId()) {
             resources = std::make_unique<Resources>();
-            resources->Start(data.rig);
+            resources->Start(data.rig.GetId());
         }
         return PollWorldPreparation(error);
     }
@@ -458,11 +453,11 @@ namespace sky::softbody {
     {
         if (!state || !state->Live())
             return;
-        if (!resources || resources->requested != data.rig || resources->productSerial != AssetManager::Get()->GetProductChangeSerial()) {
+        if (!resources || resources->requested != data.rig.GetId() || resources->productSerial != AssetManager::Get()->GetProductChangeSerial()) {
             if (!data.rig)
                 return;
             resources = std::make_unique<Resources>();
-            resources->Start(data.rig);
+            resources->Start(data.rig.GetId());
         }
         if (resources->Poll() != ComponentPreparation::Ready) {
             if (resources->result == ComponentPreparation::Failed)
@@ -525,7 +520,7 @@ namespace sky::softbody {
         if (!ValidatePersistentData(candidate, error))
             return false;
         const auto &next = *static_cast<const SoftBodyComponentData *>(candidate);
-        if (!SetRig(next.rig)) {
+        if (!SetRig(next.rig.GetId())) {
             error = status.message;
             return false;
         }

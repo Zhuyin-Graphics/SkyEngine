@@ -830,11 +830,6 @@ namespace sky {
             return Property(CommonPropertyKey::REPLICATED, Any(value));
         }
 
-        MemberFactory &AssetType(std::string_view assetType)
-        {
-            return Property(CommonPropertyKey::ASSET_TYPE, Any(std::string(assetType)));
-        }
-
         template <typename V>
         MemberFactory &PersistenceDefault(V &&value)
         {

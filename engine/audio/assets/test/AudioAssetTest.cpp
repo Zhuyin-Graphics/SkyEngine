@@ -214,3 +214,15 @@ TEST(AudioAssetTest, SourceFormatValidation)
     EXPECT_FALSE(audio::IsSupportedSourceFormat("clip.aiff"));
     EXPECT_FALSE(audio::IsSupportedSourceFormat("noext"));
 }
+
+TEST(AudioAssetTest, TaggedAudioClipRefMatchesConcreteAssetRef)
+{
+    static_assert(AssetTraits<AssetTag<"AudioClip">>::ASSET_TYPE == AssetTraits<AudioClip>::ASSET_TYPE);
+    EXPECT_EQ(TypeInfo<TaggedAssetRef<"AudioClip">>::RegisteredId(), TypeInfo<AssetRef<AudioClip>>::RegisteredId());
+    const Uuid                  id = Uuid::Create();
+    TaggedAssetRef<"AudioClip"> tagged(id);
+    AssetRef<AudioClip>         concrete = tagged;
+    EXPECT_EQ(concrete.GetId(), id);
+    TaggedAssetRef<"AudioClip"> back = concrete;
+    EXPECT_EQ(back.GetId(), id);
+}

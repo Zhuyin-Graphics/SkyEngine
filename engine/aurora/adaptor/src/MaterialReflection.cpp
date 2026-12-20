@@ -660,26 +660,43 @@ namespace sky::aurora {
         std::visit(
             [&](const auto &value) {
                 using T = std::decay_t<decltype(value)>;
-                serialize::TypeMemberNode member{TypeInfoObj<T>::Get()->RtInfo(), false, false};
-                member.setterFn = [](void *object, const void *value) {
-                    auto       &property = *static_cast<MaterialPropertyData *>(object);
-                    const auto &typed    = *static_cast<const T *>(value);
-                    if constexpr (std::is_same_v<T, Sampler::Descriptor>)
-                        if (!IsValidMaterialSampler(typed))
+                if constexpr (std::is_same_v<T, Uuid>) {
+                    using TexRef = TaggedAssetRef<"AuroraTexture">;
+                    serialize::TypeMemberNode member{TypeInfoObj<TexRef>::Get()->RtInfo(), false, false};
+                    member.setterFn = [](void *object, const void *value) {
+                        auto                 &property  = *static_cast<MaterialPropertyData *>(object);
+                        const auto           &typed     = *static_cast<const TexRef *>(value);
+                        MaterialPropertyValue candidate = typed.GetId();
+                        if (!MaterialPropertyValueMatches(property.type, candidate))
                             return false;
-                    MaterialPropertyValue candidate = typed;
-                    if (!MaterialPropertyValueMatches(property.type, candidate))
-                        return false;
-                    property.value = std::move(candidate);
-                    return true;
-                };
-                member.getterConstFn = [](const void *object) {
-                    const auto *value = std::get_if<T>(&static_cast<const MaterialPropertyData *>(object)->value);
-                    return value ? Any(*value) : Any{};
-                };
-                if constexpr (std::is_same_v<T, Uuid>)
-                    member.properties.emplace(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AuroraTexture")));
-                node->members.emplace(property.name, std::move(member));
+                        property.value = std::move(candidate);
+                        return true;
+                    };
+                    member.getterConstFn = [](const void *object) {
+                        const auto *value = std::get_if<Uuid>(&static_cast<const MaterialPropertyData *>(object)->value);
+                        return value ? Any(TexRef(*value)) : Any{};
+                    };
+                    node->members.emplace(property.name, std::move(member));
+                } else {
+                    serialize::TypeMemberNode member{TypeInfoObj<T>::Get()->RtInfo(), false, false};
+                    member.setterFn = [](void *object, const void *value) {
+                        auto       &property = *static_cast<MaterialPropertyData *>(object);
+                        const auto &typed    = *static_cast<const T *>(value);
+                        if constexpr (std::is_same_v<T, Sampler::Descriptor>)
+                            if (!IsValidMaterialSampler(typed))
+                                return false;
+                        MaterialPropertyValue candidate = typed;
+                        if (!MaterialPropertyValueMatches(property.type, candidate))
+                            return false;
+                        property.value = std::move(candidate);
+                        return true;
+                    };
+                    member.getterConstFn = [](const void *object) {
+                        const auto *value = std::get_if<T>(&static_cast<const MaterialPropertyData *>(object)->value);
+                        return value ? Any(*value) : Any{};
+                    };
+                    node->members.emplace(property.name, std::move(member));
+                }
             },
             property.value);
         return node;

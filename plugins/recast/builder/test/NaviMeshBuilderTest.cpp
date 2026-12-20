@@ -136,7 +136,7 @@ namespace {
                     return false;
                 out.clear();
                 if (cfg->navMeshAsset)
-                    out.push_back({cfg->navMeshAsset, std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
+                    out.push_back({cfg->navMeshAsset.GetId(), std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
                 return true;
             };
             WorldSubSystemRegistry::Get().Register(Name(INavigationSystem::NAME.data()), std::move(navReg));
@@ -297,7 +297,7 @@ TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependency
     ASSERT_NE(sceneSource, nullptr);
 
     NavigationSubSystemConfig navCfg;
-    navCfg.navMeshAsset = navUuid; // World already points at the navmesh UUID about to be cooked.
+    navCfg.navMeshAsset = TaggedAssetRef<"NaviMesh">(navUuid); // World already points at the navmesh UUID about to be cooked.
 
     WorldCookInput cookInput;
     cookInput.subSystems.push_back({std::string(INavigationSystem::NAME), true, Any(std::in_place_type<NavigationSubSystemConfig>, navCfg)});

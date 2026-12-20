@@ -5,6 +5,7 @@
 #include <framework/world/WorldSubSystemRegistry.h>
 
 #include <core/logger/Logger.h>
+#include <framework/serialization/ReflectionVisitor.h>
 
 #include <algorithm>
 
@@ -32,6 +33,28 @@ namespace sky {
                    ValidDefault(runtime) && ValidDefault(schema);
         }
     } // namespace
+
+    WorldSubSystemAssetReferenceCollector MakeReflectedWorldSubSystemAssetCollector(const TypeInfoRT *configType)
+    {
+        return [configType](const Any &value, std::vector<AssetProductReference> &out, std::string &error) -> bool {
+            if (configType == nullptr) {
+                if (value) {
+                    error = "Unexpected config payload for configless world subsystem";
+                    return false;
+                }
+                return true;
+            }
+            if (!value || !detail::SameTypeInfo(value.Info(), configType)) {
+                error = "Unexpected world subsystem config type";
+                return false;
+            }
+            if (!CollectReflectedAssetReferences(configType, value.Data(), out)) {
+                error = "World subsystem config asset reference traversal failed";
+                return false;
+            }
+            return true;
+        };
+    }
 
     bool WorldSubSystemRegistry::Register(const Name &name, WorldSubSystemRegistration registration)
     {

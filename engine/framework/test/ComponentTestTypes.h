@@ -4,6 +4,7 @@
 // Created by blues on 2024/5/14.
 //
 
+#include <framework/asset/AssetRef.h>
 #include <filesystem>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationUtil.h>
@@ -99,9 +100,9 @@ public:
 };
 
 struct SingleSourceAssetData {
-    Uuid        mesh;
-    int32_t     count = 0;
-    std::string tag;
+    TaggedAssetRef<"Mesh"> mesh;
+    int32_t                count = 0;
+    std::string            tag;
 };
 
 inline constexpr std::string_view kSingleSourceComponentName = "SingleSourceComponent";
@@ -226,7 +227,6 @@ namespace {
             context->Register<ComponentRemovalGuard>("ComponentRemovalGuard");
             context->Register<SingleSourceAssetData>("SingleSourceAssetData")
                 .Member<&SingleSourceAssetData::mesh>("mesh")
-                .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("Mesh")))
                 .Member<&SingleSourceAssetData::count>("count")
                 .Member<&SingleSourceAssetData::tag>("tag");
             context->Register<SingleSourceComponent>(kSingleSourceComponentName);

@@ -26,6 +26,17 @@ namespace sky {
         using PersistentDataValidator      = bool (*)(const void *, std::string &);
         using PersistentReferenceCollector = bool (*)(const void *, std::vector<ComponentAssetReference> &, std::string &);
 
+        template <typename Data>
+        static bool CollectReflectedPersistentReferences(const void *data, std::vector<ComponentAssetReference> &out, std::string &error)
+        {
+            if (data == nullptr) {
+                error = "Persistent component data is null";
+                return false;
+            }
+            CollectPersistentAssetReferences(TypeInfoObj<Data>::Get()->RtInfo(), data, out);
+            return true;
+        }
+
         struct ComponentRegistration {
             std::vector<Name>       requiredSubSystems;
             PersistentDataValidator validateData = nullptr;

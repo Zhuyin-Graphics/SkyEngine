@@ -89,7 +89,6 @@ namespace sky::weather {
         constexpr auto min        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
         constexpr auto max        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
         constexpr auto step       = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
-        constexpr auto assetType  = static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE);
         constexpr auto persistDef = static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT);
 
         context->Register<WeatherVolumeSettings>("WeatherVolumeSettings")
@@ -128,7 +127,6 @@ namespace sky::weather {
             .Member<&WeatherVolumeSettings::presetAsset>("presetAsset")
             .Property(label, Any(std::string_view("Weather Preset Asset")))
             .Property(tooltip, Any(std::string_view("Optional cooked WeatherPreset asset; overrides inline state when set")))
-            .Property(assetType, Any(std::string_view("WeatherPreset")))
             .Property(order, Any(7))
             .Member<&WeatherVolumeSettings::state>("state")
             .Property(label, Any(std::string_view("Inline Weather State")))
@@ -159,9 +157,7 @@ namespace sky::weather {
                     error = invalid->message;
                     return false;
                 }
-                if (settings.presetAsset)
-                    out.push_back({settings.presetAsset, std::string(AssetTraits<WeatherPresetAsset>::ASSET_TYPE)});
-                return true;
+                return ComponentFactory::CollectReflectedPersistentReferences<WeatherVolumeSettings>(value, out, error);
             },
             validate);
         SKY_ASSERT(schemaRegistered);
@@ -215,12 +211,12 @@ namespace sky::weather {
 
         static const Name presetType(AssetTraits<WeatherPresetAsset>::ASSET_TYPE.data());
         const uint64_t    serial = manager->GetProductChangeSerial();
-        if (cachedPresetId != data.presetAsset) {
+        if (cachedPresetId != data.presetAsset.GetId()) {
             ResetPresetCache();
-            cachedPresetId = data.presetAsset;
+            cachedPresetId = data.presetAsset.GetId();
         } else if (cachedProductSerial != serial) {
             if (cachedPresetAsset) {
-                if (cachedPresetAsset->IsLoaded() && manager->FindAsset(data.presetAsset) == cachedPresetAsset) {
+                if (cachedPresetAsset->IsLoaded() && manager->FindAsset(data.presetAsset.GetId()) == cachedPresetAsset) {
                     cachedProductSerial = serial;
                 } else {
                     cachedPresetAsset.reset();
@@ -235,12 +231,12 @@ namespace sky::weather {
 
         if (!cachedPresetAsset && !pendingPresetRequest && !presetLoadFailed) {
             cachedProductSerial = serial;
-            if (auto existing = manager->FindAsset(data.presetAsset);
+            if (auto existing = manager->FindAsset(data.presetAsset.GetId());
                 existing && existing->GetType() == presetType &&
                 (existing->IsLoaded() || existing->GetStatus() == AssetBase::Status::LOADING)) {
                 cachedPresetAsset = std::move(existing);
             } else {
-                pendingPresetRequest = manager->LoadAssetAsync(data.presetAsset, AssetLoadPolicy::ProductsOnly);
+                pendingPresetRequest = manager->LoadAssetAsync(data.presetAsset.GetId(), AssetLoadPolicy::ProductsOnly);
             }
         }
 

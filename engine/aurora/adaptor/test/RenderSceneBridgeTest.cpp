@@ -1135,17 +1135,18 @@ TEST_F(SceneBridgeTest, SkeletalReferencePoseOwnsTupleAndFailedReloadFreezesIt)
 {
     auto                           *actor     = world->CreateActor();
     auto                           *component = actor->AddComponent<SkeletalMeshComponent>();
-    const SkeletalMeshComponentData config{Uuid::Create(), Uuid::Create(), Uuid::Create()};
+    const SkeletalMeshComponentData config{TaggedAssetRef<"AuroraMesh">(Uuid::Create()), TaggedAssetRef<"AuroraSkin">(Uuid::Create()),
+                                           TaggedAssetRef<"AuroraSkeleton">(Uuid::Create())};
     component->SetConfig(config);
     auto ready                   = std::make_shared<SceneSkeletalResources>();
-    ready->geometry              = std::get<std::shared_ptr<const SceneMeshResources>>(source->ResolveMesh(config.mesh, {}, {API::VULKAN, 7}));
+    ready->geometry              = std::get<std::shared_ptr<const SceneMeshResources>>(source->ResolveMesh(config.mesh.GetId(), {}, {API::VULKAN, 7}));
     auto binding                 = std::make_shared<ResolvedSkinBinding>();
-    binding->key                 = {config.mesh, config.skin, config.skeleton, 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
+    binding->key                 = {config.mesh.GetId(), config.skin.GetId(), config.skeleton.GetId(), 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
     binding->targetBoneCount     = 1;
     binding->slotToBone          = {0};
     binding->inverseBindMatrices = {Matrix4::Identity()};
     ready->binding               = binding;
-    ready->skeleton              = {config.skeleton, binding->key.skeletonGeneration, 1, 123};
+    ready->skeleton              = {config.skeleton.GetId(), binding->key.skeletonGeneration, 1, 123};
     ready->referenceModels       = {Matrix4::Identity()};
     ready->slotBounds            = {{true, {{-1, -1, -1}, {1, 1, 1}}}};
     source->skeletal             = ready;
@@ -1174,7 +1175,7 @@ TEST_F(SceneBridgeTest, SkeletalReferencePoseOwnsTupleAndFailedReloadFreezesIt)
     const auto changed = Sync();
     EXPECT_EQ(Commands<DestroyRenderEntity>(changed).size(), 1u);
     EXPECT_TRUE(Commands<CreateRenderEntity>(changed).empty());
-    EXPECT_EQ(retained->binding.skin, config.skin);
+    EXPECT_EQ(retained->binding.skin, config.skin.GetId());
     std::stringstream stream;
     StreamArchive     storage(stream);
     {
@@ -1214,13 +1215,14 @@ namespace {
     Actor *PrepareContributedSkeleton(World &world, const std::shared_ptr<Source> &source, PoseSource &poses)
     {
         auto                     *actor = world.CreateActor();
-        SkeletalMeshComponentData config{Uuid::Create(), Uuid::Create(), Uuid::Create()};
+        SkeletalMeshComponentData config{TaggedAssetRef<"AuroraMesh">(Uuid::Create()), TaggedAssetRef<"AuroraSkin">(Uuid::Create()),
+                                         TaggedAssetRef<"AuroraSkeleton">(Uuid::Create())};
         config.pose = SkeletalPoseMode::SameActorAnimation;
         actor->AddComponent<SkeletalMeshComponent>()->SetConfig(config);
         const auto ready             = std::make_shared<SceneSkeletalResources>();
-        ready->geometry              = std::get<std::shared_ptr<const SceneMeshResources>>(source->ResolveMesh(config.mesh, {}, {API::VULKAN, 7}));
+        ready->geometry              = std::get<std::shared_ptr<const SceneMeshResources>>(source->ResolveMesh(config.mesh.GetId(), {}, {API::VULKAN, 7}));
         const auto binding           = std::make_shared<ResolvedSkinBinding>();
-        binding->key                 = {config.mesh, config.skin, config.skeleton, 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
+        binding->key                 = {config.mesh.GetId(), config.skin.GetId(), config.skeleton.GetId(), 1, 1, 1, 123, Uuid::Create(), Uuid::Create(), Uuid::Create()};
         binding->targetBoneCount     = 2;
         binding->slotToBone          = {1, 0};
         Matrix4 scaled               = Matrix4::Identity();
@@ -1232,7 +1234,7 @@ namespace {
         rotated[1]                   = {-1.f, 0.f, 0.f, 0.f};
         binding->inverseBindMatrices = {scaled, rotated};
         ready->binding               = binding;
-        ready->skeleton              = {config.skeleton, binding->key.skeletonGeneration, 1, 123};
+        ready->skeleton              = {config.skeleton.GetId(), binding->key.skeletonGeneration, 1, 123};
         ready->referenceModels       = {Matrix4::Identity(), Matrix4::Identity()};
         ready->slotBounds            = {{true, {{-1, -1, -1}, {1, 1, 1}}}, {true, {{-1, -1, -1}, {1, 1, 1}}}};
         source->skeletal             = ready;

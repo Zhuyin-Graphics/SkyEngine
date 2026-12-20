@@ -485,8 +485,8 @@ TEST_F(AnimationMcpFixture, EndToEndSkeletonSkinClipGraphBindingAttachmentAndPre
         ASSERT_NE(mc, nullptr);
         AnimationComponentData mData;
         mData.mode     = AnimationMode::Graph;
-        mData.skeleton = Uuid::CreateFromString(skelUuid);
-        mData.graph    = Uuid::CreateFromString(slotGraphUuid);
+        mData.skeleton = TaggedAssetRef<"AuroraSkeleton">(Uuid::CreateFromString(skelUuid));
+        mData.graph    = TaggedAssetRef<"AnimationGraph">(Uuid::CreateFromString(slotGraphUuid));
         mData.autoplay = true;
         ASSERT_TRUE(mc->SetConfig(mData));
         for (int i = 0; i < 4; ++i) {

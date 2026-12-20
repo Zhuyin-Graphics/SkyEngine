@@ -33,6 +33,7 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/../../../aurora/rhi/test
         LIBS
             Particle.Render.Static
+            Particle.Assets.Static
             Aurora.ShaderCompiler.Static
             3rdParty::googletest
     )

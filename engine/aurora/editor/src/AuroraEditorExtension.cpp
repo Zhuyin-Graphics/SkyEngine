@@ -36,9 +36,9 @@ namespace sky::aurora::editor {
     {
         creationSettings = {};
         if (const auto source = AssetDataBase::Get()->FindAsset("engine", FilePath(scene_assets::LIT)))
-            creationSettings.material = source->uuid;
+            creationSettings.material = TaggedAssetRef<"AuroraMaterial">(source->uuid);
         const auto plane = AssetDataBase::Get()->FindAsset("engine", FilePath(scene_assets::PLANE));
-        if (!plane || !sky::editor::AssetPreviewProviderRegistry::Get()->SetGroundAssets(plane->uuid, creationSettings.material))
+        if (!plane || !sky::editor::AssetPreviewProviderRegistry::Get()->SetGroundAssets(plane->uuid, creationSettings.material.GetId()))
             LOG_W("AuroraEditor", "Preview ground assets are unavailable.");
         auto                       &pages = sky::editor::ProjectEditorSettings::Get()->Pages();
         sky::editor::PreferencePage page{"aurora.creation", "Object Creation / Mesh", &creationSettings,
@@ -72,7 +72,7 @@ namespace sky::aurora::editor {
                          actor.SetName(cube ? "Cube" : "Plane");
                          auto *mesh = actor.AddComponent<StaticMeshComponent>();
                          mesh->SetMeshUuid(source->uuid);
-                         mesh->SetMaterialUuid(creationSettings.material);
+                         mesh->SetMaterialUuid(creationSettings.material.GetId());
                          mesh->SetCastShadow(true);
                          mesh->SetReceiveShadow(true);
                          if (!cube) {

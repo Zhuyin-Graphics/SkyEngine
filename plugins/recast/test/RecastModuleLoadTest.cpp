@@ -155,11 +155,11 @@ TEST(RecastModuleLoadTest, PersistentSchemaCollectsNavMeshAssetReference)
     EXPECT_TRUE(refs.empty());
 
     ai::NavigationSubSystemConfig config;
-    config.navMeshAsset = Uuid::Create();
+    config.navMeshAsset = TaggedAssetRef<"NaviMesh">(Uuid::Create());
     Any value(std::in_place_type<ai::NavigationSubSystemConfig>, config);
     ASSERT_TRUE(schema->collectAssetReferences(value, refs, error)) << error;
     ASSERT_EQ(refs.size(), 1u);
-    EXPECT_EQ(refs[0].uuid, config.navMeshAsset);
+    EXPECT_EQ(refs[0].uuid, config.navMeshAsset.GetId());
     EXPECT_EQ(refs[0].type, "NaviMesh");
 
     manager.UnLoadModules();

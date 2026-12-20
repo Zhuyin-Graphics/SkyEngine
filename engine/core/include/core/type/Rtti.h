@@ -351,6 +351,8 @@ namespace sky {
         virtual bool        InsertKey(void *ptr, const void *key)                                                    = 0;
         virtual bool        Erase(void *ptr, const void *key)                                                        = 0;
         virtual void        ForEachConst(const void *ptr, void (*fn)(const void *key, const void *val, void *user), void *user) const = 0;
+        // Yields mutable mapped values for maps while keeping keys const; no-op for sets.
+        virtual void        ForEachMutableValue(void *ptr, void (*fn)(const void *key, void *val, void *user), void *user) = 0;
     };
 
     template <typename T>
@@ -464,6 +466,18 @@ namespace sky {
                 }
             }
         }
+
+        void ForEachMutableValue(void *ptr, void (*fn)(const void *key, void *val, void *user), void *user) override
+        {
+            if (ptr == nullptr || fn == nullptr) {
+                return;
+            }
+            if constexpr (Traits::IS_MAP) {
+                for (auto &entry : *static_cast<T *>(ptr)) {
+                    fn(std::addressof(entry.first), std::addressof(entry.second), user);
+                }
+            }
+        }
     };
 
     struct TypeInfoRT;
@@ -482,17 +496,26 @@ namespace sky {
         const Uuid &GetKeyTypeId() const;
     };
 
-    using DestructorDelete = void (*)(void *ptr);
-    using Destructor       = void (*)(void *ptr);
-    using ConstructorNew   = void *(*)();
-    using ConstructorPlace = void (*)(void *ptr);
-    using CopyFn           = void (*)(const void *src, void *dst);
-    using MoveFn           = void (*)(void *src, void *dst);
-    using CopyAssignFn     = void (*)(const void *src, void *dst);
-    using MoveAssignFn     = void (*)(void *src, void *dst);
-    using EqualsFn         = bool (*)(const void *lhs, const void *rhs);
-    using ReadEnumFn       = bool (*)(const void *src, int64_t &outSigned, uint64_t &outUnsigned);
-    using WriteEnumFn      = bool (*)(void *dst, int64_t rawSigned);
+    using DestructorDelete    = void (*)(void *ptr);
+    using Destructor          = void (*)(void *ptr);
+    using ConstructorNew      = void *(*)();
+    using ConstructorPlace    = void (*)(void *ptr);
+    using CopyFn              = void (*)(const void *src, void *dst);
+    using MoveFn              = void (*)(void *src, void *dst);
+    using CopyAssignFn        = void (*)(const void *src, void *dst);
+    using MoveAssignFn        = void (*)(void *src, void *dst);
+    using EqualsFn            = bool (*)(const void *lhs, const void *rhs);
+    using ReadEnumFn          = bool (*)(const void *src, int64_t &outSigned, uint64_t &outUnsigned);
+    using WriteEnumFn         = bool (*)(void *dst, int64_t rawSigned);
+    struct TypeExtension {
+        Uuid        kind;
+        const void *data = nullptr;
+    };
+
+    template <typename T, typename Enable = void>
+    struct TypeExtensionTraits {
+        static constexpr bool HAS_EXTENSION = false;
+    };
 
     struct TypeInfoRT {
         std::string_view      name;
@@ -500,6 +523,7 @@ namespace sky {
         Uuid                  underlyingTypeId;
         const StaticTypeInfo *staticInfo    = nullptr;
         ContainerInfo        *containerInfo = nullptr;
+        TypeExtension         extension     = {};
         ConstructorNew        newFunc       = nullptr;
         ConstructorPlace      placeFunc     = nullptr;
         DestructorDelete      deleteFunc    = nullptr;

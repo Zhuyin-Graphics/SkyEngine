@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <core/math/Transform.h>
 #include <core/util/Uuid.h>
 #include <framework/world/Component.h>
@@ -34,9 +35,9 @@ namespace sky::particle {
     }
 
     struct ParticleCueEntry {
-        std::string     signalTag;
-        Uuid            effect;
-        ParticleCueMode mode                 = ParticleCueMode::BurstAtSignal;
+        std::string                      signalTag;
+        TaggedAssetRef<"ParticleEffect"> effect;
+        ParticleCueMode                  mode                 = ParticleCueMode::BurstAtSignal;
         Transform       localOffset;
         float           rateScale            = 1.f;
         float           burstDuration        = 0.5f;

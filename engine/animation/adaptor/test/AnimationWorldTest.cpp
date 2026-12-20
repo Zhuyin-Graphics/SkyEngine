@@ -152,8 +152,8 @@ namespace {
             auto                  *actor     = world->CreateActor();
             auto                  *component = actor->AddComponent<AnimationComponent>();
             AnimationComponentData config;
-            config.skeleton = rigId;
-            config.clip     = useClip ? useClip : clipId;
+            config.skeleton = TaggedAssetRef<"AuroraSkeleton">(rigId);
+            config.clip     = TaggedAssetRef<"AnimationClip">(useClip ? useClip : clipId);
             config.autoplay = autoplay;
             EXPECT_TRUE(component->SetConfig(config));
             return actor;
@@ -232,7 +232,7 @@ namespace {
             auto *component = actor->GetComponent<AnimationComponent>();
             auto  config    = component->GetData();
             config.mode     = AnimationMode::Graph;
-            config.graph    = graphId;
+            config.graph    = TaggedAssetRef<"AnimationGraph">(graphId);
             config.loop     = false;
             AnimationParameterOverride ov;
             ov.parameter  = parameter;
@@ -318,8 +318,8 @@ TEST_F(AnimationWorldTest, ParallelForkJoinMatchesSerialBitExactlyAcrossManyActo
             auto                  *actor = localWorld->CreateActor();
             auto                  *comp  = actor->AddComponent<AnimationComponent>();
             AnimationComponentData cfg;
-            cfg.skeleton = rigId;
-            cfg.clip     = clipId;
+            cfg.skeleton = TaggedAssetRef<"AuroraSkeleton">(rigId);
+            cfg.clip     = TaggedAssetRef<"AnimationClip">(clipId);
             cfg.autoplay = true;
             cfg.playRate = 0.5f + 0.1f * static_cast<float>(i % 5);
             EXPECT_TRUE(comp->SetConfig(cfg));

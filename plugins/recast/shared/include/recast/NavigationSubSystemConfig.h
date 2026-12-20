@@ -4,9 +4,9 @@
 
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <core/math/Vector3.h>
 #include <core/shapes/AABB.h>
-#include <core/util/Uuid.h>
 #include <framework/serialization/SerializationContext.h>
 #include <navigation/NaviMesh.h>
 
@@ -15,7 +15,7 @@
 
 namespace sky::ai {
     struct NavigationSubSystemConfig {
-        Uuid     navMeshAsset;
+        TaggedAssetRef<"NaviMesh"> navMeshAsset;
         bool     streaming              = false;
         float    cellSize               = NaviDefaults::CELL_SIZE;
         float    cellHeight             = NaviDefaults::CELL_HEIGHT;

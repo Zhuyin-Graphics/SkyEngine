@@ -395,10 +395,10 @@ namespace sky {
                     continue;
                 }
                 AudioClip *resolvedClip = nullptr;
-                if (const auto rtIt = runtimeClips.find(cue.clip); rtIt != runtimeClips.end()) {
+                if (const auto rtIt = runtimeClips.find(cue.clip.GetId()); rtIt != runtimeClips.end()) {
                     resolvedClip = rtIt->second.Get();
                 } else {
-                    resolvedClip = bankComp->FindLoadedClip(cue.clip);
+                    resolvedClip = bankComp->FindLoadedClip(cue.clip.GetId());
                 }
                 if (resolvedClip == nullptr) {
                     continue;

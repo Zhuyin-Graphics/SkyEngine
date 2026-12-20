@@ -1,6 +1,7 @@
 #pragma once
 
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
 #include <particle/ParticleOps.h>
 
 #include <cstdint>
@@ -10,43 +11,43 @@
 namespace sky::particle {
 
     struct SpriteRendererConfig {
-        ParticleSpriteAlignment alignment        = ParticleSpriteAlignment::CAMERA_FACING;
-        ParticleBlendMode       blend            = ParticleBlendMode::ALPHA;
-        Uuid                    texture;
-        Vector2                 pivotOffset{0.f, 0.f};
-        Vector3                 facingAxis{0.f, 1.f, 0.f};
-        float                   velocityStretch  = 0.f;
-        float                   stretchMinLength = 0.f;
-        float                   stretchMaxLength = 0.f;
-        float                   emissiveScale    = 1.f;
-        bool                    softParticles    = false;
-        float                   softFadeDistance = 0.5f;
+        ParticleSpriteAlignment         alignment        = ParticleSpriteAlignment::CAMERA_FACING;
+        ParticleBlendMode               blend            = ParticleBlendMode::ALPHA;
+        TaggedAssetRef<"AuroraTexture"> texture;
+        Vector2                         pivotOffset{0.f, 0.f};
+        Vector3                         facingAxis{0.f, 1.f, 0.f};
+        float                           velocityStretch  = 0.f;
+        float                           stretchMinLength = 0.f;
+        float                           stretchMaxLength = 0.f;
+        float                           emissiveScale    = 1.f;
+        bool                            softParticles    = false;
+        float                           softFadeDistance = 0.5f;
     };
 
     struct RibbonRendererConfig {
-        ParticleBlendMode    blend              = ParticleBlendMode::ALPHA;
-        Uuid                 texture;
-        float                width              = 0.1f;
-        uint32_t             tessellation       = 1u;
-        bool                 faceCamera         = true;
-        ParticleRibbonUvMode uvMode             = ParticleRibbonUvMode::STRETCH;
-        float                uvTileLength       = 1.f;
-        float                uvScrollSpeed      = 0.f;
-        float                widthTaper         = 0.85f;
-        float                alphaTaper         = 1.45f;
-        float                minSegmentDistance = 0.005f;
-        float                emissiveScale      = 1.f;
+        ParticleBlendMode               blend              = ParticleBlendMode::ALPHA;
+        TaggedAssetRef<"AuroraTexture"> texture;
+        float                           width              = 0.1f;
+        uint32_t                        tessellation       = 1u;
+        bool                            faceCamera         = true;
+        ParticleRibbonUvMode            uvMode             = ParticleRibbonUvMode::STRETCH;
+        float                           uvTileLength       = 1.f;
+        float                           uvScrollSpeed      = 0.f;
+        float                           widthTaper         = 0.85f;
+        float                           alphaTaper         = 1.45f;
+        float                           minSegmentDistance = 0.005f;
+        float                           emissiveScale      = 1.f;
     };
 
     struct MeshRendererConfig {
-        ParticleMeshPrimitive primitive     = ParticleMeshPrimitive::CUBE;
-        Uuid                  mesh;
-        Uuid                  texture;
-        ParticleBlendMode     blend         = ParticleBlendMode::ALPHA;
-        Vector3               meshScale{1.f, 1.f, 1.f};
-        float                 emissiveScale = 1.f;
-        bool                  velocityAlign = false;
-        bool                  doubleSided   = false;
+        ParticleMeshPrimitive           primitive     = ParticleMeshPrimitive::CUBE;
+        TaggedAssetRef<"AuroraMesh">    mesh;
+        TaggedAssetRef<"AuroraTexture"> texture;
+        ParticleBlendMode               blend         = ParticleBlendMode::ALPHA;
+        Vector3                         meshScale{1.f, 1.f, 1.f};
+        float                           emissiveScale = 1.f;
+        bool                            velocityAlign = false;
+        bool                            doubleSided   = false;
     };
 
     using ParticleRendererPayload = std::variant<SpriteRendererConfig, RibbonRendererConfig, MeshRendererConfig>;

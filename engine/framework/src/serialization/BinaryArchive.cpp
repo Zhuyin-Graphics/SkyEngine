@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <core/logger/Logger.h>
 #include <cstring>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/ArrayVisitor.h>
 #include <framework/serialization/BinaryArchive.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 
@@ -59,89 +61,13 @@ namespace sky {
             default: return false;
             }
         }
-        bool HasCompositeContainer(const ContainerInfo *containerInfo)
-        {
-            return containerInfo != nullptr &&
-                   (containerInfo->sequenceView != nullptr || containerInfo->fixedArrayView != nullptr ||
-                    containerInfo->optionalView != nullptr || containerInfo->associativeView != nullptr);
-        }
-
-        const TypeInfoRT *ResolveTypeInfo(const TypeInfoRT *direct, const Uuid &id)
-        {
-            if (direct != nullptr) {
-                return direct;
-            }
-            const auto *node = static_cast<bool>(id) ? GetTypeNode(id) : nullptr;
-            return node != nullptr ? node->info : nullptr;
-        }
-
-        Any MakeDefaultAny(const TypeInfoRT *info)
-        {
-            if (info == nullptr) {
-                return {};
-            }
-            if (static_cast<bool>(info->registeredId)) {
-                if (Any created = MakeAny(info->registeredId); created) {
-                    return created;
-                }
-            }
-            if (info->newFunc != nullptr && info->deleteFunc != nullptr) {
-                void *raw = info->newFunc();
-                if (raw == nullptr) {
-                    return {};
-                }
-                Any res = Any::Create(info, raw);
-                info->deleteFunc(raw);
-                return res;
-            }
-            return {};
-        }
-
-        bool CanMoveOrCopyAssign(const TypeInfoRT *info)
-        {
-            return info != nullptr &&
-                   (info->moveAssign != nullptr || info->copyAssign != nullptr || info->move != nullptr || info->copy != nullptr ||
-                    (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0));
-        }
-
-        bool MoveOrCopyAssign(const TypeInfoRT *info, void *src, void *dst)
-        {
-            if (info == nullptr || src == nullptr || dst == nullptr) {
-                return false;
-            }
-            if (info->moveAssign != nullptr) {
-                info->moveAssign(src, dst);
-                return true;
-            }
-            if (info->copyAssign != nullptr) {
-                info->copyAssign(src, dst);
-                return true;
-            }
-            if (info->move != nullptr) {
-                if (info->destructor != nullptr) {
-                    info->destructor(dst);
-                }
-                info->move(src, dst);
-                return true;
-            }
-            if (info->copy != nullptr) {
-                if (info->destructor != nullptr) {
-                    info->destructor(dst);
-                }
-                info->copy(src, dst);
-                return true;
-            }
-            if (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0) {
-                std::memcpy(dst, src, info->staticInfo->size);
-                return true;
-            }
-            return false;
-        }
-
         size_t MinSerializedBytes(const TypeInfoRT *info)
         {
             if (info == nullptr || info->staticInfo == nullptr) {
                 return 0;
+            }
+            if (GetAssetRefInfo(info) != nullptr || detail::SameTypeInfo(info, TypeInfo<Uuid>::RtInfo())) {
+                return sizeof(Uuid);
             }
             if (info->staticInfo->primitiveKind != PrimitiveKind::NONE && info->staticInfo->primitiveKind != PrimitiveKind::END) {
                 return std::max<size_t>(info->staticInfo->size, 1);
@@ -180,7 +106,7 @@ namespace sky {
             if (!valid) {
                 return;
             }
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr || count > MAX_BINARY_CONTAINER_ELEMENTS) {
                 Invalidate();
                 return;
@@ -209,7 +135,7 @@ namespace sky {
                 Invalidate();
                 return;
             }
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr) {
                 Invalidate();
                 return;
@@ -227,19 +153,19 @@ namespace sky {
             if (hasValue == 0) {
                 containerInfo->optionalView->Reset(storage);
             } else {
-                const auto *elemInfo  = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
-                Any         candidate = MakeDefaultAny(elemInfo);
+                const auto *elemInfo  = ResolveContainerValueTypeInfo(containerInfo);
+                Any         candidate = MakeDefaultReflectedAny(elemInfo);
                 if (!candidate) {
                     Invalidate();
                     return;
                 }
                 LoadObjectByInfo(candidate.Data(), elemInfo, depth + 1);
-                if (!valid || !CanMoveOrCopyAssign(elemInfo)) {
+                if (!valid || !CanAssignReflectedValue(elemInfo)) {
                     Invalidate();
                     return;
                 }
                 void *slot = containerInfo->optionalView->EmplaceDefault(storage);
-                if (slot == nullptr || !MoveOrCopyAssign(elemInfo, candidate.Data(), slot)) {
+                if (slot == nullptr || !AssignReflectedValue(elemInfo, candidate.Data(), slot)) {
                     Invalidate();
                     return;
                 }
@@ -251,8 +177,8 @@ namespace sky {
             if (!valid) {
                 return;
             }
-            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
-            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            const auto *keyInfo = ResolveContainerKeyTypeInfo(containerInfo);
+            const auto *valInfo = view->IsMap() ? ResolveContainerValueTypeInfo(containerInfo) : nullptr;
             if (keyInfo == nullptr || (view->IsMap() && valInfo == nullptr) || count > MAX_BINARY_CONTAINER_ELEMENTS) {
                 Invalidate();
                 return;
@@ -265,7 +191,7 @@ namespace sky {
             }
             view->Clear(storage);
             for (uint32_t i = 0; i < count && valid; ++i) {
-                Any keyVal = MakeDefaultAny(keyInfo);
+                Any keyVal = MakeDefaultReflectedAny(keyInfo);
                 if (!keyVal) {
                     Invalidate();
                     return;
@@ -299,7 +225,7 @@ namespace sky {
             return;
         }
         if (containerInfo->sequenceView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr) {
                 Invalidate();
                 return;
@@ -322,7 +248,7 @@ namespace sky {
                 },
                 &ctx);
         } else if (containerInfo->fixedArrayView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr) {
                 Invalidate();
                 return;
@@ -348,7 +274,7 @@ namespace sky {
             const bool hasValue = containerInfo->optionalView->HasValue(storage);
             SaveValue(static_cast<uint8_t>(hasValue ? 1 : 0));
             if (hasValue) {
-                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
                 if (elemInfo == nullptr) {
                     Invalidate();
                     return;
@@ -357,8 +283,8 @@ namespace sky {
             }
         } else if (containerInfo->associativeView != nullptr) {
             auto       *view    = containerInfo->associativeView;
-            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
-            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            const auto *keyInfo = ResolveContainerKeyTypeInfo(containerInfo);
+            const auto *valInfo = view->IsMap() ? ResolveContainerValueTypeInfo(containerInfo) : nullptr;
             if (keyInfo == nullptr || (view->IsMap() && valInfo == nullptr)) {
                 Invalidate();
                 return;
@@ -414,6 +340,15 @@ namespace sky {
         }
         if (HasCompositeContainer(info->containerInfo)) {
             LoadCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+        if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->writeUuid != nullptr) {
+            Uuid id{};
+            LoadValue(id.word[0]);
+            LoadValue(id.word[1]);
+            if (valid) {
+                refInfo->writeUuid(ptr, id);
+            }
             return;
         }
         if (LoadPrimitive(*this, ptr, info->staticInfo->primitiveKind)) {
@@ -517,6 +452,12 @@ namespace sky {
         }
         if (HasCompositeContainer(info->containerInfo)) {
             SaveCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+        if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->readUuid != nullptr) {
+            const Uuid &id = refInfo->readUuid(ptr);
+            SaveValue(id.word[0]);
+            SaveValue(id.word[1]);
             return;
         }
         if (SavePrimitive(*this, ptr, info->staticInfo->primitiveKind)) {

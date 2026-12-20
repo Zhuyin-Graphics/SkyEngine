@@ -2,7 +2,11 @@
 // MeshAssetData round-trip, material slot resolution and version-guard tests.
 //
 
+#include <aurora/adaptor/assets/ImageAsset.h>
+#include <aurora/adaptor/assets/LodGroupAsset.h>
+#include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
+#include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
 #include <aurora/rhi/VertexSemantic.h>
 
@@ -186,15 +190,15 @@ TEST(MeshAssetTest, PersistentReferenceCollectorsReportTypedResourcesWithoutRunt
     ASSERT_NE(light, nullptr);
     EXPECT_EQ(factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("SkeletalMeshComponent"))), nullptr);
     aurora::StaticMeshComponentData data;
-    data.mesh     = Uuid::CreateWithSeed(35);
-    data.material = Uuid::CreateWithSeed(36);
+    data.mesh     = TaggedAssetRef<"AuroraMesh">(Uuid::CreateWithSeed(35));
+    data.material = TaggedAssetRef<"AuroraMaterial">(Uuid::CreateWithSeed(36));
     std::vector<ComponentAssetReference> references;
     std::string                          error;
     ASSERT_TRUE(mesh(&data, references, error));
     ASSERT_EQ(references.size(), 2u);
-    EXPECT_EQ(references[0].uuid, data.mesh);
+    EXPECT_EQ(references[0].uuid, data.mesh.GetId());
     EXPECT_EQ(references[0].type, "AuroraMesh");
-    EXPECT_EQ(references[1].uuid, data.material);
+    EXPECT_EQ(references[1].uuid, data.material.GetId());
     EXPECT_EQ(references[1].type, "AuroraMaterial");
     references.clear();
     data.material = {};
@@ -267,4 +271,37 @@ TEST(MeshAssetTest, VersionMismatchRejected)
     EXPECT_EQ(out.indexSize, 0u);
     EXPECT_TRUE(out.subMeshes.empty());
     EXPECT_TRUE(out.materials.empty());
+}
+
+TEST(MeshAssetTest, TaggedAssetRefsMatchConcreteAuroraAssetRefs)
+{
+    const auto checkParity = [](auto tagged, auto concrete) {
+        using TaggedRef   = decltype(tagged);
+        using ConcreteRef = decltype(concrete);
+        static_assert(AssetTraits<typename TaggedRef::TargetType>::ASSET_TYPE ==
+                      AssetTraits<typename ConcreteRef::TargetType>::ASSET_TYPE);
+        EXPECT_EQ(TypeInfo<TaggedRef>::RegisteredId(), TypeInfo<ConcreteRef>::RegisteredId());
+        const auto *taggedInfo   = TypeInfo<TaggedRef>::RtInfo();
+        const auto *concreteInfo = TypeInfo<ConcreteRef>::RtInfo();
+        ASSERT_NE(taggedInfo, nullptr);
+        ASSERT_NE(concreteInfo, nullptr);
+        const auto *taggedRefInfo   = GetAssetRefInfo(taggedInfo);
+        const auto *concreteRefInfo = GetAssetRefInfo(concreteInfo);
+        ASSERT_NE(taggedRefInfo, nullptr);
+        ASSERT_NE(concreteRefInfo, nullptr);
+        EXPECT_EQ(taggedRefInfo->assetType, concreteRefInfo->assetType);
+
+        const Uuid  id = Uuid::Create();
+        TaggedRef   t(id);
+        ConcreteRef c = t;
+        TaggedRef   roundTripped = c;
+        EXPECT_EQ(c.GetId(), id);
+        EXPECT_EQ(roundTripped.GetId(), id);
+    };
+
+    checkParity(TaggedAssetRef<"AuroraMesh">{}, AssetRef<aurora::Mesh>{});
+    checkParity(TaggedAssetRef<"AuroraMaterial">{}, AssetRef<aurora::Material>{});
+    checkParity(TaggedAssetRef<"AuroraTexture">{}, AssetRef<aurora::Texture>{});
+    checkParity(TaggedAssetRef<"AuroraSkin">{}, AssetRef<aurora::Skin>{});
+    checkParity(TaggedAssetRef<"AuroraLodGroup">{}, AssetRef<aurora::LodGroup>{});
 }

@@ -59,9 +59,9 @@ namespace sky::aurora::editor {
                 auto *component = Add<SkeletalMeshComponent>(*actor);
                 if (!component)
                     return Invalid("The Aurora skeletal mesh component is unavailable");
-                component->SetConfig({.mesh          = mesh,
-                                      .skin          = binding.skin,
-                                      .skeleton      = binding.skeleton,
+                component->SetConfig({.mesh          = TaggedAssetRef<"AuroraMesh">(mesh),
+                                      .skin          = TaggedAssetRef<"AuroraSkin">(binding.skin),
+                                      .skeleton      = TaggedAssetRef<"AuroraSkeleton">(binding.skeleton),
                                       .pose          = SkeletalPoseMode::ReferencePose,
                                       .castShadow    = true,
                                       .receiveShadow = false});

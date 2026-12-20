@@ -15,39 +15,39 @@ namespace sky::aurora {
         }
         void SetMeshUuid(const Uuid &value)
         {
-            data.mesh = value;
+            data.mesh = TaggedAssetRef<"AuroraMesh">(value);
             OnDataChanged("mesh");
         }
         const Uuid &GetMeshUuid() const
         {
-            return data.mesh;
+            return data.mesh.GetId();
         }
         void SetSkinUuid(const Uuid &value)
         {
-            data.skin = value;
+            data.skin = TaggedAssetRef<"AuroraSkin">(value);
             OnDataChanged("skin");
         }
         const Uuid &GetSkinUuid() const
         {
-            return data.skin;
+            return data.skin.GetId();
         }
         void SetSkeletonUuid(const Uuid &value)
         {
-            data.skeleton = value;
+            data.skeleton = TaggedAssetRef<"AuroraSkeleton">(value);
             OnDataChanged("skeleton");
         }
         const Uuid &GetSkeletonUuid() const
         {
-            return data.skeleton;
+            return data.skeleton.GetId();
         }
         void SetMaterialUuid(const Uuid &value)
         {
-            data.material = value;
+            data.material = TaggedAssetRef<"AuroraMaterial">(value);
             OnDataChanged("material");
         }
         const Uuid &GetMaterialUuid() const
         {
-            return data.material;
+            return data.material.GetId();
         }
         void SetPoseMode(SkeletalPoseMode value)
         {

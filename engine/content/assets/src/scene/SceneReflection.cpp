@@ -9,8 +9,10 @@
 #include <core/name/Name.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/Any.h>
 #include <framework/serialization/ArrayVisitor.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 
@@ -70,23 +72,17 @@ namespace sky::scene {
 
         bool IsLeafType(const TypeInfoRT *info)
         {
-            return info && (IsRegisteredEnumType(info) || MatchesAnyTypeId(LeafScalarTypes{}, info->registeredId));
+            return info && (GetAssetRefInfo(info) != nullptr || IsRegisteredEnumType(info) || MatchesAnyTypeId(LeafScalarTypes{}, info->registeredId));
         }
 
         const TypeInfoRT *ResolveValueTypeInfo(const ContainerInfo *c)
         {
-            if (!c) {
-                return nullptr;
-            }
-            return c->valueTypeInfo ? c->valueTypeInfo : FindRegisteredTypeInfo(c->GetValueTypeId());
+            return ResolveContainerValueTypeInfo(c);
         }
 
         const TypeInfoRT *ResolveKeyTypeInfo(const ContainerInfo *c)
         {
-            if (!c) {
-                return nullptr;
-            }
-            return c->keyTypeInfo ? c->keyTypeInfo : FindRegisteredTypeInfo(c->GetKeyTypeId());
+            return ResolveContainerKeyTypeInfo(c);
         }
 
         bool IsSequenceType(const TypeInfoRT *info)
@@ -301,6 +297,16 @@ namespace sky::scene {
                 return false;
             }
             const auto *info = value.Info();
+            if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->readUuid != nullptr) {
+                const Uuid &v = refInfo->readUuid(value.Data());
+                if (!v) {
+                    out = SceneValue(SceneAssetRef{});
+                    return true;
+                }
+                const std::string formatted = options.formatAssetRef ? options.formatAssetRef(v) : std::string{};
+                out = SceneValue(SceneAssetRef{formatted.empty() ? v.ToString() : formatted});
+                return true;
+            }
             if (const TypeNode *node = GetTypeNode(info->registeredId);
                 (node && !node->enums.empty()) || (info->staticInfo && info->staticInfo->isEnum)) {
                 if (!node || node->enums.empty()) {
@@ -541,6 +547,35 @@ namespace sky::scene {
                     return false;
                 }
                 out = Any(Quaternion(q[0], q[1], q[2], q[3]));
+                return true;
+            }
+            if (const auto *refInfo = GetAssetRefInfo(targetType); refInfo != nullptr && refInfo->writeUuid != nullptr) {
+                std::string ref;
+                if (const auto *a = std::get_if<SceneAssetRef>(&value.data)) {
+                    ref = a->path;
+                } else if (const auto *s = std::get_if<std::string>(&value.data)) {
+                    ref = *s;
+                } else {
+                    return false;
+                }
+                Uuid resolved{};
+                if (!ref.empty()) {
+                    if (!Uuid::TryParseCanonical(ref, resolved)) {
+                        if (options.resolveAssetRef) {
+                            resolved = options.resolveAssetRef(ref);
+                            if (!resolved) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                out = MakeDefaultReflectedAny(targetType);
+                if (!out) {
+                    return false;
+                }
+                refInfo->writeUuid(out.Data(), resolved);
                 return true;
             }
             if (id == TypeInfo<Uuid>::RegisteredId()) {

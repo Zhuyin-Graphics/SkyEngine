@@ -6,6 +6,7 @@
 
 #include <core/name/Name.h>
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -209,13 +210,6 @@ namespace {
                     propSchema.AddMember("multipleOf", val, alloc);
                 }
             }
-            if (const auto it = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
-                it != member.properties.end()) {
-                std::string assetType;
-                if (TryExtractString(it->second, assetType) && !assetType.empty()) {
-                    AddStringMember(propSchema, "x-assetType", assetType, alloc);
-                }
-            }
             if (const auto it = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::CATEGORY));
                 it != member.properties.end()) {
                 std::string cat;
@@ -246,6 +240,14 @@ namespace {
         }
 
         const auto *staticInfo = info->staticInfo;
+        if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr) {
+            AddStringMember(schema, "type", "string", alloc);
+            AddStringMember(schema, "format", "uuid", alloc);
+            if (!refInfo->assetType.empty()) {
+                AddStringMember(schema, "x-assetType", std::string(refInfo->assetType), alloc);
+            }
+            return schema;
+        }
         if (IsStringLikeType(info)) {
             AddStringMember(schema, "type", "string", alloc);
             if (sky::detail::SameTypeInfo(info, TypeInfo<Uuid>::RtInfo())) {

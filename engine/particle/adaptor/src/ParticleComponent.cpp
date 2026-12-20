@@ -10,7 +10,6 @@ namespace sky::particle {
         const ParticleComponentData defaults;
         context->Register<ParticleComponentData>("ParticleComponentData")
             .Member<&ParticleComponentData::effect>("effect")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("ParticleEffect")))
             .Member<&ParticleComponentData::autoplay>("autoplay")
             .Member<&ParticleComponentData::visible>("visible")
             .Member<&ParticleComponentData::rateScale>("rateScale")

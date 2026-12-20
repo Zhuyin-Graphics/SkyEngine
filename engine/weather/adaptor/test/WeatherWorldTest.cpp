@@ -318,12 +318,12 @@ TEST_F(WeatherWorld, WeatherVolumeComponentPublishesPersistentPresetReferenceCol
     ASSERT_NE(collector, nullptr);
 
     WeatherVolumeSettings settings;
-    settings.presetAsset = Uuid::Create();
+    settings.presetAsset = TaggedAssetRef<"WeatherPreset">(Uuid::Create());
     std::vector<ComponentAssetReference> refs;
     std::string                          error;
     ASSERT_TRUE(collector(&settings, refs, error)) << error;
     ASSERT_EQ(refs.size(), 1u);
-    EXPECT_EQ(refs.front().uuid, settings.presetAsset);
+    EXPECT_EQ(refs.front().uuid, settings.presetAsset.GetId());
     EXPECT_EQ(refs.front().type, "WeatherPreset");
 
     settings.weight = 2.f;

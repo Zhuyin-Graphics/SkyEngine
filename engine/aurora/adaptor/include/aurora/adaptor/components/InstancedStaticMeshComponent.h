@@ -23,22 +23,22 @@ namespace sky::aurora {
 
         void SetMeshUuid(const Uuid &uuid)
         {
-            data.mesh = uuid;
+            data.mesh = TaggedAssetRef<"AuroraMesh">(uuid);
             OnDataChanged("mesh");
         }
         const Uuid &GetMeshUuid() const
         {
-            return data.mesh;
+            return data.mesh.GetId();
         }
 
         void SetMaterialUuid(const Uuid &uuid)
         {
-            data.material = uuid;
+            data.material = TaggedAssetRef<"AuroraMaterial">(uuid);
             OnDataChanged("material");
         }
         const Uuid &GetMaterialUuid() const
         {
-            return data.material;
+            return data.material.GetId();
         }
 
         void SetTransforms(std::vector<Matrix4> transforms)

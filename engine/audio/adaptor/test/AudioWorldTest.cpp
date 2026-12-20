@@ -321,14 +321,14 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     ASSERT_NE(heroCues, nullptr);
     AudioCueEntry stepCue;
     stepCue.signalTag       = "sfx.footstep";
-    stepCue.clip            = testClipId;
+    stepCue.clip            = TaggedAssetRef<"AudioClip">(testClipId);
     stepCue.cooldownSeconds = 0.2f;
     stepCue.maxConcurrent   = 2u;
     stepCue.volume          = 0.8f;
 
     AudioCueEntry fireLoopCue;
     fireLoopCue.signalTag              = "sfx.fire_loop";
-    fireLoopCue.clip                   = testClipId;
+    fireLoopCue.clip                   = TaggedAssetRef<"AudioClip">(testClipId);
     fireLoopCue.loop                   = true;
     fireLoopCue.volume                 = 1.f;
     fireLoopCue.followStateTransform   = true;
@@ -345,7 +345,7 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     swordCues->SetListenParentActor(true);
     AudioCueEntry swingCue;
     swingCue.signalTag = "weapon.swing";
-    swingCue.clip      = testClipId;
+    swingCue.clip      = TaggedAssetRef<"AudioClip">(testClipId);
     swingCue.volume    = 0.9f;
     swordCues->SetCues({swingCue});
 
@@ -422,12 +422,12 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     AudioCueBankData bankData;
     AudioCueEntry    refEntry;
     refEntry.signalTag = "sfx.ref";
-    refEntry.clip      = Uuid::Create();
+    refEntry.clip      = TaggedAssetRef<"AudioClip">(Uuid::Create());
     bankData.cues.push_back(refEntry);
     std::vector<ComponentAssetReference> refs;
     CollectPersistentAssetReferences(TypeInfoObj<AudioCueBankData>::Get()->RtInfo(), &bankData, refs);
     ASSERT_EQ(refs.size(), 1u);
-    EXPECT_EQ(refs[0].uuid, refEntry.clip);
+    EXPECT_EQ(refs[0].uuid, refEntry.clip.GetId());
     EXPECT_EQ(refs[0].type, AssetTraits<AudioClip>::ASSET_TYPE);
 
     host.Drain();

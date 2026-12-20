@@ -4,7 +4,6 @@
 #include <softbody/assets/SoftBodyComponentData.h>
 
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/PropertyCommon.h>
 
 #include <algorithm>
 #include <bit>
@@ -296,8 +295,7 @@ namespace sky::softbody {
     {
         auto *context = SerializationContext::Get();
         context->Register<SoftBodyComponentData>("SoftBodyComponentData")
-            .Member<&SoftBodyComponentData::rig>("rig")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string(SOFT_BODY_ASSET_TYPE)));
+            .Member<&SoftBodyComponentData::rig>("rig");
         const bool registered = ComponentFactory::Get()->RegisterPersistentDataType<SoftBodyComponentData>("SoftBodyComponent");
         SKY_ASSERT(registered);
         AssetManager::Get()->RegisterAssetHandler(SOFT_BODY_ASSET_TYPE, new SoftBodyHandler);

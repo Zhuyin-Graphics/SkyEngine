@@ -138,7 +138,7 @@ TEST_F(RecastSceneTest, CookedSceneRoutesAroundWallAndRejectsDisconnectedIsland)
     ASSERT_GT(asset->Data().tiles.size(), 1u);
 
     NavigationSubSystemConfig config;
-    config.navMeshAsset = meshId;
+    config.navMeshAsset = TaggedAssetRef<"NaviMesh">(meshId);
     config.streaming    = false;
     WorldDesc description;
     description.subSystems.push_back({Name(INavigationSystem::NAME.data()), Any(std::in_place_type<NavigationSubSystemConfig>, config), true});

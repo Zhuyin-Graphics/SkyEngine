@@ -152,7 +152,7 @@ namespace sky::editor {
                 if (!Current(registry, values, isCurrent)) {
                     return conflict();
                 }
-                if (!value || value.Info() != member.info) {
+                if (!value || !sky::detail::SameTypeInfo(value.Info(), member.info)) {
                     return Failure(PreferenceCode::ApplyFailed, page.identity.id, std::string(name),
                                    "Getter returned an incompatible preference value.");
                 }
@@ -170,7 +170,8 @@ namespace sky::editor {
                 return conflict();
             }
             const auto member = found->type->members.find(write.member);
-            if (member == found->type->members.end() || member->second.setterFn == nullptr || member->second.info != write.value.Info()) {
+            if (member == found->type->members.end() || member->second.setterFn == nullptr ||
+                !sky::detail::SameTypeInfo(member->second.info, write.value.Info())) {
                 return WithEffects(Failure(PreferenceCode::Conflict, write.identity.id, write.member, "Preference schema changed."), effects);
             }
             auto      *object   = found->object;

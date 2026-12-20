@@ -5,6 +5,7 @@
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/IAnimationPoseQuery.h>
 #include <animation/assets/AnimationComponentData.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/interface/Interface.h>
 
 namespace sky::animation::editor {
@@ -296,22 +297,17 @@ namespace sky::animation::editor {
                 }
             }
 
-            auto applyUuidFields = [&](const JsonValue &obj, const Uuid &compId, std::initializer_list<const char *> keys,
-                                       const char *prefix) -> McpStatus {
-                for (const char *f : keys) {
-                    if (!obj.HasMember(f)) { continue; }
-                    if (!obj[f].IsString()) {
-                        return McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string(prefix) + "." + f + " must be string UUID");
-                    }
-                    Uuid parsed;
-                    if (!ParseOptionalUuidStrict(obj[f].GetString(), parsed)) {
-                        return McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string("invalid ") + prefix + "." + f + " UUID");
-                    }
-                    if (const auto st = ApplyComponentField(ctx, actorId, compId, f, Any(parsed), executed); !st) {
-                        return st;
-                    }
+            auto applyTypedUuidField = [&](const JsonValue &obj, const Uuid &compId, const char *key, const char *prefix,
+                                           auto makeValue) -> McpStatus {
+                if (!obj.HasMember(key)) { return McpStatus::Success(); }
+                if (!obj[key].IsString()) {
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string(prefix) + "." + key + " must be string UUID");
                 }
-                return McpStatus::Success();
+                Uuid parsed;
+                if (!ParseOptionalUuidStrict(obj[key].GetString(), parsed)) {
+                    return McpStatus::Error(McpErrorCode::INVALID_REQUEST, std::string("invalid ") + prefix + "." + key + " UUID");
+                }
+                return ApplyComponentField(ctx, actorId, compId, key, makeValue(parsed), executed);
             };
 
             // Optional SkeletalMeshComponent binding (ReferencePose / SameActorAnimation / FollowActorPose).
@@ -319,10 +315,16 @@ namespace sky::animation::editor {
                 const auto &sm     = args["skeletalMesh"];
                 const Uuid  compId = MakeComponentTypeId("SkeletalMeshComponent");
                 if (const auto st = EnsureComponentPresent(ctx, actorId, compId, executed); !st) { fail(st); return; }
-                if (const auto st = applyUuidFields(sm, compId, {"mesh", "skin", "skeleton", "material", "poseTargetActor"}, "skeletalMesh"); !st) {
-                    fail(st);
-                    return;
-                }
+                if (const auto st = applyTypedUuidField(sm, compId, "mesh", "skeletalMesh",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AuroraMesh">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(sm, compId, "skin", "skeletalMesh",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AuroraSkin">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(sm, compId, "skeleton", "skeletalMesh",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AuroraSkeleton">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(sm, compId, "material", "skeletalMesh",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AuroraMaterial">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(sm, compId, "poseTargetActor", "skeletalMesh",
+                                                        [](const Uuid &id) { return Any(id); }); !st) { fail(st); return; }
                 if (sm.HasMember("pose") && sm["pose"].IsString()) {
                     const std::string_view p = sm["pose"].GetString();
                     uint8_t                v = 0;
@@ -344,7 +346,12 @@ namespace sky::animation::editor {
                 const auto &an     = args["animation"];
                 const Uuid  compId = MakeComponentTypeId(kAnimationComponentName);
                 if (const auto st = EnsureComponentPresent(ctx, actorId, compId, executed); !st) { fail(st); return; }
-                if (const auto st = applyUuidFields(an, compId, {"skeleton", "clip", "graph"}, "animation"); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(an, compId, "skeleton", "animation",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AuroraSkeleton">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(an, compId, "clip", "animation",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AnimationClip">(id)); }); !st) { fail(st); return; }
+                if (const auto st = applyTypedUuidField(an, compId, "graph", "animation",
+                                                        [](const Uuid &id) { return Any(TaggedAssetRef<"AnimationGraph">(id)); }); !st) { fail(st); return; }
                 if (an.HasMember("mode") && an["mode"].IsString()) {
                     const std::string_view m    = an["mode"].GetString();
                     AnimationMode          mode = AnimationMode::Clip;

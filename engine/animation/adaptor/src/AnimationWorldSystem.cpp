@@ -67,9 +67,9 @@ namespace sky::animation {
         const auto &d = comp.GetData();
         BindingSpec s;
         s.mode       = d.mode;
-        s.skeleton   = d.skeleton;
-        s.clip       = d.clip;
-        s.graph      = d.graph;
+        s.skeleton   = d.skeleton.GetId();
+        s.clip       = d.clip.GetId();
+        s.graph      = d.graph.GetId();
         s.rootPolicy = d.rootPolicy;
         s.lodTier    = d.lodTier;
         s.autoplay   = d.autoplay;

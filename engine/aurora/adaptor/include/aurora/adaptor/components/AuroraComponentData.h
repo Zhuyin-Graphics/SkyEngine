@@ -9,6 +9,7 @@
 #include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <framework/asset/AssetRef.h>
 #include <core/math/Matrix4.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
@@ -17,43 +18,43 @@
 namespace sky::aurora {
 
     struct StaticMeshComponentData {
-        Uuid mesh;
+        TaggedAssetRef<"AuroraMesh">     mesh;
         // Empty uses the mesh material table; an override affects slot zero only.
-        Uuid material;
-        bool castShadow    = false;
-        bool receiveShadow = false;
+        TaggedAssetRef<"AuroraMaterial"> material;
+        bool                             castShadow    = false;
+        bool                             receiveShadow = false;
     };
 
     struct InstancedStaticMeshComponentData {
-        Uuid                 mesh;
+        TaggedAssetRef<"AuroraMesh">     mesh;
         // Empty uses the mesh material table; an override affects slot zero only.
-        Uuid                 material;
-        std::vector<Matrix4> transforms;
-        bool                 castShadow      = false;
-        bool                 receiveShadow   = false;
-        float                minDrawDistance = 0.f;
-        float                maxDrawDistance = 0.f;
+        TaggedAssetRef<"AuroraMaterial"> material;
+        std::vector<Matrix4>             transforms;
+        bool                             castShadow      = false;
+        bool                             receiveShadow   = false;
+        float                            minDrawDistance = 0.f;
+        float                            maxDrawDistance = 0.f;
     };
 
     enum class SkeletalPoseMode : uint8_t { ReferencePose, SameActorAnimation, FollowActorPose, END };
 
     struct SkeletalMeshComponentData {
-        Uuid             mesh;
-        Uuid             skin;
-        Uuid             skeleton;
-        Uuid             material;
-        SkeletalPoseMode pose                                                = SkeletalPoseMode::ReferencePose;
+        TaggedAssetRef<"AuroraMesh">     mesh;
+        TaggedAssetRef<"AuroraSkin">     skin;
+        TaggedAssetRef<"AuroraSkeleton"> skeleton;
+        TaggedAssetRef<"AuroraMaterial"> material;
+        SkeletalPoseMode                 pose                                = SkeletalPoseMode::ReferencePose;
         // Target leader actor UUID when pose == FollowActorPose (empty resolves to parent actor).
-        Uuid             poseTargetActor;
-        bool             castShadow                                          = true;
-        bool             receiveShadow                                       = true;
-        bool             operator==(const SkeletalMeshComponentData &) const = default;
+        Uuid                             poseTargetActor;
+        bool                             castShadow                          = true;
+        bool                             receiveShadow                       = true;
+        bool                             operator==(const SkeletalMeshComponentData &) const = default;
     };
 
     struct LodGroupComponentData {
-        Uuid lodGroup;
-        bool castShadow    = false;
-        bool receiveShadow = false;
+        TaggedAssetRef<"AuroraLodGroup"> lodGroup;
+        bool                             castShadow    = false;
+        bool                             receiveShadow = false;
     };
 
     struct CameraComponentData {
@@ -95,7 +96,9 @@ namespace sky::aurora {
     };
 
     struct EnvironmentData {
-        Uuid               diffuseIrradiance, specularEnvironment, brdfIntegration;
+        TaggedAssetRef<"AuroraTexture"> diffuseIrradiance;
+        TaggedAssetRef<"AuroraTexture"> specularEnvironment;
+        TaggedAssetRef<"AuroraTexture"> brdfIntegration;
         float              intensity = 1, exposure = 0;
         bool               enabled = true, hdr = true;
         RenderExposureMode exposureMode                 = RenderExposureMode::RELATIVE_STOPS;

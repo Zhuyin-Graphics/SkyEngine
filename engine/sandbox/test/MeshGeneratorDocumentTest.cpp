@@ -815,7 +815,7 @@ TEST(ProjectCreationSettings, ProjectApplyIsIsolatedAndCancelPreservesAppliedDef
     session.Begin(&projectPages);
     const auto *page = session.GetPage(0);
     ASSERT_NE(page, nullptr);
-    const auto         asset = Uuid::Create();
+    const auto         asset = TaggedAssetRef<"AuroraMaterial">(Uuid::Create());
     PropertyDescriptor material(page->object, &type->members.at("material"), "material", "");
     session.History().Execute(material.MakeEditCommand(Any(asset)));
     EXPECT_FALSE(project.material);
@@ -824,7 +824,7 @@ TEST(ProjectCreationSettings, ProjectApplyIsIsolatedAndCancelPreservesAppliedDef
     EXPECT_FALSE(user.material);
     EXPECT_TRUE(userFile->bytes.empty());
     EXPECT_FALSE(session.History().CanUndo());
-    session.History().Execute(material.MakeEditCommand(Any(Uuid{})));
+    session.History().Execute(material.MakeEditCommand(Any(TaggedAssetRef<"AuroraMaterial">{})));
     session.End();
     EXPECT_EQ(project.material, asset);
     MeshCreationSettings   reopened;
@@ -838,7 +838,7 @@ TEST(ProjectCreationSettings, ProjectApplyIsIsolatedAndCancelPreservesAppliedDef
 TEST(ProjectCreationSettings, InvalidAssetUuidDoesNotOverwriteLiveValuesOrFile)
 {
     MeshCreationSettings settings;
-    settings.material = Uuid::Create();
+    settings.material = TaggedAssetRef<"AuroraMaterial">(Uuid::Create());
     PreferencePageRegistry pages;
     pages.Add({"aurora.creation", "Mesh", &settings, GetTypeNode(TypeInfo<MeshCreationSettings>::RegisteredId())});
     auto                         file = std::make_shared<CreationSettingsStorage>();
@@ -846,14 +846,14 @@ TEST(ProjectCreationSettings, InvalidAssetUuidDoesNotOverwriteLiveValuesOrFile)
     std::vector<PreferenceValue> values;
     ASSERT_TRUE(CapturePreferenceValues(pages.GetPages(), values).Succeeded());
     ASSERT_TRUE(store.Save(values).Succeeded());
-    const auto uuid   = settings.material.ToString();
+    const auto uuid   = settings.material.GetId().ToString();
     const auto offset = file->bytes.find(uuid);
     ASSERT_NE(offset, std::string::npos);
     file->bytes[offset + 8] = '_';
     const auto malformed    = file->bytes;
     const auto result       = store.Load(pages);
     EXPECT_EQ(result.code, PreferenceCode::InvalidData);
-    EXPECT_EQ(settings.material.ToString(), uuid);
+    EXPECT_EQ(settings.material.GetId().ToString(), uuid);
     EXPECT_EQ(file->bytes, malformed);
 }
 
@@ -881,7 +881,7 @@ TEST_F(MeshDocumentTest, ProjectDefaultsAcceptCatalogMaterialAndRejectOtherAsset
     const auto entry = std::ranges::find(pages.GetPages(), std::string("aurora.creation"), &PreferencePage::id);
     ASSERT_NE(entry, pages.GetPages().end());
     auto &settings    = *static_cast<MeshCreationSettings *>(entry->object);
-    settings.material = products.at("material");
+    settings.material = TaggedAssetRef<"AuroraMaterial">(products.at("material"));
     ASSERT_TRUE(ValidateMeshCreationSettings(settings).Succeeded());
     std::filesystem::create_directories(root / "engine/assets/shapes");
     std::ofstream(root / "engine/assets/shapes/cube.glb") << "fixture";
@@ -898,25 +898,25 @@ TEST_F(MeshDocumentTest, ProjectDefaultsAcceptCatalogMaterialAndRejectOtherAsset
     ASSERT_TRUE(creator->create(actor));
     auto *mesh = actor.GetComponent<sky::aurora::StaticMeshComponent>();
     ASSERT_TRUE(mesh);
-    EXPECT_EQ(mesh->GetMaterialUuid(), settings.material);
-    settings.material = products.at("alternate");
+    EXPECT_EQ(mesh->GetMaterialUuid(), settings.material.GetId());
+    settings.material = TaggedAssetRef<"AuroraMaterial">(products.at("alternate"));
     Actor second;
     ASSERT_TRUE(creator->create(second));
     auto *secondMesh = second.GetComponent<sky::aurora::StaticMeshComponent>();
     ASSERT_TRUE(secondMesh);
     EXPECT_EQ(secondMesh->GetMaterialUuid(), products.at("alternate"));
     EXPECT_EQ(mesh->GetMaterialUuid(), products.at("material"));
-    settings.material           = products.at("material");
+    settings.material           = TaggedAssetRef<"AuroraMaterial">(products.at("material"));
     auto                   file = std::make_shared<CreationSettingsStorage>();
     PreferencesPersistence store(file);
     PreferencesSession     session;
     session.Begin(&pages);
     ASSERT_TRUE(session.ApplyDetailed(&store).Succeeded());
     session.End();
-    settings.material = products.at("mesh");
+    settings.material = TaggedAssetRef<"AuroraMaterial">(products.at("mesh"));
     EXPECT_EQ(ValidateMeshCreationSettings(settings).code, PreferenceCode::ValidationFailed);
     ASSERT_TRUE(store.Load(pages).Succeeded());
-    EXPECT_EQ(settings.material, products.at("material"));
+    EXPECT_EQ(settings.material.GetId(), products.at("material"));
 }
 
 TEST(EngineSceneAssets, LegacyIdentitiesAreRepositoryAssetsWithPathsHintsAndDependencies)

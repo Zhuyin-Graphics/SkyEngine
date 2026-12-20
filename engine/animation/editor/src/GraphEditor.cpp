@@ -118,7 +118,7 @@ namespace sky::animation::editor {
                     auto found = std::ranges::find(next.definition.nodes, selected, &GraphNode::id);
                     if (found != next.definition.nodes.end()) {
                         if (found->kind == GraphNodeKind::Clip) {
-                            found->clip     = clip.clip;
+                            found->clip     = clip.clip.GetId();
                             found->loop     = clip.loop;
                             found->playRate = clip.rate;
                         } else if (found->kind == GraphNodeKind::Blend2) {
@@ -275,7 +275,7 @@ namespace sky::animation::editor {
                     const auto &nodes = document.Source().definition.nodes;
                     const auto  found = std::ranges::find(nodes, selected, &GraphNode::id);
                     if (found != nodes.end() && found->kind == GraphNodeKind::Clip) {
-                        clip = {found->clip, found->loop, found->playRate};
+                        clip = {TaggedAssetRef<"AnimationClip">(found->clip), found->loop, found->playRate};
                         nodeSettings->Bind({&clip, GetTypeNode(TypeInfo<ClipNodeProperties>::RegisteredId())});
                     } else if (found != nodes.end() && found->kind == GraphNodeKind::Blend2) {
                         blend = {found->alpha, found->alphaParameter};

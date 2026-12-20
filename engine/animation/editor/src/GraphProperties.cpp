@@ -1,5 +1,6 @@
 #include "animation/editor/GraphProperties.h"
 
+#include <editor/core/property/PropertyEditor.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 
@@ -25,9 +26,11 @@ namespace sky::animation::editor {
             .Enum(GraphComparison::LessEqual, "LessEqual")
             .Enum(GraphComparison::Greater, "Greater")
             .Enum(GraphComparison::GreaterEqual, "GreaterEqual");
+        constexpr int32_t kPickerKind = static_cast<int32_t>(sky::editor::PropertyEditorKind::Asset);
         context->Register<ParameterProperties>("GraphParameterDefaults")
             .Member<&ParameterProperties::id>("id")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphParameter")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphParameter")))
             .Property(CommonPropertyKey::READONLY, Any(true))
             .Member<&ParameterProperties::name>("name")
             .Member<&ParameterProperties::type>("type")
@@ -35,48 +38,55 @@ namespace sky::animation::editor {
             .Member<&ParameterProperties::floatDefault>("floatDefault");
         context->Register<ConditionProperties>("GraphConditionSettings")
             .Member<&ConditionProperties::parameter>("parameter")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphParameter")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphParameter")))
             .Member<&ConditionProperties::comparison>("comparison")
             .Member<&ConditionProperties::type>("type")
             .Member<&ConditionProperties::booleanValue>("booleanValue")
             .Member<&ConditionProperties::floatValue>("floatValue");
         context->Register<StateProperties>("GraphStateSettings")
             .Member<&StateProperties::id>("id")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphState")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphState")))
             .Property(CommonPropertyKey::READONLY, Any(true))
             .Member<&StateProperties::name>("name")
             .Member<&StateProperties::output>("output")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphNode")));
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphNode")));
         context->Register<TransitionProperties>("GraphTransitionSettings")
             .Member<&TransitionProperties::id>("id")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphTransition")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphTransition")))
             .Property(CommonPropertyKey::READONLY, Any(true))
             .Member<&TransitionProperties::from>("from")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphState")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphState")))
             .Member<&TransitionProperties::to>("to")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphState")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphState")))
             .Member<&TransitionProperties::conditions>("conditions")
             .Member<&TransitionProperties::priority>("priority")
             .Member<&TransitionProperties::duration>("duration")
             .Member<&TransitionProperties::hasExitTime>("hasExitTime")
             .Member<&TransitionProperties::timeSourceNode>("timeSourceNode")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphNode")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphNode")))
             .Member<&TransitionProperties::exitTime>("exitTime")
             .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
             .Property(CommonPropertyKey::RANGE_MAX, Any(1.f));
         context->Register<GraphProperties>("GraphSettings")
             .Member<&GraphProperties::skeleton>("skeleton")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraSkeleton")))
             .Member<&GraphProperties::output>("output")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphNode")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphNode")))
             .Member<&GraphProperties::entryState>("entryState")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphState")))
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphState")))
             .Member<&GraphProperties::parameters>("parameters")
             .Member<&GraphProperties::states>("states")
             .Member<&GraphProperties::transitions>("transitions");
         context->Register<ClipNodeProperties>("GraphClipNodeSettings")
             .Member<&ClipNodeProperties::clip>("clip")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AnimationClip")))
             .Member<&ClipNodeProperties::loop>("loop")
             .Member<&ClipNodeProperties::rate>("rate");
         context->Register<BlendNodeProperties>("GraphBlendNodeSettings")
@@ -84,7 +94,8 @@ namespace sky::animation::editor {
             .Property(CommonPropertyKey::RANGE_MIN, Any(0.f))
             .Property(CommonPropertyKey::RANGE_MAX, Any(1.f))
             .Member<&BlendNodeProperties::alphaParameter>("alphaParameter")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("GraphParameter")));
+            .Property(CommonPropertyKey::EDITOR_KIND, Any(kPickerKind))
+            .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("GraphParameter")));
     }
     GraphProperties ReadGraphProperties(const GraphDefinition &graph)
     {
@@ -95,7 +106,7 @@ namespace sky::animation::editor {
                 break;
             }
         }
-        GraphProperties result{graph.skeleton, graph.output, primaryEntry};
+        GraphProperties result{TaggedAssetRef<"AuroraSkeleton">(graph.skeleton), graph.output, primaryEntry};
         for (const auto &p : graph.parameters) {
             const bool  bDef = std::holds_alternative<bool>(p.defaultValue) ? std::get<bool>(p.defaultValue) : false;
             const float fDef = std::holds_alternative<float>(p.defaultValue)     ? std::get<float>(p.defaultValue)
@@ -145,7 +156,7 @@ namespace sky::animation::editor {
             prevTransitions.emplace(t.id, t);
         }
 
-        graph.skeleton = properties.skeleton;
+        graph.skeleton = properties.skeleton.GetId();
         graph.output   = properties.output;
         Uuid primaryMachine;
         for (auto &n : graph.nodes) {

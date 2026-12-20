@@ -187,7 +187,7 @@ TEST(LodGroupComponentTest, ProductsOnlyLifecycleAndErrorStates)
     // Deserialization and data edits trigger asset refresh without requiring SetLodGroupUuid().
     auto *deserialized = world->CreateActor()->AddComponent<aurora::LodGroupComponent>();
     ASSERT_NE(deserialized, nullptr);
-    static_cast<aurora::LodGroupComponentData *>(deserialized->GetPersistentData())->lodGroup = lodId;
+    static_cast<aurora::LodGroupComponentData *>(deserialized->GetPersistentData())->lodGroup = TaggedAssetRef<"AuroraLodGroup">(lodId);
     deserialized->OnSerialized();
     ASSERT_NE(deserialized->GetLodGroupAsset(), nullptr);
     deserialized->GetLodGroupAsset()->BlockUntilLoaded();
@@ -195,7 +195,7 @@ TEST(LodGroupComponentTest, ProductsOnlyLifecycleAndErrorStates)
 
     auto *edited = world->CreateActor()->AddComponent<aurora::LodGroupComponent>();
     ASSERT_NE(edited, nullptr);
-    ASSERT_TRUE(edited->EditData([&](aurora::LodGroupComponentData &d) { d.lodGroup = lodId; }, "lodGroup"));
+    ASSERT_TRUE(edited->EditData([&](aurora::LodGroupComponentData &d) { d.lodGroup = TaggedAssetRef<"AuroraLodGroup">(lodId); }, "lodGroup"));
     ASSERT_NE(edited->GetLodGroupAsset(), nullptr);
     edited->GetLodGroupAsset()->BlockUntilLoaded();
     EXPECT_TRUE(edited->IsLodGroupLoaded());

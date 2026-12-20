@@ -2,6 +2,7 @@
 
 #include "ParticleProceduralTexture.h"
 
+#include <framework/asset/AssetRef.h>
 #include <core/logger/Logger.h>
 #include <core/math/Quaternion.h>
 #include <core/math/Vector3.h>
@@ -783,7 +784,7 @@ namespace {
 
         std::vector<std::pair<std::string, Any>> fields;
         if (static_cast<bool>(optionalEffectUuid))
-            fields.emplace_back("effect", Any(optionalEffectUuid));
+            fields.emplace_back("effect", Any(TaggedAssetRef<"ParticleEffect">(optionalEffectUuid)));
         for (const auto &kv : opts.fieldOverrides)
             fields.push_back(kv);
 

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <mcp/McpRegistry.h>
@@ -36,10 +37,12 @@ namespace {
     };
 
     struct McpTestRecord {
-        McpTestMode                mode       = McpTestMode::IDLE;
-        float                      intensity  = 1.0f;
-        std::string                assetRef;
-        McpTestNested              origin;
+        McpTestMode                                   mode      = McpTestMode::IDLE;
+        float                                         intensity = 1.0f;
+        TaggedAssetRef<"Material">                    assetRef;
+        TaggedAssetRef<"AudioClip">                   typedClip;
+        std::vector<TaggedAssetRef<"AuroraMaterial">> typedMaterials;
+        McpTestNested                                 origin;
         std::vector<int32_t>       counts;
         std::array<float, 3>       rgb        = {1.0f, 1.0f, 1.0f};
         std::optional<std::string> note;
@@ -82,7 +85,8 @@ namespace {
                 .Property(CommonPropertyKey::RANGE_MAX, Any(100.0f))
                 .Property(CommonPropertyKey::RANGE_STEP, Any(0.5f))
                 .Member<&McpTestRecord::assetRef>("assetRef")
-                .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("Material")))
+                .Member<&McpTestRecord::typedClip>("typedClip")
+                .Member<&McpTestRecord::typedMaterials>("typedMaterials")
                 .Member<&McpTestRecord::origin>("origin")
                 .Member<&McpTestRecord::counts>("counts")
                 .Member<&McpTestRecord::rgb>("rgb")
@@ -216,9 +220,20 @@ TEST(McpSchemaBuilderTest, GeneratesAccurateSchemaForReflectedStructAndHandlesCy
     EXPECT_DOUBLE_EQ(props["intensity"]["maximum"].GetDouble(), 100.0);
     EXPECT_DOUBLE_EQ(props["intensity"]["multipleOf"].GetDouble(), 0.5);
 
-    // Asset type hint
+    // Asset type metadata derived automatically from typed AssetRef<T> and vector<AssetRef<T>>
     ASSERT_TRUE(props.HasMember("assetRef"));
+    EXPECT_STREQ(props["assetRef"]["type"].GetString(), "string");
+    EXPECT_STREQ(props["assetRef"]["format"].GetString(), "uuid");
     EXPECT_STREQ(props["assetRef"]["x-assetType"].GetString(), "Material");
+    ASSERT_TRUE(props.HasMember("typedClip"));
+    EXPECT_STREQ(props["typedClip"]["type"].GetString(), "string");
+    EXPECT_STREQ(props["typedClip"]["format"].GetString(), "uuid");
+    EXPECT_STREQ(props["typedClip"]["x-assetType"].GetString(), "AudioClip");
+    ASSERT_TRUE(props.HasMember("typedMaterials"));
+    EXPECT_STREQ(props["typedMaterials"]["type"].GetString(), "array");
+    EXPECT_STREQ(props["typedMaterials"]["items"]["type"].GetString(), "string");
+    EXPECT_STREQ(props["typedMaterials"]["items"]["format"].GetString(), "uuid");
+    EXPECT_STREQ(props["typedMaterials"]["items"]["x-assetType"].GetString(), "AuroraMaterial");
 
     // Nested struct + containers
     EXPECT_STREQ(props["origin"]["type"].GetString(), "object");

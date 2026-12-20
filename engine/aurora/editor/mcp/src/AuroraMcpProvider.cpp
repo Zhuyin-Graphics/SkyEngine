@@ -9,6 +9,7 @@
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/cook/procedural/ProceduralMeshRecipe.h>
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/asset/AssetRef.h>
 #include <core/logger/Logger.h>
 #include <core/math/Matrix4.h>
 #include <core/math/Quaternion.h>
@@ -779,7 +780,7 @@ namespace {
                                                   const Uuid                               &actorId,
                                                   const Uuid                               &smTypeId,
                                                   const std::string                        &fieldName,
-                                                  const Uuid                               &assetUuid,
+                                                  const Any                                &value,
                                                   std::vector<sky::editor::UndoCommandPtr> &executed)
     {
         auto *propSource = doc.GetPropertySource();
@@ -814,7 +815,7 @@ namespace {
         if (!propSource->CanEditProperty(actorId, desc)) {
             return McpStatus::Error(McpErrorCode::CONFLICT_STATE, "StaticMeshComponent." + fieldName + " is not editable");
         }
-        return RunAndPush(propSource->MakeEditCommand(actorId, desc, Any(assetUuid)), executed,
+        return RunAndPush(propSource->MakeEditCommand(actorId, desc, value), executed,
                           doc.GetLastError().empty() ? ("failed to set StaticMeshComponent." + fieldName) : doc.GetLastError());
     }
 
@@ -997,12 +998,14 @@ namespace {
                 }
             }
 
-            if (const auto st = ApplyStaticMeshFieldOnSceneDocument(*doc, outActorUuid, smTypeId, "mesh", meshUuid, executed); !st) {
+            if (const auto st = ApplyStaticMeshFieldOnSceneDocument(
+                    *doc, outActorUuid, smTypeId, "mesh", Any(TaggedAssetRef<"AuroraMesh">(meshUuid)), executed);
+                !st) {
                 return fail(st);
             }
             if (static_cast<bool>(opts.materialUuid)) {
-                if (const auto st =
-                        ApplyStaticMeshFieldOnSceneDocument(*doc, outActorUuid, smTypeId, "material", opts.materialUuid, executed);
+                if (const auto st = ApplyStaticMeshFieldOnSceneDocument(
+                        *doc, outActorUuid, smTypeId, "material", Any(TaggedAssetRef<"AuroraMaterial">(opts.materialUuid)), executed);
                     !st) {
                     return fail(st);
                 }
@@ -1053,36 +1056,38 @@ namespace {
             if (comp == nullptr) {
                 return fail(McpStatus::Error(McpErrorCode::INTERNAL_ERROR, "StaticMeshComponent unavailable after attach"));
             }
-            Uuid oldMesh;
+            Any oldMesh(TaggedAssetRef<"AuroraMesh">{});
             if (const auto *pType = comp->GetPersistentDataType(); pType != nullptr && comp->GetPersistentData() != nullptr) {
                 if (const auto *node = GetTypeNode(pType); node != nullptr) {
                     if (const auto it = node->members.find("mesh"); it != node->members.end() && it->second.getterConstFn != nullptr) {
-                        if (Any prev = it->second.getterConstFn(comp->GetPersistentData()); prev.GetAsConst<Uuid>() != nullptr) {
-                            oldMesh = *prev.GetAsConst<Uuid>();
+                        if (Any prev = it->second.getterConstFn(comp->GetPersistentData()); prev) {
+                            oldMesh = std::move(prev);
                         }
                     }
                 }
             }
             if (const auto st = RunAndPush(std::make_unique<DirectSetPersistentFieldCommand>(
-                                               world->GetRuntimeId(), outActorUuid, smTypeId, "mesh", Any(oldMesh), Any(meshUuid)),
+                                               world->GetRuntimeId(), outActorUuid, smTypeId, "mesh", std::move(oldMesh),
+                                               Any(TaggedAssetRef<"AuroraMesh">(meshUuid))),
                                            executed, "failed to set StaticMeshComponent.mesh");
                 !st) {
                 return fail(st);
             }
             if (static_cast<bool>(opts.materialUuid)) {
-                Uuid oldMat;
+                Any oldMat(TaggedAssetRef<"AuroraMaterial">{});
                 if (const auto *pType = comp->GetPersistentDataType(); pType != nullptr && comp->GetPersistentData() != nullptr) {
                     if (const auto *node = GetTypeNode(pType); node != nullptr) {
                         if (const auto it = node->members.find("material");
                             it != node->members.end() && it->second.getterConstFn != nullptr) {
-                            if (Any prev = it->second.getterConstFn(comp->GetPersistentData()); prev.GetAsConst<Uuid>() != nullptr) {
-                                oldMat = *prev.GetAsConst<Uuid>();
+                            if (Any prev = it->second.getterConstFn(comp->GetPersistentData()); prev) {
+                                oldMat = std::move(prev);
                             }
                         }
                     }
                 }
                 if (const auto st = RunAndPush(std::make_unique<DirectSetPersistentFieldCommand>(
-                                                   world->GetRuntimeId(), outActorUuid, smTypeId, "material", Any(oldMat), Any(opts.materialUuid)),
+                                                   world->GetRuntimeId(), outActorUuid, smTypeId, "material", std::move(oldMat),
+                                                   Any(TaggedAssetRef<"AuroraMaterial">(opts.materialUuid))),
                                                executed, "failed to set StaticMeshComponent.material");
                     !st) {
                     return fail(st);

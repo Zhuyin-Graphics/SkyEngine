@@ -1,4 +1,5 @@
 #include <content/editor/WorldDocument.h>
+#include <framework/asset/AssetRef.h>
 #include <content/editor/WorldEditorState.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/extension/ComponentEditorRegistry.h>
@@ -26,9 +27,9 @@ using namespace sky::editor;
 namespace {
 
     struct SingleSourceEditorData {
-        Uuid  asset;
-        float intensity = 1.f;
-        bool  internal  = false;
+        TaggedAssetRef<"TestAsset"> asset;
+        float                       intensity = 1.f;
+        bool                        internal  = false;
     };
 
     inline constexpr std::string_view kSingleSourceEditorComponentName = "SingleSourceEditorComponent";
@@ -124,7 +125,6 @@ namespace {
             auto *context = SerializationContext::Get();
             context->Register<SingleSourceEditorData>("SingleSourceEditorData")
                 .Member<&SingleSourceEditorData::asset>("asset")
-                .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("TestAsset")))
                 .Member<&SingleSourceEditorData::intensity>("intensity")
                 .Member<&SingleSourceEditorData::internal>("internal");
             // Component type itself intentionally registers zero members (single-source Data reflection).

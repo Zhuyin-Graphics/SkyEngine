@@ -21,24 +21,24 @@ namespace sky::aurora {
 
         void SetMeshUuid(const Uuid &uuid)
         {
-            data.mesh = uuid;
+            data.mesh = TaggedAssetRef<"AuroraMesh">(uuid);
             OnDataChanged("mesh");
         }
         const Uuid &GetMeshUuid() const
         {
-            return data.mesh;
+            return data.mesh.GetId();
         }
 
         // Sets the slot 0 override; empty clears it so slot 0 falls back to the
         // mesh asset's materials[0].
         void SetMaterialUuid(const Uuid &uuid)
         {
-            data.material = uuid;
+            data.material = TaggedAssetRef<"AuroraMaterial">(uuid);
             OnDataChanged("material");
         }
         const Uuid &GetMaterialUuid() const
         {
-            return data.material;
+            return data.material.GetId();
         }
 
         void SetCastShadow(bool value)

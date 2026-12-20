@@ -53,7 +53,7 @@ namespace sky::editor::widget_test {
     };
 
     struct AssetObject {
-        Uuid mesh;
+        TaggedAssetRef<"AuroraMesh"> mesh;
     };
 
     class AssetCatalog final : public IEditorAssetCatalog {
@@ -102,6 +102,11 @@ namespace sky::editor::widget_test {
         double y = 2.345678901234567e30;
     };
 
+    struct TypedAssetObject {
+        TaggedAssetRef<"AudioClip">                   clip;
+        std::vector<TaggedAssetRef<"AuroraMaterial">> materials;
+    };
+
     struct NumericVectorObject {
         Vector3      rayleigh{5.8e-6f, 1.35e-5f, 3.31e-5f};
         DoubleVector precise;
@@ -126,7 +131,6 @@ namespace sky::editor::widget_test {
             serialization->Register<ToggleObject>("ReflectedWidgetTestToggle").Member<&ToggleObject::enabled>("enabled");
             serialization->Register<AssetObject>("ReflectedWidgetTestAsset")
                 .Member<&AssetObject::mesh>("mesh")
-                .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMesh")))
                 .Property(CommonPropertyKey::TOOLTIP, Any(std::string("Choose the mesh rendered by this component.")));
             serialization->Register<LayoutObject>("ReflectedWidgetTestLayout")
                 .Member<&LayoutObject::nested>("nested")
@@ -164,6 +168,9 @@ namespace sky::editor::widget_test {
             serialization->Register<NumericVectorObject>("ReflectedWidgetNumericVector")
                 .Member<&NumericVectorObject::rayleigh>("rayleigh")
                 .Member<&NumericVectorObject::precise>("precise");
+            serialization->Register<TypedAssetObject>("ReflectedWidgetTypedAsset")
+                .Member<&TypedAssetObject::clip>("clip")
+                .Member<&TypedAssetObject::materials>("materials");
         });
 
         const TypeNode *ObjectType()
@@ -911,7 +918,7 @@ namespace sky::editor::widget_test {
         const float itemY   = control.bottom + metrics.checkboxPad * 2.5f + metrics.popupItemHeight * .5f;
         view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, x, itemY));
         view.OnPointerEvent(Pointer(ui::UIPointerAction::UP, x, itemY));
-        EXPECT_EQ(object.mesh, catalog.asset);
+        EXPECT_EQ(object.mesh.GetId(), catalog.asset);
         EXPECT_FALSE(view.WantsPointerCapture());
         ASSERT_EQ(services.commands.GetUndoCount(), 1u);
         ASSERT_TRUE(services.commands.Undo());
@@ -966,7 +973,7 @@ namespace sky::editor::widget_test {
         protected:
             void SetUp() override
             {
-                object.mesh = catalog.item.uuid;
+                object.mesh = TaggedAssetRef<"AuroraMesh">(catalog.item.uuid);
                 view.Widgets().Register(PropertyEditorKind::Asset, widget);
                 view.Bind({&object, GetTypeNode(TypeInfo<AssetObject>::RegisteredId())});
                 view.Arrange({0, 0, 800, 600});
@@ -1041,7 +1048,7 @@ namespace sky::editor::widget_test {
         EXPECT_EQ(catalog.finds, 1u);
         EXPECT_NE(text.find(catalog.item.path), std::string::npos);
         EXPECT_NE(text.find("Type: AuroraMesh"), std::string::npos);
-        EXPECT_TRUE(text.ends_with("GUID: " + object.mesh.ToString()));
+        EXPECT_TRUE(text.ends_with("GUID: " + object.mesh.GetId().ToString()));
         EXPECT_EQ(text.find("Expected type:"), std::string::npos);
     }
 
@@ -1053,7 +1060,7 @@ namespace sky::editor::widget_test {
         ASSERT_TRUE(view.BuildTooltip(target.id, text));
         EXPECT_NE(text.find("Missing asset"), std::string::npos);
         EXPECT_NE(text.find("Expected type: AuroraMesh"), std::string::npos);
-        EXPECT_TRUE(text.ends_with("GUID: " + object.mesh.ToString()));
+        EXPECT_TRUE(text.ends_with("GUID: " + object.mesh.GetId().ToString()));
         catalog.present    = true;
         catalog.item.type  = "Texture";
         catalog.item.state = AssetCookState::Failed;
@@ -2275,6 +2282,46 @@ namespace sky::editor::widget_test {
         EXPECT_EQ(view.OnKeyEvent(undo), ui::UIEventResult::HANDLED);
         EXPECT_EQ(object.text, "committed");
         EXPECT_EQ(commits, 0);
+    }
+
+    TEST(ReflectedFormWidgetsTest, TypedAssetRefAndVectorElementsResolveAssetEditorAndUndo)
+    {
+        const Uuid clipA = Uuid::CreateWithSeed(801);
+        const Uuid clipB = Uuid::CreateWithSeed(802);
+        const Uuid matA  = Uuid::CreateWithSeed(803);
+        const Uuid matB  = Uuid::CreateWithSeed(804);
+
+        TypedAssetObject object;
+        object.clip      = TaggedAssetRef<"AudioClip">(clipA);
+        object.materials = {TaggedAssetRef<"AuroraMaterial">(matA)};
+
+        Services          services;
+        ReflectedFormView view(nullptr, "", services.Context());
+        view.Bind({&object, GetTypeNode(TypeInfo<TypedAssetObject>::RegisteredId())});
+
+        auto *clipField = Field(view, "clip");
+        ASSERT_NE(clipField, nullptr);
+        EXPECT_EQ(clipField->control.kind, PropertyEditorKind::Asset);
+        EXPECT_EQ(clipField->control.assetType, "AudioClip");
+
+        auto *materialsField = Field(view, "materials");
+        ASSERT_NE(materialsField, nullptr);
+        ASSERT_EQ(materialsField->children.size(), 1u);
+        auto *matElemField = &materialsField->children[0];
+        EXPECT_EQ(matElemField->control.kind, PropertyEditorKind::Asset);
+        EXPECT_EQ(matElemField->control.assetType, "AuroraMaterial");
+
+        // Direct AssetRef edit + undo.
+        ASSERT_TRUE(view.Form().Edit(*clipField, Any(TaggedAssetRef<"AudioClip">(clipB)), services.commands));
+        EXPECT_EQ(object.clip.GetId(), clipB);
+        ASSERT_TRUE(services.commands.Undo());
+        EXPECT_EQ(object.clip.GetId(), clipA);
+
+        // Sequence element AssetRef edit + undo.
+        ASSERT_TRUE(view.Form().Edit(*matElemField, Any(TaggedAssetRef<"AuroraMaterial">(matB)), services.commands));
+        EXPECT_EQ(object.materials[0].GetId(), matB);
+        ASSERT_TRUE(services.commands.Undo());
+        EXPECT_EQ(object.materials[0].GetId(), matA);
     }
 
 } // namespace sky::editor::widget_test

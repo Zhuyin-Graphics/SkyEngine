@@ -68,9 +68,8 @@ namespace sky::weather::editor {
         constexpr auto order     = static_cast<uint32_t>(CommonPropertyKey::ORDER);
         constexpr auto readOnly  = static_cast<uint32_t>(CommonPropertyKey::READONLY);
         constexpr auto min       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
-        constexpr auto max       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
-        constexpr auto step      = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
-        constexpr auto assetType = static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE);
+        constexpr auto max      = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr auto step     = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
 
         context->Register<WeatherPresetView>("WeatherPresetView")
             .Member<&WeatherPresetView::version>("version")
@@ -111,7 +110,6 @@ namespace sky::weather::editor {
             .Property(order, Any(2))
             .Member<&WeatherPreviewControls::presetAsset>("presetAsset")
             .Property(label, Any(std::string_view("Preview Preset")))
-            .Property(assetType, Any(std::string_view("WeatherPreset")))
             .Property(order, Any(3))
             .Member<&WeatherPreviewControls::transitionSeconds>("transitionSeconds")
             .Property(label, Any(std::string_view("Fade Duration (s)")))

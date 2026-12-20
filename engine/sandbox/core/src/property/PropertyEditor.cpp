@@ -7,6 +7,7 @@
 #include <cmath>
 #include <core/type/TypeInfo.h>
 #include <editor/core/property/PropertyUiMetaRegistry.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <limits>
@@ -124,7 +125,6 @@ namespace sky::editor {
         ReadString(member, CommonPropertyKey::CATEGORY, attrs.category);
         ReadString(member, CommonPropertyKey::EDITOR_HINT, attrs.editorHint);
         ReadString(member, CommonPropertyKey::COLOR_SPACE, attrs.colorSpace);
-        ReadString(member, CommonPropertyKey::ASSET_TYPE, attrs.assetType);
 
         int32_t order = 0;
         if (ReadInt(member, CommonPropertyKey::ORDER, order)) {
@@ -227,15 +227,22 @@ namespace sky::editor {
             }
         }
 
+        const TypeInfoRT   *type    = descriptor.GetType();
+        const AssetRefInfo *refInfo = GetAssetRefInfo(type);
+        if (control.assetType.empty() && refInfo != nullptr) {
+            control.assetType = std::string(refInfo->assetType);
+        }
+
         if (attrs.hasKindOverride) {
             control.kind = attrs.kindOverride;
+        } else if (refInfo != nullptr) {
+            control.kind = PropertyEditorKind::Asset;
         } else if (!attrs.assetType.empty()) {
             control.kind = PropertyEditorKind::Asset;
         } else if (!attrs.colorSpace.empty()) {
             control.kind = PropertyEditorKind::Color;
         } else {
-            const TypeInfoRT *type = descriptor.GetType();
-            const auto        iter = (type != nullptr) ? typeKinds.find(type->registeredId) : typeKinds.end();
+            const auto iter = (type != nullptr) ? typeKinds.find(type->registeredId) : typeKinds.end();
             if (iter != typeKinds.end()) {
                 control.kind = iter->second;
             } else {

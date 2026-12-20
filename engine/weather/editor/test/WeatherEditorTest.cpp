@@ -195,7 +195,7 @@ TEST(WeatherEditorTest, PreviewPanelControlsLiveSessionAndPresetLayerNonDestruct
         next.timeOfDayHours         = 18.f;
         next.paused                 = true;
         next.timeScale              = 5.0;
-        next.presetAsset            = info->uuid;
+        next.presetAsset            = TaggedAssetRef<"WeatherPreset">(info->uuid);
         next.transitionSeconds      = 0.0;
         next.previewLayerEnabled    = true;
         next.previewLayerWeight     = 1.f;

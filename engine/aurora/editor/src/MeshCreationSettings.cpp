@@ -10,7 +10,6 @@ namespace sky::aurora::editor {
         context->Register<MeshCreationSettings>("MeshCreationSettings")
             .Member<&MeshCreationSettings::material>("material")
             .Property(CommonPropertyKey::LABEL, Any(std::string("Default material")))
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMaterial")))
             .Property(CommonPropertyKey::TOOLTIP,
                       Any(std::string("Material asset assigned to newly created meshes. Existing objects are unchanged.")));
     }
@@ -18,7 +17,7 @@ namespace sky::aurora::editor {
     {
         sky::editor::EditorAssetItem item;
         const auto                  *catalog = sky::editor::GetEditorAssetCatalog();
-        if (!settings.material || !catalog || !catalog->Find(settings.material, item))
+        if (!settings.material || !catalog || !catalog->Find(settings.material.GetId(), item))
             return {sky::editor::PreferenceCode::ValidationFailed, "aurora.creation", "material", "The default material asset is missing."};
         if (item.type != "AuroraMaterial")
             return {sky::editor::PreferenceCode::ValidationFailed, "aurora.creation", "material", "Select an Aurora material asset."};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <core/math/Color.h>
 #include <core/math/Transform.h>
 #include <core/math/Vector3.h>
@@ -28,9 +29,9 @@ namespace sky::editor::refldemo {
         std::string        name     = "Sky";
         Color              tint{0.9f, 0.5f, 0.2f, 1.0f};
         Vector3            direction{0.0f, 1.0f, 0.0f};
-        Transform          transform;
-        Uuid               texture;
-        Placement          placement{1.0f, 2.0f};
+        Transform                 transform;
+        TaggedAssetRef<"Texture"> texture;
+        Placement                 placement{1.0f, 2.0f};
         std::vector<float> weights{1.0f, 2.0f, 3.0f};
     };
 

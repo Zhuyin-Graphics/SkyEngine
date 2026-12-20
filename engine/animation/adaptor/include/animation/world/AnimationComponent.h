@@ -64,9 +64,9 @@ namespace sky::animation {
         AnimationMode                                  GetMode() const noexcept { return data.mode; }
         AnimationRootPolicy                            GetRootPolicy() const noexcept { return data.rootPolicy; }
         AnimLodTier                                    GetLodTier() const noexcept { return data.lodTier; }
-        const Uuid                                    &GetSkeletonUuid() const noexcept { return data.skeleton; }
-        const Uuid                                    &GetClipUuid() const noexcept { return data.clip; }
-        const Uuid                                    &GetGraphUuid() const noexcept { return data.graph; }
+        const Uuid                                    &GetSkeletonUuid() const noexcept { return data.skeleton.GetId(); }
+        const Uuid                                    &GetClipUuid() const noexcept { return data.clip.GetId(); }
+        const Uuid                                    &GetGraphUuid() const noexcept { return data.graph.GetId(); }
         bool                                           GetAutoplay() const noexcept { return data.autoplay; }
         bool                                           GetLoop() const noexcept { return data.loop; }
         float                                          GetPlayRate() const noexcept { return data.playRate; }
@@ -74,17 +74,17 @@ namespace sky::animation {
 
         void SetSkeletonUuid(const Uuid &id)
         {
-            data.skeleton = id;
+            data.skeleton = TaggedAssetRef<"AuroraSkeleton">(id);
             NotifyDataChanged("skeleton");
         }
         void SetClipUuid(const Uuid &id)
         {
-            data.clip = id;
+            data.clip = TaggedAssetRef<"AnimationClip">(id);
             NotifyDataChanged("clip");
         }
         void SetGraphUuid(const Uuid &id)
         {
-            data.graph = id;
+            data.graph = TaggedAssetRef<"AnimationGraph">(id);
             NotifyDataChanged("graph");
         }
         bool SetParameters(std::vector<AnimationParameterOverride> params)

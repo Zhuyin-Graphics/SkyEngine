@@ -1112,3 +1112,46 @@ TEST_F(AssetDependencySemanticsTest, StressConcurrentLoadFailRetryReloadAndCance
     const auto finalClosure = manager.LoadAssetClosure(ids[0], AssetLoadPolicy::ProductsOnly);
     EXPECT_TRUE(finalClosure.Succeeded());
 }
+
+TEST_F(AssetDependencySemanticsTest, TypedAssetRefBridgesAssetTraitsAndLoadsThroughManagerAndSlot)
+{
+    static_assert(HasAssetType<SemanticsPayload>);
+    static_assert(AssetRef<SemanticsPayload>::AssetType() == AssetTraits<SemanticsPayload>::ASSET_TYPE);
+    static_assert(!std::is_assignable_v<AssetRef<SemanticsPayload> &, const AssetRef<OtherPayload> &>);
+    static_assert(std::is_constructible_v<AssetRef<SemanticsPayload>, const TaggedAssetRef<"SemanticsAsset"> &>);
+
+    auto *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->RegisterAssetHandler(AssetTraits<SemanticsPayload>::ASSET_TYPE, new ControlledSemanticsHandler());
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+
+    const Uuid                            id = Uuid::Create();
+    const AssetRef<SemanticsPayload>      ref(id);
+    const TaggedAssetRef<"SemanticsAsset"> tagRef(id);
+    EXPECT_EQ(TypeInfo<AssetRef<SemanticsPayload>>::RegisteredId(), TypeInfo<TaggedAssetRef<"SemanticsAsset">>::RegisteredId());
+
+    ASSERT_TRUE(manager->SaveAsset(MakeProduct(*manager, id, 4242), "test"));
+
+    // Typed AssetManager::LoadAsset(AssetRef<T>) and FindAsset(AssetRef<T>)
+    const auto loaded = manager->LoadAsset(ref, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    EXPECT_TRUE(loaded->IsLoaded());
+    EXPECT_EQ(loaded->Data().value, 4242u);
+
+    const auto cached = manager->FindAsset(ref);
+    ASSERT_NE(cached, nullptr);
+    EXPECT_EQ(cached.get(), loaded.get());
+
+    // Typed AsyncAssetSlot<T> accepts both AssetRef<T> and matching TaggedAssetRef<"...">
+    AsyncAssetSlot<SemanticsPayload> slot;
+    std::string                      error;
+    EXPECT_EQ(slot.Prepare(tagRef, error), ComponentPreparation::Ready) << error;
+    uint32_t observed = 0;
+    EXPECT_TRUE(slot.ConsumeIfReady([&](const AsyncAssetSlot<SemanticsPayload>::Ptr &asset) { observed = asset->Data().value; }));
+    EXPECT_EQ(observed, 4242u);
+
+    AssetExecutor::Get()->WaitForAll();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+}
+

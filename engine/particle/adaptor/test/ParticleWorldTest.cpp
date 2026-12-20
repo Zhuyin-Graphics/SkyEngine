@@ -140,7 +140,7 @@ TEST_F(ParticleWorldPersistence, LegacySourceDefaultsNewFieldsThroughWorldCookAn
     const auto *component = actor->GetComponent<ParticleComponent>();
     ASSERT_NE(component, nullptr);
     ParticleComponentData expected;
-    expected.effect    = effectId;
+    expected.effect    = TaggedAssetRef<"ParticleEffect">(effectId);
     expected.autoplay  = false;
     expected.visible   = false;
     expected.rateScale = 2.5f;
@@ -630,12 +630,12 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
         bank.listenSelf = true;
         ParticleCueEntry burstEntry;
         burstEntry.signalTag     = "vfx.hit_spark";
-        burstEntry.effect        = cueEffectId;
+        burstEntry.effect        = TaggedAssetRef<"ParticleEffect">(cueEffectId);
         burstEntry.mode          = ParticleCueMode::BurstAtSignal;
         burstEntry.burstDuration = 0.2f;
         ParticleCueEntry stateEntry;
         stateEntry.signalTag            = "vfx.sword_trail";
-        stateEntry.effect               = cueEffectId;
+        stateEntry.effect               = TaggedAssetRef<"ParticleEffect">(cueEffectId);
         stateEntry.mode                 = ParticleCueMode::StateWindowFollow;
         stateEntry.followStateTransform = true;
         bank.cues.push_back(burstEntry);

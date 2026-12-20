@@ -659,7 +659,7 @@ namespace sky::particle {
                                                         : std::max(0.f, entry.rateScale);
                 spawned.instance.transform        = (baseTr * entry.localOffset).ToMatrix();
                 spawned.instance.previewActive =
-                    ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), entry.effect) != nullptr;
+                    ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), entry.effect.GetId()) != nullptr;
                 RequestInstance(spawned.instance);
                 PollInstance(spawned.instance);
 
@@ -977,7 +977,7 @@ namespace sky::particle {
             ParticleRuntimeInstanceTelemetry instTel;
             instTel.actorUuid  = inst.actorUuid;
             instTel.actorName  = inst.actorName;
-            instTel.effectUuid = inst.config.effect;
+            instTel.effectUuid = inst.config.effect.GetId();
             instTel.viewUuid   = inst.view;
             instTel.visible    = inst.config.visible;
             instTel.culled     = inst.culled;
@@ -1011,12 +1011,12 @@ namespace sky::particle {
     void ParticleSystem::RequestInstance(Instance &instance)
     {
         instance.error.clear();
-        if (ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), instance.config.effect)) {
+        if (ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), instance.config.effect.GetId())) {
             instance.asset.reset();
             instance.pending = false;
             return;
         }
-        instance.asset   = AssetManager::Get()->LoadAsset<ParticleEffectAsset>(instance.config.effect, AssetLoadPolicy::ProductsOnly);
+        instance.asset   = AssetManager::Get()->LoadAsset<ParticleEffectAsset>(instance.config.effect.GetId(), AssetLoadPolicy::ProductsOnly);
         instance.pending = instance.asset != nullptr;
         if (!instance.asset) {
             instance.emitters.clear();
@@ -1028,7 +1028,7 @@ namespace sky::particle {
     void ParticleSystem::PollInstance(Instance &instance)
     {
         if (auto *preview = ParticlePreviewEffectRegistry::Get(); preview) {
-            const auto data = preview->Find(world->GetRuntimeId(), instance.config.effect);
+            const auto data = preview->Find(world->GetRuntimeId(), instance.config.effect.GetId());
             if (data) {
                 if (instance.previewRevision == preview->GetRevision())
                     return;
@@ -1213,7 +1213,7 @@ namespace sky::particle {
                     instance.transform.v[13] = view->position.y + data.cameraOffset.y;
                     instance.transform.v[14] = view->position.z + data.cameraOffset.z;
                 }
-                const bool preview = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), data.effect) != nullptr;
+                const bool preview = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), data.effect.GetId()) != nullptr;
                 if (changed || reload || instance.previewActive != preview) {
                     instance.previewActive = preview;
                     RequestInstance(instance);

@@ -179,7 +179,7 @@ TEST(ParticleRender, EncodesAndValidatesMixedCpuAndGpuPayloads)
     ParticleSystemDesc desc;
     auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_sparks"));
     gpuEm.simTarget          = ParticleSimTarget::GPU;
-    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = texture;
+    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = TaggedAssetRef<"AuroraTexture">(texture);
     desc.emitters.push_back(std::move(gpuEm));
     const auto compiled = CompileParticleSystem(desc);
     ASSERT_TRUE(compiled.succeeded);
@@ -243,7 +243,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
     ParticleSystemDesc desc;
     auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_burst"));
     gpuEm.simTarget          = ParticleSimTarget::GPU;
-    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = tex;
+    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = TaggedAssetRef<"AuroraTexture">(tex);
     desc.emitters.push_back(std::move(gpuEm));
     const auto compiled = CompileParticleSystem(desc);
     ASSERT_TRUE(compiled.succeeded);
@@ -383,7 +383,7 @@ TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstance
         ParticleSystemDesc desc;
         auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_iso"));
         gpuEm.simTarget          = ParticleSimTarget::GPU;
-        std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = tex;
+        std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = TaggedAssetRef<"AuroraTexture">(tex);
         desc.emitters.push_back(std::move(gpuEm));
         const auto compiled = CompileParticleSystem(desc);
         EXPECT_TRUE(compiled.succeeded);
@@ -613,7 +613,7 @@ TEST(ParticleRender, RejectsMalformedPayloadBoundariesAndDuplicateGpuInstances)
     ParticleSystemDesc desc;
     auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_bounds"));
     gpuEm.simTarget          = ParticleSimTarget::GPU;
-    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = tex;
+    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = TaggedAssetRef<"AuroraTexture">(tex);
     desc.emitters.push_back(std::move(gpuEm));
     const auto compiled = CompileParticleSystem(desc);
     ASSERT_TRUE(compiled.succeeded);
@@ -689,7 +689,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
     ParticleSystemDesc desc;
     auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_multiview"));
     gpuEm.simTarget          = ParticleSimTarget::GPU;
-    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = tex;
+    std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = TaggedAssetRef<"AuroraTexture">(tex);
     desc.emitters.push_back(std::move(gpuEm));
     const auto compiled = CompileParticleSystem(desc);
     ASSERT_TRUE(compiled.succeeded);

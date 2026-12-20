@@ -4,6 +4,7 @@
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/IAnimationSkeletonSource.h>
 #include <animation/assets/GraphAsset.h>
+#include <framework/asset/AssetRef.h>
 #include <core/math/Transform.h>
 #include <deque>
 #include <editor/core/asset/AssetPreviewProvider.h>
@@ -18,10 +19,14 @@ namespace sky::animation::editor {
     };
 
     struct CharacterPreviewSettings {
-        Uuid        mesh, skin, skeleton, material;
-        bool        referencePose = false, loop = true, showBones = true, showBounds = true;
-        float       rate = 1.f, scrubSeconds = 0.f;
-        Uuid        previewAttachmentMesh, previewAttachmentMaterial;
+        TaggedAssetRef<"AuroraMesh">     mesh;
+        TaggedAssetRef<"AuroraSkin">     skin;
+        TaggedAssetRef<"AuroraSkeleton"> skeleton;
+        TaggedAssetRef<"AuroraMaterial"> material;
+        bool                             referencePose = false, loop = true, showBones = true, showBounds = true;
+        float                            rate = 1.f, scrubSeconds = 0.f;
+        TaggedAssetRef<"AuroraMesh">     previewAttachmentMesh;
+        TaggedAssetRef<"AuroraMaterial"> previewAttachmentMaterial;
         std::string previewAttachmentSocket;
         Transform   previewAttachmentOffset;
         bool        operator==(const CharacterPreviewSettings &rhs) const noexcept

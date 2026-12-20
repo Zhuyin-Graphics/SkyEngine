@@ -392,7 +392,7 @@ namespace sky::weather::editor {
             if (controls.previewLayerEnabled) {
                 WeatherState presetState;
                 std::string  loadErr;
-                if (ResolvePreviewPreset(controls.presetAsset, allowBlocking, presetState, presetLoading, loadErr)) {
+                if (ResolvePreviewPreset(controls.presetAsset.GetId(), allowBlocking, presetState, presetLoading, loadErr)) {
                     awaitingPresetApply = false;
                     WeatherCommand layerCmd;
                     layerCmd.type     = WeatherCommandType::SET_LAYER;

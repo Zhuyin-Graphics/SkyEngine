@@ -445,7 +445,7 @@ TEST_F(NavigationRuntimeTest, DuplicateFactoryRegistrationPreservesTheActiveOwne
 TEST(NavigationConfigTest, MissingCookedAssetFailsInitializationExplicitly)
 {
     NavigationSubSystemConfig config;
-    config.navMeshAsset = Uuid::Create();
+    config.navMeshAsset = TaggedAssetRef<"NaviMesh">(Uuid::Create());
     NavigationSystem system;
     std::string      error;
     EXPECT_FALSE(system.Init(config, error));

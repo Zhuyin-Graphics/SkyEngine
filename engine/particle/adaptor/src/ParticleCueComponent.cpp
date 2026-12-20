@@ -22,7 +22,6 @@ namespace sky::particle {
         context->Register<ParticleCueEntry>("ParticleCueEntry")
             .Member<&ParticleCueEntry::signalTag>("signalTag")
             .Member<&ParticleCueEntry::effect>("effect")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("ParticleEffect")))
             .Member<&ParticleCueEntry::mode>("mode")
             .Member<&ParticleCueEntry::localOffset>("localOffset")
             .Member<&ParticleCueEntry::rateScale>("rateScale")
