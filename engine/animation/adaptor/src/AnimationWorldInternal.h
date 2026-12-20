@@ -13,6 +13,7 @@
 #include <animation/core/AnimationPose.h>
 #include <animation/graph/CompiledProgram.h>
 #include <animation/world/AnimationWorldHost.h>
+#include <framework/world/WorldSignal.h>
 
 #include <array>
 #include <cstdint>
@@ -132,13 +133,23 @@ namespace sky::animation {
         Transform              lastRootDelta;
     };
 
+    struct PendingMontageRequest {
+        std::string                            slotName;
+        Uuid                                   clipAsset;
+        AnimationSourceRequest<AnimationClip>  clipReq;
+        float                                  blendIn  = 0.1f;
+        float                                  blendOut = 0.15f;
+        float                                  playRate = 1.f;
+    };
+
     struct ActorInstance {
-        Uuid                          actorId;
-        Uuid                          attachmentId;
-        Uuid                          generation;
-        BindingSpec                   spec;
-        PendingRequests               pending;
-        std::unique_ptr<BoundRuntime> bound;
+        Uuid                               actorId;
+        Uuid                               attachmentId;
+        Uuid                               generation;
+        BindingSpec                        spec;
+        PendingRequests                    pending;
+        std::vector<PendingMontageRequest> pendingMontages;
+        std::unique_ptr<BoundRuntime>      bound;
 
         AnimationSourceState state                     = AnimationSourceState::Pending;
         AnimationStatus      diagnostic;
@@ -158,6 +169,7 @@ namespace sky::animation {
         std::vector<Matrix4>        frozenModels;
         std::vector<Matrix4>        frozenNormals;
         std::vector<AnimFiredEvent> lastEvents;
+        std::vector<AnimFiredEvent> recentEvents;
 
         std::array<ContributorSlot, static_cast<size_t>(PoseContributionStage::END)> contributors;
         std::vector<DynamicSocketEntry>                                              dynamicSockets;
@@ -192,11 +204,17 @@ namespace sky::animation {
                                               AnimationStatus      &outDiag);
     void           RefreshContributorFlags(ActorInstance &inst) noexcept;
 
-    class AnimationWorldSystemImpl final : public IWorldSubSystem {
+    class AnimationWorldSystemImpl final : public IWorldSubSystem,
+                                           public IWorldSignalListener,
+                                           public IWorldEvent {
     public:
         AnimationWorldSystemImpl(std::shared_ptr<HostSharedState> inShared, const AnimationWorldConfig &inConfig);
         ~AnimationWorldSystemImpl() override;
 
+        WorldSubSystemPhase GetTickPhase() const noexcept override
+        {
+            return WorldSubSystemPhase::Pose;
+        }
         void OnAttachToWorld(World &inWorld) override;
         void OnDetachFromWorld(World &inWorld) override;
         void OnWorldReset(World &inWorld) override;
@@ -204,10 +222,18 @@ namespace sky::animation {
         void StopSimulation() override;
         void Tick(float deltaTime) override;
 
-        void ClearInstances();
+        void OnWorldSignal(const WorldSignal &signal) override;
+        void OnActorAttached(Actor *actor) override;
+        void OnActorDetached(Actor *actor) override;
+
+        void ClearInstances(AnimEventEndReason endReason = AnimEventEndReason::Reset);
         void StartRequests(ActorInstance &inst);
         void PollPending(ActorInstance &inst);
+        void PollPendingMontages(ActorInstance &inst);
         void FinalizeCandidate(ActorInstance &inst, std::unique_ptr<BoundRuntime> candidate);
+        void FlushInstanceNotifyStates(ActorInstance &inst, AnimEventEndReason reason);
+        void DispatchActorEvents(ActorInstance &inst, std::vector<AnimFiredEvent> &events);
+        void ResolveEventWorldTransform(const Uuid &actorId, AnimFiredEvent &ev) const;
         void SetHostQuery(const IAnimationPoseQuery *query) noexcept { hostQuery = query; }
 
         struct EvalWork {
@@ -224,6 +250,9 @@ namespace sky::animation {
         World                                                    *world      = nullptr;
         Uuid                                                      worldEpoch;
         bool                                                      simulating = false;
+        bool                                                      attachmentsDirtyFromSignal = false;
+        EventBinder<IWorldSignalListener>                         signalBinder;
+        EventBinder<IWorldEvent>                                  worldEventBinder;
         std::shared_ptr<HostSharedState>                          shared;
         AnimationWorldConfig                                      worldConfig;
         const IAnimationPoseQuery                                *hostQuery  = nullptr;

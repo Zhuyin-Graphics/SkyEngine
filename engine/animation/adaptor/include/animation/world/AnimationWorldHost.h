@@ -1,5 +1,6 @@
 #pragma once
 
+#include <animation/IAnimationAttachmentControl.h>
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/IAnimationPoseContributor.h>
 #include <animation/IAnimationPoseQuery.h>
@@ -16,6 +17,7 @@ namespace sky::animation {
     class AnimationWorldHost : public IAnimationInstanceControl,
                                public IAnimationPoseQuery,
                                public IAnimationPoseContributionRegistry,
+                               public IAnimationAttachmentControl,
                                public aurora::ISkeletalPoseSource {
     public:
         Uuid             GetComponentType() const override;

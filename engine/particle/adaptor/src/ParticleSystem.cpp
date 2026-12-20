@@ -118,20 +118,57 @@ namespace sky::particle {
             }
             return found ? std::clamp(maxLife, 0.05f, 60.f) : 1.f;
         }
+
+        bool ActorMatchesParticleCue(const Actor &actor, const ParticleCueBankData &bank, const Uuid &signalActor) noexcept
+        {
+            if (!bank.enabled || !signalActor)
+                return false;
+            if (bank.listenSelf && actor.GetUuid() == signalActor)
+                return true;
+            if (bank.listenActor && bank.listenActor == signalActor)
+                return true;
+            if (bank.listenParentActor) {
+                const auto *tr   = actor.GetComponent<TransformComponent>();
+                const auto *pTr  = tr ? tr->GetParent() : nullptr;
+                uint32_t    hops = 0u;
+                while (pTr != nullptr && hops < 16u) {
+                    const Actor *pActor = pTr->GetActor();
+                    if (pActor != nullptr && pActor->GetUuid() == signalActor)
+                        return true;
+                    pTr = pTr->GetParent();
+                    ++hops;
+                }
+            }
+            return false;
+        }
     } // namespace
+
+    ParticleSystem::~ParticleSystem()
+    {
+        signalBinder.Reset();
+        FlushAllActiveSignals(WorldSignalEndReason::Detached);
+    }
 
     void ParticleSystem::OnAttachToWorld(World &inWorld)
     {
-        world   = &inWorld;
-        running = false;
+        world          = &inWorld;
+        running        = false;
+        elapsedSeconds = 0.0;
         instances.clear();
         activeInstances.clear();
+        cueInstances.clear();
+        pendingCueSpawns.clear();
+        toggledActorStates.clear();
+        cueLastTriggerTime.clear();
         assetSerial = AssetManager::Get()->GetProductChangeSerial();
         ParticleRuntimeTelemetryRegistry::Get()->RegisterWorld(inWorld.GetRuntimeId(), [this]() { return CollectRuntimeTelemetry(); });
+        signalBinder.Bind(this, &inWorld);
     }
 
     void ParticleSystem::OnDetachFromWorld(World &inWorld)
     {
+        FlushAllActiveSignals(WorldSignalEndReason::Detached);
+        signalBinder.Reset();
         ParticleRuntimeTelemetryRegistry::Get()->UnregisterWorld(inWorld.GetRuntimeId());
         if (sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
@@ -140,6 +177,10 @@ namespace sky::particle {
         }
         instances.clear();
         activeInstances.clear();
+        cueInstances.clear();
+        pendingCueSpawns.clear();
+        toggledActorStates.clear();
+        cueLastTriggerTime.clear();
         world = nullptr;
     }
 
@@ -150,6 +191,7 @@ namespace sky::particle {
 
     void ParticleSystem::OnWorldReset(World &)
     {
+        FlushAllActiveSignals(WorldSignalEndReason::Reset);
         if (sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
                 sink->RemoveWorld(publishedWorld);
@@ -157,11 +199,17 @@ namespace sky::particle {
         }
         instances.clear();
         activeInstances.clear();
+        cueInstances.clear();
+        pendingCueSpawns.clear();
+        toggledActorStates.clear();
+        cueLastTriggerTime.clear();
+        elapsedSeconds = 0.0;
     }
 
     void ParticleSystem::StopSimulation()
     {
         running = false;
+        FlushAllActiveSignals(WorldSignalEndReason::Reset);
         if (world && sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
                 sink->RemoveWorld(publishedWorld);
@@ -169,6 +217,10 @@ namespace sky::particle {
         }
         instances.clear();
         activeInstances.clear();
+        cueInstances.clear();
+        pendingCueSpawns.clear();
+        toggledActorStates.clear();
+        cueLastTriggerTime.clear();
     }
 
     bool ParticleSystem::SetConfig(const ParticleWorldConfig &value)
@@ -223,9 +275,379 @@ namespace sky::particle {
                 }
             }
         }
+        if (std::isfinite(time) && time > 0.f) {
+            elapsedSeconds += static_cast<double>(time);
+        }
         Reconcile(*world, views);
         Simulate(views, time);
         Publish(*world);
+    }
+
+    void ParticleSystem::FlushInstanceActiveSignals(Instance &instance, WorldSignalEndReason reason)
+    {
+        if (world == nullptr)
+            return;
+        for (auto &emitter : instance.emitters) {
+            if (!emitter.program || emitter.activeSignalStateIds.empty())
+                continue;
+            const size_t count = std::min(emitter.activeSignalStateIds.size(), emitter.program->signals.size());
+            for (size_t i = 0u; i < count; ++i) {
+                if (!emitter.activeSignalStateIds[i])
+                    continue;
+                const auto &rule = emitter.program->signals[i];
+                WorldSignal sig;
+                sig.actor                      = instance.actorUuid;
+                sig.sourceSystem               = Name(NAME.data());
+                sig.tag                        = rule.tag;
+                sig.phase                      = WorldSignalPhase::StateEnd;
+                sig.endReason                  = reason;
+                sig.stateInstanceId            = emitter.activeSignalStateIds[i];
+                sig.worldTransform.translation = TransformPosition(instance.transform, {});
+                sig.intensity                  = 0.f;
+                sig.payloadJson                = rule.payloadJson;
+                emitter.activeSignalStateIds[i] = {};
+                world->DispatchSignal(sig);
+            }
+        }
+    }
+
+    void ParticleSystem::FlushAllActiveSignals(WorldSignalEndReason reason)
+    {
+        for (auto &[key, inst] : instances)
+            FlushInstanceActiveSignals(inst, reason);
+        const bool prevLoop = inCueSimLoop;
+        inCueSimLoop        = true;
+        for (size_t i = 0; i < cueInstances.size(); ++i)
+            FlushInstanceActiveSignals(cueInstances[i].instance, reason);
+        inCueSimLoop = prevLoop;
+    }
+
+    void ParticleSystem::EmitEmitterSignals(const Instance &instance, EmitterSlot &emitter)
+    {
+        if (world == nullptr || !emitter.program || emitter.program->signals.empty())
+            return;
+
+        const auto &rules = emitter.program->signals;
+        if (emitter.activeSignalStateIds.size() != rules.size())
+            emitter.activeSignalStateIds.assign(rules.size(), Uuid{});
+        if (emitter.signalLastTriggerTime.size() != rules.size())
+            emitter.signalLastTriggerTime.assign(rules.size(), -1e9);
+
+        const auto     currLife     = emitter.state.lifecycleState;
+        const uint32_t currLoop     = emitter.state.loopIndex;
+        const bool     isActiveNow  = (currLife == ParticleEmitterLifecycleState::ACTIVE || currLife == ParticleEmitterLifecycleState::COMPLETING);
+        const bool     wasActive    = emitter.hasPrevLifecycle &&
+                                      (emitter.prevLifecycle == ParticleEmitterLifecycleState::ACTIVE ||
+                                       emitter.prevLifecycle == ParticleEmitterLifecycleState::COMPLETING);
+        const Vector3  emitterPos   = TransformPosition(instance.transform, {});
+        const Vector3  emitterVel   = {emitter.lastStep.header.emitterVelocityDt.x, emitter.lastStep.header.emitterVelocityDt.y,
+                                       emitter.lastStep.header.emitterVelocityDt.z};
+
+        const auto makeBase = [&](const CompiledSignalRule &rule) {
+            WorldSignal sig;
+            sig.actor                      = instance.actorUuid;
+            sig.sourceSystem               = Name(NAME.data());
+            sig.tag                        = rule.tag;
+            sig.worldTransform.translation = emitterPos;
+            sig.velocity                   = emitterVel;
+            sig.intensity                  = rule.intensityScale;
+            sig.payloadJson                = rule.payloadJson;
+            return sig;
+        };
+
+        const auto cooldownReady = [&](size_t idx, float minInterval) {
+            return minInterval <= 0.f || (elapsedSeconds - emitter.signalLastTriggerTime[idx]) >= static_cast<double>(minInterval);
+        };
+
+        for (size_t rIdx = 0u; rIdx < rules.size(); ++rIdx) {
+            const auto &rule = rules[rIdx];
+            switch (rule.trigger) {
+            case ParticleSignalTrigger::ON_EMITTER_START:
+                if (isActiveNow && !wasActive && cooldownReady(rIdx, rule.minIntervalSeconds)) {
+                    WorldSignal sig = makeBase(rule);
+                    sig.phase       = WorldSignalPhase::Instant;
+                    emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
+                    world->DispatchSignal(sig);
+                }
+                break;
+
+            case ParticleSignalTrigger::ON_EMITTER_LOOP:
+                if (emitter.hasPrevLifecycle && currLoop > emitter.prevLoopIndex && cooldownReady(rIdx, rule.minIntervalSeconds)) {
+                    WorldSignal sig = makeBase(rule);
+                    sig.phase       = WorldSignalPhase::Instant;
+                    emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
+                    world->DispatchSignal(sig);
+                }
+                break;
+
+            case ParticleSignalTrigger::ON_EMITTER_COMPLETE:
+                if (currLife == ParticleEmitterLifecycleState::COMPLETE && emitter.prevLifecycle != ParticleEmitterLifecycleState::COMPLETE) {
+                    WorldSignal sig = makeBase(rule);
+                    sig.phase       = WorldSignalPhase::Instant;
+                    emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
+                    world->DispatchSignal(sig);
+                }
+                break;
+
+            case ParticleSignalTrigger::EMITTER_ACTIVE_STATE: {
+                float normIntensity = 1.f;
+                if (emitter.actualSimTarget == ParticleSimTarget::CPU && rule.referenceCount > 0u && emitter.pool.aliveCount > 0u) {
+                    normIntensity = std::clamp(static_cast<float>(emitter.pool.aliveCount) / static_cast<float>(rule.referenceCount), 0.f, 1.f);
+                }
+                if (isActiveNow) {
+                    WorldSignal sig = makeBase(rule);
+                    sig.intensity   = normIntensity * rule.intensityScale;
+                    sig.normalizedTime = emitter.lastStep.header.timing.x;
+                    if (!emitter.activeSignalStateIds[rIdx]) {
+                        emitter.activeSignalStateIds[rIdx] = Uuid::Create();
+                        sig.phase                          = WorldSignalPhase::StateBegin;
+                        sig.stateInstanceId                = emitter.activeSignalStateIds[rIdx];
+                    } else {
+                        sig.phase           = WorldSignalPhase::StateTick;
+                        sig.stateInstanceId = emitter.activeSignalStateIds[rIdx];
+                    }
+                    world->DispatchSignal(sig);
+                } else if (emitter.activeSignalStateIds[rIdx]) {
+                    WorldSignal sig                 = makeBase(rule);
+                    sig.phase                       = WorldSignalPhase::StateEnd;
+                    sig.endReason                   = WorldSignalEndReason::Completed;
+                    sig.stateInstanceId             = emitter.activeSignalStateIds[rIdx];
+                    sig.intensity                   = 0.f;
+                    emitter.activeSignalStateIds[rIdx] = {};
+                    world->DispatchSignal(sig);
+                }
+                break;
+            }
+
+            case ParticleSignalTrigger::ON_BURST:
+                if (emitter.lastStep.burstSpawnCount > 0u && cooldownReady(rIdx, rule.minIntervalSeconds)) {
+                    WorldSignal sig = makeBase(rule);
+                    sig.phase       = WorldSignalPhase::Instant;
+                    sig.intensity   = std::clamp(static_cast<float>(emitter.lastStep.burstSpawnCount) /
+                                                     static_cast<float>(std::max(1u, rule.referenceCount)),
+                                                 0.f, 1.f) *
+                                      rule.intensityScale;
+                    emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
+                    world->DispatchSignal(sig);
+                }
+                break;
+
+            case ParticleSignalTrigger::ON_PARTICLE_BIRTH:
+            case ParticleSignalTrigger::ON_PARTICLE_DEATH:
+            case ParticleSignalTrigger::ON_PARTICLE_COLLIDE: {
+                if (emitter.actualSimTarget != ParticleSimTarget::CPU || emitter.emittedEvents.empty() ||
+                    !cooldownReady(rIdx, rule.minIntervalSeconds)) {
+                    break;
+                }
+                uint32_t wantTrigger = static_cast<uint32_t>(ParticleEventTrigger::ON_BIRTH);
+                if (rule.trigger == ParticleSignalTrigger::ON_PARTICLE_DEATH)
+                    wantTrigger = static_cast<uint32_t>(ParticleEventTrigger::ON_DEATH);
+                else if (rule.trigger == ParticleSignalTrigger::ON_PARTICLE_COLLIDE)
+                    wantTrigger = static_cast<uint32_t>(ParticleEventTrigger::ON_COLLIDE);
+
+                std::vector<const GpuParticleEvent *> matched;
+                for (const auto &ev : emitter.emittedEvents) {
+                    if (ev.trigger == wantTrigger)
+                        matched.push_back(&ev);
+                }
+                if (matched.empty())
+                    break;
+
+                emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
+                const uint32_t maxEmit = std::max(1u, rule.maxSignalsPerFrame);
+                if (rule.aggregation == ParticleSignalAggregation::CENTROID) {
+                    Vector3 sumPos = VEC3_ZERO;
+                    Vector3 sumVel = VEC3_ZERO;
+                    for (const auto *ev : matched) {
+                        sumPos = sumPos + Vector3{ev->positionSize.x, ev->positionSize.y, ev->positionSize.z};
+                        sumVel = sumVel + Vector3{ev->velocityAge.x, ev->velocityAge.y, ev->velocityAge.z};
+                    }
+                    const float invN = 1.f / static_cast<float>(matched.size());
+                    WorldSignal sig  = makeBase(rule);
+                    sig.phase                      = WorldSignalPhase::Instant;
+                    sig.worldTransform.translation = sumPos * invN;
+                    sig.velocity                   = sumVel * invN;
+                    sig.intensity                  = std::clamp(static_cast<float>(matched.size()) /
+                                                                    static_cast<float>(std::max(1u, rule.referenceCount)),
+                                                                0.f, 1.f) *
+                                                     rule.intensityScale;
+                    world->DispatchSignal(sig);
+                } else {
+                    if (rule.aggregation == ParticleSignalAggregation::MAX_SPEED) {
+                        std::sort(matched.begin(), matched.end(), [](const GpuParticleEvent *a, const GpuParticleEvent *b) {
+                            const float sa = a->velocityAge.x * a->velocityAge.x + a->velocityAge.y * a->velocityAge.y +
+                                             a->velocityAge.z * a->velocityAge.z;
+                            const float sb = b->velocityAge.x * b->velocityAge.x + b->velocityAge.y * b->velocityAge.y +
+                                             b->velocityAge.z * b->velocityAge.z;
+                            return sa > sb;
+                        });
+                    }
+                    const size_t emitCount = std::min<size_t>(matched.size(), maxEmit);
+                    for (size_t k = 0u; k < emitCount; ++k) {
+                        const auto *ev                 = matched[k];
+                        WorldSignal sig                = makeBase(rule);
+                        sig.phase                      = WorldSignalPhase::Instant;
+                        sig.worldTransform.translation = {ev->positionSize.x, ev->positionSize.y, ev->positionSize.z};
+                        sig.velocity                   = {ev->velocityAge.x, ev->velocityAge.y, ev->velocityAge.z};
+                        sig.intensity                  = rule.intensityScale;
+                        world->DispatchSignal(sig);
+                    }
+                }
+                break;
+            }
+
+            case ParticleSignalTrigger::END:
+                break;
+            }
+        }
+
+        emitter.prevLifecycle    = currLife;
+        emitter.prevLoopIndex    = currLoop;
+        emitter.hasPrevLifecycle = true;
+    }
+
+    void ParticleSystem::OnWorldSignal(const WorldSignal &signal)
+    {
+        if (world == nullptr || signal.tag.GetStr().empty())
+            return;
+
+        if (signal.phase == WorldSignalPhase::StateTick) {
+            if (!signal.stateInstanceId)
+                return;
+            const auto updateCue = [&](CueSpawnedInstance &cue) {
+                if (cue.stateInstanceId != signal.stateInstanceId)
+                    return;
+                if (cue.followStateTransform) {
+                    cue.instance.transform = (signal.worldTransform * cue.localOffset).ToMatrix();
+                }
+                if (cue.scaleRateByIntensity && std::isfinite(signal.intensity)) {
+                    cue.instance.config.rateScale = std::max(0.f, cue.baseRateScale * std::clamp(signal.intensity, 0.f, 2.f));
+                }
+            };
+            for (auto &cue : cueInstances)
+                updateCue(cue);
+            for (auto &cue : pendingCueSpawns)
+                updateCue(cue);
+            return;
+        }
+        if (signal.phase == WorldSignalPhase::StateEnd) {
+            if (!signal.stateInstanceId)
+                return;
+            const auto endCue = [&](CueSpawnedInstance &cue) {
+                if (cue.stateInstanceId == signal.stateInstanceId) {
+                    cue.draining                 = true;
+                    cue.instance.config.autoplay = false;
+                }
+            };
+            for (auto &cue : cueInstances)
+                endCue(cue);
+            for (auto &cue : pendingCueSpawns)
+                endCue(cue);
+            std::erase_if(toggledActorStates, [&](const ToggledActorState &st) {
+                if (st.stateInstanceId != signal.stateInstanceId)
+                    return false;
+                if (Actor *a = world->GetActorByUuid(st.actorUuid)) {
+                    if (auto *pc = a->GetComponent<ParticleComponent>())
+                        pc->SetAutoplay(false);
+                }
+                return true;
+            });
+            return;
+        }
+
+        if (!running || !config.simulate)
+            return;
+        if (signal.phase != WorldSignalPhase::Instant && signal.phase != WorldSignalPhase::StateBegin)
+            return;
+
+        const std::string_view tagStr = signal.tag.GetStr();
+        for (const auto &actorPtr : world->GetActors()) {
+            Actor *actor = actorPtr.get();
+            if (actor == nullptr)
+                continue;
+            const auto *cueComp = actor->GetComponent<ParticleCueComponent>();
+            if (cueComp == nullptr || !ActorMatchesParticleCue(*actor, cueComp->GetData(), signal.actor))
+                continue;
+
+            const auto &cues = cueComp->GetCues();
+            for (uint32_t cueIdx = 0u; cueIdx < static_cast<uint32_t>(cues.size()); ++cueIdx) {
+                const auto &entry = cues[cueIdx];
+                if (entry.signalTag != tagStr)
+                    continue;
+
+                const CueKey key{actor->GetUuid(), cueIdx};
+                if (entry.cooldownSeconds > 0.f) {
+                    const auto lastIt = cueLastTriggerTime.find(key);
+                    if (lastIt != cueLastTriggerTime.end() &&
+                        (elapsedSeconds - lastIt->second) < static_cast<double>(entry.cooldownSeconds)) {
+                        continue;
+                    }
+                }
+
+                if (entry.mode == ParticleCueMode::ToggleActorComponent) {
+                    if (auto *pc = actor->GetComponent<ParticleComponent>()) {
+                        pc->SetAutoplay(true);
+                        if (entry.scaleRateByIntensity && std::isfinite(signal.intensity)) {
+                            pc->SetRateScale(std::max(0.f, entry.rateScale * std::clamp(signal.intensity, 0.f, 2.f)));
+                        }
+                        if (signal.phase == WorldSignalPhase::StateBegin && signal.stateInstanceId) {
+                            toggledActorStates.push_back({signal.stateInstanceId, actor->GetUuid()});
+                        }
+                        cueLastTriggerTime[key] = elapsedSeconds;
+                    }
+                    continue;
+                }
+
+                if (!entry.effect)
+                    continue;
+                if (entry.maxConcurrent > 0u) {
+                    uint32_t activeCount = 0u;
+                    for (const auto &ci : cueInstances) {
+                        if (ci.cueKey == key && !ci.draining)
+                            ++activeCount;
+                    }
+                    for (const auto &ci : pendingCueSpawns) {
+                        if (ci.cueKey == key && !ci.draining)
+                            ++activeCount;
+                    }
+                    if (activeCount >= entry.maxConcurrent)
+                        continue;
+                }
+
+                CueSpawnedInstance spawned;
+                spawned.cueKey               = key;
+                spawned.stateInstanceId      = (signal.phase == WorldSignalPhase::StateBegin) ? signal.stateInstanceId : Uuid{};
+                spawned.mode                 = entry.mode;
+                spawned.localOffset          = entry.localOffset;
+                spawned.followStateTransform = entry.followStateTransform;
+                spawned.scaleRateByIntensity = entry.scaleRateByIntensity;
+                spawned.baseRateScale        = std::max(0.f, entry.rateScale);
+                spawned.remainingTime        = std::max(0.f, entry.burstDuration);
+                spawned.draining             = false;
+
+                spawned.instance.actorUuid        = actor->GetUuid();
+                spawned.instance.actorName        = actor->GetName();
+                spawned.instance.attachment       = Uuid::Create();
+                spawned.instance.config.effect    = entry.effect;
+                spawned.instance.config.autoplay  = true;
+                spawned.instance.config.visible   = true;
+                spawned.instance.config.rateScale = (entry.scaleRateByIntensity && std::isfinite(signal.intensity))
+                                                        ? std::max(0.f, entry.rateScale * std::clamp(signal.intensity, 0.f, 2.f))
+                                                        : std::max(0.f, entry.rateScale);
+                spawned.instance.transform        = (signal.worldTransform * entry.localOffset).ToMatrix();
+                spawned.instance.previewActive =
+                    ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), entry.effect) != nullptr;
+                RequestInstance(spawned.instance);
+                PollInstance(spawned.instance);
+
+                cueLastTriggerTime[key] = elapsedSeconds;
+                if (inCueSimLoop) {
+                    pendingCueSpawns.push_back(std::move(spawned));
+                } else {
+                    cueInstances.push_back(std::move(spawned));
+                }
+            }
+        }
     }
 
     void ParticleSystem::ResolveUserParams(Instance &instance) const
@@ -255,189 +677,248 @@ namespace sky::particle {
         uint32_t remainingGpu = config.maxGpuParticles;
 
         for (const auto &id : activeInstances) {
-            auto &instance     = instances.at(id);
-            instance.culled    = false;
-            instance.rateScale = 1.f;
-            if (!views.empty()) {
-                const auto position = TransformPosition(instance.transform, {});
-                float      distance = std::numeric_limits<float>::max();
-                for (const auto &view : views) {
-                    if (!instance.view || instance.view == view.id)
-                        distance = std::min(distance, (position - view.position).Length());
-                }
-                const float cullDistance = std::min(instance.lod.cullDistance, config.cullDistance);
-                const float lodStart     = std::min(instance.lod.startDistance, config.lodStart);
-                const float lodEnd       = std::max(lodStart, std::min(instance.lod.endDistance, config.lodEnd));
-                const float lodMinRate   = std::min(instance.lod.minRateScale, config.lodMinRate);
-                instance.culled          = distance >= cullDistance;
-                if (!instance.culled && distance > lodStart) {
-                    const auto range   = std::max(1.f, lodEnd - lodStart);
-                    const auto t       = std::min(1.f, (distance - lodStart) / range);
-                    instance.rateScale = lodMinRate + (1.f - lodMinRate) * (1.f - t);
+            SimulateInstance(instances.at(id), views, time, remainingCpu, remainingGpu);
+        }
+
+        const float       dt = (std::isfinite(time) && time > 0.f) ? time : 0.f;
+        std::vector<bool> removeMask(cueInstances.size(), false);
+        inCueSimLoop = true;
+        for (size_t i = 0; i < cueInstances.size(); ++i) {
+            auto &cue = cueInstances[i];
+            PollInstance(cue.instance);
+            SimulateInstance(cue.instance, views, time, remainingCpu, remainingGpu);
+            if (!cue.draining && cue.mode == ParticleCueMode::BurstAtSignal) {
+                cue.remainingTime -= dt;
+                if (cue.remainingTime <= 0.f) {
+                    cue.draining                 = true;
+                    cue.instance.config.autoplay = false;
                 }
             }
 
-            ResolveUserParams(instance);
-
-            const Matrix4 invTransform = instance.transform.Inverse();
-            const Matrix4 worldToEm    = IsFiniteMatrix(invTransform) ? invTransform : Matrix4::Identity();
-            uint32_t      allowedCpu   = instance.config.budget ? std::min(remainingCpu, instance.config.budget) : remainingCpu;
-            uint32_t      allowedGpu   = instance.config.budget ? std::min(remainingGpu, instance.config.budget) : remainingGpu;
-
-            for (auto &em : instance.emitters) {
-                em.emittedEvents.clear();
-                em.incomingSubEmitters.clear();
-            }
-
-            for (const uint32_t emIdx : instance.emitterOrder) {
-                if (emIdx >= instance.emitters.size())
-                    continue;
-                auto &emitter = instance.emitters[emIdx];
-                if (!emitter.program)
-                    continue;
-                if (!emitter.program->enabled) {
-                    emitter.lastStep            = {};
-                    emitter.lastCpuSimMs        = 0.f;
-                    emitter.lastEffectiveBudget = 0u;
-                    emitter.lastBudgetStarved   = false;
-                    if (emitter.actualSimTarget == ParticleSimTarget::CPU && emitter.pool.aliveCount > 0u)
-                        emitter.pool.Reset();
-                    continue;
-                }
-
-                const uint32_t    emBudget = (emitter.actualSimTarget == ParticleSimTarget::CPU) ? allowedCpu : allowedGpu;
-                const uint32_t    cpuHeadroom =
-                    (emitter.actualSimTarget == ParticleSimTarget::CPU)
-                        ? (allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u)
-                        : allowedGpu;
-                EmitterFrameInput frameIn;
-                frameIn.deltaSeconds       = (!instance.culled && instance.config.autoplay) ? time : 0.f;
-                frameIn.emitterToWorld     = instance.transform;
-                frameIn.worldToEmitter     = worldToEm;
-                frameIn.componentRateScale = instance.config.rateScale;
-                frameIn.lodRateScale       = instance.rateScale;
-                frameIn.allowSpawn         = !instance.culled && instance.config.autoplay;
-                frameIn.culled             = instance.culled;
-                frameIn.maxSpawnBudget     = cpuHeadroom;
-                frameIn.resolvedUserParams = instance.resolvedUserParams;
-
-                emitter.lastEffectiveBudget = emBudget;
-                emitter.lastBudgetStarved   = (emBudget == 0u && frameIn.allowSpawn);
-
-                if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
-                    const auto t0          = std::chrono::steady_clock::now();
-                    const bool hasIncoming = !emitter.incomingSubEmitters.empty();
-                    if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
-                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
-
-                    ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, emitter.pool.aliveCount, emitter.state, emitter.lastStep);
-                    if (emitter.lastStep.shouldSimulate || hasIncoming) {
-                        std::vector<GpuParticleEvent> *evOut = emitter.program->eventTriggerMask != 0u ? &emitter.emittedEvents : nullptr;
-                        if (emitter.lastStep.shouldSimulate) {
-                            ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
-                                                                  emitter.pool, evOut);
-                        }
-                        for (const auto &link : emitter.incomingSubEmitters) {
-                            const uint32_t subHeadroom = allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u;
-                            if (subHeadroom == 0u)
-                                break;
-                            if (!link.cpuEvents.empty()) {
-                                ParticleKernels::ExecuteParticleSpawnFromEvents(*emitter.program, emitter.lastStep.header,
-                                                                                emitter.lastStep.dynamicArena, link.rule, link.cpuEvents,
-                                                                                emitter.pool, evOut, subHeadroom);
-                            }
-                        }
-                        if (emitter.lastStep.shouldSimulate) {
-                            ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
-                                                                 emitter.pool, evOut);
-                        }
+            bool anyAlive = false;
+            for (const auto &em : cue.instance.emitters) {
+                if (em.actualSimTarget == ParticleSimTarget::CPU) {
+                    if (em.pool.aliveCount > 0u) {
+                        anyAlive = true;
+                        break;
                     }
-                    TrimPoolExcess(emitter.pool, allowedCpu);
-                    const auto t1        = std::chrono::steady_clock::now();
-                    emitter.lastCpuSimMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
-                    const uint32_t alive = emitter.pool.aliveCount;
-                    allowedCpu -= std::min(allowedCpu, alive);
-                    remainingCpu -= std::min(remainingCpu, alive);
-
-                    // Fan out filtered CPU parent events to downstream sub-emitters (CPU or GPU).
-                    if (!emitter.emittedEvents.empty()) {
-                        for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
-                            const auto &rule = emitter.program->subEmitters[rIdx];
-                            if (rule.targetEmitterIndex >= instance.emitters.size())
-                                continue;
-                            const uint32_t wantTrigger = static_cast<uint32_t>(rule.trigger);
-                            std::vector<GpuParticleEvent> filtered;
-                            for (const auto &evt : emitter.emittedEvents) {
-                                if (evt.trigger == wantTrigger)
-                                    filtered.push_back(evt);
-                            }
-                            if (filtered.empty())
-                                continue;
-                            GpuSubEmitterLink link;
-                            link.rule.eventCount    = static_cast<uint32_t>(filtered.size());
-                            link.rule.spawnPerEvent = rule.spawnCount;
-                            link.rule.triggerFilter = wantTrigger;
-                            link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
-                            link.rule.probability   = rule.probability;
-                            link.rule.inheritVel    = rule.inheritVelocity;
-                            link.rule.inheritSize   = rule.inheritSizeScale;
-                            link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
-                            link.cpuEvents          = std::move(filtered);
-                            instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
-                        }
-                    }
-                } else {
-                    emitter.lastCpuSimMs   = 0.f;
-                    const bool hasIncoming = !emitter.incomingSubEmitters.empty();
-                    if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
-                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
-
-                    const uint32_t gpuAliveProxy = (emitter.gpuDrainRemaining > 0.f) ? 1u : 0u;
-                    ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, gpuAliveProxy, emitter.state, emitter.lastStep);
-
-                    const float maxLifeThisFrame =
-                        std::max(emitter.gpuMaxParticleLifetime, ComputeEmitterMaxLifetime(*emitter.program, emitter.lastStep.dynamicArena));
-                    if (emitter.lastStep.header.spawnCount > 0u || hasIncoming || emitter.lastStep.warmupSubsteps > 0u) {
-                        emitter.gpuDrainRemaining = std::max(emitter.gpuDrainRemaining, maxLifeThisFrame);
-                    } else if (frameIn.deltaSeconds > 0.f && emitter.gpuDrainRemaining > 0.f) {
-                        emitter.gpuDrainRemaining = std::max(0.f, emitter.gpuDrainRemaining - frameIn.deltaSeconds);
-                    }
-                    if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETING && emitter.gpuDrainRemaining <= 0.f)
-                        emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETE;
-                    if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE &&
-                        emitter.program->control.completionMode == ParticleCompletionMode::KILL_IMMEDIATELY) {
-                        emitter.gpuDrainRemaining       = 0.f;
-                        emitter.lastStep.resetRequested = true;
-                    }
-
-                    if (!instance.culled && instance.config.visible && emitter.state.lifecycleState != ParticleEmitterLifecycleState::COMPLETE) {
-                        const uint32_t reserved = std::min(allowedGpu, emitter.program->capacity);
-                        allowedGpu -= reserved;
-                        remainingGpu -= reserved;
-                    }
-
-                    // Link GPU parent event buffer into downstream GPU sub-emitters only when parent actually simulates this frame.
-                    const bool parentWillSim = !instance.culled && instance.config.visible && (emitter.lastStep.shouldSimulate || hasIncoming);
-                    if (parentWillSim) {
-                        for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
-                            const auto &rule = emitter.program->subEmitters[rIdx];
-                            if (rule.targetEmitterIndex >= instance.emitters.size())
-                                continue;
-                            GpuSubEmitterLink link;
-                            link.sourceInstanceId   = emitter.runtimeInstanceId;
-                            link.rule.eventCount    = MAX_PARTICLE_EVENTS_PER_FRAME;
-                            link.rule.spawnPerEvent = rule.spawnCount;
-                            link.rule.triggerFilter = static_cast<uint32_t>(rule.trigger);
-                            link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
-                            link.rule.probability   = rule.probability;
-                            link.rule.inheritVel    = rule.inheritVelocity;
-                            link.rule.inheritSize   = rule.inheritSizeScale;
-                            link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
-                            instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
-                        }
-                    }
+                } else if (em.gpuDrainRemaining > 0.f) {
+                    anyAlive = true;
+                    break;
                 }
             }
+            if (cue.draining && !anyAlive && !cue.instance.pending) {
+                FlushInstanceActiveSignals(cue.instance, WorldSignalEndReason::Completed);
+                removeMask[i] = true;
+            }
+        }
+        inCueSimLoop = false;
+
+        size_t writeIdx = 0u;
+        for (size_t i = 0; i < cueInstances.size(); ++i) {
+            if (!removeMask[i]) {
+                if (writeIdx != i) {
+                    cueInstances[writeIdx] = std::move(cueInstances[i]);
+                }
+                ++writeIdx;
+            }
+        }
+        cueInstances.resize(writeIdx);
+        for (auto &spawned : pendingCueSpawns) {
+            cueInstances.push_back(std::move(spawned));
+        }
+        pendingCueSpawns.clear();
+    }
+
+    void ParticleSystem::SimulateInstance(Instance                         &instance,
+                                          std::span<const ParticleViewInfo> views,
+                                          float                             time,
+                                          uint32_t                         &remainingCpu,
+                                          uint32_t                         &remainingGpu)
+    {
+        instance.culled    = false;
+        instance.rateScale = 1.f;
+        if (!views.empty()) {
+            const auto position = TransformPosition(instance.transform, {});
+            float      distance = std::numeric_limits<float>::max();
+            for (const auto &view : views) {
+                if (!instance.view || instance.view == view.id)
+                    distance = std::min(distance, (position - view.position).Length());
+            }
+            const float cullDistance = std::min(instance.lod.cullDistance, config.cullDistance);
+            const float lodStart     = std::min(instance.lod.startDistance, config.lodStart);
+            const float lodEnd       = std::max(lodStart, std::min(instance.lod.endDistance, config.lodEnd));
+            const float lodMinRate   = std::min(instance.lod.minRateScale, config.lodMinRate);
+            instance.culled          = distance >= cullDistance;
+            if (!instance.culled && distance > lodStart) {
+                const auto range   = std::max(1.f, lodEnd - lodStart);
+                const auto t       = std::min(1.f, (distance - lodStart) / range);
+                instance.rateScale = lodMinRate + (1.f - lodMinRate) * (1.f - t);
+            }
+        }
+
+        ResolveUserParams(instance);
+
+        const Matrix4 invTransform = instance.transform.Inverse();
+        const Matrix4 worldToEm    = IsFiniteMatrix(invTransform) ? invTransform : Matrix4::Identity();
+        uint32_t      allowedCpu   = instance.config.budget ? std::min(remainingCpu, instance.config.budget) : remainingCpu;
+        uint32_t      allowedGpu   = instance.config.budget ? std::min(remainingGpu, instance.config.budget) : remainingGpu;
+
+        for (auto &em : instance.emitters) {
+            em.emittedEvents.clear();
+            em.incomingSubEmitters.clear();
+        }
+
+        for (const uint32_t emIdx : instance.emitterOrder) {
+            if (emIdx >= instance.emitters.size())
+                continue;
+            auto &emitter = instance.emitters[emIdx];
+            if (!emitter.program)
+                continue;
+            if (!emitter.program->enabled) {
+                emitter.lastStep            = {};
+                emitter.lastCpuSimMs        = 0.f;
+                emitter.lastEffectiveBudget = 0u;
+                emitter.lastBudgetStarved   = false;
+                if (emitter.actualSimTarget == ParticleSimTarget::CPU && emitter.pool.aliveCount > 0u)
+                    emitter.pool.Reset();
+                continue;
+            }
+
+            const uint32_t    emBudget = (emitter.actualSimTarget == ParticleSimTarget::CPU) ? allowedCpu : allowedGpu;
+            const uint32_t    cpuHeadroom =
+                (emitter.actualSimTarget == ParticleSimTarget::CPU)
+                    ? (allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u)
+                    : allowedGpu;
+            EmitterFrameInput frameIn;
+            frameIn.deltaSeconds       = (!instance.culled && instance.config.autoplay) ? time : 0.f;
+            frameIn.emitterToWorld     = instance.transform;
+            frameIn.worldToEmitter     = worldToEm;
+            frameIn.componentRateScale = instance.config.rateScale;
+            frameIn.lodRateScale       = instance.rateScale;
+            frameIn.allowSpawn         = !instance.culled && instance.config.autoplay;
+            frameIn.culled             = instance.culled;
+            frameIn.maxSpawnBudget     = cpuHeadroom;
+            frameIn.resolvedUserParams = instance.resolvedUserParams;
+
+            emitter.lastEffectiveBudget = emBudget;
+            emitter.lastBudgetStarved   = (emBudget == 0u && frameIn.allowSpawn);
+
+            if (emitter.actualSimTarget == ParticleSimTarget::CPU) {
+                const auto t0          = std::chrono::steady_clock::now();
+                const bool hasIncoming = !emitter.incomingSubEmitters.empty();
+                if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
+                    emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
+
+                ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, emitter.pool.aliveCount, emitter.state, emitter.lastStep);
+                if (emitter.lastStep.shouldSimulate || hasIncoming) {
+                    std::vector<GpuParticleEvent> *evOut = emitter.program->eventTriggerMask != 0u ? &emitter.emittedEvents : nullptr;
+                    if (emitter.lastStep.shouldSimulate) {
+                        ParticleKernels::ExecuteParticleSpawn(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
+                                                              emitter.pool, evOut);
+                    }
+                    for (const auto &link : emitter.incomingSubEmitters) {
+                        const uint32_t subHeadroom = allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u;
+                        if (subHeadroom == 0u)
+                            break;
+                        if (!link.cpuEvents.empty()) {
+                            ParticleKernels::ExecuteParticleSpawnFromEvents(*emitter.program, emitter.lastStep.header,
+                                                                            emitter.lastStep.dynamicArena, link.rule, link.cpuEvents,
+                                                                            emitter.pool, evOut, subHeadroom);
+                        }
+                    }
+                    if (emitter.lastStep.shouldSimulate) {
+                        ParticleKernels::ExecuteSolverUpdate(*emitter.program, emitter.lastStep.header, emitter.lastStep.dynamicArena,
+                                                             emitter.pool, evOut);
+                    }
+                }
+                TrimPoolExcess(emitter.pool, allowedCpu);
+                const auto t1        = std::chrono::steady_clock::now();
+                emitter.lastCpuSimMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+                const uint32_t alive = emitter.pool.aliveCount;
+                allowedCpu -= std::min(allowedCpu, alive);
+                remainingCpu -= std::min(remainingCpu, alive);
+
+                // Fan out filtered CPU parent events to downstream sub-emitters (CPU or GPU).
+                if (!emitter.emittedEvents.empty()) {
+                    for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
+                        const auto &rule = emitter.program->subEmitters[rIdx];
+                        if (rule.targetEmitterIndex >= instance.emitters.size())
+                            continue;
+                        const uint32_t wantTrigger = static_cast<uint32_t>(rule.trigger);
+                        std::vector<GpuParticleEvent> filtered;
+                        for (const auto &evt : emitter.emittedEvents) {
+                            if (evt.trigger == wantTrigger)
+                                filtered.push_back(evt);
+                        }
+                        if (filtered.empty())
+                            continue;
+                        GpuSubEmitterLink link;
+                        link.rule.eventCount    = static_cast<uint32_t>(filtered.size());
+                        link.rule.spawnPerEvent = rule.spawnCount;
+                        link.rule.triggerFilter = wantTrigger;
+                        link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
+                        link.rule.probability   = rule.probability;
+                        link.rule.inheritVel    = rule.inheritVelocity;
+                        link.rule.inheritSize   = rule.inheritSizeScale;
+                        link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
+                        link.cpuEvents          = std::move(filtered);
+                        instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
+                    }
+                }
+            } else {
+                emitter.lastCpuSimMs   = 0.f;
+                const bool hasIncoming = !emitter.incomingSubEmitters.empty();
+                if (hasIncoming && frameIn.deltaSeconds > 0.f && emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE)
+                    emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETING;
+
+                const uint32_t gpuAliveProxy = (emitter.gpuDrainRemaining > 0.f) ? 1u : 0u;
+                ParticleKernels::ExecuteEmitterUpdate(*emitter.program, frameIn, gpuAliveProxy, emitter.state, emitter.lastStep);
+
+                const float maxLifeThisFrame =
+                    std::max(emitter.gpuMaxParticleLifetime, ComputeEmitterMaxLifetime(*emitter.program, emitter.lastStep.dynamicArena));
+                if (emitter.lastStep.header.spawnCount > 0u || hasIncoming || emitter.lastStep.warmupSubsteps > 0u) {
+                    emitter.gpuDrainRemaining = std::max(emitter.gpuDrainRemaining, maxLifeThisFrame);
+                } else if (frameIn.deltaSeconds > 0.f && emitter.gpuDrainRemaining > 0.f) {
+                    emitter.gpuDrainRemaining = std::max(0.f, emitter.gpuDrainRemaining - frameIn.deltaSeconds);
+                }
+                if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETING && emitter.gpuDrainRemaining <= 0.f)
+                    emitter.state.lifecycleState = ParticleEmitterLifecycleState::COMPLETE;
+                if (emitter.state.lifecycleState == ParticleEmitterLifecycleState::COMPLETE &&
+                    emitter.program->control.completionMode == ParticleCompletionMode::KILL_IMMEDIATELY) {
+                    emitter.gpuDrainRemaining       = 0.f;
+                    emitter.lastStep.resetRequested = true;
+                }
+
+                if (!instance.culled && instance.config.visible && emitter.state.lifecycleState != ParticleEmitterLifecycleState::COMPLETE) {
+                    const uint32_t reserved = std::min(allowedGpu, emitter.program->capacity);
+                    allowedGpu -= reserved;
+                    remainingGpu -= reserved;
+                }
+
+                // Link GPU parent event buffer into downstream GPU sub-emitters only when parent actually simulates this frame.
+                const bool parentWillSim = !instance.culled && instance.config.visible && (emitter.lastStep.shouldSimulate || hasIncoming);
+                if (parentWillSim) {
+                    for (uint32_t rIdx = 0u; rIdx < emitter.program->subEmitters.size(); ++rIdx) {
+                        const auto &rule = emitter.program->subEmitters[rIdx];
+                        if (rule.targetEmitterIndex >= instance.emitters.size())
+                            continue;
+                        GpuSubEmitterLink link;
+                        link.sourceInstanceId   = emitter.runtimeInstanceId;
+                        link.rule.eventCount    = MAX_PARTICLE_EVENTS_PER_FRAME;
+                        link.rule.spawnPerEvent = rule.spawnCount;
+                        link.rule.triggerFilter = static_cast<uint32_t>(rule.trigger);
+                        link.rule.inheritColor  = rule.inheritColor ? 1u : 0u;
+                        link.rule.probability   = rule.probability;
+                        link.rule.inheritVel    = rule.inheritVelocity;
+                        link.rule.inheritSize   = rule.inheritSizeScale;
+                        link.rule.ruleSeed      = PcgCombine(emitter.lastStep.header.frameSeed, emIdx, rIdx);
+                        instance.emitters[rule.targetEmitterIndex].incomingSubEmitters.push_back(std::move(link));
+                    }
+                }
+            }
+
+            EmitEmitterSignals(instance, emitter);
         }
     }
 
@@ -450,7 +931,18 @@ namespace sky::particle {
                     count += emitter.pool.aliveCount;
             }
         }
+        for (const auto &cue : cueInstances) {
+            for (const auto &emitter : cue.instance.emitters) {
+                if (emitter.actualSimTarget == ParticleSimTarget::CPU)
+                    count += emitter.pool.aliveCount;
+            }
+        }
         return count;
+    }
+
+    uint32_t ParticleSystem::GetActiveCueInstanceCount() const noexcept
+    {
+        return static_cast<uint32_t>(cueInstances.size());
     }
 
     std::vector<ParticleRuntimeInstanceTelemetry> ParticleSystem::CollectRuntimeTelemetry() const
@@ -725,7 +1217,14 @@ namespace sky::particle {
                 reconcile(nullptr);
             }
         }
-        std::erase_if(instances, [](const auto &entry) { return !entry.second.seen; });
+        for (auto it = instances.begin(); it != instances.end();) {
+            if (!it->second.seen) {
+                FlushInstanceActiveSignals(it->second, WorldSignalEndReason::Detached);
+                it = instances.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     std::shared_ptr<ParticleRenderFrame> ParticleSystem::BuildFrame(const World &inWorld, uint64_t frameRevision) const
@@ -734,10 +1233,9 @@ namespace sky::particle {
         frame->world    = inWorld.GetRuntimeId();
         frame->revision = frameRevision;
 
-        for (const auto &id : activeInstances) {
-            const auto &instance = instances.at(id);
+        const auto appendInstanceFrames = [&](const Instance &instance) {
             if (!instance.config.visible || instance.culled)
-                continue;
+                return;
             for (const uint32_t emIdx : instance.emitterOrder) {
                 if (emIdx >= instance.emitters.size())
                     continue;
@@ -780,6 +1278,13 @@ namespace sky::particle {
                     frame->gpuFrames.push_back(std::move(gpuFrame));
                 }
             }
+        };
+
+        for (const auto &id : activeInstances) {
+            appendInstanceFrames(instances.at(id));
+        }
+        for (const auto &cue : cueInstances) {
+            appendInstanceFrames(cue.instance);
         }
         return frame;
     }

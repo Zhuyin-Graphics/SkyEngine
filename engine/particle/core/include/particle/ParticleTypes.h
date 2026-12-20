@@ -17,6 +17,7 @@ namespace sky::particle {
     inline constexpr uint32_t MAX_PARTICLE_RENDERERS        = 16u;
     inline constexpr uint32_t MAX_PARTICLE_USER_PARAMETERS  = 128u;
     inline constexpr uint32_t MAX_PARTICLE_SUB_EMITTERS     = 8u;
+    inline constexpr uint32_t MAX_PARTICLE_SIGNAL_RULES     = 16u;
     inline constexpr uint32_t MAX_PARTICLE_EVENTS_PER_FRAME = 4096u;
     inline constexpr uint32_t MAX_PARTICLE_KEYS             = 4096u;
     inline constexpr uint32_t MAX_PARTICLE_SUB_UV_DIMENSION = 65535u;
@@ -42,6 +43,18 @@ namespace sky::particle {
     enum class ParticlePresetKind : uint8_t { SPARKS, CAMPFIRE_FLAME, SOFT_SMOKE, RADIAL_BURST, PRECIPITATION, VORTEX_SWIRL, END };
     enum class ParticleRingDistribution : uint8_t { RANDOM, UNIFORM, SWEEP_OVER_LIFE, END };
     enum class ParticleEventTrigger : uint8_t { ON_BIRTH, ON_DEATH, ON_COLLIDE, END };
+    enum class ParticleSignalTrigger : uint8_t {
+        ON_EMITTER_START = 0,
+        ON_EMITTER_LOOP,
+        ON_EMITTER_COMPLETE,
+        EMITTER_ACTIVE_STATE,
+        ON_BURST,
+        ON_PARTICLE_BIRTH,
+        ON_PARTICLE_DEATH,
+        ON_PARTICLE_COLLIDE,
+        END
+    };
+    enum class ParticleSignalAggregation : uint8_t { FIRST = 0, CENTROID, MAX_SPEED, END };
     enum class ParticleRibbonUvMode : uint8_t { STRETCH, TILE_WORLD, TILE_SEGMENT, END };
     enum class ParticleMeshPrimitive : uint8_t { CUBE, SPHERE, PYRAMID, RING_DISC, ASSET, END };
 

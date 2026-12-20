@@ -53,6 +53,19 @@ namespace {
         meshR.mesh      = Uuid::CreateFromString("00000000-0000-0000-0000-000000000003");
         smoke.renderers.push_back(ParticleRendererNode{Name("shard"), true, meshR});
         system.emitters.front().subEmitters.push_back(ParticleSubEmitterRule{Name("smoke"), ParticleEventTrigger::ON_DEATH, 2u, 0.75f, 0.5f, true, 0.f});
+        ParticleEmitterSignalRule burstSig;
+        burstSig.trigger     = ParticleSignalTrigger::ON_BURST;
+        burstSig.tag         = Name("sfx.sparks_burst");
+        burstSig.payloadJson = "burst";
+        system.emitters.front().signals.push_back(burstSig);
+        ParticleEmitterSignalRule deathSig;
+        deathSig.trigger            = ParticleSignalTrigger::ON_PARTICLE_DEATH;
+        deathSig.aggregation        = ParticleSignalAggregation::CENTROID;
+        deathSig.tag                = Name("sfx.smoke_pop");
+        deathSig.minIntervalSeconds = 0.05f;
+        deathSig.maxSignalsPerFrame = 4u;
+        deathSig.referenceCount     = 4u;
+        smoke.signals.push_back(deathSig);
         system.emitters.push_back(std::move(smoke));
         return system;
     }
@@ -218,6 +231,15 @@ TEST(ParticleEffectAsset, BinaryRoundTripPreservesCompiledSystemAndParamBlocks)
     EXPECT_EQ(dstE.subEmitters[0].trigger, ParticleEventTrigger::ON_DEATH);
     EXPECT_EQ(dstE.subEmitters[0].targetEmitterIndex, 1u);
     EXPECT_EQ(dstE.subEmitters[0].spawnCount, 2u);
+    ASSERT_EQ(dstE.signals.size(), 1u);
+    EXPECT_EQ(dstE.signals[0].trigger, ParticleSignalTrigger::ON_BURST);
+    EXPECT_EQ(dstE.signals[0].tag, Name("sfx.sparks_burst"));
+    EXPECT_EQ(dstE.signals[0].payloadJson, "burst");
+    ASSERT_EQ(decoded.system.emitters[1].signals.size(), 1u);
+    EXPECT_EQ(decoded.system.emitters[1].signals[0].trigger, ParticleSignalTrigger::ON_PARTICLE_DEATH);
+    EXPECT_EQ(decoded.system.emitters[1].signals[0].aggregation, ParticleSignalAggregation::CENTROID);
+    EXPECT_EQ(decoded.system.emitters[1].signals[0].tag, Name("sfx.smoke_pop"));
+    EXPECT_EQ(decoded.system.emitters[1].signals[0].referenceCount, 4u);
     ASSERT_EQ(decoded.system.emitters[1].renderers.size(), 2u);
     EXPECT_EQ(decoded.system.emitters[1].renderers[1].type, ParticleRendererType::MESH);
     EXPECT_EQ(decoded.system.emitters[1].renderers[1].mesh.ToString(), "00000000-0000-0000-0000-000000000003");
@@ -277,7 +299,7 @@ TEST(ParticleEffectAsset, RejectsTruncatedLegacyAndCorruptedProducts)
         OMemoryArchive      enumOut;
         BinaryOutputArchive ew(enumOut);
         ew.SaveValue(uint32_t{0x50454350u});
-        ew.SaveValue(uint32_t{7u});
+        ew.SaveValue(uint32_t{8u});
         ew.SaveValue(uint32_t{1u});
         ew.SaveValue(uint64_t{0u});
         ew.SaveValue(uint32_t{1u});

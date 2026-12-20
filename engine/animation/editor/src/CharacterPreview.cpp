@@ -86,7 +86,21 @@ namespace sky::animation::editor {
             .Property(CommonPropertyKey::ORDER, Any(8))
             .Member<&CharacterPreviewSettings::showBounds>("showBounds")
             .Property(CommonPropertyKey::LABEL, Any(std::string("Show bounds")))
-            .Property(CommonPropertyKey::ORDER, Any(9));
+            .Property(CommonPropertyKey::ORDER, Any(9))
+            .Member<&CharacterPreviewSettings::previewAttachmentMesh>("previewAttachmentMesh")
+            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMesh")))
+            .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment mesh")))
+            .Property(CommonPropertyKey::ORDER, Any(10))
+            .Member<&CharacterPreviewSettings::previewAttachmentMaterial>("previewAttachmentMaterial")
+            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMaterial")))
+            .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment material")))
+            .Property(CommonPropertyKey::ORDER, Any(11))
+            .Member<&CharacterPreviewSettings::previewAttachmentSocket>("previewAttachmentSocket")
+            .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment socket")))
+            .Property(CommonPropertyKey::ORDER, Any(12))
+            .Member<&CharacterPreviewSettings::previewAttachmentOffset>("previewAttachmentOffset")
+            .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment offset")))
+            .Property(CommonPropertyKey::ORDER, Any(13));
     }
     AnimationStatus ApplyImportedCharacterDefaults(CharacterPreviewSettings &settings)
     {
@@ -115,6 +129,8 @@ namespace sky::animation::editor {
     }
     void CharacterPreview::Close()
     {
+        signalBinder.Reset();
+        recentSignals.clear();
         if (session.session) {
             if (auto *provider = AssetPreviewProviderRegistry::Get()->GetProvider()) {
                 const auto closed = provider->CloseSession(session);
@@ -139,8 +155,18 @@ namespace sky::animation::editor {
             return;
         }
         inputDiagnostic.clear();
+        const auto sameOffset = [](const Transform &a, const Transform &b) {
+            return a.translation.x == b.translation.x && a.translation.y == b.translation.y && a.translation.z == b.translation.z &&
+                   a.scale.x == b.scale.x && a.scale.y == b.scale.y && a.scale.z == b.scale.z &&
+                   a.rotation.x == b.rotation.x && a.rotation.y == b.rotation.y && a.rotation.z == b.rotation.z &&
+                   a.rotation.w == b.rotation.w;
+        };
         rebuild = rebuild || value.mesh != settings.mesh || value.skin != settings.skin || value.skeleton != settings.skeleton ||
-                  value.material != settings.material || value.referencePose != settings.referencePose || value.loop != settings.loop;
+                  value.material != settings.material || value.referencePose != settings.referencePose || value.loop != settings.loop ||
+                  value.previewAttachmentMesh != settings.previewAttachmentMesh ||
+                  value.previewAttachmentMaterial != settings.previewAttachmentMaterial ||
+                  value.previewAttachmentSocket != settings.previewAttachmentSocket ||
+                  !sameOffset(value.previewAttachmentOffset, settings.previewAttachmentOffset);
         const bool rateChanged  = value.rate != settings.rate;
         const bool scrubChanged = value.scrubSeconds != settings.scrubSeconds;
         settings                = std::move(value);
@@ -327,6 +353,27 @@ namespace sky::animation::editor {
             diagnostic = "Cannot attach preview character";
             return false;
         }
+        if (!settings.referencePose && settings.previewAttachmentMesh && !settings.previewAttachmentSocket.empty()) {
+            auto prop = std::make_unique<Actor>(Uuid::Create());
+            prop->SetName("Preview attachment");
+            const auto *meshNode = ComponentType("StaticMeshComponent");
+            const auto *sockNode = ComponentType("SocketAttachmentComponent");
+            auto       *meshComp = meshNode ? prop->AddComponent(meshNode->info->registeredId) : nullptr;
+            auto       *sockComp = sockNode ? prop->AddComponent(sockNode->info->registeredId) : nullptr;
+            if (!meshComp || !Set(meshComp, *meshNode, "mesh", Any(settings.previewAttachmentMesh)) ||
+                !Set(meshComp, *meshNode, "material", Any(settings.previewAttachmentMaterial)) || !sockComp ||
+                !Set(sockComp, *sockNode, "targetActor", Any(actor)) || !SetEnum(sockComp, *sockNode, "targetKind", "Socket") ||
+                !Set(sockComp, *sockNode, "targetName", Any(settings.previewAttachmentSocket)) ||
+                !Set(sockComp, *sockNode, "localOffset", Any(settings.previewAttachmentOffset)) ||
+                !Set(sockComp, *sockNode, "enabled", Any(true))) {
+                diagnostic = "Preview attachment requires StaticMeshComponent and SocketAttachmentComponent";
+                return false;
+            }
+            if (!next->AttachToWorld(std::move(prop))) {
+                diagnostic = "Cannot attach preview socket prop";
+                return false;
+            }
+        }
         auto created = provider->CreateSession({next, camera, width, height});
         if (const auto *error = std::get_if<AssetPreviewError>(&created)) {
             diagnostic = error->message;
@@ -334,8 +381,25 @@ namespace sky::animation::editor {
         }
         session = std::get<AssetPreviewHandle>(created);
         world   = std::move(next);
+        signalBinder.Bind(&signalListener, world.Get());
         world->StartSimulation();
         return true;
+    }
+    void CharacterPreview::RecordSignal(const WorldSignal &signal)
+    {
+        if (signal.phase == WorldSignalPhase::StateTick)
+            return;
+        const char *phaseStr = "Instant";
+        switch (signal.phase) {
+        case WorldSignalPhase::Instant:    phaseStr = "Instant"; break;
+        case WorldSignalPhase::StateBegin: phaseStr = "StateBegin"; break;
+        case WorldSignalPhase::StateTick:  phaseStr = "StateTick"; break;
+        case WorldSignalPhase::StateEnd:   phaseStr = "StateEnd"; break;
+        default:                           break;
+        }
+        if (recentSignals.size() >= 16u)
+            recentSignals.pop_front();
+        recentSignals.push_back(PreviewSignalRecord{std::string(signal.tag.GetStr()), phaseStr, signal.payloadJson, signal.normalizedTime});
     }
     void CharacterPreview::Tick(float delta)
     {

@@ -90,6 +90,122 @@ namespace sky::animation {
             if (s == "CubicSpline" || s == "CUBIC_SPLINE") { out = AnimInterpolation::CubicSpline; return true; }
             return false;
         }
+
+        void SaveTransformBin(BinaryOutputArchive &ar, const Transform &tr)
+        {
+            ar.SaveValue(tr.translation.x);
+            ar.SaveValue(tr.translation.y);
+            ar.SaveValue(tr.translation.z);
+            ar.SaveValue(tr.scale.x);
+            ar.SaveValue(tr.scale.y);
+            ar.SaveValue(tr.scale.z);
+            ar.SaveValue(tr.rotation.x);
+            ar.SaveValue(tr.rotation.y);
+            ar.SaveValue(tr.rotation.z);
+            ar.SaveValue(tr.rotation.w);
+        }
+
+        bool LoadTransformBin(BinaryInputArchive &ar, Transform &tr)
+        {
+            ar.LoadValue(tr.translation.x);
+            ar.LoadValue(tr.translation.y);
+            ar.LoadValue(tr.translation.z);
+            ar.LoadValue(tr.scale.x);
+            ar.LoadValue(tr.scale.y);
+            ar.LoadValue(tr.scale.z);
+            ar.LoadValue(tr.rotation.x);
+            ar.LoadValue(tr.rotation.y);
+            ar.LoadValue(tr.rotation.z);
+            ar.LoadValue(tr.rotation.w);
+            return ar.IsValid() && IsFiniteTransform(tr);
+        }
+
+        bool ParseJsonTransformObj(const rapidjson::Value &obj, Transform &out, std::string &err)
+        {
+            if (!obj.IsObject()) {
+                err = "localOffset must be object";
+                return false;
+            }
+            Transform tr = Transform::GetIdentity();
+            if (obj.HasMember("translation")) {
+                const auto &v = obj["translation"];
+                if (!v.IsArray() || v.Size() != 3 || !v[0].IsNumber() || !v[1].IsNumber() || !v[2].IsNumber()) {
+                    err = "localOffset.translation must be [x,y,z]";
+                    return false;
+                }
+                tr.translation = {static_cast<float>(v[0].GetDouble()), static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble())};
+            }
+            if (obj.HasMember("scale")) {
+                const auto &v = obj["scale"];
+                if (!v.IsArray() || v.Size() != 3 || !v[0].IsNumber() || !v[1].IsNumber() || !v[2].IsNumber()) {
+                    err = "localOffset.scale must be [x,y,z]";
+                    return false;
+                }
+                tr.scale = {static_cast<float>(v[0].GetDouble()), static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble())};
+            }
+            if (obj.HasMember("eulerDeg")) {
+                const auto &v = obj["eulerDeg"];
+                if (!v.IsArray() || v.Size() != 3 || !v[0].IsNumber() || !v[1].IsNumber() || !v[2].IsNumber()) {
+                    err = "localOffset.eulerDeg must be [x,y,z]";
+                    return false;
+                }
+                tr.rotation.FromEulerYZX({static_cast<float>(v[0].GetDouble()), static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble())});
+            } else if (obj.HasMember("rotation")) {
+                const auto &v = obj["rotation"];
+                if (!v.IsArray() || v.Size() != 4 || !v[0].IsNumber() || !v[1].IsNumber() || !v[2].IsNumber() || !v[3].IsNumber()) {
+                    err = "localOffset.rotation must be [x,y,z,w]";
+                    return false;
+                }
+                tr.rotation = Quaternion(static_cast<float>(v[3].GetDouble()), static_cast<float>(v[0].GetDouble()),
+                                         static_cast<float>(v[1].GetDouble()), static_cast<float>(v[2].GetDouble()));
+                if (!IsFiniteQuat(tr.rotation) || tr.rotation.Dot(tr.rotation) <= 1e-8f) {
+                    err = "localOffset.rotation must be non-zero finite quaternion";
+                    return false;
+                }
+                tr.rotation.Normalize();
+            }
+            if (!IsFiniteTransform(tr)) {
+                err = "localOffset contains non-finite values";
+                return false;
+            }
+            out = tr;
+            return true;
+        }
+
+        bool IsNonIdentityTransform(const Transform &tr) noexcept
+        {
+            const Transform id = Transform::GetIdentity();
+            return std::abs(tr.translation.x - id.translation.x) > 1e-6f || std::abs(tr.translation.y - id.translation.y) > 1e-6f ||
+                   std::abs(tr.translation.z - id.translation.z) > 1e-6f || std::abs(tr.scale.x - id.scale.x) > 1e-6f ||
+                   std::abs(tr.scale.y - id.scale.y) > 1e-6f || std::abs(tr.scale.z - id.scale.z) > 1e-6f ||
+                   std::abs(tr.rotation.x - id.rotation.x) > 1e-6f || std::abs(tr.rotation.y - id.rotation.y) > 1e-6f ||
+                   std::abs(tr.rotation.z - id.rotation.z) > 1e-6f || std::abs(tr.rotation.w - id.rotation.w) > 1e-6f;
+        }
+
+        void WriteJsonTransformObj(rapidjson::PrettyWriter<rapidjson::StringBuffer> &w, const Transform &tr)
+        {
+            w.StartObject();
+            w.Key("translation");
+            w.StartArray();
+            w.Double(tr.translation.x);
+            w.Double(tr.translation.y);
+            w.Double(tr.translation.z);
+            w.EndArray();
+            w.Key("rotation");
+            w.StartArray();
+            w.Double(tr.rotation.x);
+            w.Double(tr.rotation.y);
+            w.Double(tr.rotation.z);
+            w.Double(tr.rotation.w);
+            w.EndArray();
+            w.Key("scale");
+            w.StartArray();
+            w.Double(tr.scale.x);
+            w.Double(tr.scale.y);
+            w.Double(tr.scale.z);
+            w.EndArray();
+            w.EndObject();
+        }
     } // namespace
 
     void AnimationClipAssetData::clear()
@@ -107,9 +223,11 @@ namespace sky::animation {
         channels.clear();
         curves.clear();
         events.clear();
+        notifyStates.clear();
         sourceTracks.clear();
         sourceCurves.clear();
         sourceEvents.clear();
+        sourceNotifyStates.clear();
         sourceAclBlob.clear();
         aclHint    = {};
         validation = {};
@@ -164,6 +282,23 @@ namespace sky::animation {
             ar.SaveValue(e.time);
             ar.SaveValue(e.name);
             ar.SaveValue(e.payloadJson);
+            ar.SaveValue(static_cast<uint8_t>(e.targetKind));
+            ar.SaveValue(e.targetName);
+            SaveTransformBin(ar, e.localOffset);
+            ar.SaveValue(e.minWeight);
+        }
+
+        ar.SaveValue(static_cast<uint32_t>(notifyStates.size()));
+        for (const auto &st : notifyStates) {
+            ar.SaveValue(st.startTime);
+            ar.SaveValue(st.endTime);
+            ar.SaveValue(st.name);
+            ar.SaveValue(st.payloadJson);
+            ar.SaveValue(static_cast<uint8_t>(st.targetKind));
+            ar.SaveValue(st.targetName);
+            SaveTransformBin(ar, st.localOffset);
+            ar.SaveValue(static_cast<uint8_t>(st.followTarget ? 1u : 0u));
+            ar.SaveValue(st.minWeight);
         }
     }
 
@@ -281,10 +416,62 @@ namespace sky::animation {
         events.resize(evCount);
         for (auto &e : events) {
             ar.LoadValue(e.time);
+            uint8_t tkRaw = 0;
             if (!LoadCheckedString(ar, e.name, 4096u, false) || !LoadCheckedString(ar, e.payloadJson, 65536u, true)) {
                 validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event entry");
                 return;
             }
+            ar.LoadValue(tkRaw);
+            if (!ar.IsValid() || !IsValidAnimNotifyTargetKind(tkRaw)) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event targetKind");
+                return;
+            }
+            e.targetKind = static_cast<AnimNotifyTargetKind>(tkRaw);
+            if (!LoadCheckedString(ar, e.targetName, 4096u, true) || !LoadTransformBin(ar, e.localOffset)) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event spatial binding");
+                return;
+            }
+            ar.LoadValue(e.minWeight);
+            if (!ar.IsValid() || !std::isfinite(e.minWeight) || e.minWeight < 0.f) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event minWeight");
+                return;
+            }
+        }
+
+        uint32_t nsCount = 0;
+        ar.LoadValue(nsCount);
+        if (!ar.IsValid() || nsCount > 4096u) {
+            validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state count");
+            return;
+        }
+        notifyStates.resize(nsCount);
+        for (auto &st : notifyStates) {
+            ar.LoadValue(st.startTime);
+            ar.LoadValue(st.endTime);
+            if (!LoadCheckedString(ar, st.name, 4096u, false) || !LoadCheckedString(ar, st.payloadJson, 65536u, true)) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state entry");
+                return;
+            }
+            uint8_t tkRaw = 0;
+            ar.LoadValue(tkRaw);
+            if (!ar.IsValid() || !IsValidAnimNotifyTargetKind(tkRaw)) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state targetKind");
+                return;
+            }
+            st.targetKind = static_cast<AnimNotifyTargetKind>(tkRaw);
+            if (!LoadCheckedString(ar, st.targetName, 4096u, true) || !LoadTransformBin(ar, st.localOffset)) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state spatial binding");
+                return;
+            }
+            uint8_t followRaw = 1;
+            ar.LoadValue(followRaw);
+            ar.LoadValue(st.minWeight);
+            if (!ar.IsValid() || !std::isfinite(st.startTime) || !std::isfinite(st.endTime) || st.startTime < 0.f ||
+                st.endTime < st.startTime || !std::isfinite(st.minWeight) || st.minWeight < 0.f) {
+                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state timing or weight");
+                return;
+            }
+            st.followTarget = (followRaw != 0u);
         }
 
         validation = ar.IsValid() ? AnimationStatus::Ok()
@@ -301,10 +488,11 @@ namespace sky::animation {
         frameRate        = clip.GetFrameRate();
         skeleton         = skeletonUuid;
         sourceFrameCount = clip.GetFrameCount();
-        sourceTracks     = clip.GetTracks();
-        sourceCurves     = clip.GetCurves();
-        sourceEvents     = clip.GetEvents();
-        aclHint          = hint;
+        sourceTracks       = clip.GetTracks();
+        sourceCurves       = clip.GetCurves();
+        sourceEvents       = clip.GetEvents();
+        sourceNotifyStates = clip.GetNotifyStates();
+        aclHint            = hint;
         if (clip.HasCompressedPayload()) {
             encoding            = ClipTrackEncoding::Acl;
             aclSkeletonLayout   = clip.GetCompressedPayload().GetSkeletonLayout();
@@ -326,8 +514,9 @@ namespace sky::animation {
         std::vector<uint8_t>           tmpBulk;
         std::vector<AnimChannelHeader> tmpChannels;
         std::vector<AnimCurveHeader>   tmpCurves;
-        std::vector<AnimEventHeader>   tmpEvents;
-        AnimBulkSlice                  tmpAclBlob{};
+        std::vector<AnimEventHeader>       tmpEvents;
+        std::vector<AnimNotifyStateHeader> tmpNotifyStates;
+        AnimBulkSlice                      tmpAclBlob{};
 
         if (!sourceAclBlob.empty() && encoding == ClipTrackEncoding::Acl) {
             AppendBytes(tmpBulk, sourceAclBlob.data(), sourceAclBlob.size(), tmpAclBlob);
@@ -367,14 +556,23 @@ namespace sky::animation {
 
         tmpEvents.reserve(sourceEvents.size());
         for (const auto &e : sourceEvents) {
-            tmpEvents.push_back(AnimEventHeader{e.time, std::string(e.name.GetStr()), e.payloadJson});
+            tmpEvents.push_back(AnimEventHeader{e.time, std::string(e.name.GetStr()), e.payloadJson, e.targetKind,
+                                                std::string(e.targetName.GetStr()), e.localOffset, e.minWeight});
         }
 
-        outBulk  = std::move(tmpBulk);
-        channels = std::move(tmpChannels);
-        curves   = std::move(tmpCurves);
-        events   = std::move(tmpEvents);
-        aclBlob  = tmpAclBlob;
+        tmpNotifyStates.reserve(sourceNotifyStates.size());
+        for (const auto &st : sourceNotifyStates) {
+            tmpNotifyStates.push_back(AnimNotifyStateHeader{st.startTime, st.endTime, std::string(st.name.GetStr()), st.payloadJson,
+                                                            st.targetKind, std::string(st.targetName.GetStr()), st.localOffset,
+                                                            st.followTarget, st.minWeight});
+        }
+
+        outBulk      = std::move(tmpBulk);
+        channels     = std::move(tmpChannels);
+        curves       = std::move(tmpCurves);
+        events       = std::move(tmpEvents);
+        notifyStates = std::move(tmpNotifyStates);
+        aclBlob      = tmpAclBlob;
         return AnimationStatus::Ok();
     }
 
@@ -607,7 +805,86 @@ namespace sky::animation {
                     }
                     m.payloadJson = eVal["payload"].GetString();
                 }
+                if (eVal.HasMember("targetKind")) {
+                    if (!eVal["targetKind"].IsString() || !ParseAnimNotifyTargetKind(eVal["targetKind"].GetString(), m.targetKind)) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim event targetKind is invalid");
+                    }
+                }
+                if (eVal.HasMember("targetName")) {
+                    if (!eVal["targetName"].IsString()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim event targetName must be string");
+                    }
+                    m.targetName = Name(eVal["targetName"].GetString());
+                }
+                if (eVal.HasMember("localOffset")) {
+                    std::string err;
+                    if (!ParseJsonTransformObj(eVal["localOffset"], m.localOffset, err)) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim event " + err);
+                    }
+                }
+                if (eVal.HasMember("minWeight")) {
+                    if (!eVal["minWeight"].IsNumber()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim event minWeight must be number");
+                    }
+                    m.minWeight = static_cast<float>(eVal["minWeight"].GetDouble());
+                }
                 if (const auto s = parsedClip.AddEvent(std::move(m)); !s) {
+                    return s;
+                }
+            }
+        }
+
+        if (doc.HasMember("notifyStates")) {
+            if (!doc["notifyStates"].IsArray()) {
+                return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim 'notifyStates' must be array");
+            }
+            for (const auto &nsVal : doc["notifyStates"].GetArray()) {
+                if (!nsVal.IsObject() || !nsVal.HasMember("name") || !nsVal["name"].IsString() ||
+                    !nsVal.HasMember("startTime") || !nsVal["startTime"].IsNumber() ||
+                    !nsVal.HasMember("endTime") || !nsVal["endTime"].IsNumber()) {
+                    return AnimationStatus::Error(AnimationError::InvalidChannel,
+                                                  ".anim notifyState requires 'name', numeric 'startTime', and numeric 'endTime'");
+                }
+                AnimNotifyState st;
+                st.name      = Name(nsVal["name"].GetString());
+                st.startTime = static_cast<float>(nsVal["startTime"].GetDouble());
+                st.endTime   = static_cast<float>(nsVal["endTime"].GetDouble());
+                if (nsVal.HasMember("payload")) {
+                    if (!nsVal["payload"].IsString()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState payload must be string");
+                    }
+                    st.payloadJson = nsVal["payload"].GetString();
+                }
+                if (nsVal.HasMember("targetKind")) {
+                    if (!nsVal["targetKind"].IsString() || !ParseAnimNotifyTargetKind(nsVal["targetKind"].GetString(), st.targetKind)) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState targetKind is invalid");
+                    }
+                }
+                if (nsVal.HasMember("targetName")) {
+                    if (!nsVal["targetName"].IsString()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState targetName must be string");
+                    }
+                    st.targetName = Name(nsVal["targetName"].GetString());
+                }
+                if (nsVal.HasMember("localOffset")) {
+                    std::string err;
+                    if (!ParseJsonTransformObj(nsVal["localOffset"], st.localOffset, err)) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState " + err);
+                    }
+                }
+                if (nsVal.HasMember("followTarget")) {
+                    if (!nsVal["followTarget"].IsBool()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState followTarget must be bool");
+                    }
+                    st.followTarget = nsVal["followTarget"].GetBool();
+                }
+                if (nsVal.HasMember("minWeight")) {
+                    if (!nsVal["minWeight"].IsNumber()) {
+                        return AnimationStatus::Error(AnimationError::InvalidChannel, ".anim notifyState minWeight must be number");
+                    }
+                    st.minWeight = static_cast<float>(nsVal["minWeight"].GetDouble());
+                }
+                if (const auto s = parsedClip.AddNotifyState(std::move(st)); !s) {
                     return s;
                 }
             }
@@ -754,6 +1031,61 @@ namespace sky::animation {
                     w.Key("payload");
                     w.String(e.payloadJson.c_str());
                 }
+                if (e.targetKind != AnimNotifyTargetKind::ActorRoot) {
+                    w.Key("targetKind");
+                    w.String(AnimNotifyTargetKindToString(e.targetKind));
+                }
+                if (!e.targetName.GetStr().empty()) {
+                    w.Key("targetName");
+                    w.String(e.targetName.GetStr().data(), static_cast<rapidjson::SizeType>(e.targetName.GetStr().size()));
+                }
+                if (IsNonIdentityTransform(e.localOffset)) {
+                    w.Key("localOffset");
+                    WriteJsonTransformObj(w, e.localOffset);
+                }
+                if (e.minWeight > 0.f) {
+                    w.Key("minWeight");
+                    w.Double(e.minWeight);
+                }
+                w.EndObject();
+            }
+            w.EndArray();
+        }
+        if (!clip.GetNotifyStates().empty()) {
+            w.Key("notifyStates");
+            w.StartArray();
+            for (const auto &st : clip.GetNotifyStates()) {
+                w.StartObject();
+                w.Key("name");
+                w.String(st.name.GetStr().data(), static_cast<rapidjson::SizeType>(st.name.GetStr().size()));
+                w.Key("startTime");
+                w.Double(st.startTime);
+                w.Key("endTime");
+                w.Double(st.endTime);
+                if (!st.payloadJson.empty()) {
+                    w.Key("payload");
+                    w.String(st.payloadJson.c_str());
+                }
+                if (st.targetKind != AnimNotifyTargetKind::ActorRoot) {
+                    w.Key("targetKind");
+                    w.String(AnimNotifyTargetKindToString(st.targetKind));
+                }
+                if (!st.targetName.GetStr().empty()) {
+                    w.Key("targetName");
+                    w.String(st.targetName.GetStr().data(), static_cast<rapidjson::SizeType>(st.targetName.GetStr().size()));
+                }
+                if (IsNonIdentityTransform(st.localOffset)) {
+                    w.Key("localOffset");
+                    WriteJsonTransformObj(w, st.localOffset);
+                }
+                if (!st.followTarget) {
+                    w.Key("followTarget");
+                    w.Bool(false);
+                }
+                if (st.minWeight > 0.f) {
+                    w.Key("minWeight");
+                    w.Double(st.minWeight);
+                }
                 w.EndObject();
             }
             w.EndArray();
@@ -838,7 +1170,32 @@ namespace sky::animation {
             }
 
             for (const auto &ev : d.events) {
-                if (const auto s = c->AddEvent({ev.time, Name(ev.name.c_str()), ev.payloadJson}); !s) {
+                AnimEventMarker m;
+                m.time        = ev.time;
+                m.name        = Name(ev.name.c_str());
+                m.payloadJson = ev.payloadJson;
+                m.targetKind  = ev.targetKind;
+                m.targetName  = ev.targetName.empty() ? Name{} : Name(ev.targetName.c_str());
+                m.localOffset = ev.localOffset;
+                m.minWeight   = ev.minWeight;
+                if (const auto s = c->AddEvent(std::move(m)); !s) {
+                    buildStatus = s;
+                    return {};
+                }
+            }
+
+            for (const auto &ns : d.notifyStates) {
+                AnimNotifyState st;
+                st.startTime    = ns.startTime;
+                st.endTime      = ns.endTime;
+                st.name         = Name(ns.name.c_str());
+                st.payloadJson  = ns.payloadJson;
+                st.targetKind   = ns.targetKind;
+                st.targetName   = ns.targetName.empty() ? Name{} : Name(ns.targetName.c_str());
+                st.localOffset  = ns.localOffset;
+                st.followTarget = ns.followTarget;
+                st.minWeight    = ns.minWeight;
+                if (const auto s = c->AddNotifyState(std::move(st)); !s) {
                     buildStatus = s;
                     return {};
                 }

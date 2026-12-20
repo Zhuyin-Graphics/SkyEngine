@@ -2,6 +2,7 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <particle/world/ParticleComponent.h>
+#include <particle/world/ParticleCueComponent.h>
 #include <particle/world/ParticleSystem.h>
 
 #include <memory>
@@ -11,7 +12,9 @@ namespace sky::particle {
     public:
         void RegisterMeta() override
         {
-            ParticleComponent::Reflect(SerializationContext::Get());
+            auto *ctx = SerializationContext::Get();
+            ParticleComponent::Reflect(ctx);
+            ParticleCueComponent::Reflect(ctx);
         }
         bool Init(const StartArguments &) override
         {

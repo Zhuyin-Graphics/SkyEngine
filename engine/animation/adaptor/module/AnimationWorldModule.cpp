@@ -1,3 +1,4 @@
+#include <animation/IAnimationAttachmentControl.h>
 #include <animation/IAnimationClipSource.h>
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/IAnimationPoseContributor.h>
@@ -38,6 +39,7 @@ namespace sky::animation {
                 Interface<IAnimationInstanceControl>::Get()->GetApi() != nullptr ||
                 Interface<IAnimationPoseQuery>::Get()->GetApi() != nullptr ||
                 Interface<IAnimationPoseContributionRegistry>::Get()->GetApi() != nullptr ||
+                Interface<IAnimationAttachmentControl>::Get()->GetApi() != nullptr ||
                 Interface<aurora::ISkeletalPoseSource>::Get()->GetApi() != nullptr ||
                 Interface<aurora::ISkeletalRigSource>::Get()->GetApi() != nullptr ||
                 WorldSubSystemRegistry::Get().IsRegistered(Name(ANIMATION_WORLD_SYSTEM))) {
@@ -102,6 +104,7 @@ namespace sky::animation {
             Interface<IAnimationInstanceControl>::Get()->Register(*host);
             Interface<IAnimationPoseQuery>::Get()->Register(*host);
             Interface<IAnimationPoseContributionRegistry>::Get()->Register(*host);
+            Interface<IAnimationAttachmentControl>::Get()->Register(*host);
             Interface<aurora::ISkeletalPoseSource>::Get()->Register(*host);
             initialized = true;
             return true;
@@ -132,6 +135,9 @@ namespace sky::animation {
             }
             if (Interface<IAnimationPoseContributionRegistry>::Get()->GetApi() == host.get()) {
                 Interface<IAnimationPoseContributionRegistry>::Get()->UnRegister();
+            }
+            if (Interface<IAnimationAttachmentControl>::Get()->GetApi() == host.get()) {
+                Interface<IAnimationAttachmentControl>::Get()->UnRegister();
             }
             if (Interface<aurora::ISkeletalPoseSource>::Get()->GetApi() == host.get()) {
                 Interface<aurora::ISkeletalPoseSource>::Get()->UnRegister();

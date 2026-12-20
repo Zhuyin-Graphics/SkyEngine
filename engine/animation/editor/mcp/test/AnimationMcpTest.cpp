@@ -206,6 +206,11 @@ TEST_F(AnimationMcpFixture, EndToEndSkeletonSkinClipGraphBindingAttachmentAndPre
         EXPECT_TRUE(sDoc.HasMember("graphNodeKinds"));
         EXPECT_TRUE(sDoc.HasMember("skinSolverModes"));
         EXPECT_TRUE(sDoc.HasMember("proceduralClipPresets"));
+        EXPECT_TRUE(sDoc.HasMember("notifyTargetKinds"));
+        EXPECT_TRUE(sDoc.HasMember("eventPhases"));
+        EXPECT_TRUE(sDoc.HasMember("attachmentMissingPolicies"));
+        ASSERT_TRUE(sDoc.HasMember("components") && sDoc["components"].IsObject());
+        EXPECT_TRUE(sDoc["components"].HasMember("AttachmentSignalBinding"));
     }
 
     // 2. Create humanoid skeleton via MCP & verify socket edit preserves layoutSignature.
@@ -307,21 +312,26 @@ TEST_F(AnimationMcpFixture, EndToEndSkeletonSkinClipGraphBindingAttachmentAndPre
         ASSERT_EQ(doc["samples"].Size(), 2u);
     }
 
-    // Edit clip: mirror & add event.
+    // Edit clip: mirror & add spatial event + notifyState.
     {
         const std::string args = std::string(R"json({"assetUuid": ")json") + walkClipUuid +
-                                 R"json(", "op": "make_loopable", "blendFrames": 3, "upsertEvents": [{"time": 0.75, "name": "FootstepR"}], "cook": false})json";
+                                 R"json(", "op": "make_loopable", "blendFrames": 3, "upsertEvents": [{"time": 0.75, "name": "FootstepR", "targetKind": "Socket", "targetName": "hand_r_weapon", "minWeight": 0.1}], "notifyStates": [{"name": "vfx.trail", "startTime": 0.05, "endTime": 0.5, "targetKind": "Socket", "targetName": "hand_r_weapon", "followTarget": true, "minWeight": 0.1}], "cook": false})json";
         const auto res = CallToolSync("animation_clip", args);
         ASSERT_TRUE(res.status) << res.status.message;
         rapidjson::Document doc;
         ASSERT_TRUE(ParseJson(res.contentJson, doc));
         EXPECT_GE(doc["eventCount"].GetUint64(), 2u);
+        EXPECT_EQ(doc["notifyStateCount"].GetUint64(), 1u);
     }
 
     // Read clip resource.
     {
         const auto cRes = ReadResourceSync("sky://animation/clip/" + walkClipUuid);
         ASSERT_TRUE(cRes.status) << cRes.status.message;
+        rapidjson::Document doc;
+        ASSERT_TRUE(ParseJson(cRes.content, doc));
+        ASSERT_TRUE(doc.HasMember("notifyStates") && doc["notifyStates"].IsArray());
+        EXPECT_EQ(doc["notifyStates"].Size(), 1u);
     }
 
     // 5. Create & edit Graph v3 asset.
@@ -394,13 +404,19 @@ TEST_F(AnimationMcpFixture, EndToEndSkeletonSkinClipGraphBindingAttachmentAndPre
     {
         const std::string args = std::string(R"json({"actorUuid": ")json") + weapon->GetUuid().ToString() +
                                  R"json(", "attachment": {"targetActorUuid": ")json" + hero->GetUuid().ToString() +
-                                 R"json(", "targetKind": "Socket", "targetName": "hand_r_weapon"}})json";
+                                 R"json(", "targetKind": "Socket", "targetName": "hand_r_weapon", "slotName": "MainHand", "followPosition": true, "followRotation": true, "blendDuration": 0.15, "scaleRule": "IgnoreBoneScale", "missingPolicy": "HideAndWarn", "signalBindings": [{"signalTag": "equip.sheathe", "targetKind": "Socket", "targetName": "back_shield", "blendDuration": 0.2}]}})json";
         const auto res = CallToolSync("animation_scene_edit", args);
         ASSERT_TRUE(res.status) << res.status.message;
         auto *sa = weapon->GetComponent<SocketAttachmentComponent>();
         ASSERT_NE(sa, nullptr);
         EXPECT_EQ(sa->GetTargetActor(), hero->GetUuid());
         EXPECT_EQ(sa->GetTargetName(), "hand_r_weapon");
+        EXPECT_EQ(sa->GetSlotName(), "MainHand");
+        EXPECT_EQ(sa->GetScaleRule(), SocketScaleRule::IgnoreBoneScale);
+        EXPECT_EQ(sa->GetMissingPolicy(), AttachmentMissingPolicy::HideAndWarn);
+        EXPECT_FLOAT_EQ(sa->GetBlendDuration(), 0.15f);
+        ASSERT_EQ(sa->GetSignalBindings().size(), 1u);
+        EXPECT_EQ(sa->GetSignalBindings()[0].signalTag, "equip.sheathe");
     }
 
     // Pump world ticks + asset executor so products bind cleanly.
@@ -431,6 +447,73 @@ TEST_F(AnimationMcpFixture, EndToEndSkeletonSkinClipGraphBindingAttachmentAndPre
         ASSERT_TRUE(doc.HasMember("socketWorldPositions"));
         EXPECT_TRUE(doc["socketWorldPositions"].HasMember("hand_r_weapon"));
         EXPECT_TRUE(doc["socketWorldPositions"].HasMember("back_shield"));
+        EXPECT_TRUE(doc.HasMember("recentEvents") && doc["recentEvents"].IsArray());
+    }
+
+    // Unknown montage slot on locomotion_sm must fail explicitly.
+    {
+        const std::string badSlot = std::string(R"json({"actorUuid": ")json") + hero->GetUuid().ToString() +
+                                    R"json(", "action": "play_montage", "slotName": "UpperBody", "clipUuid": ")json" + walkClipUuid +
+                                    R"json("})json";
+        const auto res = CallToolSync("animation_preview", badSlot);
+        EXPECT_FALSE(res.status);
+    }
+
+    // Create a Graph containing a Slot("UpperBody"), cook, bind, play/stop montage via MCP, and verify recentEvents.
+    {
+        const Uuid clipNodeId = Uuid::Create();
+        const Uuid slotNodeId = Uuid::Create();
+        const Uuid outNodeId  = Uuid::Create();
+        const std::string slotGraphArgs =
+            std::string(R"json({"path": "Project/anim/slot_hero.graph", "cook": false, "graph": {"version": 3, "skeleton": ")json") + skelUuid +
+            R"json(", "output": ")json" + outNodeId.ToString() +
+            R"json(", "nodes": [{"id": ")json" + clipNodeId.ToString() + R"json(", "kind": "Clip", "name": "Idle", "clip": ")json" + idleClipUuid +
+            R"json("}, {"id": ")json" + slotNodeId.ToString() + R"json(", "kind": "Slot", "name": "UpperBody", "slotName": "UpperBody"}, {"id": ")json" +
+            outNodeId.ToString() + R"json(", "kind": "Output", "name": "Output"}], "links": [{"id": ")json" + Uuid::Create().ToString() +
+            R"json(", "fromNode": ")json" + clipNodeId.ToString() + R"json(", "fromPin": "Result", "toNode": ")json" + slotNodeId.ToString() +
+            R"json(", "toPin": "Pose"}, {"id": ")json" + Uuid::Create().ToString() + R"json(", "fromNode": ")json" + slotNodeId.ToString() +
+            R"json(", "fromPin": "Result", "toNode": ")json" + outNodeId.ToString() + R"json(", "toPin": "Pose"}]}})json";
+        const auto gRes = CallToolSync("animation_graph", slotGraphArgs);
+        ASSERT_TRUE(gRes.status) << gRes.status.message;
+        rapidjson::Document gDoc;
+        ASSERT_TRUE(ParseJson(gRes.contentJson, gDoc));
+        const std::string slotGraphUuid = gDoc["assetUuid"].GetString();
+        ASSERT_NO_FATAL_FAILURE(CookSourceNow(slotGraphUuid, ".graph"));
+
+        auto *montageActor = world->CreateActor("MontageHero");
+        auto *mc           = montageActor->AddComponent<AnimationComponent>();
+        ASSERT_NE(mc, nullptr);
+        AnimationComponentData mData;
+        mData.mode     = AnimationMode::Graph;
+        mData.skeleton = Uuid::CreateFromString(skelUuid);
+        mData.graph    = Uuid::CreateFromString(slotGraphUuid);
+        mData.autoplay = true;
+        ASSERT_TRUE(mc->SetConfig(mData));
+        for (int i = 0; i < 4; ++i) {
+            world->Tick(0.f);
+            AssetExecutor::Get()->WaitForAll();
+        }
+
+        const std::string playArgs = std::string(R"json({"actorUuid": ")json") + montageActor->GetUuid().ToString() +
+                                     R"json(", "action": "play_montage", "slotName": "UpperBody", "clipUuid": ")json" + walkClipUuid +
+                                     R"json(", "blendIn": 0.05, "blendOut": 0.1, "playRate": 1.0})json";
+        const auto playRes = CallToolSync("animation_preview", playArgs);
+        ASSERT_TRUE(playRes.status) << playRes.status.message;
+        for (int i = 0; i < 4; ++i) {
+            world->Tick(0.15f);
+            AssetExecutor::Get()->WaitForAll();
+        }
+
+        const std::string stopArgs = std::string(R"json({"actorUuid": ")json") + montageActor->GetUuid().ToString() +
+                                     R"json(", "action": "stop_montage", "slotName": "UpperBody"})json";
+        const auto stopRes = CallToolSync("animation_preview", stopArgs);
+        ASSERT_TRUE(stopRes.status) << stopRes.status.message;
+        rapidjson::Document doc;
+        ASSERT_TRUE(ParseJson(stopRes.contentJson, doc));
+        ASSERT_TRUE(doc.HasMember("recentEvents") && doc["recentEvents"].IsArray());
+        EXPECT_GT(doc["recentEvents"].Size(), 0u);
+        world->DetachFromWorld(montageActor);
+        world->Tick(0.f);
     }
 
     // Unknown graph parameter in preview must fail explicitly.

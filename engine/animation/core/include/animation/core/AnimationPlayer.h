@@ -33,21 +33,23 @@ namespace sky {
 
         void Stop() noexcept;
         bool Seek(float timeSeconds) noexcept;
+        void FlushNotifyStates(animation::AnimEventEndReason reason, animation::AnimEventQueue *outEvents);
 
-        // Advances playback clock, optionally collecting crossed clip markers into outEvents.
+        // Advances playback clock, optionally collecting crossed clip markers and notify states into outEvents.
         AnimPlaybackAdvanceResult Advance(float                     deltaTime,
                                           float                     weight    = 1.f,
                                           const Uuid               &sourceId  = {},
                                           animation::AnimEventQueue *outEvents = nullptr);
 
     private:
-        AnimClipPtr clip;
-        float       currentTime = 0.f;
-        double      elapsedTime = 0.0;
-        float       playRate    = 1.f;
-        bool        playing     = true;
-        bool        loop        = true;
-        bool        atStartZero = true;
+        AnimClipPtr                       clip;
+        float                             currentTime = 0.f;
+        double                            elapsedTime = 0.0;
+        float                             playRate    = 1.f;
+        bool                              playing     = true;
+        bool                              loop        = true;
+        bool                              atStartZero = true;
+        animation::AnimNotifyStateTracker notifyStateTracker;
     };
 
 } // namespace sky

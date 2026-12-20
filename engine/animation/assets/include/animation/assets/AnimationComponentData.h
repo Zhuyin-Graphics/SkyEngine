@@ -58,40 +58,60 @@ namespace sky::animation {
         bool operator==(const AnimationComponentData &) const = default;
     };
 
-    enum class AttachmentTargetKind : uint8_t {
-        Socket = 0,
-        Bone,
-        END
+    struct AttachmentSignalBinding {
+        std::string          signalTag;
+        AttachmentTargetKind targetKind          = AttachmentTargetKind::Socket;
+        std::string          targetName;
+        bool                 overrideLocalOffset = false;
+        Transform            localOffset;
+        float                blendDuration       = 0.f;
+        bool                 detachOnSignal      = false;
+        bool                 keepWorldOnDetach   = true;
+
+        bool operator==(const AttachmentSignalBinding &rhs) const noexcept
+        {
+            return signalTag == rhs.signalTag && targetKind == rhs.targetKind && targetName == rhs.targetName &&
+                   overrideLocalOffset == rhs.overrideLocalOffset &&
+                   localOffset.translation == rhs.localOffset.translation &&
+                   localOffset.scale == rhs.localOffset.scale &&
+                   localOffset.rotation.x == rhs.localOffset.rotation.x &&
+                   localOffset.rotation.y == rhs.localOffset.rotation.y &&
+                   localOffset.rotation.z == rhs.localOffset.rotation.z &&
+                   localOffset.rotation.w == rhs.localOffset.rotation.w &&
+                   blendDuration == rhs.blendDuration && detachOnSignal == rhs.detachOnSignal &&
+                   keepWorldOnDetach == rhs.keepWorldOnDetach;
+        }
     };
-
-    constexpr bool IsValidAttachmentTargetKind(uint32_t raw) noexcept
-    {
-        return raw < static_cast<uint32_t>(AttachmentTargetKind::END);
-    }
-
-    enum class AttachmentMissingPolicy : uint8_t {
-        KeepLocal = 0,
-        SnapToTargetRoot,
-        HideAndWarn,
-        END
-    };
-
-    constexpr bool IsValidAttachmentMissingPolicy(uint32_t raw) noexcept
-    {
-        return raw < static_cast<uint32_t>(AttachmentMissingPolicy::END);
-    }
 
     struct SocketAttachmentComponentData {
         // Empty UUID resolves dynamically to the actor's parent TransformComponent actor.
-        Uuid                    targetActor;
-        AttachmentTargetKind    targetKind    = AttachmentTargetKind::Socket;
-        std::string             targetName;
-        Transform               localOffset;
-        SocketScaleRule         scaleRule     = SocketScaleRule::InheritBone;
-        AttachmentMissingPolicy missingPolicy = AttachmentMissingPolicy::KeepLocal;
-        bool                    enabled       = true;
+        Uuid                                 targetActor;
+        AttachmentTargetKind                 targetKind     = AttachmentTargetKind::Socket;
+        std::string                          targetName;
+        Transform                            localOffset;
+        SocketScaleRule                      scaleRule      = SocketScaleRule::InheritBone;
+        AttachmentMissingPolicy              missingPolicy  = AttachmentMissingPolicy::KeepLocal;
+        bool                                 enabled        = true;
+        std::string                          slotName;
+        bool                                 followPosition = true;
+        bool                                 followRotation = true;
+        float                                blendDuration  = 0.f;
+        std::vector<AttachmentSignalBinding> signalBindings;
 
-        bool operator==(const SocketAttachmentComponentData &) const = default;
+        bool operator==(const SocketAttachmentComponentData &rhs) const noexcept
+        {
+            return targetActor == rhs.targetActor && targetKind == rhs.targetKind && targetName == rhs.targetName &&
+                   localOffset.translation == rhs.localOffset.translation &&
+                   localOffset.scale == rhs.localOffset.scale &&
+                   localOffset.rotation.x == rhs.localOffset.rotation.x &&
+                   localOffset.rotation.y == rhs.localOffset.rotation.y &&
+                   localOffset.rotation.z == rhs.localOffset.rotation.z &&
+                   localOffset.rotation.w == rhs.localOffset.rotation.w &&
+                   scaleRule == rhs.scaleRule && missingPolicy == rhs.missingPolicy && enabled == rhs.enabled &&
+                   slotName == rhs.slotName && followPosition == rhs.followPosition &&
+                   followRotation == rhs.followRotation && blendDuration == rhs.blendDuration &&
+                   signalBindings == rhs.signalBindings;
+        }
     };
 
     struct AnimationWorldConfig {

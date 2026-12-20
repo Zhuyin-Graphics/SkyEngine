@@ -4,28 +4,40 @@
 
 #include <audio/AudioAssetReflection.h>
 #include <audio/AudioBus.h>
+#include <audio/AudioClip.h>
 #include <audio/AudioEngine.h>
 #include <audio/AudioListener.h>
 #include <audio/AudioRegistry.h>
 #include <audio/AudioSource.h>
 #include <audio/AudioSystem.h>
 #include <audio/AudioWorldHost.h>
+#include <audio/components/AudioCueBankComponent.h>
 #include <audio/components/AudioSourceComponent.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/TransformComponent.h>
+#include <framework/world/WorldSignal.h>
 #include <gtest/gtest.h>
 
 using namespace sky;
 
 namespace {
     struct PlaybackState {
-        bool  device              = false;
-        bool  releasedAfterDevice = false;
-        int   sources             = 0;
-        int   positionUpdates     = 0;
-        int   playCalls           = 0;
-        int   stopCalls           = 0;
-        float lastVolume          = 1.f;
+        bool        device              = false;
+        bool        releasedAfterDevice = false;
+        int         sources             = 0;
+        int         positionUpdates     = 0;
+        int         playCalls           = 0;
+        int         stopCalls           = 0;
+        float       lastVolume          = 1.f;
+        Vector3     lastPosition        = VEC3_ZERO;
+        std::string lastBusName;
+    };
+
+    class TestClip final : public AudioClip {
+    public:
+        bool Load() override { return true; }
+        void Unload() override {}
+        bool IsLoaded() const override { return true; }
     };
 
     class TestSource final : public AudioSource {
@@ -72,14 +84,18 @@ namespace {
         void SetLoop(bool) override
         {
         }
-        void SetBus(AudioBus *) override
+        void SetBus(AudioBus *bus) override
         {
+            if (bus != nullptr) {
+                state.lastBusName = bus->GetName();
+            }
         }
         void SetSpatialBlend(float) override
         {
         }
-        void SetPosition(const Vector3 &) override
+        void SetPosition(const Vector3 &pos) override
         {
+            state.lastPosition = pos;
             ++state.positionUpdates;
         }
         void SetVelocity(const Vector3 &) override
@@ -261,6 +277,153 @@ TEST(AudioWorldTest, PlayOnStartDefersUntilSimulationAndDataChangesPushParams)
     EXPECT_EQ(state.stopCalls, 2);
     EXPECT_FALSE(source->GetSource()->IsPlaying());
     EXPECT_FALSE(runtimeSource->GetSource()->IsPlaying());
+
+    host.Drain();
+    registry->UnRegister();
+    world.Reset(nullptr);
+}
+
+TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerAndReclaim)
+{
+    PlaybackState state;
+    auto         *registry = AudioRegistry::Get();
+    registry->Register(new TestFactory(state));
+    ASSERT_TRUE(registry->CreateEngine());
+    AudioWorldHost host;
+    WorldPtr       world  = World::CreateWorld();
+    auto           system = host.CreateSystem();
+    auto          *audio  = system.get();
+    EXPECT_EQ(audio->GetTickPhase(), WorldSubSystemPhase::Presentation);
+    world->AddSubSystem(Name(AudioSystem::NAME.data()), system.release());
+
+    // Verify AudioSystem::Play sets 3D position + bus and Tick reclaims stopped one-shots.
+    AudioPlaybackDesc oneShotDesc;
+    oneShotDesc.position = Vector3{3.f, 4.f, 5.f};
+    oneShotDesc.bus      = audio::SFX_BUS;
+    auto *oneShot        = audio->Play(nullptr, oneShotDesc);
+    ASSERT_NE(oneShot, nullptr);
+    EXPECT_FLOAT_EQ(state.lastPosition.x, 3.f);
+    EXPECT_EQ(state.lastBusName, audio::SFX_BUS);
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 1u);
+    oneShot->Stop();
+    world->Tick(0.016f);
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 0u);
+
+    // Hero actor listens to its own footstep & sustained fire_loop; child Sword listens to parent hero swing.
+    Actor *hero  = world->CreateActor("Hero");
+    Actor *sword = world->CreateActor("Sword");
+    sword->SetParent(hero);
+
+    const Uuid testClipId = Uuid::Create();
+    audio->RegisterRuntimeClip(testClipId, CounterPtr<AudioClip>(new TestClip()));
+
+    auto *heroCues = hero->AddComponent<AudioCueBankComponent>();
+    ASSERT_NE(heroCues, nullptr);
+    AudioCueEntry stepCue;
+    stepCue.signalTag       = "sfx.footstep";
+    stepCue.clip            = testClipId;
+    stepCue.cooldownSeconds = 0.2f;
+    stepCue.maxConcurrent   = 2u;
+    stepCue.volume          = 0.8f;
+
+    AudioCueEntry fireLoopCue;
+    fireLoopCue.signalTag              = "sfx.fire_loop";
+    fireLoopCue.clip                   = testClipId;
+    fireLoopCue.loop                   = true;
+    fireLoopCue.volume                 = 1.f;
+    fireLoopCue.followStateTransform   = true;
+    fireLoopCue.stopOnStateEnd         = true;
+    fireLoopCue.scaleVolumeByIntensity = true;
+
+    AudioCueEntry unassignedCue;
+    unassignedCue.signalTag = "sfx.unassigned";
+    heroCues->SetCues({stepCue, fireLoopCue, unassignedCue});
+
+    auto *swordCues = sword->AddComponent<AudioCueBankComponent>();
+    ASSERT_NE(swordCues, nullptr);
+    swordCues->SetListenSelf(false);
+    swordCues->SetListenParentActor(true);
+    AudioCueEntry swingCue;
+    swingCue.signalTag = "weapon.swing";
+    swingCue.clip      = testClipId;
+    swingCue.volume    = 0.9f;
+    swordCues->SetCues({swingCue});
+
+    world->StartSimulation();
+
+    // Unassigned (empty clip UUID) cue must be skipped without allocating a voice.
+    WorldSignal emptySig;
+    emptySig.actor = hero->GetUuid();
+    emptySig.tag   = Name("sfx.unassigned");
+    EXPECT_TRUE(world->DispatchSignal(emptySig));
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 0u);
+
+    // Instant cue with cooldown: second immediate trigger is suppressed; after 0.25s it fires.
+    WorldSignal stepSig;
+    stepSig.actor                      = hero->GetUuid();
+    stepSig.sourceSystem               = Name("Animation");
+    stepSig.tag                        = Name("sfx.footstep");
+    stepSig.phase                      = WorldSignalPhase::Instant;
+    stepSig.worldTransform.translation = Vector3{1.f, 0.f, 2.f};
+    EXPECT_TRUE(world->DispatchSignal(stepSig));
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 1u);
+    EXPECT_FLOAT_EQ(state.lastPosition.z, 2.f);
+
+    EXPECT_TRUE(world->DispatchSignal(stepSig));
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 1u); // Suppressed by 0.2s cooldown.
+
+    world->Tick(0.25f);
+    EXPECT_TRUE(world->DispatchSignal(stepSig));
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 2u);
+
+    // Child weapon listens to parent Hero's "weapon.swing" signal without Animation<->Audio coupling.
+    WorldSignal swingSig;
+    swingSig.actor                      = hero->GetUuid();
+    swingSig.sourceSystem               = Name("Animation");
+    swingSig.tag                        = Name("weapon.swing");
+    swingSig.phase                      = WorldSignalPhase::Instant;
+    swingSig.worldTransform.translation = Vector3{7.f, 2.f, 0.f};
+    EXPECT_TRUE(world->DispatchSignal(swingSig));
+    EXPECT_EQ(audio->GetActiveOneShotCount(), 3u);
+    EXPECT_FLOAT_EQ(state.lastPosition.x, 7.f);
+
+    // Sustained StateBegin -> StateTick (tracks position + intensity) -> StateEnd (stops & releases voice).
+    const Uuid stateId = Uuid::Create();
+    WorldSignal fireSig;
+    fireSig.actor                      = hero->GetUuid();
+    fireSig.sourceSystem               = Name("Particle");
+    fireSig.tag                        = Name("sfx.fire_loop");
+    fireSig.phase                      = WorldSignalPhase::StateBegin;
+    fireSig.stateInstanceId            = stateId;
+    fireSig.intensity                  = 0.5f;
+    fireSig.worldTransform.translation = Vector3{2.f, 1.f, 0.f};
+    EXPECT_TRUE(world->DispatchSignal(fireSig));
+    EXPECT_EQ(audio->GetActiveStateVoiceCount(), 1u);
+    EXPECT_FLOAT_EQ(state.lastVolume, 0.5f);
+
+    fireSig.phase                      = WorldSignalPhase::StateTick;
+    fireSig.intensity                  = 0.9f;
+    fireSig.worldTransform.translation = Vector3{9.f, 3.f, 1.f};
+    EXPECT_TRUE(world->DispatchSignal(fireSig));
+    EXPECT_FLOAT_EQ(state.lastPosition.x, 9.f);
+    EXPECT_FLOAT_EQ(state.lastVolume, 0.9f);
+
+    fireSig.phase     = WorldSignalPhase::StateEnd;
+    fireSig.endReason = WorldSignalEndReason::Interrupted;
+    EXPECT_TRUE(world->DispatchSignal(fireSig));
+    EXPECT_EQ(audio->GetActiveStateVoiceCount(), 0u);
+
+    // Asset reference discovery finds AudioClip UUIDs in AudioCueBankData.
+    AudioCueBankData bankData;
+    AudioCueEntry    refEntry;
+    refEntry.signalTag = "sfx.ref";
+    refEntry.clip      = Uuid::Create();
+    bankData.cues.push_back(refEntry);
+    std::vector<ComponentAssetReference> refs;
+    CollectPersistentAssetReferences(TypeInfoObj<AudioCueBankData>::Get()->RtInfo(), &bankData, refs);
+    ASSERT_EQ(refs.size(), 1u);
+    EXPECT_EQ(refs[0].uuid, refEntry.clip);
+    EXPECT_EQ(refs[0].type, AssetTraits<AudioClip>::ASSET_TYPE);
 
     host.Drain();
     registry->UnRegister();

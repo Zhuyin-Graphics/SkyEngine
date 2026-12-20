@@ -41,6 +41,7 @@ namespace sky::animation {
 
         uint32_t Resolve(World                     &world,
                          std::span<Actor *const>    attachedActors,
+                         float                      deltaTime,
                          const TargetPoseLookupFn  &lookupPose,
                          const IAnimationPoseQuery &fallbackQuery);
 

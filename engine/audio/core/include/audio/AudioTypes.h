@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <core/math/Vector3.h>
+
 #include <cstdint>
 #include <string>
 
@@ -38,6 +40,9 @@ namespace sky {
         float            maxDistance   = 50.f;
         AttenuationModel attenuation   = AttenuationModel::Inverse;
         float            dopplerFactor = 0.f;
+        Vector3          position      = VEC3_ZERO;
+        Vector3          velocity      = VEC3_ZERO;
+        std::string      bus           = audio::SFX_BUS;
     };
 
 } // namespace sky

@@ -315,3 +315,91 @@ TEST(AnimationCoreTest, SkeletonDefaultHumanoidAndSocketUnitScaleRule)
     EXPECT_NEAR(ignoreS, 3.f, 1e-4f);
     EXPECT_NEAR(unitS, 1.f, 1e-4f);
 }
+
+TEST(AnimationCoreTest, NotifyStateLifecycleWeightFilterSkipOverAndFlush)
+{
+    auto clip = MakeLinearClip(2.f, 4, 1.f);
+
+    AnimEventMarker filteredMarker;
+    filteredMarker.time      = 0.5f;
+    filteredMarker.name      = Name("sfx.step");
+    filteredMarker.minWeight = 0.6f;
+    ASSERT_TRUE(clip->AddEvent(filteredMarker));
+
+    AnimNotifyState trail;
+    trail.startTime    = 0.4f;
+    trail.endTime      = 1.4f;
+    trail.name         = Name("vfx.trail");
+    trail.targetKind   = AnimNotifyTargetKind::Socket;
+    trail.targetName   = Name("hand_r_weapon");
+    trail.followTarget = true;
+    trail.minWeight    = 0.5f;
+    ASSERT_TRUE(clip->AddNotifyState(trail));
+
+    AnimNotifyState quickPulse;
+    quickPulse.startTime = 2.1f;
+    quickPulse.endTime   = 2.3f;
+    quickPulse.name      = Name("combat.hit");
+    ASSERT_TRUE(clip->AddNotifyState(quickPulse));
+
+    AnimationSequencePlayer player;
+    player.SetClip(clip);
+    player.SetLoop(false);
+    player.SetPlaying(true);
+
+    // Below minWeight: neither marker nor notify state fires.
+    AnimEventQueue q;
+    player.Advance(0.6f, 0.3f, Uuid::Create(), &q);
+    EXPECT_TRUE(q.Empty());
+
+    // Enter trail at t = 0.8 with weight 1.0 -> StateBegin.
+    const Uuid srcId = Uuid::Create();
+    q.Clear();
+    player.Advance(0.2f, 1.f, srcId, &q);
+    ASSERT_EQ(q.events.size(), 1u);
+    EXPECT_EQ(q.events[0].name, Name("vfx.trail"));
+    EXPECT_EQ(q.events[0].phase, AnimEventPhase::StateBegin);
+    const Uuid trailInstance = q.events[0].stateInstanceId;
+    EXPECT_TRUE(static_cast<bool>(trailInstance));
+
+    // Tick inside window -> StateTick with same stateInstanceId.
+    q.Clear();
+    player.Advance(0.3f, 1.f, srcId, &q);
+    ASSERT_EQ(q.events.size(), 1u);
+    EXPECT_EQ(q.events[0].phase, AnimEventPhase::StateTick);
+    EXPECT_EQ(q.events[0].stateInstanceId, trailInstance);
+    EXPECT_GT(q.events[0].normalizedTime, 0.5f);
+
+    // Advance past 1.4 and skip completely over [2.1, 2.3] -> trail StateEnd + quickPulse Begin/End.
+    q.Clear();
+    player.Advance(1.5f, 1.f, srcId, &q);
+    ASSERT_EQ(q.events.size(), 3u);
+    EXPECT_EQ(q.events[0].name, Name("vfx.trail"));
+    EXPECT_EQ(q.events[0].phase, AnimEventPhase::StateEnd);
+    EXPECT_EQ(q.events[0].endReason, AnimEventEndReason::Completed);
+    EXPECT_EQ(q.events[0].stateInstanceId, trailInstance);
+    EXPECT_EQ(q.events[1].name, Name("combat.hit"));
+    EXPECT_EQ(q.events[1].phase, AnimEventPhase::StateBegin);
+    EXPECT_EQ(q.events[2].name, Name("combat.hit"));
+    EXPECT_EQ(q.events[2].phase, AnimEventPhase::StateEnd);
+    EXPECT_EQ(q.events[1].stateInstanceId, q.events[2].stateInstanceId);
+
+    // Seek back to 0.3 and advance to 0.5 -> fires BOTH sfx.step (now above minWeight) and vfx.trail StateBegin.
+    ASSERT_TRUE(player.Seek(0.3f));
+    player.SetPlaying(true);
+    q.Clear();
+    player.Advance(0.2f, 1.f, srcId, &q);
+    ASSERT_EQ(q.events.size(), 2u);
+    EXPECT_EQ(q.events[0].name, Name("sfx.step"));
+    EXPECT_EQ(q.events[0].phase, AnimEventPhase::Instant);
+    EXPECT_EQ(q.events[1].name, Name("vfx.trail"));
+    EXPECT_EQ(q.events[1].phase, AnimEventPhase::StateBegin);
+    const Uuid secondId = q.events[1].stateInstanceId;
+
+    q.Clear();
+    player.FlushNotifyStates(AnimEventEndReason::Reset, &q);
+    ASSERT_EQ(q.events.size(), 1u);
+    EXPECT_EQ(q.events[0].phase, AnimEventPhase::StateEnd);
+    EXPECT_EQ(q.events[0].endReason, AnimEventEndReason::Reset);
+    EXPECT_EQ(q.events[0].stateInstanceId, secondId);
+}

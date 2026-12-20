@@ -51,9 +51,25 @@ namespace sky::animation {
     };
 
     struct AnimEventHeader {
-        float       time = 0.f;
-        std::string name;
-        std::string payloadJson;
+        float                time        = 0.f;
+        std::string          name;
+        std::string          payloadJson;
+        AnimNotifyTargetKind targetKind  = AnimNotifyTargetKind::ActorRoot;
+        std::string          targetName;
+        Transform            localOffset;
+        float                minWeight   = 0.f;
+    };
+
+    struct AnimNotifyStateHeader {
+        float                startTime    = 0.f;
+        float                endTime      = 0.f;
+        std::string          name;
+        std::string          payloadJson;
+        AnimNotifyTargetKind targetKind   = AnimNotifyTargetKind::ActorRoot;
+        std::string          targetName;
+        Transform            localOffset;
+        bool                 followTarget = true;
+        float                minWeight    = 0.f;
     };
 
     struct AnimAclBuildHint {
@@ -63,26 +79,28 @@ namespace sky::animation {
     };
 
     struct AnimationClipAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 4;
+        static constexpr uint32_t CURRENT_VERSION = 5;
 
-        uint32_t                      version          = CURRENT_VERSION;
-        std::string                   name;
-        float                         frameRate        = 30.f;
-        Uuid                          skeleton;
-        uint32_t                      sourceFrameCount = 0;
-        ClipTrackEncoding             encoding         = ClipTrackEncoding::Raw;
-        uint64_t                      aclSkeletonLayout = 0;
-        uint32_t                      aclNumBones       = 0;
-        uint32_t                      aclNumSamples     = 0;
-        AnimBulkSlice                 aclBlob;
-        std::vector<AnimChannelHeader> channels;
-        std::vector<AnimCurveHeader>   curves;
-        std::vector<AnimEventHeader>   events;
+        uint32_t                           version           = CURRENT_VERSION;
+        std::string                        name;
+        float                              frameRate         = 30.f;
+        Uuid                               skeleton;
+        uint32_t                           sourceFrameCount  = 0;
+        ClipTrackEncoding                  encoding          = ClipTrackEncoding::Raw;
+        uint64_t                           aclSkeletonLayout = 0;
+        uint32_t                           aclNumBones       = 0;
+        uint32_t                           aclNumSamples     = 0;
+        AnimBulkSlice                      aclBlob;
+        std::vector<AnimChannelHeader>     channels;
+        std::vector<AnimCurveHeader>       curves;
+        std::vector<AnimEventHeader>       events;
+        std::vector<AnimNotifyStateHeader> notifyStates;
 
         // Transient authoring/build scratch (never serialized by Save()).
         std::vector<AnimBoneTrack>            sourceTracks;
         std::vector<AnimFloatCurveTrack>      sourceCurves;
         std::vector<AnimEventMarker>          sourceEvents;
+        std::vector<AnimNotifyState>          sourceNotifyStates;
         std::vector<uint8_t>                  sourceAclBlob;
         AnimAclBuildHint                      aclHint;
         AnimationStatus                       validation;

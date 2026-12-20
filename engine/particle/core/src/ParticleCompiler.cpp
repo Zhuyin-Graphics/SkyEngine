@@ -254,6 +254,17 @@ namespace sky::particle {
             u64(s.inheritColor ? 1u : 0u);
             f32(s.inheritSizeScale);
         }
+        u64(program.signals.size());
+        for (const auto &sig : program.signals) {
+            str(sig.tag.GetStr());
+            u64(static_cast<uint32_t>(sig.trigger));
+            u64(static_cast<uint32_t>(sig.aggregation));
+            f32(sig.minIntervalSeconds);
+            u64(sig.maxSignalsPerFrame);
+            f32(sig.intensityScale);
+            u64(sig.referenceCount);
+            str(sig.payloadJson);
+        }
         return hash;
     }
 
@@ -372,6 +383,15 @@ namespace sky::particle {
                 s.probability < 0.f || s.probability > 1.f || !IsFinite(s.inheritVelocity) || !IsFinite(s.inheritSizeScale) ||
                 s.inheritSizeScale < 0.f)
                 return error = "Compiled sub-emitter rule is invalid", false;
+        }
+        if (program.signals.size() > MAX_PARTICLE_SIGNAL_RULES)
+            return error = "Compiled emitter exceeds maximum signal rules", false;
+        for (const auto &sig : program.signals) {
+            if (sig.tag.GetStr().empty() || sig.tag.GetStr().size() > 256u || !IsValidParticleEnum(sig.trigger) ||
+                !IsValidParticleEnum(sig.aggregation) || !Finite(sig.minIntervalSeconds) || sig.minIntervalSeconds < 0.f ||
+                sig.maxSignalsPerFrame == 0u || sig.maxSignalsPerFrame > 64u || !Finite(sig.intensityScale) || sig.intensityScale < 0.f ||
+                sig.referenceCount == 0u || sig.payloadJson.size() > 4096u)
+                return error = "Compiled emitter signal rule is invalid", false;
         }
         for (const auto &r : program.renderers) {
             if (!IsValidParticleEnum(r.type) || !IsValidParticleEnum(r.blend))
@@ -1400,6 +1420,39 @@ namespace sky::particle {
                         }
                     },
                     node.payload);
+            }
+
+            // ---- Decoupled Emitter WorldSignal Rules ----
+            if (em.signals.size() > MAX_PARTICLE_SIGNAL_RULES) {
+                addDiag(emIdx, ParticleStage::EMITTER_UPDATE, 0u, "Emitter exceeds maximum signal rules");
+            } else {
+                for (uint32_t sIdx = 0; sIdx < em.signals.size(); ++sIdx) {
+                    const auto &rule = em.signals[sIdx];
+                    if (rule.tag.GetStr().empty() || rule.tag.GetStr().size() > 256u || !IsValidParticleEnum(rule.trigger) ||
+                        !IsValidParticleEnum(rule.aggregation) || !Finite(rule.minIntervalSeconds) || rule.minIntervalSeconds < 0.f ||
+                        rule.maxSignalsPerFrame == 0u || rule.maxSignalsPerFrame > 64u || !Finite(rule.intensityScale) ||
+                        rule.intensityScale < 0.f || rule.referenceCount == 0u || rule.payloadJson.size() > 4096u) {
+                        addDiag(emIdx, ParticleStage::EMITTER_UPDATE, sIdx, "Emitter signal rule has invalid values");
+                        continue;
+                    }
+                    CompiledSignalRule cr;
+                    cr.tag                = rule.tag;
+                    cr.trigger            = rule.trigger;
+                    cr.aggregation        = rule.aggregation;
+                    cr.minIntervalSeconds = rule.minIntervalSeconds;
+                    cr.maxSignalsPerFrame = rule.maxSignalsPerFrame;
+                    cr.intensityScale     = rule.intensityScale;
+                    cr.referenceCount     = rule.referenceCount;
+                    cr.payloadJson        = rule.payloadJson;
+                    if (rule.trigger == ParticleSignalTrigger::ON_PARTICLE_BIRTH) {
+                        program.eventTriggerMask |= (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_BIRTH));
+                    } else if (rule.trigger == ParticleSignalTrigger::ON_PARTICLE_DEATH) {
+                        program.eventTriggerMask |= (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_DEATH));
+                    } else if (rule.trigger == ParticleSignalTrigger::ON_PARTICLE_COLLIDE) {
+                        program.eventTriggerMask |= (1u << static_cast<uint32_t>(ParticleEventTrigger::ON_COLLIDE));
+                    }
+                    program.signals.push_back(std::move(cr));
+                }
             }
 
             if (result.diagnostics.size() != diagCountBefore)

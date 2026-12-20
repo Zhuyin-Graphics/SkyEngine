@@ -52,10 +52,42 @@ namespace sky {
             .Member<&AudioSourceData::bus>("bus");
         context->Register<AudioListenerData>("AudioListenerData").Member<&AudioListenerData::active>("active");
 
+        context->Register<AudioCueEntry>("AudioCueEntry")
+            .Member<&AudioCueEntry::signalTag>("signalTag")
+            .Member<&AudioCueEntry::clip>("clip")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<AudioClip>::ASSET_TYPE))
+            .Member<&AudioCueEntry::bus>("bus")
+            .Member<&AudioCueEntry::volume>("volume")
+            .Member<&AudioCueEntry::volumeVariance>("volumeVariance")
+            .Member<&AudioCueEntry::pitch>("pitch")
+            .Member<&AudioCueEntry::pitchVariance>("pitchVariance")
+            .Member<&AudioCueEntry::loop>("loop")
+            .Member<&AudioCueEntry::spatialBlend>("spatialBlend")
+            .Member<&AudioCueEntry::minDistance>("minDistance")
+            .Member<&AudioCueEntry::maxDistance>("maxDistance")
+            .Member<&AudioCueEntry::attenuation>("attenuation")
+            .Member<&AudioCueEntry::dopplerFactor>("dopplerFactor")
+            .Member<&AudioCueEntry::cooldownSeconds>("cooldownSeconds")
+            .Member<&AudioCueEntry::maxConcurrent>("maxConcurrent")
+            .Member<&AudioCueEntry::followStateTransform>("followStateTransform")
+            .Member<&AudioCueEntry::stopOnStateEnd>("stopOnStateEnd")
+            .Member<&AudioCueEntry::scaleVolumeByIntensity>("scaleVolumeByIntensity")
+            .VerifyAllMembersRegistered();
+
+        context->Register<AudioCueBankData>("AudioCueBankData")
+            .Member<&AudioCueBankData::enabled>("enabled")
+            .Member<&AudioCueBankData::listenSelf>("listenSelf")
+            .Member<&AudioCueBankData::listenParentActor>("listenParentActor")
+            .Member<&AudioCueBankData::listenActor>("listenActor")
+            .Member<&AudioCueBankData::cues>("cues")
+            .VerifyAllMembersRegistered();
+
         const bool source = ComponentFactory::Get()->RegisterPersistentDataType<AudioSourceData>(kAudioSourceComponentName);
         SKY_ASSERT(source);
         const bool listener = ComponentFactory::Get()->RegisterPersistentDataType<AudioListenerData>(kAudioListenerComponentName);
         SKY_ASSERT(listener);
+        const bool cueBank = ComponentFactory::Get()->RegisterPersistentDataType<AudioCueBankData>(kAudioCueBankComponentName);
+        SKY_ASSERT(cueBank);
         const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Audio"), {});
         SKY_ASSERT(subsystem);
 

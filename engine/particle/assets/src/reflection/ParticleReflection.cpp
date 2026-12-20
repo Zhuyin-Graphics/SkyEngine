@@ -133,6 +133,25 @@ namespace sky::particle {
                  .EnumRange(ParticleEventTrigger::ON_BIRTH, ParticleEventTrigger::END)
                  .GetStatus() && ok;
 
+        ok = ctx->Register<ParticleSignalTrigger>("ParticleSignalTrigger")
+                 SKY_PE(ParticleSignalTrigger, ON_EMITTER_START)
+                 SKY_PE(ParticleSignalTrigger, ON_EMITTER_LOOP)
+                 SKY_PE(ParticleSignalTrigger, ON_EMITTER_COMPLETE)
+                 SKY_PE(ParticleSignalTrigger, EMITTER_ACTIVE_STATE)
+                 SKY_PE(ParticleSignalTrigger, ON_BURST)
+                 SKY_PE(ParticleSignalTrigger, ON_PARTICLE_BIRTH)
+                 SKY_PE(ParticleSignalTrigger, ON_PARTICLE_DEATH)
+                 SKY_PE(ParticleSignalTrigger, ON_PARTICLE_COLLIDE)
+                 .EnumRange(ParticleSignalTrigger::ON_EMITTER_START, ParticleSignalTrigger::END)
+                 .GetStatus() && ok;
+
+        ok = ctx->Register<ParticleSignalAggregation>("ParticleSignalAggregation")
+                 SKY_PE(ParticleSignalAggregation, FIRST)
+                 SKY_PE(ParticleSignalAggregation, CENTROID)
+                 SKY_PE(ParticleSignalAggregation, MAX_SPEED)
+                 .EnumRange(ParticleSignalAggregation::FIRST, ParticleSignalAggregation::END)
+                 .GetStatus() && ok;
+
         ok = ctx->Register<ParticleRibbonUvMode>("ParticleRibbonUvMode")
                  SKY_PE(ParticleRibbonUvMode, STRETCH)
                  SKY_PE(ParticleRibbonUvMode, TILE_WORLD)
@@ -772,6 +791,18 @@ namespace sky::particle {
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
 
+        ok = ctx->Register<ParticleEmitterSignalRule>("ParticleEmitterSignalRule")
+                 SKY_PF(ParticleEmitterSignalRule, tag)
+                 SKY_PF(ParticleEmitterSignalRule, trigger)
+                 SKY_PF(ParticleEmitterSignalRule, aggregation)
+                 SKY_PF(ParticleEmitterSignalRule, minIntervalSeconds).Property(kMin, Any(0.f))
+                 SKY_PF(ParticleEmitterSignalRule, maxSignalsPerFrame).Property(kMin, Any(1u)).Property(kMax, Any(64u))
+                 SKY_PF(ParticleEmitterSignalRule, intensityScale).Property(kMin, Any(0.f))
+                 SKY_PF(ParticleEmitterSignalRule, referenceCount).Property(kMin, Any(1u))
+                 SKY_PF(ParticleEmitterSignalRule, payloadJson)
+                 .VerifyAllMembersRegistered()
+                 .GetStatus() && ok;
+
         // ---- System / Emitter / Stage Nodes ----
         ok = ctx->Register<ParticleStageOpNode>("ParticleStageOpNode")
                  SKY_PF(ParticleStageOpNode, name)
@@ -797,6 +828,7 @@ namespace sky::particle {
                  SKY_PF(ParticleEmitterDesc, solverUpdate)
                  SKY_PF(ParticleEmitterDesc, renderers)
                  SKY_PF(ParticleEmitterDesc, subEmitters)
+                 SKY_PF(ParticleEmitterDesc, signals)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
 

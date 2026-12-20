@@ -6,7 +6,7 @@
 namespace sky::particle {
     namespace {
         constexpr uint32_t MAGIC   = 0x50454350u; // 'PECP'
-        constexpr uint32_t VERSION = 7u;
+        constexpr uint32_t VERSION = 8u;
 
         void SaveVec3(BinaryOutputArchive &ar, const Vector3 &v)
         {
@@ -140,6 +140,18 @@ namespace sky::particle {
                 ar.SaveValue(sub.inheritVelocity);
                 ar.SaveValue(sub.inheritColor);
                 ar.SaveValue(sub.inheritSizeScale);
+            }
+
+            ar.SaveValue(static_cast<uint32_t>(e.signals.size()));
+            for (const auto &sig : e.signals) {
+                ar.SaveValue(sig.tag.GetStr());
+                ar.SaveValue(static_cast<uint32_t>(sig.trigger));
+                ar.SaveValue(static_cast<uint32_t>(sig.aggregation));
+                ar.SaveValue(sig.minIntervalSeconds);
+                ar.SaveValue(sig.maxSignalsPerFrame);
+                ar.SaveValue(sig.intensityScale);
+                ar.SaveValue(sig.referenceCount);
+                ar.SaveValue(sig.payloadJson);
             }
         }
 
@@ -306,6 +318,31 @@ namespace sky::particle {
                 if (!ar.IsValid() || trig >= static_cast<uint32_t>(ParticleEventTrigger::END))
                     return false;
                 sub.trigger = static_cast<ParticleEventTrigger>(trig);
+            }
+
+            uint32_t sigCount = 0u;
+            ar.LoadValue(sigCount);
+            if (!ar.IsValid() || sigCount > MAX_PARTICLE_SIGNAL_RULES)
+                return false;
+            e.signals.resize(sigCount);
+            for (auto &sig : e.signals) {
+                std::string tagStr;
+                uint32_t    trig = 0u, agg = 0u;
+                ar.LoadValue(tagStr);
+                ar.LoadValue(trig);
+                ar.LoadValue(agg);
+                ar.LoadValue(sig.minIntervalSeconds);
+                ar.LoadValue(sig.maxSignalsPerFrame);
+                ar.LoadValue(sig.intensityScale);
+                ar.LoadValue(sig.referenceCount);
+                ar.LoadValue(sig.payloadJson);
+                if (!ar.IsValid() || tagStr.empty() || tagStr.size() > 256u ||
+                    trig >= static_cast<uint32_t>(ParticleSignalTrigger::END) ||
+                    agg >= static_cast<uint32_t>(ParticleSignalAggregation::END) || sig.payloadJson.size() > 4096u)
+                    return false;
+                sig.tag         = Name(tagStr.c_str());
+                sig.trigger     = static_cast<ParticleSignalTrigger>(trig);
+                sig.aggregation = static_cast<ParticleSignalAggregation>(agg);
             }
 
             std::string err;

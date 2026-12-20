@@ -11,6 +11,7 @@ namespace sky {
         currentTime = 0.f;
         elapsedTime = 0.0;
         atStartZero = true;
+        notifyStateTracker.ClearSilent();
     }
 
     bool AnimationSequencePlayer::SetPlayRate(float rate) noexcept
@@ -28,6 +29,15 @@ namespace sky {
         currentTime = 0.f;
         elapsedTime = 0.0;
         atStartZero = true;
+    }
+
+    void AnimationSequencePlayer::FlushNotifyStates(animation::AnimEventEndReason reason, animation::AnimEventQueue *outEvents)
+    {
+        if (outEvents != nullptr) {
+            notifyStateTracker.FlushAll(*outEvents, reason);
+        } else {
+            notifyStateTracker.ClearSilent();
+        }
     }
 
     bool AnimationSequencePlayer::Seek(float timeSeconds) noexcept
@@ -84,9 +94,18 @@ namespace sky {
         }
         res.currTime = currentTime;
 
-        if (outEvents != nullptr && !clip->GetEvents().empty()) {
-            animation::CollectCrossedClipMarkers(
-                clip->GetEvents(), res.prevTime, res.currTime, duration, res.loopedWrap, atStartZero, weight, sourceId, *outEvents);
+        if (outEvents != nullptr) {
+            if (!clip->GetEvents().empty()) {
+                animation::CollectCrossedClipMarkers(
+                    clip->GetEvents(), res.prevTime, res.currTime, duration, res.loopedWrap, atStartZero, weight, sourceId, *outEvents);
+            }
+            if (!clip->GetNotifyStates().empty() || notifyStateTracker.HasActiveStates()) {
+                notifyStateTracker.BeginFrame();
+                notifyStateTracker.CollectFromClip(clip->GetNotifyStates(), res.prevTime, res.currTime, duration, res.loopedWrap,
+                                                   atStartZero, res.reachedEnd, weight, sourceId, *outEvents);
+                notifyStateTracker.FinishFrame(*outEvents, res.reachedEnd ? animation::AnimEventEndReason::Completed
+                                                                          : animation::AnimEventEndReason::Interrupted);
+            }
         }
         atStartZero = false;
         return res;

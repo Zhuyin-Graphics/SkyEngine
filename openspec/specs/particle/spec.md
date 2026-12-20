@@ -3,9 +3,7 @@
 ## Purpose
 
 Define SkyEngine's multi-emitter 5-stage particle subsystem architecture, 96-byte 16-byte-aligned `ParticleState`, pure-reflection asset/JSON/editor pipeline, variable-length cross-platform GPU SSBO/UBO compilation, stateless CPU kernels, sub-emitter event DAGs (`ON_BIRTH`, `ON_DEATH`, `ON_COLLIDE`), decoupled `IParticleRendererBackend` rendering (sprites with soft particles/custom-axis/emissive, CPU and GPU curved ribbons, and instanced 3D meshes), and Aurora RDG GPU Compute + Indirect Draw execution with explicit CPU fallback.
-
 ## Requirements
-
 ### Requirement: Clean-Slate 5-Stage Multi-Emitter Particle Model & Reflected Private Particle Attributes
 
 `engine/particle/core` SHALL define a 96-byte 16-byte-aligned `ParticleState` struct as the sole built-in particle attribute layout and strongly-typed 5-stage authoring descriptors (`emitterInit`, `emitterUpdate`, `particleSpawn`, `solverUpdate`, `renderers`) with system-level `userParameters`, per-emitter `enabled`/`simTarget`/`simSpace`/`capacity`/`subEmitters`, and `std::variant`-based stage op nodes with zero field-name string tables, zero cross-subsystem Weather coupling, and zero `Framework` dependencies.
@@ -32,3 +30,18 @@ Define SkyEngine's multi-emitter 5-stage particle subsystem architecture, 96-byt
 
 - **WHEN** a multi-emitter system mixes `CPU` and `GPU` emitters with sprite, ribbon, and mesh renderers and `ON_BIRTH`/`ON_DEATH`/`ON_COLLIDE` sub-emitters
 - **THEN** all raster (`ParticleSpriteRender`, `ParticleRibbonRender`, `ParticleMeshRender`) and compute (`ParticleInitFreeList`, `ParticleSpawn`, `ParticleSpawnFromEvents`, `ParticlePrepareArgs`, `ParticleSimulate`, `ParticleRibbonTrail`) Slang shaders compile cleanly across supported backends (`VULKAN`, `METAL`, `DX12`), renderers integrate shared medium fog and TSAA reactive output, GPU ribbon emitters run natively on GPU, and emitters lacking GPU support or targeting CPU sub-emitters fall back explicitly to CPU with observable telemetry (`actualSimTarget = CPU`, `fallbackReason`)
+
+### Requirement: Effect-phase Particle signal rules and WorldSignal ParticleCueComponent
+
+`ParticleSystem` SHALL run in `WorldSubSystemPhase::Effect` (after `Pose` and before `Presentation`) so socket-attached particle emitters read same-frame transforms and particle-emitted signals are observed by `Audio` on the same frame. `ParticleEmitterDesc` and `CompiledEmitterProgram` SHALL support reflected `ParticleEmitterSignalRule` entries covering emitter lifecycle/burst triggers (`ON_EMITTER_START`, `ON_EMITTER_LOOP`, `ON_EMITTER_COMPLETE`, `EMITTER_ACTIVE_STATE`, `ON_BURST` on both CPU and GPU emitters) and rate-limited, spatially aggregated CPU particle events (`ON_PARTICLE_BIRTH`, `ON_PARTICLE_DEATH`, `ON_PARTICLE_COLLIDE` with `FIRST`/`CENTROID`/`MAX_SPEED` aggregation, `minIntervalSeconds`, and `maxSignalsPerFrame`), publishing onto `WorldSignalEvent` with guaranteed `StateEnd` on completion/reset/detach and zero dependency on `Audio` or `Animation`. `Particle.Assets` and `Particle.World` SHALL provide reflected `ParticleCueComponent` (`ParticleCueBankData` with `ParticleCueEntry::effect` annotated with `ASSET_TYPE = "ParticleEffect"`) subscribing to `WorldSignalEvent` (supporting `listenSelf`, `listenParentActor`, `listenActor`, cooldowns, concurrency caps, `BurstAtSignal`, `StateWindowFollow`, and `ToggleActorComponent`) without mutating `World` actor membership during signal dispatch.
+
+#### Scenario: Particle emitter emits aggregated lifecycle and death signals consumed by decoupled listeners
+
+- **WHEN** a particle emitter with `EMITTER_ACTIVE_STATE` and `ON_PARTICLE_DEATH` (`CENTROID` aggregation, `maxSignalsPerFrame = 1`) simulates a burst whose particles die in the same frame and then completes
+- **THEN** `ParticleSystem` emits `StateBegin`/`StateTick`/`StateEnd` for the active emitter window and at most one aggregated `Instant` signal at the dying particles' centroid with normalized `intensity`
+
+#### Scenario: ParticleCueComponent triggers burst and state-following VFX from external WorldSignal
+
+- **WHEN** an actor carries `ParticleCueComponent` mapping `"vfx.sword_trail"` (`StateWindowFollow`) and `"vfx.hit_spark"` (`BurstAtSignal`) to `ParticleEffect` assets and matching `WorldSignal`s arrive
+- **THEN** `ParticleSystem` spawns internal cue-owned particle instances positioned at `signal.worldTransform * localOffset`, updates them on `StateTick`, drains/cleans them on `StateEnd` or burst expiry, and never mutates `World` actor ownership during dispatch
+

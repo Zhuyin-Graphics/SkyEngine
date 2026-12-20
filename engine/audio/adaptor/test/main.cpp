@@ -3,6 +3,7 @@
 //
 
 #include <audio/AudioAssetReflection.h>
+#include <audio/components/AudioCueBankComponent.h>
 #include <audio/components/AudioListenerComponent.h>
 #include <audio/components/AudioSourceComponent.h>
 #include <framework/serialization/SerializationContext.h>
@@ -15,5 +16,6 @@ int main(int argc, char **argv)
     sky::RegisterAudioAssetTypes(context);
     sky::AudioSourceComponent::Reflect(context);
     sky::AudioListenerComponent::Reflect(context);
+    sky::AudioCueBankComponent::Reflect(context);
     return RUN_ALL_TESTS();
 }

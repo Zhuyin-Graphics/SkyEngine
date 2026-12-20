@@ -13,29 +13,88 @@
 
 namespace sky {
     namespace {
-        void CollectReflectedAssetReferences(const TypeNode *node, void *object, std::vector<ComponentAssetReference> &out)
+        constexpr uint32_t MAX_ASSET_REF_DEPTH = 16u;
+
+        void AppendUniqueAssetRef(const Uuid &id, std::string type, std::vector<ComponentAssetReference> &out)
         {
-            if (!node || !object)
+            if (type.empty() || !id)
+                return;
+            const bool exists = std::any_of(out.begin(), out.end(), [&](const ComponentAssetReference &ref) {
+                return ref.uuid == id && ref.type == type;
+            });
+            if (!exists)
+                out.push_back({id, std::move(type)});
+        }
+
+        std::string ReadAssetTypeProperty(const serialize::TypeMemberNode &member)
+        {
+            const auto kind = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
+            if (kind == member.properties.end())
+                return {};
+            const auto *kindInfo = kind->second.Info();
+            if (kindInfo && kindInfo->registeredId == TypeInfo<std::string>::RegisteredId())
+                return *kind->second.GetAsConst<std::string>();
+            if (kindInfo && kindInfo->registeredId == TypeInfo<std::string_view>::RegisteredId())
+                return std::string(*kind->second.GetAsConst<std::string_view>());
+            return {};
+        }
+
+        void CollectReflectedAssetReferences(const TypeNode *node, void *object, std::vector<ComponentAssetReference> &out, uint32_t depth = 0u)
+        {
+            if (!node || !object || depth > MAX_ASSET_REF_DEPTH)
                 return;
             for (const auto &[name, member] : node->members) {
-                const auto kind = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
-                if (kind == member.properties.end())
+                const std::string assetType = ReadAssetTypeProperty(member);
+                if (!assetType.empty()) {
+                    const auto  value = member.getterConstFn ? member.getterConstFn(object) : member.getterFn ? member.getterFn(object) : Any{};
+                    const auto *id    = value.Info() && value.Info()->registeredId == TypeInfo<Uuid>::RegisteredId() ? value.GetAsConst<Uuid>() : nullptr;
+                    if (id && *id) {
+                        AppendUniqueAssetRef(*id, assetType, out);
+                        continue;
+                    }
+                }
+
+                if (!member.info)
                     continue;
-                std::string type;
-                const auto *kindInfo = kind->second.Info();
-                if (kindInfo && kindInfo->registeredId == TypeInfo<std::string>::RegisteredId())
-                    type = *kind->second.GetAsConst<std::string>();
-                else if (kindInfo && kindInfo->registeredId == TypeInfo<std::string_view>::RegisteredId())
-                    type = *kind->second.GetAsConst<std::string_view>();
-                const auto  value = member.getterConstFn ? member.getterConstFn(object) : member.getterFn ? member.getterFn(object) : Any{};
-                const auto *id    = value.Info() && value.Info()->registeredId == TypeInfo<Uuid>::RegisteredId() ? value.GetAsConst<Uuid>() : nullptr;
-                if (type.empty() || !id || !*id)
+                void *memberPtr = member.addressFn ? member.addressFn(object) : nullptr;
+                if (!memberPtr)
                     continue;
-                const bool exists = std::any_of(out.begin(), out.end(), [&](const ComponentAssetReference &ref) {
-                    return ref.uuid == *id && ref.type == type;
-                });
-                if (!exists)
-                    out.push_back({*id, std::move(type)});
+
+                const ContainerInfo *cInfo = member.info->containerInfo;
+                if (cInfo != nullptr) {
+                    const TypeInfoRT *elemInfo = cInfo->valueTypeInfo;
+                    const TypeNode   *elemNode = elemInfo ? GetTypeNode(elemInfo) : GetTypeNode(cInfo->GetValueTypeId());
+                    if (elemInfo == nullptr && elemNode != nullptr)
+                        elemInfo = elemNode->info;
+                    const bool elemIsUuid = elemInfo != nullptr && elemInfo->registeredId == TypeInfo<Uuid>::RegisteredId();
+
+                    const auto visitElem = [&](const void *elemPtr) {
+                        if (!elemPtr)
+                            return;
+                        if (elemIsUuid && !assetType.empty()) {
+                            AppendUniqueAssetRef(*static_cast<const Uuid *>(elemPtr), assetType, out);
+                        } else if (elemNode != nullptr && !elemNode->members.empty()) {
+                            CollectReflectedAssetReferences(elemNode, const_cast<void *>(elemPtr), out, depth + 1u);
+                        }
+                    };
+
+                    if (cInfo->sequenceView != nullptr) {
+                        const size_t count = cInfo->sequenceView->Count(memberPtr);
+                        for (size_t i = 0; i < count; ++i)
+                            visitElem(cInfo->sequenceView->GetConstByIndex(memberPtr, i));
+                    } else if (cInfo->fixedArrayView != nullptr) {
+                        const size_t count = cInfo->fixedArrayView->Count();
+                        for (size_t i = 0; i < count; ++i)
+                            visitElem(cInfo->fixedArrayView->GetConstByIndex(memberPtr, i));
+                    } else if (cInfo->optionalView != nullptr && cInfo->optionalView->HasValue(memberPtr)) {
+                        visitElem(cInfo->optionalView->GetConstValue(memberPtr));
+                    }
+                    continue;
+                }
+
+                if (const auto *nestedNode = GetTypeNode(member.info); nestedNode != nullptr && !nestedNode->members.empty()) {
+                    CollectReflectedAssetReferences(nestedNode, memberPtr, out, depth + 1u);
+                }
             }
         }
     } // namespace

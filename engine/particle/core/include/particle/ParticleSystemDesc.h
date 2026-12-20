@@ -74,18 +74,31 @@ namespace sky::particle {
         float                inheritSizeScale = 0.5f;
     };
 
+    // Decoupled WorldSignal emission rule attached to a particle emitter (zero Audio/Animation coupling).
+    struct ParticleEmitterSignalRule {
+        Name                      tag;
+        ParticleSignalTrigger     trigger            = ParticleSignalTrigger::ON_EMITTER_START;
+        ParticleSignalAggregation aggregation        = ParticleSignalAggregation::CENTROID;
+        float                     minIntervalSeconds = 0.05f;
+        uint32_t                  maxSignalsPerFrame = 2u;
+        float                     intensityScale     = 1.f;
+        uint32_t                  referenceCount     = 8u;
+        std::string               payloadJson;
+    };
+
     struct ParticleEmitterDesc {
-        Name                                name;
-        bool                                enabled   = true;
-        ParticleSimTarget                   simTarget = ParticleSimTarget::CPU;
-        ParticleSimSpace                    simSpace  = ParticleSimSpace::WORLD;
-        uint32_t                            capacity  = 256u;
-        std::vector<ParticleStageOpNode>    emitterInit;
-        std::vector<ParticleStageOpNode>    emitterUpdate;
-        std::vector<ParticleStageOpNode>    particleSpawn;
-        std::vector<ParticleStageOpNode>    solverUpdate;
-        std::vector<ParticleRendererNode>   renderers;
-        std::vector<ParticleSubEmitterRule> subEmitters;
+        Name                                   name;
+        bool                                   enabled   = true;
+        ParticleSimTarget                      simTarget = ParticleSimTarget::CPU;
+        ParticleSimSpace                       simSpace  = ParticleSimSpace::WORLD;
+        uint32_t                               capacity  = 256u;
+        std::vector<ParticleStageOpNode>       emitterInit;
+        std::vector<ParticleStageOpNode>       emitterUpdate;
+        std::vector<ParticleStageOpNode>       particleSpawn;
+        std::vector<ParticleStageOpNode>       solverUpdate;
+        std::vector<ParticleRendererNode>      renderers;
+        std::vector<ParticleSubEmitterRule>    subEmitters;
+        std::vector<ParticleEmitterSignalRule> signals;
     };
 
     struct ParticleSystemDesc {
