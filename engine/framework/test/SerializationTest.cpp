@@ -9,8 +9,10 @@
 #include <core/math/Matrix4.h>
 #include <core/name/Name.h>
 #include <core/type/Container.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <gtest/gtest.h>
@@ -1188,16 +1190,36 @@ namespace {
         NonAggregateFluentClass() = default;
         virtual ~NonAggregateFluentClass() = default;
 
-        int32_t     replicatedId = 0;
-        Uuid        assetRef;
-        float       weight       = 1.f;
-        int32_t     notifyCount  = 0;
+        int32_t                   replicatedId = 0;
+        TaggedAssetRef<"Texture"> assetRef;
+        float                     weight       = 1.f;
+        int32_t                   notifyCount  = 0;
 
         int32_t &GetWeightTrigger() { return replicatedId; }
         void     OnWeightTrigger() { ++notifyCount; }
     };
 
     bool g_lateTouchedHadEmptyUnderlying = false;
+
+    struct AssetRefVisitorInner {
+        TaggedAssetRef<"InnerTex"> texture;
+        Uuid                       actorId;
+    };
+
+    struct AssetRefVisitorHolder {
+        TaggedAssetRef<"AudioClip">                         directClip;
+        Uuid                                                nonAssetActorId;
+        AssetRefVisitorInner                                nested;
+        std::vector<TaggedAssetRef<"AuroraMaterial">>       materials;
+        std::array<TaggedAssetRef<"ParticleEffect">, 2>     fixedEffects;
+        std::optional<TaggedAssetRef<"AnimationClip">>      optionalClip;
+        std::map<std::string, TaggedAssetRef<"AudioClip">>  namedClips;
+        std::set<TaggedAssetRef<"AuroraTexture">>           textureSet;
+    };
+
+    struct AssetRefDeepNode {
+        std::vector<AssetRefDeepNode> children;
+    };
 
     class ReflectionUpgradeTestEnvironment : public ::testing::Environment {
     public:
@@ -1404,11 +1426,27 @@ namespace {
                 .Member<&NonAggregateFluentClass::replicatedId>("replicatedId")
                 .Replicated()
                 .Member<&NonAggregateFluentClass::assetRef>("assetRef")
-                .AssetType("Texture")
                 .Member<&NonAggregateFluentClass::weight>("weight")
                 .PersistenceDefault(2.5f)
                 .MemberNoSetter<&NonAggregateFluentClass::GetWeightTrigger, &NonAggregateFluentClass::OnWeightTrigger>("trigger")
                 .ExpectMemberCount(4);
+
+            context->Register<AssetRefVisitorInner>("AssetRefVisitorInner")
+                .Member<&AssetRefVisitorInner::texture>("texture")
+                .Member<&AssetRefVisitorInner::actorId>("actorId");
+
+            context->Register<AssetRefVisitorHolder>("AssetRefVisitorHolder")
+                .Member<&AssetRefVisitorHolder::directClip>("directClip")
+                .Member<&AssetRefVisitorHolder::nonAssetActorId>("nonAssetActorId")
+                .Member<&AssetRefVisitorHolder::nested>("nested")
+                .Member<&AssetRefVisitorHolder::materials>("materials")
+                .Member<&AssetRefVisitorHolder::fixedEffects>("fixedEffects")
+                .Member<&AssetRefVisitorHolder::optionalClip>("optionalClip")
+                .Member<&AssetRefVisitorHolder::namedClips>("namedClips")
+                .Member<&AssetRefVisitorHolder::textureSet>("textureSet");
+
+            context->Register<AssetRefDeepNode>("AssetRefDeepNode")
+                .Member<&AssetRefDeepNode::children>("children");
         }
     };
 
@@ -2221,11 +2259,11 @@ TEST(SerializationTest, OrderedMapsCopyMovePointerStabilityAndFluentMetadataHelp
     EXPECT_TRUE(node->registrationStatus);
     EXPECT_TRUE(IsReplicated(node->members.at("replicatedId")));
 
-    const auto &assetProps = node->members.at("assetRef").properties;
-    const auto  assetIt    = assetProps.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
-    ASSERT_NE(assetIt, assetProps.end());
-    ASSERT_NE(assetIt->second.GetAsConst<std::string>(), nullptr);
-    EXPECT_EQ(*assetIt->second.GetAsConst<std::string>(), "Texture");
+    const auto *assetMemberInfo = node->members.at("assetRef").info;
+    ASSERT_NE(assetMemberInfo, nullptr);
+    const auto *assetRefInfo = GetAssetRefInfo(assetMemberInfo);
+    ASSERT_NE(assetRefInfo, nullptr);
+    EXPECT_EQ(assetRefInfo->assetType, "Texture");
 
     const auto &weightProps = node->members.at("weight").properties;
     const auto  defIt       = weightProps.find(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT));
@@ -2288,3 +2326,246 @@ TEST(SerializationTest, SerializationContextConcurrentReads)
         EXPECT_TRUE(result);
     }
 }
+
+TEST(SerializationTest, ReflectionVisitorCollectsRemapsAndRoundTripsAssetRefsAcrossAllContainers)
+{
+    const Uuid idDirect  = Uuid::CreateWithSeed(101);
+    const Uuid idActor   = Uuid::CreateWithSeed(102);
+    const Uuid idInner   = Uuid::CreateWithSeed(103);
+    const Uuid idMat0    = Uuid::CreateWithSeed(104);
+    const Uuid idMat1    = Uuid::CreateWithSeed(105);
+    const Uuid idFx0     = Uuid::CreateWithSeed(106);
+    const Uuid idOpt     = Uuid::CreateWithSeed(107);
+    const Uuid idMapVal  = Uuid::CreateWithSeed(108);
+    const Uuid idSetKey  = Uuid::CreateWithSeed(109);
+    const Uuid idRemap   = Uuid::CreateWithSeed(999);
+
+    AssetRefVisitorHolder src;
+    src.directClip      = TaggedAssetRef<"AudioClip">(idDirect);
+    src.nonAssetActorId = idActor;
+    src.nested.texture  = TaggedAssetRef<"InnerTex">(idInner);
+    src.nested.actorId  = idActor;
+    src.materials       = {TaggedAssetRef<"AuroraMaterial">(idMat0), TaggedAssetRef<"AuroraMaterial">{}, TaggedAssetRef<"AuroraMaterial">(idMat1)};
+    src.fixedEffects    = {TaggedAssetRef<"ParticleEffect">(idFx0), TaggedAssetRef<"ParticleEffect">{}};
+    src.optionalClip    = TaggedAssetRef<"AnimationClip">(idOpt);
+    src.namedClips["hit"] = TaggedAssetRef<"AudioClip">(idMapVal);
+    src.textureSet.insert(TaggedAssetRef<"AuroraTexture">(idSetKey));
+
+    EXPECT_EQ(ClassifyReflectedType(TypeInfo<TaggedAssetRef<"AudioClip">>::RtInfo()), ReflectedTypeKind::AssetRef);
+    EXPECT_EQ(ClassifyReflectedType(TypeInfo<Uuid>::RtInfo()), ReflectedTypeKind::Uuid);
+    EXPECT_EQ(ClassifyReflectedType(TypeInfo<AssetRefVisitorHolder>::RtInfo()), ReflectedTypeKind::Struct);
+
+    // Collect discovers every valid AssetRef across all 4 container kinds + nested struct and ignores nil + plain Uuid.
+    std::vector<AssetProductReference> refs;
+    ASSERT_TRUE(CollectReflectedAssetReferences(TypeInfo<AssetRefVisitorHolder>::RtInfo(), &src, refs));
+    auto hasRef = [&](const Uuid &id, std::string_view type) {
+        return std::any_of(refs.begin(), refs.end(), [&](const AssetProductReference &r) { return r.uuid == id && r.type == type; });
+    };
+    EXPECT_EQ(refs.size(), 8u);
+    EXPECT_TRUE(hasRef(idDirect, "AudioClip"));
+    EXPECT_TRUE(hasRef(idInner, "InnerTex"));
+    EXPECT_TRUE(hasRef(idMat0, "AuroraMaterial"));
+    EXPECT_TRUE(hasRef(idMat1, "AuroraMaterial"));
+    EXPECT_TRUE(hasRef(idFx0, "ParticleEffect"));
+    EXPECT_TRUE(hasRef(idOpt, "AnimationClip"));
+    EXPECT_TRUE(hasRef(idMapVal, "AudioClip"));
+    EXPECT_TRUE(hasRef(idSetKey, "AuroraTexture"));
+    EXPECT_FALSE(std::any_of(refs.begin(), refs.end(), [&](const AssetProductReference &r) { return r.uuid == idActor; }));
+
+    // BinaryArchive round-trip.
+    {
+        std::stringstream stream;
+        {
+            OStreamArchive      outArc(stream);
+            BinaryOutputArchive binOut(outArc);
+            binOut.SaveObject(&src, TypeInfo<AssetRefVisitorHolder>::RegisteredId());
+            ASSERT_TRUE(binOut.IsValid());
+        }
+        AssetRefVisitorHolder dst;
+        {
+            IStreamArchive     inArc(stream);
+            BinaryInputArchive binIn(inArc);
+            binIn.LoadObject(&dst, TypeInfo<AssetRefVisitorHolder>::RegisteredId());
+            ASSERT_TRUE(binIn.IsValid());
+        }
+        EXPECT_EQ(dst.directClip, src.directClip);
+        EXPECT_EQ(dst.nonAssetActorId, src.nonAssetActorId);
+        EXPECT_EQ(dst.nested.texture, src.nested.texture);
+        EXPECT_EQ(dst.materials, src.materials);
+        EXPECT_EQ(dst.fixedEffects, src.fixedEffects);
+        EXPECT_EQ(dst.optionalClip, src.optionalClip);
+        EXPECT_EQ(dst.namedClips, src.namedClips);
+        EXPECT_EQ(dst.textureSet, src.textureSet);
+    }
+
+    // JsonArchive round-trip.
+    {
+        std::stringstream stream;
+        {
+            OStreamArchive    outArc(stream);
+            JsonOutputArchive jsonOut(outArc);
+            jsonOut.SaveValueObject(src);
+        }
+        AssetRefVisitorHolder dst;
+        {
+            IStreamArchive   inArc(stream);
+            JsonInputArchive jsonIn(inArc);
+            jsonIn.LoadValueObject(dst);
+            ASSERT_TRUE(jsonIn.GetError().empty()) << jsonIn.GetError();
+        }
+        EXPECT_EQ(dst.directClip, src.directClip);
+        EXPECT_EQ(dst.nested.texture, src.nested.texture);
+        EXPECT_EQ(dst.materials, src.materials);
+        EXPECT_EQ(dst.fixedEffects, src.fixedEffects);
+        EXPECT_EQ(dst.optionalClip, src.optionalClip);
+        EXPECT_EQ(dst.namedClips, src.namedClips);
+        EXPECT_EQ(dst.textureSet, src.textureSet);
+    }
+
+    // Malformed AssetRef JSON strings (including non-dash separators) fail without corrupting destination.
+    for (const char *badJson : {R"("not-a-uuid")", R"("12345678_1234_1234_1234_1234567890AB")"}) {
+        std::stringstream           badStream(badJson);
+        IStreamArchive              inArc(badStream);
+        JsonInputArchive            jsonIn(inArc);
+        TaggedAssetRef<"AudioClip"> target(idDirect);
+        jsonIn.LoadValueObject(target);
+        EXPECT_FALSE(jsonIn.GetError().empty()) << badJson;
+        EXPECT_EQ(target.GetId(), idDirect) << badJson;
+    }
+
+    // Self-assignment through AssignReflectedValue preserves the value safely.
+    {
+        std::string selfStr = "keep-intact";
+        EXPECT_TRUE(AssignReflectedValue(TypeInfo<std::string>::RtInfo(), &selfStr, &selfStr));
+        EXPECT_EQ(selfStr, "keep-intact");
+    }
+
+    // Mutable Remap updates direct, nested, sequence, optional, and map values, leaving set keys untouched.
+    bool modified = false;
+    ASSERT_TRUE(RemapReflectedAssetReferences(
+        TypeInfo<AssetRefVisitorHolder>::RtInfo(),
+        &src,
+        [&](std::string_view assetType, Uuid &id) -> bool {
+            if (assetType == "AudioClip" && (id == idDirect || id == idMapVal)) {
+                id = idRemap;
+                return true;
+            }
+            if (assetType == "AuroraTexture" && id == idSetKey) {
+                id = idRemap;
+                return true;
+            }
+            return false;
+        },
+        &modified));
+    EXPECT_TRUE(modified);
+    EXPECT_EQ(src.directClip.GetId(), idRemap);
+    EXPECT_EQ(src.namedClips["hit"].GetId(), idRemap);
+    EXPECT_EQ(src.nonAssetActorId, idActor);
+    EXPECT_TRUE(src.textureSet.contains(TaggedAssetRef<"AuroraTexture">(idSetKey)));
+
+    // Depth guard fails cleanly when nesting exceeds maxDepth.
+    AssetRefDeepNode deep;
+    AssetRefDeepNode *cursor = &deep;
+    for (int i = 0; i < 6; ++i) {
+        cursor->children.emplace_back();
+        cursor = &cursor->children.back();
+    }
+    std::vector<AssetProductReference> deepRefs;
+    EXPECT_FALSE(CollectReflectedAssetReferences(TypeInfo<AssetRefDeepNode>::RtInfo(), &deep, deepRefs, 4u));
+    // Extreme maxDepth must not overflow depth arithmetic.
+    EXPECT_TRUE(CollectReflectedAssetReferences(TypeInfo<AssetRefDeepNode>::RtInfo(), &deep, deepRefs, std::numeric_limits<uint32_t>::max()));
+}
+
+namespace {
+    struct CustomAudioAssetRefTarget {};
+    struct CustomMeshAssetRefTarget {};
+} // namespace
+
+namespace sky {
+    template <>
+    struct AssetTraits<CustomAudioAssetRefTarget> {
+        static constexpr std::string_view ASSET_TYPE = "TestAudioClip";
+    };
+
+    template <>
+    struct AssetTraits<CustomMeshAssetRefTarget> {
+        static constexpr std::string_view ASSET_TYPE = "TestMesh";
+    };
+} // namespace sky
+
+TEST(SerializationTest, AssetRefPodInvariantsTypeSafetyAndRuntimeInfo)
+{
+    using AudioRef = AssetRef<CustomAudioAssetRefTarget>;
+    using MeshRef  = AssetRef<CustomMeshAssetRefTarget>;
+    using AudioTag = TaggedAssetRef<"TestAudioClip">;
+    using OtherTag = TaggedAssetRef<"TestOther">;
+
+    static_assert(sizeof(AudioRef) == sizeof(Uuid));
+    static_assert(std::is_standard_layout_v<AudioRef>);
+    static_assert(std::is_trivially_copyable_v<AudioRef>);
+    static_assert(IsAssetRefV<AudioRef>);
+    static_assert(IsAssetRefV<AudioTag>);
+    static_assert(!IsAssetRefV<Uuid>);
+
+    // Distinct asset types are rejected at compile time.
+    static_assert(!std::is_assignable_v<AudioRef &, const MeshRef &>);
+    static_assert(!std::is_constructible_v<AudioRef, const MeshRef &>);
+    static_assert(!std::is_assignable_v<AudioRef &, const OtherTag &>);
+    static_assert(!std::is_convertible_v<Uuid, AudioRef>);
+    static_assert(!std::is_convertible_v<AudioRef, Uuid>);
+
+    // Compatible concrete type and decoupled tag interoperate cleanly.
+    static_assert(std::is_constructible_v<AudioRef, const AudioTag &>);
+    static_assert(std::is_constructible_v<AudioTag, const AudioRef &>);
+    static_assert(std::is_assignable_v<AudioRef &, const AudioTag &>);
+    static_assert(std::is_assignable_v<AudioTag &, const AudioRef &>);
+
+    const Uuid id = Uuid::CreateWithSeed(42);
+    AudioTag   tagRef(id);
+    EXPECT_TRUE(tagRef.IsValid());
+    EXPECT_TRUE(static_cast<bool>(tagRef));
+    EXPECT_EQ(tagRef.GetId(), id);
+
+    AudioRef concreteRef = tagRef;
+    EXPECT_EQ(concreteRef.GetId(), id);
+    AudioTag roundTrip = concreteRef;
+    EXPECT_EQ(roundTrip, tagRef);
+    roundTrip.Reset();
+    EXPECT_FALSE(roundTrip.IsValid());
+
+    // Automatic TypeInfoRT metadata without SerializationContext::Register.
+    const TypeInfoRT   *concreteInfo = TypeInfo<AudioRef>::RtInfo();
+    const TypeInfoRT   *tagInfo      = TypeInfo<AudioTag>::RtInfo();
+    const TypeInfoRT   *meshInfo     = TypeInfo<MeshRef>::RtInfo();
+    const AssetRefInfo *cRefInfo     = GetAssetRefInfo(concreteInfo);
+    const AssetRefInfo *tRefInfo     = GetAssetRefInfo(tagInfo);
+    const AssetRefInfo *mRefInfo     = GetAssetRefInfo(meshInfo);
+    ASSERT_NE(cRefInfo, nullptr);
+    ASSERT_NE(tRefInfo, nullptr);
+    ASSERT_NE(mRefInfo, nullptr);
+
+    EXPECT_EQ(cRefInfo->assetType, "TestAudioClip");
+    EXPECT_EQ(tRefInfo->assetType, "TestAudioClip");
+    EXPECT_EQ(mRefInfo->assetType, "TestMesh");
+    EXPECT_TRUE(static_cast<bool>(concreteInfo->registeredId));
+    EXPECT_EQ(concreteInfo->registeredId, tagInfo->registeredId);
+    EXPECT_EQ(concreteInfo->registeredId, MakeAssetRefTypeId("TestAudioClip"));
+    EXPECT_NE(concreteInfo->registeredId, meshInfo->registeredId);
+
+    AudioRef storage{};
+    ASSERT_NE(cRefInfo->writeUuid, nullptr);
+    ASSERT_NE(cRefInfo->readUuid, nullptr);
+    cRefInfo->writeUuid(&storage, id);
+    EXPECT_EQ(storage.GetId(), id);
+    EXPECT_EQ(cRefInfo->readUuid(&storage), id);
+
+    // Container element metadata automatically carries AssetRefInfo and registeredId.
+    const TypeInfoRT *vecInfo = TypeInfo<std::vector<AudioRef>>::RtInfo();
+    ASSERT_NE(vecInfo, nullptr);
+    ASSERT_NE(vecInfo->containerInfo, nullptr);
+    const AssetRefInfo *elemRefInfo = GetAssetRefInfo(vecInfo->containerInfo->valueTypeInfo);
+    ASSERT_NE(elemRefInfo, nullptr);
+    EXPECT_EQ(elemRefInfo->assetType, "TestAudioClip");
+    EXPECT_EQ(vecInfo->containerInfo->GetValueTypeId(), concreteInfo->registeredId);
+}
+

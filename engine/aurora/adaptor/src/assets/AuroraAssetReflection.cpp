@@ -244,11 +244,8 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(SceneSsrSettings{}));
         context->Register<EnvironmentData>("EnvironmentData")
             .Member<&EnvironmentData::diffuseIrradiance>("diffuseIrradiance")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::specularEnvironment>("specularEnvironment")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::brdfIntegration>("brdfIntegration")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Texture>::ASSET_TYPE))
             .Member<&EnvironmentData::intensity>("intensity")
             .Member<&EnvironmentData::exposure>("exposure")
             .Member<&EnvironmentData::exposureMode>("exposureMode")
@@ -279,29 +276,21 @@ namespace sky::aurora {
             .Enum(SkeletalPoseMode::FollowActorPose, "FollowActorPose");
         context->Register<SkeletalMeshComponentData>("SkeletalMeshComponentData")
             .Member<&SkeletalMeshComponentData::mesh>("mesh")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Mesh>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::skin>("skin")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Skin>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::skeleton>("skeleton")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(SKELETON_ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::material>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<Material>::ASSET_TYPE))
             .Member<&SkeletalMeshComponentData::pose>("pose")
             .Member<&SkeletalMeshComponentData::poseTargetActor>("poseTargetActor")
             .Member<&SkeletalMeshComponentData::castShadow>("castShadow")
             .Member<&SkeletalMeshComponentData::receiveShadow>("receiveShadow");
         context->Register<StaticMeshComponentData>("StaticMeshComponentData")
             .Member<&StaticMeshComponentData::mesh>("mesh")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::material>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
             .Member<&StaticMeshComponentData::castShadow>("castShadow")
             .Member<&StaticMeshComponentData::receiveShadow>("receiveShadow");
         context->Register<InstancedStaticMeshComponentData>("InstancedStaticMeshComponentData")
             .Member<&InstancedStaticMeshComponentData::mesh>("mesh")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Mesh>::ASSET_TYPE))
             .Member<&InstancedStaticMeshComponentData::material>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::Material>::ASSET_TYPE))
             .Member<&InstancedStaticMeshComponentData::transforms>("transforms")
             .Member<&InstancedStaticMeshComponentData::castShadow>("castShadow")
             .Member<&InstancedStaticMeshComponentData::receiveShadow>("receiveShadow")
@@ -311,7 +300,6 @@ namespace sky::aurora {
             .Property(static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT), Any(0.f));
         context->Register<LodGroupComponentData>("LodGroupComponentData")
             .Member<&LodGroupComponentData::lodGroup>("lodGroup")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<aurora::LodGroup>::ASSET_TYPE))
             .Member<&LodGroupComponentData::castShadow>("castShadow")
             .Member<&LodGroupComponentData::receiveShadow>("receiveShadow");
         context->Register<CameraComponentData>("CameraComponentData")
@@ -396,36 +384,10 @@ namespace sky::aurora {
                 return true;
             });
 
-        RegisterPersistentComponent<StaticMeshComponentData>("StaticMeshComponent",
-                                                             [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
-                                                                 if (!value) {
-                                                                     error = "Static Mesh persistent data is missing";
-                                                                     return false;
-                                                                 }
-                                                                 const auto &data = *static_cast<const StaticMeshComponentData *>(value);
-                                                                 if (data.mesh) {
-                                                                     out.push_back({data.mesh, std::string(AssetTraits<Mesh>::ASSET_TYPE)});
-                                                                 }
-                                                                 if (data.material) {
-                                                                     out.push_back({data.material, std::string(AssetTraits<Material>::ASSET_TYPE)});
-                                                                 }
-                                                                 return true;
-                                                             });
+        RegisterPersistentComponent<StaticMeshComponentData>(
+            "StaticMeshComponent", &ComponentFactory::CollectReflectedPersistentReferences<StaticMeshComponentData>);
         RegisterPersistentComponent<InstancedStaticMeshComponentData>(
-            "InstancedStaticMeshComponent", [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
-                if (!value) {
-                    error = "Instanced Static Mesh persistent data is missing";
-                    return false;
-                }
-                const auto &data = *static_cast<const InstancedStaticMeshComponentData *>(value);
-                if (data.mesh) {
-                    out.push_back({data.mesh, std::string(AssetTraits<Mesh>::ASSET_TYPE)});
-                }
-                if (data.material) {
-                    out.push_back({data.material, std::string(AssetTraits<Material>::ASSET_TYPE)});
-                }
-                return true;
-            });
+            "InstancedStaticMeshComponent", &ComponentFactory::CollectReflectedPersistentReferences<InstancedStaticMeshComponentData>);
         RegisterPersistentComponent<CameraComponentData>(
             "CameraComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
                 if (!value) {

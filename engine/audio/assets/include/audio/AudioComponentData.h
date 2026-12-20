@@ -5,6 +5,7 @@
 #pragma once
 
 #include <audio/AudioTypes.h>
+#include <framework/asset/AssetRef.h>
 #include <core/util/Uuid.h>
 
 #include <string>
@@ -18,8 +19,8 @@ namespace sky {
     inline constexpr std::string_view kAudioCueBankComponentName  = "AudioCueBankComponent";
 
     struct AudioSourceData {
-        Uuid        clip;
-        float       volume       = 1.f;
+        TaggedAssetRef<"AudioClip"> clip;
+        float                       volume       = 1.f;
         float       pitch        = 1.f;
         bool        loop         = false;
         bool        playOnStart  = true;
@@ -34,9 +35,9 @@ namespace sky {
     };
 
     struct AudioCueEntry {
-        std::string      signalTag;
-        Uuid             clip;
-        std::string      bus                    = audio::SFX_BUS;
+        std::string                 signalTag;
+        TaggedAssetRef<"AudioClip"> clip;
+        std::string                 bus                    = audio::SFX_BUS;
         float            volume                 = 1.f;
         float            volumeVariance         = 0.f;
         float            pitch                  = 1.f;

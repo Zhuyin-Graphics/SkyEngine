@@ -166,12 +166,30 @@ namespace sky {
                                                                                                       : nullptr;
         }
 
+        template <HasAssetType T>
+        std::shared_ptr<Asset<T>> LoadAsset(const AssetRef<T> &ref, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook)
+        {
+            return LoadAsset<T>(ref.GetId(), policy);
+        }
+
+        template <HasAssetType T>
+        std::shared_ptr<AssetLoadRequest> LoadAssetAsync(const AssetRef<T> &ref, AssetLoadPolicy policy = AssetLoadPolicy::ProductsOnly)
+        {
+            return LoadAssetAsync(ref.GetId(), policy);
+        }
+
         template <typename T>
-        std::shared_ptr<Asset<T>> FindAsset(const Uuid &uuid)
+        std::shared_ptr<Asset<T>> FindAsset(const Uuid &uuid) const
         {
             const auto asset = FindAsset(uuid);
             return asset && asset->GetType() == Name(std::string(AssetTraits<T>::ASSET_TYPE).c_str()) ? std::static_pointer_cast<Asset<T>>(asset)
                                                                                                       : nullptr;
+        }
+
+        template <HasAssetType T>
+        std::shared_ptr<Asset<T>> FindAsset(const AssetRef<T> &ref) const
+        {
+            return FindAsset<T>(ref.GetId());
         }
 
         template <typename T>

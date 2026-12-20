@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/editor/AuroraEditorExport.h>
+#include <framework/asset/AssetRef.h>
 #include <core/util/Uuid.h>
 #include <editor/core/preferences/PreferenceResult.h>
 
@@ -9,7 +10,7 @@ namespace sky {
 }
 namespace sky::aurora::editor {
     struct MeshCreationSettings {
-        Uuid material;
+        TaggedAssetRef<"AuroraMaterial"> material;
     };
     AURORA_EDITOR_API void                          ReflectMeshCreationSettings(SerializationContext *context);
     AURORA_EDITOR_API sky::editor::PreferenceResult ValidateMeshCreationSettings(const MeshCreationSettings &settings);

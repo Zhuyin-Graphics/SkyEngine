@@ -10,6 +10,7 @@
 #include <terrain/TerrainAsset.h>
 #include <terrain/TerrainTypes.h>
 
+#include <framework/asset/AssetRef.h>
 #include <core/util/Uuid.h>
 
 namespace sky {
@@ -38,9 +39,9 @@ namespace sky::terrain {
         float    originZ = 0.f;
 
         // References.
-        Uuid terrainAsset;
-        Uuid source;
-        Uuid material;
+        AssetRef<TerrainAsset>           terrainAsset;
+        Uuid                             source;
+        TaggedAssetRef<"AuroraMaterial"> material;
 
         // Streaming.
         float    loadRadius   = 128.f;

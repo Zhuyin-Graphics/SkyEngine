@@ -32,7 +32,7 @@ namespace sky {
         void        SetClip(const Uuid &id);
         const Uuid &GetClip() const
         {
-            return data.clip;
+            return data.clip.GetId();
         }
 
         void  SetVolume(float value);

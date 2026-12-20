@@ -5,6 +5,7 @@
 #include <core/type/TypeInfo.h>
 #include <editor/core/command/PropertyEditCommand.h>
 #include <editor/core/property/PropertyDescriptor.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <utility>
 
@@ -41,9 +42,8 @@ namespace sky::editor {
     {
         displayName = this->name;
         // The member describes the container; editors need the selected
-        // element's value type when choosing its read-only row control.
-        const TypeNode *elementType = GetElementType();
-        type                        = elementType != nullptr ? elementType->info : nullptr;
+        // element's value type even for unregistered template leaves like AssetRef<T>.
+        type = member != nullptr && member->info != nullptr ? ResolveContainerValueTypeInfo(member->info->containerInfo) : nullptr;
     }
 
     Any PropertyDescriptor::GetRawValue() const
@@ -79,13 +79,12 @@ namespace sky::editor {
         }
 
         if (IsSequenceElement()) {
-            Any             container   = sequenceStorage ? Any{} : GetRawValue();
-            void           *elementPtr  = GetSequenceElementPtr(sequenceStorage ? *sequenceStorage : container, static_cast<uint32_t>(elementIndex));
-            const TypeNode *elementType = GetElementType();
-            if (elementPtr == nullptr || elementType == nullptr || elementType->info == nullptr) {
+            Any   container  = sequenceStorage ? Any{} : GetRawValue();
+            void *elementPtr = GetSequenceElementPtr(sequenceStorage ? *sequenceStorage : container, static_cast<uint32_t>(elementIndex));
+            if (elementPtr == nullptr || type == nullptr) {
                 return {};
             }
-            return Any::Create(elementType->info, elementPtr);
+            return Any::Create(type, elementPtr);
         }
 
         return GetRawValue();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <animation/graph/GraphDefinition.h>
+#include <framework/asset/AssetRef.h>
 
 namespace sky::animation::editor {
     struct ParameterProperties {
@@ -33,15 +34,16 @@ namespace sky::animation::editor {
         float                            exitTime = 0.f;
     };
     struct GraphProperties {
-        Uuid                              skeleton, output, entryState;
+        TaggedAssetRef<"AuroraSkeleton">  skeleton;
+        Uuid                              output, entryState;
         std::vector<ParameterProperties>  parameters;
         std::vector<StateProperties>      states;
         std::vector<TransitionProperties> transitions;
     };
     struct ClipNodeProperties {
-        Uuid  clip;
-        bool  loop = true;
-        float rate = 1.f;
+        TaggedAssetRef<"AnimationClip"> clip;
+        bool                            loop = true;
+        float                           rate = 1.f;
     };
     struct BlendNodeProperties {
         float alpha = .5f;

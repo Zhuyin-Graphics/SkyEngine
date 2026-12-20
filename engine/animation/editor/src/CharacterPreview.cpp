@@ -56,19 +56,15 @@ namespace sky::animation::editor {
         SerializationContext::Get()
             ->Register<CharacterPreviewSettings>("CharacterPreviewSettings")
             .Member<&CharacterPreviewSettings::mesh>("mesh")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMesh")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Mesh")))
             .Property(CommonPropertyKey::ORDER, Any(0))
             .Member<&CharacterPreviewSettings::skin>("skin")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraSkin")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Skin")))
             .Property(CommonPropertyKey::ORDER, Any(1))
             .Member<&CharacterPreviewSettings::skeleton>("skeleton")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraSkeleton")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Skeleton")))
             .Property(CommonPropertyKey::ORDER, Any(2))
             .Member<&CharacterPreviewSettings::material>("material")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMaterial")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Material override")))
             .Property(CommonPropertyKey::ORDER, Any(3))
             .Member<&CharacterPreviewSettings::referencePose>("referencePose")
@@ -88,11 +84,9 @@ namespace sky::animation::editor {
             .Property(CommonPropertyKey::LABEL, Any(std::string("Show bounds")))
             .Property(CommonPropertyKey::ORDER, Any(9))
             .Member<&CharacterPreviewSettings::previewAttachmentMesh>("previewAttachmentMesh")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMesh")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment mesh")))
             .Property(CommonPropertyKey::ORDER, Any(10))
             .Member<&CharacterPreviewSettings::previewAttachmentMaterial>("previewAttachmentMaterial")
-            .Property(CommonPropertyKey::ASSET_TYPE, Any(std::string("AuroraMaterial")))
             .Property(CommonPropertyKey::LABEL, Any(std::string("Attachment material")))
             .Property(CommonPropertyKey::ORDER, Any(11))
             .Member<&CharacterPreviewSettings::previewAttachmentSocket>("previewAttachmentSocket")
@@ -107,13 +101,13 @@ namespace sky::animation::editor {
         Uuid                        owner;
         std::map<std::string, Uuid> defaults;
         auto                       *db = AssetDataBase::Get();
-        if (!settings.mesh || !db->GetOwner(settings.mesh, owner) || !db->GetGeneratedDefaults(owner, defaults))
+        if (!settings.mesh || !db->GetOwner(settings.mesh.GetId(), owner) || !db->GetGeneratedDefaults(owner, defaults))
             return {AnimationError::InvalidAsset, "Select an imported mesh with a generated binding manifest"};
         aurora::ImportedSkinBinding binding;
-        if (aurora::ResolveImportedSkinBinding(settings.mesh, defaults, binding) != aurora::ImportedSkinBindingStatus::Ready)
+        if (aurora::ResolveImportedSkinBinding(settings.mesh.GetId(), defaults, binding) != aurora::ImportedSkinBindingStatus::Ready)
             return {AnimationError::InvalidAsset, "Mesh has no unique imported binding; select Skin and Skeleton explicitly"};
-        settings.skin     = binding.skin;
-        settings.skeleton = binding.skeleton;
+        settings.skin     = TaggedAssetRef<"AuroraSkin">(binding.skin);
+        settings.skeleton = TaggedAssetRef<"AuroraSkeleton">(binding.skeleton);
         return {};
     }
     CharacterPreview::CharacterPreview(Uuid asset, std::string type) : asset(asset), type(std::move(type))
@@ -121,7 +115,7 @@ namespace sky::animation::editor {
         Resize(width, height);
         settings.referencePose = this->type == "AuroraSkeleton";
         if (settings.referencePose)
-            settings.skeleton = asset;
+            settings.skeleton = TaggedAssetRef<"AuroraSkeleton">(asset);
     }
     CharacterPreview::~CharacterPreview()
     {
@@ -248,7 +242,7 @@ namespace sky::animation::editor {
                 clipRequest = source->Request(asset);
             const auto clip = clipRequest.Poll();
             if (clip.state == AnimationSourceState::Ready && clip.skeletonHint) {
-                settings.skeleton = clip.skeletonHint;
+                settings.skeleton = TaggedAssetRef<"AuroraSkeleton">(clip.skeletonHint);
                 rebuild           = true;
             } else if (clip.state == AnimationSourceState::Error)
                 diagnostic = clip.status.message;
@@ -260,7 +254,7 @@ namespace sky::animation::editor {
                 graphSerial = serial;
             }
             if (graphAsset && graphAsset->IsLoaded() && graphAsset->Data().IsLoadValid()) {
-                settings.skeleton = graphAsset->Data().graph.definition.skeleton;
+                settings.skeleton = TaggedAssetRef<"AuroraSkeleton">(graphAsset->Data().graph.definition.skeleton);
                 rebuild           = true;
             } else
                 diagnostic = "Graph preview requires a successfully cooked product";
@@ -274,8 +268,8 @@ namespace sky::animation::editor {
             diagnostic   = "Skeleton provider is unavailable";
             return;
         }
-        if (settings.skeleton != requestedRig || rigSerial != serial) {
-            requestedRig = settings.skeleton;
+        if (settings.skeleton.GetId() != requestedRig || rigSerial != serial) {
+            requestedRig = settings.skeleton.GetId();
             rigSerial    = serial;
             rigRequest   = source && requestedRig ? source->Request(requestedRig) : AnimationSourceRequest<Skeleton>{};
             rig          = {};
@@ -341,7 +335,9 @@ namespace sky::animation::editor {
             const auto *typeNode  = ComponentType("AnimationComponent");
             auto       *component = typeNode ? character->AddComponent(typeNode->info->registeredId) : nullptr;
             if (!component || !Set(component, *typeNode, "skeleton", Any(settings.skeleton)) ||
-                !Set(component, *typeNode, IsGraph() ? "graph" : "clip", Any(asset)) || !Set(component, *typeNode, "autoplay", Any(false)) ||
+                !Set(component, *typeNode, IsGraph() ? "graph" : "clip",
+                     IsGraph() ? Any(TaggedAssetRef<"AnimationGraph">(asset)) : Any(TaggedAssetRef<"AnimationClip">(asset))) ||
+                !Set(component, *typeNode, "autoplay", Any(false)) ||
                 !Set(component, *typeNode, "loop", Any(settings.loop)) || !Set(component, *typeNode, "playRate", Any(settings.rate)) ||
                 !SetEnum(component, *typeNode, "mode", IsGraph() ? "Graph" : "Clip")) {
                 diagnostic = "Registered Animation component does not provide the preview property contract";

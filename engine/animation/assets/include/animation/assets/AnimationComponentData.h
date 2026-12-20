@@ -2,6 +2,7 @@
 
 #include <animation/IAnimationInstanceControl.h>
 #include <animation/core/AnimationTypes.h>
+#include <framework/asset/AssetRef.h>
 #include <core/math/Transform.h>
 #include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
@@ -46,9 +47,9 @@ namespace sky::animation {
     struct AnimationComponentData {
         std::vector<AnimationParameterOverride> parameters;
         AnimationMode                           mode       = AnimationMode::Clip;
-        Uuid                                    skeleton;
-        Uuid                                    clip;
-        Uuid                                    graph;
+        TaggedAssetRef<"AuroraSkeleton">        skeleton;
+        TaggedAssetRef<"AnimationClip">         clip;
+        TaggedAssetRef<"AnimationGraph">        graph;
         bool                                    autoplay   = true;
         bool                                    loop       = true;
         float                                   playRate   = 1.f;

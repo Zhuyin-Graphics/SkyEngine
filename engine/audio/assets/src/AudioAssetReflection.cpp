@@ -41,7 +41,6 @@ namespace sky {
 
         context->Register<AudioSourceData>("AudioSourceData")
             .Member<&AudioSourceData::clip>("clip")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<AudioClip>::ASSET_TYPE))
             .Member<&AudioSourceData::volume>("volume")
             .Member<&AudioSourceData::pitch>("pitch")
             .Member<&AudioSourceData::loop>("loop")
@@ -55,7 +54,6 @@ namespace sky {
         context->Register<AudioCueEntry>("AudioCueEntry")
             .Member<&AudioCueEntry::signalTag>("signalTag")
             .Member<&AudioCueEntry::clip>("clip")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<AudioClip>::ASSET_TYPE))
             .Member<&AudioCueEntry::bus>("bus")
             .Member<&AudioCueEntry::volume>("volume")
             .Member<&AudioCueEntry::volumeVariance>("volumeVariance")

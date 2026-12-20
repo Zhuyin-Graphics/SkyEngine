@@ -142,12 +142,26 @@ namespace sky {
 
         TypeInfoRT *CreateInfo(std::string_view name, const Uuid &uuid, const Uuid &underlyingId)
         {
+            std::string_view finalName = name;
+            Uuid             finalId   = uuid;
+            TypeExtension    extension = {};
+            if constexpr (TypeExtensionTraits<T>::HAS_EXTENSION) {
+                extension = TypeExtensionTraits<T>::GetExtension();
+                if (finalName.empty()) {
+                    ownedName = TypeExtensionTraits<T>::DefaultName();
+                    finalName = ownedName;
+                }
+                if (!static_cast<bool>(finalId)) {
+                    finalId = TypeExtensionTraits<T>::DefaultRegisteredId();
+                }
+            }
             return new TypeInfoRT{
-                name,
-                uuid,
+                finalName,
+                finalId,
                 underlyingId,
                 &TypeInfoStatic<T>(),
                 InitContainerInfo(),
+                extension,
                 TypeAllocate<T>::CTOR ? &TypeAllocate<T>::New : nullptr,
                 TypeAllocate<T>::CTOR ? &TypeAllocate<T>::Construct : nullptr,
                 TypeAllocate<T>::DTOR ? &TypeAllocate<T>::Delete : nullptr,

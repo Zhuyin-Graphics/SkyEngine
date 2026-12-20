@@ -59,7 +59,7 @@ namespace sky::aurora {
         }
         void SetDiffuseIrradiance(const Uuid &value)
         {
-            data.diffuseIrradiance = value;
+            data.diffuseIrradiance = TaggedAssetRef<"AuroraTexture">(value);
             OnDataChanged("diffuseIrradiance");
         }
         void SetGiSettings(const SceneGiSettings &value)
@@ -85,25 +85,25 @@ namespace sky::aurora {
         }
         const Uuid &GetDiffuseIrradiance() const
         {
-            return data.diffuseIrradiance;
+            return data.diffuseIrradiance.GetId();
         }
         void SetSpecularEnvironment(const Uuid &value)
         {
-            data.specularEnvironment = value;
+            data.specularEnvironment = TaggedAssetRef<"AuroraTexture">(value);
             OnDataChanged("specularEnvironment");
         }
         const Uuid &GetSpecularEnvironment() const
         {
-            return data.specularEnvironment;
+            return data.specularEnvironment.GetId();
         }
         void SetBrdfIntegration(const Uuid &value)
         {
-            data.brdfIntegration = value;
+            data.brdfIntegration = TaggedAssetRef<"AuroraTexture">(value);
             OnDataChanged("brdfIntegration");
         }
         const Uuid &GetBrdfIntegration() const
         {
-            return data.brdfIntegration;
+            return data.brdfIntegration.GetId();
         }
         void SetIntensity(float value)
         {

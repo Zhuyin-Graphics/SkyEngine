@@ -234,7 +234,7 @@ namespace {
             ProjectEditorSettings::Get()->SetReady(true);
             for (const auto &page : ProjectEditorSettings::Get()->Pages().GetPages())
                 if (page.id == "aurora.creation")
-                    static_cast<aurora::editor::MeshCreationSettings *>(page.object)->material = material;
+                    static_cast<aurora::editor::MeshCreationSettings *>(page.object)->material = TaggedAssetRef<"AuroraMaterial">(material);
         }
         void TearDown() override
         {
@@ -346,7 +346,7 @@ TEST_F(WorldSkinDefaultsTest, MeshSelectionIsOneUndoableExplicitBindingAndAmbigu
     const auto    mesh   = std::find_if(fields.begin(), fields.end(), [](const auto &field) { return field.GetName() == "mesh"; });
     ASSERT_NE(mesh, fields.end());
     auto &commands = EditorCore::GetCommandService();
-    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(source->uuid)));
+    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(TaggedAssetRef<"AuroraMesh">(source->uuid))));
     EXPECT_EQ(component->GetSkinUuid(), ids.at("binding:a:skin"));
     EXPECT_EQ(component->GetSkeletonUuid(), ids.at("binding:a:skeleton"));
     EXPECT_EQ(component->GetPoseMode(), aurora::SkeletalPoseMode::ReferencePose);
@@ -379,16 +379,16 @@ TEST_F(WorldSkinDefaultsTest, MeshSelectionIsOneUndoableExplicitBindingAndAmbigu
     ASSERT_TRUE(restored);
     EXPECT_EQ(restored->GetData(), component->GetData());
     const auto explicitBinding = component->GetData();
-    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(Uuid::Create())));
-    EXPECT_EQ(component->GetSkinUuid(), explicitBinding.skin);
-    EXPECT_EQ(component->GetSkeletonUuid(), explicitBinding.skeleton);
+    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(TaggedAssetRef<"AuroraMesh">(Uuid::Create()))));
+    EXPECT_EQ(component->GetSkinUuid(), explicitBinding.skin.GetId());
+    EXPECT_EQ(component->GetSkeletonUuid(), explicitBinding.skeleton.GetId());
     ASSERT_TRUE(commands.Undo());
     EXPECT_EQ(component->GetData(), explicitBinding);
     commands.Clear();
     component->SetConfig({});
     defaults.insert({{"binding:b:mesh", "$source"}, {"binding:b:skin", "skin:b"}, {"binding:b:skeleton", "rig:b"}});
     ASSERT_TRUE(database->UpdateGeneratedProducts(source->uuid, children, defaults, generated));
-    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(source->uuid)));
+    commands.Execute(editor.MakeEditCommand(id, *mesh, Any(TaggedAssetRef<"AuroraMesh">(source->uuid))));
     EXPECT_EQ(component->GetMeshUuid(), source->uuid);
     EXPECT_FALSE(component->GetSkinUuid());
     EXPECT_FALSE(component->GetSkeletonUuid());
@@ -537,7 +537,7 @@ TEST(WorldEditorState, EnvironmentReflectedEditUndoAndReopenPreserveInputs)
     EXPECT_EQ(component->GetTsaaSettings().mode, aurora::SceneTsaaMode::NONE);
     ASSERT_TRUE(EditorCore::GetCommandService().Redo());
     const auto diffuse = Uuid::CreateWithSeed(942);
-    edit("diffuseIrradiance", Any(diffuse));
+    edit("diffuseIrradiance", Any(TaggedAssetRef<"AuroraTexture">(diffuse)));
     edit("intensity", Any(3.f));
     ASSERT_TRUE(document.Save());
     WorldDocument reopened(path.string(), WorldDocument::Access::LEGACY_EDITABLE);
@@ -706,7 +706,7 @@ TEST_F(WorldSkinDefaultsTest, FailedPreparationAndConflictingOwnersDoNotFallback
     auto      &commands = EditorCore::GetCommandService();
     const auto before   = commands.GetUndoCount();
     extensions.Add(std::make_unique<RejectingWorldExtension>(true));
-    EXPECT_FALSE(editor.MakeEditCommand(actor->GetUuid(), *mesh, Any(Uuid::Create())));
+    EXPECT_FALSE(editor.MakeEditCommand(actor->GetUuid(), *mesh, Any(TaggedAssetRef<"AuroraMesh">(Uuid::Create()))));
     EXPECT_FALSE(skeletal->GetMeshUuid());
     EXPECT_EQ(commands.GetUndoCount(), before);
     extensions.UnregisterAll();
@@ -715,7 +715,7 @@ TEST_F(WorldSkinDefaultsTest, FailedPreparationAndConflictingOwnersDoNotFallback
     rejected.RegisterAll();
     WorldEditorState rejectingEditor(selection, &rejected);
     rejectingEditor.Bind(&document);
-    EXPECT_FALSE(rejectingEditor.MakeEditCommand(actor->GetUuid(), *mesh, Any(Uuid::Create())));
+    EXPECT_FALSE(rejectingEditor.MakeEditCommand(actor->GetUuid(), *mesh, Any(TaggedAssetRef<"AuroraMesh">(Uuid::Create()))));
     EXPECT_FALSE(skeletal->GetMeshUuid());
     rejectingEditor.Bind(nullptr);
     editor.Bind(nullptr);
@@ -734,14 +734,14 @@ TEST_F(WorldSkinDefaultsTest, UnregisteredExtensionLeavesGenericEditingAndComman
     const auto   &fields = model.GetDescriptors();
     const auto    mesh   = std::ranges::find_if(fields, [](const auto &field) { return field.GetName() == "mesh"; });
     ASSERT_NE(mesh, fields.end());
-    auto prepared = extensions.MakePropertyEdit(*actor, *mesh, Any(Uuid::Create()));
+    auto prepared = extensions.MakePropertyEdit(*actor, *mesh, Any(TaggedAssetRef<"AuroraMesh">(Uuid::Create())));
     ASSERT_EQ(prepared.state, EditorEditState::Ready);
     extensions.UnregisterAll();
     for (const char *creator : {"cube", "plane", "point-light", "directional-light", "camera", "environment"})
         EXPECT_FALSE(EditorActorCreation::Get()->Find(creator));
     EXPECT_TRUE(EditorActorCreation::Get()->Find("empty"));
     const auto generic = Uuid::Create();
-    ASSERT_TRUE(EditorCore::GetCommandService().Execute(editor.MakeEditCommand(id, *mesh, Any(generic))));
+    ASSERT_TRUE(EditorCore::GetCommandService().Execute(editor.MakeEditCommand(id, *mesh, Any(TaggedAssetRef<"AuroraMesh">(generic)))));
     EXPECT_EQ(skeletal->GetMeshUuid(), generic);
     ASSERT_TRUE(EditorCore::GetCommandService().Undo());
     EXPECT_FALSE(skeletal->GetMeshUuid());

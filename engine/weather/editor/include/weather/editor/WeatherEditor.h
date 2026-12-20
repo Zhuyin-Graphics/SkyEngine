@@ -116,9 +116,9 @@ namespace sky::weather::editor {
     struct WeatherPreviewControls {
         float       timeOfDayHours      = 12.f;
         double      timeScale           = 1.0;
-        bool        paused              = false;
-        Uuid        presetAsset;
-        double      transitionSeconds   = 0.0;
+        bool                            paused = false;
+        TaggedAssetRef<"WeatherPreset"> presetAsset;
+        double                          transitionSeconds = 0.0;
         bool        previewLayerEnabled = false;
         float       previewLayerWeight  = 1.f;
         uint32_t    activeLayers        = 0;

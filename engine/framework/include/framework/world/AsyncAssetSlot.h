@@ -1,5 +1,6 @@
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/world/Component.h>
@@ -35,6 +36,11 @@ namespace sky {
             return Poll(id, error);
         }
 
+        ComponentPreparation Prepare(const AssetRef<AssetT> &ref, std::string &error)
+        {
+            return Prepare(ref.GetId(), error);
+        }
+
         ComponentPreparation Poll(const Uuid &id, std::string &error)
         {
             error.clear();
@@ -60,6 +66,11 @@ namespace sky {
             return asset->IsLoaded() ? ComponentPreparation::Ready : ComponentPreparation::Preparing;
         }
 
+        ComponentPreparation Poll(const AssetRef<AssetT> &ref, std::string &error)
+        {
+            return Poll(ref.GetId(), error);
+        }
+
         void Request(const Uuid &id)
         {
             if (!id) {
@@ -76,6 +87,11 @@ namespace sky {
                 return;
             }
             pendingRequest = AssetManager::Get()->LoadAssetAsync(id, loadPolicy);
+        }
+
+        void Request(const AssetRef<AssetT> &ref)
+        {
+            Request(ref.GetId());
         }
 
         // Invokes onLoaded once when the requested asset reaches LOADED; preserves error state on failure.

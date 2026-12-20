@@ -44,6 +44,28 @@ namespace sky {
         // Returns nil if namespace + name exceeds SHA-1's 64-bit bit-length field. Empty names/nil namespaces are valid.
         static Uuid CreateNameV5(const Uuid &nameSpace, std::string_view name);
 
+        static constexpr bool IsCanonicalString(std::string_view str) noexcept
+        {
+            if (str.size() != 36 || str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-') {
+                return false;
+            }
+            for (size_t i = 0; i < 36; ++i) {
+                if (i != 8 && i != 13 && i != 18 && i != 23 && GetDigit(str[i]) == std::string_view::npos) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static constexpr bool TryParseCanonical(std::string_view str, Uuid &out) noexcept
+        {
+            if (!IsCanonicalString(str)) {
+                return false;
+            }
+            out = CreateFromString(str);
+            return true;
+        }
+
         /**
          * create uuid from string view
          * @param str "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" format

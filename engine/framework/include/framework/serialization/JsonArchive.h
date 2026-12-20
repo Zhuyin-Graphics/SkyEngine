@@ -236,7 +236,7 @@ namespace sky {
             const auto depth    = arrays.size();
             const bool named    = arrays.back().named;
             arrays.back().named = false;
-            LoadValueById(&value, TypeInfo<T>::RegisteredId());
+            LoadValueByInfo(&value, TypeInfo<T>::RtInfo(), 0);
             if (arrays.size() != depth) {
                 SetError("JSON element loader left unbalanced scopes");
                 return;
@@ -265,7 +265,7 @@ namespace sky {
                 SetError("JSON input has no current value");
                 return;
             }
-            LoadValueById(&value, TypeInfo<T>::RegisteredId());
+            LoadValueByInfo(&value, TypeInfo<T>::RtInfo(), 0);
         }
 
         template <typename T>
@@ -437,7 +437,7 @@ namespace sky {
         template <typename T, typename = std::enable_if<!std::is_same_v<T, Any>, void>>
         void SaveValueObject(const T &value)
         {
-            SaveValueObject(&value, TypeInfo<T>::RegisteredId());
+            SaveValueByInfo(&value, TypeInfo<T>::RtInfo(), 0);
         }
 
         template <typename T>

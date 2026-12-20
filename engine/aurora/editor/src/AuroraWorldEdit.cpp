@@ -85,20 +85,27 @@ namespace sky::aurora::editor {
                                   property.GetMember() == &compNode->members.at("mesh");
         if (!component || (!matchesData && !matchesComp))
             return {};
-        const auto *mesh = value.GetAsConst<Uuid>();
-        if (!mesh || !property.CanEdit() || !actor.GetWorld())
-            return {EditorEditState::Error, {}, "Skeletal mesh editing requires a writable UUID field on a live actor"};
+        Uuid meshId{};
+        if (const auto *refInfo = GetAssetRefInfo(value.Info()); refInfo != nullptr && refInfo->readUuid != nullptr) {
+            meshId = refInfo->readUuid(value.Data());
+        } else if (const auto *raw = value.GetAsConst<Uuid>()) {
+            meshId = *raw;
+        } else {
+            return {EditorEditState::Error, {}, "Skeletal mesh editing requires a writable mesh asset reference on a live actor"};
+        }
+        if (!property.CanEdit() || !actor.GetWorld())
+            return {EditorEditState::Error, {}, "Skeletal mesh editing requires a writable mesh asset reference on a live actor"};
         auto after = component->GetData();
-        after.mesh = *mesh;
+        after.mesh = TaggedAssetRef<"AuroraMesh">(meshId);
         if (!after.skin && !after.skeleton) {
             Uuid                        source;
             std::map<std::string, Uuid> defaults;
             ImportedSkinBinding         binding;
             auto                       *database = AssetDataBase::Get();
-            if (database->GetOwner(*mesh, source) && database->GetGeneratedDefaults(source, defaults) &&
-                ResolveImportedSkinBinding(*mesh, defaults, binding) == ImportedSkinBindingStatus::Ready) {
-                after.skin     = binding.skin;
-                after.skeleton = binding.skeleton;
+            if (database->GetOwner(meshId, source) && database->GetGeneratedDefaults(source, defaults) &&
+                ResolveImportedSkinBinding(meshId, defaults, binding) == ImportedSkinBindingStatus::Ready) {
+                after.skin     = TaggedAssetRef<"AuroraSkin">(binding.skin);
+                after.skeleton = TaggedAssetRef<"AuroraSkeleton">(binding.skeleton);
             }
         }
         return {EditorEditState::Ready, std::make_unique<SkeletalEditCommand>(actor, *component, std::move(after)), {}};
@@ -122,9 +129,13 @@ namespace sky::aurora::editor {
             return {EditorEditState::Error, {}, "Animation authoring requires a detached component with a Skeleton UUID"};
         const auto                     &member = type->members.at("skeleton");
         sky::editor::PropertyDescriptor skeleton(target, &member, "skeleton", "");
-        if (!skeleton.GetType() || skeleton.GetType()->registeredId != TypeInfo<Uuid>::RegisteredId() || !skeleton.CanEdit() ||
-            !skeleton.SetValue(Any(skeletal->GetSkeletonUuid())))
-            return {EditorEditState::Error, {}, "Animation authoring component has no writable Skeleton UUID"};
+        const auto *skelType    = skeleton.GetType();
+        const auto *skelRefInfo = GetAssetRefInfo(skelType);
+        const bool  isTypedSkel = skelRefInfo != nullptr && skelRefInfo->assetType == "AuroraSkeleton";
+        const Any skelValue = isTypedSkel ? Any(TaggedAssetRef<"AuroraSkeleton">(skeletal->GetSkeletonUuid())) : Any(skeletal->GetSkeletonUuid());
+        if (!skelType || (!isTypedSkel && skelType->registeredId != TypeInfo<Uuid>::RegisteredId()) || !skeleton.CanEdit() ||
+            !skeleton.SetValue(skelValue))
+            return {EditorEditState::Error, {}, "Animation authoring component has no writable Skeleton reference"};
         auto after = skeletal->GetData();
         after.pose = SkeletalPoseMode::SameActorAnimation;
         return {EditorEditState::Ready, std::make_unique<SkeletalEditCommand>(actor, *skeletal, std::move(after), true), {}};

@@ -200,8 +200,8 @@ TEST(AnimationModules, CpuWorldEvaluatesProductAssetsWithoutRendererAndRetainsRe
     auto                  *actor     = world->CreateActor();
     auto                  *component = actor->AddComponent<AnimationComponent>();
     AnimationComponentData settings;
-    settings.skeleton = products.skeletonId;
-    settings.clip     = products.clipId;
+    settings.skeleton = TaggedAssetRef<"AuroraSkeleton">(products.skeletonId);
+    settings.clip     = TaggedAssetRef<"AnimationClip">(products.clipId);
     settings.loop     = false;
     ASSERT_TRUE(component->SetConfig(settings));
 

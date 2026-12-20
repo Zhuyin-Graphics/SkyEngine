@@ -10,6 +10,8 @@
 #include <editor/ui/UiDraw.h>
 
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
+#include <framework/serialization/ReflectionVisitor.h>
 
 #include <ui/UIPaintContext.h>
 #include <ui/text/UITextSystem.h>
@@ -22,14 +24,41 @@ namespace sky::editor {
 
     namespace {
         namespace uc = uidraw;
-    }
+
+        const Uuid *ReadAssetUuid(const Any &value)
+        {
+            if (!value || value.Info() == nullptr || value.Data() == nullptr) {
+                return nullptr;
+            }
+            if (const auto *refInfo = GetAssetRefInfo(value.Info()); refInfo != nullptr && refInfo->readUuid != nullptr) {
+                return &refInfo->readUuid(value.Data());
+            }
+            return value.GetAsConst<Uuid>();
+        }
+
+        Any MakeAssetEditValue(const TypeInfoRT *targetType, const Uuid &id)
+        {
+            if (const auto *refInfo = GetAssetRefInfo(targetType); refInfo != nullptr && refInfo->writeUuid != nullptr) {
+                Any out = MakeDefaultReflectedAny(targetType);
+                if (out) {
+                    refInfo->writeUuid(out.Data(), id);
+                    return out;
+                }
+            }
+            return Any(id);
+        }
+        const std::string &PickerType(const EditorControl &control)
+        {
+            return !control.assetType.empty() ? control.assetType : control.editorHint;
+        }
+    } // namespace
 
     void AssetReflectedWidget::FormatLabel(const PropertyField &field, std::string &outLabel, bool &outValid) const
     {
         outLabel          = "(none)";
         outValid          = true;
         Any         value = field.descriptor.GetValue();
-        const Uuid *id    = value.GetAsConst<Uuid>();
+        const Uuid *id    = ReadAssetUuid(value);
         if (id == nullptr || !(*id)) {
             return;
         }
@@ -42,8 +71,9 @@ namespace sky::editor {
         const bool      found = catalog->Find(*id, item);
         if (found && (!item.path.empty() || !item.name.empty()))
             outLabel = item.path.empty() ? item.name : item.path;
-        if (!field.control.assetType.empty())
-            outValid = found && item.type == field.control.assetType;
+        const std::string &expectedType = PickerType(field.control);
+        if (!expectedType.empty())
+            outValid = found && item.type == expectedType;
     }
 
     void AssetReflectedWidget::Paint(ReflectedWidgetHost &host, sky::ui::UIPaintContext &context, PropertyField &field, const sky::ui::UIRect &rect)
@@ -132,8 +162,8 @@ namespace sky::editor {
         if (id != 1)
             return false;
         const Any   value = field.descriptor.GetValue();
-        const auto *asset = value.GetAsConst<Uuid>();
-        return asset && FormatTooltip(*asset, field.control.assetType, out);
+        const auto *asset = ReadAssetUuid(value);
+        return asset && FormatTooltip(*asset, PickerType(field.control), out);
     }
 
     bool AssetReflectedWidget::QueryPopupTooltip(float x, float y, sky::ui::UITooltipTarget &out) const
@@ -154,7 +184,7 @@ namespace sky::editor {
         const auto index = TooltipOrdinal(id);
         if (!openField || !TooltipGenerationMatches(id, popupGeneration) || !index || index > items.size())
             return false;
-        return FormatTooltip(items[index - 1].uuid, openField->control.assetType, out);
+        return FormatTooltip(items[index - 1].uuid, PickerType(openField->control), out);
     }
 
     void AssetReflectedWidget::Open(PropertyField &field, const sky::ui::UIRect &control, const sky::ui::UIRect &bounds, const UiTheme &theme)
@@ -166,7 +196,7 @@ namespace sky::editor {
         items.clear();
         IEditorAssetCatalog *catalog = source ? source : GetEditorAssetCatalog();
         if (catalog != nullptr) {
-            items = catalog->Gather(field.control.assetType);
+            items = catalog->Gather(PickerType(field.control));
         }
         const UiMetrics &m     = theme.metrics;
         const float      pad   = m.checkboxPad;
@@ -210,7 +240,7 @@ namespace sky::editor {
         openField            = nullptr;
         itemRects.clear();
         items.clear();
-        host.Form().RequestEdit(*field, Any(id), host.Commands());
+        host.Form().RequestEdit(*field, MakeAssetEditValue(field->descriptor.GetType(), id), host.Commands());
         host.RefreshForm();
     }
 
@@ -222,12 +252,12 @@ namespace sky::editor {
         const UiTheme &th = host.Skin().Theme();
         host.Skin().DrawPopup(context, popupRect);
         if (items.empty()) {
-            uc::Text(context, "<no assets of type '" + openField->control.assetType + "'>", th.fonts.small,
+            uc::Text(context, "<no assets of type '" + PickerType(openField->control) + "'>", th.fonts.small,
                      sky::ui::UIRect{popupRect.left + 8.0f, popupRect.top + 3.0f, popupRect.right - 6.0f, popupRect.top + 23.0f}, th.colors.textMuted,
                      host.Text());
         }
         Any         value   = openField->descriptor.GetValue();
-        const Uuid *current = value.GetAsConst<Uuid>();
+        const Uuid *current = ReadAssetUuid(value);
         for (size_t i = 0; i < itemRects.size(); ++i) {
             const auto &item     = items[firstItem + i];
             const bool  selected = current != nullptr && item.uuid == *current;

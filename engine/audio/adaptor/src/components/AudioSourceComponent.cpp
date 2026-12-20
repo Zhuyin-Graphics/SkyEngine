@@ -61,7 +61,7 @@ namespace sky {
 
     void AudioSourceComponent::SetClip(const Uuid &id)
     {
-        data.clip = id;
+        data.clip = TaggedAssetRef<"AudioClip">(id);
         LoadClipResource();
     }
 

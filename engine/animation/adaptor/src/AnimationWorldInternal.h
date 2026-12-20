@@ -51,7 +51,7 @@ namespace sky::animation {
         }
         bool SameAssetBinding(const AnimationComponentData &d) const
         {
-            return mode == d.mode && skeleton == d.skeleton && clip == d.clip && graph == d.graph;
+            return mode == d.mode && skeleton == d.skeleton.GetId() && clip == d.clip.GetId() && graph == d.graph.GetId();
         }
         bool SameRuntimeConfig(const AnimationComponentData &d) const
         {

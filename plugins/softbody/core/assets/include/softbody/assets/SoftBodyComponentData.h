@@ -1,9 +1,9 @@
 #pragma once
 
-#include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
 
 namespace sky::softbody {
     struct SoftBodyComponentData {
-        Uuid rig;
+        TaggedAssetRef<"SoftBody"> rig;
     };
 } // namespace sky::softbody

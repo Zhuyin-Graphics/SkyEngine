@@ -8,6 +8,7 @@
 #include <core/type/Container.h>
 #include <core/type/Type.h>
 #include <core/type/TypeInfo.h>
+#include <core/util/FixedString.h>
 #include <gtest/gtest.h>
 #include <list>
 #include <map>
@@ -290,4 +291,75 @@ TEST(TypeTest, Environment64BitKeysAndReentrantFindOrCreate)
     EXPECT_EQ(env->Find(keyInner), &innerObj);
     EXPECT_EQ(env->UnRegister(keyOuter), &outerObj);
     EXPECT_EQ(env->UnRegister(keyInner), &innerObj);
+}
+
+namespace {
+    struct CustomExtendedHandle {
+        Uuid value{};
+    };
+
+    struct CustomExtensionPayload {
+        std::string_view label;
+    };
+
+    constexpr Uuid kCustomExtensionKind = Uuid::CreateFromString("11111111-2222-5333-8444-555555555555");
+    constexpr Uuid kCustomExtendedId    = Uuid::CreateFromString("66666666-7777-5888-8999-AAAAAAAAAAAA");
+} // namespace
+
+namespace sky {
+    template <>
+    struct TypeExtensionTraits<CustomExtendedHandle> {
+        static constexpr bool HAS_EXTENSION = true;
+
+        static TypeExtension GetExtension()
+        {
+            static const CustomExtensionPayload payload{"CustomHandle"};
+            return TypeExtension{kCustomExtensionKind, &payload};
+        }
+
+        static std::string DefaultName()
+        {
+            return "CustomExtendedHandle";
+        }
+
+        static Uuid DefaultRegisteredId()
+        {
+            return kCustomExtendedId;
+        }
+    };
+} // namespace sky
+
+TEST(TypeTest, TypeExtensionTraitsFixedStringAndCanonicalUuidValidation)
+{
+    constexpr FixedString tag("ExampleTag");
+    static_assert(tag.Size() == 10u);
+    static_assert(tag.View() == "ExampleTag");
+
+    const TypeInfoRT *extInfo = TypeInfo<CustomExtendedHandle>::RtInfo();
+    ASSERT_NE(extInfo, nullptr);
+    EXPECT_EQ(extInfo->name, "CustomExtendedHandle");
+    EXPECT_EQ(extInfo->registeredId, kCustomExtendedId);
+    EXPECT_EQ(extInfo->extension.kind, kCustomExtensionKind);
+    ASSERT_NE(extInfo->extension.data, nullptr);
+    EXPECT_EQ(static_cast<const CustomExtensionPayload *>(extInfo->extension.data)->label, "CustomHandle");
+
+    // Container element metadata propagates TypeExtension automatically.
+    const TypeInfoRT *vecInfo = TypeInfo<std::vector<CustomExtendedHandle>>::RtInfo();
+    ASSERT_NE(vecInfo, nullptr);
+    ASSERT_NE(vecInfo->containerInfo, nullptr);
+    ASSERT_NE(vecInfo->containerInfo->valueTypeInfo, nullptr);
+    EXPECT_EQ(vecInfo->containerInfo->valueTypeInfo->extension.kind, kCustomExtensionKind);
+    EXPECT_EQ(vecInfo->containerInfo->GetValueTypeId(), kCustomExtendedId);
+
+    // Canonical UUID validation rejects malformed separators while preserving output on failure.
+    const Uuid id     = Uuid::CreateWithSeed(42);
+    Uuid       parsed = id;
+    EXPECT_TRUE(Uuid::IsCanonicalString(id.ToString()));
+    EXPECT_TRUE(Uuid::IsCanonicalString(Uuid{}.ToString()));
+    EXPECT_FALSE(Uuid::IsCanonicalString("12345678_1234_1234_1234_1234567890AB"));
+    EXPECT_FALSE(Uuid::IsCanonicalString("12345678-1234-1234-1234-1234567890AZ"));
+    EXPECT_FALSE(Uuid::TryParseCanonical("12345678_1234_1234_1234_1234567890AB", parsed));
+    EXPECT_EQ(parsed, id);
+    EXPECT_TRUE(Uuid::TryParseCanonical(Uuid{}.ToString(), parsed));
+    EXPECT_FALSE(static_cast<bool>(parsed));
 }

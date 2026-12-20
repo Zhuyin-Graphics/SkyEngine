@@ -4,6 +4,7 @@
 
 #include <framework/world/Component.h>
 
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/World.h>
@@ -13,87 +14,17 @@
 
 namespace sky {
     namespace {
-        constexpr uint32_t MAX_ASSET_REF_DEPTH = 16u;
-
-        void AppendUniqueAssetRef(const Uuid &id, std::string type, std::vector<ComponentAssetReference> &out)
+        void AppendCollectedRefs(const std::vector<AssetProductReference> &collected, std::vector<ComponentAssetReference> &out)
         {
-            if (type.empty() || !id)
-                return;
-            const bool exists = std::any_of(out.begin(), out.end(), [&](const ComponentAssetReference &ref) {
-                return ref.uuid == id && ref.type == type;
-            });
-            if (!exists)
-                out.push_back({id, std::move(type)});
-        }
-
-        std::string ReadAssetTypeProperty(const serialize::TypeMemberNode &member)
-        {
-            const auto kind = member.properties.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
-            if (kind == member.properties.end())
-                return {};
-            const auto *kindInfo = kind->second.Info();
-            if (kindInfo && kindInfo->registeredId == TypeInfo<std::string>::RegisteredId())
-                return *kind->second.GetAsConst<std::string>();
-            if (kindInfo && kindInfo->registeredId == TypeInfo<std::string_view>::RegisteredId())
-                return std::string(*kind->second.GetAsConst<std::string_view>());
-            return {};
-        }
-
-        void CollectReflectedAssetReferences(const TypeNode *node, void *object, std::vector<ComponentAssetReference> &out, uint32_t depth = 0u)
-        {
-            if (!node || !object || depth > MAX_ASSET_REF_DEPTH)
-                return;
-            for (const auto &[name, member] : node->members) {
-                const std::string assetType = ReadAssetTypeProperty(member);
-                if (!assetType.empty()) {
-                    const auto  value = member.getterConstFn ? member.getterConstFn(object) : member.getterFn ? member.getterFn(object) : Any{};
-                    const auto *id    = value.Info() && value.Info()->registeredId == TypeInfo<Uuid>::RegisteredId() ? value.GetAsConst<Uuid>() : nullptr;
-                    if (id && *id) {
-                        AppendUniqueAssetRef(*id, assetType, out);
-                        continue;
-                    }
-                }
-
-                if (!member.info)
-                    continue;
-                void *memberPtr = member.addressFn ? member.addressFn(object) : nullptr;
-                if (!memberPtr)
-                    continue;
-
-                const ContainerInfo *cInfo = member.info->containerInfo;
-                if (cInfo != nullptr) {
-                    const TypeInfoRT *elemInfo = cInfo->valueTypeInfo;
-                    const TypeNode   *elemNode = elemInfo ? GetTypeNode(elemInfo) : GetTypeNode(cInfo->GetValueTypeId());
-                    if (elemInfo == nullptr && elemNode != nullptr)
-                        elemInfo = elemNode->info;
-                    const bool elemIsUuid = elemInfo != nullptr && elemInfo->registeredId == TypeInfo<Uuid>::RegisteredId();
-
-                    const auto visitElem = [&](const void *elemPtr) {
-                        if (!elemPtr)
-                            return;
-                        if (elemIsUuid && !assetType.empty()) {
-                            AppendUniqueAssetRef(*static_cast<const Uuid *>(elemPtr), assetType, out);
-                        } else if (elemNode != nullptr && !elemNode->members.empty()) {
-                            CollectReflectedAssetReferences(elemNode, const_cast<void *>(elemPtr), out, depth + 1u);
-                        }
-                    };
-
-                    if (cInfo->sequenceView != nullptr) {
-                        const size_t count = cInfo->sequenceView->Count(memberPtr);
-                        for (size_t i = 0; i < count; ++i)
-                            visitElem(cInfo->sequenceView->GetConstByIndex(memberPtr, i));
-                    } else if (cInfo->fixedArrayView != nullptr) {
-                        const size_t count = cInfo->fixedArrayView->Count();
-                        for (size_t i = 0; i < count; ++i)
-                            visitElem(cInfo->fixedArrayView->GetConstByIndex(memberPtr, i));
-                    } else if (cInfo->optionalView != nullptr && cInfo->optionalView->HasValue(memberPtr)) {
-                        visitElem(cInfo->optionalView->GetConstValue(memberPtr));
-                    }
+            for (const auto &ref : collected) {
+                if (!ref.uuid || ref.type.empty()) {
                     continue;
                 }
-
-                if (const auto *nestedNode = GetTypeNode(member.info); nestedNode != nullptr && !nestedNode->members.empty()) {
-                    CollectReflectedAssetReferences(nestedNode, memberPtr, out, depth + 1u);
+                const bool exists = std::any_of(out.begin(), out.end(), [&](const ComponentAssetReference &existing) {
+                    return existing.uuid == ref.uuid && existing.type == ref.type;
+                });
+                if (!exists) {
+                    out.push_back({ref.uuid, ref.type});
                 }
             }
         }
@@ -101,9 +32,12 @@ namespace sky {
 
     void CollectPersistentAssetReferences(const TypeInfoRT *dataType, const void *data, std::vector<ComponentAssetReference> &out)
     {
-        if (!dataType || !data || !dataType->registeredId)
+        if (!dataType || !data || !dataType->registeredId) {
             return;
-        CollectReflectedAssetReferences(GetTypeNode(dataType->registeredId), const_cast<void *>(data), out);
+        }
+        std::vector<AssetProductReference> collected;
+        CollectReflectedAssetReferences(dataType, data, collected);
+        AppendCollectedRefs(collected, out);
     }
 
     bool CopyPersistentDataValue(const TypeInfoRT *dataType, const void *src, void *dst)
@@ -129,7 +63,9 @@ namespace sky {
     void ComponentBase::CollectAssetReferences(std::vector<ComponentAssetReference> &out) const
     {
         CollectPersistentAssetReferences(GetPersistentDataType(), GetPersistentData(), out);
-        CollectReflectedAssetReferences(GetTypeNode(GetTypeId()), const_cast<ComponentBase *>(this)->GetReflectedObject(), out);
+        std::vector<AssetProductReference> collected;
+        CollectReflectedAssetReferences(GetTypeNode(GetTypeId()), const_cast<ComponentBase *>(this)->GetReflectedObject(), collected);
+        AppendCollectedRefs(collected, out);
     }
 
     bool ComponentBase::ValidatePersistentData(const void *candidate, std::string &error) const

@@ -26,10 +26,10 @@ namespace sky::weather {
         Vector3            halfExtents   = {10.f, 10.f, 10.f};
         float              radius        = 10.f;
         float              blendDistance = 2.f;
-        int32_t            priority      = 0;
-        float              weight        = 1.f;
-        Uuid               presetAsset;
-        WeatherState       state;
+        int32_t                         priority = 0;
+        float                           weight   = 1.f;
+        TaggedAssetRef<"WeatherPreset"> presetAsset;
+        WeatherState                    state;
     };
 
     WeatherStatus ValidateWeatherVolumeSettings(const WeatherVolumeSettings &settings);

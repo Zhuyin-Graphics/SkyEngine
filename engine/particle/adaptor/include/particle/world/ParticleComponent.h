@@ -1,5 +1,6 @@
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <core/math/Vector3.h>
 #include <core/name/Name.h>
 #include <core/util/Uuid.h>
@@ -14,7 +15,7 @@ namespace sky::particle {
     inline constexpr std::string_view kParticleComponentName = "ParticleComponent";
 
     struct ParticleComponentData {
-        Uuid                                effect;
+        TaggedAssetRef<"ParticleEffect">    effect;
         bool                                autoplay       = true;
         bool                                visible        = true;
         float                               rateScale      = 1.f;
@@ -42,11 +43,11 @@ namespace sky::particle {
 
         void SetEffect(const Uuid &value)
         {
-            data.effect = value;
+            data.effect = TaggedAssetRef<"ParticleEffect">(value);
         }
         const Uuid &GetEffect() const
         {
-            return data.effect;
+            return data.effect.GetId();
         }
         void SetAutoplay(bool value)
         {

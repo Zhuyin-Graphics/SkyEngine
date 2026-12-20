@@ -8,7 +8,6 @@
 #include <vegetation/VegetationSystem.h>
 
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
@@ -21,7 +20,6 @@ namespace sky::vegetation {
     {
         context->Register<VegetationComponentData>("VegetationComponentData")
             .Member<&VegetationComponentData::vegetationAsset>("vegetationAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<VegetationAsset>::ASSET_TYPE))
             .Member<&VegetationComponentData::source>("source")
             .Member<&VegetationComponentData::seed>("seed")
             .Member<&VegetationComponentData::pointsPerSquareMeter>("pointsPerSquareMeter")

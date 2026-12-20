@@ -41,7 +41,7 @@ namespace {
 
         if (!sparks.renderers.empty()) {
             auto &sprite           = std::get<SpriteRendererConfig>(sparks.renderers.front().payload);
-            sprite.texture         = Uuid::CreateFromString("00000000-0000-0000-0000-000000000002");
+            sprite.texture         = TaggedAssetRef<"AuroraTexture">(Uuid::CreateFromString("00000000-0000-0000-0000-000000000002"));
             sprite.velocityStretch = 0.2f;
         }
         system.emitters.push_back(std::move(sparks));
@@ -50,7 +50,7 @@ namespace {
         smoke.enabled = false;
         MeshRendererConfig meshR;
         meshR.primitive = ParticleMeshPrimitive::PYRAMID;
-        meshR.mesh      = Uuid::CreateFromString("00000000-0000-0000-0000-000000000003");
+        meshR.mesh      = TaggedAssetRef<"AuroraMesh">(Uuid::CreateFromString("00000000-0000-0000-0000-000000000003"));
         smoke.renderers.push_back(ParticleRendererNode{Name("shard"), true, meshR});
         system.emitters.front().subEmitters.push_back(ParticleSubEmitterRule{Name("smoke"), ParticleEventTrigger::ON_DEATH, 2u, 0.75f, 0.5f, true, 0.f});
         ParticleEmitterSignalRule burstSig;
@@ -321,4 +321,16 @@ TEST(ParticleEffectAsset, RejectsTruncatedLegacyAndCorruptedProducts)
         EXPECT_TRUE(preserved.IsLoadValid());
         EXPECT_EQ(preserved.system.hash, validHash);
     }
+}
+
+TEST(ParticleEffectAsset, TaggedParticleEffectRefMatchesConcreteAssetRef)
+{
+    static_assert(AssetTraits<AssetTag<"ParticleEffect">>::ASSET_TYPE == AssetTraits<ParticleEffectAsset>::ASSET_TYPE);
+    EXPECT_EQ(TypeInfo<TaggedAssetRef<"ParticleEffect">>::RegisteredId(), TypeInfo<AssetRef<ParticleEffectAsset>>::RegisteredId());
+    const Uuid                       id = Uuid::Create();
+    TaggedAssetRef<"ParticleEffect"> tagged(id);
+    AssetRef<ParticleEffectAsset>    concrete = tagged;
+    EXPECT_EQ(concrete.GetId(), id);
+    TaggedAssetRef<"ParticleEffect"> back = concrete;
+    EXPECT_EQ(back.GetId(), id);
 }

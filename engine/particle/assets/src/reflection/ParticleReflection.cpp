@@ -8,7 +8,6 @@ namespace sky::particle {
     namespace {
         constexpr uint32_t kMin      = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
         constexpr uint32_t kMax      = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
-        constexpr uint32_t kAsset    = static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE);
         constexpr uint32_t kReadOnly = static_cast<uint32_t>(CommonPropertyKey::READONLY);
     } // namespace
 
@@ -737,7 +736,7 @@ namespace sky::particle {
         ok = ctx->Register<SpriteRendererConfig>("SpriteRendererConfig")
                  SKY_PF(SpriteRendererConfig, alignment)
                  SKY_PF(SpriteRendererConfig, blend)
-                 SKY_PF(SpriteRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
+                 SKY_PF(SpriteRendererConfig, texture)
                  SKY_PF(SpriteRendererConfig, pivotOffset)
                  SKY_PF(SpriteRendererConfig, facingAxis)
                  SKY_PF(SpriteRendererConfig, velocityStretch).Property(kMin, Any(0.f)).Property(kMax, Any(10.f))
@@ -752,7 +751,7 @@ namespace sky::particle {
 
         ok = ctx->Register<RibbonRendererConfig>("RibbonRendererConfig")
                  SKY_PF(RibbonRendererConfig, blend)
-                 SKY_PF(RibbonRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
+                 SKY_PF(RibbonRendererConfig, texture)
                  SKY_PF(RibbonRendererConfig, width).Property(kMin, Any(0.001f))
                  SKY_PF(RibbonRendererConfig, tessellation).Property(kMin, Any(1u)).Property(kMax, Any(32u))
                  SKY_PF(RibbonRendererConfig, faceCamera)
@@ -769,8 +768,8 @@ namespace sky::particle {
 
         ok = ctx->Register<MeshRendererConfig>("MeshRendererConfig")
                  SKY_PF(MeshRendererConfig, primitive)
-                 SKY_PF(MeshRendererConfig, mesh).Property(kAsset, Any(std::string("AuroraMesh")))
-                 SKY_PF(MeshRendererConfig, texture).Property(kAsset, Any(std::string("AuroraTexture")))
+                 SKY_PF(MeshRendererConfig, mesh)
+                 SKY_PF(MeshRendererConfig, texture)
                  SKY_PF(MeshRendererConfig, blend)
                  SKY_PF(MeshRendererConfig, meshScale)
                  SKY_PF(MeshRendererConfig, emissiveScale).Property(kMin, Any(0.f))

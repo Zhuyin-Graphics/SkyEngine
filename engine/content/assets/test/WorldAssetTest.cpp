@@ -1,5 +1,6 @@
 #include <content/assets/WorldAsset.h>
 #include <content/assets/WorldSource.h>
+#include <content/scene/SceneReflection.h>
 
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/math/Matrix4.h>
@@ -159,6 +160,30 @@ namespace {
         Any                          dynamic;
     };
 
+    struct WorldBinaryAssetRefData {
+        TaggedAssetRef<"AudioClip">                   primary;
+        std::vector<TaggedAssetRef<"AuroraMaterial">> materials;
+    };
+
+    struct WorldBinaryWrongAssetRefData {
+        TaggedAssetRef<"AuroraMesh">                  primary;
+        std::vector<TaggedAssetRef<"AuroraMaterial">> materials;
+    };
+
+    class WorldBinaryAssetRefComponent : public ComponentAdaptor<WorldBinaryAssetRefData> {
+    public:
+        COMPONENT_RUNTIME_INFO(WorldBinaryAssetRefComponent)
+        WorldBinaryAssetRefData &MutableData()
+        {
+            return data;
+        }
+    };
+
+    class WorldBinaryWrongAssetRefComponent : public ComponentAdaptor<WorldBinaryWrongAssetRefData> {
+    public:
+        COMPONENT_RUNTIME_INFO(WorldBinaryWrongAssetRefComponent)
+    };
+
     class WorldBinaryComponent : public ComponentAdaptor<WorldBinaryFields> {
     public:
         COMPONENT_RUNTIME_INFO(WorldBinaryComponent)
@@ -308,7 +333,19 @@ namespace {
                 .Member<&WorldBinaryConfig::gravity>("gravity")
                 .Member<&WorldBinaryConfig::label>("label")
                 .Member<&WorldBinaryConfig::values>("values");
+            context->Register<WorldBinaryAssetRefData>("WorldBinaryAssetRefData")
+                .Member<&WorldBinaryAssetRefData::primary>("primary")
+                .Member<&WorldBinaryAssetRefData::materials>("materials");
+            context->Register<WorldBinaryWrongAssetRefData>("WorldBinaryWrongAssetRefData")
+                .Member<&WorldBinaryWrongAssetRefData::primary>("primary")
+                .Member<&WorldBinaryWrongAssetRefData::materials>("materials");
+            context->Register<WorldBinaryAssetRefComponent>("WorldBinaryAssetRefComponent");
+            context->Register<WorldBinaryWrongAssetRefComponent>("WorldBinaryWrongAssetRefComponent");
             auto *components = ComponentFactory::Get();
+            ASSERT_TRUE(components->RegisterPersistentDataType<WorldBinaryAssetRefData>(
+                "WorldBinaryAssetRefComponent", &ComponentFactory::CollectReflectedPersistentReferences<WorldBinaryAssetRefData>));
+            components->RegisterComponent<WorldBinaryAssetRefComponent>("WorldAssetTest");
+            components->RegisterComponent<WorldBinaryWrongAssetRefComponent>("WorldAssetTest");
             ASSERT_TRUE(WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("WorldBinaryMetadataOnly"), {}));
             ASSERT_TRUE(components->RegisterPersistentDataType(MetadataOnlyComponentId(), TypeInfoObj<WorldBinaryLeaf>::Get()->RtInfo()));
             ASSERT_TRUE(
@@ -1207,4 +1244,89 @@ TEST_F(WorldAssetTest, CookedWorldV2PreservesStreamingCellsMetadataAndInstantiat
     EXPECT_EQ(cookedFromJson.cells[0].desc.hlodCell, hlodId);
     ASSERT_EQ(cookedFromJson.cells[0].actors.size(), 1u);
     EXPECT_EQ(cookedFromJson.cells[0].actors[0].uuid, cellActorId);
+}
+
+TEST_F(WorldAssetTest, AssetRefPersistsThroughWorldBinaryRejectsMismatchAndRoundTripsSceneReflection)
+{
+    const Uuid clipId = Uuid::CreateWithSeed(701);
+    const Uuid mat0Id = Uuid::CreateWithSeed(702);
+    const Uuid mat1Id = Uuid::CreateWithSeed(703);
+
+    const auto world = World::CreateWorld();
+    auto      *actor = world->CreateActor("AssetRefActor");
+    auto      *comp  = actor->AddComponent<WorldBinaryAssetRefComponent>();
+    ASSERT_NE(comp, nullptr);
+    comp->MutableData().primary   = TaggedAssetRef<"AudioClip">(clipId);
+    comp->MutableData().materials = {TaggedAssetRef<"AuroraMaterial">(mat0Id), TaggedAssetRef<"AuroraMaterial">(mat1Id)};
+
+    // WorldAsset capture -> binary encode -> decode -> instantiate preserves AssetRef and vector<AssetRef>.
+    WorldAssetData captured;
+    std::string    error;
+    ASSERT_TRUE(CaptureWorldAsset(*world, captured, error)) << error;
+    ASSERT_TRUE(captured.Validate(error)) << error;
+
+    // Asset roots are automatically collected from AssetRef fields via ReflectionVisitor.
+    auto hasRoot = [&](const Uuid &id, std::string_view type) {
+        return std::any_of(captured.roots.begin(), captured.roots.end(), [&](const auto &r) { return r.uuid == id && r.type == type; });
+    };
+    EXPECT_TRUE(hasRoot(clipId, "AudioClip"));
+    EXPECT_TRUE(hasRoot(mat0Id, "AuroraMaterial"));
+    EXPECT_TRUE(hasRoot(mat1Id, "AuroraMaterial"));
+
+    WorldAssetData decoded;
+    ASSERT_TRUE(Decode(Encode(captured), decoded)) << decoded.GetLoadError();
+    WorldPtr restored;
+    ASSERT_TRUE(InstantiateWorldAsset(decoded, restored, error)) << error;
+    ASSERT_NE(restored, nullptr);
+    auto *restoredActor = restored->GetActorByUuid(actor->GetUuid());
+    ASSERT_NE(restoredActor, nullptr);
+    auto *restoredComp = restoredActor->GetComponent<WorldBinaryAssetRefComponent>();
+    ASSERT_NE(restoredComp, nullptr);
+    EXPECT_EQ(restoredComp->GetData().primary.GetId(), clipId);
+    ASSERT_EQ(restoredComp->GetData().materials.size(), 2u);
+    EXPECT_EQ(restoredComp->GetData().materials[0].GetId(), mat0Id);
+    EXPECT_EQ(restoredComp->GetData().materials[1].GetId(), mat1Id);
+
+    // Schema mismatch: AudioClip Kind::ASSET_REF payload fails when decoded against AuroraMesh schema.
+    WorldCookComponent srcCook{TypeInfo<WorldBinaryAssetRefComponent>::RegisteredId(), Any(comp->GetData())};
+    std::vector<uint8_t> primaryFieldWire;
+    ASSERT_TRUE(EncodeWorldComponentField(srcCook, "primary", primaryFieldWire, error)) << error;
+    const WorldComponentField fields[]{{"primary", primaryFieldWire}};
+    WorldCookComponent        wrongDecoded;
+    EXPECT_FALSE(DecodeWorldComponentFields(TypeInfo<WorldBinaryWrongAssetRefComponent>::RegisteredId(),
+                                            TypeInfo<WorldBinaryWrongAssetRefData>::RegisteredId(), fields, wrongDecoded, error));
+
+    // SceneReflection writes AssetRef as SceneAssetRef and reads both $asset paths and raw UUID strings.
+    scene::SceneReflectionOptions opts;
+    opts.formatAssetRef = [&](const Uuid &id) -> std::string {
+        return id == clipId ? "audio/boom.wav" : id.ToString();
+    };
+    opts.resolveAssetRef = [&](const std::string &path) -> Uuid {
+        return path == "audio/boom.wav" ? clipId : Uuid{};
+    };
+    scene::SceneValueObject sceneFields;
+    const auto              writeStatus = scene::WriteReflectedObjectToFields(Any(comp->GetData()), sceneFields, opts);
+    ASSERT_TRUE(static_cast<bool>(writeStatus)) << writeStatus.message;
+    ASSERT_TRUE(sceneFields.contains("primary"));
+    ASSERT_TRUE(sceneFields["primary"].IsAssetRef());
+    EXPECT_EQ(std::get<scene::SceneAssetRef>(sceneFields["primary"].data).path, "audio/boom.wav");
+
+    // Round-trip from $asset path + raw UUID string.
+    sceneFields["primary"] = scene::SceneValue(scene::SceneAssetRef{"audio/boom.wav"});
+    scene::SceneValueArray matArr;
+    matArr.emplace_back(mat0Id.ToString());
+    matArr.emplace_back(scene::SceneAssetRef{mat1Id.ToString()});
+    sceneFields["materials"] = scene::SceneValue(std::move(matArr));
+
+    WorldBinaryAssetRefData sceneRestored{};
+    Any                     target(sceneRestored);
+    const auto              readStatus =
+        scene::ReadReflectedObjectFromFields(sceneFields, TypeInfo<WorldBinaryAssetRefData>::RtInfo(), target, opts);
+    ASSERT_TRUE(static_cast<bool>(readStatus)) << readStatus.message;
+    const auto *parsed = target.GetAsConst<WorldBinaryAssetRefData>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(parsed->primary.GetId(), clipId);
+    ASSERT_EQ(parsed->materials.size(), 2u);
+    EXPECT_EQ(parsed->materials[0].GetId(), mat0Id);
+    EXPECT_EQ(parsed->materials[1].GetId(), mat1Id);
 }

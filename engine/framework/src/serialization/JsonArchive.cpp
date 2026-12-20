@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <framework/asset/AssetRef.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <limits>
@@ -36,83 +38,7 @@ namespace sky {
             default: return false;
             }
         }
-        bool HasCompositeContainer(const ContainerInfo *containerInfo)
-        {
-            return containerInfo != nullptr &&
-                   (containerInfo->sequenceView != nullptr || containerInfo->fixedArrayView != nullptr ||
-                    containerInfo->optionalView != nullptr || containerInfo->associativeView != nullptr);
-        }
-
-        const TypeInfoRT *ResolveTypeInfo(const TypeInfoRT *direct, const Uuid &id)
-        {
-            if (direct != nullptr) {
-                return direct;
-            }
-            const auto *node = static_cast<bool>(id) ? GetTypeNode(id) : nullptr;
-            return node != nullptr ? node->info : nullptr;
-        }
-
-        Any MakeDefaultAny(const TypeInfoRT *info)
-        {
-            if (info == nullptr) {
-                return {};
-            }
-            if (static_cast<bool>(info->registeredId)) {
-                if (Any created = MakeAny(info->registeredId); created) {
-                    return created;
-                }
-            }
-            if (info->newFunc != nullptr && info->deleteFunc != nullptr) {
-                void *raw = info->newFunc();
-                if (raw == nullptr) {
-                    return {};
-                }
-                Any res = Any::Create(info, raw);
-                info->deleteFunc(raw);
-                return res;
-            }
-            return {};
-        }
-        bool CanMoveOrCopyAssign(const TypeInfoRT *info)
-        {
-            return info != nullptr &&
-                   (info->moveAssign != nullptr || info->copyAssign != nullptr || info->move != nullptr || info->copy != nullptr ||
-                    (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0));
-        }
-
-        bool MoveOrCopyAssign(const TypeInfoRT *info, void *src, void *dst)
-        {
-            if (info == nullptr || src == nullptr || dst == nullptr) {
-                return false;
-            }
-            if (info->moveAssign != nullptr) {
-                info->moveAssign(src, dst);
-                return true;
-            }
-            if (info->copyAssign != nullptr) {
-                info->copyAssign(src, dst);
-                return true;
-            }
-            if (info->move != nullptr) {
-                if (info->destructor != nullptr) {
-                    info->destructor(dst);
-                }
-                info->move(src, dst);
-                return true;
-            }
-            if (info->copy != nullptr) {
-                if (info->destructor != nullptr) {
-                    info->destructor(dst);
-                }
-                info->copy(src, dst);
-                return true;
-            }
-            if (info->staticInfo != nullptr && info->staticInfo->isTrivial && info->staticInfo->size > 0) {
-                std::memcpy(dst, src, info->staticInfo->size);
-                return true;
-            }
-            return false;
-        }
+        // Shared composite/default/assign helpers live in ReflectionVisitor.h.
     } // namespace
 
     void JsonOutputArchive::SaveCompositeContainer(const void *storage, const ContainerInfo *containerInfo, uint32_t depth)
@@ -122,7 +48,7 @@ namespace sky {
             return;
         }
         if (containerInfo->sequenceView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             struct SaveSeqCtx {
                 JsonOutputArchive *archive;
                 const TypeInfoRT  *elemInfo;
@@ -141,7 +67,7 @@ namespace sky {
             }
             EndArray();
         } else if (containerInfo->fixedArrayView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             struct SaveArrCtx {
                 JsonOutputArchive *archive;
                 const TypeInfoRT  *elemInfo;
@@ -163,13 +89,13 @@ namespace sky {
             if (!containerInfo->optionalView->HasValue(storage)) {
                 SaveValue(nullptr);
             } else {
-                const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+                const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
                 SaveValueByInfo(containerInfo->optionalView->GetConstValue(storage), elemInfo, depth + 1);
             }
         } else if (containerInfo->associativeView != nullptr) {
             auto       *view    = containerInfo->associativeView;
-            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
-            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            const auto *keyInfo = ResolveContainerKeyTypeInfo(containerInfo);
+            const auto *valInfo = view->IsMap() ? ResolveContainerValueTypeInfo(containerInfo) : nullptr;
             if (view->IsMap() && detail::SameTypeInfo(keyInfo, TypeInfo<std::string>::RtInfo())) {
                 struct SaveStrMapCtx {
                     JsonOutputArchive *archive;
@@ -264,6 +190,10 @@ namespace sky {
         }
         if (HasCompositeContainer(info->containerInfo)) {
             SaveCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+        if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->readUuid != nullptr) {
+            SaveValue(refInfo->readUuid(ptr).ToString());
             return;
         }
         if (SaveJsonPrimitive(*this, ptr, info->staticInfo->primitiveKind)) {
@@ -387,7 +317,7 @@ namespace sky {
             return;
         }
         if (containerInfo->sequenceView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr) {
                 SetError("Sequence element type is not registered");
                 return;
@@ -414,7 +344,7 @@ namespace sky {
             }
             End();
         } else if (containerInfo->fixedArrayView != nullptr) {
-            const auto *elemInfo = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
+            const auto *elemInfo = ResolveContainerValueTypeInfo(containerInfo);
             if (elemInfo == nullptr) {
                 SetError("Fixed array element type is not registered");
                 return;
@@ -441,18 +371,18 @@ namespace sky {
             if (IsCurrentNull()) {
                 containerInfo->optionalView->Reset(storage);
             } else {
-                const auto *elemInfo  = ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId());
-                Any         candidate = MakeDefaultAny(elemInfo);
+                const auto *elemInfo  = ResolveContainerValueTypeInfo(containerInfo);
+                Any         candidate = MakeDefaultReflectedAny(elemInfo);
                 if (!candidate) {
                     SetError("Failed to construct optional value");
                 } else {
                     LoadValueByInfo(candidate.Data(), elemInfo, depth + 1);
                     if (error.empty()) {
-                        if (!CanMoveOrCopyAssign(elemInfo)) {
+                        if (!CanAssignReflectedValue(elemInfo)) {
                             SetError("Failed to assign optional value");
                         } else {
                             void *slot = containerInfo->optionalView->EmplaceDefault(storage);
-                            if (slot == nullptr || !MoveOrCopyAssign(elemInfo, candidate.Data(), slot)) {
+                            if (slot == nullptr || !AssignReflectedValue(elemInfo, candidate.Data(), slot)) {
                                 SetError("Failed to assign optional value");
                             }
                         }
@@ -461,8 +391,8 @@ namespace sky {
             }
         } else if (containerInfo->associativeView != nullptr) {
             auto       *view    = containerInfo->associativeView;
-            const auto *keyInfo = ResolveTypeInfo(containerInfo->keyTypeInfo, containerInfo->GetKeyTypeId());
-            const auto *valInfo = view->IsMap() ? ResolveTypeInfo(containerInfo->valueTypeInfo, containerInfo->GetValueTypeId()) : nullptr;
+            const auto *keyInfo = ResolveContainerKeyTypeInfo(containerInfo);
+            const auto *valInfo = view->IsMap() ? ResolveContainerValueTypeInfo(containerInfo) : nullptr;
             if (keyInfo == nullptr || (view->IsMap() && valInfo == nullptr)) {
                 SetError("Associative container element type is not registered");
                 return;
@@ -499,7 +429,7 @@ namespace sky {
                 }
                 view->Clear(storage);
                 for (uint32_t i = 0; i < size; ++i) {
-                    Any keyVal = MakeDefaultAny(keyInfo);
+                    Any keyVal = MakeDefaultReflectedAny(keyInfo);
                     if (!keyVal) {
                         SetError("Associative map key type is not default constructible");
                         break;
@@ -538,7 +468,7 @@ namespace sky {
                 }
                 view->Clear(storage);
                 for (uint32_t i = 0; i < size; ++i) {
-                    Any keyVal = MakeDefaultAny(keyInfo);
+                    Any keyVal = MakeDefaultReflectedAny(keyInfo);
                     if (!keyVal) {
                         SetError("Associative set key type is not default constructible");
                         break;
@@ -587,6 +517,23 @@ namespace sky {
         }
         if (HasCompositeContainer(info->containerInfo)) {
             LoadCompositeContainer(ptr, info->containerInfo, depth + 1);
+            return;
+        }
+        if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->writeUuid != nullptr) {
+            std::string str;
+            if (!LoadScalarValue(str)) {
+                return;
+            }
+            if (str.empty()) {
+                refInfo->writeUuid(ptr, Uuid{});
+                return;
+            }
+            Uuid parsed;
+            if (!Uuid::TryParseCanonical(str, parsed)) {
+                SetError("Invalid AssetRef UUID string");
+                return;
+            }
+            refInfo->writeUuid(ptr, parsed);
             return;
         }
 

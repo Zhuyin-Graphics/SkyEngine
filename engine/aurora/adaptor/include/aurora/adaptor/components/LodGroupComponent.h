@@ -32,12 +32,12 @@ namespace sky::aurora {
 
         void SetLodGroupUuid(const Uuid &uuid)
         {
-            data.lodGroup = uuid;
+            data.lodGroup = TaggedAssetRef<"AuroraLodGroup">(uuid);
             OnDataChanged("lodGroup");
         }
         const Uuid &GetLodGroupUuid() const
         {
-            return data.lodGroup;
+            return data.lodGroup.GetId();
         }
 
         void OnDataChanged(std::string_view fieldName = {}) override
@@ -108,11 +108,11 @@ namespace sky::aurora {
                 lastError       = AssetLoadError::None;
                 return;
             }
-            if (lodGroupAsset && lodGroupAsset->GetUuid() == data.lodGroup && lodGroupAsset->GetStatus() != AssetBase::Status::FAILED) {
+            if (lodGroupAsset && lodGroupAsset->GetUuid() == data.lodGroup.GetId() && lodGroupAsset->GetStatus() != AssetBase::Status::FAILED) {
                 return;
             }
             AssetLoadError err = AssetLoadError::None;
-            const auto     raw = AssetManager::Get()->LoadAsset(data.lodGroup, loadPolicy, &err);
+            const auto     raw = AssetManager::Get()->LoadAsset(data.lodGroup.GetId(), loadPolicy, &err);
             if (!raw) {
                 lodGroupAsset.reset();
                 missingLodGroup = true;

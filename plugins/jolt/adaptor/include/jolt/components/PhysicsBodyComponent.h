@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <framework/asset/AssetRef.h>
 #include <framework/interface/ITransformEvent.h>
 #include <framework/serialization/ArrayVisitor.h>
 #include <framework/world/Component.h>
@@ -30,13 +31,13 @@ namespace sky::phy {
         bool allowSleep     = true;
         bool isTrigger      = false;
 
-        ShapeDesc          shape;
-        CollisionFilter    filter;
-        PhysicsShapeSource shapeSource = PhysicsShapeSource::Inline;
-        Uuid               collisionAsset;
-        Uuid               materialAsset;
-        float              linearDamping  = 0;
-        float              angularDamping = 0;
+        ShapeDesc                          shape;
+        CollisionFilter                    filter;
+        PhysicsShapeSource                 shapeSource = PhysicsShapeSource::Inline;
+        TaggedAssetRef<"PhysicsCollision"> collisionAsset;
+        TaggedAssetRef<"PhysicsMaterial">  materialAsset;
+        float                              linearDamping  = 0;
+        float                              angularDamping = 0;
     };
 
     // Actor component that backs a physics body with a stable handle. The component never stores a
@@ -89,12 +90,12 @@ namespace sky::phy {
         bool        SetCollisionAsset(const Uuid &asset);
         const Uuid &GetCollisionAsset() const
         {
-            return data.collisionAsset;
+            return data.collisionAsset.GetId();
         }
         bool        SetMaterialAsset(const Uuid &asset);
         const Uuid &GetMaterialAsset() const
         {
-            return data.materialAsset;
+            return data.materialAsset.GetId();
         }
         float GetLinearDamping() const
         {

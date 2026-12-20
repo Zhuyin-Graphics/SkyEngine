@@ -11,6 +11,7 @@
 #include <core/util/Macros.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/AssetProduct.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 
@@ -209,14 +210,6 @@ namespace sky {
         std::atomic<AssetLoadError> loadError = AssetLoadError::None;
         mutable std::mutex       asyncMutex;
         std::shared_future<void> waitHandle;
-    };
-
-    enum class SerializeType : uint8_t { JSON, BIN };
-
-    template <typename T>
-    struct AssetTraits {
-        using DataType                                = std::vector<uint8_t>;
-        static constexpr SerializeType SERIALIZE_TYPE = SerializeType::JSON;
     };
 
     template <typename T>

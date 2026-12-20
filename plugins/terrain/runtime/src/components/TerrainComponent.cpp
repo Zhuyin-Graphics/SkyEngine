@@ -9,7 +9,6 @@
 #include <terrain/TerrainSystem.h>
 
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
@@ -50,10 +49,8 @@ namespace sky::terrain {
             .Member<&TerrainComponentData::originY>("originY")
             .Member<&TerrainComponentData::originZ>("originZ")
             .Member<&TerrainComponentData::terrainAsset>("terrainAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(AssetTraits<TerrainAsset>::ASSET_TYPE))
             .Member<&TerrainComponentData::source>("source")
             .Member<&TerrainComponentData::material>("material")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("AuroraMaterial")))
             .Member<&TerrainComponentData::loadRadius>("loadRadius")
             .Member<&TerrainComponentData::unloadRadius>("unloadRadius")
             .Member<&TerrainComponentData::loadBudget>("loadBudget")

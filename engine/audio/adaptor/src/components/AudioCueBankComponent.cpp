@@ -54,7 +54,7 @@ namespace sky {
         std::unordered_set<Uuid> wanted;
         for (const auto &cue : data.cues) {
             if (cue.clip) {
-                wanted.insert(cue.clip);
+                wanted.insert(cue.clip.GetId());
             }
         }
         for (auto it = clipCache.begin(); it != clipCache.end();) {

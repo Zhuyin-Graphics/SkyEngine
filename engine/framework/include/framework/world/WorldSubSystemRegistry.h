@@ -20,14 +20,19 @@ namespace sky {
     // Creates a subsystem for a world from an optional reflected config.
     using WorldSubSystemFactory = std::function<std::unique_ptr<IWorldSubSystem>(World &world, const Any &config)>;
 
-    // Runtime factories and persistent metadata share this contract; strict transient admission requires explicit reference collection.
+        // Runtime factories and persistent metadata share this contract; strict transient admission requires explicit reference collection.
+    using WorldSubSystemAssetReferenceCollector = std::function<bool(const Any &, std::vector<AssetProductReference> &, std::string &)>;
+
     struct WorldSubSystemRegistration {
-        WorldSubSystemFactory                                                                 factory;
-        const TypeInfoRT                                                                     *configType = nullptr;
-        std::function<Any()>                                                                  makeDefaultConfig;
-        std::function<bool(const Any &config, std::string &error)>                            validate;
-        std::function<bool(const Any &, std::vector<AssetProductReference> &, std::string &)> collectAssetReferences;
+        WorldSubSystemFactory                                      factory;
+        const TypeInfoRT                                          *configType = nullptr;
+        std::function<Any()>                                       makeDefaultConfig;
+        std::function<bool(const Any &config, std::string &error)> validate;
+        WorldSubSystemAssetReferenceCollector                      collectAssetReferences;
     };
+
+    // Builds a canonical reflection-driven asset reference collector for a subsystem config type.
+    WorldSubSystemAssetReferenceCollector MakeReflectedWorldSubSystemAssetCollector(const TypeInfoRT *configType);
 
     // Process-wide registration owner is shared across module DLLs through Environment.
     class WorldSubSystemRegistry : public Singleton<WorldSubSystemRegistry> {

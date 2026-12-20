@@ -1,5 +1,6 @@
 #include <particle/editor/ParticleEditor.h>
 
+#include <framework/asset/AssetRef.h>
 #include <core/logger/Logger.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/AssetPreviewProvider.h>
@@ -432,7 +433,7 @@ namespace sky::particle::editor {
             character->SetName("Particle preview");
             const auto *type      = ParticleComponentType();
             auto       *component = type ? character->AddComponent(type->info->registeredId) : nullptr;
-            if (!component || !SetParticleField(component, *type, "effect", Any(effect)) ||
+            if (!component || !SetParticleField(component, *type, "effect", Any(TaggedAssetRef<"ParticleEffect">(effect))) ||
                 !SetParticleField(component, *type, "autoplay", Any(true))) {
                 diagnostic = "Registered Particle component does not provide the preview property contract";
                 return false;

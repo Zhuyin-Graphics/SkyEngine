@@ -527,15 +527,15 @@ TEST(AuroraMcpTest, ProceduralModelCreateEditImportAndSceneDocumentSpawnUndo)
     EXPECT_FLOAT_EQ(spawned->GetComponent<TransformComponent>()->GetLocalTranslation().x, 2.0f);
     auto *smComp = spawned->GetComponent<TestStaticMeshComponent>();
     ASSERT_NE(smComp, nullptr);
-    EXPECT_EQ(smComp->GetData().mesh, meshUuid);
-    EXPECT_EQ(smComp->GetData().material, matUuid);
+    EXPECT_EQ(smComp->GetData().mesh.GetId(), meshUuid);
+    EXPECT_EQ(smComp->GetData().material.GetId(), matUuid);
 
     // Undo removes spawned actor cleanly; Redo brings it back with bound mesh UUID.
     ASSERT_TRUE(EditorCore::GetCommandService().Undo());
     EXPECT_EQ(sceneDoc.GetWorld()->GetActorByUuid(actorUuid), nullptr);
     ASSERT_TRUE(EditorCore::GetCommandService().Redo());
     ASSERT_NE(sceneDoc.GetWorld()->GetActorByUuid(actorUuid), nullptr);
-    EXPECT_EQ(sceneDoc.GetWorld()->GetActorByUuid(actorUuid)->GetComponent<TestStaticMeshComponent>()->GetData().mesh, meshUuid);
+    EXPECT_EQ(sceneDoc.GetWorld()->GetActorByUuid(actorUuid)->GetComponent<TestStaticMeshComponent>()->GetData().mesh.GetId(), meshUuid);
 
     // 2. model_edit_procedural patches node and preserves exact mesh UUID.
     const std::string editArgs = std::string(R"({

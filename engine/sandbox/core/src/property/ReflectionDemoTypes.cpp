@@ -29,7 +29,6 @@ namespace sky::editor::refldemo {
             .Property(static_cast<uint32_t>(CommonPropertyKey::EDITOR_KIND), Any(static_cast<int32_t>(PropertyEditorKind::Vector)))
             .Member<&DemoObject::transform>("transform")
             .Member<&DemoObject::texture>("texture")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string_view("Texture")))
             .Member<&DemoObject::placement>("placement")
             .Member<&DemoObject::weights>("weights");
     }

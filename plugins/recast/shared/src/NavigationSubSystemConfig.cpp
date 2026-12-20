@@ -64,13 +64,11 @@ namespace sky::ai {
         constexpr auto tooltip   = static_cast<uint32_t>(CommonPropertyKey::TOOLTIP);
         constexpr auto order     = static_cast<uint32_t>(CommonPropertyKey::ORDER);
         constexpr auto minKey    = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
-        constexpr auto maxKey    = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
-        constexpr auto stepKey   = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
-        constexpr auto assetType = static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE);
+        constexpr auto maxKey  = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr auto stepKey = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
 
         context->Register<NavigationSubSystemConfig>("NavigationSubSystemConfig")
             .Member<&NavigationSubSystemConfig::navMeshAsset>("navMeshAsset")
-            .Property(assetType, Any(std::string("NaviMesh")))
             .Property(label, Any(std::string_view("NavMesh Asset")))
             .Property(tooltip, Any(std::string_view("Optional cooked NaviMesh asset loaded at runtime")))
             .Property(order, Any(0))

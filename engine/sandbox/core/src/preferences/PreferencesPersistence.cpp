@@ -4,7 +4,9 @@
 #include "PreferenceGuard.h"
 
 #include <core/type/TypeInfo.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/ArrayVisitor.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <rapidjson/document.h>
@@ -125,8 +127,7 @@ namespace sky::editor {
 
         const TypeInfoRT *ElementType(const TypeInfoRT *info)
         {
-            const auto *node = info->containerInfo != nullptr ? GetTypeNode(info->containerInfo->valueType) : nullptr;
-            return node != nullptr ? node->info : nullptr;
+            return ResolveContainerValueTypeInfo(info->containerInfo);
         }
 
         const TypeInfoRT *UnderlyingType(const TypeInfoRT *info)
@@ -149,7 +150,8 @@ namespace sky::editor {
             if (info == nullptr || info->staticInfo == nullptr || info->copy == nullptr) {
                 return codec.Unsupported(path, "Settings values must have reflection and copy construction");
             }
-            if (!checked.insert(info).second || Scalar(info) || info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
+            if (!checked.insert(info).second || Scalar(info) || GetAssetRefInfo(info) != nullptr ||
+                info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
                 return {};
             }
             if (info->staticInfo->isPointer || info->staticInfo->isMemberObjectPointer || info->staticInfo->isMemberFunctionPointer) {
@@ -227,15 +229,12 @@ namespace sky::editor {
             if (depth > MaxDepth) {
                 return codec.Invalid(path, "Settings nesting is too deep");
             }
-            if (info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
+            if (GetAssetRefInfo(info) != nullptr || info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
                 if (!json.IsString())
                     return codec.Invalid(path, "Expected an asset UUID string");
                 const std::string_view text(json.GetString(), json.GetStringLength());
-                if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-')
+                if (!Uuid::IsCanonicalString(text))
                     return codec.Invalid(path, "Invalid asset UUID");
-                for (size_t i = 0; i < text.size(); ++i)
-                    if (i != 8 && i != 13 && i != 18 && i != 23 && GetDigit(text[i]) == std::string_view::npos)
-                        return codec.Invalid(path, "Invalid asset UUID");
                 return {};
             }
             if (info->registeredId == TypeInfo<bool>::RegisteredId()) {
@@ -303,8 +302,9 @@ namespace sky::editor {
             if (!result.Succeeded()) {
                 return result;
             }
-            return value.Data() != nullptr && value.Info() == member.info ? PreferenceResult{}
-                                                                          : codec.Invalid(path, "Getter returned an incompatible settings value");
+            return value.Data() != nullptr && sky::detail::SameTypeInfo(value.Info(), member.info)
+                       ? PreferenceResult{}
+                       : codec.Invalid(path, "Getter returned an incompatible settings value");
         }
 
         template <typename T>
@@ -322,6 +322,10 @@ namespace sky::editor {
         PreferenceResult
         Decode(const Codec &codec, const Json &json, void *object, const TypeInfoRT *info, const TypeNode *hint, const std::string &path)
         {
+            if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr) {
+                refInfo->writeUuid(object, Uuid::CreateFromString(std::string_view(json.GetString(), json.GetStringLength())));
+                return {};
+            }
             if (info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
                 *static_cast<Uuid *>(object) = Uuid::CreateFromString(std::string_view(json.GetString(), json.GetStringLength()));
                 return {};
@@ -412,6 +416,11 @@ namespace sky::editor {
         {
             if (depth > MaxDepth) {
                 return codec.Invalid(path, "Settings nesting is too deep");
+            }
+            if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr) {
+                const auto text = refInfo->readUuid(object).ToString();
+                json.SetString(text.data(), static_cast<rapidjson::SizeType>(text.size()), allocator);
+                return {};
             }
             if (info->registeredId == TypeInfo<Uuid>::RegisteredId()) {
                 const auto text = static_cast<const Uuid *>(object)->ToString();

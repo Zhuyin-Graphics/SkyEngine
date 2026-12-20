@@ -6,6 +6,7 @@
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/IModule.h>
 #include <framework/serialization/Any.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <navigation/NaviMeshAsset.h>
 #include <navigation/NaviMeshFactory.h>
@@ -48,8 +49,9 @@ namespace sky::ai {
                 return false;
             }
             out.clear();
-            if (config->navMeshAsset) {
-                out.push_back(AssetProductReference{config->navMeshAsset, std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
+            if (!CollectReflectedAssetReferences(TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo(), config, out)) {
+                error = "Navigation config asset reference traversal failed";
+                return false;
             }
             return true;
         }

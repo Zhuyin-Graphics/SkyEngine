@@ -352,7 +352,7 @@ TEST_F(ComponentTest, ApplyPersistentDataValidatesMutatesAndBroadcastsChange)
     auto *comp  = actor->AddComponent<SingleSourceComponent>();
     ASSERT_NE(comp, nullptr);
 
-    SingleSourceAssetData invalid{Uuid::Create(), -5, "bad"};
+    SingleSourceAssetData invalid{TaggedAssetRef<"Mesh">(Uuid::Create()), -5, "bad"};
     std::string           error;
     EXPECT_FALSE(comp->ApplyPersistentData(&invalid, error, "count"));
     EXPECT_EQ(error, "count must be non-negative");
@@ -361,10 +361,10 @@ TEST_F(ComponentTest, ApplyPersistentDataValidatesMutatesAndBroadcastsChange)
     EXPECT_EQ(listener.events, 0u);
 
     const Uuid            meshId = Uuid::Create();
-    SingleSourceAssetData valid{meshId, 42, "hero"};
+    SingleSourceAssetData valid{TaggedAssetRef<"Mesh">(meshId), 42, "hero"};
     error.clear();
     EXPECT_TRUE(comp->ApplyPersistentData(&valid, error, "count"));
-    EXPECT_EQ(comp->GetData().mesh, meshId);
+    EXPECT_EQ(comp->GetData().mesh.GetId(), meshId);
     EXPECT_EQ(comp->GetData().count, 42);
     EXPECT_EQ(comp->GetData().tag, "hero");
     EXPECT_EQ(comp->changeCount, 1u);
@@ -380,7 +380,7 @@ TEST_F(ComponentTest, CollectAssetReferencesUsesSingleSourcePersistentData)
 {
     const Uuid            meshId = Uuid::Create();
     SingleSourceComponent comp;
-    SingleSourceAssetData value{meshId, 1, "mesh"};
+    SingleSourceAssetData value{TaggedAssetRef<"Mesh">(meshId), 1, "mesh"};
     std::string           error;
     ASSERT_TRUE(comp.ApplyPersistentData(&value, error));
 
@@ -473,7 +473,7 @@ TEST_F(ComponentTest, WorldStreamingClonesViaPersistentDataWithoutJsonRoundTrip)
     ASSERT_NE(srcComp, nullptr);
 
     const Uuid            meshId = Uuid::Create();
-    SingleSourceAssetData data{meshId, 7, "streamed"};
+    SingleSourceAssetData data{TaggedAssetRef<"Mesh">(meshId), 7, "streamed"};
     std::string           error;
     ASSERT_TRUE(srcComp->ApplyPersistentData(&data, error));
     const Uuid actorId = defActor->GetUuid();
@@ -490,7 +490,7 @@ TEST_F(ComponentTest, WorldStreamingClonesViaPersistentDataWithoutJsonRoundTrip)
     ASSERT_NE(liveActor, nullptr);
     auto *liveComp = liveActor->GetComponent<SingleSourceComponent>();
     ASSERT_NE(liveComp, nullptr);
-    EXPECT_EQ(liveComp->GetData().mesh, meshId);
+    EXPECT_EQ(liveComp->GetData().mesh.GetId(), meshId);
     EXPECT_EQ(liveComp->GetData().count, 7);
     EXPECT_EQ(liveComp->GetData().tag, "streamed");
     EXPECT_EQ(liveComp->loadJsonCount, 0u);

@@ -63,9 +63,7 @@ namespace sky::phy {
         context->Register<PhysicsBodyData>("PhysicsBodyData")
             .Member<&PhysicsBodyData::shapeSource>("shapeSource")
             .Member<&PhysicsBodyData::collisionAsset>("collisionAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsCollision")))
             .Member<&PhysicsBodyData::materialAsset>("materialAsset")
-            .Property(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE), Any(std::string("PhysicsMaterial")))
             .Member<&PhysicsBodyData::linearDamping>("linearDamping")
             .Member<&PhysicsBodyData::angularDamping>("angularDamping")
             .Member<&PhysicsBodyData::mass>("mass")
@@ -309,10 +307,10 @@ namespace sky::phy {
     void PhysicsBodyComponent::CollectAssetReferences(std::vector<ComponentAssetReference> &out) const
     {
         if (data.materialAsset)
-            out.push_back({data.materialAsset, "PhysicsMaterial"});
+            out.push_back({data.materialAsset.GetId(), "PhysicsMaterial"});
         if (data.shapeSource == PhysicsShapeSource::Asset) {
             if (data.collisionAsset)
-                out.push_back({data.collisionAsset, "PhysicsCollision"});
+                out.push_back({data.collisionAsset.GetId(), "PhysicsCollision"});
             return;
         }
         const auto                     type = GetPhysicsMeshAssetType();

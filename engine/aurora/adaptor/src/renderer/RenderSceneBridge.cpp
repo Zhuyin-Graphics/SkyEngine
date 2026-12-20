@@ -470,7 +470,7 @@ namespace sky::aurora {
                 instance        = SkeletalInstance{};
                 instance.config = config;
             }
-            const auto resolved    = resources->ResolveSkeletal(config.mesh, config.material, config.skin, config.skeleton, info);
+            const auto resolved    = resources->ResolveSkeletal(config.mesh.GetId(), config.material.GetId(), config.skin.GetId(), config.skeleton.GetId(), info);
             bool       retained    = true;
             bool       posePending = false;
             if (const auto *error = std::get_if<RendererError>(&resolved)) {
@@ -481,9 +481,9 @@ namespace sky::aurora {
                 std::vector<Matrix4> modelNormals;
                 Uuid                 poseGeneration = instance.generation;
                 uint64_t             poseRevision   = 1;
-                bool                 valid          = candidate.binding && candidate.geometry && candidate.skeleton.asset == config.skeleton &&
-                             candidate.binding->key.mesh == config.mesh && candidate.binding->key.skin == config.skin &&
-                             candidate.binding->key.skeleton == config.skeleton &&
+                bool                 valid          = candidate.binding && candidate.geometry && candidate.skeleton.asset == config.skeleton.GetId() &&
+                             candidate.binding->key.mesh == config.mesh.GetId() && candidate.binding->key.skin == config.skin.GetId() &&
+                             candidate.binding->key.skeleton == config.skeleton.GetId() &&
                              candidate.binding->key.skeletonGeneration == candidate.skeleton.generation &&
                              candidate.binding->key.skeletonRevision == candidate.skeleton.revision &&
                              candidate.binding->key.skeletonLayout == candidate.skeleton.layout;
@@ -655,8 +655,8 @@ namespace sky::aurora {
                         if (identity == instanceGenerations.end())
                             identity = instanceGenerations.emplace(instance->actor, ++nextInstanceGeneration).first;
                         instance->generation = identity->second;
-                        instance->mesh       = data.mesh;
-                        instance->material   = data.material;
+                        instance->mesh       = data.mesh.GetId();
+                        instance->material   = data.material.GetId();
                         instance->world      = matrix;
                     }
                     CreateRenderEntity  skeletalState;
@@ -664,12 +664,12 @@ namespace sky::aurora {
                     if (skinned) {
                         result = ResolveSkeletal(actor, type, *skinConfig, matrix, skeletalState);
                     } else {
-                        result = resources->ResolveMesh(data.mesh, data.material, info);
+                        result = resources->ResolveMesh(data.mesh.GetId(), data.material.GetId(), info);
                     }
                     if (instance) {
                         instance->bounds = skinned && skeletalState.skinning
                                                ? std::optional<AABB>{skeletalState.skinning->bounds}
-                                               : resources->MeshBounds(data.mesh);
+                                               : resources->MeshBounds(data.mesh.GetId());
                         if (skinned) {
                             instance->state      = SceneGeometryState::UNSUPPORTED;
                             instance->message    = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
@@ -879,7 +879,7 @@ namespace sky::aurora {
                     const auto &instData = static_cast<const InstancedStaticMeshComponent &>(*component).GetData();
                     if (!instData.mesh || instData.transforms.empty())
                         continue;
-                    auto result = resources->ResolveInstancedMesh(instData.mesh, instData.material, info);
+                    auto result = resources->ResolveInstancedMesh(instData.mesh.GetId(), instData.material.GetId(), info);
                     if (const auto *error = std::get_if<RendererError>(&result)) {
                         issues.push_back(*error);
                         out.keepDirty = true;
@@ -1067,7 +1067,7 @@ namespace sky::aurora {
                 if (retainedEnvironment) {
                     const auto             &data         = *retainedEnvironment;
                     const SceneViewSettings viewSettings = makeViewSettings(data);
-                    const std::array        ids{data.diffuseIrradiance, data.specularEnvironment, data.brdfIntegration};
+                    const std::array        ids{data.diffuseIrradiance.GetId(), data.specularEnvironment.GetId(), data.brdfIntegration.GetId()};
                     SceneEnvironmentInputs  images;
                     for (size_t i = 0; i < ids.size(); ++i) {
                         if (!data.enabled || !ids[i]) {

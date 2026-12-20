@@ -6,6 +6,7 @@
 #include <core/math/Vector4.h>
 #include <core/name/Name.h>
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
 #include <framework/serialization/ArrayVisitor.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationUtil.h>
@@ -432,6 +433,16 @@ namespace sky::particle {
                 out.SetString(NonNullData(s), static_cast<rapidjson::SizeType>(s.size()), alloc);
                 return true;
             }
+            if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->readUuid != nullptr) {
+                const auto &id = refInfo->readUuid(ptr);
+                if (!id) {
+                    out.SetString("", 0, alloc);
+                } else {
+                    const std::string s = id.ToString();
+                    out.SetString(NonNullData(s), static_cast<rapidjson::SizeType>(s.size()), alloc);
+                }
+                return true;
+            }
             if (SameType(info, TypeInfo<Uuid>::RtInfo())) {
                 const auto &id = *static_cast<const Uuid *>(ptr);
                 if (!id) {
@@ -639,6 +650,20 @@ namespace sky::particle {
                 if (!in.IsString() || in.GetStringLength() > 256u)
                     return Fail(error, "Expected bounded string Name for field: " + std::string(fieldName));
                 *static_cast<Name *>(ptr) = Name(std::string(in.GetString(), in.GetStringLength()).c_str());
+                return true;
+            }
+            if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->writeUuid != nullptr) {
+                if (!in.IsString())
+                    return Fail(error, "Expected UUID string for field: " + std::string(fieldName));
+                if (in.GetStringLength() == 0u) {
+                    refInfo->writeUuid(ptr, Uuid{});
+                    return true;
+                }
+                const std::string_view raw(in.GetString(), in.GetStringLength());
+                Uuid                   parsed;
+                if (!Uuid::TryParseCanonical(raw, parsed))
+                    return Fail(error, "Invalid UUID string for field: " + std::string(fieldName));
+                refInfo->writeUuid(ptr, parsed);
                 return true;
             }
             if (SameType(info, TypeInfo<Uuid>::RtInfo())) {

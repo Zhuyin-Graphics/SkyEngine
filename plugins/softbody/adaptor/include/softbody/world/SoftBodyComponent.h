@@ -20,12 +20,11 @@ namespace sky::softbody {
         bool        SetRig(const Uuid &rig);
         const Uuid &GetRig() const
         {
-            return data.rig;
+            return data.rig.GetId();
         }
         phy::PhysicsStatus   GetLastStatus() const;
         phy::PhysicsStatus   Reset();
         phy::PhysicsStatus   GetSnapshot(phy::SoftBodySnapshot &out) const;
-        void                 CollectAssetReferences(std::vector<ComponentAssetReference> &out) const override;
         bool                 ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName = {}) override;
         ComponentPreparation PrepareForWorld(World &world, std::string &error) override;
         ComponentPreparation PollWorldPreparation(std::string &error) override;

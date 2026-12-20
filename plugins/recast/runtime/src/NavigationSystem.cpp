@@ -143,7 +143,7 @@ namespace sky::ai {
 
         if (!config.navMeshAsset)
             return true;
-        auto asset = AssetManager::Get()->LoadAsset<NaviMesh>(config.navMeshAsset, AssetLoadPolicy::ProductsOnly);
+        auto asset = AssetManager::Get()->LoadAsset(AssetRef<NaviMesh>(config.navMeshAsset), AssetLoadPolicy::ProductsOnly);
         if (!asset) {
             error = "Navigation mesh asset could not be resolved";
             return false;

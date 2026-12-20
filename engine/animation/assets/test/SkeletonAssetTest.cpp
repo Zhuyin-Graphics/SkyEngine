@@ -1,5 +1,8 @@
+#include <animation/assets/AnimationAsset.h>
+#include <animation/assets/GraphAsset.h>
 #include <animation/assets/SkeletonAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/asset/AssetRef.h>
 #include <gtest/gtest.h>
 
 using namespace sky;
@@ -74,4 +77,25 @@ TEST(SkeletonAsset, RejectsCyclesOversizedCountAndTruncatedStreams)
     loaded.Load(reader);
     EXPECT_FALSE(loaded.IsLoadValid());
     EXPECT_TRUE(loaded.boneData.empty());
+}
+
+TEST(SkeletonAsset, TaggedAnimationAndSkeletonRefsMatchConcreteAssetRefs)
+{
+    const auto checkParity = [](auto tagged, auto concrete) {
+        using TaggedRef   = decltype(tagged);
+        using ConcreteRef = decltype(concrete);
+        static_assert(AssetTraits<typename TaggedRef::TargetType>::ASSET_TYPE ==
+                      AssetTraits<typename ConcreteRef::TargetType>::ASSET_TYPE);
+        EXPECT_EQ(TypeInfo<TaggedRef>::RegisteredId(), TypeInfo<ConcreteRef>::RegisteredId());
+        const Uuid  id = Uuid::Create();
+        TaggedRef   t(id);
+        ConcreteRef c = t;
+        EXPECT_EQ(c.GetId(), id);
+        TaggedRef back = c;
+        EXPECT_EQ(back.GetId(), id);
+    };
+
+    checkParity(TaggedAssetRef<"AuroraSkeleton">{}, AssetRef<Skeleton>{});
+    checkParity(TaggedAssetRef<"AnimationClip">{}, AssetRef<AnimationClip>{});
+    checkParity(TaggedAssetRef<"AnimationGraph">{}, AssetRef<GraphAsset>{});
 }

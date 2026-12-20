@@ -56,10 +56,10 @@ namespace sky::phy {
             if (data.shapeSource == PhysicsShapeSource::Asset) {
                 if (!data.collisionAsset)
                     return fail({PhysicsError::InvalidArgument, "Asset shape requires a Collision asset UUID"});
-                resources->collisionRequest = manager->LoadAssetAsync(data.collisionAsset, AssetLoadPolicy::ProductsOnly);
+                resources->collisionRequest = manager->LoadAssetAsync(data.collisionAsset.GetId(), AssetLoadPolicy::ProductsOnly);
             }
             if (data.materialAsset)
-                resources->materialRequest = manager->LoadAssetAsync(data.materialAsset, AssetLoadPolicy::ProductsOnly);
+                resources->materialRequest = manager->LoadAssetAsync(data.materialAsset.GetId(), AssetLoadPolicy::ProductsOnly);
         }
         if (resources->collisionRequest) {
             if (!resources->collisionRequest->IsResolved())
@@ -221,13 +221,13 @@ namespace sky::phy {
     bool PhysicsBodyComponent::SetCollisionAsset(const Uuid &value)
     {
         auto next           = data;
-        next.collisionAsset = value;
+        next.collisionAsset = TaggedAssetRef<"PhysicsCollision">(value);
         return Apply(next);
     }
     bool PhysicsBodyComponent::SetMaterialAsset(const Uuid &value)
     {
         auto next          = data;
-        next.materialAsset = value;
+        next.materialAsset = TaggedAssetRef<"PhysicsMaterial">(value);
         return Apply(next);
     }
     bool PhysicsBodyComponent::SetLinearDamping(float value)
