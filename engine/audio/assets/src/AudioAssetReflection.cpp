@@ -88,7 +88,19 @@ namespace sky {
         SKY_ASSERT(listener);
         const bool cueBank = ComponentFactory::Get()->RegisterPersistentDataType<AudioCueBankData>(kAudioCueBankComponentName);
         SKY_ASSERT(cueBank);
-        const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Audio"), {});
+        WorldSubSystemRegistration audioSchema;
+        audioSchema.validate = [](const Any &config, std::string &error) {
+            if (config) {
+                error = "Audio World subsystem does not accept a config payload";
+                return false;
+            }
+            return true;
+        };
+        audioSchema.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
+            out.clear();
+            return true;
+        };
+        const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Audio"), std::move(audioSchema));
         SKY_ASSERT(subsystem);
 
         AssetManager::Get()->RegisterAssetHandler<AudioClip>();

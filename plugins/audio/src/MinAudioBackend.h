@@ -108,6 +108,8 @@ namespace sky {
         float            pitch         = 1.f;
         bool             loop          = false;
         float            spatialBlend  = 0.f;
+        Vector3          position{0.f, 0.f, 0.f};
+        Vector3          velocity{0.f, 0.f, 0.f};
         float            minDistance   = 1.f;
         float            maxDistance   = 50.f;
         AttenuationModel attenuation   = AttenuationModel::Inverse;

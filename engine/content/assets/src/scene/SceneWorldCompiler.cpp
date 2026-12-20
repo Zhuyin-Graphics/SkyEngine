@@ -156,13 +156,18 @@ namespace sky::scene {
 
         for (const auto &cfg : stage.CollectWorldConfigs()) {
             const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(cfg.name.c_str()));
-            if (!schema || !schema->configType) {
+            if (!schema) {
                 error = "Unknown World subsystem config '" + cfg.name + "' in scene -- ensure its metadata module is loaded";
                 return false;
             }
             Any cfgAny;
-            if (const auto s = ReadReflectedObjectFromFields(cfg.fields, schema->configType, cfgAny, MakeProjectReflectionOptions()); !s) {
-                error = "Failed to decode World subsystem config '" + cfg.name + "'" + (s.path.empty() ? "" : ("." + s.path)) + ": " + s.message;
+            if (schema->configType) {
+                if (const auto s = ReadReflectedObjectFromFields(cfg.fields, schema->configType, cfgAny, MakeProjectReflectionOptions()); !s) {
+                    error = "Failed to decode World subsystem config '" + cfg.name + "'" + (s.path.empty() ? "" : ("." + s.path)) + ": " + s.message;
+                    return false;
+                }
+            } else if (!cfg.fields.empty()) {
+                error = "World subsystem '" + cfg.name + "' does not accept config fields";
                 return false;
             }
             if (schema->collectAssetReferences) {

@@ -7,6 +7,7 @@
 
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
+#include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -297,4 +298,41 @@ TEST(LayeredSceneStageTest, ReferenceListOpNonDestructiveDeleteAcrossSublayers)
     std::unique_ptr<SceneStage> reopened;
     ASSERT_TRUE(SceneStage::Open(scenePath.string(), reopened));
     EXPECT_FALSE(reopened->ReadPrim(instPath + "/Badge", badge));
+}
+
+TEST(LayeredSceneStageTest, ConfiglessWorldSubSystemCompilesAndRejectsFields)
+{
+    const Name                   subName("LayeredConfiglessTestSubSystem");
+    auto                        &registry = WorldSubSystemRegistry::Get();
+    WorldSubSystemRegistration   schema;
+    schema.validate = [](const Any &config, std::string &error) {
+        if (config) {
+            error = "unexpected config payload";
+            return false;
+        }
+        return true;
+    };
+    schema.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
+        out.clear();
+        return true;
+    };
+    ASSERT_TRUE(registry.RegisterPersistentSchema(subName, std::move(schema)));
+
+    TempDir                     tmp;
+    const fs::path              scenePath = tmp.path / "configless.world";
+    std::unique_ptr<SceneStage> stage;
+    ASSERT_TRUE(SceneStage::Create(scenePath.string(), stage));
+    ASSERT_TRUE(stage->SetWorldConfigPresent("LayeredConfiglessTestSubSystem", true));
+
+    WorldAssetData cooked;
+    std::string    error;
+    ASSERT_TRUE(CompileSceneStageToWorld(*stage, cooked, error)) << error;
+    ASSERT_EQ(cooked.subSystems.size(), 1u);
+    EXPECT_EQ(cooked.subSystems[0].name, "LayeredConfiglessTestSubSystem");
+    EXPECT_TRUE(cooked.subSystems[0].enabled);
+    EXPECT_FALSE(cooked.subSystems[0].configType);
+    EXPECT_TRUE(cooked.subSystems[0].payload.empty());
+
+    ASSERT_TRUE(stage->SetWorldConfigField("LayeredConfiglessTestSubSystem", "unexpected", SceneValue(1.0)));
+    EXPECT_FALSE(CompileSceneStageToWorld(*stage, cooked, error));
 }
