@@ -76,3 +76,28 @@ TEST(SemaphoreTest, InitialPermitsAndSignalBeforeWaitAreRetained)
     semaphore.Wait();
     semaphore.Wait();
 }
+
+TEST(SemaphoreTest, MultiThreadContentionDoesNotLoseWakeups)
+{
+    constexpr uint32_t       kWorkers     = 4;
+    constexpr uint32_t       kRounds      = 2000;
+    sky::Semaphore           semaphore;
+    std::atomic_uint32_t     consumed{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (uint32_t w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&]() {
+            for (uint32_t i = 0; i < kRounds; ++i) {
+                semaphore.Wait();
+                consumed.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (uint32_t i = 0; i < kRounds; ++i) {
+        semaphore.Signal(static_cast<int32_t>(kWorkers));
+    }
+    for (auto &worker : workers) {
+        worker.join();
+    }
+    EXPECT_EQ(consumed.load(std::memory_order_relaxed), kWorkers * kRounds);
+}
