@@ -30,6 +30,11 @@
       "buildOption": "SKY_BUILD_AUDIO"
     },
     {
+      "name": "JoltPhysicsModule",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_JOLT"
+    },
+    {
       "name": "JoltPhysics.Builder",
       "dependencies": [
         "JoltPhysicsModule"
@@ -37,10 +42,18 @@
       "buildOption": "SKY_BUILD_JOLT"
     },
     {
+      "name": "RecastNavigation",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_RECAST"
+    },
+    {
       "name": "SkyNavigation.Builder",
       "dependencies": [
         "RecastNavigation",
         "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysicsModule"
       ],
       "buildOption": "SKY_BUILD_RECAST"
     },

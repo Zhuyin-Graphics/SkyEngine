@@ -166,6 +166,9 @@ namespace sky {
 
         // Declare that this task depends on parent (parent must run first).
         void DependsOn(const CounterPtr<TaskNode> &parent);
+        // Attach multiple dependencies atomically so already-running parents finishing
+        // mid-loop cannot enqueue this node before all sibling edges are registered.
+        void DependsOn(std::span<const CounterPtr<TaskNode>> parents);
 
         std::future<void> GetFuture();
 

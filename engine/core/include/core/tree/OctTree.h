@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cmath>
+#include <cstdint>
 #include <vector>
 #include <core/math/Vector3.h>
 #include <core/math/MathUtil.h>
@@ -85,15 +87,16 @@ namespace sky {
             }
 
             const auto &newBounds = TreeTraits::GetBounds(newElement);
-            const auto &oldBounds = TreeTraits::GetBounds(elements[id.nodeIndex][id.eleIndex]);
 
-            // If the element is still within the same node, update directly
-            if (nodes[id.nodeIndex].IsLeaf() || GetChild(nodes[id.nodeIndex], newBounds).index == GetChild(nodes[id.nodeIndex], oldBounds).index) {
+            const bool staysInNode = id.nodeIndex == 0 || FitsInNode(nodes[id.nodeIndex], newBounds);
+            if (staysInNode &&
+                (nodes[id.nodeIndex].IsLeaf() || !GetChild(nodes[id.nodeIndex], newBounds).IsValid())) {
                 elements[id.nodeIndex][id.eleIndex] = newElement;
             } else {
-                // Otherwise, remove and re-add
+                // Copy before swap-remove in case newElement aliases elements[id.nodeIndex][id.eleIndex].
+                T elementCopy = newElement;
                 RemoveElement(id);
-                AddElement(newElement);
+                AddElement(elementCopy);
             }
         }
 
@@ -135,9 +138,18 @@ namespace sky {
                 }
 
                 if (!nodes[index].IsLeaf()) {
-                    auto childStart = nodes[index].idxChild;
+                    const auto queryCenter = BoundTraits::GetCenter(bounds);
+                    const auto queryExtent = BoundTraits::GetExtent(bounds);
+                    const auto childStart  = nodes[index].idxChild;
                     for (uint8_t i = 0; i < 8; ++i) {
-                        ForeachWithBoundTestWith(childStart + i, bounds, func);
+                        const auto &child       = nodes[childStart + i];
+                        const float childHalf   = child.ext * 0.5f;
+                        if (child.numElements > 0 &&
+                            std::abs(queryCenter.x - child.origin.x) <= queryExtent.x + childHalf &&
+                            std::abs(queryCenter.y - child.origin.y) <= queryExtent.y + childHalf &&
+                            std::abs(queryCenter.z - child.origin.z) <= queryExtent.z + childHalf) {
+                            ForeachWithBoundTestWith(childStart + i, bounds, func);
+                        }
                     }
                 }
             }
@@ -203,6 +215,16 @@ namespace sky {
             return index;
         }
 
+        bool FitsInNode(const TreeNode &node, const BoundType &bounds) const
+        {
+            const auto  center = BoundTraits::GetCenter(bounds);
+            const auto  extent = BoundTraits::GetExtent(bounds);
+            const float half   = node.ext * 0.5f;
+            return std::abs(center.x - node.origin.x) + extent.x <= half &&
+                   std::abs(center.y - node.origin.y) + extent.y <= half &&
+                   std::abs(center.z - node.origin.z) + extent.z <= half;
+        }
+
         OctreeChild GetChild(const TreeNode &node, const BoundType &queryBounds)
         {
             const auto queryCenter = BoundTraits::GetCenter(queryBounds);
@@ -214,9 +236,13 @@ namespace sky {
             const auto negativeChildCenter = node.origin - Vector3(childExt);
             const auto positiveChildCenter = node.origin + Vector3(childExt);
 
-            const auto distToNegative = queryCenter - negativeChildCenter;
-            const auto distToPositive = positiveChildCenter - queryCenter;
-            const auto minDist = Min(distToNegative, distToPositive);
+            const auto distToNegative = Vector3(std::abs(queryCenter.x - negativeChildCenter.x),
+                                                std::abs(queryCenter.y - negativeChildCenter.y),
+                                                std::abs(queryCenter.z - negativeChildCenter.z));
+            const auto distToPositive = Vector3(std::abs(positiveChildCenter.x - queryCenter.x),
+                                                std::abs(positiveChildCenter.y - queryCenter.y),
+                                                std::abs(positiveChildCenter.z - queryCenter.z));
+            const auto minDist   = Min(distToNegative, distToPositive);
             const auto minExtent = queryExtent + minDist;
 
             // Check if exceeds single child node range

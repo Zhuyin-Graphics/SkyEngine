@@ -294,5 +294,73 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/consumer-definitions"
         self.assertNotIn("PRIVATE_REQUIREMENT", consumer)
 
 
+    def test_recast_builder_and_tool_manifest_boundaries(self):
+        for develop, tests in ((False, False), (False, True), (True, False)):
+            with self.subTest(develop=develop, tests=tests):
+                result, build = self.configure(f'''
+set(SKY_DEVELOP {"ON" if develop else "OFF"})
+set(SKY_BUILD_TEST {"ON" if tests else "OFF"})
+set(SKY_MOBILE OFF)
+set(SKY_MODULE_PACKAGING static)
+foreach(dependency Core Framework Navigation Physics Content.Assets.Static RecastNavigation.Shared.Static RecastNavigation.Static RecastNavigation.Runtime.Static RecastNavigation)
+    add_library(${{dependency}} INTERFACE)
+endforeach()
+add_library(3rdParty::googletest INTERFACE IMPORTED)
+if ((SKY_DEVELOP OR SKY_BUILD_TEST) AND NOT SKY_MOBILE)
+    add_subdirectory("{ROOT.as_posix()}/plugins/recast/builder" recast_builder)
+endif()
+if(TARGET SkyNavigation.Builder)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/builder-module" "present")
+endif()
+if(TARGET NavigationBuilder.Static)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/builder-library" "present")
+endif()
+foreach(consumer Launcher SandboxEditor AssetTool)
+    get_property(dependencies GLOBAL PROPERTY ${{consumer}}_DEP)
+    file(WRITE "${{CMAKE_BINARY_DIR}}/${{consumer}}-dependencies" "${{dependencies}}")
+endforeach()
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual((build / "builder-module").exists(), develop)
+                self.assertEqual((build / "builder-library").exists(), develop or tests)
+                self.assertNotIn("SkyNavigation.Builder", (build / "Launcher-dependencies").read_text())
+                for consumer in ("SandboxEditor", "AssetTool"):
+                    self.assertEqual("SkyNavigation.Builder" in (build / f"{consumer}-dependencies").read_text(), develop)
+
+        manifest_path = ROOT / "configs/modules_asset_tool.json"
+        entries = json.loads(manifest_path.read_text())["modules"]
+        options = sorted({entry["buildOption"] for entry in entries if "buildOption" in entry})
+        modules = sorted({entry["name"] for entry in entries} |
+                         {dependency for entry in entries for field in ("dependencies", "optionalDependencies")
+                          for dependency in entry.get(field, [])})
+        for recast, jolt in ((False, False), (True, False), (True, True)):
+            with self.subTest(recast=recast, jolt=jolt):
+                result, build = self.configure(f'''
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS {" ".join(options)})
+foreach(option {" ".join(options)})
+    set(${{option}} OFF)
+endforeach()
+set(SKY_BUILD_RECAST {"ON" if recast else "OFF"})
+set(SKY_BUILD_JOLT {"ON" if jolt else "OFF"})
+foreach(module {" ".join(modules)})
+    add_library(${{module}} INTERFACE)
+endforeach()
+sky_resolve_module_manifest(selected "{manifest_path.as_posix()}")
+file(WRITE "${{CMAKE_BINARY_DIR}}/selected" "${{selected}}")
+get_target_property(nav_deps SkyNavigation.Builder MANUALLY_ADDED_DEPENDENCIES)
+file(WRITE "${{CMAKE_BINARY_DIR}}/nav-deps" "${{nav_deps}}")
+''')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                selected = set((build / "selected").read_text().split(";"))
+                self.assertEqual("SkyNavigation.Builder" in selected, recast)
+                self.assertEqual("RecastNavigation" in selected, recast)
+                self.assertEqual("JoltPhysicsModule" in selected, jolt)
+                nav_deps = (build / "nav-deps").read_text().split(";")
+                if recast:
+                    self.assertIn("RecastNavigation", nav_deps)
+                    self.assertIn("Content.Metadata", nav_deps)
+                    self.assertEqual("JoltPhysicsModule" in nav_deps, jolt)
+
+
 if __name__ == "__main__":
     unittest.main()

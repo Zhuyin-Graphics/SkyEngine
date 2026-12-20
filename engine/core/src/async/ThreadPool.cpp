@@ -48,6 +48,21 @@ namespace sky {
         parent->children.push_back(this);
     }
 
+    void TaskNode::DependsOn(std::span<const CounterPtr<TaskNode>> parents)
+    {
+        if (parents.empty()) {
+            return;
+        }
+        pendingParents.fetch_add(1, std::memory_order_relaxed);
+        for (const auto &parent : parents) {
+            if (parent) {
+                DependsOn(parent);
+            }
+        }
+        // Release guard without enqueuing here; caller's Submit() enqueues when 0 remain.
+        pendingParents.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
     void TaskNode::OnParentComplete()
     {
         if (pendingParents.fetch_sub(1, std::memory_order_acq_rel) == 1) {
