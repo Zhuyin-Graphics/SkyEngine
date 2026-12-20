@@ -195,6 +195,8 @@ namespace sky {
         ma_sound_set_min_distance(&sound, minDistance);
         ma_sound_set_max_distance(&sound, maxDistance);
         ma_sound_set_doppler_factor(&sound, dopplerFactor);
+        ma_sound_set_position(&sound, position.x, position.y, position.z);
+        ma_sound_set_velocity(&sound, velocity.x, velocity.y, velocity.z);
     }
 
     void MinAudioSource::Play()
@@ -270,15 +272,17 @@ namespace sky {
         ApplyState();
     }
 
-    void MinAudioSource::SetPosition(const Vector3 &position)
+    void MinAudioSource::SetPosition(const Vector3 &inPosition)
     {
+        position = inPosition;
         if (soundValid) {
             ma_sound_set_position(&sound, position.x, position.y, position.z);
         }
     }
 
-    void MinAudioSource::SetVelocity(const Vector3 &velocity)
+    void MinAudioSource::SetVelocity(const Vector3 &inVelocity)
     {
+        velocity = inVelocity;
         if (soundValid) {
             ma_sound_set_velocity(&sound, velocity.x, velocity.y, velocity.z);
         }
