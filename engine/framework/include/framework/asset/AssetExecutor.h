@@ -17,6 +17,37 @@
 
 namespace sky {
 
+    // Standalone idempotent completion signal for single-asset loads (decoupled from ThreadPool TaskNode).
+    class AssetLoadBarrier {
+    public:
+        AssetLoadBarrier() : future(promise.get_future().share()) {}
+        ~AssetLoadBarrier()
+        {
+            Complete();
+        }
+
+        AssetLoadBarrier(const AssetLoadBarrier &)            = delete;
+        AssetLoadBarrier &operator=(const AssetLoadBarrier &) = delete;
+
+        std::shared_future<void> GetFuture() const
+        {
+            return future;
+        }
+
+        void Complete()
+        {
+            if (!completed.test_and_set(std::memory_order_acq_rel)) {
+                promise.set_value();
+            }
+        }
+
+    private:
+        std::promise<void>       promise;
+        std::shared_future<void> future;
+        std::atomic_flag         completed = ATOMIC_FLAG_INIT;
+    };
+    using AssetLoadBarrierPtr = std::shared_ptr<AssetLoadBarrier>;
+
     // Three-pool asset executor: ioPool (reads), loaderPool (deserialization), lazy cookPool (offline/editor cook).
     class AssetExecutor : public Singleton<AssetExecutor> {
     public:
@@ -111,15 +142,14 @@ namespace sky {
         void WaitForLoads();
         void WaitForAll();
 
-        AsyncTask CreateLoadBarrier()
+        AssetLoadBarrierPtr CreateLoadBarrier()
         {
-            auto node = loaderPool.CreateTask([](ThreadContext &) {});
-            return {node, node->GetFuture().share()};
+            return std::make_shared<AssetLoadBarrier>();
         }
-        void CompleteLoadBarrier(const TaskNodePtr &node)
+        void CompleteLoadBarrier(const AssetLoadBarrierPtr &barrier)
         {
-            if (node) {
-                loaderPool.Submit(node);
+            if (barrier) {
+                barrier->Complete();
             }
         }
 

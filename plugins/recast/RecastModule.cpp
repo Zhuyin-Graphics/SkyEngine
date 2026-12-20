@@ -81,6 +81,18 @@ namespace sky::ai {
                 uint32_t           capacity = 0;
                 return config->MakeSettings(agent, resolution, capacity, error);
             };
+            registration.collectAssetReferences = [](const Any &value, std::vector<AssetProductReference> &out, std::string &error) {
+                NavigationSubSystemConfig defaults;
+                const auto               *config = ReadConfig(value, defaults);
+                if (!config) {
+                    error = "Unexpected navigation config type";
+                    return false;
+                }
+                if (config->navMeshAsset) {
+                    out.push_back({config->navMeshAsset, std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
+                }
+                return true;
+            };
             worldRegistered = WorldSubSystemRegistry::Get().Register(Name(INavigationSystem::NAME.data()), std::move(registration));
             if (!worldRegistered) {
                 LOG_E("Recast", "Navigation subsystem is already registered");

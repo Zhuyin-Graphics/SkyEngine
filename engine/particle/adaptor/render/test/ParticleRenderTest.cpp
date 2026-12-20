@@ -31,7 +31,7 @@ namespace {
         SceneImageResult ResolveImage(const Uuid &id, RendererInfo info, SceneImageUsage usage) override
         {
             EXPECT_EQ(usage, SceneImageUsage::MATERIAL);
-            if (fail)
+            if (fail || (failId && id == failId))
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Injected image failure"};
             if (pending)
                 return {};
@@ -45,6 +45,7 @@ namespace {
         uint64_t revision = 1u;
         bool     pending  = false;
         bool     fail     = false;
+        Uuid     failId;
     };
 
     std::shared_ptr<ParticleRenderFrame> Frame(Uuid world, Uuid texture, float x)
@@ -326,12 +327,12 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 {
     ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
     auto                 images = std::make_shared<Images>();
-    images->fail                = true;
-    const auto world            = Uuid::Create();
+    const auto           world  = Uuid::Create();
     source.Submit(Frame(world, Uuid::Create(), 1.f));
     const std::array<SceneExtensionSourceView, 1> views{{{world, {0, 1}, {}}}};
-    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
-    FramePacket                                   packet;
+    // Missing host image resource source is a fatal infrastructure error that must roll back packet mutations.
+    SceneExtensionSourceContext context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {.sources = std::make_shared<ShaderFileSystem>()}};
+    FramePacket                 packet;
     packet.extensions.push_back({Name("existing"), {5}, {}, {}});
     ASSERT_TRUE(source.Append(packet, context));
     EXPECT_EQ(packet.extensions.size(), 1u);
@@ -339,7 +340,7 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
     EXPECT_TRUE(packet.featureCommands.empty());
     ParticleViewInfo view;
     EXPECT_FALSE(source.GetView(world, view));
-    images->fail = false;
+    context.resources = images;
     ASSERT_FALSE(source.Append(packet, context));
     EXPECT_EQ(packet.featureCommands.size(), 1u);
     EXPECT_EQ(packet.commands.size(), 1u);
@@ -350,6 +351,76 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
     EXPECT_EQ(restarted.featureCommands.size(), 1u);
     EXPECT_EQ(restarted.commands.size(), 1u);
     EXPECT_TRUE(restarted.releasedResources.empty());
+}
+
+TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstances)
+{
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    auto                 images     = std::make_shared<Images>();
+    const Uuid           world      = Uuid::Create();
+    const Uuid           brokenTex  = Uuid::Create();
+    const Uuid           healthyTex = Uuid::Create();
+    images->failId                  = brokenTex;
+
+    auto frame = Frame(world, brokenTex, 1.f);
+    {
+        CpuParticleSimFrame healthyCpu;
+        healthyCpu.instanceId = Uuid::Create();
+        ParticleState p;
+        p.position.x = 4.f;
+        healthyCpu.states.push_back(p);
+        CompiledRenderer r;
+        r.type    = ParticleRendererType::SPRITE;
+        r.blend   = ParticleBlendMode::ALPHA;
+        r.texture = healthyTex;
+        GpuSpriteRenderParams sp;
+        AppendGpuParamBlock(r.paramBlock, sp);
+        healthyCpu.renderers.push_back(std::move(r));
+        frame->cpuFrames.push_back(std::move(healthyCpu));
+    }
+
+    auto makeGpu = [&](const Uuid &tex) {
+        ParticleSystemDesc desc;
+        auto               gpuEm = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("gpu_iso"));
+        gpuEm.simTarget          = ParticleSimTarget::GPU;
+        std::get<SpriteRendererConfig>(gpuEm.renderers.front().payload).texture = tex;
+        desc.emitters.push_back(std::move(gpuEm));
+        const auto compiled = CompileParticleSystem(desc);
+        EXPECT_TRUE(compiled.succeeded);
+        GpuParticleSimFrame gpu;
+        gpu.instanceId           = Uuid::Create();
+        gpu.worldRevision        = 1u;
+        gpu.programHash          = compiled.system.emitters[0].hash;
+        gpu.program              = std::make_shared<CompiledEmitterProgram>(compiled.system.emitters[0]);
+        gpu.frameHeader.capacity = compiled.system.emitters[0].capacity;
+        gpu.renderers            = compiled.system.emitters[0].renderers;
+        return gpu;
+    };
+    const auto brokenGpu  = makeGpu(brokenTex);
+    const auto healthyGpu = makeGpu(healthyTex);
+    frame->gpuFrames.push_back(brokenGpu);
+    frame->gpuFrames.push_back(healthyGpu);
+    source.Submit(frame);
+
+    const std::array<SceneExtensionSourceView, 1> views{{{world, {0, 1}, {}}}};
+    SceneExtensionSourceContext                   context{{1, 1}, 1, {API::VULKAN, 1}, images, views, {.sources = std::make_shared<ShaderFileSystem>()}};
+    FramePacket                                   packet;
+    const auto                                    error = source.Append(packet, context);
+    ASSERT_FALSE(error) << error->message;
+    ASSERT_EQ(packet.extensions.size(), 1u);
+
+    ParticleRenderPayloadReader reader(std::as_bytes(std::span{packet.extensions[0].bytes}));
+    EXPECT_EQ(reader.CpuCount(), 1u);
+    EXPECT_EQ(reader.GpuCount(), 1u);
+    DecodedCpuEmitterRecord cpuOut;
+    ASSERT_TRUE(reader.NextCpu(cpuOut));
+    EXPECT_FALSE(reader.NextCpu(cpuOut));
+    DecodedGpuEmitterRecord gpuOut;
+    ASSERT_TRUE(reader.NextGpu(gpuOut));
+    EXPECT_EQ(gpuOut.instanceId, healthyGpu.instanceId);
+    EXPECT_FALSE(reader.NextGpu(gpuOut));
+    ASSERT_EQ(packet.extensions[0].resources.size(), 1u);
+    EXPECT_EQ(packet.extensions[0].resources[0].product, healthyTex);
 }
 
 TEST(ParticleRender, ModuleRetirementRequestsHostFlush)

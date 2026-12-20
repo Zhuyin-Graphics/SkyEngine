@@ -9,6 +9,7 @@
 #include <core/util/ImmutableBytes.h>
 
 #include <framework/asset/Asset.h>
+#include <framework/asset/AssetClosure.h>
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/asset/AssetProductBundle.h>
@@ -50,10 +51,15 @@ namespace sky {
         {
             return IsResolved() ? asset : nullptr;
         }
+        AssetLoadError GetError() const
+        {
+            return IsResolved() ? error : AssetLoadError::None;
+        }
 
     private:
         friend class AssetManager;
         AssetPtr          asset;
+        AssetLoadError    error{AssetLoadError::None};
         std::atomic<bool> resolved{false};
     };
 
@@ -107,9 +113,12 @@ namespace sky {
         AssetPtr FindAsset(const Uuid &uuid) const;
         AssetPtr FindOrCreateAsset(const Uuid &uuid, const Name &type);
 
-        AssetPtr LoadAsset(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook);
-        // Non-blocking async load: runs header I/O on ioPool with zero calling-thread disk I/O.
+        AssetPtr LoadAsset(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::AllowCook, AssetLoadError *outError = nullptr);
+        // Non-blocking async single-asset load: runs header I/O on ioPool with zero calling-thread disk I/O.
         std::shared_ptr<AssetLoadRequest> LoadAssetAsync(const Uuid &uuid, AssetLoadPolicy policy = AssetLoadPolicy::ProductsOnly);
+        // Explicit transitive closure loader: caller owns strong pins and inspects per-node failures/cycles.
+        AssetClosureResult LoadAssetClosure(const Uuid &rootUuid, AssetLoadPolicy policy = AssetLoadPolicy::ProductsOnly);
+        std::shared_ptr<AssetClosureRequest> LoadAssetClosureAsync(const Uuid &rootUuid, AssetLoadPolicy policy = AssetLoadPolicy::ProductsOnly);
         ProductStatus
         SaveAsset(const AssetPtr &asset, const ProductBundleKey &bundleKey, const std::shared_ptr<const AssetPublicationGuard> &publication = {});
         ProductStatus SaveProducts(std::span<const AssetPtr>                           products,
@@ -198,9 +207,8 @@ namespace sky {
         static void          PublishTransientAdmission(TransientAdmissionBatch &batch, std::vector<AssetPtr> &out, AssetAdmissionStats *stats);
 
         Uuid FindProductPath(std::string_view canonical, bool &ambiguous);
-        bool HasCycleLocked(const Uuid &from, std::span<const Uuid> deps) const;
-        void RegisterLoadedDepsLocked(const Uuid &id, std::span<const Uuid> deps);
-        void ClearInFlightDeps(const Uuid &id);
+        void UpdateRegisteredDepsLocked(const Uuid &id, std::span<const Uuid> deps);
+        void UnregisterDepsLocked(const Uuid &id);
         void SweepExpiredAssetsLocked();
         void PinActiveBulkBeforeReplace(std::span<const Uuid> uuids);
         void NotifyProductsChanged(std::span<const Uuid> products, const FileSystemPtr &changedBundleFs = {});
@@ -208,12 +216,11 @@ namespace sky {
         std::shared_ptr<InFlightLoad> AcquireLoadSlot(const Uuid &uuid);
         void                          ReleaseLoadSlot(const Uuid &uuid, const std::shared_ptr<InFlightLoad> &slot);
 
-        void     OnCookFinished(const AssetBuildResult &result);
-        void     CompleteCookMember(const AssetBuildResult &result);
-        AssetPtr LoadAssetOnDemand(const Uuid &uuid);
-        bool     DeserializeProduct(const Uuid &uuid, const AssetPtr &destination, const TaskNodePtr &completion);
-        bool     LoadInto(const AssetPtr &asset, const IStreamArchivePtr &payload);
-        void     CompleteLoad(const AssetPtr &asset, bool success);
+        void OnCookFinished(const AssetBuildResult &result);
+        void CompleteCookMember(const AssetBuildResult &result);
+        void ScheduleAssetDecode(const AssetPtr &asset, IStreamArchivePtr payload, AssetLoadBarrierPtr barrier);
+        bool LoadInto(const AssetPtr &asset, const IStreamArchivePtr &payload);
+        void FinalizeLoad(AssetPtr asset, bool success, AssetLoadError error, const AssetLoadBarrierPtr &barrier);
 
         FileSystemPtr GetBundleFs(const ProductBundleKey &key) const;
         ProductStatus EncodeProduct(const AssetPtr &asset, std::vector<uint8_t> &out) const;
@@ -221,6 +228,7 @@ namespace sky {
         struct EncodedProduct {
             Uuid                 uuid;
             std::vector<uint8_t> bytes;
+            std::vector<Uuid>    dependencies;
         };
         ProductStatus PublishProducts(std::span<const EncodedProduct>                     products,
                                       const ProductBundleKey                             &bundleKey,
@@ -247,7 +255,7 @@ namespace sky {
         struct PendingCook {
             std::unordered_set<std::string> targets;
             std::string                     path;
-            TaskNodePtr                     completion;
+            AssetLoadBarrierPtr             completion;
             Uuid                            owner;
             AssetPtr                        placeholder;
             Uuid                            requestId;
@@ -257,7 +265,7 @@ namespace sky {
         mutable std::mutex                                              slotMutex;
         std::unordered_map<Uuid, std::weak_ptr<AssetBase>>              assets;
         std::unordered_map<Uuid, std::weak_ptr<InFlightLoad>>           inflightSlots;
-        std::unordered_map<Uuid, std::vector<Uuid>>                     inFlightDepEdges;
+        std::unordered_map<Uuid, std::vector<Uuid>>                     registeredForwardDeps;
         std::unordered_map<Uuid, std::unordered_set<Uuid>>              reverseDeps;
         std::unordered_map<Uuid, PendingCook>                           pendingJobs;
         std::unordered_map<std::string, Uuid>                           pendingOwners;

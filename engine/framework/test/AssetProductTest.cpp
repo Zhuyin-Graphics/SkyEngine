@@ -652,7 +652,7 @@ TEST_F(AssetProductTest, ReloadCreatesANewInstanceAndRetainedBulkStaysBoundToIts
     EXPECT_EQ(newBulk.front(), 22u);
 }
 
-TEST_F(AssetProductTest, ProductWaitsForOnDemandDependencyWithoutBlockingLoader)
+TEST_F(AssetProductTest, ClosureWaitsForOnDemandDependencyWithoutBlockingLoader)
 {
     DeferredProductCook runner;
     runner.id = skin;
@@ -664,30 +664,54 @@ TEST_F(AssetProductTest, ProductWaitsForOnDemandDependencyWithoutBlockingLoader)
     auto asset = manager.CreateBuildAsset(mesh, Name("ProductTest"));
     asset->AddDependencies(skin);
     ASSERT_TRUE(manager.SaveAsset(asset, "test"));
-    const auto loaded = manager.LoadAsset(mesh);
-    ASSERT_NE(loaded, nullptr);
-    EXPECT_EQ(loaded->GetStatus(), AssetBase::Status::LOADING);
-    EXPECT_EQ(loaded->GetWaitHandle().wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
-    EXPECT_EQ(runner.requests, 1U);
+
+    // Single-asset load decodes mesh immediately without forcing an on-demand cook of skin.
+    const auto meshOnly = manager.LoadAsset(mesh);
+    ASSERT_NE(meshOnly, nullptr);
+    meshOnly->BlockUntilLoaded();
+    EXPECT_TRUE(meshOnly->IsLoaded());
+    EXPECT_EQ(runner.requests, 0U);
+
+    // Explicit async closure load requests skin on demand on ioPool without blocking loaderPool.
+    const auto closureReq = manager.LoadAssetClosureAsync(mesh, AssetLoadPolicy::AllowCook);
+    ASSERT_NE(closureReq, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner.requests == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(runner.requests, 1U);
+    EXPECT_FALSE(closureReq->IsResolved());
     EXPECT_FALSE(manager.ResetRuntimeState());
+
     const auto child = manager.CreateBuildAsset(skin, Name("ProductTest"));
     ASSERT_TRUE(manager.SaveAsset(child, "test"));
     runner.complete({skin, "test", AssetBuildRetCode::SUCCESS, {}, runner.requestId});
-    ASSERT_EQ(loaded->GetWaitHandle().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_TRUE(loaded->IsLoaded());
+    ASSERT_EQ(closureReq->GetWaitHandle().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_TRUE(closureReq->IsResolved());
+    EXPECT_TRUE(closureReq->GetResult().Succeeded());
+    EXPECT_NE(closureReq->GetResult().Find(skin), nullptr);
     manager.SetCookRunner(nullptr);
     runner.complete = {};
     AssetExecutor::Get()->WaitForAll();
 }
 
-TEST_F(AssetProductTest, AsyncDependencyFailureCompletesParentAndNotifiesExactlyOnce)
+TEST_F(AssetProductTest, AsyncDecodeFailureNotifiesExactlyOnceAndClosureReportsFailedDependency)
 {
     class LoadedProbe final : public IAssetEvent {
     public:
-        uint32_t calls = 0;
-        void     OnAssetLoaded() override
+        uint32_t          loadedCalls   = 0;
+        uint32_t          finishedCalls = 0;
+        AssetBase::Status lastStatus    = AssetBase::Status::INITIAL;
+        AssetLoadError    lastError     = AssetLoadError::None;
+        void              OnAssetLoaded() override
         {
-            ++calls;
+            ++loadedCalls;
+        }
+        void OnAssetLoadFinished(AssetBase::Status status, AssetLoadError error) override
+        {
+            ++finishedCalls;
+            lastStatus = status;
+            lastError  = error;
         }
     };
     for (uint32_t onDemand = 0; onDemand < 2; ++onDemand) {
@@ -695,46 +719,83 @@ TEST_F(AssetProductTest, AsyncDependencyFailureCompletesParentAndNotifiesExactly
         const auto          parentId     = Uuid::Create();
         const auto          dependencyId = Uuid::Create();
         DeferredProductCook runner;
-        runner.id = parentId;
+        runner.id = dependencyId;
         AssetManager manager;
         auto        *handler = new ProductTestHandler;
         manager.RegisterAssetHandler("ProductTest", handler);
         manager.AddAssetProductBundle(new HashedAssetBundle(fs, "test"));
-        ASSERT_TRUE(manager.SaveAsset(Build(manager, dependencyId, 22), "test"));
+        const auto depProduct    = Build(manager, dependencyId, 22);
         const auto parentProduct = Build(manager, parentId, 11);
         parentProduct->AddDependencies(dependencyId);
+        ASSERT_TRUE(manager.SaveAsset(parentProduct, "test"));
         if (onDemand) {
             manager.SetCookRunner(&runner);
             manager.SetSourceCatalog(&runner);
         } else {
-            ASSERT_TRUE(manager.SaveAsset(parentProduct, "test"));
+            ASSERT_TRUE(manager.SaveAsset(depProduct, "test"));
+            handler->failLoadValue = 22;
         }
-        handler->failLoadValue = 22;
+
         LoadedProbe              probe;
         EventBinder<IAssetEvent> subscription;
-        subscription.Bind(&probe, parentId);
-        const auto parent = manager.LoadAsset(parentId, onDemand ? AssetLoadPolicy::AllowCook : AssetLoadPolicy::ProductsOnly);
-        ASSERT_TRUE(parent);
+        subscription.Bind(&probe, dependencyId);
+
+        bool completed = false;
+        struct CookCleanupGuard {
+            AssetManager        &manager;
+            DeferredProductCook &runner;
+            Uuid                 dependencyId;
+            bool                &completed;
+            ~CookCleanupGuard()
+            {
+                if (!completed && runner.complete && runner.requests > 0u) {
+                    runner.complete({dependencyId, "test", AssetBuildRetCode::FAILED, "aborted", runner.requestId});
+                }
+                AssetExecutor::Get()->WaitForAll();
+                manager.SetCookRunner(nullptr);
+                runner.complete = {};
+            }
+        } cookGuard{manager, runner, dependencyId, completed};
+
+        const auto closureReq =
+            manager.LoadAssetClosureAsync(parentId, onDemand ? AssetLoadPolicy::AllowCook : AssetLoadPolicy::ProductsOnly);
+        ASSERT_TRUE(closureReq);
         if (onDemand) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (runner.requests == 0U && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
             ASSERT_EQ(runner.requests, 1u);
-            ASSERT_TRUE(manager.SaveAsset(parentProduct, "test"));
-            runner.complete({parentId, "test", AssetBuildRetCode::SUCCESS, {}, runner.requestId});
+            ASSERT_TRUE(manager.SaveAsset(depProduct, "test"));
+            handler->failLoadValue = 22;
+            completed              = true;
+            runner.complete({dependencyId, "test", AssetBuildRetCode::SUCCESS, {}, runner.requestId});
         }
-        const auto completion = parent->GetWaitHandle();
-        ASSERT_TRUE(completion.valid());
-        ASSERT_EQ(completion.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_EQ(closureReq->GetWaitHandle().wait_for(std::chrono::seconds(5)), std::future_status::ready);
         AssetExecutor::Get()->WaitForAll();
-        EXPECT_EQ(parent->GetStatus(), AssetBase::Status::FAILED);
-        const auto dependency = manager.FindAsset(dependencyId);
+
+        const auto &closure = closureReq->GetResult();
+        ASSERT_NE(closure.root, nullptr);
+        EXPECT_TRUE(closure.root->IsLoaded());
+        EXPECT_FALSE(closure.Succeeded());
+        ASSERT_EQ(closure.failures.size(), 1u);
+        EXPECT_EQ(closure.failures[0].uuid, dependencyId);
+        EXPECT_EQ(closure.failures[0].error, AssetLoadError::DecodeFailed);
+
+        const auto dependency = closure.Find(dependencyId);
         ASSERT_TRUE(dependency);
         EXPECT_EQ(dependency->GetStatus(), AssetBase::Status::FAILED);
-        EXPECT_EQ(probe.calls, 0u);
+        EXPECT_EQ(dependency->GetLoadError(), AssetLoadError::DecodeFailed);
+        EXPECT_EQ(probe.loadedCalls, 0u);
+        EXPECT_EQ(probe.finishedCalls, 0u);
         ThreadDispatcher::Get()->Dispatch(ThreadRole::Main);
-        EXPECT_EQ(probe.calls, 1u);
+        EXPECT_EQ(probe.loadedCalls, 1u);
+        EXPECT_EQ(probe.finishedCalls, 1u);
+        EXPECT_EQ(probe.lastStatus, AssetBase::Status::FAILED);
+        EXPECT_EQ(probe.lastError, AssetLoadError::DecodeFailed);
         ThreadDispatcher::Get()->Dispatch(ThreadRole::Main);
-        EXPECT_EQ(probe.calls, 1u);
-        manager.SetCookRunner(nullptr);
-        runner.complete = {};
+        EXPECT_EQ(probe.loadedCalls, 1u);
+        EXPECT_EQ(probe.finishedCalls, 1u);
     }
 }
 
@@ -763,22 +824,32 @@ TEST_F(AssetProductTest, ProductOnlyLoadsNeverConsultSourcesOrCookMissingDepende
     auto parent = manager.CreateBuildAsset(mesh, Name("ProductTest"));
     parent->AddDependencies(skin);
     ASSERT_TRUE(manager.SaveAsset(parent, "test"));
-    runner.queries         = 0;
-    const auto unavailable = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
-    ASSERT_NE(unavailable, nullptr);
-    EXPECT_EQ(unavailable->GetStatus(), AssetBase::Status::FAILED);
+    runner.queries = 0;
+
+    // Single-asset load succeeds without touching missing child or source catalog.
+    const auto meshOnly = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(meshOnly, nullptr);
+    meshOnly->BlockUntilLoaded();
+    EXPECT_TRUE(meshOnly->IsLoaded());
+    EXPECT_EQ(runner.requests, 0u);
+    EXPECT_EQ(runner.queries, 0u);
+
+    // Explicit closure in ProductsOnly reports missing dependency without cooking or querying sources.
+    const auto unavailable = manager.LoadAssetClosure(mesh, AssetLoadPolicy::ProductsOnly);
+    EXPECT_FALSE(unavailable.Succeeded());
+    ASSERT_EQ(unavailable.failures.size(), 1u);
+    EXPECT_EQ(unavailable.failures[0].uuid, skin);
+    EXPECT_EQ(unavailable.failures[0].error, AssetLoadError::MissingProduct);
     EXPECT_EQ(runner.requests, 0u);
     EXPECT_EQ(runner.queries, 0u);
 
     manager.SetSourceCatalog(nullptr);
     const auto child = manager.CreateBuildAsset(skin, Name("ProductTest"));
     ASSERT_TRUE(manager.SaveAsset(child, "test"));
-    const auto recovered = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
-    ASSERT_NE(recovered, nullptr);
-    recovered->BlockUntilLoaded();
-    EXPECT_TRUE(recovered->IsLoaded());
-    EXPECT_NE(recovered->GetInstanceId(), unavailable->GetInstanceId());
-    EXPECT_EQ(unavailable->GetStatus(), AssetBase::Status::FAILED);
+    const auto recovered = manager.LoadAssetClosure(mesh, AssetLoadPolicy::ProductsOnly);
+    EXPECT_TRUE(recovered.Succeeded());
+    ASSERT_NE(recovered.Find(skin), nullptr);
+    EXPECT_TRUE(recovered.Find(skin)->IsLoaded());
     EXPECT_EQ(runner.requests, 0u);
     manager.SetCookRunner(nullptr);
     AssetExecutor::Get()->WaitForAll();
@@ -1100,8 +1171,12 @@ TEST_F(AssetProductTest, OnDemandCookCycleFailsWithoutDeadlock)
     // A is missing and will be cooked on-demand to depend on B (forming cycle A -> B -> A).
     manager.SetCookRunner(&runner);
     manager.SetSourceCatalog(&runner);
-    const auto assetA = manager.LoadAsset(idA, AssetLoadPolicy::AllowCook);
-    ASSERT_NE(assetA, nullptr);
+    const auto closureReq = manager.LoadAssetClosureAsync(idA, AssetLoadPolicy::AllowCook);
+    ASSERT_NE(closureReq, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner.requests == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
     ASSERT_EQ(runner.requests, 1u);
 
     auto prodA = Build(manager, idA, 1);
@@ -1109,10 +1184,13 @@ TEST_F(AssetProductTest, OnDemandCookCycleFailsWithoutDeadlock)
     ASSERT_TRUE(manager.SaveAsset(prodA, "test"));
     runner.complete({idA, "test", AssetBuildRetCode::SUCCESS, {}, runner.requestId});
 
-    const auto wait = assetA->GetWaitHandle();
-    ASSERT_TRUE(wait.valid());
-    ASSERT_EQ(wait.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_EQ(assetA->GetStatus(), AssetBase::Status::FAILED);
+    ASSERT_EQ(closureReq->GetWaitHandle().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_TRUE(closureReq->IsResolved());
+    const auto &closure = closureReq->GetResult();
+    EXPECT_FALSE(closure.Succeeded());
+    EXPECT_TRUE(closure.hasCycle);
+    ASSERT_FALSE(closure.failures.empty());
+    EXPECT_EQ(closure.failures.front().error, AssetLoadError::DependencyCycle);
     manager.SetCookRunner(nullptr);
     AssetExecutor::Get()->WaitForAll();
 }

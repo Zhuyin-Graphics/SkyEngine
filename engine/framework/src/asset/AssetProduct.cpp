@@ -199,7 +199,8 @@ namespace sky {
                 return {ProductError::InvalidData, "missing product"};
             }
             EncodedProduct output;
-            output.uuid = product->GetUuid();
+            output.uuid         = product->GetUuid();
+            output.dependencies = product->dependencies;
             if (const auto status = EncodeProduct(product, output.bytes); !status) {
                 return status;
             }
@@ -219,7 +220,8 @@ namespace sky {
         encoded.reserve(products.size());
         for (const auto &product : products) {
             EncodedProduct output;
-            output.uuid = product.uuid;
+            output.uuid         = product.uuid;
+            output.dependencies = product.dependencies;
             if (const auto status = ProductCodec::EncodePayload(product.uuid, product.type, product.dependencies, product.payload, {},
                                                                 compressProducts, compressionMethod, output.bytes);
                 !status) {
@@ -396,6 +398,12 @@ namespace sky {
 
         lock.reset();
         sourceScope.reset();
+        {
+            std::lock_guard<std::mutex> depLock(slotMutex);
+            for (const auto &product : products) {
+                UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
+            }
+        }
         NotifyProductsChanged(published);
         return {ProductError::None, {}, AssetCommitState::Committed};
     }
@@ -453,6 +461,14 @@ namespace sky {
             }
         }
         NotifyProductsChanged(uuids);
+        {
+            std::lock_guard<std::mutex> depLock(slotMutex);
+            for (const auto &id : uuids) {
+                if (id) {
+                    UnregisterDepsLocked(id);
+                }
+            }
+        }
     }
 
     void AssetManager::RemoveProductPathFromWritableBundles(std::string_view logicalPath)

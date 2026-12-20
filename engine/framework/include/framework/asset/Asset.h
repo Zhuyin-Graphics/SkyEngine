@@ -14,8 +14,7 @@
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 
-#include <core/async/ThreadPool.h>
-
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -26,12 +25,26 @@
 
 namespace sky {
 
+    enum class AssetLoadError : uint8_t {
+        None = 0,
+        InvalidUuid,
+        MissingProduct,
+        InactiveGeneratedProduct,
+        CorruptProduct,
+        MissingHandler,
+        TypeMismatch,
+        DecodeFailed,
+        CookFailed,
+        DependencyCycle,
+        DependencyFailed,
+        Cancelled,
+        END
+    };
+
+    const char *AssetLoadErrorToString(AssetLoadError error) noexcept;
+
     class AssetBase;
     using AssetPtr = std::shared_ptr<AssetBase>;
-
-    // The completion handle is a shared_future so it can be copied under the lock and awaited outside
-    // it (a plain std::future is move-only and would force waiting while holding the lock).
-    using AsyncTask = std::pair<TaskNodePtr, std::shared_future<void>>;
 
     struct AssetAdmissionStats {
         uint64_t fullBulkValidations = 0;
@@ -86,11 +99,15 @@ namespace sky {
 
         Status GetStatus() const
         {
-            return status.load();
+            return status.load(std::memory_order_acquire);
         }
         bool IsLoaded() const
         {
-            return status.load() == Status::LOADED;
+            return status.load(std::memory_order_acquire) == Status::LOADED;
+        }
+        AssetLoadError GetLoadError() const
+        {
+            return loadError.load(std::memory_order_acquire);
         }
         const Uuid &GetInstanceId() const
         {
@@ -151,36 +168,17 @@ namespace sky {
 
         virtual const uint8_t *GetData() const = 0;
 
-        AsyncTask GetAsyncTask() const
-        {
-            std::lock_guard<std::mutex> lock(asyncMutex);
-            return asyncTask;
-        }
-
-        TaskNodePtr GetAsyncNode() const
-        {
-            std::lock_guard<std::mutex> lock(asyncMutex);
-            return asyncTask.first;
-        }
-
         // Copy the wait handle (safe to hold/await after the caller releases any external lock).
         std::shared_future<void> GetWaitHandle() const
         {
             std::lock_guard<std::mutex> lock(asyncMutex);
-            return asyncTask.second;
-        }
-
-        void SetAsyncTask(TaskNodePtr node, std::shared_future<void> handle)
-        {
-            std::lock_guard<std::mutex> lock(asyncMutex);
-            asyncTask.first  = std::move(node);
-            asyncTask.second = std::move(handle);
+            return waitHandle;
         }
 
         void SetWaitHandle(std::shared_future<void> handle)
         {
             std::lock_guard<std::mutex> lock(asyncMutex);
-            asyncTask.second = std::move(handle);
+            waitHandle = std::move(handle);
         }
 
     protected:
@@ -207,9 +205,10 @@ namespace sky {
         uint64_t                              revision = 1;
         mutable std::mutex                    bulkMutex;
 
-        std::atomic<Status> status = Status::INITIAL;
-        mutable std::mutex  asyncMutex;
-        AsyncTask           asyncTask;
+        std::atomic<Status>         status    = Status::INITIAL;
+        std::atomic<AssetLoadError> loadError = AssetLoadError::None;
+        mutable std::mutex       asyncMutex;
+        std::shared_future<void> waitHandle;
     };
 
     enum class SerializeType : uint8_t { JSON, BIN };

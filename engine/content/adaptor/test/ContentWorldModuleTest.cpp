@@ -133,3 +133,58 @@ TEST(ContentWorldModuleTest, ProductLoadingAndMalformedProductsPreserveThePrevio
     EXPECT_EQ(world.Get(), previous.Get());
     EXPECT_TRUE(world->GetActors().empty());
 }
+
+TEST(ContentWorldModuleTest, WorldProductWithMissingDeclaredDependencyLoadsWithoutPreloadingCellAssets)
+{
+    ModuleManager modules;
+    ASSERT_TRUE(Configure(modules, true));
+    ASSERT_TRUE(modules.LoadModules({}));
+    struct Products {
+        std::filesystem::path root;
+        ~Products()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code error;
+                std::filesystem::remove_all(root, error);
+                EXPECT_FALSE(error);
+            }
+        }
+    } cleanup;
+
+    std::error_code filesystemError;
+    const auto      temporary = std::filesystem::temp_directory_path(filesystemError);
+    ASSERT_FALSE(filesystemError);
+    cleanup.root                   = temporary / ("sky-content-world-stream-" + Uuid::Create().ToString());
+    NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root));
+    auto               *manager    = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, "content-world-stream"));
+
+    const Uuid worldId       = Uuid::Create();
+    const Uuid missingCellId = Uuid::Create();
+    auto       worldAsset    = std::static_pointer_cast<Asset<World>>(manager->CreateBuildAsset(worldId, Name("World")));
+    ASSERT_TRUE(worldAsset);
+    worldAsset->Data().roots.push_back({missingCellId, "AuroraMesh"});
+    worldAsset->AddDependencies(missingCellId);
+    ASSERT_TRUE(manager->SaveAsset(worldAsset, "content-world-stream"));
+    worldAsset.reset();
+
+    ProductIndex index;
+    index.Upsert("worlds/streamed.world", worldId);
+    ASSERT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
+    manager->RefreshProductIndex();
+
+    AssetProductInspection inspection;
+    ASSERT_TRUE(manager->InspectProduct(worldId, "content-world-stream", inspection));
+    ASSERT_EQ(inspection.dependencies.size(), 1u);
+    EXPECT_EQ(inspection.dependencies[0], missingCellId);
+
+    WorldPtr    world;
+    std::string error;
+    ASSERT_TRUE(LoadWorldAsset("worlds/streamed.world", world, error)) << error;
+    ASSERT_TRUE(world);
+    EXPECT_EQ(manager->FindAsset(missingCellId), nullptr);
+    EXPECT_TRUE(modules.UnLoadModules());
+}

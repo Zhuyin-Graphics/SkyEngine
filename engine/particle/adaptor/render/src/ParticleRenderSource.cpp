@@ -2,6 +2,7 @@
 
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <core/logger/Logger.h>
 #include <particle/render/ParticleRenderPayload.h>
 
 #include <algorithm>
@@ -261,19 +262,25 @@ namespace sky::particle {
         std::vector<ParticleRenderTexture> textures;
         std::vector<ParticleRenderMesh>    meshes;
 
-        const auto ensureTexture = [&](const Uuid &texId) -> std::optional<aurora::RendererError> {
+        enum class ResourcePrepOutcome : uint8_t { Ready, SkippedAssetError, FatalError };
+
+        const auto ensureTexture = [&](const Uuid &texId, aurora::RendererError &outError) -> ResourcePrepOutcome {
             if (std::any_of(textures.begin(), textures.end(), [&](const auto &e) { return e.id == texId; }))
-                return {};
+                return ResourcePrepOutcome::Ready;
             std::shared_ptr<const aurora::RenderResourcePayload> payload;
             if (texId) {
-                if (!context.resources)
-                    return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Particle image source is unavailable"};
+                if (!context.resources) {
+                    outError = aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Particle image source is unavailable"};
+                    return ResourcePrepOutcome::FatalError;
+                }
                 const auto resolved = context.resources->ResolveImage(texId, context.renderer, aurora::SceneImageUsage::MATERIAL);
-                if (const auto *error = std::get_if<aurora::RendererError>(&resolved))
-                    return *error;
+                if (const auto *error = std::get_if<aurora::RendererError>(&resolved)) {
+                    outError = *error;
+                    return ResourcePrepOutcome::SkippedAssetError;
+                }
                 const auto *ready = std::get_if<std::shared_ptr<const aurora::RenderResourcePayload>>(&resolved);
                 if (!ready || !*ready)
-                    return {};
+                    return ResourcePrepOutcome::Ready;
                 payload = *ready;
             } else {
                 if (!whitePayload || whiteDeviceEpoch != context.renderer.deviceEpoch) {
@@ -293,20 +300,22 @@ namespace sky::particle {
                 if (std::find(previous.begin(), previous.end(), payload->resource) == previous.end())
                     additions.commands.push_back(aurora::ResourceCpuReady{*payload});
             }
-            return {};
+            return ResourcePrepOutcome::Ready;
         };
 
-        const auto ensureMesh = [&](const Uuid &meshId) -> std::optional<aurora::RendererError> {
+        const auto ensureMesh = [&](const Uuid &meshId, aurora::RendererError &outError) -> ResourcePrepOutcome {
             if (!meshId || std::any_of(meshes.begin(), meshes.end(), [&](const auto &m) { return m.id == meshId; }))
-                return {};
+                return ResourcePrepOutcome::Ready;
             if (!context.resources)
-                return {};
+                return ResourcePrepOutcome::Ready;
             const auto resolved = context.resources->ResolveMesh(meshId, Uuid{}, context.renderer);
-            if (const auto *error = std::get_if<aurora::RendererError>(&resolved))
-                return *error;
+            if (const auto *error = std::get_if<aurora::RendererError>(&resolved)) {
+                outError = *error;
+                return ResourcePrepOutcome::SkippedAssetError;
+            }
             const auto *ready = std::get_if<std::shared_ptr<const aurora::SceneMeshResources>>(&resolved);
             if (!ready || !*ready || (*ready)->parts.empty())
-                return {};
+                return ResourcePrepOutcome::Ready;
             const uint64_t rev = (*ready)->parts.front().mesh.resource.revision;
             auto          &ent = meshCache[meshId];
             if (ent.revision != rev || ent.vertices.empty()) {
@@ -318,7 +327,7 @@ namespace sky::particle {
                 if (std::find(usedMeshIds.begin(), usedMeshIds.end(), meshId) == usedMeshIds.end())
                     usedMeshIds.push_back(meshId);
             }
-            return {};
+            return ResourcePrepOutcome::Ready;
         };
 
         for (const auto &view : context.views) {
@@ -347,48 +356,66 @@ namespace sky::particle {
             if (found == frames.end())
                 continue;
 
-            const auto prepareRenderers = [&](const std::vector<CompiledRenderer> &renderers) -> std::optional<aurora::RendererError> {
+            const auto prepareRenderers = [&](const std::vector<CompiledRenderer> &renderers, aurora::RendererError &outError) -> ResourcePrepOutcome {
                 for (const auto &r : renderers) {
                     if (r.type != ParticleRendererType::SPRITE && r.type != ParticleRendererType::RIBBON && r.type != ParticleRendererType::MESH)
                         continue;
-                    if (auto err = ensureTexture(r.texture))
-                        return err;
+                    if (const auto status = ensureTexture(r.texture, outError); status != ResourcePrepOutcome::Ready)
+                        return status;
                     if (r.type == ParticleRendererType::MESH) {
-                        if (auto err = ensureTexture(Uuid{}))
-                            return err;
+                        if (const auto status = ensureTexture(Uuid{}, outError); status != ResourcePrepOutcome::Ready)
+                            return status;
                         if (r.mesh) {
-                            if (auto err = ensureMesh(r.mesh))
-                                return err;
+                            if (const auto status = ensureMesh(r.mesh, outError); status != ResourcePrepOutcome::Ready)
+                                return status;
                         }
                     }
                 }
-                return {};
+                return ResourcePrepOutcome::Ready;
             };
 
-            for (const auto &cpu : found->second->cpuFrames) {
+            const ParticleRenderFrame &sourceFrame = *found->second;
+            ParticleRenderFrame        filteredFrame;
+            filteredFrame.world    = sourceFrame.world;
+            filteredFrame.revision = sourceFrame.revision;
+            filteredFrame.cpuFrames.reserve(sourceFrame.cpuFrames.size());
+            filteredFrame.gpuFrames.reserve(sourceFrame.gpuFrames.size());
+
+            for (const auto &cpu : sourceFrame.cpuFrames) {
                 if ((cpu.view && cpu.view != identity) || cpu.states.empty())
                     continue;
-                if (auto err = prepareRenderers(cpu.renderers))
+                aurora::RendererError err;
+                const auto            status = prepareRenderers(cpu.renderers, err);
+                if (status == ResourcePrepOutcome::FatalError)
                     return err;
+                if (status == ResourcePrepOutcome::SkippedAssetError) {
+                    LOG_W("ParticleRender", "Skipping particle CPU instance due to asset error: %s", err.message.c_str());
+                    continue;
+                }
+                filteredFrame.cpuFrames.push_back(cpu);
             }
-            for (const auto &gpu : found->second->gpuFrames) {
+            for (const auto &gpu : sourceFrame.gpuFrames) {
                 if ((gpu.view && gpu.view != identity) || !gpu.instanceId)
                     continue;
-                if (auto err = prepareRenderers(gpu.renderers))
+                aurora::RendererError err;
+                const auto            status = prepareRenderers(gpu.renderers, err);
+                if (status == ResourcePrepOutcome::FatalError)
                     return err;
+                if (status == ResourcePrepOutcome::SkippedAssetError) {
+                    LOG_W("ParticleRender", "Skipping particle GPU instance due to asset error: %s", err.message.c_str());
+                    continue;
+                }
+                filteredFrame.gpuFrames.push_back(gpu);
             }
 
-            const ParticleRenderFrame *frameToEncode = found->second.get();
-            ParticleRenderFrame        mergedFrame;
-            const auto                 pendIt     = pendingGpuByWorld.find(view.world);
-            const auto                 consumedIt = consumedGpuRevisionByWorld.find(view.world);
-            auto                      &emittedIds = emittedGpuByWorld[view.world];
-            if (!frameToEncode->gpuFrames.empty()) {
-                mergedFrame = *frameToEncode;
+            const auto pendIt     = pendingGpuByWorld.find(view.world);
+            const auto consumedIt = consumedGpuRevisionByWorld.find(view.world);
+            auto      &emittedIds = emittedGpuByWorld[view.world];
+            if (!filteredFrame.gpuFrames.empty()) {
                 const bool hasPending = (pendIt != pendingGpuByWorld.end() && !pendIt->second.empty());
                 const bool alreadyConsumed =
-                    (!hasPending && consumedIt != consumedGpuRevisionByWorld.end() && consumedIt->second == frameToEncode->revision);
-                for (auto &gpu : mergedFrame.gpuFrames) {
+                    (!hasPending && consumedIt != consumedGpuRevisionByWorld.end() && consumedIt->second == filteredFrame.revision);
+                for (auto &gpu : filteredFrame.gpuFrames) {
                     const bool emittedInPriorView =
                         std::find(emittedIds.begin(), emittedIds.end(), gpu.instanceId) != emittedIds.end();
                     if (emittedInPriorView || alreadyConsumed) {
@@ -410,10 +437,9 @@ namespace sky::particle {
                         }
                     }
                 }
-                frameToEncode = &mergedFrame;
             }
 
-            auto encoded = EncodeParticleRenderFrame(*frameToEncode, view.output, textures, identity, meshes);
+            auto encoded = EncodeParticleRenderFrame(filteredFrame, view.output, textures, identity, meshes);
             if (const auto *error = std::get_if<aurora::RendererError>(&encoded))
                 return *error;
             auto                        payload = std::move(std::get<aurora::FrameExtensionPayload>(encoded));

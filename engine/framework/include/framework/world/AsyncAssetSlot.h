@@ -15,6 +15,15 @@ namespace sky {
     public:
         using Ptr = std::shared_ptr<Asset<AssetT>>;
 
+        void SetLoadPolicy(AssetLoadPolicy policy)
+        {
+            loadPolicy = policy;
+        }
+        AssetLoadPolicy GetLoadPolicy() const
+        {
+            return loadPolicy;
+        }
+
         ComponentPreparation Prepare(const Uuid &id, std::string &error)
         {
             error.clear();
@@ -26,22 +35,29 @@ namespace sky {
             return Poll(id, error);
         }
 
-        ComponentPreparation Poll(const Uuid &id, std::string &error) const
+        ComponentPreparation Poll(const Uuid &id, std::string &error)
         {
             error.clear();
             if (!id) {
                 return ComponentPreparation::Ready;
             }
-            if (!asset || asset->GetUuid() != id) {
+            if (requestedId != id) {
+                error = "Asset request mismatch: " + id.ToString();
+                return ComponentPreparation::Failed;
+            }
+            Advance();
+            if (failed) {
+                error = lastErrorMessage;
+                return ComponentPreparation::Failed;
+            }
+            if (pendingRequest) {
+                return ComponentPreparation::Preparing;
+            }
+            if (!asset) {
                 error = "Asset could not be requested: " + id.ToString();
                 return ComponentPreparation::Failed;
             }
-            const auto status = asset->GetStatus();
-            if (status == AssetBase::Status::FAILED) {
-                error = "Asset failed to load: " + id.ToString();
-                return ComponentPreparation::Failed;
-            }
-            return status == AssetBase::Status::LOADED ? ComponentPreparation::Ready : ComponentPreparation::Preparing;
+            return asset->IsLoaded() ? ComponentPreparation::Ready : ComponentPreparation::Preparing;
         }
 
         void Request(const Uuid &id)
@@ -50,24 +66,33 @@ namespace sky {
                 Reset();
                 return;
             }
-            if (!asset || asset->GetUuid() != id) {
-                asset   = AssetManager::Get()->LoadAsset<AssetT>(id);
-                applied = false;
+            if (requestedId == id && (asset || pendingRequest || failed)) {
+                return;
             }
+            Reset();
+            requestedId = id;
+            if (const auto cached = AssetManager::Get()->FindAsset<AssetT>(id); cached && cached->IsLoaded()) {
+                asset = cached;
+                return;
+            }
+            pendingRequest = AssetManager::Get()->LoadAssetAsync(id, loadPolicy);
         }
 
-        // Invokes onLoaded once when the requested asset reaches LOADED; returns false while pending or failed.
+        // Invokes onLoaded once when the requested asset reaches LOADED; preserves error state on failure.
         template <typename Fn>
-        bool ConsumeIfReady(Fn &&onLoaded)
+        bool ConsumeIfReady(Fn &&onLoaded, std::string *outError = nullptr)
         {
-            if (applied || !asset) {
+            if (applied || !requestedId) {
                 return false;
             }
-            if (asset->GetStatus() == AssetBase::Status::FAILED) {
-                asset.reset();
+            Advance();
+            if (failed) {
+                if (outError != nullptr) {
+                    *outError = lastErrorMessage;
+                }
                 return false;
             }
-            if (!asset->IsLoaded()) {
+            if (!asset || !asset->IsLoaded()) {
                 return false;
             }
             onLoaded(asset);
@@ -77,7 +102,22 @@ namespace sky {
 
         bool HasPending() const
         {
-            return asset != nullptr && !applied;
+            return !applied && !failed && (pendingRequest != nullptr || asset != nullptr);
+        }
+
+        bool HasFailed() const
+        {
+            return failed;
+        }
+
+        AssetLoadError GetLastError() const
+        {
+            return lastError;
+        }
+
+        const std::string &GetLastErrorMessage() const
+        {
+            return lastErrorMessage;
         }
 
         void InvalidateApplied()
@@ -87,13 +127,56 @@ namespace sky {
 
         void Reset()
         {
+            pendingRequest.reset();
             asset.reset();
-            applied = false;
+            requestedId = {};
+            applied     = false;
+            failed      = false;
+            lastError   = AssetLoadError::None;
+            lastErrorMessage.clear();
         }
 
     private:
-        Ptr  asset;
-        bool applied = false;
+        void Advance()
+        {
+            if (failed) {
+                return;
+            }
+            if (pendingRequest && pendingRequest->IsResolved()) {
+                const auto resolved = pendingRequest->GetAsset();
+                const auto reqErr   = pendingRequest->GetError();
+                pendingRequest.reset();
+                if (!resolved) {
+                    failed    = true;
+                    lastError = reqErr != AssetLoadError::None ? reqErr : AssetLoadError::MissingProduct;
+                    lastErrorMessage =
+                        "Asset failed to resolve (" + std::string(AssetLoadErrorToString(lastError)) + "): " + requestedId.ToString();
+                    return;
+                }
+                if (resolved->GetType() != Name(std::string(AssetTraits<AssetT>::ASSET_TYPE).c_str())) {
+                    failed           = true;
+                    lastError        = AssetLoadError::TypeMismatch;
+                    lastErrorMessage = "Asset type mismatch for " + requestedId.ToString();
+                    return;
+                }
+                asset = std::static_pointer_cast<Asset<AssetT>>(resolved);
+            }
+            if (asset && asset->GetStatus() == AssetBase::Status::FAILED) {
+                failed    = true;
+                lastError = asset->GetLoadError() != AssetLoadError::None ? asset->GetLoadError() : AssetLoadError::DecodeFailed;
+                lastErrorMessage =
+                    "Asset failed to load (" + std::string(AssetLoadErrorToString(lastError)) + "): " + requestedId.ToString();
+            }
+        }
+
+        AssetLoadPolicy                   loadPolicy = AssetLoadPolicy::ProductsOnly;
+        Uuid                              requestedId;
+        std::shared_ptr<AssetLoadRequest> pendingRequest;
+        Ptr                               asset;
+        bool                              applied   = false;
+        bool                              failed    = false;
+        AssetLoadError                    lastError = AssetLoadError::None;
+        std::string                       lastErrorMessage;
     };
 
 } // namespace sky

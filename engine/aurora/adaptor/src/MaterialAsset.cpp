@@ -30,6 +30,11 @@ namespace sky::aurora {
                 LOG_W(TAG, "material texture asset not resolved: %s", std::string(uuid.ToString()).c_str());
                 return false;
             }
+            textureAsset->BlockUntilLoaded();
+            if (!textureAsset->IsLoaded()) {
+                LOG_W(TAG, "material texture asset failed to load: %s", std::string(uuid.ToString()).c_str());
+                return false;
+            }
             const CounterPtr<Texture> &texture =
                 textureAsset->GetOrCreateResource([device](Asset<Texture> &asset) { return CreateTextureFromAsset(device, asset); });
             return texture && material.SetTexture(name, texture);
@@ -127,9 +132,17 @@ namespace sky::aurora {
             LOG_W(TAG, "parent material asset not resolved: %s", std::string(data.material.ToString()).c_str());
             return {};
         }
+        materialAsset->BlockUntilLoaded();
+        if (!materialAsset->IsLoaded()) {
+            LOG_W(TAG, "parent material asset failed to load: %s", std::string(data.material.ToString()).c_str());
+            return {};
+        }
 
         const CounterPtr<Material> &material =
             materialAsset->GetOrCreateResource([device](Asset<Material> &value) { return CreateMaterialFromAsset(device, value); });
+        if (!material) {
+            return {};
+        }
 
         CounterPtr<MaterialInstance> instance = new MaterialInstance();
         instance->SetMaterial(material);
@@ -144,6 +157,10 @@ namespace sky::aurora {
             }
             auto textureAsset = manager->LoadAsset<Texture>(override.texture);
             if (!textureAsset) {
+                continue;
+            }
+            textureAsset->BlockUntilLoaded();
+            if (!textureAsset->IsLoaded()) {
                 continue;
             }
             const CounterPtr<Texture> &texture =

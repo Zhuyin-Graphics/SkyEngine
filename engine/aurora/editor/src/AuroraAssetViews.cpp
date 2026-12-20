@@ -76,6 +76,9 @@ namespace sky::aurora::editor {
                     return {};
                 }
                 asset->BlockUntilLoaded();
+                if (!asset->IsLoaded()) {
+                    return {};
+                }
                 const auto &data = asset->Data();
 
                 ImageView view;
@@ -104,6 +107,9 @@ namespace sky::aurora::editor {
                     return {};
                 }
                 asset->BlockUntilLoaded();
+                if (!asset->IsLoaded() || !asset->Data().IsLoadValid()) {
+                    return {};
+                }
                 const auto &data = asset->Data();
 
                 MeshView view;
@@ -133,6 +139,9 @@ namespace sky::aurora::editor {
                     return {};
                 }
                 asset->BlockUntilLoaded();
+                if (!asset->IsLoaded()) {
+                    return {};
+                }
 
                 LodGroupView view;
                 view.levelCount = static_cast<uint32_t>(asset->Data().levels.size());
