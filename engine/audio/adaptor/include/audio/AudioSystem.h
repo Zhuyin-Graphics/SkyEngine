@@ -32,9 +32,9 @@ namespace sky {
         static constexpr std::string_view NAME = "Audio";
         static AudioSystem               *Find(World &world);
 
-        WorldSubSystemPhase GetTickPhase() const noexcept override
+        WorldSubSystemSchedule GetTickSchedule() const override
         {
-            return WorldSubSystemPhase::Presentation;
+            return {Name("Presentation"), {Name("Pose"), Name("Effect")}, {}, 0};
         }
 
         AudioEngine *GetEngine() const

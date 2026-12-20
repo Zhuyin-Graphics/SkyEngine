@@ -387,19 +387,15 @@ namespace sky::animation::editor {
     }
     void CharacterPreview::RecordSignal(const WorldSignal &signal)
     {
-        if (signal.phase == WorldSignalPhase::StateTick)
+        const Name phase = signal.Get<Name>(Name("phase"));
+        if (phase == Name("StateTick"))
             return;
-        const char *phaseStr = "Instant";
-        switch (signal.phase) {
-        case WorldSignalPhase::Instant:    phaseStr = "Instant"; break;
-        case WorldSignalPhase::StateBegin: phaseStr = "StateBegin"; break;
-        case WorldSignalPhase::StateTick:  phaseStr = "StateTick"; break;
-        case WorldSignalPhase::StateEnd:   phaseStr = "StateEnd"; break;
-        default:                           break;
-        }
+        const std::string phaseStr = phase.Empty() ? "Instant" : std::string(phase.GetStr());
         if (recentSignals.size() >= 16u)
             recentSignals.pop_front();
-        recentSignals.push_back(PreviewSignalRecord{std::string(signal.tag.GetStr()), phaseStr, signal.payloadJson, signal.normalizedTime});
+        recentSignals.push_back(PreviewSignalRecord{std::string(signal.name.GetStr()), phaseStr,
+                                                    signal.Get<std::string>(Name("payload")),
+                                                    signal.Get<float>(Name("normalizedTime"), 0.f)});
     }
     void CharacterPreview::Tick(float delta)
     {

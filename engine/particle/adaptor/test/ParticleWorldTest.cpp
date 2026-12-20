@@ -603,7 +603,7 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
     CounterPtr<World> world(World::CreateWorld());
     ASSERT_TRUE(world);
     auto *system = new ParticleSystem();
-    EXPECT_EQ(system->GetTickPhase(), WorldSubSystemPhase::Effect);
+    EXPECT_EQ(system->GetTickSchedule().group, Name("Effect"));
     world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
 
     SignalRecorder                         recorder;
@@ -661,9 +661,10 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
     bool sawBegin = false;
     bool sawBurst = false;
     for (const auto &s : recorder.signals) {
-        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateBegin)
+        const Name phase = s.Get<Name>(Name("phase"));
+        if (s.name == Name("sfx.fire_loop") && phase == Name("StateBegin"))
             sawBegin = true;
-        if (s.tag == Name("sfx.fire_burst") && s.phase == WorldSignalPhase::Instant)
+        if (s.name == Name("sfx.fire_burst") && (phase.Empty() || phase == Name("Instant")))
             sawBurst = true;
     }
     EXPECT_TRUE(sawBegin);
@@ -675,46 +676,48 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
     uint32_t popCount = 0u;
     bool     sawTick  = false;
     for (const auto &s : recorder.signals) {
-        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateTick)
+        const Name phase = s.Get<Name>(Name("phase"));
+        if (s.name == Name("sfx.fire_loop") && phase == Name("StateTick"))
             sawTick = true;
-        if (s.tag == Name("sfx.fire_pop") && s.phase == WorldSignalPhase::Instant) {
+        if (s.name == Name("sfx.fire_pop") && (phase.Empty() || phase == Name("Instant"))) {
             ++popCount;
-            EXPECT_NEAR(s.intensity, 1.0f, 1e-4f);
+            EXPECT_NEAR(s.Get<float>(Name("intensity")), 1.0f, 1e-4f);
         }
     }
     EXPECT_TRUE(sawTick);
     EXPECT_EQ(popCount, 1u);
 
     // Dispatch external WorldSignals to ParticleCueComponent (BurstAtSignal + StateWindowFollow) without creating World actors.
+    Transform hitTr;
+    hitTr.translation = Vector3{5.f, 2.f, 1.f};
     WorldSignal hitSig;
-    hitSig.world                      = world.Get();
-    hitSig.actor                      = cueActor->GetUuid();
-    hitSig.tag                        = Name("vfx.hit_spark");
-    hitSig.phase                      = WorldSignalPhase::Instant;
-    hitSig.worldTransform.translation = Vector3{5.f, 2.f, 1.f};
+    hitSig.actor = cueActor->GetUuid();
+    hitSig.name  = Name("vfx.hit_spark");
+    hitSig.Set(Name("transform"), hitTr);
     world->DispatchSignal(hitSig);
 
+    const Uuid trailStateId = Uuid::Create();
+    Transform  trailTr;
+    trailTr.translation = Vector3{1.f, 1.f, 1.f};
     WorldSignal trailBegin;
-    trailBegin.world                      = world.Get();
-    trailBegin.actor                      = cueActor->GetUuid();
-    trailBegin.tag                        = Name("vfx.sword_trail");
-    trailBegin.phase                      = WorldSignalPhase::StateBegin;
-    trailBegin.stateInstanceId            = Uuid::Create();
-    trailBegin.worldTransform.translation = Vector3{1.f, 1.f, 1.f};
+    trailBegin.actor = cueActor->GetUuid();
+    trailBegin.name  = Name("vfx.sword_trail");
+    trailBegin.Set(Name("phase"), Name("StateBegin"))
+        .Set(Name("stateId"), trailStateId)
+        .Set(Name("transform"), trailTr);
     world->DispatchSignal(trailBegin);
 
     world->Tick(0.05f);
     EXPECT_GT(system->GetActiveParticleCount(), 0u);
     EXPECT_EQ(world->GetActors().size(), initialActorCount);
 
-    WorldSignal trailTick                 = trailBegin;
-    trailTick.phase                       = WorldSignalPhase::StateTick;
-    trailTick.worldTransform.translation  = Vector3{2.f, 1.f, 1.f};
+    trailTr.translation = Vector3{2.f, 1.f, 1.f};
+    WorldSignal trailTick = trailBegin;
+    trailTick.Set(Name("phase"), Name("StateTick")).Set(Name("transform"), trailTr);
     world->DispatchSignal(trailTick);
 
     WorldSignal trailEnd = trailTick;
-    trailEnd.phase       = WorldSignalPhase::StateEnd;
-    trailEnd.endReason   = WorldSignalEndReason::Completed;
+    trailEnd.Set(Name("phase"), Name("StateEnd")).Set(Name("endReason"), Name("Completed"));
     world->DispatchSignal(trailEnd);
 
     // Stop simulation -> emitter active state MUST flush balanced StateEnd(Reset).
@@ -722,8 +725,8 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
     world->StopSimulation();
     bool sawEnd = false;
     for (const auto &s : recorder.signals) {
-        if (s.tag == Name("sfx.fire_loop") && s.phase == WorldSignalPhase::StateEnd &&
-            s.endReason == WorldSignalEndReason::Reset) {
+        if (s.name == Name("sfx.fire_loop") && s.Get<Name>(Name("phase")) == Name("StateEnd") &&
+            s.Get<Name>(Name("endReason")) == Name("Reset")) {
             sawEnd = true;
         }
     }

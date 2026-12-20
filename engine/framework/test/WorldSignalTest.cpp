@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace sky;
@@ -25,24 +26,20 @@ namespace {
             }
         }
 
-        std::vector<WorldSignal>                received;
+        std::vector<WorldSignal>                 received;
         std::function<void(const WorldSignal &)> onSignal;
     };
 
-    class PhasedSubSystem final : public IWorldSubSystem {
+    class ScheduledSubSystem final : public IWorldSubSystem {
     public:
-        PhasedSubSystem(std::string inLabel, WorldSubSystemPhase inPhase, int32_t inOrder, std::vector<std::string> &inLog)
-            : label(std::move(inLabel)), phase(inPhase), order(inOrder), log(inLog)
+        ScheduledSubSystem(std::string inLabel, WorldSubSystemSchedule inSchedule, std::vector<std::string> &inLog)
+            : label(std::move(inLabel)), schedule(std::move(inSchedule)), log(inLog)
         {
         }
 
-        WorldSubSystemPhase GetTickPhase() const noexcept override
+        WorldSubSystemSchedule GetTickSchedule() const override
         {
-            return phase;
-        }
-        int32_t GetTickOrder() const noexcept override
-        {
-            return order;
+            return schedule;
         }
         void PreTick(float) override
         {
@@ -59,41 +56,58 @@ namespace {
 
     private:
         std::string               label;
-        WorldSubSystemPhase       phase;
-        int32_t                   order;
+        WorldSubSystemSchedule    schedule;
         std::vector<std::string> &log;
+    };
+
+    struct CustomGameplayPayload {
+        int32_t damage = 0;
+        bool    crit   = false;
     };
 
 } // namespace
 
-TEST(WorldSignalTest, DispatchesScopedToTargetWorld)
+TEST(WorldSignalTest, DispatchesScopedToTargetWorldWithGenericParamsAndAnyPayload)
 {
     WorldPtr worldA = World::CreateWorld();
     WorldPtr worldB = World::CreateWorld();
 
-    RecordingSignalListener                 listenerA;
-    RecordingSignalListener                 listenerB;
-    EventBinder<IWorldSignalListener>       binderA;
-    EventBinder<IWorldSignalListener>       binderB;
+    RecordingSignalListener           listenerA;
+    RecordingSignalListener           listenerB;
+    EventBinder<IWorldSignalListener> binderA;
+    EventBinder<IWorldSignalListener> binderB;
     binderA.Bind(&listenerA, worldA.Get());
     binderB.Bind(&listenerB, worldB.Get());
 
+    Transform xform;
+    xform.translation = Vector3{1.f, 2.f, 3.f};
+
     WorldSignal sig;
-    sig.actor        = Uuid::Create();
-    sig.sourceSystem = Name("Animation");
-    sig.tag          = Name("sfx.footstep.left");
-    sig.phase        = WorldSignalPhase::Instant;
-    sig.intensity    = 0.75f;
-    sig.worldTransform.translation = Vector3{1.f, 2.f, 3.f};
+    sig.actor  = Uuid::Create();
+    sig.source = Name("Gameplay");
+    sig.name   = Name("combat.hit");
+    sig.Set(Name("transform"), xform)
+        .Set(Name("intensity"), 0.75f)
+        .Set(Name("surface"), Name("metal"));
+    sig.payload = Any(CustomGameplayPayload{42, true});
 
     EXPECT_TRUE(worldA->DispatchSignal(sig));
     ASSERT_EQ(listenerA.received.size(), 1u);
     EXPECT_TRUE(listenerB.received.empty());
-    EXPECT_EQ(listenerA.received[0].world, worldA.Get());
-    EXPECT_EQ(listenerA.received[0].actor, sig.actor);
-    EXPECT_EQ(listenerA.received[0].tag, Name("sfx.footstep.left"));
-    EXPECT_EQ(listenerA.received[0].depth, 0u);
-    EXPECT_FLOAT_EQ(listenerA.received[0].intensity, 0.75f);
+
+    const auto &rx = listenerA.received[0];
+    EXPECT_EQ(rx.world, worldA.Get());
+    EXPECT_EQ(rx.actor, sig.actor);
+    EXPECT_EQ(rx.source, Name("Gameplay"));
+    EXPECT_EQ(rx.name, Name("combat.hit"));
+    EXPECT_EQ(rx.depth, 0u);
+    EXPECT_FLOAT_EQ(rx.Get<float>(Name("intensity")), 0.75f);
+    EXPECT_EQ(rx.Get<Name>(Name("surface")), Name("metal"));
+    ASSERT_NE(rx.Find<Transform>(Name("transform")), nullptr);
+    EXPECT_FLOAT_EQ(rx.Find<Transform>(Name("transform"))->translation.z, 3.f);
+    ASSERT_NE(rx.payload.GetAsConst<CustomGameplayPayload>(), nullptr);
+    EXPECT_EQ(rx.payload.GetAsConst<CustomGameplayPayload>()->damage, 42);
+    EXPECT_TRUE(rx.payload.GetAsConst<CustomGameplayPayload>()->crit);
 }
 
 TEST(WorldSignalTest, EnforcesReentrancyDepthLimit)
@@ -103,9 +117,10 @@ TEST(WorldSignalTest, EnforcesReentrancyDepthLimit)
     RecordingSignalListener           listener;
     EventBinder<IWorldSignalListener> binder;
     uint32_t                          rejectedCount = 0u;
-    listener.onSignal = [&](const WorldSignal &incoming) {
-        WorldSignal next = incoming;
-        next.tag         = Name("chain.step");
+    listener.onSignal                               = [&](const WorldSignal &incoming) {
+        WorldSignal next;
+        next.actor = incoming.actor;
+        next.name  = Name("chain.step");
         if (!world->DispatchSignal(next)) {
             ++rejectedCount;
         }
@@ -113,7 +128,7 @@ TEST(WorldSignalTest, EnforcesReentrancyDepthLimit)
     binder.Bind(&listener, world.Get());
 
     WorldSignal root;
-    root.tag = Name("chain.root");
+    root.name = Name("chain.root");
     EXPECT_TRUE(world->DispatchSignal(root));
 
     ASSERT_EQ(listener.received.size(), MAX_WORLD_SIGNAL_DEPTH);
@@ -130,38 +145,57 @@ TEST(WorldSignalTest, EnforcesReentrancyDepthLimit)
     EXPECT_EQ(listener.received[0].depth, 0u);
 }
 
-TEST(WorldSignalTest, SubSystemsTickInDeterministicPhaseAndOrder)
+TEST(WorldSignalTest, SubSystemsTickInDeterministicNameAndGroupTopologicalOrder)
 {
     WorldPtr                 world = World::CreateWorld();
     std::vector<std::string> log;
 
-    // Attach in intentionally scrambled order.
-    world->AddSubSystem(Name("Audio"), new PhasedSubSystem("Audio", WorldSubSystemPhase::Presentation, 0, log));
-    world->AddSubSystem(Name("Particle"), new PhasedSubSystem("Particle", WorldSubSystemPhase::Effect, 0, log));
-    world->AddSubSystem(Name("SimB"), new PhasedSubSystem("SimB", WorldSubSystemPhase::Simulation, 10, log));
-    world->AddSubSystem(Name("SimA"), new PhasedSubSystem("SimA", WorldSubSystemPhase::Simulation, -5, log));
-    world->AddSubSystem(Name("Animation"), new PhasedSubSystem("Animation", WorldSubSystemPhase::Pose, 0, log));
-    world->AddSubSystem(Name("Input"), new PhasedSubSystem("Input", WorldSubSystemPhase::Input, 0, log));
+    // Attach in scrambled order, including a custom "Cloth" subsystem in group "Pose"
+    // that orders after "Animation" without Framework, Particle, or Audio knowing about Cloth.
+    world->AddSubSystem(Name("Audio"),
+                        new ScheduledSubSystem("Audio", {Name("Presentation"), {Name("Pose"), Name("Effect")}, {}, 0}, log));
+    world->AddSubSystem(Name("Particle"),
+                        new ScheduledSubSystem("Particle", {Name("Effect"), {Name("Pose")}, {}, 0}, log));
+    world->AddSubSystem(Name("Cloth"),
+                        new ScheduledSubSystem("Cloth", {Name("Pose"), {Name("Animation")}, {}, 0}, log));
+    world->AddSubSystem(Name("SimB"),
+                        new ScheduledSubSystem("SimB", {Name("Simulation"), {}, {}, 10}, log));
+    world->AddSubSystem(Name("SimA"),
+                        new ScheduledSubSystem("SimA", {Name("Simulation"), {}, {}, -5}, log));
+    world->AddSubSystem(Name("Animation"),
+                        new ScheduledSubSystem("Animation", {Name("Pose"), {Name("Simulation")}, {}, 0}, log));
+    world->AddSubSystem(Name("Input"),
+                        new ScheduledSubSystem("Input", {Name("Input"), {}, {Name("Simulation"), Name("MissingOptional")}, 0}, log));
 
     world->Tick(0.016f);
 
     const std::vector<std::string> expected = {
-        "Pre:Input",  "Pre:SimA",  "Pre:SimB",  "Pre:Animation",  "Pre:Particle",  "Pre:Audio",
-        "Tick:Input", "Tick:SimA", "Tick:SimB", "Tick:Animation", "Tick:Particle", "Tick:Audio",
-        "Post:Input", "Post:SimA", "Post:SimB", "Post:Animation", "Post:Particle", "Post:Audio",
+        "Pre:Input",  "Pre:SimA",  "Pre:SimB",  "Pre:Animation",  "Pre:Cloth",  "Pre:Particle",  "Pre:Audio",
+        "Tick:Input", "Tick:SimA", "Tick:SimB", "Tick:Animation", "Tick:Cloth", "Tick:Particle", "Tick:Audio",
+        "Post:Input", "Post:SimA", "Post:SimB", "Post:Animation", "Post:Cloth", "Post:Particle", "Post:Audio",
     };
     EXPECT_EQ(log, expected);
+
+    // Cyclic dependencies must break deterministically by (order, name) without hanging.
+    WorldPtr                 cyclicWorld = World::CreateWorld();
+    std::vector<std::string> cyclicLog;
+    cyclicWorld->AddSubSystem(Name("B"), new ScheduledSubSystem("B", {{}, {Name("A")}, {}, 5}, cyclicLog));
+    cyclicWorld->AddSubSystem(Name("A"), new ScheduledSubSystem("A", {{}, {Name("B")}, {}, 1}, cyclicLog));
+    cyclicWorld->Tick(0.016f);
+    const std::vector<std::string> cyclicExpected = {"Pre:A", "Pre:B", "Tick:A", "Tick:B", "Post:A", "Post:B"};
+    EXPECT_EQ(cyclicLog, cyclicExpected);
 }
 
 TEST(WorldSignalTest, SameFramePoseToEffectToPresentationSignalChain)
 {
     struct ChainSubSystem final : public IWorldSubSystem, public IWorldSignalListener {
-        ChainSubSystem(WorldSubSystemPhase inPhase, std::function<void(World &)> onTickFn, std::function<void(const WorldSignal &)> onSigFn)
-            : phase(inPhase), onTick(std::move(onTickFn)), onSig(std::move(onSigFn))
+        ChainSubSystem(WorldSubSystemSchedule inSchedule, std::function<void(World &)> onTickFn,
+                       std::function<void(const WorldSignal &)> onSigFn)
+            : schedule(std::move(inSchedule)), onTick(std::move(onTickFn)), onSig(std::move(onSigFn))
         {
         }
-        WorldSubSystemPhase GetTickPhase() const noexcept override { return phase; }
-        void                OnAttachToWorld(World &w) override
+        WorldSubSystemSchedule GetTickSchedule() const override { return schedule; }
+        void                   OnAttachToWorld(World &w) override
         {
             world = &w;
             binder.Bind(this, &w);
@@ -182,10 +216,10 @@ TEST(WorldSignalTest, SameFramePoseToEffectToPresentationSignalChain)
                 onSig(sig);
         }
 
-        WorldSubSystemPhase                    phase;
-        World                                 *world = nullptr;
-        EventBinder<IWorldSignalListener>      binder;
-        std::function<void(World &)>           onTick;
+        WorldSubSystemSchedule                   schedule;
+        World                                   *world = nullptr;
+        EventBinder<IWorldSignalListener>        binder;
+        std::function<void(World &)>             onTick;
         std::function<void(const WorldSignal &)> onSig;
     };
 
@@ -198,27 +232,27 @@ TEST(WorldSignalTest, SameFramePoseToEffectToPresentationSignalChain)
     world->AddSubSystem(
         Name("Audio"),
         new ChainSubSystem(
-            WorldSubSystemPhase::Presentation,
+            {Name("Presentation"), {Name("Pose"), Name("Effect")}, {}, 0},
             [&](World &) { trace.push_back("Audio.Tick"); },
-            [&](const WorldSignal &s) { trace.push_back("Audio.Rx:" + std::string(s.tag.GetStr())); }));
+            [&](const WorldSignal &s) { trace.push_back("Audio.Rx:" + std::string(s.name.GetStr())); }));
 
     world->AddSubSystem(
         Name("Particle"),
         new ChainSubSystem(
-            WorldSubSystemPhase::Effect,
+            {Name("Effect"), {Name("Pose")}, {}, 0},
             [&](World &w) {
                 trace.push_back("Particle.Tick");
                 if (effectPending) {
                     effectPending = false;
                     WorldSignal secondary;
-                    secondary.actor        = actorId;
-                    secondary.sourceSystem = Name("Particle");
-                    secondary.tag          = Name("sfx.spark_crackle");
+                    secondary.actor  = actorId;
+                    secondary.source = Name("Particle");
+                    secondary.name   = Name("sfx.spark_crackle");
                     w.DispatchSignal(secondary);
                 }
             },
             [&](const WorldSignal &s) {
-                if (s.tag == Name("vfx.blade_ignite")) {
+                if (s.name == Name("vfx.blade_ignite")) {
                     trace.push_back("Particle.Rx:vfx.blade_ignite");
                     effectPending = true;
                 }
@@ -227,13 +261,13 @@ TEST(WorldSignalTest, SameFramePoseToEffectToPresentationSignalChain)
     world->AddSubSystem(
         Name("Animation"),
         new ChainSubSystem(
-            WorldSubSystemPhase::Pose,
+            {Name("Pose"), {}, {}, 0},
             [&](World &w) {
                 trace.push_back("Animation.Tick");
                 WorldSignal primary;
-                primary.actor        = actorId;
-                primary.sourceSystem = Name("Animation");
-                primary.tag          = Name("vfx.blade_ignite");
+                primary.actor  = actorId;
+                primary.source = Name("Animation");
+                primary.name   = Name("vfx.blade_ignite");
                 w.DispatchSignal(primary);
             },
             nullptr));

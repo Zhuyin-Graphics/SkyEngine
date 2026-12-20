@@ -293,7 +293,7 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     WorldPtr       world  = World::CreateWorld();
     auto           system = host.CreateSystem();
     auto          *audio  = system.get();
-    EXPECT_EQ(audio->GetTickPhase(), WorldSubSystemPhase::Presentation);
+    EXPECT_EQ(audio->GetTickSchedule().group, Name("Presentation"));
     world->AddSubSystem(Name(AudioSystem::NAME.data()), system.release());
 
     // Verify AudioSystem::Play sets 3D position + bus and Tick reclaims stopped one-shots.
@@ -354,17 +354,18 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     // Unassigned (empty clip UUID) cue must be skipped without allocating a voice.
     WorldSignal emptySig;
     emptySig.actor = hero->GetUuid();
-    emptySig.tag   = Name("sfx.unassigned");
+    emptySig.name  = Name("sfx.unassigned");
     EXPECT_TRUE(world->DispatchSignal(emptySig));
     EXPECT_EQ(audio->GetActiveOneShotCount(), 0u);
 
     // Instant cue with cooldown: second immediate trigger is suppressed; after 0.25s it fires.
+    Transform stepTr;
+    stepTr.translation = Vector3{1.f, 0.f, 2.f};
     WorldSignal stepSig;
-    stepSig.actor                      = hero->GetUuid();
-    stepSig.sourceSystem               = Name("Animation");
-    stepSig.tag                        = Name("sfx.footstep");
-    stepSig.phase                      = WorldSignalPhase::Instant;
-    stepSig.worldTransform.translation = Vector3{1.f, 0.f, 2.f};
+    stepSig.actor  = hero->GetUuid();
+    stepSig.source = Name("Animation");
+    stepSig.name   = Name("sfx.footstep");
+    stepSig.Set(Name("transform"), stepTr);
     EXPECT_TRUE(world->DispatchSignal(stepSig));
     EXPECT_EQ(audio->GetActiveOneShotCount(), 1u);
     EXPECT_FLOAT_EQ(state.lastPosition.z, 2.f);
@@ -377,39 +378,43 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     EXPECT_EQ(audio->GetActiveOneShotCount(), 2u);
 
     // Child weapon listens to parent Hero's "weapon.swing" signal without Animation<->Audio coupling.
+    Transform swingTr;
+    swingTr.translation = Vector3{7.f, 2.f, 0.f};
     WorldSignal swingSig;
-    swingSig.actor                      = hero->GetUuid();
-    swingSig.sourceSystem               = Name("Animation");
-    swingSig.tag                        = Name("weapon.swing");
-    swingSig.phase                      = WorldSignalPhase::Instant;
-    swingSig.worldTransform.translation = Vector3{7.f, 2.f, 0.f};
+    swingSig.actor  = hero->GetUuid();
+    swingSig.source = Name("Animation");
+    swingSig.name   = Name("weapon.swing");
+    swingSig.Set(Name("transform"), swingTr);
     EXPECT_TRUE(world->DispatchSignal(swingSig));
     EXPECT_EQ(audio->GetActiveOneShotCount(), 3u);
     EXPECT_FLOAT_EQ(state.lastPosition.x, 7.f);
 
     // Sustained StateBegin -> StateTick (tracks position + intensity) -> StateEnd (stops & releases voice).
     const Uuid stateId = Uuid::Create();
+    Transform  fireTr;
+    fireTr.translation = Vector3{2.f, 1.f, 0.f};
     WorldSignal fireSig;
-    fireSig.actor                      = hero->GetUuid();
-    fireSig.sourceSystem               = Name("Particle");
-    fireSig.tag                        = Name("sfx.fire_loop");
-    fireSig.phase                      = WorldSignalPhase::StateBegin;
-    fireSig.stateInstanceId            = stateId;
-    fireSig.intensity                  = 0.5f;
-    fireSig.worldTransform.translation = Vector3{2.f, 1.f, 0.f};
+    fireSig.actor  = hero->GetUuid();
+    fireSig.source = Name("Particle");
+    fireSig.name   = Name("sfx.fire_loop");
+    fireSig.Set(Name("phase"), Name("StateBegin"))
+        .Set(Name("stateId"), stateId)
+        .Set(Name("intensity"), 0.5f)
+        .Set(Name("transform"), fireTr);
     EXPECT_TRUE(world->DispatchSignal(fireSig));
     EXPECT_EQ(audio->GetActiveStateVoiceCount(), 1u);
     EXPECT_FLOAT_EQ(state.lastVolume, 0.5f);
 
-    fireSig.phase                      = WorldSignalPhase::StateTick;
-    fireSig.intensity                  = 0.9f;
-    fireSig.worldTransform.translation = Vector3{9.f, 3.f, 1.f};
+    fireTr.translation = Vector3{9.f, 3.f, 1.f};
+    fireSig.Set(Name("phase"), Name("StateTick"))
+        .Set(Name("intensity"), 0.9f)
+        .Set(Name("transform"), fireTr);
     EXPECT_TRUE(world->DispatchSignal(fireSig));
     EXPECT_FLOAT_EQ(state.lastPosition.x, 9.f);
     EXPECT_FLOAT_EQ(state.lastVolume, 0.9f);
 
-    fireSig.phase     = WorldSignalPhase::StateEnd;
-    fireSig.endReason = WorldSignalEndReason::Interrupted;
+    fireSig.Set(Name("phase"), Name("StateEnd"))
+        .Set(Name("endReason"), Name("Interrupted"));
     EXPECT_TRUE(world->DispatchSignal(fireSig));
     EXPECT_EQ(audio->GetActiveStateVoiceCount(), 0u);
 

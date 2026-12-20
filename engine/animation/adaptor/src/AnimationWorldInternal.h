@@ -211,9 +211,9 @@ namespace sky::animation {
         AnimationWorldSystemImpl(std::shared_ptr<HostSharedState> inShared, const AnimationWorldConfig &inConfig);
         ~AnimationWorldSystemImpl() override;
 
-        WorldSubSystemPhase GetTickPhase() const noexcept override
+        WorldSubSystemSchedule GetTickSchedule() const override
         {
-            return WorldSubSystemPhase::Pose;
+            return {Name("Pose"), {Name("Simulation")}, {}, 0};
         }
         void OnAttachToWorld(World &inWorld) override;
         void OnDetachFromWorld(World &inWorld) override;

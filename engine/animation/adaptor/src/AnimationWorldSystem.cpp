@@ -26,28 +26,28 @@ namespace sky::animation {
             inst.state           = inst.bound ? AnimationSourceState::Ready : AnimationSourceState::Error;
         }
 
-        WorldSignalPhase ToWorldSignalPhase(AnimEventPhase phase) noexcept
+        Name ToSignalPhaseName(AnimEventPhase phase) noexcept
         {
             switch (phase) {
-            case AnimEventPhase::Instant:    return WorldSignalPhase::Instant;
-            case AnimEventPhase::StateBegin: return WorldSignalPhase::StateBegin;
-            case AnimEventPhase::StateTick:  return WorldSignalPhase::StateTick;
-            case AnimEventPhase::StateEnd:   return WorldSignalPhase::StateEnd;
+            case AnimEventPhase::Instant:    return Name("Instant");
+            case AnimEventPhase::StateBegin: return Name("StateBegin");
+            case AnimEventPhase::StateTick:  return Name("StateTick");
+            case AnimEventPhase::StateEnd:   return Name("StateEnd");
             case AnimEventPhase::END:        break;
             }
-            return WorldSignalPhase::Instant;
+            return Name("Instant");
         }
 
-        WorldSignalEndReason ToWorldSignalEndReason(AnimEventEndReason reason) noexcept
+        Name ToSignalEndReasonName(AnimEventEndReason reason) noexcept
         {
             switch (reason) {
-            case AnimEventEndReason::Completed:   return WorldSignalEndReason::Completed;
-            case AnimEventEndReason::Interrupted: return WorldSignalEndReason::Interrupted;
-            case AnimEventEndReason::Reset:       return WorldSignalEndReason::Reset;
-            case AnimEventEndReason::Detached:    return WorldSignalEndReason::Detached;
+            case AnimEventEndReason::Completed:   return Name("Completed");
+            case AnimEventEndReason::Interrupted: return Name("Interrupted");
+            case AnimEventEndReason::Reset:       return Name("Reset");
+            case AnimEventEndReason::Detached:    return Name("Detached");
             case AnimEventEndReason::END:         break;
             }
-            return WorldSignalEndReason::Completed;
+            return Name("Completed");
         }
 
         Uuid ResolveAttachmentTargetActorId(const Actor &actor, const SocketAttachmentComponent &att) noexcept
@@ -269,14 +269,15 @@ namespace sky::animation {
 
     void AnimationWorldSystemImpl::OnWorldSignal(const WorldSignal &signal)
     {
-        if (world == nullptr || !signal.actor || signal.tag.GetStr().empty()) {
+        if (world == nullptr || !signal.actor || signal.name.Empty()) {
             return;
         }
-        if (signal.phase != WorldSignalPhase::Instant && signal.phase != WorldSignalPhase::StateBegin) {
+        const Name phase = signal.Get<Name>(Name("phase"));
+        if (!phase.Empty() && phase != Name("Instant") && phase != Name("StateBegin")) {
             return;
         }
 
-        const std::string_view tagStr = signal.tag.GetStr();
+        const std::string_view tagStr = signal.name.GetStr();
         for (const auto &actorPtr : world->GetActors()) {
             Actor *actor = actorPtr.get();
             if (actor == nullptr) {
@@ -363,18 +364,27 @@ namespace sky::animation {
                 inst.recentEvents.erase(inst.recentEvents.begin(),
                                         inst.recentEvents.begin() + static_cast<ptrdiff_t>(inst.recentEvents.size() - kMaxRecentEvents));
             }
-            if (world != nullptr && !ev.name.GetStr().empty()) {
+            if (world != nullptr && !ev.name.Empty()) {
                 WorldSignal sig;
-                sig.actor           = inst.actorId;
-                sig.sourceSystem    = Name(ANIMATION_WORLD_SYSTEM);
-                sig.tag             = ev.name;
-                sig.phase           = ToWorldSignalPhase(ev.phase);
-                sig.endReason       = ToWorldSignalEndReason(ev.endReason);
-                sig.stateInstanceId = ev.stateInstanceId;
-                sig.worldTransform  = ev.worldTransform;
-                sig.intensity       = ev.weight;
-                sig.normalizedTime  = ev.normalizedTime;
-                sig.payloadJson     = ev.payloadJson;
+                sig.actor  = inst.actorId;
+                sig.source = Name(ANIMATION_WORLD_SYSTEM);
+                sig.name   = ev.name;
+                sig.params.reserve(7u);
+                if (ev.phase != AnimEventPhase::Instant) {
+                    sig.Set(Name("phase"), ToSignalPhaseName(ev.phase));
+                    if (ev.stateInstanceId) {
+                        sig.Set(Name("stateId"), ev.stateInstanceId);
+                    }
+                    if (ev.phase == AnimEventPhase::StateEnd) {
+                        sig.Set(Name("endReason"), ToSignalEndReasonName(ev.endReason));
+                    }
+                    sig.Set(Name("normalizedTime"), ev.normalizedTime);
+                }
+                sig.Set(Name("transform"), ev.worldTransform);
+                sig.Set(Name("intensity"), ev.weight);
+                if (!ev.payloadJson.empty()) {
+                    sig.Set(Name("payload"), ev.payloadJson);
+                }
                 world->DispatchSignal(sig);
             }
         }

@@ -289,35 +289,45 @@ namespace sky {
 
     void AudioSystem::OnWorldSignal(const WorldSignal &signal)
     {
-        if (world == nullptr || engine == nullptr || stopped || signal.tag.GetStr().empty()) {
+        if (world == nullptr || engine == nullptr || stopped || signal.name.Empty()) {
             return;
         }
 
+        const Name  phase       = signal.Get<Name>(Name("phase"));
+        const bool  isStateBegin = (phase == Name("StateBegin"));
+        const bool  isStateTick  = (phase == Name("StateTick"));
+        const bool  isStateEnd   = (phase == Name("StateEnd"));
+        const bool  isInstant    = phase.Empty() || phase == Name("Instant");
+        const Uuid  stateId      = signal.Get<Uuid>(Name("stateId"));
+        const auto *sigTransform = signal.Find<Transform>(Name("transform"));
+        const Vector3 sigVel     = signal.Get<Vector3>(Name("velocity"), VEC3_ZERO);
+        const float   sigInt     = signal.Get<float>(Name("intensity"), 1.f);
+
         // Update or terminate already-tracked state voices regardless of simulation flag so StateEnd always cleans up.
-        if (signal.phase == WorldSignalPhase::StateTick) {
-            if (!signal.stateInstanceId) {
+        if (isStateTick) {
+            if (!stateId) {
                 return;
             }
             for (auto &voice : stateVoices) {
-                if (voice.stateInstanceId != signal.stateInstanceId || !voice.source) {
+                if (voice.stateInstanceId != stateId || !voice.source) {
                     continue;
                 }
-                if (voice.followStateTransform) {
-                    voice.source->SetPosition(signal.worldTransform.translation);
-                    voice.source->SetVelocity(signal.velocity);
+                if (voice.followStateTransform && sigTransform != nullptr) {
+                    voice.source->SetPosition(sigTransform->translation);
+                    voice.source->SetVelocity(sigVel);
                 }
-                if (voice.scaleVolumeByIntensity && std::isfinite(signal.intensity)) {
-                    voice.source->SetVolume(std::max(0.f, voice.baseVolume * std::clamp(signal.intensity, 0.f, 2.f)));
+                if (voice.scaleVolumeByIntensity && std::isfinite(sigInt)) {
+                    voice.source->SetVolume(std::max(0.f, voice.baseVolume * std::clamp(sigInt, 0.f, 2.f)));
                 }
             }
             return;
         }
-        if (signal.phase == WorldSignalPhase::StateEnd) {
-            if (!signal.stateInstanceId) {
+        if (isStateEnd) {
+            if (!stateId) {
                 return;
             }
             std::erase_if(stateVoices, [&](TrackedStateVoice &voice) {
-                if (voice.stateInstanceId != signal.stateInstanceId) {
+                if (voice.stateInstanceId != stateId) {
                     return false;
                 }
                 if (voice.stopOnStateEnd && voice.source) {
@@ -331,12 +341,12 @@ namespace sky {
         if (!world->IsSimulating()) {
             return;
         }
-        if (signal.phase != WorldSignalPhase::Instant && signal.phase != WorldSignalPhase::StateBegin) {
+        if (!isInstant && !isStateBegin) {
             return;
         }
 
         ReclaimFinishedSources();
-        const std::string_view tagStr = signal.tag.GetStr();
+        const std::string_view tagStr = signal.name.GetStr();
 
         for (const auto &actorPtr : world->GetActors()) {
             Actor *actor = actorPtr.get();
@@ -403,11 +413,17 @@ namespace sky {
                 const float    volJit  = (cue.volumeVariance > 0.f) ? (SignedUnitHash(actor->GetUuid(), cueIdx, seq) * cue.volumeVariance) : 0.f;
                 const float    pitJit  = (cue.pitchVariance > 0.f) ? (SignedUnitHash(actor->GetUuid(), cueIdx + 17u, seq) * cue.pitchVariance) : 0.f;
                 const float    baseVol = std::max(0.f, cue.volume + volJit);
-                const float    effVol  = (cue.scaleVolumeByIntensity && std::isfinite(signal.intensity))
-                                             ? std::max(0.f, baseVol * std::clamp(signal.intensity, 0.f, 2.f))
+                const float    effVol  = (cue.scaleVolumeByIntensity && std::isfinite(sigInt))
+                                             ? std::max(0.f, baseVol * std::clamp(sigInt, 0.f, 2.f))
                                              : baseVol;
                 const float    effPit  = std::max(0.05f, cue.pitch + pitJit);
-                const bool     useLoop = (signal.phase == WorldSignalPhase::StateBegin) ? cue.loop : false;
+                const bool     useLoop = isStateBegin ? cue.loop : false;
+                Vector3        playPos = VEC3_ZERO;
+                if (sigTransform != nullptr) {
+                    playPos = sigTransform->translation;
+                } else if (const auto *tr = actor->GetComponent<TransformComponent>()) {
+                    playPos = tr->GetWorldTransform().translation;
+                }
 
                 source->SetClip(resolvedClip);
                 source->SetVolume(effVol);
@@ -416,17 +432,17 @@ namespace sky {
                 source->SetSpatialBlend(cue.spatialBlend);
                 source->SetAttenuation(cue.attenuation, cue.minDistance, cue.maxDistance);
                 source->SetDopplerFactor(cue.dopplerFactor);
-                source->SetPosition(signal.worldTransform.translation);
-                source->SetVelocity(signal.velocity);
+                source->SetPosition(playPos);
+                source->SetVelocity(sigVel);
                 if (!cue.bus.empty()) {
                     source->SetBus(engine->GetBus(cue.bus));
                 }
                 source->Play();
 
                 cueLastTriggerTime[key] = elapsedSeconds;
-                if (signal.phase == WorldSignalPhase::StateBegin && signal.stateInstanceId) {
+                if (isStateBegin && stateId) {
                     TrackedStateVoice tracked;
-                    tracked.stateInstanceId        = signal.stateInstanceId;
+                    tracked.stateInstanceId        = stateId;
                     tracked.cueKey                 = key;
                     tracked.clip                   = CounterPtr<AudioClip>(resolvedClip);
                     tracked.source                 = std::unique_ptr<AudioSource>(source);

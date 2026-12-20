@@ -613,15 +613,17 @@ TEST_F(AnimationWorldTest, DispatchesSpatialWorldSignalsAndFlushesNotifyStatesOn
     bool sawSwingBegin = false;
     Uuid swingId;
     for (const auto &sig : collector.signals) {
-        if (sig.tag == Name("sfx.footstep") && sig.phase == WorldSignalPhase::Instant) {
+        const Name      phase = sig.Get<Name>(Name("phase"));
+        const Transform tr    = sig.Get<Transform>(Name("transform"));
+        if (sig.name == Name("sfx.footstep") && (phase.Empty() || phase == Name("Instant"))) {
             sawStep = true;
-            EXPECT_NEAR(sig.worldTransform.translation.y, 2.5f, 1e-3f);
-            EXPECT_GT(sig.worldTransform.translation.x, 10.f);
+            EXPECT_NEAR(tr.translation.y, 2.5f, 1e-3f);
+            EXPECT_GT(tr.translation.x, 10.f);
         }
-        if (sig.tag == Name("sfx.swing_loop") && sig.phase == WorldSignalPhase::StateBegin) {
+        if (sig.name == Name("sfx.swing_loop") && phase == Name("StateBegin")) {
             sawSwingBegin = true;
-            swingId       = sig.stateInstanceId;
-            EXPECT_NEAR(sig.worldTransform.translation.y, 2.5f, 1e-3f);
+            swingId       = sig.Get<Uuid>(Name("stateId"));
+            EXPECT_NEAR(tr.translation.y, 2.5f, 1e-3f);
         }
     }
     EXPECT_TRUE(sawStep);
@@ -632,19 +634,19 @@ TEST_F(AnimationWorldTest, DispatchesSpatialWorldSignalsAndFlushesNotifyStatesOn
     collector.signals.clear();
     world->Tick(0.4f);
     ASSERT_EQ(collector.signals.size(), 1u);
-    EXPECT_EQ(collector.signals[0].phase, WorldSignalPhase::StateTick);
-    EXPECT_EQ(collector.signals[0].stateInstanceId, swingId);
-    EXPECT_GT(collector.signals[0].worldTransform.translation.x, 11.f);
+    EXPECT_EQ(collector.signals[0].Get<Name>(Name("phase")), Name("StateTick"));
+    EXPECT_EQ(collector.signals[0].Get<Uuid>(Name("stateId")), swingId);
+    EXPECT_GT(collector.signals[0].Get<Transform>(Name("transform")).translation.x, 11.f);
 
     // Detach actor mid-window -> guaranteed balanced StateEnd(Detached).
     collector.signals.clear();
     auto detached = world->DetachFromWorld(hero);
     ASSERT_NE(detached, nullptr);
     ASSERT_EQ(collector.signals.size(), 1u);
-    EXPECT_EQ(collector.signals[0].tag, Name("sfx.swing_loop"));
-    EXPECT_EQ(collector.signals[0].phase, WorldSignalPhase::StateEnd);
-    EXPECT_EQ(collector.signals[0].endReason, WorldSignalEndReason::Detached);
-    EXPECT_EQ(collector.signals[0].stateInstanceId, swingId);
+    EXPECT_EQ(collector.signals[0].name, Name("sfx.swing_loop"));
+    EXPECT_EQ(collector.signals[0].Get<Name>(Name("phase")), Name("StateEnd"));
+    EXPECT_EQ(collector.signals[0].Get<Name>(Name("endReason")), Name("Detached"));
+    EXPECT_EQ(collector.signals[0].Get<Uuid>(Name("stateId")), swingId);
 }
 
 TEST_F(AnimationWorldTest, SignalDrivenWeaponSwitchSmoothBlendDetachAndHideAndWarn)
