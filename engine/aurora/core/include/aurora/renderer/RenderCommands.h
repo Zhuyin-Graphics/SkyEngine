@@ -24,6 +24,16 @@ namespace sky::aurora {
         float           innerConeAngle = 0, outerConeAngle = 0.785398f;
         bool            castShadow = false;
         RenderLightUnit unit       = RenderLightUnit::LEGACY_RELATIVE;
+        // Directional CSM parameters (UE-aligned defaults; clamped safely at projection time).
+        float           shadowDistance           = 600.f;
+        uint32_t        shadowCascadeCount       = 4;
+        uint32_t        shadowResolution         = 2048;
+        float           shadowSplitLambda        = 0.75f;
+        float           shadowTransitionFraction = 0.10f;
+        float           shadowFadeFraction       = 0.15f;
+        float           shadowDepthBias          = 0.5f;
+        float           shadowSlopeBias          = 1.5f;
+        float           shadowNormalBias         = 1.5f;
 
         bool operator==(const RenderLightDesc &) const = default;
     };

@@ -11,6 +11,7 @@
 #include <aurora/adaptor/components/SpotLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
+#include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <cmath>
 #include <framework/interface/Interface.h>
@@ -958,6 +959,15 @@ namespace sky::aurora {
                         light.unit                     = data.unit;
                         light.kind                     = RenderLightKind::DIRECTIONAL;
                         light.castShadow               = data.castShadow;
+                        light.shadowDistance           = data.shadowDistance;
+                        light.shadowCascadeCount       = data.shadowCascadeCount;
+                        light.shadowResolution         = data.shadowResolution;
+                        light.shadowSplitLambda        = data.shadowSplitLambda;
+                        light.shadowTransitionFraction = data.shadowTransitionFraction;
+                        light.shadowFadeFraction       = data.shadowFadeFraction;
+                        light.shadowDepthBias          = data.shadowDepthBias;
+                        light.shadowSlopeBias          = data.shadowSlopeBias;
+                        light.shadowNormalBias         = data.shadowNormalBias;
                     } else if (type == TypeInfo<SpotLightComponent>::RegisteredId()) {
                         const auto &data     = static_cast<const SpotLightComponent &>(*component).GetData();
                         light.color          = data.color;
@@ -1044,6 +1054,8 @@ namespace sky::aurora {
                         issues.push_back(*exposureIssue);
                     } else if (const auto giIssue = ValidateSceneGi(data.gi)) {
                         issues.push_back(*giIssue);
+                    } else if (const auto postIssue = ValidateScenePostProcessSettings(data.postProcess)) {
+                        issues.push_back(*postIssue);
                     } else if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
                         issues.push_back({.code    = RendererErrorCode::INVALID_ARGUMENT,
                                           .message = "Environment intensity must be finite and between 0 and 64"});
@@ -1086,6 +1098,9 @@ namespace sky::aurora {
                         }
                     }
                     packet.extensions.push_back(SceneViewInput(Name("aurora.scene"), output, viewSettings, images));
+                    if (data.hdr && data.postProcess.AnyEnabled()) {
+                        packet.extensions.push_back(ScenePostProcessInput(Name("aurora.scene"), output, data.postProcess));
+                    }
                 }
             }
             ReplaceEnvironmentResources(std::move(nextEnvResources));

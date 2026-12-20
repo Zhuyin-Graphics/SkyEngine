@@ -32,6 +32,7 @@ namespace sky::aurora {
         uint16_t                 vertexMask       = 0;
         BlendState               blend;
         RasterDepthState         depth;
+        CullingModeFlags         cullMode = CullModeFlagBits::NONE;
         RenderMaterialParameters parameters;
     };
     struct PreparedMaterialTechniques {

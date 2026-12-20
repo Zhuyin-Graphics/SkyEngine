@@ -57,6 +57,96 @@ namespace sky::aurora {
         {
             return data.castShadow;
         }
+
+        void SetShadowDistance(float value)
+        {
+            data.shadowDistance = value;
+            OnDataChanged("shadowDistance");
+        }
+        float GetShadowDistance() const
+        {
+            return data.shadowDistance;
+        }
+
+        void SetShadowCascadeCount(uint32_t value)
+        {
+            data.shadowCascadeCount = value;
+            OnDataChanged("shadowCascadeCount");
+        }
+        uint32_t GetShadowCascadeCount() const
+        {
+            return data.shadowCascadeCount;
+        }
+
+        void SetShadowResolution(uint32_t value)
+        {
+            data.shadowResolution = value;
+            OnDataChanged("shadowResolution");
+        }
+        uint32_t GetShadowResolution() const
+        {
+            return data.shadowResolution;
+        }
+
+        void SetShadowSplitLambda(float value)
+        {
+            data.shadowSplitLambda = value;
+            OnDataChanged("shadowSplitLambda");
+        }
+        float GetShadowSplitLambda() const
+        {
+            return data.shadowSplitLambda;
+        }
+
+        void SetShadowTransitionFraction(float value)
+        {
+            data.shadowTransitionFraction = value;
+            OnDataChanged("shadowTransitionFraction");
+        }
+        float GetShadowTransitionFraction() const
+        {
+            return data.shadowTransitionFraction;
+        }
+
+        void SetShadowFadeFraction(float value)
+        {
+            data.shadowFadeFraction = value;
+            OnDataChanged("shadowFadeFraction");
+        }
+        float GetShadowFadeFraction() const
+        {
+            return data.shadowFadeFraction;
+        }
+
+        void SetShadowDepthBias(float value)
+        {
+            data.shadowDepthBias = value;
+            OnDataChanged("shadowDepthBias");
+        }
+        float GetShadowDepthBias() const
+        {
+            return data.shadowDepthBias;
+        }
+
+        void SetShadowSlopeBias(float value)
+        {
+            data.shadowSlopeBias = value;
+            OnDataChanged("shadowSlopeBias");
+        }
+        float GetShadowSlopeBias() const
+        {
+            return data.shadowSlopeBias;
+        }
+
+        void SetShadowNormalBias(float value)
+        {
+            data.shadowNormalBias = value;
+            OnDataChanged("shadowNormalBias");
+        }
+        float GetShadowNormalBias() const
+        {
+            return data.shadowNormalBias;
+        }
     };
 
 } // namespace sky::aurora
