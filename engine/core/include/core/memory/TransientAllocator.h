@@ -5,83 +5,68 @@
 #pragma once
 
 #include <core/memory/LinearStorage.h>
+#include <core/platform/Platform.h>
+
+#include <cstdlib>
 #include <limits>
-#include <type_traits>
-#include <vector>
 #include <list>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace sky {
 
-    // ──────────────────────────────────────────────────────────
-    // TransientAllocator
-    //   A frame-scoped bump allocator backed by LinearStorage.
-    //   Call Reset() once per frame to rewind (no per-object free).
-    //   Supports expansion: if the current block is full, a new
-    //   block of the same size is allocated transparently.
-    // ──────────────────────────────────────────────────────────
+    // Frame-scoped bump allocator backed by LinearStorage; bulk-reclaimed via Reset/Rewind.
     class TransientAllocator {
     public:
         explicit TransientAllocator(size_t blockSize = 64 * 1024)
             : storage(blockSize) {}
 
-        explicit TransientAllocator(LinearStorage &external)
-            : storage(1)
+        explicit TransientAllocator(LinearStorage &external) noexcept
+            : storage()
             , externalStorage(&external) {}
 
         ~TransientAllocator() = default;
 
-        TransientAllocator(const TransientAllocator &) = delete;
+        TransientAllocator(const TransientAllocator &)            = delete;
         TransientAllocator &operator=(const TransientAllocator &) = delete;
 
-        void *Allocate(size_t size, size_t alignment = alignof(std::max_align_t))
+        void *Allocate(size_t size, size_t alignment = alignof(std::max_align_t)) noexcept
         {
             return GetStorage().Allocate(size, alignment);
         }
 
-        // Deallocate is intentionally a no-op.
-        // Memory is reclaimed in bulk via Reset().
         void Deallocate(void * /*ptr*/, size_t /*size*/) noexcept {}
 
-        void Reset() { GetStorage().Reset(); }
-        void Shrink() { GetStorage().Shrink(); }
+        void Reset() noexcept { GetStorage().Reset(); }
+        void Shrink() noexcept { GetStorage().Shrink(); }
 
-        size_t GetCurrentUsedSize() const { return GetStorage().GetCurrentUsedSize(); }
+        size_t GetCurrentUsedSize() const noexcept { return GetStorage().GetCurrentUsedSize(); }
 
-        // ---- checkpoint / rewind ----
         using Mark = LinearStorage::Mark;
 
-        Mark GetMark() const { return GetStorage().GetMark(); }
-        void Rewind(const Mark &mark) { GetStorage().Rewind(mark); }
+        Mark GetMark() const noexcept { return GetStorage().GetMark(); }
+        void Rewind(const Mark &mark) noexcept { GetStorage().Rewind(mark); }
 
-        LinearStorage &GetStorage() { return externalStorage ? *externalStorage : storage; }
-        const LinearStorage &GetStorage() const { return externalStorage ? *externalStorage : storage; }
+        LinearStorage       &GetStorage() noexcept { return externalStorage != nullptr ? *externalStorage : storage; }
+        const LinearStorage &GetStorage() const noexcept { return externalStorage != nullptr ? *externalStorage : storage; }
 
     private:
         LinearStorage  storage;
         LinearStorage *externalStorage = nullptr;
     };
 
-    // ──────────────────────────────────────────────────────────
-    // TransientStdAllocator<T>
-    //   A C++17 conforming allocator that delegates to a
-    //   TransientAllocator. Usable with std::vector, std::string,
-    //   std::unordered_map, etc.
-    //
-    //   IMPORTANT: The underlying TransientAllocator must outlive
-    //   all containers using this allocator. Calling Reset() on the
-    //   TransientAllocator invalidates ALL memory only do this
-    //   after all containers are destroyed or no longer accessed.
-    // ──────────────────────────────────────────────────────────
+    // No-throw STL allocator adapter delegating to TransientAllocator.
+    // The TransientAllocator must outlive all containers and not be Reset while they are active.
     template <typename T>
     class TransientStdAllocator {
     public:
-        using value_type = T;
-        using size_type = std::size_t;
-        using difference_type = std::ptrdiff_t;
+        using value_type                             = T;
+        using size_type                              = std::size_t;
+        using difference_type                        = std::ptrdiff_t;
         using propagate_on_container_move_assignment = std::true_type;
-        using is_always_equal = std::false_type;
+        using is_always_equal                        = std::false_type;
 
         explicit TransientStdAllocator(TransientAllocator &alloc) noexcept
             : allocator(&alloc) {}
@@ -90,14 +75,16 @@ namespace sky {
         TransientStdAllocator(const TransientStdAllocator<U> &other) noexcept // NOLINT
             : allocator(other.GetAllocator()) {}
 
-        T *allocate(size_type n)
+        T *allocate(size_type n) noexcept
         {
             if (n > std::numeric_limits<size_type>::max() / sizeof(T)) {
-                throw std::bad_alloc();
+                SKY_UNEXPECTED;
+                std::abort();
             }
             auto *ptr = static_cast<T *>(allocator->Allocate(n * sizeof(T), alignof(T)));
-            if (!ptr) {
-                throw std::bad_alloc();
+            if (ptr == nullptr) {
+                SKY_UNEXPECTED;
+                std::abort();
             }
             return ptr;
         }
@@ -125,9 +112,6 @@ namespace sky {
         return !(a == b);
     }
 
-    // ──────────────────────────────────────────────────────────
-    // Convenience type aliases for transient containers
-    // ──────────────────────────────────────────────────────────
     template <typename T>
     using TransientVector = std::vector<T, TransientStdAllocator<T>>;
 
@@ -137,14 +121,8 @@ namespace sky {
     using TransientString = std::basic_string<char, std::char_traits<char>, TransientStdAllocator<char>>;
 
     template <typename K, typename V, typename Hash = std::hash<K>, typename KeyEq = std::equal_to<K>>
-    using TransientHashMap = std::unordered_map<K, V, Hash, KeyEq,
-        TransientStdAllocator<std::pair<const K, V>>>;
+    using TransientHashMap = std::unordered_map<K, V, Hash, KeyEq, TransientStdAllocator<std::pair<const K, V>>>;
 
-    // ──────────────────────────────────────────────────────────
-    // Factory helpers shorter than brace-init with explicit allocator
-    //   auto vec = MakeTransientVector<int>(alloc);
-    //   auto str = MakeTransientString(alloc);
-    // ──────────────────────────────────────────────────────────
     template <typename T>
     TransientVector<T> MakeTransientVector(TransientAllocator &alloc)
     {
@@ -166,9 +144,7 @@ namespace sky {
     TransientHashMap<K, V, Hash, KeyEq> MakeTransientHashMap(TransientAllocator &alloc)
     {
         return TransientHashMap<K, V, Hash, KeyEq>{
-            0, Hash{}, KeyEq{},
-            TransientStdAllocator<std::pair<const K, V>>{alloc}};
+            0, Hash{}, KeyEq{}, TransientStdAllocator<std::pair<const K, V>>{alloc}};
     }
 
 } // namespace sky
-
