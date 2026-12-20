@@ -31,9 +31,9 @@ namespace sky::particle {
 
         static constexpr std::string_view NAME = "Particle";
 
-        WorldSubSystemPhase GetTickPhase() const noexcept override
+        WorldSubSystemSchedule GetTickSchedule() const override
         {
-            return WorldSubSystemPhase::Effect;
+            return {Name("Effect"), {Name("Pose")}, {}, 0};
         }
 
         void OnAttachToWorld(World &world) override;
@@ -143,8 +143,8 @@ namespace sky::particle {
         void                                 SimulateInstance(Instance &instance, std::span<const ParticleViewInfo> views, float time,
                                                               uint32_t &remainingCpu, uint32_t &remainingGpu);
         void                                 EmitEmitterSignals(const Instance &instance, EmitterSlot &emitter);
-        void                                 FlushInstanceActiveSignals(Instance &instance, WorldSignalEndReason reason);
-        void                                 FlushAllActiveSignals(WorldSignalEndReason reason);
+        void                                 FlushInstanceActiveSignals(Instance &instance, Name endReason);
+        void                                 FlushAllActiveSignals(Name endReason);
         void                                 Simulate(std::span<const ParticleViewInfo> views, float time);
         std::shared_ptr<ParticleRenderFrame> BuildFrame(const World &world, uint64_t frameRevision) const;
         void                                 Publish(World &world);

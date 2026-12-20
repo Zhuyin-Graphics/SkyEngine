@@ -24,19 +24,16 @@ namespace sky {
     class WorldStreaming;
     using WorldPtr = CounterPtr<World>;
 
-    enum class WorldSubSystemPhase : uint8_t {
-        Input = 0,
-        Simulation,
-        Pose,
-        Effect,
-        Presentation,
-        END
+    // Domain-neutral declarative tick scheduling constraints resolved topologically per World.
+    struct WorldSubSystemSchedule {
+        // Optional logical group name that other subsystems may reference in runAfter/runBefore.
+        Name              group;
+        // Soft ordering constraints matching either a subsystem's registered Name or its group Name.
+        std::vector<Name> runAfter;
+        std::vector<Name> runBefore;
+        // Deterministic tiebreaker among unconstrained peers (lower runs first).
+        int32_t           order = 0;
     };
-
-    constexpr bool IsValidWorldSubSystemPhase(uint32_t raw) noexcept
-    {
-        return raw < static_cast<uint32_t>(WorldSubSystemPhase::END);
-    }
 
     class IWorldEvent {
     public:
@@ -73,13 +70,9 @@ namespace sky {
         {
         }
 
-        virtual WorldSubSystemPhase GetTickPhase() const noexcept
+        virtual WorldSubSystemSchedule GetTickSchedule() const
         {
-            return WorldSubSystemPhase::Simulation;
-        }
-        virtual int32_t GetTickOrder() const noexcept
-        {
-            return 0;
+            return {};
         }
 
         // Publishes committed inputs before actors; peers in this phase have no ordering guarantee.

@@ -146,7 +146,7 @@ namespace sky::particle {
     ParticleSystem::~ParticleSystem()
     {
         signalBinder.Reset();
-        FlushAllActiveSignals(WorldSignalEndReason::Detached);
+        FlushAllActiveSignals(Name("Detached"));
     }
 
     void ParticleSystem::OnAttachToWorld(World &inWorld)
@@ -167,7 +167,7 @@ namespace sky::particle {
 
     void ParticleSystem::OnDetachFromWorld(World &inWorld)
     {
-        FlushAllActiveSignals(WorldSignalEndReason::Detached);
+        FlushAllActiveSignals(Name("Detached"));
         signalBinder.Reset();
         ParticleRuntimeTelemetryRegistry::Get()->UnregisterWorld(inWorld.GetRuntimeId());
         if (sinkAttached) {
@@ -191,7 +191,7 @@ namespace sky::particle {
 
     void ParticleSystem::OnWorldReset(World &)
     {
-        FlushAllActiveSignals(WorldSignalEndReason::Reset);
+        FlushAllActiveSignals(Name("Reset"));
         if (sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
                 sink->RemoveWorld(publishedWorld);
@@ -209,7 +209,7 @@ namespace sky::particle {
     void ParticleSystem::StopSimulation()
     {
         running = false;
-        FlushAllActiveSignals(WorldSignalEndReason::Reset);
+        FlushAllActiveSignals(Name("Reset"));
         if (world && sinkAttached) {
             if (auto *sink = Interface<IParticleRenderSink>::Get()->GetApi())
                 sink->RemoveWorld(publishedWorld);
@@ -283,7 +283,7 @@ namespace sky::particle {
         Publish(*world);
     }
 
-    void ParticleSystem::FlushInstanceActiveSignals(Instance &instance, WorldSignalEndReason reason)
+    void ParticleSystem::FlushInstanceActiveSignals(Instance &instance, Name endReason)
     {
         if (world == nullptr)
             return;
@@ -295,30 +295,35 @@ namespace sky::particle {
                 if (!emitter.activeSignalStateIds[i])
                     continue;
                 const auto &rule = emitter.program->signals[i];
+                Transform   xform;
+                xform.translation = TransformPosition(instance.transform, {});
                 WorldSignal sig;
-                sig.actor                      = instance.actorUuid;
-                sig.sourceSystem               = Name(NAME.data());
-                sig.tag                        = rule.tag;
-                sig.phase                      = WorldSignalPhase::StateEnd;
-                sig.endReason                  = reason;
-                sig.stateInstanceId            = emitter.activeSignalStateIds[i];
-                sig.worldTransform.translation = TransformPosition(instance.transform, {});
-                sig.intensity                  = 0.f;
-                sig.payloadJson                = rule.payloadJson;
+                sig.actor  = instance.actorUuid;
+                sig.source = Name(NAME.data());
+                sig.name   = rule.tag;
+                sig.params.reserve(6u);
+                sig.Set(Name("phase"), Name("StateEnd"));
+                sig.Set(Name("endReason"), endReason);
+                sig.Set(Name("stateId"), emitter.activeSignalStateIds[i]);
+                sig.Set(Name("transform"), xform);
+                sig.Set(Name("intensity"), 0.f);
+                if (!rule.payloadJson.empty()) {
+                    sig.Set(Name("payload"), rule.payloadJson);
+                }
                 emitter.activeSignalStateIds[i] = {};
                 world->DispatchSignal(sig);
             }
         }
     }
 
-    void ParticleSystem::FlushAllActiveSignals(WorldSignalEndReason reason)
+    void ParticleSystem::FlushAllActiveSignals(Name endReason)
     {
         for (auto &[key, inst] : instances)
-            FlushInstanceActiveSignals(inst, reason);
+            FlushInstanceActiveSignals(inst, endReason);
         const bool prevLoop = inCueSimLoop;
         inCueSimLoop        = true;
         for (size_t i = 0; i < cueInstances.size(); ++i)
-            FlushInstanceActiveSignals(cueInstances[i].instance, reason);
+            FlushInstanceActiveSignals(cueInstances[i].instance, endReason);
         inCueSimLoop = prevLoop;
     }
 
@@ -333,25 +338,30 @@ namespace sky::particle {
         if (emitter.signalLastTriggerTime.size() != rules.size())
             emitter.signalLastTriggerTime.assign(rules.size(), -1e9);
 
-        const auto     currLife     = emitter.state.lifecycleState;
-        const uint32_t currLoop     = emitter.state.loopIndex;
-        const bool     isActiveNow  = (currLife == ParticleEmitterLifecycleState::ACTIVE || currLife == ParticleEmitterLifecycleState::COMPLETING);
-        const bool     wasActive    = emitter.hasPrevLifecycle &&
-                                      (emitter.prevLifecycle == ParticleEmitterLifecycleState::ACTIVE ||
-                                       emitter.prevLifecycle == ParticleEmitterLifecycleState::COMPLETING);
-        const Vector3  emitterPos   = TransformPosition(instance.transform, {});
-        const Vector3  emitterVel   = {emitter.lastStep.header.emitterVelocityDt.x, emitter.lastStep.header.emitterVelocityDt.y,
-                                       emitter.lastStep.header.emitterVelocityDt.z};
+        const auto     currLife    = emitter.state.lifecycleState;
+        const uint32_t currLoop    = emitter.state.loopIndex;
+        const bool     isActiveNow = (currLife == ParticleEmitterLifecycleState::ACTIVE || currLife == ParticleEmitterLifecycleState::COMPLETING);
+        const bool     wasActive   = emitter.hasPrevLifecycle &&
+                                     (emitter.prevLifecycle == ParticleEmitterLifecycleState::ACTIVE ||
+                                      emitter.prevLifecycle == ParticleEmitterLifecycleState::COMPLETING);
+        const Vector3 emitterPos = TransformPosition(instance.transform, {});
+        const Vector3 emitterVel = {emitter.lastStep.header.emitterVelocityDt.x, emitter.lastStep.header.emitterVelocityDt.y,
+                                    emitter.lastStep.header.emitterVelocityDt.z};
 
         const auto makeBase = [&](const CompiledSignalRule &rule) {
+            Transform xform;
+            xform.translation = emitterPos;
             WorldSignal sig;
-            sig.actor                      = instance.actorUuid;
-            sig.sourceSystem               = Name(NAME.data());
-            sig.tag                        = rule.tag;
-            sig.worldTransform.translation = emitterPos;
-            sig.velocity                   = emitterVel;
-            sig.intensity                  = rule.intensityScale;
-            sig.payloadJson                = rule.payloadJson;
+            sig.actor  = instance.actorUuid;
+            sig.source = Name(NAME.data());
+            sig.name   = rule.tag;
+            sig.params.reserve(7u);
+            sig.Set(Name("transform"), xform);
+            sig.Set(Name("velocity"), emitterVel);
+            sig.Set(Name("intensity"), rule.intensityScale);
+            if (!rule.payloadJson.empty()) {
+                sig.Set(Name("payload"), rule.payloadJson);
+            }
             return sig;
         };
 
@@ -365,7 +375,6 @@ namespace sky::particle {
             case ParticleSignalTrigger::ON_EMITTER_START:
                 if (isActiveNow && !wasActive && cooldownReady(rIdx, rule.minIntervalSeconds)) {
                     WorldSignal sig = makeBase(rule);
-                    sig.phase       = WorldSignalPhase::Instant;
                     emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
                     world->DispatchSignal(sig);
                 }
@@ -374,7 +383,6 @@ namespace sky::particle {
             case ParticleSignalTrigger::ON_EMITTER_LOOP:
                 if (emitter.hasPrevLifecycle && currLoop > emitter.prevLoopIndex && cooldownReady(rIdx, rule.minIntervalSeconds)) {
                     WorldSignal sig = makeBase(rule);
-                    sig.phase       = WorldSignalPhase::Instant;
                     emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
                     world->DispatchSignal(sig);
                 }
@@ -383,7 +391,6 @@ namespace sky::particle {
             case ParticleSignalTrigger::ON_EMITTER_COMPLETE:
                 if (currLife == ParticleEmitterLifecycleState::COMPLETE && emitter.prevLifecycle != ParticleEmitterLifecycleState::COMPLETE) {
                     WorldSignal sig = makeBase(rule);
-                    sig.phase       = WorldSignalPhase::Instant;
                     emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
                     world->DispatchSignal(sig);
                 }
@@ -396,23 +403,22 @@ namespace sky::particle {
                 }
                 if (isActiveNow) {
                     WorldSignal sig = makeBase(rule);
-                    sig.intensity   = normIntensity * rule.intensityScale;
-                    sig.normalizedTime = emitter.lastStep.header.timing.x;
+                    sig.Set(Name("intensity"), normIntensity * rule.intensityScale);
+                    sig.Set(Name("normalizedTime"), emitter.lastStep.header.timing.x);
                     if (!emitter.activeSignalStateIds[rIdx]) {
                         emitter.activeSignalStateIds[rIdx] = Uuid::Create();
-                        sig.phase                          = WorldSignalPhase::StateBegin;
-                        sig.stateInstanceId                = emitter.activeSignalStateIds[rIdx];
+                        sig.Set(Name("phase"), Name("StateBegin"));
                     } else {
-                        sig.phase           = WorldSignalPhase::StateTick;
-                        sig.stateInstanceId = emitter.activeSignalStateIds[rIdx];
+                        sig.Set(Name("phase"), Name("StateTick"));
                     }
+                    sig.Set(Name("stateId"), emitter.activeSignalStateIds[rIdx]);
                     world->DispatchSignal(sig);
                 } else if (emitter.activeSignalStateIds[rIdx]) {
-                    WorldSignal sig                 = makeBase(rule);
-                    sig.phase                       = WorldSignalPhase::StateEnd;
-                    sig.endReason                   = WorldSignalEndReason::Completed;
-                    sig.stateInstanceId             = emitter.activeSignalStateIds[rIdx];
-                    sig.intensity                   = 0.f;
+                    WorldSignal sig = makeBase(rule);
+                    sig.Set(Name("phase"), Name("StateEnd"));
+                    sig.Set(Name("endReason"), Name("Completed"));
+                    sig.Set(Name("stateId"), emitter.activeSignalStateIds[rIdx]);
+                    sig.Set(Name("intensity"), 0.f);
                     emitter.activeSignalStateIds[rIdx] = {};
                     world->DispatchSignal(sig);
                 }
@@ -422,11 +428,11 @@ namespace sky::particle {
             case ParticleSignalTrigger::ON_BURST:
                 if (emitter.lastStep.burstSpawnCount > 0u && cooldownReady(rIdx, rule.minIntervalSeconds)) {
                     WorldSignal sig = makeBase(rule);
-                    sig.phase       = WorldSignalPhase::Instant;
-                    sig.intensity   = std::clamp(static_cast<float>(emitter.lastStep.burstSpawnCount) /
-                                                     static_cast<float>(std::max(1u, rule.referenceCount)),
-                                                 0.f, 1.f) *
-                                      rule.intensityScale;
+                    sig.Set(Name("intensity"),
+                            std::clamp(static_cast<float>(emitter.lastStep.burstSpawnCount) /
+                                           static_cast<float>(std::max(1u, rule.referenceCount)),
+                                       0.f, 1.f) *
+                                rule.intensityScale);
                     emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
                     world->DispatchSignal(sig);
                 }
@@ -454,7 +460,7 @@ namespace sky::particle {
                     break;
 
                 emitter.signalLastTriggerTime[rIdx] = elapsedSeconds;
-                const uint32_t maxEmit = std::max(1u, rule.maxSignalsPerFrame);
+                const uint32_t maxEmit              = std::max(1u, rule.maxSignalsPerFrame);
                 if (rule.aggregation == ParticleSignalAggregation::CENTROID) {
                     Vector3 sumPos = VEC3_ZERO;
                     Vector3 sumVel = VEC3_ZERO;
@@ -463,14 +469,14 @@ namespace sky::particle {
                         sumVel = sumVel + Vector3{ev->velocityAge.x, ev->velocityAge.y, ev->velocityAge.z};
                     }
                     const float invN = 1.f / static_cast<float>(matched.size());
-                    WorldSignal sig  = makeBase(rule);
-                    sig.phase                      = WorldSignalPhase::Instant;
-                    sig.worldTransform.translation = sumPos * invN;
-                    sig.velocity                   = sumVel * invN;
-                    sig.intensity                  = std::clamp(static_cast<float>(matched.size()) /
-                                                                    static_cast<float>(std::max(1u, rule.referenceCount)),
-                                                                0.f, 1.f) *
-                                                     rule.intensityScale;
+                    Transform   cTr;
+                    cTr.translation = sumPos * invN;
+                    WorldSignal sig = makeBase(rule);
+                    sig.Set(Name("transform"), cTr);
+                    sig.Set(Name("velocity"), sumVel * invN);
+                    sig.Set(Name("intensity"),
+                            std::clamp(static_cast<float>(matched.size()) / static_cast<float>(std::max(1u, rule.referenceCount)), 0.f, 1.f) *
+                                rule.intensityScale);
                     world->DispatchSignal(sig);
                 } else {
                     if (rule.aggregation == ParticleSignalAggregation::MAX_SPEED) {
@@ -484,12 +490,13 @@ namespace sky::particle {
                     }
                     const size_t emitCount = std::min<size_t>(matched.size(), maxEmit);
                     for (size_t k = 0u; k < emitCount; ++k) {
-                        const auto *ev                 = matched[k];
-                        WorldSignal sig                = makeBase(rule);
-                        sig.phase                      = WorldSignalPhase::Instant;
-                        sig.worldTransform.translation = {ev->positionSize.x, ev->positionSize.y, ev->positionSize.z};
-                        sig.velocity                   = {ev->velocityAge.x, ev->velocityAge.y, ev->velocityAge.z};
-                        sig.intensity                  = rule.intensityScale;
+                        const auto *ev = matched[k];
+                        Transform   pTr;
+                        pTr.translation = {ev->positionSize.x, ev->positionSize.y, ev->positionSize.z};
+                        WorldSignal sig = makeBase(rule);
+                        sig.Set(Name("transform"), pTr);
+                        sig.Set(Name("velocity"), Vector3{ev->velocityAge.x, ev->velocityAge.y, ev->velocityAge.z});
+                        sig.Set(Name("intensity"), rule.intensityScale);
                         world->DispatchSignal(sig);
                     }
                 }
@@ -508,20 +515,29 @@ namespace sky::particle {
 
     void ParticleSystem::OnWorldSignal(const WorldSignal &signal)
     {
-        if (world == nullptr || signal.tag.GetStr().empty())
+        if (world == nullptr || signal.name.Empty())
             return;
 
-        if (signal.phase == WorldSignalPhase::StateTick) {
-            if (!signal.stateInstanceId)
+        const Name       phase        = signal.Get<Name>(Name("phase"));
+        const bool       isStateBegin = (phase == Name("StateBegin"));
+        const bool       isStateTick  = (phase == Name("StateTick"));
+        const bool       isStateEnd   = (phase == Name("StateEnd"));
+        const bool       isInstant    = phase.Empty() || phase == Name("Instant");
+        const Uuid       stateId      = signal.Get<Uuid>(Name("stateId"));
+        const Transform *sigTransform = signal.Find<Transform>(Name("transform"));
+        const float      sigInt       = signal.Get<float>(Name("intensity"), 1.f);
+
+        if (isStateTick) {
+            if (!stateId)
                 return;
             const auto updateCue = [&](CueSpawnedInstance &cue) {
-                if (cue.stateInstanceId != signal.stateInstanceId)
+                if (cue.stateInstanceId != stateId)
                     return;
-                if (cue.followStateTransform) {
-                    cue.instance.transform = (signal.worldTransform * cue.localOffset).ToMatrix();
+                if (cue.followStateTransform && sigTransform != nullptr) {
+                    cue.instance.transform = ((*sigTransform) * cue.localOffset).ToMatrix();
                 }
-                if (cue.scaleRateByIntensity && std::isfinite(signal.intensity)) {
-                    cue.instance.config.rateScale = std::max(0.f, cue.baseRateScale * std::clamp(signal.intensity, 0.f, 2.f));
+                if (cue.scaleRateByIntensity && std::isfinite(sigInt)) {
+                    cue.instance.config.rateScale = std::max(0.f, cue.baseRateScale * std::clamp(sigInt, 0.f, 2.f));
                 }
             };
             for (auto &cue : cueInstances)
@@ -530,11 +546,11 @@ namespace sky::particle {
                 updateCue(cue);
             return;
         }
-        if (signal.phase == WorldSignalPhase::StateEnd) {
-            if (!signal.stateInstanceId)
+        if (isStateEnd) {
+            if (!stateId)
                 return;
             const auto endCue = [&](CueSpawnedInstance &cue) {
-                if (cue.stateInstanceId == signal.stateInstanceId) {
+                if (cue.stateInstanceId == stateId) {
                     cue.draining                 = true;
                     cue.instance.config.autoplay = false;
                 }
@@ -544,7 +560,7 @@ namespace sky::particle {
             for (auto &cue : pendingCueSpawns)
                 endCue(cue);
             std::erase_if(toggledActorStates, [&](const ToggledActorState &st) {
-                if (st.stateInstanceId != signal.stateInstanceId)
+                if (st.stateInstanceId != stateId)
                     return false;
                 if (Actor *a = world->GetActorByUuid(st.actorUuid)) {
                     if (auto *pc = a->GetComponent<ParticleComponent>())
@@ -557,10 +573,10 @@ namespace sky::particle {
 
         if (!running || !config.simulate)
             return;
-        if (signal.phase != WorldSignalPhase::Instant && signal.phase != WorldSignalPhase::StateBegin)
+        if (!isInstant && !isStateBegin)
             return;
 
-        const std::string_view tagStr = signal.tag.GetStr();
+        const std::string_view tagStr = signal.name.GetStr();
         for (const auto &actorPtr : world->GetActors()) {
             Actor *actor = actorPtr.get();
             if (actor == nullptr)
@@ -587,11 +603,11 @@ namespace sky::particle {
                 if (entry.mode == ParticleCueMode::ToggleActorComponent) {
                     if (auto *pc = actor->GetComponent<ParticleComponent>()) {
                         pc->SetAutoplay(true);
-                        if (entry.scaleRateByIntensity && std::isfinite(signal.intensity)) {
-                            pc->SetRateScale(std::max(0.f, entry.rateScale * std::clamp(signal.intensity, 0.f, 2.f)));
+                        if (entry.scaleRateByIntensity && std::isfinite(sigInt)) {
+                            pc->SetRateScale(std::max(0.f, entry.rateScale * std::clamp(sigInt, 0.f, 2.f)));
                         }
-                        if (signal.phase == WorldSignalPhase::StateBegin && signal.stateInstanceId) {
-                            toggledActorStates.push_back({signal.stateInstanceId, actor->GetUuid()});
+                        if (isStateBegin && stateId) {
+                            toggledActorStates.push_back({stateId, actor->GetUuid()});
                         }
                         cueLastTriggerTime[key] = elapsedSeconds;
                     }
@@ -614,9 +630,16 @@ namespace sky::particle {
                         continue;
                 }
 
+                Transform baseTr;
+                if (sigTransform != nullptr) {
+                    baseTr = *sigTransform;
+                } else if (const auto *tr = actor->GetComponent<TransformComponent>()) {
+                    baseTr = tr->GetWorldTransform();
+                }
+
                 CueSpawnedInstance spawned;
                 spawned.cueKey               = key;
-                spawned.stateInstanceId      = (signal.phase == WorldSignalPhase::StateBegin) ? signal.stateInstanceId : Uuid{};
+                spawned.stateInstanceId      = isStateBegin ? stateId : Uuid{};
                 spawned.mode                 = entry.mode;
                 spawned.localOffset          = entry.localOffset;
                 spawned.followStateTransform = entry.followStateTransform;
@@ -631,10 +654,10 @@ namespace sky::particle {
                 spawned.instance.config.effect    = entry.effect;
                 spawned.instance.config.autoplay  = true;
                 spawned.instance.config.visible   = true;
-                spawned.instance.config.rateScale = (entry.scaleRateByIntensity && std::isfinite(signal.intensity))
-                                                        ? std::max(0.f, entry.rateScale * std::clamp(signal.intensity, 0.f, 2.f))
+                spawned.instance.config.rateScale = (entry.scaleRateByIntensity && std::isfinite(sigInt))
+                                                        ? std::max(0.f, entry.rateScale * std::clamp(sigInt, 0.f, 2.f))
                                                         : std::max(0.f, entry.rateScale);
-                spawned.instance.transform        = (signal.worldTransform * entry.localOffset).ToMatrix();
+                spawned.instance.transform        = (baseTr * entry.localOffset).ToMatrix();
                 spawned.instance.previewActive =
                     ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), entry.effect) != nullptr;
                 RequestInstance(spawned.instance);
@@ -708,7 +731,7 @@ namespace sky::particle {
                 }
             }
             if (cue.draining && !anyAlive && !cue.instance.pending) {
-                FlushInstanceActiveSignals(cue.instance, WorldSignalEndReason::Completed);
+                FlushInstanceActiveSignals(cue.instance, Name("Completed"));
                 removeMask[i] = true;
             }
         }
@@ -1219,7 +1242,7 @@ namespace sky::particle {
         }
         for (auto it = instances.begin(); it != instances.end();) {
             if (!it->second.seen) {
-                FlushInstanceActiveSignals(it->second, WorldSignalEndReason::Detached);
+                FlushInstanceActiveSignals(it->second, Name("Detached"));
                 it = instances.erase(it);
             } else {
                 ++it;

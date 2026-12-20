@@ -15,8 +15,11 @@
 #include <core/profile/Profiler.h>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
+#include <queue>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 static const char *TAG = "World";
@@ -329,26 +332,100 @@ namespace sky {
     void World::RebuildSubSystemOrder()
     {
         orderedSubSystems.clear();
-        orderedSubSystems.reserve(subSystems.size());
+        struct ScheduleNode {
+            Name                   name;
+            IWorldSubSystem       *system = nullptr;
+            WorldSubSystemSchedule schedule;
+        };
+
+        std::vector<ScheduleNode> nodes;
+        nodes.reserve(subSystems.size());
         for (const auto &[name, sys] : subSystems) {
             if (sys) {
-                orderedSubSystems.push_back({name, sys.get()});
+                nodes.push_back(ScheduleNode{name, sys.get(), sys->GetTickSchedule()});
             }
         }
-        std::sort(orderedSubSystems.begin(), orderedSubSystems.end(),
-                  [](const OrderedSubSystemEntry &a, const OrderedSubSystemEntry &b) {
-                      const auto phaseA = static_cast<uint8_t>(a.system->GetTickPhase());
-                      const auto phaseB = static_cast<uint8_t>(b.system->GetTickPhase());
-                      if (phaseA != phaseB) {
-                          return phaseA < phaseB;
-                      }
-                      const int32_t orderA = a.system->GetTickOrder();
-                      const int32_t orderB = b.system->GetTickOrder();
-                      if (orderA != orderB) {
-                          return orderA < orderB;
-                      }
-                      return a.name.GetStr() < b.name.GetStr();
-                  });
+        if (nodes.empty()) {
+            return;
+        }
+
+        // Pre-sort by (order, name) so node indices define the exact deterministic tiebreaker.
+        std::sort(nodes.begin(), nodes.end(), [](const ScheduleNode &a, const ScheduleNode &b) {
+            if (a.schedule.order != b.schedule.order) {
+                return a.schedule.order < b.schedule.order;
+            }
+            return a.name.GetStr() < b.name.GetStr();
+        });
+
+        const size_t                               n = nodes.size();
+        std::unordered_map<Name, std::vector<size_t>> nameToIndices;
+        nameToIndices.reserve(n * 2u);
+        for (size_t i = 0; i < n; ++i) {
+            nameToIndices[nodes[i].name].push_back(i);
+            if (!nodes[i].schedule.group.Empty() && nodes[i].schedule.group != nodes[i].name) {
+                nameToIndices[nodes[i].schedule.group].push_back(i);
+            }
+        }
+
+        std::vector<std::vector<size_t>> adj(n);
+        std::vector<uint32_t>            inDegree(n, 0u);
+        const auto                       addEdge = [&](size_t from, size_t to) {
+            if (from == to) {
+                return;
+            }
+            auto &list = adj[from];
+            if (std::find(list.begin(), list.end(), to) == list.end()) {
+                list.push_back(to);
+                ++inDegree[to];
+            }
+        };
+
+        for (size_t i = 0; i < n; ++i) {
+            for (const Name &dep : nodes[i].schedule.runAfter) {
+                const auto it = nameToIndices.find(dep);
+                if (it != nameToIndices.end()) {
+                    for (const size_t u : it->second) {
+                        addEdge(u, i);
+                    }
+                }
+            }
+            for (const Name &after : nodes[i].schedule.runBefore) {
+                const auto it = nameToIndices.find(after);
+                if (it != nameToIndices.end()) {
+                    for (const size_t v : it->second) {
+                        addEdge(i, v);
+                    }
+                }
+            }
+        }
+
+        std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
+        for (size_t i = 0; i < n; ++i) {
+            if (inDegree[i] == 0u) {
+                ready.push(i);
+            }
+        }
+
+        orderedSubSystems.reserve(n);
+        while (!ready.empty()) {
+            const size_t u = ready.top();
+            ready.pop();
+            orderedSubSystems.push_back({nodes[u].name, nodes[u].system});
+            for (const size_t v : adj[u]) {
+                if (--inDegree[v] == 0u) {
+                    ready.push(v);
+                }
+            }
+        }
+
+        if (orderedSubSystems.size() < n) {
+            LOG_W(TAG, "Cyclic WorldSubSystem tick schedule detected; breaking cycle deterministically");
+            for (size_t i = 0; i < n; ++i) {
+                if (inDegree[i] > 0u) {
+                    orderedSubSystems.push_back({nodes[i].name, nodes[i].system});
+                }
+            }
+        }
     }
 
     IWorldSubSystem *World::GetSubSystem(const Name &name) const
@@ -512,7 +589,7 @@ namespace sky {
     bool World::DispatchSignal(const WorldSignal &signal)
     {
         if (signalDispatchDepth >= MAX_WORLD_SIGNAL_DEPTH) {
-            LOG_W(TAG, "WorldSignal '%s' dropped: re-entrant depth limit %u reached", signal.tag.GetStr().data(), MAX_WORLD_SIGNAL_DEPTH);
+            LOG_W(TAG, "WorldSignal '%s' dropped: re-entrant depth limit %u reached", signal.name.GetStr().data(), MAX_WORLD_SIGNAL_DEPTH);
             return false;
         }
         WorldSignal copy = signal;
