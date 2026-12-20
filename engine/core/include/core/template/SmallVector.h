@@ -4,14 +4,15 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <utility>
 
 namespace sky {
 
-    // Vector with N inline elements. Avoids a heap allocation until the
-    // element count exceeds N, then spills to a heap buffer.
+    // Vector with N inline elements. Spills to aligned heap storage once size exceeds N.
     template <typename T, uint32_t N>
     class SmallVector {
     public:
@@ -55,41 +56,116 @@ namespace sky {
             ++count;
         }
 
-        uint32_t size() const
+        template <typename... Args>
+        T &emplace_back(Args &&...args)
+        {
+            EnsureCapacity(count + 1);
+            T *slot = new (Element(count)) T(std::forward<Args>(args)...);
+            ++count;
+            return *slot;
+        }
+
+        void reserve(uint32_t required)
+        {
+            EnsureCapacity(required);
+        }
+
+        void clear() noexcept
+        {
+            for (uint32_t i = 0; i < count; ++i) {
+                Element(i)->~T();
+            }
+            count = 0;
+        }
+
+        uint32_t size() const noexcept
         {
             return count;
         }
-        bool empty() const
+
+        uint32_t capacity() const noexcept
+        {
+            return heap != nullptr ? heapCapacity : N;
+        }
+
+        bool empty() const noexcept
         {
             return count == 0;
         }
 
-        T *begin()
+        T *data() noexcept
         {
             return Element(0);
         }
-        T *end()
+
+        const T *data() const noexcept
+        {
+            return Element(0);
+        }
+
+        T &operator[](uint32_t i) noexcept
+        {
+            return *Element(i);
+        }
+
+        const T &operator[](uint32_t i) const noexcept
+        {
+            return *Element(i);
+        }
+
+        T *begin() noexcept
+        {
+            return Element(0);
+        }
+
+        T *end() noexcept
         {
             return Element(count);
         }
-        const T *begin() const
+
+        const T *begin() const noexcept
         {
             return Element(0);
         }
-        const T *end() const
+
+        const T *end() const noexcept
         {
             return Element(count);
         }
 
     private:
-        T *Element(uint32_t i)
+        static constexpr bool kOverAligned = alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+
+        static T *AllocateHeap(uint32_t cap)
         {
-            return heap != nullptr ? heap + i : reinterpret_cast<T *>(inlineBuffer + i * sizeof(T));
+            const size_t bytes = static_cast<size_t>(cap) * sizeof(T);
+            if constexpr (kOverAligned) {
+                return static_cast<T *>(::operator new(bytes, std::align_val_t{alignof(T)}));
+            } else {
+                return static_cast<T *>(::operator new(bytes));
+            }
         }
 
-        const T *Element(uint32_t i) const
+        static void FreeHeap(T *ptr) noexcept
         {
-            return heap != nullptr ? heap + i : reinterpret_cast<const T *>(inlineBuffer + i * sizeof(T));
+            if (ptr == nullptr) {
+                return;
+            }
+            if constexpr (kOverAligned) {
+                ::operator delete(ptr, std::align_val_t{alignof(T)});
+            } else {
+                ::operator delete(ptr);
+            }
+        }
+
+        T *Element(uint32_t i) noexcept
+        {
+            return heap != nullptr ? heap + i : std::launder(reinterpret_cast<T *>(inlineBuffer)) + i;
+        }
+
+        const T *Element(uint32_t i) const noexcept
+        {
+            return heap != nullptr ? heap + i : std::launder(reinterpret_cast<const T *>(inlineBuffer)) + i;
         }
 
         void EnsureCapacity(uint32_t required)
@@ -99,34 +175,38 @@ namespace sky {
                 return;
             }
 
-            uint32_t newCap = currentCap * 2;
+            uint32_t newCap = currentCap > (std::numeric_limits<uint32_t>::max() / 2u)
+                                  ? std::numeric_limits<uint32_t>::max()
+                                  : currentCap * 2u;
             if (newCap < required) {
                 newCap = required;
             }
 
-            T *newHeap = static_cast<T *>(::operator new(newCap * sizeof(T)));
+            T *oldHeap = heap;
+            T *newHeap = AllocateHeap(newCap);
             for (uint32_t i = 0; i < count; ++i) {
                 new (newHeap + i) T(std::move(*Element(i)));
                 Element(i)->~T();
             }
             heap         = newHeap;
             heapCapacity = newCap;
+            FreeHeap(oldHeap);
         }
 
-        void Clear()
+        void Clear() noexcept
         {
             for (uint32_t i = 0; i < count; ++i) {
                 Element(i)->~T();
             }
             if (heap != nullptr) {
-                ::operator delete(heap);
+                FreeHeap(heap);
                 heap         = nullptr;
                 heapCapacity = 0;
             }
             count = 0;
         }
 
-        void MoveFrom(SmallVector &&other)
+        void MoveFrom(SmallVector &&other) noexcept
         {
             if (other.heap != nullptr) {
                 heap               = other.heap;

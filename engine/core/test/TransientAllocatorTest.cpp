@@ -201,12 +201,18 @@ TEST(LinearStorageTest, GetMarkRewindCrossBlockTest)
 
     storage.Rewind(mark);
     ASSERT_EQ(storage.GetCurrentUsedSize(), 60u);
-    ASSERT_EQ(storage.GetBlockCount(), 1u); // blocks after mark are erased
+    ASSERT_EQ(storage.GetBlockCount(), 2u); // standard blocks after mark are retained for reuse
 
-    // Next allocation should reuse block 0 at offset 60
+    // Next allocation reuses retained block 1 without allocating a third block
     auto *p3 = storage.Allocate(60);
-    ASSERT_EQ(storage.GetBlockCount(), 2u); // re-creates block 1
+    ASSERT_EQ(p3, p2);
+    ASSERT_EQ(storage.GetBlockCount(), 2u);
     ASSERT_EQ(storage.GetCurrentUsedSize(), 64u + 60u);
+
+    // Explicit Shrink after Rewind releases unused trailing blocks
+    storage.Rewind(mark);
+    storage.Shrink();
+    ASSERT_EQ(storage.GetBlockCount(), 1u);
 }
 
 TEST(LinearStorageTest, GetMarkRewindAtBlockBoundaryTest)
@@ -368,23 +374,23 @@ TEST(TransientAllocatorTest, GetMarkRewindCrossBlockTest)
 {
     TransientAllocator alloc(64);
 
-    // Allocate(60, max_align_t=8) → aligned to 64; block 0 full
     alloc.Allocate(60);
     auto mark = alloc.GetMark();
     ASSERT_EQ(mark.blockIndex, 0u);
-    ASSERT_EQ(mark.offset, 64u);
+    ASSERT_EQ(mark.offset, 60u);
 
     // Trigger second block
-    alloc.Allocate(60);
+    auto *p2 = alloc.Allocate(60);
     ASSERT_EQ(alloc.GetStorage().GetBlockCount(), 2u);
-    ASSERT_EQ(alloc.GetCurrentUsedSize(), 64u + 64u); // block 0 full (64) + block 1 (64)
+    ASSERT_EQ(alloc.GetCurrentUsedSize(), 64u + 60u);
 
     alloc.Rewind(mark);
-    ASSERT_EQ(alloc.GetCurrentUsedSize(), 64u);
-    ASSERT_EQ(alloc.GetStorage().GetBlockCount(), 1u); // blocks after mark erased
+    ASSERT_EQ(alloc.GetCurrentUsedSize(), 60u);
+    ASSERT_EQ(alloc.GetStorage().GetBlockCount(), 2u); // retained for reuse
 
-    // Next allocation should re-create block 1
-    alloc.Allocate(60);
+    // Next allocation reuses retained block 1
+    auto *p3 = alloc.Allocate(60);
+    ASSERT_EQ(p3, p2);
     ASSERT_EQ(alloc.GetStorage().GetBlockCount(), 2u);
 }
 
@@ -394,7 +400,7 @@ TEST(TransientAllocatorTest, GetMarkRewindAfterResetTest)
 
     alloc.Allocate(60);
     auto mark = alloc.GetMark();
-    ASSERT_EQ(mark.offset, 64u); // aligned to max_align_t
+    ASSERT_EQ(mark.offset, 60u);
 
     alloc.Allocate(60); // block 1
 
@@ -406,7 +412,7 @@ TEST(TransientAllocatorTest, GetMarkRewindAfterResetTest)
 
     // Rewind to old mark after reset
     alloc.Rewind(mark);
-    ASSERT_EQ(alloc.GetCurrentUsedSize(), 64u);
+    ASSERT_EQ(alloc.GetCurrentUsedSize(), 60u);
 }
 
 TEST(TransientStdAllocatorTest, StringBasicTest)
