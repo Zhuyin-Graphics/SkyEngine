@@ -596,3 +596,47 @@ TEST(CelestialLightEditing, DirectionalLightRemovalIsRejectedUntilCelestialBindi
         EXPECT_TRUE(actor->RemoveComponent<aurora::DirectLightComponent>());
     }
 }
+
+
+TEST_F(EnvironmentBinding, SpatialVolumesEvaluatePerViewportCameraPosition)
+{
+    session->value.state.cloudCoverage = 0.1f;
+    session->value.state.extinction    = 0.001f;
+    session->value.state.wind          = {1.f, 0.f, 0.f};
+
+    WeatherVolume storm;
+    storm.id                  = Uuid::Create();
+    storm.shape               = WeatherVolumeShape::SPHERE;
+    storm.worldToLocal        = Matrix4::Identity();
+    storm.worldToLocal[3]     = {-100.f, 0.f, 0.f, 1.f};
+    storm.radius              = 15.f;
+    storm.blendDistance       = 5.f;
+    storm.priority            = 10;
+    storm.weight              = 1.f;
+    storm.state.cloudCoverage = 0.95f;
+    storm.state.extinction    = 0.02f;
+    storm.state.wind          = {12.f, 0.f, 0.f};
+    session->value.volumes    = {storm};
+
+    EnvironmentSettings settings;
+    settings.weather.cloudCoverage = true;
+    settings.weather.fogExtinction = true;
+    settings.weather.cloudWind     = true;
+    ASSERT_TRUE(component.SetSettings(settings));
+
+    views[0].cameraPosition = {0.f, 0.f, 0.f};
+    views[1].cameraPosition = {100.f, 0.f, 0.f};
+    context.views           = views;
+    aurora::FramePacket packet;
+    packet.timeSeconds = 2.0;
+    ASSERT_FALSE(source.Append(packet, context));
+    EXPECT_EQ(session->acquisitions, 1u);
+    ASSERT_EQ(packet.extensions.size(), 2u);
+    const auto outside = Read(packet, 0);
+    const auto inside  = Read(packet, 1);
+    EXPECT_NEAR(outside.values.clouds.coverage, 0.1f, 1e-4f);
+    EXPECT_NEAR(outside.values.fog.extinction, 0.001f, 1e-5f);
+    EXPECT_NEAR(inside.values.clouds.coverage, 0.95f, 1e-4f);
+    EXPECT_NEAR(inside.values.fog.extinction, 0.02f, 1e-5f);
+    EXPECT_NEAR(inside.values.clouds.wind.x, 12.f, 1e-4f);
+}

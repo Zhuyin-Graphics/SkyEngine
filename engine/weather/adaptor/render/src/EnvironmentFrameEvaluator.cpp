@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <framework/interface/Interface.h>
+#include <utility>
 #include <weather/IWeatherSession.h>
 #include <weather/adaptor/EnvironmentComponent.h>
 
@@ -26,35 +27,42 @@ namespace sky::weather {
             return snapshot;
         }
 
-        EnvironmentEvaluation EvaluateWorld(const Uuid &world, double timeSeconds)
+        struct ResolvedWorldInput {
+            EnvironmentEvaluation                  evaluation;
+            std::optional<EnvironmentSettings>     settings;
+            std::shared_ptr<const WeatherSnapshot> snapshot;
+        };
+
+        ResolvedWorldInput EvaluateWorld(const Uuid &world, double timeSeconds)
         {
-            EnvironmentEvaluation result;
-            const auto           *authored = EnvironmentRegistry::Get()->Find(world);
+            ResolvedWorldInput out;
+            auto              &result   = out.evaluation;
+            const auto        *authored = EnvironmentRegistry::Get()->Find(world);
             if (!authored)
-                return result;
-            const auto settings     = *authored;
+                return out;
+            out.settings            = *authored;
+            const auto &settings    = *out.settings;
             result.attachment       = EnvironmentRegistry::Get()->GetAttachment(world);
             result.celestialEnabled = settings.enabled && settings.celestial.enabled;
             if (!settings.enabled)
-                return result;
-            std::shared_ptr<const WeatherSnapshot> snapshot;
+                return out;
             if (UsesWeather(settings)) {
                 auto acquired = AcquireWorldSnapshot(world);
                 if (const auto *error = std::get_if<WeatherError>(&acquired)) {
                     if (settings.weather.requireWeather || (error->code != WeatherErrorCode::NOT_READY && error->code != WeatherErrorCode::STOPPED)) {
                         result.error = *error;
-                        return result;
+                        return out;
                     }
                     result.authoredFallback = *error;
                 } else
-                    snapshot = std::move(std::get<std::shared_ptr<const WeatherSnapshot>>(acquired));
+                    out.snapshot = std::move(std::get<std::shared_ptr<const WeatherSnapshot>>(acquired));
             }
-            auto evaluated = EvaluateEnvironment(settings, snapshot.get(), timeSeconds);
+            auto evaluated = EvaluateEnvironment(settings, out.snapshot.get(), timeSeconds);
             if (const auto *error = std::get_if<WeatherError>(&evaluated))
                 result.error = *error;
             else
                 result.frame = std::move(std::get<EnvironmentFrame>(evaluated));
-            return result;
+            return out;
         }
     } // namespace
 
@@ -75,13 +83,55 @@ namespace sky::weather {
         extracting = false;
     }
 
-    EnvironmentEvaluation EnvironmentFrameEvaluator::Evaluate(const Uuid &world, double timeSeconds)
+    const EnvironmentFrameEvaluator::CachedWorld &EnvironmentFrameEvaluator::ResolveWorld(const Uuid &world, double timeSeconds)
     {
-        if (!extracting)
-            return EvaluateWorld(world, timeSeconds);
         const auto found = worlds.find(world);
         if (found != worlds.end())
             return found->second;
-        return worlds.emplace(world, EvaluateWorld(world, extractionTime)).first->second;
+        auto        resolved = EvaluateWorld(world, timeSeconds);
+        CachedWorld cached{std::move(resolved.evaluation), std::move(resolved.settings), std::move(resolved.snapshot)};
+        return worlds.emplace(world, std::move(cached)).first->second;
+    }
+
+    EnvironmentEvaluation EnvironmentFrameEvaluator::Evaluate(const Uuid &world, double timeSeconds)
+    {
+        if (!extracting)
+            return EvaluateWorld(world, timeSeconds).evaluation;
+        return ResolveWorld(world, extractionTime).evaluation;
+    }
+
+    EnvironmentEvaluation EnvironmentFrameEvaluator::EvaluateAt(const Uuid &world, double timeSeconds, const Vector3 &samplePosition)
+    {
+        auto evaluateFrom = [&](const CachedWorld &cached, double effectiveTime) -> EnvironmentEvaluation {
+            if (!cached.settings || !cached.evaluation.frame)
+                return cached.evaluation;
+            if (!std::isfinite(samplePosition.x) || !std::isfinite(samplePosition.y) || !std::isfinite(samplePosition.z)) {
+                EnvironmentEvaluation invalid = cached.evaluation;
+                invalid.frame.reset();
+                invalid.error = WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather sample position must be finite"};
+                return invalid;
+            }
+            const auto &binding         = cached.settings->weather;
+            const bool  usesSpatialData = binding.cloudCoverage || binding.cloudWind || binding.fogExtinction;
+            if (!usesSpatialData || !cached.snapshot || cached.snapshot->volumes.empty())
+                return cached.evaluation;
+            EnvironmentEvaluation localized = cached.evaluation;
+            localized.localized             = true;
+            auto evaluated                  = EvaluateEnvironmentAt(*cached.settings, cached.snapshot.get(), effectiveTime, samplePosition);
+            if (const auto *error = std::get_if<WeatherError>(&evaluated)) {
+                localized.frame.reset();
+                localized.error = *error;
+            } else {
+                localized.frame = std::move(std::get<EnvironmentFrame>(evaluated));
+            }
+            return localized;
+        };
+
+        if (!extracting) {
+            auto        resolved = EvaluateWorld(world, timeSeconds);
+            CachedWorld temp{std::move(resolved.evaluation), std::move(resolved.settings), std::move(resolved.snapshot)};
+            return evaluateFrom(temp, timeSeconds);
+        }
+        return evaluateFrom(ResolveWorld(world, extractionTime), extractionTime);
     }
 } // namespace sky::weather

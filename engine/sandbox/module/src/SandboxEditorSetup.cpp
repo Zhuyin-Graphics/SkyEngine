@@ -224,6 +224,14 @@ namespace sky::editor {
         // Snapshot the built-in default so View > Reset Layout restores it.
         layoutModel.CaptureDefault();
 
+        // Register already-loaded extension panel IDs before layout restore so
+        // saved docked/floating external panels are not pruned; views/actions wire below.
+        for (IEditorPanelProvider *provider : EditorPanelProviderRegistry::Get()->Entries()) {
+            if (provider != nullptr && !provider->GetId().empty()) {
+                panelRegistry.Register({provider->GetId(), provider->GetTitle()});
+            }
+        }
+
         // Per-user layout: restore a saved arrangement when present/valid, else
         // keep the default built above.
         layoutPath = LayoutPersistence::GetDefaultPath();
