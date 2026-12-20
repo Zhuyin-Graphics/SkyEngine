@@ -22,13 +22,14 @@
 #include <terrain/TerrainAsset.h>
 #include <terrain/TerrainSystem.h>
 
-#include <algorithm>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <string>
 #include <vector>
 
 using namespace sky;
@@ -190,6 +191,7 @@ namespace {
             world      = nullptr;
             navSys     = nullptr;
             terrainSys = nullptr;
+            physicsSys = nullptr;
             NaviMeshFactory::Get()->UnRegister();
             CompressionManager::Get()->UnRegister(CompressionMethod::LZ4);
         }
@@ -208,6 +210,20 @@ namespace {
             ASSERT_GT(terrainSys->GetLoadedTileCount(), 0u);
         }
 
+        WallPhysicsSystem *EnsurePhysicsSource()
+        {
+            if (physicsSys == nullptr) {
+                physicsSys = new WallPhysicsSystem();
+                world->AddSubSystem(Name(phy::PHYSICS_SYSTEM_NAME.data()), physicsSys);
+            }
+            return physicsSys;
+        }
+
+        void AddCollisionBox(const Vector3 &center, const Vector3 &halfExt, const Vector3 &scale = VEC3_ONE)
+        {
+            EnsurePhysicsSource()->boxes.push_back({center, halfExt, scale});
+        }
+
         CounterPtr<NaviMeshGenerator> BuildNavMesh()
         {
             auto gen = NaviMeshFactory::Get()->CreateGenerator();
@@ -217,9 +233,10 @@ namespace {
             return gen;
         }
 
-        WorldPtr          world;
-        NavigationSystem *navSys     = nullptr;
-        TerrainSystem    *terrainSys = nullptr;
+        WorldPtr           world;
+        NavigationSystem  *navSys     = nullptr;
+        TerrainSystem     *terrainSys = nullptr;
+        WallPhysicsSystem *physicsSys = nullptr;
     };
 } // namespace
 
@@ -233,9 +250,48 @@ TEST_F(TerrainNavRecastTest, FlatTerrainLod0ProducesWalkableNavMeshViaAutoWiredB
     const auto gen = BuildNavMesh();
     ASSERT_TRUE(gen->HasSucceeded()) << gen->GetError();
 
-    auto     filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    const NaviMeshStats stats = navSys->GetNaviMesh()->GetStats();
+    EXPECT_GT(stats.tileCount, 0u);
+    EXPECT_GT(stats.polyCount, 0u);
+
+    const auto filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    const std::array<Vector3, 5> probes = {
+        Vector3(2.f, 0.f, 2.f),
+        Vector3(14.f, 0.f, 2.f),
+        Vector3(8.f, 0.f, 8.f),
+        Vector3(2.f, 0.f, 14.f),
+        Vector3(14.f, 0.f, 14.f),
+    };
+    for (const auto &probe : probes) {
+        NaviPointHit hit;
+        EXPECT_EQ(navSys->GetNaviMesh()->FindNearestPoint(probe, {1.f, 2.f, 1.f}, filter, hit), NaviQueryResult::SUCCESS);
+        EXPECT_NEAR(hit.point.y, 0.f, 0.4f);
+    }
+
     NaviPath path;
     EXPECT_EQ(navSys->GetNaviMesh()->QueryPath({2.f, 0.f, 2.f}, {14.f, 0.f, 14.f}, filter, {}, path), NaviQueryResult::SUCCESS);
+    ASSERT_GE(path.points.size(), 2u);
+}
+
+TEST_F(TerrainNavRecastTest, GentleSlopedTerrainIsWalkableWithinMaxSlope)
+{
+    // Uniform ramp with slope atan(0.25) ~= 14 deg < 40 deg agentMaxSlope across tile seam x = 8.
+    const auto data = MakeTerrainAsset(16, 1.f, 2, 2, [](float x, float) {
+        const float clamped = std::clamp(x, 2.f, 14.f);
+        return (clamped - 2.f) * 0.25f;
+    });
+    LoadTerrain(data);
+
+    const auto gen = BuildNavMesh();
+    ASSERT_TRUE(gen->HasSucceeded()) << gen->GetError();
+
+    const auto   filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    NaviPointHit midHit;
+    ASSERT_EQ(navSys->GetNaviMesh()->FindNearestPoint({8.f, 1.5f, 8.f}, {1.f, 2.f, 1.f}, filter, midHit), NaviQueryResult::SUCCESS);
+    EXPECT_NEAR(midHit.point.y, 1.5f, 0.5f);
+
+    NaviPath path;
+    EXPECT_EQ(navSys->GetNaviMesh()->QueryPath({2.f, 0.f, 8.f}, {14.f, 3.f, 8.f}, filter, {}, path), NaviQueryResult::SUCCESS);
     ASSERT_GE(path.points.size(), 2u);
 }
 
@@ -254,7 +310,10 @@ TEST_F(TerrainNavRecastTest, SteepSlopedTerrainExcludesUnwalkableCliff)
     const auto gen = BuildNavMesh();
     ASSERT_TRUE(gen->HasSucceeded()) << gen->GetError();
 
-    auto     filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    const auto   filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    NaviPointHit cliffHit;
+    EXPECT_NE(navSys->GetNaviMesh()->FindNearestPoint({8.f, 4.f, 8.f}, {0.35f, 1.f, 0.35f}, filter, cliffHit), NaviQueryResult::SUCCESS);
+
     NaviPath path;
     EXPECT_EQ(navSys->GetNaviMesh()->QueryPath({2.f, 0.f, 8.f}, {5.f, 0.f, 8.f}, filter, {}, path), NaviQueryResult::SUCCESS);
     EXPECT_EQ(navSys->GetNaviMesh()->QueryPath({11.f, 8.f, 8.f}, {14.f, 8.f, 8.f}, filter, {}, path), NaviQueryResult::SUCCESS);
@@ -266,17 +325,15 @@ TEST_F(TerrainNavRecastTest, CombinedTerrainAndCollisionGeometryRoutesAroundWall
     const auto data = MakeTerrainAsset(16, 1.f, 2, 2, [](float, float) { return 0.f; });
     LoadTerrain(data);
 
-    auto *wallPhy = new WallPhysicsSystem();
     // Place a wall spanning x=8, z in [0, 11], leaving a gap at z in [12, 15].
-    // Use negative X scale (-1, 1, 1) to simultaneously verify negative-determinant winding flip!
-    wallPhy->boxes.push_back({Vector3(8.f, 2.f, 5.5f), Vector3(0.5f, 2.f, 5.5f), Vector3(-1.f, 1.f, 1.f)});
-    world->AddSubSystem(Name(phy::PHYSICS_SYSTEM_NAME.data()), wallPhy);
+    // Use negative X scale (-1, 1, 1) to simultaneously verify negative-determinant winding flip.
+    AddCollisionBox(Vector3(8.f, 2.f, 5.5f), Vector3(0.5f, 2.f, 5.5f), Vector3(-1.f, 1.f, 1.f));
 
     const auto gen = BuildNavMesh();
     ASSERT_TRUE(gen->HasSucceeded()) << gen->GetError();
 
-    auto     filter = NaviMeshFactory::Get()->CreateQueryFilter();
-    NaviPath path;
+    const auto filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    NaviPath   path;
     ASSERT_EQ(navSys->GetNaviMesh()->QueryPath({3.f, 0.f, 4.f}, {13.f, 0.f, 4.f}, filter, {}, path), NaviQueryResult::SUCCESS);
     // Path must route around the wall past z > 10.5 instead of walking straight through x=8, z=4.
     bool wentAround = false;
@@ -287,6 +344,64 @@ TEST_F(TerrainNavRecastTest, CombinedTerrainAndCollisionGeometryRoutesAroundWall
         }
     }
     EXPECT_TRUE(wentAround);
+}
+
+TEST_F(TerrainNavRecastTest, CombinedTerrainAndCollisionPlatformBothContributeWalkableSurface)
+{
+    const auto data = MakeTerrainAsset(16, 1.f, 2, 2, [](float, float) { return 0.f; });
+    LoadTerrain(data);
+
+    // Elevated static platform box resting on flat terrain (top deck at y = 2.0).
+    AddCollisionBox(Vector3(8.f, 1.f, 8.f), Vector3(2.5f, 1.f, 2.5f));
+
+    const auto gen = BuildNavMesh();
+    ASSERT_TRUE(gen->HasSucceeded()) << gen->GetError();
+
+    const auto   filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    NaviPointHit groundHit;
+    ASSERT_EQ(navSys->GetNaviMesh()->FindNearestPoint({2.f, 0.f, 2.f}, {1.f, 1.f, 1.f}, filter, groundHit), NaviQueryResult::SUCCESS);
+    EXPECT_NEAR(groundHit.point.y, 0.f, 0.4f);
+
+    NaviPointHit deckHit;
+    ASSERT_EQ(navSys->GetNaviMesh()->FindNearestPoint({8.f, 2.f, 8.f}, {1.f, 0.6f, 1.f}, filter, deckHit), NaviQueryResult::SUCCESS);
+    EXPECT_NEAR(deckHit.point.y, 2.f, 0.4f);
+}
+
+TEST_F(TerrainNavRecastTest, TerrainOnlyBuildIsUnaffectedByEmptyCombinedCollisionPath)
+{
+    const auto data = MakeTerrainAsset(16, 1.f, 2, 2, [](float, float) { return 0.f; });
+    LoadTerrain(data);
+
+    // Baseline: terrain-only build with no Physics subsystem registered.
+    ASSERT_EQ(world->GetSubSystem(Name(phy::PHYSICS_SYSTEM_NAME.data())), nullptr);
+    const auto baselineGen = BuildNavMesh();
+    ASSERT_TRUE(baselineGen->HasSucceeded()) << baselineGen->GetError();
+
+    const NaviMeshStats baselineStats = navSys->GetNaviMesh()->GetStats();
+    NaviDebugGeometry   baselineDebug;
+    navSys->GetNaviMesh()->BuildDebugGeometry(baselineDebug);
+    ASSERT_GT(baselineStats.tileCount, 0u);
+    ASSERT_GT(baselineStats.polyCount, 0u);
+    ASSERT_GT(baselineDebug.vertices.size(), 0u);
+
+    // Clear mesh, register an empty Physics subsystem (combined path active, 0 meshes), and rebuild from scratch.
+    navSys->GetNaviMesh()->Clear();
+    EnsurePhysicsSource();
+    const auto combinedEmptyGen = BuildNavMesh();
+    ASSERT_TRUE(combinedEmptyGen->HasSucceeded()) << combinedEmptyGen->GetError();
+
+    const NaviMeshStats combinedStats = navSys->GetNaviMesh()->GetStats();
+    NaviDebugGeometry   combinedDebug;
+    navSys->GetNaviMesh()->BuildDebugGeometry(combinedDebug);
+
+    EXPECT_EQ(combinedStats.tileCount, baselineStats.tileCount);
+    EXPECT_EQ(combinedStats.polyCount, baselineStats.polyCount);
+    EXPECT_EQ(combinedDebug.vertices.size(), baselineDebug.vertices.size());
+
+    const auto filter = NaviMeshFactory::Get()->CreateQueryFilter();
+    NaviPath   path;
+    EXPECT_EQ(navSys->GetNaviMesh()->QueryPath({2.f, 0.f, 2.f}, {14.f, 0.f, 14.f}, filter, {}, path), NaviQueryResult::SUCCESS);
+    ASSERT_GE(path.points.size(), 2u);
 }
 
 int main(int argc, char **argv)
