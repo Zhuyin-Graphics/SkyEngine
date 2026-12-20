@@ -388,8 +388,8 @@ namespace sky::particle {
             return error = "Compiled emitter exceeds maximum signal rules", false;
         for (const auto &sig : program.signals) {
             if (sig.tag.GetStr().empty() || sig.tag.GetStr().size() > 256u || !IsValidParticleEnum(sig.trigger) ||
-                !IsValidParticleEnum(sig.aggregation) || !Finite(sig.minIntervalSeconds) || sig.minIntervalSeconds < 0.f ||
-                sig.maxSignalsPerFrame == 0u || sig.maxSignalsPerFrame > 64u || !Finite(sig.intensityScale) || sig.intensityScale < 0.f ||
+                !IsValidParticleEnum(sig.aggregation) || !IsFinite(sig.minIntervalSeconds) || sig.minIntervalSeconds < 0.f ||
+                sig.maxSignalsPerFrame == 0u || sig.maxSignalsPerFrame > 64u || !IsFinite(sig.intensityScale) || sig.intensityScale < 0.f ||
                 sig.referenceCount == 0u || sig.payloadJson.size() > 4096u)
                 return error = "Compiled emitter signal rule is invalid", false;
         }
@@ -1429,8 +1429,8 @@ namespace sky::particle {
                 for (uint32_t sIdx = 0; sIdx < em.signals.size(); ++sIdx) {
                     const auto &rule = em.signals[sIdx];
                     if (rule.tag.GetStr().empty() || rule.tag.GetStr().size() > 256u || !IsValidParticleEnum(rule.trigger) ||
-                        !IsValidParticleEnum(rule.aggregation) || !Finite(rule.minIntervalSeconds) || rule.minIntervalSeconds < 0.f ||
-                        rule.maxSignalsPerFrame == 0u || rule.maxSignalsPerFrame > 64u || !Finite(rule.intensityScale) ||
+                        !IsValidParticleEnum(rule.aggregation) || !IsFinite(rule.minIntervalSeconds) || rule.minIntervalSeconds < 0.f ||
+                        rule.maxSignalsPerFrame == 0u || rule.maxSignalsPerFrame > 64u || !IsFinite(rule.intensityScale) ||
                         rule.intensityScale < 0.f || rule.referenceCount == 0u || rule.payloadJson.size() > 4096u) {
                         addDiag(emIdx, ParticleStage::EMITTER_UPDATE, sIdx, "Emitter signal rule has invalid values");
                         continue;
