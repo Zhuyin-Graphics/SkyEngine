@@ -94,7 +94,9 @@ TEST(RecastModuleLoadTest, FailedSubsystemRegistrationDoesNotRemoveAnotherOwner)
     const Name                 name(ai::INavigationSystem::NAME.data());
     auto                      &registry = WorldSubSystemRegistry::Get();
     WorldSubSystemRegistration registration;
-    registration.factory = [](World &, const Any &) { return std::make_unique<IWorldSubSystem>(); };
+    registration.factory           = [](World &, const Any &) { return std::make_unique<IWorldSubSystem>(); };
+    registration.configType        = TypeInfoObj<ai::NavigationSubSystemConfig>::Get()->RtInfo();
+    registration.makeDefaultConfig = [] { return Any(std::in_place_type<ai::NavigationSubSystemConfig>); };
     ASSERT_TRUE(registry.Register(name, std::move(registration)));
     const auto   *owner = registry.GetRegistration(name);
     ModuleManager manager;
@@ -130,7 +132,7 @@ TEST(RecastModuleLoadTest, InvalidWorldConfigIsRejectedByValidatorAndFactory)
     manager.UnLoadModules();
 }
 
-TEST(RecastModuleLoadTest, CollectsNavMeshAssetReferenceFromSubSystemConfig)
+TEST(RecastModuleLoadTest, PersistentSchemaCollectsNavMeshAssetReference)
 {
     ModuleManager manager;
     manager.RegisterModule({"RecastNavigation", {}});
@@ -139,23 +141,28 @@ TEST(RecastModuleLoadTest, CollectsNavMeshAssetReferenceFromSubSystemConfig)
     manager.StartModules();
 
     const Name  name(ai::INavigationSystem::NAME.data());
-    auto       &registry     = WorldSubSystemRegistry::Get();
-    const auto *registration = registry.GetRegistration(name);
-    ASSERT_NE(registration, nullptr);
-    ASSERT_TRUE(static_cast<bool>(registration->collectAssetReferences));
+    auto       &registry = WorldSubSystemRegistry::Get();
+    const auto *schema   = registry.GetPersistentSchema(name, false);
+    ASSERT_NE(schema, nullptr);
+    ASSERT_NE(schema->configType, nullptr);
+    ASSERT_TRUE(static_cast<bool>(schema->validate));
+    ASSERT_TRUE(static_cast<bool>(schema->collectAssetReferences));
 
     ai::NavigationSubSystemConfig      emptyConfig;
     std::vector<AssetProductReference> refs;
     std::string                        error;
-    ASSERT_TRUE(registration->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, emptyConfig), refs, error)) << error;
+    ASSERT_TRUE(schema->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, emptyConfig), refs, error)) << error;
     EXPECT_TRUE(refs.empty());
 
-    ai::NavigationSubSystemConfig boundConfig;
-    boundConfig.navMeshAsset = Uuid::Create();
-    ASSERT_TRUE(registration->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, boundConfig), refs, error)) << error;
+    ai::NavigationSubSystemConfig config;
+    config.navMeshAsset = Uuid::Create();
+    Any value(std::in_place_type<ai::NavigationSubSystemConfig>, config);
+    ASSERT_TRUE(schema->collectAssetReferences(value, refs, error)) << error;
     ASSERT_EQ(refs.size(), 1u);
-    EXPECT_EQ(refs[0].uuid, boundConfig.navMeshAsset);
+    EXPECT_EQ(refs[0].uuid, config.navMeshAsset);
     EXPECT_EQ(refs[0].type, "NaviMesh");
 
     manager.UnLoadModules();
+    // Persistent schema remains available after runtime unload (process-owned metadata).
+    EXPECT_NE(registry.GetPersistentSchema(name, false), nullptr);
 }

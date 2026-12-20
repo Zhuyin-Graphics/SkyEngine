@@ -178,6 +178,9 @@
       "dependencies": [
         "RecastNavigation",
         "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysicsModule"
       ]
     },
     {
