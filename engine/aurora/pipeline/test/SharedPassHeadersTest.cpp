@@ -1,5 +1,8 @@
 #include "BloomPass.h"
 #include "GlobalBlock.h"
+#include "GpuCullPass.h"
+#include "HiZPass.h"
+#include "InstanceBatch.h"
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "SceneBatch.h"
@@ -122,6 +125,7 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
              "0, 0)) + gCloudOpticalDepth.Load(int3(0, 0, 0))"},
         {.header = "SceneSurfaceBatch.h", .schema = shared::GetSceneSurfaceBatchReflection(), .expression = "gSceneSurface.surface"},
         {.header = "SkinningBatch.h", .schema = shared::GetSkinningBatchReflection(), .expression = "gSkinningPalette[uint(uv.x) % 8]"},
+        {.header = "InstanceBatch.h", .schema = shared::GetInstanceBatchReflection(), .expression = "gInstanceTransforms[uint(uv.x) % 8]"},
         {.header     = "ShadowPass.h",
          .schema     = shared::GetShadowPassReflection(),
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
@@ -184,18 +188,22 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
           "aurora/pipeline/ToneMap.slang", "aurora/pipeline/SceneCopy.slang", "aurora/pipeline/SelectionMask.slang",
           "aurora/pipeline/SelectionOutline.slang"}) {
         const bool material = std::string_view(file).starts_with("aurora/materials/");
-        for (const bool skinned : {false, true}) {
-            if (!material && skinned)
+        for (const int mode : {0, 1, 2}) { // 0 = static, 1 = skinned, 2 = instanced
+            const bool skinned   = mode == 1;
+            const bool instanced = mode == 2;
+            if (!material && mode != 0)
                 continue;
             for (const bool vertex : {true, false}) {
                 SCOPED_TRACE(file);
                 SCOPED_TRACE(vertex);
-                SCOPED_TRACE(skinned);
+                SCOPED_TRACE(mode);
                 ShaderCompileDesc desc;
                 ASSERT_TRUE(files->ReadFile(file, desc.source));
                 ShaderVariant variant;
                 if (skinned)
                     variant.entries.push_back({Name("SKINNED"), 1});
+                if (instanced)
+                    variant.entries.push_back({Name("INSTANCED"), 1});
                 desc.sourcePath = file;
                 desc.entry      = vertex ? "VSMain" : "FSMain";
                 desc.stage      = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
@@ -212,6 +220,16 @@ TEST_P(SharedPassHeaders, PackagedSourcesCompileWithoutFilesystemSearchPaths)
                     const auto joint = lit ? 2u : 1u;
                     EXPECT_EQ(inputs[joint], (ShaderVertexInput{"JOINTS", 0, joint, ShaderScalarType::UINT, 4}));
                     EXPECT_EQ(inputs[joint + 1], (ShaderVertexInput{"WEIGHTS", 0, joint + 1, ShaderScalarType::FLOAT, 4}));
+                }
+                if (vertex && instanced) {
+                    const auto &inputs = result.reflection.vertexInputs;
+                    ASSERT_EQ(inputs.size(), 1u);
+                    EXPECT_EQ(inputs[0], (ShaderVertexInput{"POSITION", 0, 0, ShaderScalarType::FLOAT, 3}));
+                    const auto found = std::ranges::find_if(result.reflection.resources, [](const auto &res) {
+                        return res.set == shared::InstanceBatchBindings::gInstanceTransforms.set &&
+                               res.binding == shared::InstanceBatchBindings::gInstanceTransforms.binding;
+                    });
+                    EXPECT_NE(found, result.reflection.resources.end());
                 }
             }
         }

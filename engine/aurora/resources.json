@@ -41,6 +41,10 @@
                         "include": "aurora/pipeline/SkinningBatch.h"
                     },
                     {
+                        "source": "pipeline/shaders/InstanceBatch.h",
+                        "include": "aurora/pipeline/InstanceBatch.h"
+                    },
+                    {
                         "source": "pipeline/shaders/SceneBatch.h",
                         "include": "aurora/pipeline/SceneBatch.h"
                     },
@@ -95,6 +99,14 @@
                     {
                         "source": "pipeline/shaders/SelectionOutlinePass.h",
                         "include": "aurora/pipeline/SelectionOutlinePass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/HiZPass.h",
+                        "include": "aurora/pipeline/HiZPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/GpuCullPass.h",
+                        "include": "aurora/pipeline/GpuCullPass.h"
                     }
                 ],
                 "programs": [
@@ -143,6 +155,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -209,6 +241,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -256,6 +308,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -303,6 +375,26 @@
                                 "SHADOWS": 1,
                                 "IBL": 1,
                                 "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            },
+                            {
+                                "SHADOWS": 1,
+                                "IBL": 1,
+                                "SKINNED": 0,
+                                "INSTANCED": 1
                             }
                         ]
                     },
@@ -377,6 +469,24 @@
                             {
                                 "stage": "fragment",
                                 "name": "FSMain"
+                            }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/HiZDownsample.slang",
+                        "entries": [
+                            {
+                                "stage": "compute",
+                                "name": "CSMain"
+                            }
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/GpuCull.slang",
+                        "entries": [
+                            {
+                                "stage": "compute",
+                                "name": "CSMain"
                             }
                         ]
                     }

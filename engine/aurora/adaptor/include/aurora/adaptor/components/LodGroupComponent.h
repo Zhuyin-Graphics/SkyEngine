@@ -7,12 +7,12 @@
 
 #include <aurora/adaptor/assets/LodGroupAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
+#include <aurora/adaptor/renderer/SceneComponentEvent.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/world/Component.h>
 
 namespace sky::aurora {
 
-    class LodGroupComponent : public ComponentAdaptor<LodGroupComponentData> {
+    class LodGroupComponent : public SceneComponentAdaptor<LodGroupComponentData> {
     public:
         LodGroupComponent()           = default;
         ~LodGroupComponent() override = default;
@@ -32,11 +32,8 @@ namespace sky::aurora {
 
         void SetLodGroupUuid(const Uuid &uuid)
         {
-            const bool changed = data.lodGroup != uuid;
-            data.lodGroup      = uuid;
-            if (changed || !lodGroupAsset) {
-                RefreshLodGroupAsset();
-            }
+            data.lodGroup = uuid;
+            OnDataChanged("lodGroup");
         }
         const Uuid &GetLodGroupUuid() const
         {
@@ -48,19 +45,23 @@ namespace sky::aurora {
             if (fieldName.empty() || fieldName == "lodGroup") {
                 RefreshLodGroupAsset();
             }
+            SceneComponentAdaptor<LodGroupComponentData>::OnDataChanged(fieldName);
         }
         void OnAttachToWorld() override
         {
             RefreshLodGroupAsset();
+            SceneComponentAdaptor<LodGroupComponentData>::OnAttachToWorld();
         }
         void OnSerialized() override
         {
             RefreshLodGroupAsset();
+            SceneComponentAdaptor<LodGroupComponentData>::OnSerialized();
         }
 
         void SetCastShadow(bool value)
         {
             data.castShadow = value;
+            OnDataChanged("castShadow");
         }
         bool GetCastShadow() const
         {
@@ -70,6 +71,7 @@ namespace sky::aurora {
         void SetReceiveShadow(bool value)
         {
             data.receiveShadow = value;
+            OnDataChanged("receiveShadow");
         }
         bool GetReceiveShadow() const
         {

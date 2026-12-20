@@ -31,6 +31,7 @@ sky_add_module(TARGET TerrainRender
 
 add_subdirectory(builder)
 add_subdirectory(physics)
+add_subdirectory(adaptor)
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
 

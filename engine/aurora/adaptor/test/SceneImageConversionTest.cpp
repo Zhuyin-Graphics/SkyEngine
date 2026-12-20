@@ -411,7 +411,8 @@ namespace {
                             return material;
                     return {};
                 },
-                {}, {}, SceneMaterialCompilation::Asynchronous);
+                {}, {}, SceneMaterialCompilation::Asynchronous,
+                SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
         }
         void TearDown() override
         {
@@ -600,13 +601,17 @@ TEST(SceneMaterialSource, DefinitionGeneratesKeysAndMigratesExactAliasesTransact
 TEST(SceneImageConversion, RefreshRetiresWatchesInsteadOfExhaustingLifetimeBudget)
 {
     size_t loads  = 0;
-    auto   source = CreateTestSceneAssetSource({}, [&](const Uuid &id) -> AssetPtr {
-        ++loads;
-        auto image = std::make_shared<Asset<Texture>>();
-        image->SetUuid(id);
-        image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
-        return image;
-    });
+    auto   source = CreateTestSceneAssetSource(
+        {},
+        [&](const Uuid &id) -> AssetPtr {
+            ++loads;
+            auto image = std::make_shared<Asset<Texture>>();
+            image->SetUuid(id);
+            image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
+            return image;
+        },
+        {}, {}, SceneMaterialCompilation::Synchronous,
+        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
     for (uint32_t i = 0; i < 1030; ++i) {
         const auto id = Uuid::CreateWithSeed(50000 + i);
         EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(id, {API::VULKAN, 9})));
@@ -618,13 +623,17 @@ TEST(SceneImageConversion, RefreshRetiresWatchesInsteadOfExhaustingLifetimeBudge
 TEST(SceneImageConversion, FullAssetBudgetKeepsExistingRequestsPollableAndReportsCapacity)
 {
     size_t loads  = 0;
-    auto   source = CreateTestSceneAssetSource({}, [&](const Uuid &id) -> AssetPtr {
-        ++loads;
-        auto image = std::make_shared<Asset<Texture>>();
-        image->SetUuid(id);
-        image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
-        return image;
-    });
+    auto   source = CreateTestSceneAssetSource(
+        {},
+        [&](const Uuid &id) -> AssetPtr {
+            ++loads;
+            auto image = std::make_shared<Asset<Texture>>();
+            image->SetUuid(id);
+            image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
+            return image;
+        },
+        {}, {}, SceneMaterialCompilation::Synchronous,
+        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
     for (uint32_t i = 0; i < 1024; ++i)
         ASSERT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(60000 + i), {API::VULKAN, 9})));
     EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(60000), {API::VULKAN, 9})));
@@ -805,7 +814,8 @@ TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOl
                 return materials[0];
             return {};
         },
-        {}, {}, SceneMaterialCompilation::Asynchronous);
+        {}, {}, SceneMaterialCompilation::Asynchronous,
+        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
     compiler->Release();
     const auto awaitMesh = [&] {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -1049,8 +1059,8 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
             manager->CreateBuildAsset(overrideMatId, Name(AssetTraits<Material>::ASSET_TYPE.data())));
         ASSERT_NE(matAsset, nullptr);
         MaterialTechniqueData technique;
-        technique.tag              = "opaque";
-        technique.program          = {{"fixture/Override.slang", "VSMain"}, {"fixture/Override.slang", "FSMain"}};
+        technique.tag               = "opaque";
+        technique.program           = {{"fixture/Override.slang", "VSMain"}, {"fixture/Override.slang", "FSMain"}};
         matAsset->Data().techniques = {technique};
         ASSERT_TRUE(manager->SaveAsset(matAsset, "scene-override-test"));
     }
@@ -1116,9 +1126,9 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
             manager->CreateBuildAsset(matId, Name(AssetTraits<Material>::ASSET_TYPE.data())));
         ASSERT_NE(matAsset, nullptr);
         MaterialTechniqueData technique;
-        technique.tag              = "opaque";
-        technique.program          = {{"fixture/InactiveTex.slang", "VSMain"}, {"fixture/InactiveTex.slang", "FSMain"}};
-        technique.aliases          = {{"image", "inactiveImage"}};
+        technique.tag               = "opaque";
+        technique.program           = {{"fixture/InactiveTex.slang", "VSMain"}, {"fixture/InactiveTex.slang", "FSMain"}};
+        technique.aliases           = {{"image", "inactiveImage"}};
         matAsset->Data().techniques = {technique};
         matAsset->Data().properties = {{"image", MaterialPropertyType::TEXTURE2D, missingTexId}};
         matAsset->AddDependencies(missingTexId);
@@ -1146,4 +1156,77 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
         ADD_FAILURE() << error->message;
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(result));
     EXPECT_EQ(manager->FindAsset(missingTexId), nullptr);
+}
+
+TEST(SceneMaterialSource, ResolveMeshEmitsMultiLodIndexBuffersAndDistances)
+{
+    InactiveMaterialCompiler compiler(false);
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    auto material = std::make_shared<LoadedMaterialAsset>();
+    MaterialTechniqueData technique;
+    technique.tag               = "opaque";
+    technique.program           = {{"fixture/Reload.slang", "VSMain"}, {"fixture/Reload.slang", "FSMain"}};
+    material->Data().techniques = {technique};
+
+    auto mesh = std::make_shared<LoadedSceneTestAsset<Mesh>>();
+    mesh->SetUuid(Uuid::Create());
+    mesh->Data()           = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+    mesh->Data().materials = {material->GetUuid()};
+
+    // Add 2 extra LODs referencing the first 6 and 3 indices of the cube.
+    const uint32_t stride = mesh->Data().indexType == uint32_t(IndexType::U32) ? 4u : 2u;
+    MeshLodData    lod1;
+    lod1.distance   = 25.f;
+    lod1.indexCount = 6;
+    lod1.indexSize  = 6 * stride;
+    lod1.subMeshes  = {{0, 6, 0}};
+    MeshLodData lod2;
+    lod2.distance   = 75.f;
+    lod2.indexCount = 3;
+    lod2.indexSize  = 3 * stride;
+    lod2.subMeshes  = {{0, 3, 0}};
+    mesh->Data().extraLods = {lod1, lod2};
+    mesh->Data().extraLodIndexData.emplace_back(mesh->Data().indexData.begin(), mesh->Data().indexData.begin() + lod1.indexSize);
+    mesh->Data().extraLodIndexData.emplace_back(mesh->Data().indexData.begin(), mesh->Data().indexData.begin() + lod2.indexSize);
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/Reload.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr {
+        if (id == mesh->GetUuid())
+            return mesh;
+        if (id == material->GetUuid())
+            return material;
+        return {};
+    });
+
+    const auto resolved = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(resolved));
+    const auto &res = *std::get<std::shared_ptr<const SceneMeshResources>>(resolved);
+    ASSERT_FALSE(res.parts.empty());
+    const auto meshPayloadIt = std::ranges::find_if(
+        res.payloads, [&](const auto &payload) { return payload && payload->resource == res.parts.front().mesh.resource && payload->mesh.has_value(); });
+    ASSERT_NE(meshPayloadIt, res.payloads.end());
+    const auto &payload = **meshPayloadIt;
+    ASSERT_EQ(payload.mesh->lods.size(), 3u);
+    EXPECT_EQ(payload.mesh->lods[0].command.indexCount, mesh->Data().indexCount);
+    EXPECT_EQ(payload.mesh->lods[1].command.indexCount, 6u);
+    EXPECT_EQ(payload.mesh->lods[2].command.indexCount, 3u);
+    EXPECT_EQ(payload.mesh->lods[1].offset % 4u, 0u);
+    EXPECT_EQ(payload.mesh->lods[2].offset % 4u, 0u);
+    EXPECT_GT(payload.mesh->lods[1].offset, payload.mesh->lods[0].offset);
+    EXPECT_GT(payload.mesh->lods[2].offset, payload.mesh->lods[1].offset);
+    ASSERT_EQ(payload.metadata.lodDistances.size(), 2u);
+    EXPECT_FLOAT_EQ(payload.metadata.lodDistances[0], 25.f);
+    EXPECT_FLOAT_EQ(payload.metadata.lodDistances[1], 75.f);
 }

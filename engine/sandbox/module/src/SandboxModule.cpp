@@ -828,6 +828,7 @@ namespace sky::editor {
         if (const auto *streaming = displayWorld->FindStreaming()) {
             streamStats = streaming->GetStats();
         }
+        const uint64_t bridgeEval = renderer.LastSceneBridgeEvaluatedActors();
         const uint32_t draws      = hasLastProfilerSample ? lastProfilerSample.drawCalls : 0u;
         const double   cpuMs      = hasLastProfilerSample ? lastProfilerSample.totalCpuMs : 0.0;
         const double   prepareMs  = hasLastProfilerSample ? lastProfilerSample.prepareMs : 0.0;
@@ -837,11 +838,11 @@ namespace sky::editor {
 
         LOG_I(TAG,
               "EDITOR_TOUR_FRAME wp=%s wp_idx=%zu frame=%u pos=(%.1f,%.1f,%.1f) activeCells=%zu readyCells=%zu prepCells=%zu failCells=%zu "
-              "matCells=%zu totalCells=%zu worldActors=%zu draws=%u cpuMs=%.3f prepareMs=%.3f encodeMs=%.3f gpuMs=%.3f "
+              "matCells=%zu totalCells=%zu worldActors=%zu bridgeEval=%llu draws=%u cpuMs=%.3f prepareMs=%.3f encodeMs=%.3f gpuMs=%.3f "
               "streamMs=%.3f renderTickMs=%.3f intervalMs=%.3f%s%s",
               curr.name.c_str(), cameraTour.waypointIdx, cameraTour.phaseFrame, pos.x, pos.y, pos.z, streamStats.activeCells,
               streamStats.readyCells, streamStats.preparingCells, streamStats.failedCells, streamStats.materializedCells, streamStats.totalCells,
-              displayWorld->GetActors().size(), draws, cpuMs, prepareMs, encodeMs, gpuMs,
+              displayWorld->GetActors().size(), static_cast<unsigned long long>(bridgeEval), draws, cpuMs, prepareMs, encodeMs, gpuMs,
               cameraTour.lastStreamingMs, cameraTour.lastRendererTickMs, intervalMs,
               streamStats.firstError.empty() ? "" : " err=", streamStats.firstError.c_str());
         if (cameraTour.phaseFrame % 15u == 0u) {

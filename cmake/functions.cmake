@@ -148,7 +148,7 @@ endfunction()
 
 function(sky_add_test)
     cmake_parse_arguments(TMP
-        ""
+        "NO_TEST"
         "TARGET;WORKING_DIR"
         "SOURCES;INCS;LIBS;LABELS"
         ${ARGN}
@@ -173,13 +173,15 @@ function(sky_add_test)
     endforeach()
     target_include_directories(${TMP_TARGET} PRIVATE ${TMP_INCS})
     target_link_libraries(${TMP_TARGET} ${TMP_LIBS})
-    add_test(
-        NAME ${TMP_TARGET}
-        COMMAND ${TMP_TARGET}
-        WORKING_DIRECTORY ${TMP_WORKING_DIR}
-    )
-    if(TMP_LABELS)
-        set_tests_properties(${TMP_TARGET} PROPERTIES LABELS "${TMP_LABELS}")
+    if(NOT TMP_NO_TEST)
+        add_test(
+            NAME ${TMP_TARGET}
+            COMMAND ${TMP_TARGET}
+            WORKING_DIRECTORY ${TMP_WORKING_DIR}
+        )
+        if(TMP_LABELS)
+            set_tests_properties(${TMP_TARGET} PROPERTIES LABELS "${TMP_LABELS}")
+        endif()
     endif()
     if(CURRENT_FOLDER)
         set_target_properties(${TMP_TARGET} PROPERTIES FOLDER ${CURRENT_FOLDER})
