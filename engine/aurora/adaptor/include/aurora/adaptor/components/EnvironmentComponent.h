@@ -18,6 +18,9 @@ namespace sky::aurora {
             if (archive.GetError().empty())
                 if (const auto error = ValidateSceneTsaa(loaded.tsaa))
                     archive.SetError(error->message);
+            if (archive.GetError().empty())
+                if (const auto error = ValidateScenePostProcessSettings(loaded.postProcess))
+                    archive.SetError(error->message);
             if (archive.GetError().empty() && loaded.tsaa.mode != SceneTsaaMode::NONE && !loaded.hdr)
                 archive.SetError("TSAA requires HDR scene rendering");
             if (archive.GetError().empty())
@@ -67,6 +70,18 @@ namespace sky::aurora {
         const SceneGiSettings &GetGiSettings() const
         {
             return data.gi;
+        }
+        bool SetPostProcessSettings(const ScenePostProcessSettings &value)
+        {
+            if (ValidateScenePostProcessSettings(value))
+                return false;
+            data.postProcess = value;
+            OnDataChanged("postProcess");
+            return true;
+        }
+        const ScenePostProcessSettings &GetPostProcessSettings() const
+        {
+            return data.postProcess;
         }
         const Uuid &GetDiffuseIrradiance() const
         {

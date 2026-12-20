@@ -270,6 +270,7 @@ namespace sky::aurora {
             draw.shader       = material->shader;
             draw.blend        = material->blend;
             draw.depth        = material->depth;
+            draw.cullMode     = material->cullMode;
             draw.scissor      = scissor;
             draw.attributes   = std::move(attributes);
             const auto handle = std::get<GraphBufferHandle>(buffer);

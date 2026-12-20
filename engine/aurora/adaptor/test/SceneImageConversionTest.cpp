@@ -1230,3 +1230,77 @@ TEST(SceneMaterialSource, ResolveMeshEmitsMultiLodIndexBuffersAndDistances)
     EXPECT_FLOAT_EQ(payload.metadata.lodDistances[0], 25.f);
     EXPECT_FLOAT_EQ(payload.metadata.lodDistances[1], 75.f);
 }
+
+TEST(SceneImageConversionTest, MaterialTexturesAcceptCompressedBcAndAstcFormatsWithMipSizes)
+{
+    const std::pair<PixelFormat, RenderImageFormat> cases[] = {
+        {PixelFormat::BC5_UNORM_BLOCK, RenderImageFormat::BC5_UNORM},
+        {PixelFormat::BC7_UNORM_BLOCK, RenderImageFormat::BC7_UNORM},
+        {PixelFormat::BC7_SRGB_BLOCK, RenderImageFormat::BC7_SRGB},
+        {PixelFormat::ASTC_4x4_UNORM_BLOCK, RenderImageFormat::ASTC_4x4_UNORM},
+        {PixelFormat::ASTC_4x4_SRGB_BLOCK, RenderImageFormat::ASTC_4x4_SRGB},
+        {PixelFormat::ASTC_6x6_UNORM_BLOCK, RenderImageFormat::ASTC_6x6_UNORM},
+        {PixelFormat::ASTC_8x8_SRGB_BLOCK, RenderImageFormat::ASTC_8x8_SRGB},
+    };
+    for (const auto &[pf, rf] : cases) {
+        auto tex = std::make_shared<LoadedTextureAsset>();
+        auto &d  = tex->Data();
+        d.width  = 8;
+        d.height = 8;
+        d.mipLevels = 2;
+        d.format    = pf;
+        const RenderImageLayout layout{8, 8, 2, 1, rf};
+        const auto              m0 = RenderImageMipByteSize(layout, 0);
+        const auto              m1 = RenderImageMipByteSize(layout, 1);
+        ASSERT_TRUE(m0.has_value() && m1.has_value());
+        d.dataSize = static_cast<uint32_t>(*m0 + *m1);
+        d.slices   = {{0, static_cast<uint32_t>(*m0), 0, 0, 0}, {static_cast<uint32_t>(*m0), static_cast<uint32_t>(*m1), 1, 0, 0}};
+        d.rawData.assign(d.dataSize, 0xAB);
+
+        const auto matRes = ConvertSceneImage(*tex, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+        ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(matRes));
+        const auto &payload = std::get<RenderResourcePayload>(matRes);
+        ASSERT_TRUE(payload.metadata.image.has_value());
+        EXPECT_EQ(payload.metadata.image->format, rf);
+        EXPECT_EQ(payload.bytes.size(), *m0 + *m1);
+
+        // Environment inputs remain strictly linear RGBA8/RGBA16F.
+        const auto envRes = ConvertSceneImage(*tex, {API::VULKAN, 9}, SceneImageUsage::ENVIRONMENT);
+        EXPECT_TRUE(std::holds_alternative<RendererError>(envRes));
+    }
+}
+
+TEST(SceneMaterialSource, ResolveMaterialPropagatesBackAndFrontFaceCulling)
+{
+    InactiveMaterialCompiler compiler(false);
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    auto material = std::make_shared<LoadedMaterialAsset>();
+    MaterialTechniqueData technique;
+    technique.tag                        = "opaque";
+    technique.program                    = {{"fixture/Reload.slang", "VSMain"}, {"fixture/Reload.slang", "FSMain"}};
+    technique.renderState.rasterState.cullMode = CullModeFlagBits::BACK;
+    material->Data().techniques          = {technique};
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/Reload.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr { return id == material->GetUuid() ? material : AssetPtr{}; });
+    VertexSemanticMask mask;
+    mask.Set(VertexSemantic::POSITION);
+    const auto resolved = source->ResolveMaterial(material->GetUuid(), {API::VULKAN, 9}, mask);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(resolved));
+    const auto &res = *std::get<std::shared_ptr<const SceneMaterialResources>>(resolved);
+    ASSERT_TRUE(res.material.material.has_value());
+    ASSERT_EQ(res.material.material->techniques.size(), 1u);
+    EXPECT_EQ(res.material.material->techniques[0].program.cullMode, CullModeFlagBits::BACK);
+}

@@ -1304,18 +1304,20 @@ namespace sky::aurora {
                             return RendererError{RendererErrorCode::UNSUPPORTED,
                                                  "Material technique does not match the component InstanceBatch buffer contract: " + authored.tag};
                         }
-                        const auto &state  = authored.renderState;
-                        const auto &raster = state.rasterState;
+                        const auto &state     = authored.renderState;
+                        const auto &raster    = state.rasterState;
+                        const bool  validCull = raster.cullMode == CullModeFlagBits::NONE || raster.cullMode == CullModeFlagBits::BACK ||
+                                                raster.cullMode == CullModeFlagBits::FRONT;
                         if (state.alphaToCoverage || state.depthStencil.stencilTest || state.depthStencil.minDepth != 0 ||
                             state.depthStencil.maxDepth != 1 || raster.depthClampEnable || raster.rasterizerDiscardEnable || raster.depthBiasEnable ||
-                            raster.depthClipEnable || raster.lineWidth != 1 || raster.cullMode != CullModeFlagBits::NONE ||
-                            raster.polygonMode != PolygonMode::FILL) {
+                            raster.depthClipEnable || raster.lineWidth != 1 || !validCull || raster.polygonMode != PolygonMode::FILL) {
                             return RendererError{.code    = RendererErrorCode::UNSUPPORTED,
                                                  .message = "Scene material raster/stencil state is unsupported"};
                         }
-                        program.depth = {.test    = bool(state.depthStencil.depthTest),
-                                         .write   = bool(state.depthStencil.depthWrite),
-                                         .compare = state.depthStencil.compareOp};
+                        program.cullMode = raster.cullMode;
+                        program.depth    = {.test    = bool(state.depthStencil.depthTest),
+                                            .write   = bool(state.depthStencil.depthWrite),
+                                            .compare = state.depthStencil.compareOp};
                         if (state.blendStates.size() > 1) {
                             return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene material has multiple blend targets"};
                         }

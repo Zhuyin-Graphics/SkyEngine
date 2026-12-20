@@ -11,6 +11,7 @@
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/IRenderer.h>
 #include <aurora/renderer/ISkeletalPoseSource.h>
@@ -819,6 +820,38 @@ TEST_F(SceneBridgeTest, InitialInvalidGroundAlbedoNeverPublishesSceneSettings)
     ASSERT_EQ(valid.extensions.size(), 1u);
     const SceneViewSettings expected{.hdr = 1, .cloudMultipleScattering = 0, .groundAlbedo = {0.f, 0.5f, 1.f}};
     EXPECT_EQ(valid.extensions.front().bytes, SceneViewInput(Name("aurora.scene"), {0, 1}, expected).bytes);
+}
+
+TEST_F(SceneBridgeTest, EnvironmentPostProcessSettingsEmitValidatedExtension)
+{
+    auto *environment = world->CreateActor()->AddComponent<EnvironmentComponent>();
+    bridge.SetWorld(world.Get());
+    const auto sync = [&] {
+        FramePacket packet;
+        packet.sequence = ++sequence;
+        EXPECT_FALSE(bridge.Append(packet, SCENE, {0, 1}));
+        return packet;
+    };
+    EXPECT_EQ(sync().extensions.size(), 1u);
+
+    ScenePostProcessSettings post;
+    post.gtao.enabled   = true;
+    post.gtao.radius    = 2.5f;
+    post.gtao.intensity = 0.75f;
+    post.ssr.enabled    = true;
+    post.ssr.intensity  = 0.6f;
+    EXPECT_TRUE(environment->SetPostProcessSettings(post));
+
+    const auto enabled = sync();
+    ASSERT_EQ(enabled.extensions.size(), 2u);
+    EXPECT_EQ(enabled.extensions[1].bytes, ScenePostProcessInput(Name("aurora.scene"), {0, 1}, post).bytes);
+
+    ScenePostProcessSettings invalid = post;
+    invalid.gtao.directions          = 0u;
+    EXPECT_FALSE(environment->SetPostProcessSettings(invalid));
+
+    EXPECT_TRUE(environment->SetHdr(false));
+    EXPECT_EQ(sync().extensions.size(), 1u);
 }
 
 TEST(SceneMeshConversion, SharedSectionsValidateIndicesAndOwnedBacking)

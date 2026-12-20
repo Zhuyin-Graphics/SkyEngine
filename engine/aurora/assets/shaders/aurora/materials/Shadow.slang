@@ -19,6 +19,10 @@ float4 VSMain(float3 position : POSITION) : SV_Position
 #else
     float4x4 drawWorld = gSceneBatch.world;
 #endif
-    return mul(gShadowPass.lightViewProjection, mul(drawWorld, float4(position, 1)));
+    float4 clipPos = mul(gShadowPass.lightViewProjection, mul(drawWorld, float4(position, 1)));
+    // Pancake casters behind the orthographic light near plane onto z=0 to avoid shadow holes.
+    if (gShadowPass.shadowDepthParams.x > 0.5)
+        clipPos.z = max(clipPos.z, 0.0);
+    return clipPos;
 }
 void FSMain() {}
