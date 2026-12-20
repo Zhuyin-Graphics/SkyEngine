@@ -25,6 +25,11 @@ namespace sky::phy {
                         return nullptr;
                     }
                     asset->BlockUntilLoaded();
+                    if (!asset->IsLoaded()) {
+                        LOG_E("JoltMesh", "Physics mesh asset failed to load (%s): %s", AssetLoadErrorToString(asset->GetLoadError()),
+                              assetUuid.ToString().c_str());
+                        return nullptr;
+                    }
                     std::string error;
                     auto        mesh = ConvertAuroraCollisionMesh(*asset, error);
                     if (!mesh)

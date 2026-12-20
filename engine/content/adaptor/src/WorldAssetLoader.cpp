@@ -14,13 +14,29 @@ namespace sky::content {
                     error = "World product path is empty";
                     return false;
                 }
-                const auto product = AssetManager::Get()->LoadAssetFromPath<World>(std::string(path), AssetLoadPolicy::ProductsOnly);
-                if (!product) {
-                    error = "World product is missing or has the wrong type: " + std::string(path);
+                AssetLoadError loadError = AssetLoadError::None;
+                const auto     productId = AssetManager::Get()->ResolveAssetPath(path, AssetLoadPolicy::ProductsOnly);
+                if (!productId) {
+                    error = "World product path is missing or ambiguous: " + std::string(path);
                     return false;
                 }
+                const auto rawProduct = AssetManager::Get()->LoadAsset(productId, AssetLoadPolicy::ProductsOnly, &loadError);
+                if (!rawProduct) {
+                    error = "World product failed to open (" + std::string(AssetLoadErrorToString(loadError)) + "): " + std::string(path);
+                    return false;
+                }
+                if (rawProduct->GetType() != Name(std::string(AssetTraits<World>::ASSET_TYPE).c_str())) {
+                    error = "World product has wrong asset type: " + std::string(path);
+                    return false;
+                }
+                const auto product = std::static_pointer_cast<Asset<World>>(rawProduct);
                 product->BlockUntilLoaded();
-                if (!product->IsLoaded() || !product->Data().IsLoadValid()) {
+                if (!product->IsLoaded()) {
+                    error = "World product failed to decode (" + std::string(AssetLoadErrorToString(product->GetLoadError())) + "): " +
+                            std::string(path);
+                    return false;
+                }
+                if (!product->Data().IsLoadValid()) {
                     error = "World product is invalid: " + product->Data().GetLoadError();
                     return false;
                 }

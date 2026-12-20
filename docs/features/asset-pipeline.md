@@ -2,7 +2,7 @@
 title: "Asset Pipeline"
 description: "Source identities, the mounted source namespace, product bundles, loading, cook configuration and the dependency graph."
 module: "framework"
-updated: "2026-10-26"
+updated: "2026-12-19"
 ---
 
 ## Overview
@@ -75,18 +75,43 @@ The type is a single `AssetTypeId` string shared by the builder registry, the ha
 2. **Source catalog** (`ISourceCatalog`, level 2, editor only): `ResolvePath` / `Exists` / `GetType` / `GetTarget` /
    `GetSourcePath`, backed by `AssetDataBase`; the runtime injects an empty catalog.
 
-## Loading and on-demand cook
+## Loading, dependency decoupling, and on-demand cook
 
-`AssetManager::LoadAsset(uuid)`:
+`AssetManager::LoadAsset(uuid, policy, outError)` and `LoadAssetAsync(uuid, policy)` load **only the requested
+single asset**. `SPRD` `header.dependencies` remain pure static reference metadata (for `ProductAudit`, packaging
+closure traversal, `BuildDependencyGraph`, hot-reload `reverseDeps`, and explicit closure loading); a single-asset load
+never implicitly loads dependencies or cascades a missing/corrupt child product into parent failure.
 
-1. **Product exists** -> deserialize on the asset thread pool, loading dependencies first.
-2. **Product missing + source exists** (editor) -> create the typed asset, return it in **LOADING**, and schedule an
-   in-process cook on a dedicated cook pool (coalesced per UUID). On success the asset becomes **LOADED**; on failure it
-   becomes **FAILED** and a later load re-attempts.
-3. **Product missing + no source / runtime** -> hard error.
+1. **Product exists** -> deserialize the requested asset on the asset loader pool; sibling or child references remain
+   plain `Uuid` fields for each domain consumer to load lazily or skip (e.g. overridden materials, inactive textures,
+   out-of-range streaming cells).
+2. **Product missing + source exists** (`AssetLoadPolicy::AllowCook`, editor) -> create the typed asset placeholder,
+   return it in **LOADING**, and schedule an in-process cook on the cook pool (coalesced per UUID/owner under the slot
+   lock so synchronous completions cannot race). On success the asset decodes and becomes **LOADED**; on failure it
+   becomes **FAILED** with a structured `AssetLoadError`, and a later load re-attempts.
+3. **Product missing + no source / `ProductsOnly`** -> immediate error (`AssetLoadError::MissingProduct`), no cook is
+   started.
 
-The wait handle (a future) is established before the cook is scheduled so `BlockUntilLoaded` unblocks on
-LOADED/FAILED. `BlockUntilLoaded` must not be called from the executor's loader or cook pool threads.
+Every failed load records an `AssetLoadError` (accessible via `AssetBase::GetLoadError()`, `outError`,
+`AssetLoadRequest::GetError()`, and `IAssetEvent::OnAssetLoadFinished(status, error)`). Terminal publication writes
+`loadError`, publishes `status` with release semantics, synchronously completes the load barrier so
+`BlockUntilLoaded()` / `IsReady()` observers immediately see the terminal status/error, and posts main-thread
+callbacks (`OnAssetLoaded` + `OnAssetLoadFinished`). `BlockUntilLoaded` must not be called from the executor's loader
+or cook pool threads.
+
+### Explicit closure loading
+
+Callers that genuinely require a full transitive graph before proceeding (such as preloading bundles, editor preview
+preflight, or export validation) use `AssetManager::LoadAssetClosure(rootUuid, policy)` /
+`LoadAssetClosureAsync(rootUuid, policy)`:
+
+- Walks `header.dependencies` depth-first with sibling prefetch, diamond deduplication, and deterministic cycle
+  detection (`AssetLoadError::DependencyCycle`, `AssetClosureResult::hasCycle`), honoring the caller's
+  `AssetLoadPolicy` at every node.
+- Strongly pins every visited asset in `AssetClosureResult::assets` so weak cache entries stay alive for the lifetime
+  of the result.
+- Reports structured per-node failures (`AssetClosureResult::failures`, `Succeeded()`, `Find()`), allowing callers to
+  inspect exact failed UUIDs and reasons while retaining loaded nodes.
 
 ## Cook configuration
 
@@ -104,6 +129,9 @@ LOADED/FAILED. `BlockUntilLoaded` must not be called from the executor's loader 
 `IAssetDependencyProvider` exposes forward `Dependencies`, reverse `Dependents` (by inversion) and full-graph
 iteration. `AssetDependencyGraph` is the concrete store. Forward edges come from product headers at runtime and from
 `AssetSourceInfo::dependencies` in the editor; dependencies are not stored in `assets.jsonl` or `product.index`.
+At runtime, `AssetManager` maintains paired forward and reverse dependency edge maps updated on load, product
+publication, and product removal so hot-reload notifications (`GetReverseDependencies`) never retain stale edges after
+dependencies change or products are deleted.
 
 ## World asset roots and package audit
 
@@ -159,8 +187,11 @@ current contract; it supersedes the product-group portions of `refactor-asset-pr
 
 ## Async execution
 
-`AssetExecutor` owns two `sky::ThreadPool` instances: the **loader pool** for deserialization and the **cook pool** for
-in-process cooking, so a cook never occupies a loader worker. `Asset::AsyncTask` is a task node plus a future.
+`AssetExecutor` owns three `sky::ThreadPool` instances: the **loader pool** for single-asset deserialization, the
+**cook pool** for in-process cooking, and the **I/O pool** (also used by `LoadAssetClosureAsync`), so a cook or
+closure wait never starves a loader worker. Single-asset completion uses a standalone idempotent `AssetLoadBarrier`
+(`std::promise<void>` + `std::shared_future<void>`, decoupled from `ThreadPool::TaskNode`), so load barriers resolve
+synchronously without an extra thread-pool hop.
 `Framework`'s public headers no longer expose taskflow.
 
 ## Source-asset mutation
@@ -215,7 +246,9 @@ uuid = Uuid::CreateWithSeed(hash);
 | `AssetDataBase` | Source catalog, manifests, mutation, build entry |
 | `ISourceCatalog` | Narrow editor-side query interface used by the loader |
 | `AssetIndexFile` / `AssetIndexFileCache` | Generic keyed JSON-Lines index file + parsed cache (backs `assets.jsonl` and `product.index`) |
-| `AssetManager` | Product bundles, product index, loading |
+| `AssetManager` | Product bundles, product index, single-asset loading and explicit closure loading |
+| `AssetClosureRequest` / `AssetClosureResult` | Explicit transitive dependency closure loading, strong pins and per-node failure reporting |
+| `AssetLoadError` | Structured single-asset and closure load error taxonomy |
 | `CookConfig` | Project + asset cook target resolution |
 | `AssetDependencyGraph` | Forward/reverse dependency queries |
 | `AssetExecutor` | Loader/cook thread pools |

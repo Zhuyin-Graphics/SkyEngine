@@ -5,6 +5,7 @@
 #pragma once
 
 #include <core/event/Event.h>
+#include <framework/asset/Asset.h>
 
 namespace sky {
 
@@ -20,6 +21,7 @@ namespace sky {
 
         virtual void OnAssetBuildFinished(const AssetBuildResult &result) {}
         virtual void OnAssetLoaded() {}
+        virtual void OnAssetLoadFinished(AssetBase::Status status, AssetLoadError error) {}
         virtual void OnAssetReload() {}
         virtual void OnAssetReset() {}
     };

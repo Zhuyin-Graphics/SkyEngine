@@ -2,13 +2,21 @@
 // LodGroupAssetData round-trip and version-guard tests.
 //
 
+#include <aurora/adaptor/assets/ImageAsset.h>
 #include <aurora/adaptor/assets/LodGroupAsset.h>
+#include <aurora/adaptor/components/LodGroupComponent.h>
 
 #include <core/archive/MemoryStreamArchive.h>
+#include <core/file/FileSystem.h>
+#include <framework/asset/AssetExecutor.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/serialization/BinaryArchive.h>
+#include <framework/world/World.h>
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <limits>
 
 using namespace sky;
@@ -97,4 +105,98 @@ TEST(LodGroupAssetTest, RejectsOversizedCountAndNonFiniteScreenSizeWithoutClobbe
         EXPECT_FALSE(reader.IsValid());
         EXPECT_EQ(existing.levels.size(), 3u);
     }
+}
+
+TEST(LodGroupComponentTest, ProductsOnlyLifecycleAndErrorStates)
+{
+    struct TempBundleGuard {
+        std::filesystem::path root;
+        ~TempBundleGuard()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+    } guard;
+
+    std::error_code ec;
+    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-lodgroup-comp-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    auto               *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "lodgroup-test"));
+
+    const Uuid missingId     = Uuid::Create();
+    const Uuid wrongTypeId   = Uuid::Create();
+    const Uuid lodId         = Uuid::Create();
+    const Uuid missingMeshId = Uuid::Create();
+
+    {
+        auto tex = std::static_pointer_cast<Asset<aurora::Texture>>(
+            manager->CreateBuildAsset(wrongTypeId, Name(AssetTraits<aurora::Texture>::ASSET_TYPE.data())));
+        ASSERT_NE(tex, nullptr);
+        tex->Data().width    = 1;
+        tex->Data().height   = 1;
+        tex->Data().format   = aurora::PixelFormat::RGBA8_UNORM;
+        tex->Data().dataSize = 4;
+        tex->Data().slices   = {{0, 4, 0}};
+        const std::vector<uint8_t> px{255, 255, 255, 255};
+        tex->AddBulk(px.data(), px.size());
+        ASSERT_TRUE(manager->SaveAsset(tex, "lodgroup-test"));
+    }
+
+    {
+        auto lod = std::static_pointer_cast<Asset<aurora::LodGroup>>(
+            manager->CreateBuildAsset(lodId, Name(AssetTraits<aurora::LodGroup>::ASSET_TYPE.data())));
+        ASSERT_NE(lod, nullptr);
+        lod->Data().levels.push_back({0.5f, missingMeshId});
+        lod->AddDependencies(missingMeshId);
+        ASSERT_TRUE(manager->SaveAsset(lod, "lodgroup-test"));
+    }
+
+    WorldPtr world = World::CreateWorld();
+    auto    *comp  = world->CreateActor()->AddComponent<aurora::LodGroupComponent>();
+    ASSERT_NE(comp, nullptr);
+    EXPECT_EQ(comp->GetLoadPolicy(), AssetLoadPolicy::ProductsOnly);
+
+    comp->SetLodGroupUuid(missingId);
+    EXPECT_TRUE(comp->HasLodGroupFailed());
+    EXPECT_EQ(comp->GetLodGroupLoadError(), AssetLoadError::MissingProduct);
+    EXPECT_FALSE(comp->IsLodGroupLoaded());
+    EXPECT_EQ(comp->GetLodGroupAsset(), nullptr);
+
+    comp->SetLodGroupUuid(wrongTypeId);
+    EXPECT_TRUE(comp->HasLodGroupFailed());
+    EXPECT_EQ(comp->GetLodGroupLoadError(), AssetLoadError::TypeMismatch);
+    EXPECT_EQ(comp->GetLodGroupAsset(), nullptr);
+
+    // Valid LodGroup whose declared level mesh is absent must still load cleanly.
+    comp->SetLodGroupUuid(lodId);
+    ASSERT_NE(comp->GetLodGroupAsset(), nullptr);
+    comp->GetLodGroupAsset()->BlockUntilLoaded();
+    EXPECT_TRUE(comp->IsLodGroupLoaded());
+    EXPECT_FALSE(comp->HasLodGroupFailed());
+    EXPECT_EQ(comp->GetLodGroupLoadError(), AssetLoadError::None);
+    ASSERT_EQ(comp->GetLodGroupAsset()->Data().levels.size(), 1u);
+    EXPECT_EQ(comp->GetLodGroupAsset()->Data().levels[0].mesh, missingMeshId);
+
+    // Deserialization and data edits trigger asset refresh without requiring SetLodGroupUuid().
+    auto *deserialized = world->CreateActor()->AddComponent<aurora::LodGroupComponent>();
+    ASSERT_NE(deserialized, nullptr);
+    static_cast<aurora::LodGroupComponentData *>(deserialized->GetPersistentData())->lodGroup = lodId;
+    deserialized->OnSerialized();
+    ASSERT_NE(deserialized->GetLodGroupAsset(), nullptr);
+    deserialized->GetLodGroupAsset()->BlockUntilLoaded();
+    EXPECT_TRUE(deserialized->IsLodGroupLoaded());
+
+    auto *edited = world->CreateActor()->AddComponent<aurora::LodGroupComponent>();
+    ASSERT_NE(edited, nullptr);
+    ASSERT_TRUE(edited->EditData([&](aurora::LodGroupComponentData &d) { d.lodGroup = lodId; }, "lodGroup"));
+    ASSERT_NE(edited->GetLodGroupAsset(), nullptr);
+    edited->GetLodGroupAsset()->BlockUntilLoaded();
+    EXPECT_TRUE(edited->IsLodGroupLoaded());
 }

@@ -129,3 +129,33 @@ TEST(RecastModuleLoadTest, InvalidWorldConfigIsRejectedByValidatorAndFactory)
     EXPECT_EQ(registry.Create(name, *world, value), nullptr);
     manager.UnLoadModules();
 }
+
+TEST(RecastModuleLoadTest, CollectsNavMeshAssetReferenceFromSubSystemConfig)
+{
+    ModuleManager manager;
+    manager.RegisterModule({"RecastNavigation", {}});
+    manager.TopoSort();
+    ASSERT_TRUE(manager.LoadModules({}));
+    manager.StartModules();
+
+    const Name  name(ai::INavigationSystem::NAME.data());
+    auto       &registry     = WorldSubSystemRegistry::Get();
+    const auto *registration = registry.GetRegistration(name);
+    ASSERT_NE(registration, nullptr);
+    ASSERT_TRUE(static_cast<bool>(registration->collectAssetReferences));
+
+    ai::NavigationSubSystemConfig      emptyConfig;
+    std::vector<AssetProductReference> refs;
+    std::string                        error;
+    ASSERT_TRUE(registration->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, emptyConfig), refs, error)) << error;
+    EXPECT_TRUE(refs.empty());
+
+    ai::NavigationSubSystemConfig boundConfig;
+    boundConfig.navMeshAsset = Uuid::Create();
+    ASSERT_TRUE(registration->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, boundConfig), refs, error)) << error;
+    ASSERT_EQ(refs.size(), 1u);
+    EXPECT_EQ(refs[0].uuid, boundConfig.navMeshAsset);
+    EXPECT_EQ(refs[0].type, "NaviMesh");
+
+    manager.UnLoadModules();
+}

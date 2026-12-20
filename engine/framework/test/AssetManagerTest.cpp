@@ -639,10 +639,18 @@ TEST_F(AssetManagerTest, BuilderTest)
     auto asset = AssetManager::Get()->LoadAsset<T3Data>(src->uuid);
     ASSERT_NE(asset, nullptr);
     asset->BlockUntilLoaded();
+    ASSERT_TRUE(asset->IsLoaded());
+
+    // Single-asset LoadAsset loads T3 without implicitly preloading transitive dependencies;
+    // explicit closure loading cooks/loads and strongly pins the full dependency closure.
+    const auto closure = AssetManager::Get()->LoadAssetClosure(src->uuid, AssetLoadPolicy::AllowCook);
+    ASSERT_TRUE(closure.Succeeded());
 
     auto &data = asset->Data();
-    auto  t1   = AssetManager::Get()->FindAsset<T1Data>(data.t1);
-    auto  t2   = AssetManager::Get()->FindAsset<T2Data>(data.t2);
+    auto  t1   = closure.Find<T1Data>(data.t1);
+    auto  t2   = closure.Find<T2Data>(data.t2);
+    ASSERT_NE(t1, nullptr);
+    ASSERT_NE(t2, nullptr);
 
     ASSERT_EQ(t1->Data().v, 1);
     ASSERT_EQ(t2->Data().v, 2.f);

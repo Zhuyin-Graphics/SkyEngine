@@ -21,18 +21,41 @@ namespace sky::aurora {
 
         static void Reflect(SerializationContext *context);
 
+        void SetLoadPolicy(AssetLoadPolicy policy)
+        {
+            loadPolicy = policy;
+        }
+        AssetLoadPolicy GetLoadPolicy() const
+        {
+            return loadPolicy;
+        }
+
         void SetLodGroupUuid(const Uuid &uuid)
         {
-            data.lodGroup = uuid;
-            const auto current = lodGroupAsset ? lodGroupAsset->GetUuid() : Uuid::GetEmpty();
-            if (current == uuid) {
-                return;
+            const bool changed = data.lodGroup != uuid;
+            data.lodGroup      = uuid;
+            if (changed || !lodGroupAsset) {
+                RefreshLodGroupAsset();
             }
-            lodGroupAsset = uuid ? AssetManager::Get()->LoadAsset<sky::aurora::LodGroup>(uuid) : std::shared_ptr<Asset<sky::aurora::LodGroup>>{};
         }
         const Uuid &GetLodGroupUuid() const
         {
             return data.lodGroup;
+        }
+
+        void OnDataChanged(std::string_view fieldName = {}) override
+        {
+            if (fieldName.empty() || fieldName == "lodGroup") {
+                RefreshLodGroupAsset();
+            }
+        }
+        void OnAttachToWorld() override
+        {
+            RefreshLodGroupAsset();
+        }
+        void OnSerialized() override
+        {
+            RefreshLodGroupAsset();
         }
 
         void SetCastShadow(bool value)
@@ -53,7 +76,7 @@ namespace sky::aurora {
             return data.receiveShadow;
         }
 
-        // Loaded asset payload (null until the async load completes).
+        // Loaded asset payload (null until the async load completes or if unavailable).
         Asset<sky::aurora::LodGroup> *GetLodGroupAsset() const
         {
             return lodGroupAsset.get();
@@ -62,9 +85,53 @@ namespace sky::aurora {
         {
             return lodGroupAsset && lodGroupAsset->IsLoaded();
         }
+        bool HasLodGroupFailed() const
+        {
+            return missingLodGroup || (lodGroupAsset && lodGroupAsset->GetStatus() == AssetBase::Status::FAILED);
+        }
+        AssetLoadError GetLodGroupLoadError() const
+        {
+            if (lodGroupAsset && lodGroupAsset->GetStatus() == AssetBase::Status::FAILED) {
+                return lodGroupAsset->GetLoadError();
+            }
+            return lastError;
+        }
 
     private:
+        void RefreshLodGroupAsset()
+        {
+            if (!data.lodGroup) {
+                lodGroupAsset.reset();
+                missingLodGroup = false;
+                lastError       = AssetLoadError::None;
+                return;
+            }
+            if (lodGroupAsset && lodGroupAsset->GetUuid() == data.lodGroup && lodGroupAsset->GetStatus() != AssetBase::Status::FAILED) {
+                return;
+            }
+            AssetLoadError err = AssetLoadError::None;
+            const auto     raw = AssetManager::Get()->LoadAsset(data.lodGroup, loadPolicy, &err);
+            if (!raw) {
+                lodGroupAsset.reset();
+                missingLodGroup = true;
+                lastError       = err != AssetLoadError::None ? err : AssetLoadError::MissingProduct;
+                return;
+            }
+            if (raw->GetType() != Name(std::string(AssetTraits<sky::aurora::LodGroup>::ASSET_TYPE).c_str())) {
+                lodGroupAsset.reset();
+                missingLodGroup = true;
+                lastError       = AssetLoadError::TypeMismatch;
+                return;
+            }
+            lodGroupAsset   = std::static_pointer_cast<Asset<sky::aurora::LodGroup>>(raw);
+            missingLodGroup = false;
+            lastError       = AssetLoadError::None;
+        }
+
+        AssetLoadPolicy                               loadPolicy      = AssetLoadPolicy::ProductsOnly;
         std::shared_ptr<Asset<sky::aurora::LodGroup>> lodGroupAsset;
+        bool                                          missingLodGroup = false;
+        AssetLoadError                                lastError       = AssetLoadError::None;
     };
 
 } // namespace sky::aurora

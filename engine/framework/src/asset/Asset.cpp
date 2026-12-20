@@ -10,6 +10,26 @@
 
 namespace sky {
 
+    const char *AssetLoadErrorToString(AssetLoadError error) noexcept
+    {
+        switch (error) {
+        case AssetLoadError::None: return "None";
+        case AssetLoadError::InvalidUuid: return "InvalidUuid";
+        case AssetLoadError::MissingProduct: return "MissingProduct";
+        case AssetLoadError::InactiveGeneratedProduct: return "InactiveGeneratedProduct";
+        case AssetLoadError::CorruptProduct: return "CorruptProduct";
+        case AssetLoadError::MissingHandler: return "MissingHandler";
+        case AssetLoadError::TypeMismatch: return "TypeMismatch";
+        case AssetLoadError::DecodeFailed: return "DecodeFailed";
+        case AssetLoadError::CookFailed: return "CookFailed";
+        case AssetLoadError::DependencyCycle: return "DependencyCycle";
+        case AssetLoadError::DependencyFailed: return "DependencyFailed";
+        case AssetLoadError::Cancelled: return "Cancelled";
+        case AssetLoadError::END: break;
+        }
+        return "Unknown";
+    }
+
     void AssetBase::AddBulk(const void *data, size_t size)
     {
         if (size != 0 && data != nullptr) {
@@ -28,8 +48,7 @@ namespace sky {
     ProductStatus AssetBase::SetImmutableBulk(std::shared_ptr<const ImmutableAssetBulk> payload)
     {
         std::lock_guard<std::mutex> lock(bulkMutex);
-        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || bulkFile != nullptr || ownedBulk != nullptr || GetAsyncNode() ||
-            GetWaitHandle().valid()) {
+        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || bulkFile != nullptr || ownedBulk != nullptr || GetWaitHandle().valid()) {
             return {ProductError::InvalidData, "Immutable bulk requires a fresh build asset with no mutable or streamed payload"};
         }
         immutableBulk = std::move(payload);

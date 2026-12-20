@@ -14,8 +14,13 @@
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <chrono>
 #include <condition_variable>
+#include <core/file/FileSystem.h>
 #include <cstring>
+#include <filesystem>
 #include <framework/asset/AssetEvent.h>
+#include <framework/asset/AssetExecutor.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/world/World.h>
 #include <future>
 #include <gtest/gtest.h>
@@ -986,4 +991,159 @@ TEST_F(AsyncSceneMaterialSource, MeshPayloadCacheRebuildsWhenSectionCountChanges
     ASSERT_TRUE(ready->payloads.front()->mesh);
     ASSERT_EQ(ready->payloads.front()->mesh->lods.size(), 1u);
     EXPECT_EQ(ready->payloads.front()->mesh->lods[0].sections.size(), 2u);
+}
+
+TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWithOverrideMaterial)
+{
+    InactiveMaterialCompiler compiler;
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    struct TempBundleGuard {
+        std::filesystem::path root;
+        ~TempBundleGuard()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+    } guard;
+
+    std::error_code ec;
+    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-override-mat-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    auto               *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "scene-override-test"));
+
+    const Uuid meshId              = Uuid::Create();
+    const Uuid missingDefaultMatId = Uuid::Create();
+    const Uuid overrideMatId       = Uuid::Create();
+
+    {
+        auto meshAsset = std::static_pointer_cast<Asset<Mesh>>(
+            manager->CreateBuildAsset(meshId, Name(AssetTraits<Mesh>::ASSET_TYPE.data())));
+        ASSERT_NE(meshAsset, nullptr);
+        auto cube         = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+        cube.materials    = {missingDefaultMatId};
+        cube.vertexOffset = 0;
+        cube.indexOffset  = cube.vertexData.size();
+        meshAsset->Data() = cube;
+        meshAsset->AddBulk(cube.vertexData.data(), cube.vertexData.size());
+        meshAsset->AddBulk(cube.indexData.data(), cube.indexData.size());
+        meshAsset->AddDependencies(missingDefaultMatId);
+        ASSERT_TRUE(manager->SaveAsset(meshAsset, "scene-override-test"));
+    }
+    {
+        auto matAsset = std::static_pointer_cast<Asset<Material>>(
+            manager->CreateBuildAsset(overrideMatId, Name(AssetTraits<Material>::ASSET_TYPE.data())));
+        ASSERT_NE(matAsset, nullptr);
+        MaterialTechniqueData technique;
+        technique.tag              = "opaque";
+        technique.program          = {{"fixture/Override.slang", "VSMain"}, {"fixture/Override.slang", "FSMain"}};
+        matAsset->Data().techniques = {technique};
+        ASSERT_TRUE(manager->SaveAsset(matAsset, "scene-override-test"));
+    }
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/Override.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/Override.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
+        return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly);
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto       result   = source->ResolveMesh(meshId, overrideMatId, {API::VULKAN, 9});
+    while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        result = source->ResolveMesh(meshId, overrideMatId, {API::VULKAN, 9});
+    }
+    if (const auto *error = std::get_if<RendererError>(&result))
+        ADD_FAILURE() << error->message;
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(result));
+    EXPECT_EQ(manager->FindAsset(missingDefaultMatId), nullptr);
+}
+
+TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResolves)
+{
+    InactiveMaterialCompiler compiler(false);
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    struct TempBundleGuard {
+        std::filesystem::path root;
+        ~TempBundleGuard()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+    } guard;
+
+    std::error_code ec;
+    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-inactive-tex-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    auto               *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "scene-inactive-test"));
+
+    const Uuid matId        = Uuid::Create();
+    const Uuid missingTexId = Uuid::Create();
+    {
+        auto matAsset = std::static_pointer_cast<Asset<Material>>(
+            manager->CreateBuildAsset(matId, Name(AssetTraits<Material>::ASSET_TYPE.data())));
+        ASSERT_NE(matAsset, nullptr);
+        MaterialTechniqueData technique;
+        technique.tag              = "opaque";
+        technique.program          = {{"fixture/InactiveTex.slang", "VSMain"}, {"fixture/InactiveTex.slang", "FSMain"}};
+        technique.aliases          = {{"image", "inactiveImage"}};
+        matAsset->Data().techniques = {technique};
+        matAsset->Data().properties = {{"image", MaterialPropertyType::TEXTURE2D, missingTexId}};
+        matAsset->AddDependencies(missingTexId);
+        ASSERT_TRUE(manager->SaveAsset(matAsset, "scene-inactive-test"));
+    }
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/InactiveTex.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/InactiveTex.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
+        return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly);
+    });
+
+    VertexSemanticMask mask;
+    mask.Set(VertexSemantic::POSITION);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto       result   = source->ResolveMaterial(matId, {API::VULKAN, 9}, mask);
+    while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        result = source->ResolveMaterial(matId, {API::VULKAN, 9}, mask);
+    }
+    if (const auto *error = std::get_if<RendererError>(&result))
+        ADD_FAILURE() << error->message;
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(result));
+    EXPECT_EQ(manager->FindAsset(missingTexId), nullptr);
 }

@@ -306,7 +306,6 @@ namespace sky::editor {
         std::string type;
         if (catalog != nullptr && catalog->GetType(id, type)) {
             if (auto *editor = EditorAssetEditorRegistry::Get()->Find(type); editor != nullptr) {
-                AssetManager::Get()->LoadAsset(id);
                 editor->Open(id);
                 return;
             }
