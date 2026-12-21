@@ -106,21 +106,11 @@ namespace sky::aurora {
             return Fail("Invalid image descriptor usage, view or layout");
         }
         const auto &descriptor = native->GetDescriptor();
-        const bool  cube = descriptor.imageType == ImageType::IMAGE_2D && descriptor.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE);
-        const auto  dimension      = cube                                          ? ShaderTextureDimension::CUBE
-                                     : descriptor.imageType == ImageType::IMAGE_1D ? ShaderTextureDimension::D1
-                                     : descriptor.imageType == ImageType::IMAGE_2D ? ShaderTextureDimension::D2
-                                                                                   : ShaderTextureDimension::D3;
-        const bool  arrayed        = cube ? descriptor.arrayLayers > 6 : descriptor.imageType != ImageType::IMAGE_3D && descriptor.arrayLayers > 1;
-        const auto  format         = descriptor.format;
-        const bool  unsignedFormat = format == PixelFormat::R8_UINT || (format >= PixelFormat::R32_UINT && format <= PixelFormat::RGBA32_UINT);
         for (const auto &resource : group->shader->GetReflection().resources) {
             if (resource.set != group->mSetIndex || resource.binding != binding) {
                 continue;
             }
-            if (resource.texture.dimension != dimension || resource.texture.arrayed != arrayed ||
-                resource.texture.multisampled != (descriptor.samples != SampleCount::X1) ||
-                resource.texture.scalarType != (unsignedFormat ? ShaderScalarType::UINT : ShaderScalarType::FLOAT)) {
+            if (!MatchesShaderTextureShape(descriptor, resource.texture)) {
                 return Fail("Vulkan texture shape or scalar type differs from target reflection");
             }
             break;

@@ -18,19 +18,6 @@ namespace sky::aurora {
         return &device;
     }
 
-    static VkImageAspectFlags InferImageAspectFlags(VkFormat format)
-    {
-        switch (format) {
-        case VK_FORMAT_D16_UNORM:
-        case VK_FORMAT_X8_D24_UNORM_PACK32:
-        case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
-        case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
-        case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        default: return VK_IMAGE_ASPECT_COLOR_BIT;
-        }
-    }
-
     static VkImageViewType InferDefaultViewType(const Image::Descriptor &desc)
     {
         switch (desc.imageType) {
@@ -117,24 +104,7 @@ namespace sky::aurora {
             return false;
         }
 
-        VkImageCreateInfo imageCI = {};
-        imageCI.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageCI.imageType         = FromImageType(desc.imageType);
-        imageCI.format            = vkFormat;
-        imageCI.extent.width      = desc.extent.width;
-        imageCI.extent.height     = desc.extent.height;
-        imageCI.extent.depth      = desc.extent.depth;
-        imageCI.mipLevels         = desc.mipLevels;
-        imageCI.arrayLayers       = desc.arrayLayers;
-        imageCI.samples           = FromSampleCount(desc.samples);
-        imageCI.tiling            = VK_IMAGE_TILING_OPTIMAL;
-        imageCI.usage             = FromImageUsageFlags(desc.usage);
-        imageCI.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
-        imageCI.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) {
-            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-        }
+        VkImageCreateInfo imageCI = BuildVkImageCreateInfo(desc, vkFormat);
 
         VmaAllocationCreateInfo allocCI = {};
         if ((desc.usage & ImageUsageFlagBit::TRANSIENT) && desc.memory == MemoryType::GPU_ONLY &&
@@ -195,24 +165,7 @@ namespace sky::aurora {
             return false;
         }
 
-        VkImageCreateInfo imageCI = {};
-        imageCI.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageCI.flags             = VK_IMAGE_CREATE_ALIAS_BIT;
-        imageCI.imageType         = FromImageType(desc.imageType);
-        imageCI.format            = vkFormat;
-        imageCI.extent.width      = desc.extent.width;
-        imageCI.extent.height     = desc.extent.height;
-        imageCI.extent.depth      = desc.extent.depth;
-        imageCI.mipLevels         = desc.mipLevels;
-        imageCI.arrayLayers       = desc.arrayLayers;
-        imageCI.samples           = FromSampleCount(desc.samples);
-        imageCI.tiling            = VK_IMAGE_TILING_OPTIMAL;
-        imageCI.usage             = FromImageUsageFlags(desc.usage);
-        imageCI.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
-        imageCI.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) {
-            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-        }
+        const VkImageCreateInfo imageCI = BuildVkImageCreateInfo(desc, vkFormat, VK_IMAGE_CREATE_ALIAS_BIT);
 
         const VkResult res = vmaCreateAliasingImage2(device.GetAllocator(), heapAllocation, offset, &imageCI, &image);
         if (res != VK_SUCCESS) {

@@ -8,6 +8,7 @@
 #include <aurora/rhi/VertexSemantic.h>
 #include <core/logger/Logger.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -16,12 +17,6 @@ static const char *TAG = "AuroraMeshCook";
 namespace sky::aurora::cook {
 
     namespace {
-
-        struct AttributePlan {
-            VertexSemantic semantic;
-            uint32_t       format; // Format
-            uint32_t       size;   // bytes
-        };
 
         uint32_t AttributeSize(VertexSemantic semantic)
         {
@@ -56,7 +51,10 @@ namespace sky::aurora::cook {
                             const MeshSourcePrimitive &prim,
                             uint32_t                   vertex,
                             const Matrix4             &transform,
-                            const Matrix4             &normalTransform)
+                            const Matrix4             &normalTransform,
+                            bool                       negativeDet,
+                            Vector3                   &cachedNormal,
+                            bool                      &hasCachedNormal)
         {
             switch (semantic) {
             case VertexSemantic::POSITION: {
@@ -70,6 +68,8 @@ namespace sky::aurora::cook {
                     const Vector4 t = normalTransform * Vector4{n.x, n.y, n.z, 0.f};
                     n               = Vector3{t.x, t.y, t.z};
                     n.Normalize();
+                    cachedNormal    = n;
+                    hasCachedNormal = true;
                 }
                 std::memcpy(dst, &n.x, 12);
                 break;
@@ -79,13 +79,16 @@ namespace sky::aurora::cook {
                 if (!prim.tangents.empty()) {
                     const Vector4 r = transform * Vector4{t.x, t.y, t.z, 0.f};
                     Vector3       tn{r.x, r.y, r.z};
-                    const auto    sourceNormal      = prim.normals.empty() ? Vector3{0, 1, 0} : prim.normals[vertex];
-                    const Vector4 transformedNormal = normalTransform * Vector4{sourceNormal.x, sourceNormal.y, sourceNormal.z, 0};
-                    Vector3       normal{transformedNormal.x, transformedNormal.y, transformedNormal.z};
-                    normal.Normalize();
+                    Vector3       normal = cachedNormal;
+                    if (!hasCachedNormal) {
+                        const auto    sourceNormal      = prim.normals.empty() ? Vector3{0, 1, 0} : prim.normals[vertex];
+                        const Vector4 transformedNormal = normalTransform * Vector4{sourceNormal.x, sourceNormal.y, sourceNormal.z, 0};
+                        normal                          = Vector3{transformedNormal.x, transformedNormal.y, transformedNormal.z};
+                        normal.Normalize();
+                    }
                     tn = tn - normal * (normal.x * tn.x + normal.y * tn.y + normal.z * tn.z);
                     tn.Normalize();
-                    t = Vector4{tn.x, tn.y, tn.z, t.w * (transform.Determinant() < 0 ? -1.f : 1.f)};
+                    t = Vector4{tn.x, tn.y, tn.z, t.w * (negativeDet ? -1.f : 1.f)};
                 }
                 std::memcpy(dst, &t.x, 16);
                 break;
@@ -116,6 +119,42 @@ namespace sky::aurora::cook {
                 break;
             }
             default: break;
+            }
+        }
+
+        void EmitPrimitiveIndices(uint8_t                  *&indexCursor,
+                                  uint32_t                   indexType,
+                                  const MeshSourcePrimitive &prim,
+                                  uint32_t                   vertexBase,
+                                  bool                       negativeDet)
+        {
+            const size_t count = prim.indices.size();
+            if (indexType == static_cast<uint32_t>(IndexType::U16)) {
+                auto *dst = reinterpret_cast<uint16_t *>(indexCursor);
+                if (negativeDet) {
+                    for (size_t i = 0; i < count; ++i) {
+                        const size_t src = (i % 3 != 0) ? (i + (i % 3 == 1 ? 1 : -1)) : i;
+                        dst[i]           = static_cast<uint16_t>(prim.indices[src] + vertexBase);
+                    }
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        dst[i] = static_cast<uint16_t>(prim.indices[i] + vertexBase);
+                    }
+                }
+                indexCursor += count * 2;
+            } else {
+                auto *dst = reinterpret_cast<uint32_t *>(indexCursor);
+                if (negativeDet) {
+                    for (size_t i = 0; i < count; ++i) {
+                        const size_t src = (i % 3 != 0) ? (i + (i % 3 == 1 ? 1 : -1)) : i;
+                        dst[i]           = prim.indices[src] + vertexBase;
+                    }
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        dst[i] = prim.indices[i] + vertexBase;
+                    }
+                }
+                indexCursor += count * 4;
             }
         }
 
@@ -190,49 +229,78 @@ namespace sky::aurora::cook {
         out.vertexData.resize(static_cast<size_t>(totalVertices) * stride);
         out.indexData.resize(static_cast<size_t>(totalIndices) * (out.indexType == static_cast<uint32_t>(IndexType::U16) ? 2 : 4));
         out.subMeshes.clear();
-        out.subMeshes.reserve(source.primitives.size());
         out.bounds = AABB{};
 
+        struct PrimitiveMeta {
+            uint32_t vertexBase  = 0;
+            bool     negativeDet = false;
+        };
+        std::vector<PrimitiveMeta> primMeta;
+        primMeta.reserve(source.primitives.size());
+
         uint32_t vertexBase   = 0;
-        uint32_t indexOffset  = 0; // in indices
         uint8_t *vertexCursor = out.vertexData.data();
-        auto    *indexCursor  = out.indexData.data();
 
         for (const auto &prim : source.primitives) {
             const Matrix4 normalTransform = prim.transform.InverseTranspose();
+            const bool    negativeDet     = prim.transform.Determinant() < 0.f;
             const auto    vertexCount     = static_cast<uint32_t>(prim.positions.size());
+            primMeta.push_back({vertexBase, negativeDet});
 
             for (uint32_t v = 0; v < vertexCount; ++v) {
-                uint8_t *dst = vertexCursor + static_cast<size_t>(v) * stride;
+                uint8_t *dst             = vertexCursor + static_cast<size_t>(v) * stride;
+                Vector3  cachedNormal    = {0.f, 1.f, 0.f};
+                bool     hasCachedNormal = false;
                 for (const auto &attr : out.attributes) {
-                    WriteAttribute(dst + attr.offset, static_cast<VertexSemantic>(attr.semantic), prim, v, prim.transform, normalTransform);
+                    WriteAttribute(dst + attr.offset, static_cast<VertexSemantic>(attr.semantic), prim, v, prim.transform, normalTransform,
+                                   negativeDet, cachedNormal, hasCachedNormal);
                 }
             }
 
-            if (out.indexType == static_cast<uint32_t>(IndexType::U16)) {
-                auto *dst = reinterpret_cast<uint16_t *>(indexCursor);
-                for (uint32_t i = 0; i < prim.indices.size(); ++i) {
-                    dst[i] = static_cast<uint16_t>(prim.indices[(prim.transform.Determinant() < 0 && i % 3 != 0) ? i + (i % 3 == 1 ? 1 : -1) : i] +
-                                                   vertexBase);
-                }
-                indexCursor += prim.indices.size() * 2;
-            } else {
-                auto *dst = reinterpret_cast<uint32_t *>(indexCursor);
-                for (uint32_t i = 0; i < prim.indices.size(); ++i) {
-                    dst[i] = prim.indices[(prim.transform.Determinant() < 0 && i % 3 != 0) ? i + (i % 3 == 1 ? 1 : -1) : i] + vertexBase;
-                }
-                indexCursor += prim.indices.size() * 4;
-            }
-
-            MeshSubMeshData sub;
-            sub.indexOffset   = indexOffset;
-            sub.indexCount    = static_cast<uint32_t>(prim.indices.size());
-            sub.materialIndex = prim.materialIndex;
-            out.subMeshes.emplace_back(sub);
-
-            indexOffset += static_cast<uint32_t>(prim.indices.size());
             vertexBase += vertexCount;
             vertexCursor += static_cast<size_t>(vertexCount) * stride;
+        }
+
+        uint32_t indexOffset = 0;
+        auto    *indexCursor = out.indexData.data();
+        if (config.mergeSubMeshesByMaterial) {
+            std::vector<uint32_t> materialOrder;
+            for (const auto &prim : source.primitives) {
+                if (std::find(materialOrder.begin(), materialOrder.end(), prim.materialIndex) == materialOrder.end()) {
+                    materialOrder.push_back(prim.materialIndex);
+                }
+            }
+            out.subMeshes.reserve(materialOrder.size());
+            for (const uint32_t materialIndex : materialOrder) {
+                const uint32_t groupStart = indexOffset;
+                for (size_t p = 0; p < source.primitives.size(); ++p) {
+                    const auto &prim = source.primitives[p];
+                    if (prim.materialIndex != materialIndex) {
+                        continue;
+                    }
+                    EmitPrimitiveIndices(indexCursor, out.indexType, prim, primMeta[p].vertexBase, primMeta[p].negativeDet);
+                    indexOffset += static_cast<uint32_t>(prim.indices.size());
+                }
+                if (indexOffset > groupStart) {
+                    MeshSubMeshData sub;
+                    sub.indexOffset   = groupStart;
+                    sub.indexCount    = indexOffset - groupStart;
+                    sub.materialIndex = materialIndex;
+                    out.subMeshes.emplace_back(sub);
+                }
+            }
+        } else {
+            out.subMeshes.reserve(source.primitives.size());
+            for (size_t p = 0; p < source.primitives.size(); ++p) {
+                const auto &prim = source.primitives[p];
+                EmitPrimitiveIndices(indexCursor, out.indexType, prim, primMeta[p].vertexBase, primMeta[p].negativeDet);
+                MeshSubMeshData sub;
+                sub.indexOffset   = indexOffset;
+                sub.indexCount    = static_cast<uint32_t>(prim.indices.size());
+                sub.materialIndex = prim.materialIndex;
+                out.subMeshes.emplace_back(sub);
+                indexOffset += sub.indexCount;
+            }
         }
 
         if (const auto status = RefreshMeshBounds(out); !status) {

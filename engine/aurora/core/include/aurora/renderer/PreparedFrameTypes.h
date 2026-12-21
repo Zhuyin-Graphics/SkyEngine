@@ -56,6 +56,7 @@ namespace sky::aurora {
         std::shared_ptr<const RenderInstanceData> instances;
         uint32_t                                  subMesh = 0;
         std::optional<AABB>                       worldBounds;
+        RenderResourceKey                         materialResource;
     };
 
     struct PreparedFrame {

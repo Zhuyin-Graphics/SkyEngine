@@ -73,6 +73,7 @@ namespace sky::aurora {
         void ResolveImage(Image *src, Image *dst, const std::vector<ResolveInfo> &regions) override;
 
     private:
+        VulkanDevice                &owner;
         const VulkanDeviceFunctions &fn;
         VkCommandBuffer              cmd = VK_NULL_HANDLE;
     };

@@ -103,21 +103,15 @@ namespace sky::aurora {
         const auto &res = group->setResources[index];
         if (arrayElement >= res.count || (res.type != ShaderResourceType::SAMPLED_IMAGE && res.type != ShaderResourceType::STORAGE_IMAGE))
             return Fail("Image descriptor element or resource type is invalid");
-        auto       *img            = static_cast<D3D12Image *>(image);
-        const auto &desc           = img->GetDescriptor();
-        const auto  dimension      = desc.imageType == ImageType::IMAGE_1D   ? ShaderTextureDimension::D1
-                                     : desc.imageType == ImageType::IMAGE_3D ? ShaderTextureDimension::D3
-                                                                             : ShaderTextureDimension::D2;
-        const auto  format         = desc.format;
-        const bool  unsignedFormat = format == PixelFormat::R8_UINT || (format >= PixelFormat::R32_UINT && format <= PixelFormat::RGBA32_UINT);
-        if (res.texture.dimension != dimension || res.texture.arrayed != (desc.arrayLayers > 1) ||
-            res.texture.multisampled != (desc.samples != SampleCount::X1) ||
-            res.texture.scalarType != (unsignedFormat ? ShaderScalarType::UINT : ShaderScalarType::FLOAT))
+        auto       *img  = static_cast<D3D12Image *>(image);
+        const auto &desc = img->GetDescriptor();
+        if (!MatchesShaderTextureShape(desc, res.texture))
             return Fail("Image descriptor shape or scalar type disagrees with its reflected type");
         const bool storage = res.type == ShaderResourceType::STORAGE_IMAGE;
         if (storage ? !desc.usage.TestBit(ImageUsageFlagBit::STORAGE) || layout != ImageLayout::GENERAL || desc.samples != SampleCount::X1 ||
                           desc.arrayLayers != 1
-                    : !desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) || (layout != ImageLayout::SHADER_READ_ONLY && layout != ImageLayout::GENERAL))
+                    : !desc.usage.TestBit(ImageUsageFlagBit::SAMPLED) ||
+                          (layout != ImageLayout::SHADER_READ_ONLY && layout != ImageLayout::DEPTH_STENCIL_READ_ONLY && layout != ImageLayout::GENERAL))
             return Fail("Image usage, layout or native view is unsupported");
         const auto handle = allocator->GetCbvSrvUavCpuHandle(group->allocation.cbvSrvUavFirst + group->cbvSrvUavOffsets[index] + arrayElement);
         if (storage)

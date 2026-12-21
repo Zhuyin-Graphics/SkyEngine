@@ -22,6 +22,8 @@ namespace sky::aurora {
         explicit D3D12GraphicsPipeline(D3D12Device &dev);
         ~D3D12GraphicsPipeline() override = default;
 
+        const Device *GetDevice() const noexcept override;
+
         bool Init(const Descriptor &desc);
 
         HRESULT GetCreateResult() const noexcept
@@ -62,6 +64,8 @@ namespace sky::aurora {
     public:
         explicit D3D12ComputePipeline(D3D12Device &dev);
         ~D3D12ComputePipeline() override = default;
+
+        const Device *GetDevice() const noexcept override;
 
         bool Init(const Descriptor &desc);
 

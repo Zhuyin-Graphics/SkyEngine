@@ -79,6 +79,7 @@ TEST_F(UploadTestVulkan, UploadBufferRoundTrip)
     request.dstOffset = 0;
 
     const auto handle = queue->UploadBuffer(buffer.Get(), {request});
+    ASSERT_NE(handle, 0u);
     queue->Wait(handle);
     EXPECT_TRUE(queue->HasComplete(handle));
 
@@ -123,6 +124,7 @@ TEST_F(UploadTestVulkan, UploadImageUncompressed)
     request.imageExtent = {8, 8, 1};
 
     const auto handle = queue->UploadImage(image.Get(), {request});
+    ASSERT_NE(handle, 0u);
     queue->Wait(handle);
     EXPECT_TRUE(queue->HasComplete(handle));
 }
@@ -156,6 +158,7 @@ TEST_F(UploadTestVulkan, UploadImageCompressedBC1)
     request.imageExtent = {8, 8, 1};
 
     const auto handle = queue->UploadImage(image.Get(), {request});
+    ASSERT_NE(handle, 0u);
     queue->Wait(handle);
     EXPECT_TRUE(queue->HasComplete(handle));
 }

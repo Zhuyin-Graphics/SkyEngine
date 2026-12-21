@@ -45,6 +45,122 @@ namespace sky::aurora {
             command.RetainIndirectSignature(signature);
             return signature;
         }
+        void BindResourceGroupImpl(D3D12Device              &device,
+                                   ID3D12GraphicsCommandList *cmdList,
+                                   const D3D12RootSignature  *currentRootSignature,
+                                   bool                       compute,
+                                   uint32_t                   set,
+                                   ResourceGroup             *group,
+                                   uint32_t                   numDynamicOffsets,
+                                   const uint32_t            *dynamicOffsets)
+        {
+            if (currentRootSignature == nullptr || group == nullptr || group->GetDevice() != &device) {
+                return;
+            }
+            auto *d3dGroup = static_cast<D3D12ResourceGroup *>(group);
+            if (group->GetSet() != set || !group->GetShader() ||
+                static_cast<D3D12Shader *>(group->GetShader())->GetRootSignature() != currentRootSignature) {
+                LOG_E("AuroraDX12", "ResourceGroup does not match the bound shader/set");
+                return;
+            }
+
+            d3dGroup->EnsureFrameCopy();
+
+            auto *allocator = device.GetDescriptorAllocator();
+            if (allocator == nullptr) {
+                return;
+            }
+            ID3D12DescriptorHeap *heaps[2] = {allocator->GetCbvSrvUavHeap(), allocator->GetSamplerHeap()};
+            cmdList->SetDescriptorHeaps(2, heaps);
+
+            for (const auto &table : currentRootSignature->GetDescriptorTables(set)) {
+                const auto gpuHandle = table.sampler ? d3dGroup->GetSamplerGpuHandle() : d3dGroup->GetCbvSrvUavGpuHandle();
+                if (compute) {
+                    cmdList->SetComputeRootDescriptorTable(table.root, gpuHandle);
+                } else {
+                    cmdList->SetGraphicsRootDescriptorTable(table.root, gpuHandle);
+                }
+            }
+
+            const auto &dynamics = d3dGroup->GetDynamicBindings();
+            for (size_t i = 0; i < dynamics.size(); ++i) {
+                const auto &d = dynamics[i];
+                if (d.buffer == nullptr) {
+                    continue;
+                }
+                if ((numDynamicOffsets && !dynamicOffsets) || d.buffer->GetDevice() != &device) {
+                    LOG_E("AuroraDX12", "Dynamic buffer offsets or owner are invalid");
+                    return;
+                }
+                const uint32_t offset = i < numDynamicOffsets ? dynamicOffsets[i] : 0;
+                const auto     size   = d.buffer->GetSize();
+                if (d.baseOffset >= size || offset > size - d.baseOffset || !d.range || d.range > size - d.baseOffset - offset) {
+                    LOG_E("AuroraDX12", "Dynamic buffer range exceeds its backing");
+                    return;
+                }
+                const auto                      effectiveOffset = d.baseOffset + offset;
+                const D3D12_GPU_VIRTUAL_ADDRESS addr            = d.buffer->GetNativeHandle()->GetGPUVirtualAddress() + effectiveOffset;
+                if (d.resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC) {
+                    if (const auto error = d.buffer->CheckStorageRange(d.resource, effectiveOffset, d.range)) {
+                        LOG_E("AuroraDX12", "%s", error->message.c_str());
+                        return;
+                    }
+                } else {
+                    if (effectiveOffset % 256 || ((d.range + 255) & ~uint64_t{255}) > size - effectiveOffset) {
+                        LOG_E("AuroraDX12", "Dynamic uniform buffer alignment or backing is invalid");
+                        return;
+                    }
+                }
+                for (const auto &mapping : currentRootSignature->GetDynamicBindings(set)) {
+                    if (mapping.binding != d.binding) {
+                        continue;
+                    }
+                    switch (mapping.category) {
+                    case ShaderNativeCategory::CBV:
+                        if (compute) {
+                            cmdList->SetComputeRootConstantBufferView(mapping.root, addr);
+                        } else {
+                            cmdList->SetGraphicsRootConstantBufferView(mapping.root, addr);
+                        }
+                        break;
+                    case ShaderNativeCategory::SRV:
+                        if (compute) {
+                            cmdList->SetComputeRootShaderResourceView(mapping.root, addr);
+                        } else {
+                            cmdList->SetGraphicsRootShaderResourceView(mapping.root, addr);
+                        }
+                        break;
+                    case ShaderNativeCategory::UAV:
+                        if (compute) {
+                            cmdList->SetComputeRootUnorderedAccessView(mapping.root, addr);
+                        } else {
+                            cmdList->SetGraphicsRootUnorderedAccessView(mapping.root, addr);
+                        }
+                        break;
+                    default: LOG_E("AuroraDX12", "Invalid dynamic native category"); return;
+                    }
+                }
+            }
+        }
+
+        void BindDescriptorHeapImpl(D3D12Device &device, ID3D12GraphicsCommandList *cmdList, DescriptorHeap *heap)
+        {
+            if (heap == nullptr || heap->GetDevice() != &device) {
+                return;
+            }
+            auto                 *d3dHeap  = static_cast<D3D12DescriptorHeap *>(heap);
+            ID3D12DescriptorHeap *heaps[2] = {};
+            uint32_t              count    = 0;
+            if (d3dHeap->GetResourceHeap() != nullptr) {
+                heaps[count++] = d3dHeap->GetResourceHeap();
+            }
+            if (d3dHeap->GetSamplerHeap() != nullptr) {
+                heaps[count++] = d3dHeap->GetSamplerHeap();
+            }
+            if (count > 0) {
+                cmdList->SetDescriptorHeaps(count, heaps);
+            }
+        }
     } // namespace
 
     static const char *TAG = "AuroraDX12";
@@ -79,10 +195,26 @@ namespace sky::aurora {
             return;
         }
 
+        SKY_ASSERT(info.numColors <= MAX_COLOR_ATTACHMENTS);
+        if (info.numColors > MAX_COLOR_ATTACHMENTS) {
+            LOG_E(TAG, "BeginRendering color attachment count %u exceeds %u", info.numColors, MAX_COLOR_ATTACHMENTS);
+            return;
+        }
+        const uint32_t numColors = info.numColors;
+        for (uint32_t i = 0; i < numColors; ++i) {
+            if (info.colors[i].image != nullptr && info.colors[i].image->GetDevice() != &device) {
+                LOG_E(TAG, "BeginRendering color attachment belongs to a different device");
+                return;
+            }
+        }
+        if (info.depthStencil.image != nullptr && info.depthStencil.image->GetDevice() != &device) {
+            LOG_E(TAG, "BeginRendering depth attachment belongs to a different device");
+            return;
+        }
+
         const ImageSubRange fullRange{};
 
         D3D12_CPU_DESCRIPTOR_HANDLE rtvs[MAX_COLOR_ATTACHMENTS] = {};
-        const uint32_t              numColors                   = info.numColors < MAX_COLOR_ATTACHMENTS ? info.numColors : MAX_COLOR_ATTACHMENTS;
         uint32_t                    rtvFirst                    = 0;
         if (numColors > 0 && allocator->AllocateRtv(numColors, rtvFirst)) {
             for (uint32_t i = 0; i < numColors; ++i) {
@@ -138,6 +270,10 @@ namespace sky::aurora {
 
     void D3D12GraphicsEncoder::BindPipeline(GraphicsPipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &device) {
+            LOG_E(TAG, "Invalid graphics pipeline or device mismatch");
+            return;
+        }
         auto *d3dPso         = static_cast<D3D12GraphicsPipeline *>(pso);
         currentRootSignature = d3dPso->GetRootSignature();
         currentVertexStrides = d3dPso->GetVertexStrides();
@@ -153,91 +289,12 @@ namespace sky::aurora {
 
     void D3D12GraphicsEncoder::BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets)
     {
-        if (currentRootSignature == nullptr || group == nullptr || group->GetDevice() != &device) {
-            return;
-        }
-        auto *d3dGroup = static_cast<D3D12ResourceGroup *>(group);
-        if (group->GetSet() != set || !group->GetShader() ||
-            static_cast<D3D12Shader *>(group->GetShader())->GetRootSignature() != currentRootSignature) {
-            LOG_E(TAG, "ResourceGroup does not match the bound shader/set");
-            return;
-        }
-
-        // copy staging -> current frame's shader-visible heap before binding
-        d3dGroup->EnsureFrameCopy();
-
-        auto *allocator = device.GetDescriptorAllocator();
-        if (allocator == nullptr) {
-            return;
-        }
-        ID3D12DescriptorHeap *heaps[2] = {allocator->GetCbvSrvUavHeap(), allocator->GetSamplerHeap()};
-        cmdList->SetDescriptorHeaps(2, heaps);
-
-        for (const auto &table : currentRootSignature->GetDescriptorTables(set)) {
-            cmdList->SetGraphicsRootDescriptorTable(table.root, table.sampler ? d3dGroup->GetSamplerGpuHandle() : d3dGroup->GetCbvSrvUavGpuHandle());
-        }
-
-        // Each logical dynamic buffer may occupy distinct native roots across stages.
-        const auto &dynamics = d3dGroup->GetDynamicBindings();
-        for (size_t i = 0; i < dynamics.size(); ++i) {
-            const auto &d = dynamics[i];
-            if (d.buffer == nullptr) {
-                continue;
-            }
-            if ((numDynamicOffsets && !dynamicOffsets) || d.buffer->GetDevice() != &device) {
-                LOG_E("AuroraDX12", "Dynamic buffer offsets or owner are invalid");
-                return;
-            }
-            const uint32_t offset = i < numDynamicOffsets ? dynamicOffsets[i] : 0;
-            const auto     size   = d.buffer->GetSize();
-            if (d.baseOffset >= size || offset > size - d.baseOffset || !d.range || d.range > size - d.baseOffset - offset) {
-                LOG_E("AuroraDX12", "Dynamic buffer range exceeds its backing");
-                return;
-            }
-            const auto                      effectiveOffset = d.baseOffset + offset;
-            const D3D12_GPU_VIRTUAL_ADDRESS addr            = d.buffer->GetNativeHandle()->GetGPUVirtualAddress() + effectiveOffset;
-            if (d.resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC) {
-                if (const auto error = d.buffer->CheckStorageRange(d.resource, effectiveOffset, d.range)) {
-                    LOG_E("AuroraDX12", "%s", error->message.c_str());
-                    return;
-                }
-
-            } else {
-                if (effectiveOffset % 256 || ((d.range + 255) & ~uint64_t{255}) > size - effectiveOffset) {
-                    LOG_E("AuroraDX12", "Dynamic uniform buffer alignment or backing is invalid");
-                    return;
-                }
-            }
-            for (const auto &mapping : currentRootSignature->GetDynamicBindings(set)) {
-                if (mapping.binding != d.binding)
-                    continue;
-                switch (mapping.category) {
-                case ShaderNativeCategory::CBV: cmdList->SetGraphicsRootConstantBufferView(mapping.root, addr); break;
-                case ShaderNativeCategory::SRV: cmdList->SetGraphicsRootShaderResourceView(mapping.root, addr); break;
-                case ShaderNativeCategory::UAV: cmdList->SetGraphicsRootUnorderedAccessView(mapping.root, addr); break;
-                default: LOG_E(TAG, "Invalid dynamic native category"); return;
-                }
-            }
-        }
+        BindResourceGroupImpl(device, cmdList, currentRootSignature, false, set, group, numDynamicOffsets, dynamicOffsets);
     }
 
     void D3D12GraphicsEncoder::BindDescriptorHeap(DescriptorHeap *heap)
     {
-        auto *d3dHeap = static_cast<D3D12DescriptorHeap *>(heap);
-        if (d3dHeap == nullptr) {
-            return;
-        }
-        ID3D12DescriptorHeap *heaps[2] = {};
-        uint32_t              count    = 0;
-        if (d3dHeap->GetResourceHeap() != nullptr) {
-            heaps[count++] = d3dHeap->GetResourceHeap();
-        }
-        if (d3dHeap->GetSamplerHeap() != nullptr) {
-            heaps[count++] = d3dHeap->GetSamplerHeap();
-        }
-        if (count > 0) {
-            cmdList->SetDescriptorHeaps(count, heaps);
-        }
+        BindDescriptorHeapImpl(device, cmdList, heap);
     }
 
     void D3D12GraphicsEncoder::PushConstants(ShaderStageFlags /*stages*/, uint32_t offset, uint32_t size, const void *data)
@@ -261,13 +318,20 @@ namespace sky::aurora {
     void D3D12GraphicsEncoder::BindVertexBuffers(uint32_t firstBinding, uint32_t count, const BufferView *views)
     {
         SKY_ASSERT(count <= MAX_VERTEX_BINDINGS);
+        if (count == 0 || count > MAX_VERTEX_BINDINGS || views == nullptr) {
+            return;
+        }
         D3D12_VERTEX_BUFFER_VIEW vbViews[MAX_VERTEX_BINDINGS] = {};
 
         for (uint32_t i = 0; i < count; ++i) {
-            auto *buf = static_cast<D3D12Buffer *>(views[i].buffer);
-            if (buf == nullptr) {
+            if (views[i].buffer == nullptr) {
                 continue;
             }
+            if (views[i].buffer->GetDevice() != &device) {
+                LOG_E(TAG, "BindVertexBuffers received foreign buffer");
+                return;
+            }
+            auto *buf                 = static_cast<D3D12Buffer *>(views[i].buffer);
             vbViews[i].BufferLocation = buf->GetNativeHandle()->GetGPUVirtualAddress() + views[i].offset;
             // BufferView::range == 0 means "rest of the buffer".
             const uint64_t totalSize = buf->GetSize();
@@ -281,6 +345,10 @@ namespace sky::aurora {
 
     void D3D12GraphicsEncoder::BindIndexBuffer(Buffer *buffer, uint64_t offset, IndexType type)
     {
+        if (buffer == nullptr || buffer->GetDevice() != &device) {
+            LOG_E(TAG, "BindIndexBuffer received null or foreign buffer");
+            return;
+        }
         auto                   *buf    = static_cast<D3D12Buffer *>(buffer);
         D3D12_INDEX_BUFFER_VIEW ibView = {};
         ibView.BufferLocation          = buf->GetNativeHandle()->GetGPUVirtualAddress() + offset;
@@ -292,9 +360,12 @@ namespace sky::aurora {
 
     void D3D12GraphicsEncoder::SetViewport(uint32_t count, const Viewport *viewports)
     {
-        D3D12_VIEWPORT d3dViewports[16];
-        uint32_t       n = count < 16 ? count : 16;
-        for (uint32_t i = 0; i < n; ++i) {
+        SKY_ASSERT(count <= MAX_VIEWPORTS);
+        if (count == 0 || count > MAX_VIEWPORTS || viewports == nullptr) {
+            return;
+        }
+        D3D12_VIEWPORT d3dViewports[MAX_VIEWPORTS];
+        for (uint32_t i = 0; i < count; ++i) {
             d3dViewports[i].TopLeftX = viewports[i].x;
             d3dViewports[i].TopLeftY = viewports[i].y;
             d3dViewports[i].Width    = viewports[i].width;
@@ -302,20 +373,23 @@ namespace sky::aurora {
             d3dViewports[i].MinDepth = viewports[i].minDepth;
             d3dViewports[i].MaxDepth = viewports[i].maxDepth;
         }
-        cmdList->RSSetViewports(n, d3dViewports);
+        cmdList->RSSetViewports(count, d3dViewports);
     }
 
     void D3D12GraphicsEncoder::SetScissor(uint32_t count, const Rect2D *scissors)
     {
-        D3D12_RECT d3dRects[16];
-        uint32_t   n = count < 16 ? count : 16;
-        for (uint32_t i = 0; i < n; ++i) {
+        SKY_ASSERT(count <= MAX_VIEWPORTS);
+        if (count == 0 || count > MAX_VIEWPORTS || scissors == nullptr) {
+            return;
+        }
+        D3D12_RECT d3dRects[MAX_VIEWPORTS];
+        for (uint32_t i = 0; i < count; ++i) {
             d3dRects[i].left   = scissors[i].offset.x;
             d3dRects[i].top    = scissors[i].offset.y;
             d3dRects[i].right  = scissors[i].offset.x + static_cast<LONG>(scissors[i].extent.width);
             d3dRects[i].bottom = scissors[i].offset.y + static_cast<LONG>(scissors[i].extent.height);
         }
-        cmdList->RSSetScissorRects(n, d3dRects);
+        cmdList->RSSetScissorRects(count, d3dRects);
     }
 
     void D3D12GraphicsEncoder::Draw(const CmdDrawLinear &cmd)
@@ -359,6 +433,10 @@ namespace sky::aurora {
 
     void D3D12ComputeEncoder::BindPipeline(ComputePipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &device) {
+            LOG_E(TAG, "Invalid compute pipeline or device mismatch");
+            return;
+        }
         auto *d3dPso         = static_cast<D3D12ComputePipeline *>(pso);
         currentRootSignature = d3dPso->GetRootSignature();
         cmdList->SetPipelineState(d3dPso->GetNativeHandle());
@@ -369,91 +447,12 @@ namespace sky::aurora {
 
     void D3D12ComputeEncoder::BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets)
     {
-        if (currentRootSignature == nullptr || group == nullptr || group->GetDevice() != &device) {
-            return;
-        }
-        auto *d3dGroup = static_cast<D3D12ResourceGroup *>(group);
-        if (group->GetSet() != set || !group->GetShader() ||
-            static_cast<D3D12Shader *>(group->GetShader())->GetRootSignature() != currentRootSignature) {
-            LOG_E(TAG, "ResourceGroup does not match the bound shader/set");
-            return;
-        }
-
-        // copy staging -> current frame's shader-visible heap before binding
-        d3dGroup->EnsureFrameCopy();
-
-        auto *allocator = device.GetDescriptorAllocator();
-        if (allocator == nullptr) {
-            return;
-        }
-        ID3D12DescriptorHeap *heaps[2] = {allocator->GetCbvSrvUavHeap(), allocator->GetSamplerHeap()};
-        cmdList->SetDescriptorHeaps(2, heaps);
-
-        for (const auto &table : currentRootSignature->GetDescriptorTables(set)) {
-            cmdList->SetComputeRootDescriptorTable(table.root, table.sampler ? d3dGroup->GetSamplerGpuHandle() : d3dGroup->GetCbvSrvUavGpuHandle());
-        }
-
-        // Each logical dynamic buffer may occupy distinct native roots across stages.
-        const auto &dynamics = d3dGroup->GetDynamicBindings();
-        for (size_t i = 0; i < dynamics.size(); ++i) {
-            const auto &d = dynamics[i];
-            if (d.buffer == nullptr) {
-                continue;
-            }
-            if ((numDynamicOffsets && !dynamicOffsets) || d.buffer->GetDevice() != &device) {
-                LOG_E("AuroraDX12", "Dynamic buffer offsets or owner are invalid");
-                return;
-            }
-            const uint32_t offset = i < numDynamicOffsets ? dynamicOffsets[i] : 0;
-            const auto     size   = d.buffer->GetSize();
-            if (d.baseOffset >= size || offset > size - d.baseOffset || !d.range || d.range > size - d.baseOffset - offset) {
-                LOG_E("AuroraDX12", "Dynamic buffer range exceeds its backing");
-                return;
-            }
-            const auto                      effectiveOffset = d.baseOffset + offset;
-            const D3D12_GPU_VIRTUAL_ADDRESS addr            = d.buffer->GetNativeHandle()->GetGPUVirtualAddress() + effectiveOffset;
-            if (d.resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC) {
-                if (const auto error = d.buffer->CheckStorageRange(d.resource, effectiveOffset, d.range)) {
-                    LOG_E("AuroraDX12", "%s", error->message.c_str());
-                    return;
-                }
-
-            } else {
-                if (effectiveOffset % 256 || ((d.range + 255) & ~uint64_t{255}) > size - effectiveOffset) {
-                    LOG_E("AuroraDX12", "Dynamic uniform buffer alignment or backing is invalid");
-                    return;
-                }
-            }
-            for (const auto &mapping : currentRootSignature->GetDynamicBindings(set)) {
-                if (mapping.binding != d.binding)
-                    continue;
-                switch (mapping.category) {
-                case ShaderNativeCategory::CBV: cmdList->SetComputeRootConstantBufferView(mapping.root, addr); break;
-                case ShaderNativeCategory::SRV: cmdList->SetComputeRootShaderResourceView(mapping.root, addr); break;
-                case ShaderNativeCategory::UAV: cmdList->SetComputeRootUnorderedAccessView(mapping.root, addr); break;
-                default: LOG_E(TAG, "Invalid dynamic native category"); return;
-                }
-            }
-        }
+        BindResourceGroupImpl(device, cmdList, currentRootSignature, true, set, group, numDynamicOffsets, dynamicOffsets);
     }
 
     void D3D12ComputeEncoder::BindDescriptorHeap(DescriptorHeap *heap)
     {
-        auto *d3dHeap = static_cast<D3D12DescriptorHeap *>(heap);
-        if (d3dHeap == nullptr) {
-            return;
-        }
-        ID3D12DescriptorHeap *heaps[2] = {};
-        uint32_t              count    = 0;
-        if (d3dHeap->GetResourceHeap() != nullptr) {
-            heaps[count++] = d3dHeap->GetResourceHeap();
-        }
-        if (d3dHeap->GetSamplerHeap() != nullptr) {
-            heaps[count++] = d3dHeap->GetSamplerHeap();
-        }
-        if (count > 0) {
-            cmdList->SetDescriptorHeaps(count, heaps);
-        }
+        BindDescriptorHeapImpl(device, cmdList, heap);
     }
 
     void D3D12ComputeEncoder::PushConstants(uint32_t offset, uint32_t size, const void *data)
@@ -496,12 +495,18 @@ namespace sky::aurora {
 
     void D3D12BlitEncoder::CopyBuffer(Buffer *src, Buffer *dst, uint64_t size, uint64_t srcOffset, uint64_t dstOffset)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &device || dst->GetDevice() != &device) {
+            return;
+        }
         cmdList->CopyBufferRegion(static_cast<D3D12Buffer *>(dst)->GetNativeHandle(), dstOffset, static_cast<D3D12Buffer *>(src)->GetNativeHandle(),
                                   srcOffset, size);
     }
 
     void D3D12BlitEncoder::CopyBufferToImage(Buffer *src, Image *dst, const std::vector<BufferImageCopy> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &device || dst->GetDevice() != &device) {
+            return;
+        }
         auto *srcBuf = static_cast<D3D12Buffer *>(src);
         auto *dstImg = static_cast<D3D12Image *>(dst);
 
@@ -537,6 +542,9 @@ namespace sky::aurora {
 
     void D3D12BlitEncoder::CopyImageToBuffer(Image *src, Buffer *dst, const std::vector<BufferImageCopy> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &device || dst->GetDevice() != &device) {
+            return;
+        }
         auto *srcImg = static_cast<D3D12Image *>(src);
         auto *dstBuf = static_cast<D3D12Buffer *>(dst);
 
@@ -571,7 +579,7 @@ namespace sky::aurora {
 
     void D3D12BlitEncoder::BlitImage(Image *src, Image *dst, const std::vector<BlitInfo> &regions, Filter filter)
     {
-        if (src == nullptr || dst == nullptr) {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &device || dst->GetDevice() != &device) {
             return;
         }
         auto *srcImg = static_cast<D3D12Image *>(src);
@@ -616,6 +624,9 @@ namespace sky::aurora {
 
     void D3D12BlitEncoder::ResolveImage(Image *src, Image *dst, const std::vector<ResolveInfo> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &device || dst->GetDevice() != &device) {
+            return;
+        }
         auto *srcImg = static_cast<D3D12Image *>(src);
         auto *dstImg = static_cast<D3D12Image *>(dst);
 

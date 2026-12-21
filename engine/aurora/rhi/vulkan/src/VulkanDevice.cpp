@@ -530,22 +530,8 @@ namespace sky::aurora {
         const VkFormat vkFormat = FromPixelFormat(desc.format);
         if (vkFormat == VK_FORMAT_UNDEFINED)
             return {};
-        VkImageCreateInfo imageCI{};
-        imageCI.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageCI.flags         = VK_IMAGE_CREATE_ALIAS_BIT;
-        imageCI.imageType     = FromImageType(desc.imageType);
-        imageCI.format        = vkFormat;
-        imageCI.extent        = {desc.extent.width, desc.extent.height, desc.extent.depth};
-        imageCI.mipLevels     = desc.mipLevels;
-        imageCI.arrayLayers   = desc.arrayLayers;
-        imageCI.samples       = FromSampleCount(desc.samples);
-        imageCI.tiling        = VK_IMAGE_TILING_OPTIMAL;
-        imageCI.usage         = FromImageUsageFlags(desc.usage);
-        imageCI.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
-        imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE)
-            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-        VkImage temp = VK_NULL_HANDLE;
+        const VkImageCreateInfo imageCI = BuildVkImageCreateInfo(desc, vkFormat, VK_IMAGE_CREATE_ALIAS_BIT);
+        VkImage                 temp    = VK_NULL_HANDLE;
         if (deviceFn.vkCreateImage(device, &imageCI, nullptr, &temp) != VK_SUCCESS)
             return {};
         VkMemoryRequirements req{};

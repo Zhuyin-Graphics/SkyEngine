@@ -46,10 +46,16 @@ namespace sky::aurora {
 
         MaterialInstanceSource source;
         archive.LoadValueObject(source);
-        if (source.material) {
-            data.material = source.material;
-            AddAssetDependency(asset, request, source.material);
+        if (!archive.GetError().empty()) {
+            result.error = archive.GetError();
+            return;
         }
+        if (!source.material) {
+            result.error = "Material instance requires a valid parent material UUID";
+            return;
+        }
+        data.material = source.material;
+        AddAssetDependency(asset, request, source.material);
 
         for (const auto &property : source.properties)
             if (!MaterialPropertyValueMatches(property.type, property.value)) {

@@ -102,6 +102,15 @@ namespace sky::aurora {
             return INVALID_INDEX;
         }
 
+        if (signalSema != nullptr && signalSema->GetDevice() != &device) {
+            LOG_E(TAG, "AcquireNextImage semaphore belongs to a different device");
+            return INVALID_INDEX;
+        }
+        if (fence != nullptr && fence->GetDevice() != &device) {
+            LOG_E(TAG, "AcquireNextImage fence belongs to a different device");
+            return INVALID_INDEX;
+        }
+
         const uint32_t index = swapChain->GetCurrentBackBufferIndex();
 
         auto *queue = static_cast<D3D12Queue *>(device.GetQueue(QueueType::GRAPHICS));
@@ -112,13 +121,13 @@ namespace sky::aurora {
         // DX12 has no native acquire-signal hook; signal the binary semaphore /
         // fence right away so the caller's submit-wait is trivially satisfied.
         if (signalSema != nullptr) {
-            auto *sema  = static_cast<D3D12Semaphore *>(signalSema);
+            auto        *sema  = static_cast<D3D12Semaphore *>(signalSema);
             const UINT64 value = sema->AdvanceBinarySignalValue();
             queue->GetNativeHandle()->Signal(sema->GetNativeHandle(), value);
         }
         if (fence != nullptr) {
-            auto *f         = static_cast<D3D12Fence *>(fence);
-            const UINT64 v  = f->BumpPendingValue();
+            auto        *f = static_cast<D3D12Fence *>(fence);
+            const UINT64 v = f->BumpPendingValue();
             queue->GetNativeHandle()->Signal(f->GetNativeHandle(), v);
         }
 
@@ -132,6 +141,17 @@ namespace sky::aurora {
         directProtocol = true;
         if (!swapChain) {
             return;
+        }
+
+        if (numWaitSemas > 0 && waitSemas == nullptr) {
+            LOG_E(TAG, "Present waitSemas is null");
+            return;
+        }
+        for (uint32_t i = 0; i < numWaitSemas; ++i) {
+            if (waitSemas[i] != nullptr && waitSemas[i]->GetDevice() != &device) {
+                LOG_E(TAG, "Present semaphore belongs to a different device");
+                return;
+            }
         }
 
         // Wait on the render-done semaphores (signaled by the submit) before

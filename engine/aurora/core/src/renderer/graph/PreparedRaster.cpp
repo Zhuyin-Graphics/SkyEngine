@@ -7,12 +7,12 @@
 #include "graph/FrameGraphBuilder.h"
 #include "resource/ResourceCatalog.h"
 #include <algorithm>
+#include <array>
 #include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rhi/Device.h>
 #include <cctype>
-#include <map>
-#include <set>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
     namespace {
@@ -28,7 +28,9 @@ namespace sky::aurora {
         if (attributes.size() > 16 || reflection.vertexInputs.size() > 16)
             return Invalid("Vertex input budget exceeded");
         std::vector<RasterVertexAttribute> result;
-        std::set<uint32_t>                 locations;
+        result.reserve(reflection.vertexInputs.size());
+        std::array<uint32_t, 16> seenLocations{};
+        uint32_t                 seenCount = 0;
         for (const auto &input : reflection.vertexInputs) {
             const RasterVertexAttribute *matched = nullptr;
             for (const auto &attribute : attributes) {
@@ -41,8 +43,11 @@ namespace sky::aurora {
                     matched = &attribute;
                 }
             }
-            if (!matched || !locations.insert(input.location).second)
+            const bool duplicateLocation =
+                std::find(seenLocations.begin(), seenLocations.begin() + seenCount, input.location) != seenLocations.begin() + seenCount;
+            if (!matched || duplicateLocation)
                 return Invalid("Mesh is missing a shader input or shader locations overlap");
+            seenLocations[seenCount++] = input.location;
             const auto format     = static_cast<uint32_t>(matched->format);
             const auto scalar     = matched->format >= Format::F_R32 && matched->format <= Format::F_RGBA8   ? ShaderScalarType::FLOAT
                                     : matched->format >= Format::U_R8 && matched->format <= Format::U_RGBA32 ? ShaderScalarType::UINT
@@ -61,12 +66,16 @@ namespace sky::aurora {
         {
             if (a.entries.size() != b.entries.size())
                 return false;
-            std::map<Name, uint32_t> values;
-            for (const auto &entry : a.entries)
-                values[entry.key] = entry.value;
-            for (const auto &entry : b.entries) {
-                const auto found = values.find(entry.key);
-                if (found == values.end() || found->second != entry.value)
+            for (const auto &entryA : a.entries) {
+                const auto found = std::find_if(b.entries.begin(), b.entries.end(),
+                                                [&](const ShaderVariantEntry &entryB) { return entryB.key == entryA.key; });
+                if (found == b.entries.end() || found->value != entryA.value || found->type != entryA.type)
+                    return false;
+            }
+            for (const auto &entryB : b.entries) {
+                const auto found = std::find_if(a.entries.begin(), a.entries.end(),
+                                                [&](const ShaderVariantEntry &entryA) { return entryA.key == entryB.key; });
+                if (found == a.entries.end())
                     return false;
             }
             return true;
@@ -145,11 +154,26 @@ namespace sky::aurora {
             return Invalid("Prepared raster requires the active device context lease");
         if (tag.Empty())
             return Invalid("Prepared raster requires a queue Tag");
+        struct VertexInputKey {
+            const PreparedMeshLayout *mesh   = nullptr;
+            const Shader             *shader = nullptr;
+            bool                      operator==(const VertexInputKey &) const = default;
+        };
+        struct VertexInputKeyHash {
+            size_t operator()(const VertexInputKey &key) const noexcept
+            {
+                const size_t h1 = std::hash<const void *>{}(key.mesh);
+                const size_t h2 = std::hash<const void *>{}(key.shader);
+                return h1 ^ (h2 * 0x9e3779b97f4a7c15ull + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+            }
+        };
+        std::unordered_map<VertexInputKey, std::vector<RasterVertexAttribute>, VertexInputKeyHash> vertexInputCache;
         struct Selection {
-            const PreparedDrawPacket          *packet;
-            const PreparedMeshLayout          *mesh;
-            const PreparedMaterialLayout      *material;
-            std::vector<RasterVertexAttribute> attributes;
+            const PreparedDrawPacket                 *packet;
+            const PreparedMeshLayout                 *mesh;
+            const PreparedMaterialLayout             *material;
+            const ResourceBufferBacking              *backing;
+            const std::vector<RasterVertexAttribute> *attributes;
         };
         std::vector<Selection> selected;
         selected.reserve(packets.size());
@@ -193,9 +217,14 @@ namespace sky::aurora {
             const auto *buffer  = backing ? std::get_if<ResourceBufferBacking>(backing.get()) : nullptr;
             if (!buffer || !buffer->buffer || buffer->buffer->GetDevice() != &device || !material->shader || material->shader->GetDevice() != &device)
                 return Invalid("Prepared raster backing or shader is unavailable on this device");
-            auto attributes = ResolveVertexInputs(mesh.attributes, material->shader->GetReflection());
-            if (const auto *error = std::get_if<FrameError>(&attributes))
-                return *error;
+            const VertexInputKey viKey{&mesh, material->shader.Get()};
+            auto                 viIt = vertexInputCache.find(viKey);
+            if (viIt == vertexInputCache.end()) {
+                auto attributes = ResolveVertexInputs(mesh.attributes, material->shader->GetReflection());
+                if (const auto *error = std::get_if<FrameError>(&attributes))
+                    return *error;
+                viIt = vertexInputCache.emplace(viKey, std::move(std::get<std::vector<RasterVertexAttribute>>(attributes))).first;
+            }
             bool imagesReady = true;
             for (const auto &image : material->parameters.images) {
                 ShaderParameterHandle handle;
@@ -233,20 +262,13 @@ namespace sky::aurora {
                 !command.instanceCount || uint64_t(command.firstIndex) + command.indexCount > lod.size / indexSize)
                 return Invalid("Prepared mesh section exceeds its index range");
             if (imagesReady)
-                selected.push_back({&draw, &mesh, material, std::move(std::get<std::vector<RasterVertexAttribute>>(attributes))});
+                selected.push_back({&draw, &mesh, material, buffer, &viIt->second});
         }
         PreparedRasterView result;
         result.draws.reserve(selected.size());
-        for (auto &[packet, mesh, material, attributes] : selected) {
+        for (const auto &[packet, mesh, material, backing, attributes] : selected) {
             const auto meshKey = PreparedRasterIndex::Key(packet->mesh.resource);
-            const auto meshPin = index.pins.find(meshKey);
-            const auto *backing =
-                meshPin != index.pins.end() && meshPin->second && meshPin->second->backing
-                    ? std::get_if<ResourceBufferBacking>(meshPin->second->backing.get())
-                    : nullptr;
-            if (!backing)
-                return Invalid("Prepared raster backing is unavailable");
-            const auto                         local = index.localBuffers.find(meshKey);
+            const auto local   = index.localBuffers.find(meshKey);
             std::variant<FrameError, GraphBufferHandle> buffer;
             if (local != index.localBuffers.end()) {
                 buffer = local->second;
@@ -272,7 +294,7 @@ namespace sky::aurora {
             draw.depth        = material->depth;
             draw.cullMode     = material->cullMode;
             draw.scissor      = scissor;
-            draw.attributes   = std::move(attributes);
+            draw.attributes   = *attributes;
             const auto handle = std::get<GraphBufferHandle>(buffer);
             for (const auto &stream : mesh->streams)
                 draw.vertices.push_back({{handle, stream.offset, stream.size}, stream.stride, stream.rate});
@@ -283,8 +305,8 @@ namespace sky::aurora {
                 cmd.firstInstance = 0;
             }
             draw.indexed = RasterIndexedDraw{{handle, lod.offset, lod.size}, lod.type, cmd};
-            result.draws.push_back(
-                {std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, {}, packet->subMesh, packet->worldBounds});
+            result.draws.push_back({std::move(draw), packet->world, material->parameters, packet->receiveShadow, packet->entity, {}, {},
+                                    packet->subMesh, packet->worldBounds, packet->material.resource});
             if (packet->skinning != UINT32_MAX)
                 result.draws.back().skinning = skinning[packet->skinning];
             if (packet->instances != UINT32_MAX)

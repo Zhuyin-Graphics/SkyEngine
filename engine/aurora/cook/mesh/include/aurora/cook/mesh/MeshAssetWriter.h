@@ -12,6 +12,7 @@
 namespace sky::aurora::cook {
 
     MeshCookStatus BindMeshMaterials(Asset<Mesh> &asset, std::span<const Uuid> materials);
+    void           CommitMeshBulk(Asset<Mesh> &asset);
     void           WriteMeshAsset(const CookedMesh &mesh, MeshAssetData &out);
     void           WriteMeshAssetHeader(const CookedMesh &mesh, MeshAssetData &out);
     void           WriteSkeletonAsset(const CookMeshSource &source, animation::SkeletonAssetData &out);

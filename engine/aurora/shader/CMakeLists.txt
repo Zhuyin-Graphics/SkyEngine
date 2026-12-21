@@ -45,7 +45,7 @@ sky_add_module(TARGET Aurora.ShaderCompiler
         Aurora.ShaderCompiler.Static
         Framework
 )
-sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher Editor SandboxEditor AssetTool)
+sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher SandboxEditor AssetTool)
 
 # Offline tools are independent of C++ pass declarations.
 if (NOT SKY_MOBILE)

@@ -187,6 +187,41 @@ TEST(MeshCookAssembleTest, TangentsCanBeDisabled)
     }
 }
 
+TEST(MeshCookAssembleTest, MergesSubMeshesByMaterialPreservingVertexOrder)
+{
+    CookMeshSource source;
+    const auto     makeTri = [](float xOffset, uint32_t materialIndex) {
+        MeshSourcePrimitive prim;
+        prim.positions     = {{xOffset, 0.f, 0.f}, {xOffset + 1.f, 0.f, 0.f}, {xOffset, 1.f, 0.f}};
+        prim.indices       = {0, 1, 2};
+        prim.materialIndex = materialIndex;
+        prim.transform     = Matrix4::Identity();
+        return prim;
+    };
+    source.primitives.push_back(makeTri(0.f, 2));
+    source.primitives.push_back(makeTri(10.f, 0));
+    source.primitives.push_back(makeTri(20.f, 2));
+    source.primitives.push_back(makeTri(30.f, 0));
+
+    MeshBuildConfig mergedCfg;
+    CookedMesh      merged;
+    ASSERT_TRUE(MeshAssembler({&source, &mergedCfg, &merged}).DoWork());
+    ASSERT_EQ(merged.subMeshes.size(), 2u);
+    EXPECT_EQ(merged.subMeshes[0].materialIndex, 2u);
+    EXPECT_EQ(merged.subMeshes[0].indexOffset, 0u);
+    EXPECT_EQ(merged.subMeshes[0].indexCount, 6u);
+    EXPECT_EQ(merged.subMeshes[1].materialIndex, 0u);
+    EXPECT_EQ(merged.subMeshes[1].indexOffset, 6u);
+    EXPECT_EQ(merged.subMeshes[1].indexCount, 6u);
+
+    MeshBuildConfig unmergedCfg;
+    unmergedCfg.mergeSubMeshesByMaterial = false;
+    CookedMesh unmerged;
+    ASSERT_TRUE(MeshAssembler({&source, &unmergedCfg, &unmerged}).DoWork());
+    ASSERT_EQ(unmerged.subMeshes.size(), 4u);
+    EXPECT_EQ(merged.vertexData, unmerged.vertexData);
+}
+
 TEST(MeshCookOptimizeTest, PreservesCountsAndRanges)
 {
     CookedMesh             mesh = CookQuad();

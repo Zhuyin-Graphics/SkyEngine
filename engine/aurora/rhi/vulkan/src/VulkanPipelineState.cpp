@@ -59,6 +59,11 @@ namespace sky::aurora {
         }
     }
 
+    const Device *VulkanGraphicsPipeline::GetDevice() const noexcept
+    {
+        return &device;
+    }
+
     bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead)
     {
         if (!device.IsDynamicRenderingEnabled()) {
@@ -310,6 +315,11 @@ namespace sky::aurora {
         if (pipeline != VK_NULL_HANDLE) {
             device.GetDeviceFn().vkDestroyPipeline(device.GetNativeHandle(), pipeline, nullptr);
         }
+    }
+
+    const Device *VulkanComputePipeline::GetDevice() const noexcept
+    {
+        return &device;
     }
 
     bool VulkanComputePipeline::Init(const Descriptor &desc)

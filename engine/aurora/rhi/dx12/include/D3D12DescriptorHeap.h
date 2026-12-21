@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <D3D12FreeRangeList.h>
 #include <aurora/rhi/DescriptorHeap.h>
 
 #include <d3d12.h>
@@ -62,6 +63,8 @@ namespace sky::aurora {
     public:
         bool Init(D3D12Device &device, const Descriptor &desc);
 
+        const Device *GetDevice() const noexcept override;
+
         Allocation Allocate(const Descriptor &desc) override;
         void       Free(const Allocation &allocation) override;
         // D3D12 writes descriptors immediately via CreateHeapEncoder; this is a
@@ -80,14 +83,6 @@ namespace sky::aurora {
         }
 
     private:
-        struct FreeRange {
-            uint32_t first = 0;
-            uint32_t count = 0;
-        };
-
-        static bool AllocateFrom(std::vector<FreeRange> &freeList, uint32_t count, uint32_t &outFirst);
-        static void FreeTo(std::vector<FreeRange> &freeList, uint32_t first, uint32_t count);
-
         D3D12Device *device = nullptr;
 
         ComPtr<ID3D12DescriptorHeap> resourceHeap;
@@ -99,9 +94,9 @@ namespace sky::aurora {
         uint32_t maxTextures = 0;
         uint32_t maxBuffers  = 0;
 
-        std::vector<FreeRange> texFree;
-        std::vector<FreeRange> bufFree;
-        std::vector<FreeRange> smpFree;
+        D3D12FreeRangeList texFree;
+        D3D12FreeRangeList bufFree;
+        D3D12FreeRangeList smpFree;
     };
 
 } // namespace sky::aurora

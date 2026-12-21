@@ -97,12 +97,9 @@ namespace sky::aurora {
                 return Fail("Invalid named image type or owner");
             const auto &desc  = image->GetDescriptor();
             const auto &shape = resource->texture;
-            const bool  unsignedFormat =
-                desc.format == PixelFormat::R8_UINT || (desc.format >= PixelFormat::R32_UINT && desc.format <= PixelFormat::RGBA32_UINT);
-            const auto usage = resource->type == ShaderResourceType::STORAGE_IMAGE ? ImageUsageFlagBit::STORAGE : ImageUsageFlagBit::SAMPLED;
+            const auto  usage = resource->type == ShaderResourceType::STORAGE_IMAGE ? ImageUsageFlagBit::STORAGE : ImageUsageFlagBit::SAMPLED;
             if (shape.dimension != ShaderTextureDimension::D2 || shape.scalarType != ShaderScalarType::FLOAT || shape.multisampled ||
-                desc.format == PixelFormat::UNDEFINED || unsignedFormat || desc.imageType != ImageType::IMAGE_2D || desc.samples != SampleCount::X1 ||
-                shape.arrayed != (desc.arrayLayers > 1) || !(desc.usage & usage) ||
+                !MatchesShaderTextureShape(desc, shape) || !(desc.usage & usage) ||
                 (resource->type == ShaderResourceType::STORAGE_IMAGE ? layout != ImageLayout::GENERAL : layout != ImageLayout::SHADER_READ_ONLY))
                 return Fail("Unsupported named image shape, view or layout");
             if (result.status == ShaderParameterWriteStatus::INACTIVE)
@@ -261,5 +258,39 @@ namespace sky::aurora {
     std::unique_ptr<ShaderParameterUpdate> ResourceGroup::CreateParameterUpdate(ShaderParameterUpdateContext &context) const
     {
         return std::make_unique<ResourceGroupParameterUpdate>(*this, context);
+    }
+
+    ShaderScalarType InferPixelFormatScalarType(PixelFormat format) noexcept
+    {
+        if (format == PixelFormat::UNDEFINED) {
+            return ShaderScalarType::UNKNOWN;
+        }
+        const bool unsignedFormat = format == PixelFormat::R8_UINT || (format >= PixelFormat::R32_UINT && format <= PixelFormat::RGBA32_UINT);
+        return unsignedFormat ? ShaderScalarType::UINT : ShaderScalarType::FLOAT;
+    }
+
+    ShaderTextureType InferImageTextureShape(const Image::Descriptor &desc) noexcept
+    {
+        ShaderTextureType shape;
+        const bool        cube = desc.imageType == ImageType::IMAGE_2D && desc.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE);
+        shape.dimension        = cube                                    ? ShaderTextureDimension::CUBE
+                                 : desc.imageType == ImageType::IMAGE_1D ? ShaderTextureDimension::D1
+                                 : desc.imageType == ImageType::IMAGE_2D ? ShaderTextureDimension::D2
+                                                                         : ShaderTextureDimension::D3;
+        shape.arrayed          = cube ? desc.arrayLayers > 6 : (desc.imageType != ImageType::IMAGE_3D && desc.arrayLayers > 1);
+        shape.multisampled     = desc.samples != SampleCount::X1;
+        shape.scalarType       = InferPixelFormatScalarType(desc.format);
+        return shape;
+    }
+
+    bool MatchesShaderTextureShape(const ShaderTextureType &actual, const ShaderTextureType &expected) noexcept
+    {
+        return actual.dimension == expected.dimension && actual.arrayed == expected.arrayed &&
+               actual.multisampled == expected.multisampled && actual.scalarType == expected.scalarType;
+    }
+
+    bool MatchesShaderTextureShape(const Image::Descriptor &desc, const ShaderTextureType &expected) noexcept
+    {
+        return desc.format != PixelFormat::UNDEFINED && MatchesShaderTextureShape(InferImageTextureShape(desc), expected);
     }
 } // namespace sky::aurora

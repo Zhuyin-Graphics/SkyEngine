@@ -30,55 +30,9 @@ namespace sky::aurora {
         return AssetTraits<Mesh>::ASSET_TYPE;
     }
 
-    namespace {
-
-        // Move the build-scratch vertex/index streams into the product bulk
-        // (the header keeps only the section table). Order must match the offsets
-        // written by WriteMeshAsset.
-        void CommitMeshBulk(Asset<Mesh> &asset)
-        {
-            auto &data = asset.Data();
-            if (!data.vertexData.empty()) {
-                asset.AddBulk(data.vertexData.data(), data.vertexData.size());
-            }
-            if (!data.indexData.empty()) {
-                asset.AddBulk(data.indexData.data(), data.indexData.size());
-            }
-            for (const auto &lodBytes : data.extraLodIndexData) {
-                if (!lodBytes.empty()) {
-                    asset.AddBulk(lodBytes.data(), lodBytes.size());
-                }
-            }
-            data.vertexData.clear();
-            data.indexData.clear();
-            data.extraLodIndexData.clear();
-        }
-
-    } // namespace
-
     void AuroraMeshBuilder::LoadConfig(const FileSystemPtr &cfg)
     {
-        *presets = {};
-        if (cfg == nullptr) {
-            return;
-        }
-        auto file = cfg->OpenFile(FilePath("mesh_build_presets.json"));
-        if (!file) {
-            LOG_W(TAG, "mesh_build_presets.json not found; using fallback config");
-            return;
-        }
-
-        std::string text;
-        if (!file->ReadString(text)) {
-            presets->loadError = "Mesh build presets could not be read";
-            return;
-        }
-        if (const auto status = presets->LoadJson(text); !status) {
-            presets->loadError = status.message;
-            LOG_E(TAG, "%s", presets->loadError.c_str());
-            return;
-        }
-        LOG_I(TAG, "loaded %u mesh build bundles (default '%s')", static_cast<uint32_t>(presets->bundles.size()), presets->defaultBundle.c_str());
+        presets->LoadFromConfig(cfg, TAG, true);
     }
 
     void AuroraMeshBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -288,7 +242,7 @@ namespace sky::aurora {
                 for (const auto &material : asset->Data().materials)
                     if (std::find(dependencies.begin(), dependencies.end(), material) == dependencies.end())
                         dependencies.push_back(material);
-                CommitMeshBulk(*asset);
+                cook::CommitMeshBulk(*asset);
                 products.push_back(product);
             }
             if (!sources[i].Skinned()) {

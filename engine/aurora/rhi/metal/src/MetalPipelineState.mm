@@ -44,11 +44,20 @@ namespace sky::aurora {
         }
     }
 
+    const Device *MetalGraphicsPipeline::GetDevice() const noexcept
+    {
+        return &device;
+    }
+
     bool MetalGraphicsPipeline::Init(const Descriptor &desc)
     {
+        if (desc.shader == nullptr || desc.shader->GetDevice() != &device) {
+            LOG_E(TAG, "graphics pipeline shader is missing or belongs to a different device");
+            return false;
+        }
         auto *metalDevice = (__bridge id<MTLDevice>)device.GetNativeDevice();
-        auto *shader      = desc.shader != nullptr ? static_cast<MetalShader *>(desc.shader) : nullptr;
-        if (metalDevice == nil || shader == nullptr || shader->GetVertexFunction() == nullptr) {
+        auto *shader      = static_cast<MetalShader *>(desc.shader);
+        if (metalDevice == nil || shader->GetVertexFunction() == nullptr) {
             LOG_E(TAG, "graphics pipeline requires a valid Metal device and vertex shader");
             return false;
         }
@@ -184,6 +193,11 @@ namespace sky::aurora {
             (void)(__bridge_transfer id<MTLComputePipelineState>)pipeline;
             pipeline = nullptr;
         }
+    }
+
+    const Device *MetalComputePipeline::GetDevice() const noexcept
+    {
+        return &device;
     }
 
     bool MetalComputePipeline::Init(const Descriptor &desc)

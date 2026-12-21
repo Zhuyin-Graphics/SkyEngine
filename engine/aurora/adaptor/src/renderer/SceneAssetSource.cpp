@@ -120,65 +120,6 @@ namespace sky::aurora {
             if (joints->semanticIndex || weights->semanticIndex || positions->semanticIndex) {
                 return Invalid("Skin vertex inputs require semantic index zero");
             }
-            for (uint32_t v = 0; v < data.vertexCount; ++v) {
-                const auto *vertex = vertices.data() + size_t(v) * data.vertexStride;
-                for (const auto &attribute : data.attributes) {
-                    if (attribute.format == uint32_t(Format::U_RGBA8))
-                        continue;
-                    const auto components = attribute.format;
-                    for (uint32_t component = 0; component < components; ++component) {
-                        float value;
-                        std::memcpy(&value, vertex + attribute.offset + component * sizeof(float), sizeof(value));
-                        if (!std::isfinite(value))
-                            return Invalid("Skin vertex attribute is not finite");
-                    }
-                }
-                float   sum = 0;
-                Vector3 point;
-                std::memcpy(&point, vertex + positions->offset, sizeof(point));
-                for (uint32_t axis = 0; axis < 3; ++axis) {
-                    if (!std::isfinite(point[axis])) {
-                        return Invalid("Skin position is not finite");
-                    }
-                }
-                for (uint32_t influence = 0; influence < 4; ++influence) {
-                    float weight;
-                    std::memcpy(&weight, vertex + weights->offset + influence * sizeof(float), sizeof(float));
-                    const uint8_t slot = vertex[joints->offset + influence];
-                    if (!std::isfinite(weight) || weight < 0 || slot >= data.skinInput.slots.size()) {
-                        return Invalid("Skin influence has invalid weight or slot");
-                    }
-                    if (weight > 0) {
-                        const auto &bounds = data.slotBounds[slot];
-                        if (!bounds.occupied) {
-                            return Invalid("Skin positive influence has no slot bounds");
-                        }
-                        for (uint32_t axis = 0; axis < 3; ++axis) {
-                            const float tolerance = 1e-5f * std::max(1.f, std::abs(point[axis]));
-                            if (point[axis] < bounds.bounds.min[axis] - tolerance || point[axis] > bounds.bounds.max[axis] + tolerance) {
-                                return Invalid("Skin slot bounds do not contain the influenced vertex");
-                            }
-                        }
-                    }
-                    sum += weight;
-                }
-                if (!std::isfinite(sum) || std::abs(sum - 1.f) > 1e-4f) {
-                    return Invalid("Skin weights must be normalized");
-                }
-            }
-        }
-        const auto validateIndices = [&](const std::vector<uint8_t> &buf, uint32_t count) -> bool {
-            for (uint32_t i = 0; i < count; ++i) {
-                uint32_t index = 0;
-                std::memcpy(&index, buf.data() + (uint64_t(i) * indexSize), indexSize);
-                if (index >= data.vertexCount) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (!validateIndices(indices, data.indexCount)) {
-            return Invalid("Scene mesh index exceeds its vertex range");
         }
         const auto appendLod = [&](const std::vector<uint8_t> &lodBytes, uint32_t lodIndexCount,
                                    const std::vector<MeshSubMeshData> &lodSubMeshes) -> std::optional<RendererError> {
@@ -218,8 +159,8 @@ namespace sky::aurora {
             auto lodIndices = (lodIdx < data.extraLodIndexData.size() && !data.extraLodIndexData[lodIdx].empty())
                                   ? data.extraLodIndexData[lodIdx]
                                   : asset.ReadBulk(extra.indexOffset, extra.indexSize);
-            if (lodIndices.size() != extra.indexSize || !validateIndices(lodIndices, extra.indexCount)) {
-                return Invalid("Scene mesh extra LOD indices are missing or out of range");
+            if (lodIndices.size() != extra.indexSize) {
+                return Invalid("Scene mesh extra LOD indices are missing or truncated");
             }
             if (const auto err = appendLod(lodIndices, extra.indexCount, extra.subMeshes)) {
                 return *err;
@@ -1110,6 +1051,7 @@ namespace sky::aurora {
                 return seed;
             }
             std::optional<RendererError> BindMaterialParameters(std::span<const MaterialPropertyData>                      properties,
+                                                                const ShaderParameterTable                                &table,
                                                                 RenderMaterialTechnique                                   &technique,
                                                                 RendererInfo                                               info,
                                                                 std::vector<std::shared_ptr<const RenderResourcePayload>> &images,
@@ -1118,10 +1060,7 @@ namespace sky::aurora {
                 auto &program = technique.program;
                 program.parameterAliases.clear();
                 technique.parameters.set = GetSceneMaterialResourceSet();
-                ShaderParameterTable table;
-                std::string          error;
-                if (!BuildShaderParameterTable(program.reflection, 1, program.parameterAliases, table, error))
-                    return Invalid(std::move(error));
+                std::string error;
                 for (const auto &propertyValue : properties) {
                     const auto           *property = &propertyValue;
                     const Name            name(property->name.c_str());
@@ -1257,13 +1196,6 @@ namespace sky::aurora {
                 std::string validation;
                 if (!ValidateMaterialAssetData(*data, validation))
                     return Invalid(std::move(validation));
-                std::set<std::string> properties;
-                std::set<std::string> tags;
-                for (const auto &property : data->properties) {
-                    if (property.name.empty() || !properties.insert(property.name).second) {
-                        return Invalid("Material properties require unique names");
-                    }
-                }
                 RenderResourcePayload result;
                 result.format     = Name("runtime-material");
                 auto    &material = result.material.emplace();
@@ -1276,9 +1208,6 @@ namespace sky::aurora {
                     return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Pipeline variant space exceeds the supported budget"};
                 }
                 for (const auto &authored : data->techniques) {
-                    if (authored.tag.empty() || !tags.insert(authored.tag).second || !authored.program.compute.relativePath.empty()) {
-                        return Invalid("Scene material requires unique Tags and graphics techniques");
-                    }
                     RenderMaterialTechnique technique;
                     technique.tag = Name(authored.tag.c_str());
                     for (const auto &pipelineValues : pipelineVariants) {
@@ -1346,16 +1275,15 @@ namespace sky::aurora {
                     material.techniques.push_back(std::move(technique));
                 }
                 std::map<std::string, std::string> migratedNames;
+                std::vector<ShaderParameterTable>  tables(material.techniques.size());
                 for (size_t i = 0; i < data->techniques.size(); ++i) {
-                    const auto          &authored = data->techniques[i];
-                    ShaderParameterTable table;
-                    if (!BuildShaderParameterTable(material.techniques[i].program.reflection, 1, {}, table, validation))
+                    const auto &authored = data->techniques[i];
+                    if (!BuildShaderParameterTable(material.techniques[i].program.reflection, 1, {}, tables[i], validation))
                         return Invalid(validation);
                     for (const auto &alias : authored.aliases) {
                         ShaderParameterHandle handle;
-                        const auto            status = table.Resolve(Name(alias.target.c_str()), 2, handle);
-                        if (!properties.contains(alias.alias) ||
-                            (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE))
+                        const auto            status = tables[i].Resolve(Name(alias.target.c_str()), 2, handle);
+                        if (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE)
                             return Invalid("Legacy material alias requires an existing value and exact Group 2 key: " + alias.alias);
                         const auto [found, inserted] = migratedNames.emplace(alias.alias, alias.target);
                         if (!inserted && found->second != alias.target)
@@ -1376,12 +1304,13 @@ namespace sky::aurora {
                 }
                 for (size_t i = 0; i < material.techniques.size(); ++i) {
                     auto &technique = material.techniques[i];
-                    if (const auto error = BindMaterialParameters(canonical, technique, info, images, pending))
+                    if (const auto error = BindMaterialParameters(canonical, tables[i], technique, info, images, pending))
                         return *error;
                     if (pending)
                         return RenderResourcePayload{};
-                    for (const auto &variant : technique.variants)
-                        if (!ValidateRenderMaterialParameters(variant.program, technique.parameters, info.deviceEpoch, validation))
+                    // Variant 0 shares technique.program, already validated in BindMaterialParameters.
+                    for (size_t v = 1; v < technique.variants.size(); ++v)
+                        if (!ValidateRenderMaterialParameters(technique.variants[v].program, technique.parameters, info.deviceEpoch, validation))
                             return Invalid(validation);
                 }
                 // usageVariant is the layout-compatible family, not a program alias.

@@ -7,7 +7,7 @@
 #include <D3D12Device.h>
 #include <D3D12DescriptorAllocator.h>
 #include <D3D12Image.h>
-#include "../gen/D3D12BlitShader.h"
+#include "D3D12BlitShader.h"
 
 #include <core/logger/Logger.h>
 

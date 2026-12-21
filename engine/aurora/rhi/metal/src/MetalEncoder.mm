@@ -167,6 +167,10 @@ namespace sky::aurora {
 
     void MetalGraphicsEncoder::BindPipeline(GraphicsPipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &device) {
+            LOG_E(TAG, "Invalid Metal graphics pipeline or device mismatch");
+            return;
+        }
         auto                       *mtlPso = static_cast<MetalGraphicsPipeline *>(pso);
         id<MTLRenderCommandEncoder> enc    = (__bridge id<MTLRenderCommandEncoder>)renderEncoder;
         id<MTLRenderPipelineState>  state  = (__bridge id<MTLRenderPipelineState>)mtlPso->GetNativeHandle();
@@ -195,7 +199,7 @@ namespace sky::aurora {
     {
         (void)set; // slang MSL flattens register spaces; bindings are
                    // per-category indices recorded in the group
-        if (group == nullptr) {
+        if (group == nullptr || group->GetDevice() != &device) {
             return;
         }
         static_cast<MetalResourceGroup *>(group)->BindGraphics(renderEncoder, numDynamicOffsets, dynamicOffsets);
@@ -374,6 +378,10 @@ namespace sky::aurora {
 
     void MetalComputeEncoder::BindPipeline(ComputePipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &device) {
+            LOG_E(TAG, "Invalid Metal compute pipeline or device mismatch");
+            return;
+        }
         auto                        *mtlPso = static_cast<MetalComputePipeline *>(pso);
         id<MTLComputeCommandEncoder> enc    = (__bridge id<MTLComputeCommandEncoder>)computeEncoder;
         id<MTLComputePipelineState>  state  = (__bridge id<MTLComputePipelineState>)mtlPso->GetNativeHandle();
@@ -384,7 +392,7 @@ namespace sky::aurora {
     void MetalComputeEncoder::BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets)
     {
         (void)set; // see MetalGraphicsEncoder::BindResourceGroup
-        if (group == nullptr) {
+        if (group == nullptr || group->GetDevice() != &device) {
             return;
         }
         static_cast<MetalResourceGroup *>(group)->BindCompute(computeEncoder, numDynamicOffsets, dynamicOffsets);

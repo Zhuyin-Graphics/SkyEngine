@@ -81,7 +81,11 @@ namespace sky::aurora {
             request.source    = CounterPtr<IUploadStream>(new RawBufferStream(data, inSize));
             request.size      = inSize;
             request.dstOffset = offset;
-            pendingHandle = queue->UploadBuffer(buffer.Get(), {request});
+            const auto handle = queue->UploadBuffer(buffer.Get(), {request});
+            if (handle == 0) {
+                return false;
+            }
+            pendingHandle = handle;
             pendingQueue  = queue;
             return true;
         }

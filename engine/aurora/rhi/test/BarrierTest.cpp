@@ -67,7 +67,7 @@ TEST_F(BarrierTestVulkan, ImageTransitionBeforeRendering)
 
     cmdBuf->Begin();
     {
-        // UNDEFINED → COLOR_ATTACHMENT
+        // UNDEFINED -> COLOR_ATTACHMENT
         BarrierInfo pre = MakeImageTransition(image.Get(),
             AccessFlagBit::NONE, AccessFlagBit::RTV,
             PipelineStageBit::TOP, PipelineStageBit::COLOR_OUTPUT);
@@ -104,7 +104,7 @@ TEST_F(BarrierTestVulkan, MemoryBarrierBetweenComputeDispatches)
 
     cmdBuf->Begin();
     {
-        // Empty cmdbuf with a single memory barrier — exercise the barrier
+        // Empty cmdbuf with a single memory barrier -- exercise the barrier
         // emission path even without an encoder before/after.
         BarrierInfo info{};
         info.srcStage = PipelineStageBit::COMPUTE_SHADER;

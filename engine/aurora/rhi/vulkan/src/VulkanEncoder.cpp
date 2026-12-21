@@ -14,23 +14,10 @@
 
 namespace sky::aurora {
 
-    static VkImageAspectFlags InferAspectMask(VkFormat format)
-    {
-        switch (format) {
-        case VK_FORMAT_D16_UNORM:
-        case VK_FORMAT_X8_D24_UNORM_PACK32:
-        case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
-        case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
-        case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT;
-        default: return VK_IMAGE_ASPECT_COLOR_BIT;
-        }
-    }
-
     static void FixImageSubresourceLayers(VkImageSubresourceLayers &subresource, VkFormat format)
     {
         if (subresource.aspectMask == 0) {
-            subresource.aspectMask = InferAspectMask(format);
+            subresource.aspectMask = InferImageAspectFlags(format, true);
         }
     }
 
@@ -42,9 +29,18 @@ namespace sky::aurora {
 
     void VulkanGraphicsEncoder::BeginRendering(const RenderingInfo &info)
     {
+        SKY_ASSERT(info.numColors <= MAX_COLOR_ATTACHMENTS);
+        if (info.numColors > MAX_COLOR_ATTACHMENTS) {
+            LOG_E("AuroraVulkan", "BeginRendering color attachment count %u exceeds %u", info.numColors, MAX_COLOR_ATTACHMENTS);
+            return;
+        }
         VkRenderingAttachmentInfo colorAttachments[MAX_COLOR_ATTACHMENTS] = {};
         for (uint32_t i = 0; i < info.numColors; ++i) {
-            auto &src            = info.colors[i];
+            auto &src = info.colors[i];
+            if (src.image != nullptr && src.image->GetDevice() != &owner) {
+                LOG_E("AuroraVulkan", "BeginRendering color attachment belongs to a different device");
+                return;
+            }
             auto &dst            = colorAttachments[i];
             auto *image          = static_cast<VulkanImage *>(src.image);
             dst.sType            = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -56,6 +52,10 @@ namespace sky::aurora {
                 {src.clearValue.color.float32[0], src.clearValue.color.float32[1], src.clearValue.color.float32[2], src.clearValue.color.float32[3]}};
         }
 
+        if (info.depthStencil.image != nullptr && info.depthStencil.image->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "BeginRendering depth attachment belongs to a different device");
+            return;
+        }
         VkRenderingAttachmentInfo depthAttachment   = {};
         VkRenderingAttachmentInfo stencilAttachment = {};
         auto                     *depthImage        = static_cast<VulkanImage *>(info.depthStencil.image);
@@ -109,6 +109,10 @@ namespace sky::aurora {
 
     void VulkanGraphicsEncoder::BindPipeline(GraphicsPipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "Invalid graphics pipeline or device mismatch");
+            return;
+        }
         auto *vkPso   = static_cast<VulkanGraphicsPipeline *>(pso);
         currentLayout = vkPso->GetLayoutHandle();
         fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkPso->GetNativeHandle());
@@ -143,10 +147,17 @@ namespace sky::aurora {
     void VulkanGraphicsEncoder::BindVertexBuffers(uint32_t firstBinding, uint32_t count, const BufferView *views)
     {
         SKY_ASSERT(count <= MAX_VERTEX_BINDINGS);
+        if (count == 0 || count > MAX_VERTEX_BINDINGS || views == nullptr) {
+            return;
+        }
         VkBuffer     buffers[MAX_VERTEX_BINDINGS];
         VkDeviceSize offsets[MAX_VERTEX_BINDINGS];
 
         for (uint32_t i = 0; i < count; ++i) {
+            if (views[i].buffer == nullptr || views[i].buffer->GetDevice() != &owner) {
+                LOG_E("AuroraVulkan", "BindVertexBuffers received null or foreign buffer");
+                return;
+            }
             buffers[i] = static_cast<VulkanBuffer *>(views[i].buffer)->GetNativeHandle();
             offsets[i] = views[i].offset;
         }
@@ -155,6 +166,10 @@ namespace sky::aurora {
 
     void VulkanGraphicsEncoder::BindIndexBuffer(Buffer *buffer, uint64_t offset, IndexType type)
     {
+        if (buffer == nullptr || buffer->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "BindIndexBuffer received null or foreign buffer");
+            return;
+        }
         auto *vkBuf = static_cast<VulkanBuffer *>(buffer);
         fn.vkCmdBindIndexBuffer(cmd, vkBuf->GetNativeHandle(), offset, FromIndexType(type));
     }
@@ -197,12 +212,20 @@ namespace sky::aurora {
 
     void VulkanGraphicsEncoder::DrawIndirect(Buffer *buffer, uint64_t offset, uint32_t drawCount, uint32_t stride)
     {
+        if (buffer == nullptr || buffer->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "DrawIndirect received null or foreign buffer");
+            return;
+        }
         auto *vkBuf = static_cast<VulkanBuffer *>(buffer);
         fn.vkCmdDrawIndirect(cmd, vkBuf->GetNativeHandle(), offset, drawCount, stride);
     }
 
     void VulkanGraphicsEncoder::DrawIndexedIndirect(Buffer *buffer, uint64_t offset, uint32_t drawCount, uint32_t stride)
     {
+        if (buffer == nullptr || buffer->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "DrawIndexedIndirect received null or foreign buffer");
+            return;
+        }
         auto *vkBuf = static_cast<VulkanBuffer *>(buffer);
         fn.vkCmdDrawIndexedIndirect(cmd, vkBuf->GetNativeHandle(), offset, drawCount, stride);
     }
@@ -215,6 +238,10 @@ namespace sky::aurora {
 
     void VulkanComputeEncoder::BindPipeline(ComputePipeline *pso)
     {
+        if (pso == nullptr || pso->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "Invalid compute pipeline or device mismatch");
+            return;
+        }
         auto *vkPso   = static_cast<VulkanComputePipeline *>(pso);
         currentLayout = vkPso->GetLayoutHandle();
         fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vkPso->GetNativeHandle());
@@ -254,18 +281,26 @@ namespace sky::aurora {
 
     void VulkanComputeEncoder::DispatchIndirect(Buffer *buffer, uint64_t offset)
     {
+        if (buffer == nullptr || buffer->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "DispatchIndirect received null or foreign buffer");
+            return;
+        }
         auto *vkBuf = static_cast<VulkanBuffer *>(buffer);
         fn.vkCmdDispatchIndirect(cmd, vkBuf->GetNativeHandle(), offset);
     }
 
     // ---- VulkanBlitEncoder ----
 
-    VulkanBlitEncoder::VulkanBlitEncoder(VulkanDevice &device, VkCommandBuffer cmd) : fn(device.GetDeviceFn()), cmd(cmd)
+    VulkanBlitEncoder::VulkanBlitEncoder(VulkanDevice &device, VkCommandBuffer cmd) : owner(device), fn(device.GetDeviceFn()), cmd(cmd)
     {
     }
 
     void VulkanBlitEncoder::CopyBuffer(Buffer *src, Buffer *dst, uint64_t size, uint64_t srcOffset, uint64_t dstOffset)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &owner || dst->GetDevice() != &owner) {
+            LOG_E("AuroraVulkan", "CopyBuffer received null or foreign buffer");
+            return;
+        }
         VkBufferCopy region = {};
         region.srcOffset    = srcOffset;
         region.dstOffset    = dstOffset;
@@ -275,6 +310,9 @@ namespace sky::aurora {
 
     void VulkanBlitEncoder::CopyBufferToImage(Buffer *src, Image *dst, const std::vector<BufferImageCopy> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &owner || dst->GetDevice() != &owner || regions.empty()) {
+            return;
+        }
         const auto                     dstFormat = static_cast<VulkanImage *>(dst)->GetVkFormat();
         std::vector<VkBufferImageCopy> vkRegions(regions.size());
         for (size_t i = 0; i < regions.size(); ++i) {
@@ -294,6 +332,9 @@ namespace sky::aurora {
 
     void VulkanBlitEncoder::CopyImageToBuffer(Image *src, Buffer *dst, const std::vector<BufferImageCopy> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &owner || dst->GetDevice() != &owner || regions.empty()) {
+            return;
+        }
         const auto                     srcFormat = static_cast<VulkanImage *>(src)->GetVkFormat();
         std::vector<VkBufferImageCopy> vkRegions(regions.size());
         for (size_t i = 0; i < regions.size(); ++i) {
@@ -313,6 +354,9 @@ namespace sky::aurora {
 
     void VulkanBlitEncoder::BlitImage(Image *src, Image *dst, const std::vector<BlitInfo> &regions, Filter filter)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &owner || dst->GetDevice() != &owner || regions.empty()) {
+            return;
+        }
         const auto               srcFormat = static_cast<VulkanImage *>(src)->GetVkFormat();
         const auto               dstFormat = static_cast<VulkanImage *>(dst)->GetVkFormat();
         std::vector<VkImageBlit> vkRegions(regions.size());
@@ -335,6 +379,9 @@ namespace sky::aurora {
 
     void VulkanBlitEncoder::ResolveImage(Image *src, Image *dst, const std::vector<ResolveInfo> &regions)
     {
+        if (src == nullptr || dst == nullptr || src->GetDevice() != &owner || dst->GetDevice() != &owner || regions.empty()) {
+            return;
+        }
         const auto                  srcFormat = static_cast<VulkanImage *>(src)->GetVkFormat();
         const auto                  dstFormat = static_cast<VulkanImage *>(dst)->GetVkFormat();
         std::vector<VkImageResolve> vkRegions(regions.size());

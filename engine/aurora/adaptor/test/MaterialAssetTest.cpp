@@ -478,15 +478,18 @@ TEST(MaterialAssetData, ShaderOptionsUseDeclaredTypesAndPreserveOutputOnFailure)
     EXPECT_EQ(values.entries, original);
 }
 
-TEST(MaterialAssetTest, RejectsInvalidEnumsAndOversizedCountsWithoutClobbering)
+TEST(MaterialAssetTest, RejectsInvalidVariantAndOversizedCountsWithoutClobbering)
 {
-    // Invalid MaterialPropertyType::END in MaterialAssetData preserves prior output.
+    // Out-of-range variant discriminator in cooked binary preserves prior output.
     {
-        auto in = MakeMaterialData();
-        in.properties[0].type = aurora::MaterialPropertyType::END;
         OMemoryArchive      outArchive;
         BinaryOutputArchive writer(outArchive);
-        in.Save(writer);
+        writer.SaveValue(aurora::MaterialAssetData::CURRENT_VERSION);
+        writer.SaveValue(uint32_t{0}); // techniques
+        writer.SaveValue(uint32_t{1}); // properties
+        writer.SaveValue(std::string("bad"));
+        writer.SaveValue(static_cast<uint32_t>(aurora::MaterialPropertyType::FLOAT));
+        writer.SaveValue(uint32_t{99}); // invalid variant index
 
         auto               existing = MakeMaterialData();
         IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
@@ -497,20 +500,16 @@ TEST(MaterialAssetTest, RejectsInvalidEnumsAndOversizedCountsWithoutClobbering)
         EXPECT_EQ(existing.properties.size(), 3u);
     }
 
-    // Invalid CompareOp::END in render state preserves prior output.
+    // Invalid property/sampler enum narrowing in untrusted JSON sets archive error and clears output.
     {
-        auto in = MakeMaterialData();
-        in.techniques[0].renderState.depthStencil.compareOp = aurora::CompareOp::END;
-        OMemoryArchive      outArchive;
-        BinaryOutputArchive writer(outArchive);
-        in.Save(writer);
-
-        auto               existing = MakeMaterialData();
-        IMemoryArchive     inArchive(outArchive.Data(), outArchive.Size());
-        BinaryInputArchive reader(inArchive);
-        existing.Load(reader);
-        EXPECT_FALSE(reader.IsValid());
-        EXPECT_EQ(existing.techniques.size(), 1u);
+        const char *narrowedJson = R"({"material":"12345678-1234-1234-1234-123456789ABC","properties":[{"name":"p","type":256,"value":{"index":0,"value":1.0}}]})";
+        IMemoryArchive                 inArchive(narrowedJson, std::strlen(narrowedJson));
+        JsonInputArchive               reader(inArchive);
+        aurora::MaterialInstanceSource source;
+        reader.LoadValueObject(source);
+        EXPECT_FALSE(reader.GetError().empty());
+        EXPECT_FALSE(source.material);
+        EXPECT_TRUE(source.properties.empty());
     }
 
     // Oversized valueOverrides count in MaterialInstanceAssetData fails before allocation and preserves output.

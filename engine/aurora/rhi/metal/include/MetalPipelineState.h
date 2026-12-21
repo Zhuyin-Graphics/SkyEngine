@@ -18,6 +18,8 @@ namespace sky::aurora {
         explicit MetalGraphicsPipeline(MetalDevice &dev);
         ~MetalGraphicsPipeline() override;
 
+        const Device *GetDevice() const noexcept override;
+
         bool Init(const Descriptor &desc);
 
         void *GetNativeHandle() const
@@ -90,6 +92,8 @@ namespace sky::aurora {
     public:
         explicit MetalComputePipeline(MetalDevice &dev);
         ~MetalComputePipeline() override;
+
+        const Device *GetDevice() const noexcept override;
 
         bool Init(const Descriptor &desc);
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <aurora/rdg/FrameBindings.h>
 #include <common/FrameEncodingDispatcher.h>
+#include <common/RenderPassPlanner.h>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -177,6 +178,10 @@ namespace sky::aurora {
         };
         std::vector<std::vector<AliasPred>> aliasBufferPreds, aliasImagePreds;
         std::vector<uint8_t>                aliasBufferActivated, aliasImageActivated;
+        VulkanResourceAccess                ActivateAliasedResource(uint32_t                                     physical,
+                                                                    std::vector<uint8_t>                        &activated,
+                                                                    const std::vector<std::vector<AliasPred>>   &preds,
+                                                                    VulkanBarriers                              &out);
         struct BindingGroupKey {
             const FrameBindingGroup *group          = nullptr;
             uint32_t                 depthOverride  = UINT32_MAX;
@@ -194,6 +199,47 @@ namespace sky::aurora {
         };
         std::map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyLess> bindingGroups;
     };
+
+    struct VulkanPreparedCompile {
+        FrameGraphAnalysis                    semantic;
+        RenderPassPlan                        rpPlan;
+        std::unique_ptr<VulkanGraphResources> resources;
+        std::unique_ptr<VulkanCompiledFrame>  plan;
+    };
+
+    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
+    PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept;
+
+    template <class StepVariant, class ClearStep>
+    bool EncodeVulkanCommonStep(const VulkanDeviceFunctions &fn,
+                                VkCommandBuffer              command,
+                                CommandBuffer               &rhi,
+                                VkQueryPool                  profilePool,
+                                const auto                  &querySlotOf,
+                                const StepVariant           &step,
+                                std::optional<FrameError>   &encodeError) noexcept
+    {
+        if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
+            copy->Encode(fn, command, profilePool, querySlotOf(copy->profilePass));
+            return true;
+        }
+        if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
+            compute->Encode(fn, command, profilePool, querySlotOf(compute->profilePass));
+            return true;
+        }
+        if (const auto *custom = std::get_if<VulkanCustomStep>(&step)) {
+            if (auto result = custom->Encode(fn, command, rhi, profilePool, querySlotOf(custom->profilePass));
+                auto *error = std::get_if<FrameError>(&result)) {
+                encodeError = std::move(*error);
+            }
+            return true;
+        }
+        if (const auto *clear = std::get_if<ClearStep>(&step)) {
+            clear->Encode(fn, command, profilePool, querySlotOf(clear->logicalPass));
+            return true;
+        }
+        return false;
+    }
 
     template <class StepVariant>
     std::optional<FrameError> LowerVulkanNonRasterPass(VulkanDevice                &device,
