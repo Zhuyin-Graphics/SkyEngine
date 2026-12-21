@@ -4,8 +4,7 @@
 
 #include <core/budget/BudgetRegistry.h>
 #include <core/memory/Allocator.h>
-#include <core/memory/MemoryManager.h>
-#include <core/memory/MemoryRuntime.h>
+#include <core/memory/Memory.h>
 #include <core/memory/MemorySanitizer.h>
 #include <core/util/DynamicModule.h>
 
@@ -112,6 +111,51 @@ TEST(MemoryRuntimeTest, SystemAllocatorAndAlignMallocWork)
     AlignFree(p2);
 }
 
+TEST(MemoryRuntimeTest, MemoryFacadeContractMatchesSwitch)
+{
+    ASSERT_EQ(MemoryManager::IsCustomAllocatorEnabled(), SKY_USE_CUSTOM_MEMORY != 0);
+
+    {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Core);
+        auto *obj = MemoryManager::New<OverAlignedHostObj>(MemoryTag::Core);
+        ASSERT_NE(obj, nullptr);
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(obj) % 64u, 0u);
+        obj->payload[0] = 0xCAFEBABEULL;
+        ASSERT_GE(MemoryManager::UsableSize(obj), sizeof(OverAlignedHostObj));
+        MemoryManager::Delete(obj);
+    }
+
+    // Invalid non-power-of-two alignments must fail cleanly without aborting or losing live pointers.
+    ASSERT_EQ(MemoryManager::Alloc(64, 24, MemoryTag::Core), nullptr);
+    void *livePtr = MemoryManager::Alloc(64, 16, MemoryTag::Core);
+    ASSERT_NE(livePtr, nullptr);
+    std::memset(livePtr, 0xA5, 64);
+    ASSERT_EQ(MemoryManager::Realloc(livePtr, 128, 24, MemoryTag::Core), nullptr);
+    ASSERT_EQ(static_cast<uint8_t *>(livePtr)[0], 0xA5u);
+    MemoryManager::Free(livePtr);
+
+    SkyMemBucketStats preserved{123u, 456u, 7u, 8u};
+    ASSERT_FALSE(MemoryManager::GetTagStats(MemoryTag::END, preserved));
+    ASSERT_EQ(preserved.liveBytes, 123u);
+    ASSERT_EQ(preserved.peakBytes, 456u);
+
+    MemoryManager::TickFrame();
+    MemoryManager::OnPlatformLowMemory(false);
+    static_cast<void>(MemoryManager::Trim(SKY_MEM_PRESSURE_ELEVATED));
+    const auto stats = MemoryManager::GetGlobalStats(true);
+    static_cast<void>(stats);
+
+    const std::string dump = MemoryManager::FormatDump(false);
+    ASSERT_FALSE(dump.empty());
+#if !SKY_USE_CUSTOM_MEMORY
+    ASSERT_NE(dump.find("disabled"), std::string::npos);
+    ASSERT_EQ(MemoryManager::RegisterCustomTag("DisabledModeTag"), 0u);
+    CountingReclaimListener listener;
+    ASSERT_EQ(MemoryManager::RegisterReclaimListener(&listener), 0u);
+#endif
+}
+
+#if SKY_USE_CUSTOM_MEMORY
 TEST(MemoryRuntimeTest, ScopedTagAndCrossThreadExactDebit)
 {
 #if !SKY_MEMORY_TRACKING
@@ -157,6 +201,7 @@ TEST(MemoryRuntimeTest, ScopedTagAndCrossThreadExactDebit)
     ASSERT_NE(SkyMem_GetTagStats(customTag, &after), 0);
     ASSERT_EQ(after.liveBytes, before.liveBytes);
 }
+#endif
 
 TEST(MemoryRuntimeTest, SixteenThreadProducerConsumerStressAndBoundedTrim)
 {
@@ -226,11 +271,12 @@ TEST(MemoryRuntimeTest, SixteenThreadProducerConsumerStressAndBoundedTrim)
     }
     done.store(true);
 
-    SkyMem_Trim(SKY_MEM_PRESSURE_CRITICAL);
+    MemoryManager::Trim(SKY_MEM_PRESSURE_CRITICAL);
     const auto stats = MemoryManager::GetGlobalStats(true);
     ASSERT_EQ(stats.chunkPoolHotBytes, 0u);
 }
 
+#if SKY_USE_CUSTOM_MEMORY
 TEST(MemoryRuntimeTest, BudgetRegistryCpuRamSyncAndPressureTrim)
 {
     auto *reg = BudgetRegistry::Get();
@@ -290,8 +336,9 @@ TEST(MemoryRuntimeTest, ForeignCrtPointerFreeFallsBackSafely)
     std::memset(crtPtr, 0x3D, 256);
     SkyMem_Free(crtPtr);
 }
+#endif
 
-#if !SKY_HAS_ASAN && !defined(SKY_MODULE_STATIC)
+#if SKY_USE_CUSTOM_MEMORY && !SKY_HAS_ASAN && !defined(SKY_MODULE_STATIC)
 TEST(MemoryRuntimeTest, CrossDllAllocationAndOriginalModuleDebit)
 {
     DynamicModule probe("MemoryRuntimeProbe");
@@ -358,7 +405,7 @@ TEST(MemoryRuntimeTest, CrossDllAllocationAndOriginalModuleDebit)
     ASSERT_TRUE(MemoryManager::GetModuleStats(probeModId, probeAfterC));
     ASSERT_EQ(probeAfterC.liveBytes, probeBefore.liveBytes);
 
-#if defined(SKY_OVERRIDE_GLOBAL_NEW)
+#if defined(SKY_OVERRIDE_GLOBAL_NEW) && SKY_OVERRIDE_GLOBAL_NEW
     // When global operator new/delete override is active, verify implicit operator new / STL attribution too.
     void *dllSmall   = newBytes(64);
     void *dllMedium  = newBytes(8192);

@@ -2,14 +2,16 @@
 // Created on 2026/12/20.
 //
 
-#include <core/memory/MemoryManager.h>
-#include <core/budget/BudgetRegistry.h>
-#include <core/environment/Singleton.h>
-#include <core/profile/Profiler.h>
+#include <core/memory/Memory.h>
+#if SKY_USE_CUSTOM_MEMORY
 
-#include <algorithm>
-#include <cstdio>
-#include <vector>
+    #include <core/budget/BudgetRegistry.h>
+    #include <core/environment/Singleton.h>
+    #include <core/profile/Profiler.h>
+
+    #include <algorithm>
+    #include <cstdio>
+    #include <vector>
 
 namespace sky {
 
@@ -17,7 +19,6 @@ namespace sky {
         class CpuRamBudgetSync : public Singleton<CpuRamBudgetSync> {
         public:
             uint64_t lastReportedBytes = 0;
-            uint64_t syncedEpoch       = 0;
         };
 
         SkyMemPressureLevel ToMemPressure(BudgetPressureLevel level) noexcept
@@ -48,11 +49,11 @@ namespace sky {
         SkyMemGlobalStats stats{};
         SkyMem_GetGlobalStats(&stats);
 
-#ifdef TRACY_ENABLE
+    #ifdef TRACY_ENABLE
         TracyPlot("Mem/CPU/LiveMiB", static_cast<double>(stats.totalLiveBytes) / (1024.0 * 1024.0));
         TracyPlot("Mem/CPU/ChunkHotMiB", static_cast<double>(stats.chunkPoolHotBytes) / (1024.0 * 1024.0));
         TracyPlot("Mem/CPU/LargeMiB", static_cast<double>(stats.largeLiveBytes) / (1024.0 * 1024.0));
-#endif
+    #endif
 
         auto *registry = BudgetRegistry::Get();
         if (registry == nullptr) {
@@ -61,7 +62,7 @@ namespace sky {
 
         const auto ramPool = registry->FindPool(BudgetRootNames::CPU_RAM);
         if (ramPool != INVALID_BUDGET_POOL) {
-            auto *sync = CpuRamBudgetSync::Get();
+            auto      *sync = CpuRamBudgetSync::Get();
             const auto snap = registry->GetSnapshot(ramPool);
             // Reset delta anchor if BudgetRegistry was reset (e.g. between test cases).
             if (snap && snap->used < sync->lastReportedBytes) {
@@ -197,3 +198,4 @@ namespace sky {
     }
 
 } // namespace sky
+#endif // SKY_USE_CUSTOM_MEMORY

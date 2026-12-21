@@ -7,7 +7,7 @@
 #include <core/environment/Singleton.h>
 #include <core/memory/LinearStorage.h>
 #include <core/memory/LinkedStorage.h>
-#include <core/memory/MemoryManager.h>
+#include <core/memory/Memory.h>
 
 #include <cstddef>
 #include <memory>

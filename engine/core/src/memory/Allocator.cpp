@@ -3,7 +3,6 @@
 //
 
 #include <core/memory/Allocator.h>
-#include <core/memory/MemoryRuntime.h>
 #include <core/platform/Platform.h>
 
 #include <algorithm>
@@ -17,7 +16,7 @@ namespace sky {
         if (impl != nullptr) {
             return impl->Allocate(size, alignment);
         }
-        return SkyMem_Alloc(size, std::max(alignment, DEFAULT_ALLOC_ALIGNMENT), 0, static_cast<uint8_t>(MemoryTag::Core));
+        return MemoryManager::Alloc(size, std::max(alignment, DEFAULT_ALLOC_ALIGNMENT), MemoryTag::Core);
     }
 
     void SystemAllocator::Deallocate(void *ptr) noexcept
@@ -29,7 +28,7 @@ namespace sky {
             impl->Deallocate(ptr);
             return;
         }
-        SkyMem_Free(ptr);
+        MemoryManager::Free(ptr);
     }
 
     void *AlignMalloc(size_t size, size_t alignment) noexcept
@@ -38,12 +37,12 @@ namespace sky {
             SKY_ASSERT(false && "invalid align malloc");
             return nullptr;
         }
-        return SkyMem_Alloc(size, alignment, 0, static_cast<uint8_t>(MemoryTag::Core));
+        return MemoryManager::Alloc(size, alignment, MemoryTag::Core);
     }
 
     void AlignFree(void *ptr) noexcept
     {
-        SkyMem_Free(ptr);
+        MemoryManager::Free(ptr);
     }
 
 } // namespace sky
