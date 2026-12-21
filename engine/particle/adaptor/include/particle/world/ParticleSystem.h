@@ -141,7 +141,7 @@ namespace sky::particle {
         bool                                 ApplySystem(Instance &instance, const CompiledParticleSystem &compiled);
         void                                 ResolveUserParams(Instance &instance) const;
         void                                 SimulateInstance(Instance &instance, std::span<const ParticleViewInfo> views, float time,
-                                                              uint32_t &remainingCpu, uint32_t &remainingGpu);
+                                                              uint32_t &remainingCpu, uint32_t &remainingGpu, bool draining = false);
         void                                 EmitEmitterSignals(const Instance &instance, EmitterSlot &emitter);
         void                                 FlushInstanceActiveSignals(Instance &instance, Name endReason);
         void                                 FlushAllActiveSignals(Name endReason);
@@ -165,8 +165,9 @@ namespace sky::particle {
         std::vector<CueSpawnedInstance>                         cueInstances;
         std::vector<CueSpawnedInstance>                         pendingCueSpawns;
         bool                                                    inCueSimLoop = false;
-        std::vector<ToggledActorState>                          toggledActorStates;
-        std::unordered_map<CueKey, double, CueKeyHash>          cueLastTriggerTime;
+        std::vector<ToggledActorState>                                             toggledActorStates;
+        std::unordered_map<CueKey, double, CueKeyHash>                             cueLastTriggerTime;
+        std::unordered_map<Uuid, std::shared_ptr<Asset<ParticleEffectAsset>>>      cueAssetCache;
     };
 
 } // namespace sky::particle
