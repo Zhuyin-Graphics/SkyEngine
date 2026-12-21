@@ -276,28 +276,33 @@ namespace sky::particle {
 
     struct SizeOverLifeOp {
         ParticleModifierMode mode = ParticleModifierMode::MULTIPLY_INITIAL;
-        FloatCurve           curve;
+        curve::Curve         curve{};
+        Uuid                 curveAsset;
     };
 
     struct ColorOverLifeOp {
         ParticleModifierMode mode = ParticleModifierMode::MULTIPLY_INITIAL;
-        ColorGradient        gradient;
+        curve::Curve         gradient{4u};
+        Uuid                 curveAsset;
     };
 
     struct RotationOverLifeOp {
         ParticleModifierMode mode = ParticleModifierMode::ADD;
-        FloatCurve           curve;
+        curve::Curve         curve{};
+        Uuid                 curveAsset;
     };
 
     struct VelocityScaleOverLifeOp {
-        FloatCurve curve;
+        curve::Curve curve{};
+        Uuid         curveAsset;
     };
 
     struct ColorBySpeedOp {
         ParticleModifierMode mode     = ParticleModifierMode::MULTIPLY_INITIAL;
         float                minSpeed = 0.f;
         float                maxSpeed = 10.f;
-        ColorGradient        gradient;
+        curve::Curve         gradient{4u};
+        Uuid                 curveAsset;
     };
 
     struct SubUvAnimationOp {
@@ -305,7 +310,8 @@ namespace sky::particle {
         uint32_t          columns = 1u;
         uint32_t          rows    = 1u;
         float             fps     = 12.f;
-        FloatCurve        frameCurve;
+        curve::Curve      frameCurve{};
+        Uuid              curveAsset;
     };
 
     struct FlickerOverLifeOp {

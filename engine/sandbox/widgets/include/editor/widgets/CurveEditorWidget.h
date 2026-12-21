@@ -44,6 +44,7 @@ namespace sky::editor {
         // Model replacements must update the supplied history (Execute, Undo/Redo, or Clear).
         std::function<UndoCommandPtr(std::string, curve::Curve)> makeEdit;
         std::function<const curve::Curve &()>                    current;
+        std::function<void()>                                    onCommitted;
     };
 
     // Reusable curve authoring widget: interactive graph, multi-key selection,
@@ -55,6 +56,8 @@ namespace sky::editor {
 
         void                    SetCurve(const curve::Curve &value);
         const curve::Curve     &GetCurve() const;
+        void                    SetColorPreview(bool enabled);
+        bool                    ColorPreview() const;
         void                    Tick(float delta);
         bool                    Editing() const;
         void                    Cancel();
@@ -103,6 +106,7 @@ namespace sky::editor {
         float                        lastCursorTime       = 0.f;
         bool                         hasCursorTime        = false;
         bool                         snap                 = true;
+        bool                         colorPreview         = false;
         bool                         syncPending          = false;
         CommandService::CallbackId   beforeHistory        = 0;
         uint64_t                     modelRevision        = 0;

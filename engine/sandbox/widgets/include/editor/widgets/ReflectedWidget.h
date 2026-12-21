@@ -139,6 +139,18 @@ namespace sky::editor {
             (void)event;
             return false;
         }
+        virtual bool OnPopupKey(ReflectedWidgetHost &host, const sky::ui::UIKeyEvent &event)
+        {
+            (void)host;
+            (void)event;
+            return false;
+        }
+        virtual bool OnPopupTextInput(ReflectedWidgetHost &host, const sky::ui::UITextInputEvent &event)
+        {
+            (void)host;
+            (void)event;
+            return false;
+        }
         virtual bool OnEscape(ReflectedWidgetHost &host)
         {
             (void)host;

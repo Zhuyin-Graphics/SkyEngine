@@ -9,6 +9,8 @@
     #include <content/editor/WorldEditorUi.h>
     #include <editor/widgets/IWorldEditorUi.h>
     #include <framework/interface/Interface.h>
+#elif defined(SKY_TEST_CURVE_ASSETS)
+    #include <content/assets/CurveAsset.h>
 #endif
 #include <editor/core/preferences/EditorSettings.h>
 #include <editor/core/property/ReflectionDemoTypes.h>
@@ -29,6 +31,8 @@ int main(int argc, char **argv)
     sky::content::RegisterContentAssets(sky::SerializationContext::Get());
     auto worldUi = sky::editor::CreateWorldEditorUi();
     sky::Interface<sky::editor::IWorldEditorUi>::Get()->Register(*worldUi);
+#elif defined(SKY_TEST_CURVE_ASSETS)
+    sky::curve::RegisterCurveAssets(sky::SerializationContext::Get());
 #endif
     const int result = RUN_ALL_TESTS();
 #if defined(SKY_TEST_CONTENT_EDITOR)

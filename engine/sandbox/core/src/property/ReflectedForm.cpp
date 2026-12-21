@@ -13,6 +13,27 @@ namespace sky::editor {
 
     namespace {
 
+        bool CopyAnyInPlace(const Any &source, Any &target)
+        {
+            const auto *type = source.Info();
+            if (type == nullptr || source.Data() == nullptr || target.Data() == nullptr || target.Info() == nullptr ||
+                type->registeredId != target.Info()->registeredId) {
+                return false;
+            }
+            if (type->copyAssign != nullptr) {
+                type->copyAssign(source.Data(), target.Data());
+                return true;
+            }
+            if (type->copy != nullptr) {
+                if (type->destructor != nullptr) {
+                    type->destructor(target.Data());
+                }
+                type->copy(source.Data(), target.Data());
+                return true;
+            }
+            return false;
+        }
+
         struct StagedFieldValues {
             std::weak_ptr<void>                generation;
             std::vector<std::pair<Any *, Any>> snapshots;
@@ -25,18 +46,7 @@ namespace sky::editor {
                 }
                 // Preserve backing addresses: child descriptors borrow inline and heap Any storage.
                 for (auto &[target, original] : snapshots) {
-                    const auto *type = original.Info();
-                    if (type == nullptr) {
-                        continue;
-                    }
-                    if (type->copyAssign != nullptr) {
-                        type->copyAssign(original.Data(), target->Data());
-                    } else if (type->copy != nullptr) {
-                        if (type->destructor != nullptr) {
-                            type->destructor(target->Data());
-                        }
-                        type->copy(original.Data(), target->Data());
-                    }
+                    (void)CopyAnyInPlace(original, *target);
                 }
             }
         };
@@ -289,6 +299,64 @@ namespace sky::editor {
     CommandSubmission ReflectedForm::RequestEdit(PropertyField &field, Any value, CommandService &commands)
     {
         return SubmitEdit(field, std::move(value), commands, true);
+    }
+
+    UndoCommandPtr ReflectedForm::MakeEditCommand(PropertyField &field, Any value)
+    {
+        if (!field.descriptor.CanEdit() || field.control.readOnly) {
+            return {};
+        }
+        const auto                factory    = editCommands;
+        const std::weak_ptr<void> generation = bindingGeneration;
+        PropertyField            *rootField  = &field;
+        Any                       newRootVal = std::move(value);
+        StagedFieldValues         staged{generation};
+
+        if (field.parent != nullptr) {
+            for (auto *node = field.parent; node != nullptr; node = node->parent) {
+                const auto *type = node->ownedValue.Info();
+                if (node->control.readOnly || !node->ownedValue || type == nullptr || type->copy == nullptr) {
+                    return {};
+                }
+                staged.snapshots.emplace_back(&node->ownedValue, node->ownedValue);
+                rootField = node;
+            }
+            const PropertyDescriptor descriptor = field.descriptor;
+            if (!descriptor.SetValue(newRootVal) || generation.expired()) {
+                return {};
+            }
+            for (PropertyField *node = field.parent; node != nullptr && node->parent != nullptr; node = node->parent) {
+                const PropertyDescriptor parentDescriptor = node->descriptor;
+                if (!parentDescriptor.SetValue(node->ownedValue) || generation.expired()) {
+                    return {};
+                }
+            }
+            newRootVal = rootField->ownedValue;
+        }
+
+        const PropertyDescriptor rootDescriptor = rootField->descriptor;
+        if (editPermission && !editPermission(rootDescriptor)) {
+            return {};
+        }
+        return factory ? factory(rootDescriptor, std::move(newRootVal)) : rootDescriptor.MakeEditCommand(std::move(newRootVal));
+    }
+
+    void ReflectedForm::SyncFieldStorage(PropertyField &field)
+    {
+        std::vector<PropertyField *> chain;
+        for (PropertyField *node = field.parent; node != nullptr; node = node->parent) {
+            chain.push_back(node);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            PropertyField *node = *it;
+            if (!node->ownedValue) {
+                continue;
+            }
+            const Any fresh = node->descriptor.GetValue();
+            if (fresh) {
+                (void)CopyAnyInPlace(fresh, node->ownedValue);
+            }
+        }
     }
 
     CommandSubmission ReflectedForm::SubmitEdit(PropertyField &field, Any value, CommandService &commands, bool request)

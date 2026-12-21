@@ -23,57 +23,27 @@ namespace sky::particle {
         return Valid() && (min.x < max.x || min.y < max.y || min.z < max.z);
     }
 
-    float FloatCurve::Evaluate(float time) const noexcept
+    float EvaluateScalarCurve(const curve::Curve &curve, float time) noexcept
     {
-        if (keys.empty())
+        if (curve.keys.empty())
             return 1.f;
-        if (keys.size() == 1 || time <= keys.front().time)
-            return keys.front().value;
-        if (time >= keys.back().time)
-            return keys.back().value;
-        const auto upper = std::upper_bound(keys.begin(), keys.end(), time, [](float t, const FloatCurveKey &k) { return t < k.time; });
-        const auto &b    = *upper;
-        const auto &a    = *(upper - 1);
-        const float span = b.time - a.time;
-        const float u    = span > 0.f ? (time - a.time) / span : 0.f;
-        return a.value + (b.value - a.value) * u;
+        return curve.Evaluate(time).x;
     }
 
-    Vector3 Vec3Curve::Evaluate(float time) const noexcept
+    Vector3 EvaluateVec3Curve(const curve::Curve &curve, float time) noexcept
     {
-        if (keys.empty())
+        if (curve.keys.empty())
             return {0.f, 0.f, 0.f};
-        if (keys.size() == 1 || time <= keys.front().time)
-            return keys.front().value;
-        if (time >= keys.back().time)
-            return keys.back().value;
-        const auto upper = std::upper_bound(keys.begin(), keys.end(), time, [](float t, const Vec3CurveKey &k) { return t < k.time; });
-        const auto &b    = *upper;
-        const auto &a    = *(upper - 1);
-        const float span = b.time - a.time;
-        const float u    = span > 0.f ? (time - a.time) / span : 0.f;
-        return a.value + (b.value - a.value) * u;
+        const Vector4 v = curve.Evaluate(time);
+        return {v.x, v.y, v.z};
     }
 
-    Color ColorGradient::Evaluate(float time) const noexcept
+    Color EvaluateColorCurve(const curve::Curve &curve, float time) noexcept
     {
-        if (keys.empty())
+        if (curve.keys.empty())
             return {1.f, 1.f, 1.f, 1.f};
-        if (keys.size() == 1 || time <= keys.front().time)
-            return keys.front().color;
-        if (time >= keys.back().time)
-            return keys.back().color;
-        const auto upper = std::upper_bound(keys.begin(), keys.end(), time, [](float t, const ColorGradientKey &k) { return t < k.time; });
-        const auto &b    = *upper;
-        const auto &a    = *(upper - 1);
-        const float span = b.time - a.time;
-        const float u    = span > 0.f ? (time - a.time) / span : 0.f;
-        return Color{
-            a.color.r + (b.color.r - a.color.r) * u,
-            a.color.g + (b.color.g - a.color.g) * u,
-            a.color.b + (b.color.b - a.color.b) * u,
-            a.color.a + (b.color.a - a.color.a) * u,
-        };
+        const Vector4 v = curve.Evaluate(time);
+        return {v.x, v.y, v.z, v.w};
     }
 
     bool ParticleUserParamValue::operator==(const ParticleUserParamValue &rhs) const noexcept
@@ -83,43 +53,16 @@ namespace sky::particle {
                colorValue.a == rhs.colorValue.a && boolValue == rhs.boolValue;
     }
 
-    bool ValidateFloatCurve(const FloatCurve &curve, std::string &error)
+    bool ValidateParticleCurve(const curve::Curve &curve, uint32_t expectedChannels, bool allowEmpty, std::string &error)
     {
-        if (curve.keys.size() > MAX_PARTICLE_KEYS)
-            return Fail(error, "FloatCurve exceeds maximum key count");
-        float prev = -1.f;
-        for (const auto &key : curve.keys) {
-            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.value))
-                return Fail(error, "FloatCurve keys must be finite and strictly ordered in [0, 1]");
-            prev = key.time;
+        if (curve.channels != expectedChannels)
+            return Fail(error, "Particle curve channel count mismatch");
+        if (curve.keys.empty()) {
+            if (allowEmpty)
+                return true;
+            return Fail(error, "Particle curve requires at least one key");
         }
-        return true;
-    }
-
-    bool ValidateVec3Curve(const Vec3Curve &curve, std::string &error)
-    {
-        if (curve.keys.size() > MAX_PARTICLE_KEYS)
-            return Fail(error, "Vec3Curve exceeds maximum key count");
-        float prev = -1.f;
-        for (const auto &key : curve.keys) {
-            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.value))
-                return Fail(error, "Vec3Curve keys must be finite and strictly ordered in [0, 1]");
-            prev = key.time;
-        }
-        return true;
-    }
-
-    bool ValidateColorGradient(const ColorGradient &gradient, std::string &error)
-    {
-        if (gradient.keys.size() > MAX_PARTICLE_KEYS)
-            return Fail(error, "ColorGradient exceeds maximum key count");
-        float prev = -1.f;
-        for (const auto &key : gradient.keys) {
-            if (!IsFinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= prev || !IsFinite(key.color))
-                return Fail(error, "ColorGradient keys must be finite and strictly ordered in [0, 1]");
-            prev = key.time;
-        }
-        return true;
+        return curve.Validate(error);
     }
 
     bool ValidateFloatParam(const FloatParam &param, std::string &error)
@@ -129,10 +72,10 @@ namespace sky::particle {
             return Fail(error, "FloatParam contains invalid mode or non-finite values");
         if (param.mode == ParticleParamMode::RANGE && param.min > param.max)
             return Fail(error, "FloatParam range min exceeds max");
-        if (!ValidateFloatCurve(param.curve, error))
+        if (!ValidateParticleCurve(param.curve, 1u, true, error))
             return false;
-        if (param.mode == ParticleParamMode::CURVE && param.curve.keys.empty())
-            return Fail(error, "FloatParam CURVE mode requires at least one key");
+        if (param.mode == ParticleParamMode::CURVE && param.curve.keys.empty() && !param.curveAsset)
+            return Fail(error, "FloatParam CURVE mode requires at least one key or curveAsset");
         if (param.mode == ParticleParamMode::USER_PARAM && param.userParam.GetStr().empty())
             return Fail(error, "FloatParam USER_PARAM mode requires a user parameter name");
         return true;
@@ -146,10 +89,10 @@ namespace sky::particle {
         if (param.mode == ParticleParamMode::RANGE &&
             (param.min.x > param.max.x || param.min.y > param.max.y || param.min.z > param.max.z))
             return Fail(error, "Vec3Param range min exceeds max");
-        if (!ValidateVec3Curve(param.curve, error))
+        if (!ValidateParticleCurve(param.curve, 3u, true, error))
             return false;
-        if (param.mode == ParticleParamMode::CURVE && param.curve.keys.empty())
-            return Fail(error, "Vec3Param CURVE mode requires at least one key");
+        if (param.mode == ParticleParamMode::CURVE && param.curve.keys.empty() && !param.curveAsset)
+            return Fail(error, "Vec3Param CURVE mode requires at least one key or curveAsset");
         if (param.mode == ParticleParamMode::USER_PARAM && param.userParam.GetStr().empty())
             return Fail(error, "Vec3Param USER_PARAM mode requires a user parameter name");
         return true;
@@ -159,10 +102,10 @@ namespace sky::particle {
     {
         if (!IsValidParticleEnum(param.mode) || !IsFinite(param.constant) || !IsFinite(param.min) || !IsFinite(param.max))
             return Fail(error, "ColorParam contains invalid mode or non-finite values");
-        if (!ValidateColorGradient(param.gradient, error))
+        if (!ValidateParticleCurve(param.gradient, 4u, true, error))
             return false;
-        if (param.mode == ParticleColorParamMode::GRADIENT && param.gradient.keys.empty())
-            return Fail(error, "ColorParam GRADIENT mode requires at least one key");
+        if (param.mode == ParticleColorParamMode::GRADIENT && param.gradient.keys.empty() && !param.curveAsset)
+            return Fail(error, "ColorParam GRADIENT mode requires at least one key or curveAsset");
         if (param.mode == ParticleColorParamMode::USER_PARAM && param.userParam.GetStr().empty())
             return Fail(error, "ColorParam USER_PARAM mode requires a user parameter name");
         return true;

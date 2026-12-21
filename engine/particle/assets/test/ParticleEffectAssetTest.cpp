@@ -1,3 +1,4 @@
+#include <content/assets/CurveAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@ namespace {
     public:
         void SetUp() override
         {
+            sky::curve::RegisterCurveAssets(SerializationContext::Get());
             ASSERT_TRUE(RegisterParticleAssets(SerializationContext::Get()));
         }
     };
@@ -184,8 +186,8 @@ TEST(ParticleReflectJson, RoundTripsMultiEmitterSystemAndPatchesNodes)
 
     // Vec3Param compact CURVE JSON round-trip.
     Vec3Param vecCurve;
-    vecCurve.mode       = ParticleParamMode::CURVE;
-    vecCurve.curve.keys = {{0.f, {1.f, 2.f, 3.f}}, {1.f, {4.f, 5.f, 6.f}}};
+    vecCurve.mode  = ParticleParamMode::CURVE;
+    vecCurve.curve = MakeVec3Curve({{0.f, {1.f, 2.f, 3.f}}, {1.f, {4.f, 5.f, 6.f}}});
     std::string vecJson;
     ASSERT_TRUE(WriteReflectedJson(vecCurve, vecJson, error)) << error;
     Vec3Param vecDecoded;
@@ -193,6 +195,31 @@ TEST(ParticleReflectJson, RoundTripsMultiEmitterSystemAndPatchesNodes)
     EXPECT_EQ(vecDecoded.mode, ParticleParamMode::CURVE);
     ASSERT_EQ(vecDecoded.curve.keys.size(), 2u);
     EXPECT_FLOAT_EQ(vecDecoded.curve.keys[1].value.z, 6.f);
+
+    // Rich Cubic curve with tangents & curveAsset round-trips losslessly, while legacy compact array still parses.
+    SizeOverLifeOp richOp;
+    richOp.curve = MakeScalarCurve({{0.f, 0.2f}, {1.f, 1.5f}}, curve::CurveInterpolation::CUBIC);
+    richOp.curve.keys[0].tangentOut.x = 2.5f;
+    richOp.curve.keys[1].tangentIn.x  = -1.f;
+    richOp.curve.postWrap             = curve::CurveWrap::REPEAT;
+    richOp.curveAsset                 = Uuid::CreateWithSeed(404);
+    std::string richJson;
+    ASSERT_TRUE(WriteReflectedJson(richOp, richJson, error)) << error;
+    SizeOverLifeOp richDecoded;
+    ASSERT_TRUE(ReadReflectedJson(richJson, richDecoded, error)) << error;
+    EXPECT_EQ(richDecoded.curve.interpolation, curve::CurveInterpolation::CUBIC);
+    EXPECT_EQ(richDecoded.curve.postWrap, curve::CurveWrap::REPEAT);
+    ASSERT_EQ(richDecoded.curve.keys.size(), 2u);
+    EXPECT_FLOAT_EQ(richDecoded.curve.keys[0].tangentOut.x, 2.5f);
+    EXPECT_FLOAT_EQ(richDecoded.curve.keys[1].tangentIn.x, -1.f);
+    EXPECT_EQ(richDecoded.curveAsset, richOp.curveAsset);
+
+    ColorOverLifeOp legacyColorOp;
+    ASSERT_TRUE(ReadReflectedJson(R"({"mode":"OVERRIDE","gradient":[[0,[1,0.5,0,1]],[1,[0,0,1,0]]]})", legacyColorOp, error)) << error;
+    EXPECT_EQ(legacyColorOp.gradient.channels, 4u);
+    ASSERT_EQ(legacyColorOp.gradient.keys.size(), 2u);
+    EXPECT_FLOAT_EQ(legacyColorOp.gradient.keys[0].value.y, 0.5f);
+    EXPECT_FLOAT_EQ(legacyColorOp.gradient.keys[1].value.z, 1.f);
 }
 
 TEST(ParticleEffectAsset, BinaryRoundTripPreservesCompiledSystemAndParamBlocks)

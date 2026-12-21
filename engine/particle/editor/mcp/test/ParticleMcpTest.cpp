@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <content/assets/CurveAsset.h>
 #include <core/file/FileSystem.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/AssetMutationService.h>
@@ -88,6 +89,7 @@ namespace {
         void SetUp() override
         {
             auto *ctx = SerializationContext::Get();
+            sky::curve::RegisterCurveAssets(ctx);
             ASSERT_TRUE(RegisterParticleAssets(ctx));
             ASSERT_TRUE(RegisterParticleWorldConfig(ctx));
             ParticleComponent::Reflect(ctx);

@@ -389,7 +389,10 @@ namespace sky::editor {
                              theme.colors.textMuted, text, uidraw::HAlign::Right, uidraw::VAlign::Top);
             }
             context.PushClip(plot);
-            const uint32_t colors[] = {theme.colors.text, theme.colors.gizmoX, theme.colors.gizmoY, theme.colors.gizmoZ};
+            const uint32_t defaultColors[] = {theme.colors.text, theme.colors.gizmoX, theme.colors.gizmoY, theme.colors.gizmoZ};
+            const uint32_t rgbaColors[]    = {uidraw::RGB(0xE0, 0x48, 0x48), uidraw::RGB(0x48, 0xC8, 0x48), uidraw::RGB(0x48, 0x88, 0xE8),
+                                              theme.colors.text};
+            const uint32_t *colors         = (owner.colorPreview && owner.curve.channels == 4u) ? rgbaColors : defaultColors;
             const auto     toScreen = [&](float time, float value) {
                 const float x = plot.left + (time - timeStart) / timeSpan * plot.Width();
                 const float y = plot.bottom - (value - minimum) / std::max(1e-5f, maximum - minimum) * plot.Height();
@@ -458,14 +461,36 @@ namespace sky::editor {
                 }
             }
             context.PopClip();
+            if (owner.colorPreview && owner.curve.channels == 4u) {
+                const float           stripH = ColorStripHeight();
+                const sky::ui::UIRect strip{plot.left, plot.top - stripH - theme.metrics.checkboxPad, plot.right,
+                                            plot.top - theme.metrics.checkboxPad};
+                if (strip.Width() > 0.f && strip.Height() > 0.f) {
+                    uidraw::Checker(context, strip, std::max(4.f, strip.Height() * .5f));
+                    constexpr int kSteps = 48;
+                    const float   stepW  = strip.Width() / static_cast<float>(kSteps);
+                    for (int i = 0; i < kSteps; ++i) {
+                        const float t = timeStart + timeSpan * (static_cast<float>(i) + .5f) / static_cast<float>(kSteps);
+                        const auto  v = owner.curve.Evaluate(t);
+                        const auto  q = [](float c) -> uint32_t { return static_cast<uint32_t>(std::clamp(c, 0.f, 1.f) * 255.f + .5f); };
+                        const uint32_t col = uidraw::RGB(q(v.x), q(v.y), q(v.z), q(v.w));
+                        const float    x0  = strip.left + stepW * static_cast<float>(i);
+                        const float    x1  = (i + 1 == kSteps) ? strip.right : x0 + stepW + .5f;
+                        context.AddRect({x0, strip.top, x1, strip.bottom}, col);
+                    }
+                    uidraw::Border(context, strip, theme.colors.borderSoft, 1.f);
+                }
+            }
             if (text) {
+                const float statusBottom =
+                    (owner.colorPreview && owner.curve.channels == 4u) ? plot.top - ColorStripHeight() - theme.metrics.checkboxPad : plot.top;
                 char status[128];
                 std::snprintf(status, sizeof(status), "%u ch  %s  snap %s", owner.curve.channels,
                               owner.curve.interpolation == curve::CurveInterpolation::CUBIC  ? "cubic"
                               : owner.curve.interpolation == curve::CurveInterpolation::STEP ? "step"
                                                                                              : "linear",
                               owner.snap ? "on" : "off");
-                uidraw::Text(context, status, theme.fonts.label, {plot.left, plot.top - theme.metrics.rowHeight, plot.right, plot.top},
+                uidraw::Text(context, status, theme.fonts.label, {plot.left, statusBottom - theme.metrics.rowHeight, plot.right, statusBottom},
                              theme.colors.textMuted, text, uidraw::HAlign::Left, uidraw::VAlign::Middle);
             }
         }
@@ -489,6 +514,10 @@ namespace sky::editor {
                 ticks.values.push_back(value);
             return ticks;
         }
+        float ColorStripHeight() const
+        {
+            return (owner.colorPreview && owner.curve.channels == 4u) ? 12.f * GetDefaultUiTheme().scale : 0.f;
+        }
         sky::ui::UIRect Plot() const
         {
             const auto &theme = GetDefaultUiTheme();
@@ -499,7 +528,8 @@ namespace sky::editor {
             char sample[32];
             std::snprintf(sample, sizeof(sample), "%.2f", maximum);
             const float labelWidth = std::max(theme.metrics.sliderValueWidth, uidraw::TextWidth(sample, theme.fonts.label, text) + pad * 2);
-            return {b.left + pad + labelWidth, b.top + pad + theme.metrics.rowHeight, b.right - pad, b.bottom - pad - theme.metrics.rowHeight};
+            const float stripPad   = ColorStripHeight() > 0.f ? ColorStripHeight() + theme.metrics.checkboxPad : 0.f;
+            return {b.left + pad + labelWidth, b.top + pad + theme.metrics.rowHeight + stripPad, b.right - pad, b.bottom - pad - theme.metrics.rowHeight};
         }
         void ValueRange(float &minimum, float &maximum) const
         {
@@ -740,6 +770,9 @@ namespace sky::editor {
         form->SetOnEdited([this] {
             modelRevision = propertyEditRevision;
             syncPending   = true;
+            if (const auto committed = callbacks.onCommitted) {
+                committed();
+            }
             MarkPaintDirty();
         });
         beforeHistory = commands.AddBeforeHistoryCallback([this] { Cancel(); });
@@ -763,6 +796,21 @@ namespace sky::editor {
     const curve::Curve &CurveEditorWidget::GetCurve() const
     {
         return curve;
+    }
+    void CurveEditorWidget::SetColorPreview(bool enabled)
+    {
+        if (colorPreview == enabled) {
+            return;
+        }
+        colorPreview = enabled;
+        if (graph) {
+            graph->MarkPaintDirty();
+        }
+        MarkPaintDirty();
+    }
+    bool CurveEditorWidget::ColorPreview() const
+    {
+        return colorPreview;
     }
     const std::vector<int> &CurveEditorWidget::Selection() const
     {
@@ -813,6 +861,8 @@ namespace sky::editor {
         }
         if (callbacks.current)
             SetCurve(callbacks.current());
+        if (const auto committed = callbacks.onCommitted)
+            committed();
     }
     void CurveEditorWidget::AddKeyAt(float time)
     {

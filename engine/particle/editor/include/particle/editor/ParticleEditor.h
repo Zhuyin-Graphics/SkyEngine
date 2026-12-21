@@ -111,5 +111,7 @@ namespace sky::particle::editor {
     void RegisterParticleAssetViews(SerializationContext *context);
     void RegisterParticleAssetViews();
     void UnregisterParticleAssetViews();
+    void RegisterParticleCurveUiMeta();
+    void UnregisterParticleCurveUiMeta();
 
 } // namespace sky::particle::editor

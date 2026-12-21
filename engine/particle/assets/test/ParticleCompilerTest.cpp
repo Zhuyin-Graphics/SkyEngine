@@ -113,9 +113,10 @@ TEST(ParticleCompilerTest, PreservesInitialSizeAndColorWithOverLifeModifiersAndS
     em.solverUpdate.push_back({Name("wind"), true, WindForceOp{MakeVec3UserParam("windVec"), MakeFloatConst(1.f), ParticleSimSpace::WORLD}});
     em.solverUpdate.push_back({Name("curl"), true, CurlNoiseForceOp{1.2f, MakeFloatConst(0.5f), {0.f, 0.f, 0.f}, 1u, ParticleSimSpace::WORLD}});
     em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{MakeFloatConst(0.2f), 0.f, 20.f}});
-    em.solverUpdate.push_back({Name("size_life"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 2.f}, {1.f, 2.f}}}}});
+    em.solverUpdate.push_back({Name("size_life"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 2.f}, {1.f, 2.f}})}});
     em.solverUpdate.push_back({Name("color_life"), true,
-                               ColorOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, {0.5f, 0.5f, 1.f, 1.f}}, {1.f, {0.5f, 0.5f, 1.f, 1.f}}}}}});
+                               ColorOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL,
+                                               MakeColorCurve({{0.f, {0.5f, 0.5f, 1.f, 1.f}}, {1.f, {0.5f, 0.5f, 1.f, 1.f}}})}});
     em.solverUpdate.push_back(
         {Name("ground"), true, PlanarCollisionConstraintOp{{0.f, 1.f, 0.f}, 0.f, 0.8f, 0.1f, 0.f, false, ParticleSimSpace::WORLD}});
     em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
@@ -317,7 +318,7 @@ TEST(ParticleCompilerTest, Batch1OpsRingTorusTangentialSpringQuadraticDragColorB
     ring.arcAngleDeg        = 180.f;
     ring.distribution       = ParticleRingDistribution::UNIFORM;
     ring.radiusScale.mode   = ParticleParamMode::CURVE;
-    ring.radiusScale.curve  = FloatCurve{{{0.f, 0.5f}, {1.f, 1.f}}}; // emitterNormAge 0 -> r=1.0
+    ring.radiusScale.curve  = MakeScalarCurve({{0.f, 0.5f}, {1.f, 1.f}}); // emitterNormAge 0 -> r=1.0
 
     InitVelocityTangentialOp tang;
     tang.origin          = {0.f, 0.f, 0.f};
@@ -348,7 +349,7 @@ TEST(ParticleCompilerTest, Batch1OpsRingTorusTangentialSpringQuadraticDragColorB
     cbs.mode     = ParticleModifierMode::ADD;
     cbs.minSpeed = 0.f;
     cbs.maxSpeed = 10.f;
-    cbs.gradient = ColorGradient{{{0.f, {0.1f, 0.1f, 0.1f, 0.f}}, {1.f, {0.4f, 0.2f, 0.f, 0.1f}}}};
+    cbs.gradient = MakeColorCurve({{0.f, {0.1f, 0.1f, 0.1f, 0.f}}, {1.f, {0.4f, 0.2f, 0.f, 0.1f}}});
 
     FlickerOverLifeOp flick;
     flick.frequency   = 5.f;
@@ -566,7 +567,7 @@ TEST(ParticleCompilerTest, SubUvModesPresetsNanSafetyFlickerStabilityAndOnceFina
         sub.mode    = mode;
         sub.fps     = 12.f;
         if (mode == ParticleSubUvMode::CURVE)
-            sub.frameCurve = FloatCurve{{{0.f, 0.f}, {1.f, 15.f}}};
+            sub.frameCurve = MakeScalarCurve({{0.f, 0.f}, {1.f, 15.f}});
         sys.emitters[0].solverUpdate.push_back({Name("subuv"), true, sub});
         const auto compiled = CompileParticleSystem(sys);
         ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
@@ -638,7 +639,7 @@ TEST(ParticleCompilerTest, SubUvModesPresetsNanSafetyFlickerStabilityAndOnceFina
         InitAttributesOp init;
         init.lifetime = MakeFloatUserParam("lifeParam");
         em.particleSpawn.push_back({Name("init"), true, init});
-        em.solverUpdate.push_back({Name("size"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 1.f}, {1.f, 0.5f}}}}});
+        em.solverUpdate.push_back({Name("size"), true, SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 1.f}, {1.f, 0.5f}})}});
         em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
         sys.emitters.push_back(std::move(em));
 
@@ -742,4 +743,42 @@ TEST(ParticleCompilerTest, EmitterSignalRulesCompileValidateAndSetEventMask)
     zeroRef.referenceCount            = 0u;
     badRef.emitters[0].signals.push_back(zeroRef);
     EXPECT_FALSE(CompileParticleSystem(badRef).succeeded);
+}
+
+TEST(ParticleCompilerTest, BakesCubicHermiteAndStepCurvesAccuratelyIntoLutAtlas)
+{
+    ParticleSystemDesc  sys;
+    ParticleEmitterDesc em;
+    em.name     = Name("cubic_step");
+    em.capacity = 32u;
+    em.emitterInit.push_back({Name("life"), true, EmitterLifecycleOp{1.f, 0.f, ParticleLoopMode::ONCE, 1u}});
+    em.emitterUpdate.push_back({Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}});
+    em.particleSpawn.push_back({Name("init"), true, InitAttributesOp{MakeFloatConst(1.f)}});
+    em.solverUpdate.push_back({Name("solve"), true, SolveForcesOp{}});
+
+    curve::Curve cubicSize = MakeScalarCurve({{0.f, 0.f}, {1.f, 1.f}}, curve::CurveInterpolation::CUBIC);
+    cubicSize.keys[0].tangentOut.x = 3.f;
+    cubicSize.keys[1].tangentIn.x  = 0.f;
+    em.solverUpdate.push_back({Name("size_cubic"), true, SizeOverLifeOp{ParticleModifierMode::OVERRIDE, cubicSize}});
+
+    curve::Curve stepColor = MakeColorCurve({{0.f, {1.f, 0.f, 0.f, 1.f}}, {0.5f, {0.f, 0.f, 1.f, 1.f}}}, curve::CurveInterpolation::STEP);
+    em.solverUpdate.push_back({Name("color_step"), true, ColorOverLifeOp{ParticleModifierMode::OVERRIDE, stepColor}});
+
+    em.renderers.push_back({Name("sprite"), true, SpriteRendererConfig{}});
+    sys.emitters.push_back(std::move(em));
+
+    const auto compiled = CompileParticleSystem(sys);
+    ASSERT_TRUE(compiled.succeeded) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    const auto &atlas = compiled.system.emitters[0].lutAtlas;
+    ASSERT_GE(atlas.rowCount, 2u);
+
+    // Cubic Hermite at t=0.5 with m0=3, m1=0 evaluates to 0.5 + 3/8 = 0.875 (distinct from linear 0.5).
+    EXPECT_NEAR(atlas.SampleChannel(0u, 0u, 0.5f), 0.875f, 0.02f);
+    // Step color curve stays red before 0.5 and switches to blue after 0.5.
+    const Vector4 beforeStep = atlas.Sample(1u, 0.25f);
+    const Vector4 afterStep  = atlas.Sample(1u, 0.75f);
+    EXPECT_NEAR(beforeStep.x, 1.f, 0.02f);
+    EXPECT_NEAR(beforeStep.z, 0.f, 0.02f);
+    EXPECT_NEAR(afterStep.x, 0.f, 0.02f);
+    EXPECT_NEAR(afterStep.z, 1.f, 0.02f);
 }

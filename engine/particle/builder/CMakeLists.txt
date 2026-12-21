@@ -9,6 +9,7 @@ sky_add_library(TARGET Particle.Builder.Static STATIC
     PRIVATE_LINK_LIBS
         Particle
         Particle.Assets.Static
+        Content.Assets.Static
         Framework
 )
 
@@ -30,6 +31,7 @@ if (SKY_BUILD_TEST)
         LIBS
             Particle.Builder.Static
             Particle.Assets.Static
+            Content.Assets.Static
             3rdParty::googletest
     )
 endif ()

@@ -9,6 +9,7 @@
 
 #include <core/environment/Singleton.h>
 #include <core/logger/Logger.h>
+#include <core/math/Curve.h>
 #include <core/math/Quaternion.h>
 #include <core/math/Transform.h>
 #include <core/math/Vector2.h>
@@ -212,6 +213,7 @@ namespace sky::editor {
         registerType(TypeInfo<Vector3>::RegisteredId(), PropertyEditorKind::Vector);
         registerType(TypeInfo<Vector4>::RegisteredId(), PropertyEditorKind::Vector);
         registerType(TypeInfo<Quaternion>::RegisteredId(), PropertyEditorKind::Rotation);
+        registerType(TypeInfo<curve::Curve>::RegisteredId(), PropertyEditorKind::Curve);
 
         const Uuid transformType  = TypeInfo<Transform>::RegisteredId();
         const auto registerMember = [&](const char *member, const char *label, int order) {

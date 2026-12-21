@@ -1,6 +1,7 @@
 #include <particle/assets/ParticleReflectJson.h>
 
 #include <core/math/Color.h>
+#include <core/math/Curve.h>
 #include <core/math/Vector2.h>
 #include <core/math/Vector3.h>
 #include <core/math/Vector4.h>
@@ -107,6 +108,245 @@ namespace sky::particle {
         bool ReadValue(void *ptr, const TypeInfoRT *info, const JsonVal &in, bool patchMode, const serialize::PropertyMap *memberProps,
                        std::string_view fieldName, uint32_t depth, std::string &error);
 
+        // ---- sky::curve::Curve compact + lossless JSON codec ----
+
+        const char *CurveInterpToString(curve::CurveInterpolation value) noexcept
+        {
+            switch (value) {
+            case curve::CurveInterpolation::LINEAR: return "LINEAR";
+            case curve::CurveInterpolation::STEP: return "STEP";
+            case curve::CurveInterpolation::CUBIC: return "CUBIC";
+            default: return "";
+            }
+        }
+
+        bool CurveInterpFromString(std::string_view label, curve::CurveInterpolation &out) noexcept
+        {
+            if (label == "LINEAR" || label == "linear") {
+                out = curve::CurveInterpolation::LINEAR;
+                return true;
+            }
+            if (label == "STEP" || label == "step") {
+                out = curve::CurveInterpolation::STEP;
+                return true;
+            }
+            if (label == "CUBIC" || label == "cubic") {
+                out = curve::CurveInterpolation::CUBIC;
+                return true;
+            }
+            return false;
+        }
+
+        const char *CurveWrapToString(curve::CurveWrap value) noexcept
+        {
+            switch (value) {
+            case curve::CurveWrap::CLAMP: return "CLAMP";
+            case curve::CurveWrap::REPEAT: return "REPEAT";
+            case curve::CurveWrap::MIRROR: return "MIRROR";
+            case curve::CurveWrap::LINEAR: return "LINEAR";
+            default: return "";
+            }
+        }
+
+        bool CurveWrapFromString(std::string_view label, curve::CurveWrap &out) noexcept
+        {
+            if (label == "CLAMP" || label == "clamp") {
+                out = curve::CurveWrap::CLAMP;
+                return true;
+            }
+            if (label == "REPEAT" || label == "repeat") {
+                out = curve::CurveWrap::REPEAT;
+                return true;
+            }
+            if (label == "MIRROR" || label == "mirror") {
+                out = curve::CurveWrap::MIRROR;
+                return true;
+            }
+            if (label == "LINEAR" || label == "linear") {
+                out = curve::CurveWrap::LINEAR;
+                return true;
+            }
+            return false;
+        }
+
+        bool IsZeroChannels(const Vector4 &v, uint32_t channels) noexcept
+        {
+            for (uint32_t i = 0; i < channels && i < 4u; ++i) {
+                if (v.v[i] != 0.f)
+                    return false;
+            }
+            return true;
+        }
+
+        bool IsCompactLinearCurve(const curve::Curve &c, uint32_t channels) noexcept
+        {
+            if (c.interpolation != curve::CurveInterpolation::LINEAR || c.preWrap != curve::CurveWrap::CLAMP ||
+                c.postWrap != curve::CurveWrap::CLAMP) {
+                return false;
+            }
+            for (const auto &k : c.keys) {
+                if (!IsZeroChannels(k.tangentIn, channels) || !IsZeroChannels(k.tangentOut, channels))
+                    return false;
+            }
+            return true;
+        }
+
+        JsonVal PackChannelValue(const Vector4 &v, uint32_t channels, JsonAlloc &alloc)
+        {
+            if (channels == 1u) {
+                JsonVal out;
+                out.SetDouble(static_cast<double>(v.x));
+                return out;
+            }
+            JsonVal arr(rapidjson::kArrayType);
+            for (uint32_t i = 0; i < channels && i < 4u; ++i)
+                arr.PushBack(static_cast<double>(v.v[i]), alloc);
+            return arr;
+        }
+
+        bool ParseChannelValue(const JsonVal &val, uint32_t channels, Vector4 &out, std::string &error)
+        {
+            out = {0.f, 0.f, 0.f, 0.f};
+            if (channels == 1u && val.IsNumber()) {
+                const double d = val.GetDouble();
+                if (!std::isfinite(d))
+                    return Fail(error, "Curve channel value must be finite");
+                out.x = static_cast<float>(d);
+                return true;
+            }
+            if (!val.IsArray() || (val.Size() != channels && val.Size() != 4u))
+                return Fail(error, "Curve channel value expects numeric array of size " + std::to_string(channels));
+            for (uint32_t i = 0; i < val.Size(); ++i) {
+                if (!val[i].IsNumber() || !std::isfinite(val[i].GetDouble()))
+                    return Fail(error, "Curve channel values must be finite numbers");
+                if (i < channels)
+                    out.v[i] = static_cast<float>(val[i].GetDouble());
+            }
+            return true;
+        }
+
+        bool WriteCurveJson(const curve::Curve &c, uint32_t channels, JsonVal &out, JsonAlloc &alloc)
+        {
+            const uint32_t ch = std::clamp(channels, 1u, 4u);
+            if (IsCompactLinearCurve(c, ch)) {
+                out.SetArray();
+                for (const auto &k : c.keys) {
+                    JsonVal pair(rapidjson::kArrayType);
+                    pair.PushBack(static_cast<double>(k.time), alloc);
+                    pair.PushBack(PackChannelValue(k.value, ch, alloc), alloc);
+                    out.PushBack(pair, alloc);
+                }
+                return true;
+            }
+            out.SetObject();
+            out.AddMember("channels", ch, alloc);
+            AddStr(out, "interpolation", CurveInterpToString(c.interpolation), alloc);
+            if (c.preWrap != curve::CurveWrap::CLAMP)
+                AddStr(out, "preWrap", CurveWrapToString(c.preWrap), alloc);
+            if (c.postWrap != curve::CurveWrap::CLAMP)
+                AddStr(out, "postWrap", CurveWrapToString(c.postWrap), alloc);
+            JsonVal keys(rapidjson::kArrayType);
+            for (const auto &k : c.keys) {
+                JsonVal obj(rapidjson::kObjectType);
+                obj.AddMember("time", static_cast<double>(k.time), alloc);
+                obj.AddMember("value", PackChannelValue(k.value, ch, alloc), alloc);
+                if (!IsZeroChannels(k.tangentIn, ch))
+                    obj.AddMember("tangentIn", PackChannelValue(k.tangentIn, ch, alloc), alloc);
+                if (!IsZeroChannels(k.tangentOut, ch))
+                    obj.AddMember("tangentOut", PackChannelValue(k.tangentOut, ch, alloc), alloc);
+                keys.PushBack(obj, alloc);
+            }
+            out.AddMember("keys", keys, alloc);
+            return true;
+        }
+
+        bool ReadCurveKeyArray(const JsonVal &arr, uint32_t channels, std::vector<curve::CurveKey> &outKeys, std::string &error)
+        {
+            if (!arr.IsArray() || arr.Size() > curve::MAX_CURVE_KEYS)
+                return Fail(error, "Curve keys must be a bounded array");
+            outKeys.clear();
+            outKeys.reserve(arr.Size());
+            for (const auto &el : arr.GetArray()) {
+                curve::CurveKey key;
+                if (el.IsArray() && el.Size() == 2u && el[0].IsNumber()) {
+                    key.time = static_cast<float>(el[0].GetDouble());
+                    if (!ParseChannelValue(el[1], channels, key.value, error))
+                        return false;
+                } else if (el.IsObject() && el.HasMember("time") && el["time"].IsNumber()) {
+                    key.time = static_cast<float>(el["time"].GetDouble());
+                    const JsonVal *valNode = el.HasMember("value") ? &el["value"] : (channels == 4u && el.HasMember("color") ? &el["color"] : nullptr);
+                    if (!valNode || !ParseChannelValue(*valNode, channels, key.value, error))
+                        return Fail(error, "Curve key requires valid 'value' (or 'color' for 4ch)");
+                    if (el.HasMember("tangentIn") && !ParseChannelValue(el["tangentIn"], channels, key.tangentIn, error))
+                        return false;
+                    if (el.HasMember("tangentOut") && !ParseChannelValue(el["tangentOut"], channels, key.tangentOut, error))
+                        return false;
+                } else {
+                    return Fail(error, "Curve key must be [time, value] or {time, value}");
+                }
+                outKeys.push_back(key);
+            }
+            return true;
+        }
+
+        bool ReadCurveJson(const JsonVal &in, uint32_t expectedChannels, curve::Curve &out, std::string &error)
+        {
+            const uint32_t ch = std::clamp(expectedChannels, 1u, 4u);
+            curve::Curve   candidate;
+            candidate.channels = ch;
+            if (in.IsArray()) {
+                if (!ReadCurveKeyArray(in, ch, candidate.keys, error))
+                    return false;
+            } else if (in.IsObject()) {
+                for (auto it = in.MemberBegin(); it != in.MemberEnd(); ++it) {
+                    const std::string_view k(it->name.GetString(), it->name.GetStringLength());
+                    if (k == "channels") {
+                        if (!it->value.IsUint() || it->value.GetUint() != ch)
+                            return Fail(error, "Curve channel count mismatch");
+                    } else if (k == "interpolation") {
+                        if (!it->value.IsString() ||
+                            !CurveInterpFromString({it->value.GetString(), it->value.GetStringLength()}, candidate.interpolation))
+                            return Fail(error, "Invalid curve interpolation mode");
+                    } else if (k == "preWrap") {
+                        if (!it->value.IsString() || !CurveWrapFromString({it->value.GetString(), it->value.GetStringLength()}, candidate.preWrap))
+                            return Fail(error, "Invalid curve preWrap mode");
+                    } else if (k == "postWrap") {
+                        if (!it->value.IsString() || !CurveWrapFromString({it->value.GetString(), it->value.GetStringLength()}, candidate.postWrap))
+                            return Fail(error, "Invalid curve postWrap mode");
+                    } else if (k == "keys") {
+                        if (!ReadCurveKeyArray(it->value, ch, candidate.keys, error))
+                            return false;
+                    } else {
+                        return Fail(error, "Unknown field on Curve: " + std::string(k));
+                    }
+                }
+            } else {
+                return Fail(error, "Curve expects an array of keys or a curve object");
+            }
+            if (!ValidateParticleCurve(candidate, ch, true, error))
+                return false;
+            out = std::move(candidate);
+            return true;
+        }
+
+        bool ReadOptionalUuidField(const JsonVal &obj, const char *name, Uuid &out, std::string &error)
+        {
+            if (!obj.HasMember(name))
+                return true;
+            const auto &v = obj[name];
+            if (!v.IsString())
+                return Fail(error, std::string("Expected UUID string for field: ") + name);
+            if (v.GetStringLength() == 0u) {
+                out = Uuid{};
+                return true;
+            }
+            const Uuid parsed = Uuid::CreateFromString(std::string(v.GetString(), v.GetStringLength()));
+            if (!parsed)
+                return Fail(error, std::string("Invalid UUID string for field: ") + name);
+            out = parsed;
+            return true;
+        }
+
         // ---- Compact yet lossless encoding for FloatParam / Vec3Param / ColorParam ----
 
         bool WriteFloatParam(const FloatParam &p, JsonVal &out, JsonAlloc &alloc)
@@ -122,14 +362,13 @@ namespace sky::particle {
                 return true;
             case ParticleParamMode::CURVE: {
                 out.SetObject();
-                JsonVal arr(rapidjson::kArrayType);
-                for (const auto &k : p.curve.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(static_cast<double>(k.value), alloc);
-                    arr.PushBack(pair, alloc);
+                if (!p.curve.keys.empty()) {
+                    JsonVal cVal;
+                    WriteCurveJson(p.curve, 1u, cVal, alloc);
+                    out.AddMember("curve", cVal, alloc);
                 }
-                out.AddMember("curve", arr, alloc);
+                if (p.curveAsset)
+                    AddStr(out, "curveAsset", p.curveAsset.ToString(), alloc);
                 return true;
             }
             case ParticleParamMode::USER_PARAM:
@@ -142,67 +381,6 @@ namespace sky::particle {
                 return true;
             default: return false;
             }
-        }
-
-        bool ReadFloatCurveCompact(const JsonVal &arr, FloatCurve &out, std::string &error)
-        {
-            if (!arr.IsArray() || arr.Size() > MAX_PARTICLE_KEYS)
-                return Fail(error, "FloatCurve expects bounded array");
-            out.keys.clear();
-            for (const auto &el : arr.GetArray()) {
-                FloatCurveKey key;
-                if (el.IsArray() && el.Size() == 2u && el[0].IsNumber() && el[1].IsNumber()) {
-                    key.time  = static_cast<float>(el[0].GetDouble());
-                    key.value = static_cast<float>(el[1].GetDouble());
-                } else if (el.IsObject() && el.HasMember("time") && el.HasMember("value") && el["time"].IsNumber() && el["value"].IsNumber()) {
-                    key.time  = static_cast<float>(el["time"].GetDouble());
-                    key.value = static_cast<float>(el["value"].GetDouble());
-                } else {
-                    return Fail(error, "FloatCurve key must be [time, value] or {time, value}");
-                }
-                out.keys.push_back(key);
-            }
-            return ValidateFloatCurve(out, error);
-        }
-
-        bool ReadVec3CurveCompact(const JsonVal &arr, Vec3Curve &out, std::string &error)
-        {
-            if (!arr.IsArray() || arr.Size() > MAX_PARTICLE_KEYS)
-                return Fail(error, "Vec3Curve expects bounded array");
-            out.keys.clear();
-            for (const auto &el : arr.GetArray()) {
-                Vec3CurveKey key;
-                if (el.IsArray() && el.Size() == 2u && el[0].IsNumber() && ParseFloatArray<3>(el[1], key.value.v, error)) {
-                    key.time = static_cast<float>(el[0].GetDouble());
-                } else if (el.IsObject() && el.HasMember("time") && el.HasMember("value") && el["time"].IsNumber() &&
-                           ParseFloatArray<3>(el["value"], key.value.v, error)) {
-                    key.time = static_cast<float>(el["time"].GetDouble());
-                } else {
-                    return Fail(error, "Vec3Curve key must be [time, [x,y,z]] or {time, value}");
-                }
-                out.keys.push_back(key);
-            }
-            return ValidateVec3Curve(out, error);
-        }
-
-        bool ReadColorGradientCompact(const JsonVal &arr, ColorGradient &out, std::string &error)
-        {
-            if (!arr.IsArray() || arr.Size() > MAX_PARTICLE_KEYS)
-                return Fail(error, "ColorGradient expects bounded array");
-            out.keys.clear();
-            for (const auto &el : arr.GetArray()) {
-                ColorGradientKey key;
-                if (el.IsArray() && el.Size() == 2u && el[0].IsNumber() && ParseFloatArray<4>(el[1], key.color.v, error)) {
-                    key.time = static_cast<float>(el[0].GetDouble());
-                } else if (el.IsObject() && el.HasMember("time") && el.HasMember("color") && el["time"].IsNumber() &&
-                           ParseFloatArray<4>(el["color"], key.color.v, error)) {
-                    key.time = static_cast<float>(el["time"].GetDouble());
-                } else {
-                    return Fail(error, "ColorGradient key must be [time, [r,g,b,a]] or {time, color}");
-                }
-                out.keys.push_back(key);
-            }
-            return ValidateColorGradient(out, error);
         }
 
         bool ReadFloatParam(FloatParam &out, const JsonVal &in, std::string &error)
@@ -219,7 +397,6 @@ namespace sky::particle {
             if (!in.IsObject())
                 return Fail(error, "FloatParam must be a number or object");
             if (in.HasMember("mode")) {
-                // Full reflected form fallback.
                 const auto *node = GetTypeNode(TypeInfo<FloatParam>::RegisteredId());
                 if (!node)
                     return Fail(error, "FloatParam reflection unavailable");
@@ -239,9 +416,11 @@ namespace sky::particle {
                 out.max  = static_cast<float>(in["max"].GetDouble());
                 return ValidateFloatParam(out, error);
             }
-            if (in.HasMember("curve")) {
+            if (in.HasMember("curve") || in.HasMember("curveAsset")) {
                 out.mode = ParticleParamMode::CURVE;
-                if (!ReadFloatCurveCompact(in["curve"], out.curve, error))
+                if (in.HasMember("curve") && !ReadCurveJson(in["curve"], 1u, out.curve, error))
+                    return false;
+                if (!ReadOptionalUuidField(in, "curveAsset", out.curveAsset, error))
                     return false;
                 return ValidateFloatParam(out, error);
             }
@@ -284,14 +463,13 @@ namespace sky::particle {
                 return true;
             default: {
                 out.SetObject();
-                JsonVal arr(rapidjson::kArrayType);
-                for (const auto &k : p.curve.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(PackFloatArray<3>(k.value.v, alloc), alloc);
-                    arr.PushBack(pair, alloc);
+                if (!p.curve.keys.empty()) {
+                    JsonVal cVal;
+                    WriteCurveJson(p.curve, 3u, cVal, alloc);
+                    out.AddMember("curve", cVal, alloc);
                 }
-                out.AddMember("curve", arr, alloc);
+                if (p.curveAsset)
+                    AddStr(out, "curveAsset", p.curveAsset.ToString(), alloc);
                 return true;
             }
             }
@@ -325,9 +503,13 @@ namespace sky::particle {
                 return ParseFloatArray<3>(in["min"], out.min.v, error) && ParseFloatArray<3>(in["max"], out.max.v, error) &&
                        ValidateVec3Param(out, error);
             }
-            if (in.HasMember("curve")) {
+            if (in.HasMember("curve") || in.HasMember("curveAsset")) {
                 out.mode = ParticleParamMode::CURVE;
-                return ReadVec3CurveCompact(in["curve"], out.curve, error) && ValidateVec3Param(out, error);
+                if (in.HasMember("curve") && !ReadCurveJson(in["curve"], 3u, out.curve, error))
+                    return false;
+                if (!ReadOptionalUuidField(in, "curveAsset", out.curveAsset, error))
+                    return false;
+                return ValidateVec3Param(out, error);
             }
             if (in.HasMember("param") && in["param"].IsString()) {
                 out.mode      = ParticleParamMode::USER_PARAM;
@@ -357,14 +539,13 @@ namespace sky::particle {
                 return true;
             case ParticleColorParamMode::GRADIENT: {
                 out.SetObject();
-                JsonVal arr(rapidjson::kArrayType);
-                for (const auto &k : p.gradient.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(PackFloatArray<4>(k.color.v, alloc), alloc);
-                    arr.PushBack(pair, alloc);
+                if (!p.gradient.keys.empty()) {
+                    JsonVal gVal;
+                    WriteCurveJson(p.gradient, 4u, gVal, alloc);
+                    out.AddMember("gradient", gVal, alloc);
                 }
-                out.AddMember("gradient", arr, alloc);
+                if (p.curveAsset)
+                    AddStr(out, "curveAsset", p.curveAsset.ToString(), alloc);
                 return true;
             }
             case ParticleColorParamMode::USER_PARAM:
@@ -403,9 +584,13 @@ namespace sky::particle {
                 return ParseFloatArray<4>(in["min"], out.min.v, error) && ParseFloatArray<4>(in["max"], out.max.v, error) &&
                        ValidateColorParam(out, error);
             }
-            if (in.HasMember("gradient")) {
+            if (in.HasMember("gradient") || in.HasMember("curveAsset")) {
                 out.mode = ParticleColorParamMode::GRADIENT;
-                return ReadColorGradientCompact(in["gradient"], out.gradient, error) && ValidateColorParam(out, error);
+                if (in.HasMember("gradient") && !ReadCurveJson(in["gradient"], 4u, out.gradient, error))
+                    return false;
+                if (!ReadOptionalUuidField(in, "curveAsset", out.curveAsset, error))
+                    return false;
+                return ValidateColorParam(out, error);
             }
             if (in.HasMember("param") && in["param"].IsString()) {
                 out.mode      = ParticleColorParamMode::USER_PARAM;
@@ -475,38 +660,9 @@ namespace sky::particle {
                 return WriteVec3Param(*static_cast<const Vec3Param *>(ptr), out, alloc);
             if (SameType(info, TypeInfo<ColorParam>::RtInfo()))
                 return WriteColorParam(*static_cast<const ColorParam *>(ptr), out, alloc);
-            if (SameType(info, TypeInfo<FloatCurve>::RtInfo())) {
-                const auto &c = *static_cast<const FloatCurve *>(ptr);
-                out.SetArray();
-                for (const auto &k : c.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(static_cast<double>(k.value), alloc);
-                    out.PushBack(pair, alloc);
-                }
-                return true;
-            }
-            if (SameType(info, TypeInfo<Vec3Curve>::RtInfo())) {
-                const auto &c = *static_cast<const Vec3Curve *>(ptr);
-                out.SetArray();
-                for (const auto &k : c.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(PackFloatArray<3>(k.value.v, alloc), alloc);
-                    out.PushBack(pair, alloc);
-                }
-                return true;
-            }
-            if (SameType(info, TypeInfo<ColorGradient>::RtInfo())) {
-                const auto &g = *static_cast<const ColorGradient *>(ptr);
-                out.SetArray();
-                for (const auto &k : g.keys) {
-                    JsonVal pair(rapidjson::kArrayType);
-                    pair.PushBack(static_cast<double>(k.time), alloc);
-                    pair.PushBack(PackFloatArray<4>(k.color.v, alloc), alloc);
-                    out.PushBack(pair, alloc);
-                }
-                return true;
+            if (SameType(info, TypeInfo<curve::Curve>::RtInfo())) {
+                const auto &c = *static_cast<const curve::Curve *>(ptr);
+                return WriteCurveJson(c, c.channels, out, alloc);
             }
             if (SameType(info, TypeInfo<ParticleStageOpNode>::RtInfo())) {
                 const auto &opNode = *static_cast<const ParticleStageOpNode *>(ptr);
@@ -693,26 +849,9 @@ namespace sky::particle {
                 return ReadVec3Param(*static_cast<Vec3Param *>(ptr), in, error);
             if (SameType(info, TypeInfo<ColorParam>::RtInfo()))
                 return ReadColorParam(*static_cast<ColorParam *>(ptr), in, error);
-            if (SameType(info, TypeInfo<FloatCurve>::RtInfo())) {
-                if (in.IsArray())
-                    return ReadFloatCurveCompact(in, *static_cast<FloatCurve *>(ptr), error);
-                if (in.IsObject() && in.HasMember("keys"))
-                    return ReadFloatCurveCompact(in["keys"], *static_cast<FloatCurve *>(ptr), error);
-                return Fail(error, "FloatCurve expects array of [time, value] keys");
-            }
-            if (SameType(info, TypeInfo<Vec3Curve>::RtInfo())) {
-                if (in.IsArray())
-                    return ReadVec3CurveCompact(in, *static_cast<Vec3Curve *>(ptr), error);
-                if (in.IsObject() && in.HasMember("keys"))
-                    return ReadVec3CurveCompact(in["keys"], *static_cast<Vec3Curve *>(ptr), error);
-                return Fail(error, "Vec3Curve expects array of [time, [x,y,z]] keys");
-            }
-            if (SameType(info, TypeInfo<ColorGradient>::RtInfo())) {
-                if (in.IsArray())
-                    return ReadColorGradientCompact(in, *static_cast<ColorGradient *>(ptr), error);
-                if (in.IsObject() && in.HasMember("keys"))
-                    return ReadColorGradientCompact(in["keys"], *static_cast<ColorGradient *>(ptr), error);
-                return Fail(error, "ColorGradient expects array of [time, [r,g,b,a]] keys");
+            if (SameType(info, TypeInfo<curve::Curve>::RtInfo())) {
+                auto &dst = *static_cast<curve::Curve *>(ptr);
+                return ReadCurveJson(in, dst.channels, dst, error);
             }
             if (SameType(info, TypeInfo<ParticleStageOpNode>::RtInfo())) {
                 if (!in.IsObject())

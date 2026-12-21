@@ -6,6 +6,7 @@
 
 #include "PackedTooltipId.h"
 
+#include <editor/core/asset/EditorCurvePreview.h>
 #include <editor/core/command/CommandService.h>
 #include <editor/ui/UiDraw.h>
 
@@ -17,6 +18,8 @@
 #include <ui/text/UITextSystem.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <string>
 #include <utility>
 
@@ -50,6 +53,63 @@ namespace sky::editor {
         const std::string &PickerType(const EditorControl &control)
         {
             return !control.assetType.empty() ? control.assetType : control.editorHint;
+        }
+
+        void PaintMiniCurveSparkline(sky::ui::UIPaintContext &context,
+                                     const sky::ui::UIRect   &rect,
+                                     const curve::Curve      &curve,
+                                     const UiTheme           &theme)
+        {
+            if (rect.Width() <= 4.0f || rect.Height() <= 4.0f || curve.keys.empty()) {
+                return;
+            }
+            const uint32_t ch   = std::clamp(curve.channels, 1u, 4u);
+            float          minV = 0.0f;
+            float          maxV = 1.0f;
+            bool           any  = false;
+            for (const auto &key : curve.keys) {
+                for (uint32_t c = 0; c < ch; ++c) {
+                    const float v = key.value.v[c];
+                    if (std::isfinite(v)) {
+                        minV = any ? std::min(minV, v) : v;
+                        maxV = any ? std::max(maxV, v) : v;
+                        any  = true;
+                    }
+                }
+            }
+            if (!any) {
+                minV = 0.0f;
+                maxV = 1.0f;
+            }
+            if (maxV - minV < 1e-4f) {
+                minV -= 0.5f;
+                maxV += 0.5f;
+            }
+            const float span = std::max(1e-5f, maxV - minV);
+            uc::RoundedField(context, rect, theme.colors.window, theme.colors.borderSoft, 2.0f);
+            const sky::ui::UIRect plot{rect.left + 2.0f, rect.top + 2.0f, rect.right - 2.0f, rect.bottom - 2.0f};
+            if (plot.Width() <= 1.0f || plot.Height() <= 1.0f) {
+                return;
+            }
+            const uint32_t colors[4] = {theme.colors.accentHover, theme.colors.gizmoX, theme.colors.gizmoY, theme.colors.gizmoZ};
+            context.PushClip(plot);
+            constexpr int kSteps = 24;
+            float         prevT  = 0.0f;
+            Vector4       prevV  = curve.Evaluate(prevT);
+            for (int i = 1; i <= kSteps; ++i) {
+                const float   t  = static_cast<float>(i) / static_cast<float>(kSteps);
+                const Vector4 v  = curve.Evaluate(t);
+                const float   x0 = plot.left + prevT * plot.Width();
+                const float   x1 = plot.left + t * plot.Width();
+                for (uint32_t c = 0; c < ch; ++c) {
+                    const float y0 = plot.bottom - std::clamp((prevV.v[c] - minV) / span, 0.0f, 1.0f) * plot.Height();
+                    const float y1 = plot.bottom - std::clamp((v.v[c] - minV) / span, 0.0f, 1.0f) * plot.Height();
+                    context.AddLine(x0, y0, x1, y1, std::max(1.0f, 1.2f * theme.scale), colors[c]);
+                }
+                prevT = t;
+                prevV = v;
+            }
+            context.PopClip();
         }
     } // namespace
 
@@ -87,7 +147,22 @@ namespace sky::editor {
         const sky::ui::UIRect box{rect.left, rect.top, std::max(rect.left, rect.right - browseW - m.checkboxPad * 2.0f), rect.bottom};
         const sky::ui::UIRect browse{box.right + m.checkboxPad * 2.0f, rect.top, rect.right, rect.bottom};
         host.Skin().DrawField(context, box, false, !valid);
-        uc::Text(context, label, th.fonts.value, sky::ui::UIRect{box.left + m.cellPadding, box.top, box.right - m.checkboxPad * 2.0f, box.bottom},
+
+        float textRight = box.right - m.checkboxPad * 2.0f;
+        if (PickerType(field.control) == "Curve") {
+            const Any   value = field.descriptor.GetValue();
+            const Uuid *id    = ReadAssetUuid(value);
+            curve::Curve preview;
+            if (id != nullptr && *id && TryResolveEditorCurvePreview(*id, preview) && !preview.keys.empty()) {
+                const float previewW = std::min(56.0f * th.scale, box.Width() * 0.35f);
+                if (previewW >= 24.0f * th.scale) {
+                    const sky::ui::UIRect spark{box.right - previewW - 2.0f, box.top + 2.0f, box.right - 2.0f, box.bottom - 2.0f};
+                    PaintMiniCurveSparkline(context, spark, preview, th);
+                    textRight = spark.left - m.checkboxPad * 2.0f;
+                }
+            }
+        }
+        uc::Text(context, label, th.fonts.value, sky::ui::UIRect{box.left + m.cellPadding, box.top, std::max(box.left + m.cellPadding, textRight), box.bottom},
                  valid ? th.colors.text : th.colors.error, host.Text());
         host.Skin().DrawField(context, browse, host.IsHovered(field), false);
         uc::Text(context, "...", th.fonts.value, browse, th.colors.text, host.Text(), uc::HAlign::Center);
@@ -151,6 +226,18 @@ namespace sky::editor {
         }
         if (showExpectedType && !expectedType.empty())
             text += "\nExpected type: " + expectedType;
+        if (expectedType == "Curve" && id) {
+            curve::Curve preview;
+            if (TryResolveEditorCurvePreview(id, preview) && !preview.keys.empty()) {
+                const char *mode = preview.interpolation == curve::CurveInterpolation::CUBIC ? "cubic"
+                                   : preview.interpolation == curve::CurveInterpolation::STEP ? "step"
+                                                                                              : "linear";
+                char summary[96];
+                std::snprintf(summary, sizeof(summary), "\nCurve: %uch %s (%zu keys)", std::clamp(preview.channels, 1u, 4u), mode,
+                              preview.keys.size());
+                text += summary;
+            }
+        }
         if (id)
             text += "\nGUID: " + id.ToString();
         out = std::move(text);
