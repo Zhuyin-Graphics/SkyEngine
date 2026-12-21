@@ -5,11 +5,14 @@
 #include <terrain/TerrainSystem.h>
 #include <terrain/TerrainAddress.h>
 
+#include <framework/interface/Interface.h>
 #include <navigation/INavigationSystem.h>
 #include <navigation/terrain/TerrainNavigationBridge.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace sky::terrain {
 
@@ -36,10 +39,15 @@ namespace sky::terrain {
     {
         field.Clear();
         loadedTiles.clear();
+        loadedLodData.clear();
         pendingLoads.clear();
         availableTiles.clear();
         generatedTiles.clear();
         pendingGenerates.clear();
+        renderPendingAdded.clear();
+        renderPendingRemoved.clear();
+        renderResetPending = true;
+        renderConfigDirty  = true;
 
         field.SetMeta(data.meta);
         manifest = data.manifest;
@@ -73,10 +81,14 @@ namespace sky::terrain {
         pendingGenerates.clear();
         for (const auto &key : loadedTiles) {
             pendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
+            renderPendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
         }
         loadedTiles.clear();
+        loadedLodData.clear();
         generatedTiles.clear();
         field.Clear();
+        renderPendingAdded.clear();
+        renderResetPending = true;
     }
 
     uint32_t TerrainSystem::GetLoadedLodCount(uint32_t lod) const
@@ -131,7 +143,9 @@ namespace sky::terrain {
                 if (q == 0) {
                     field.RemoveTile(iter->coord);
                 }
+                loadedLodData.erase(*iter);
                 pendingRemoved.push_back(TerrainTileLodRef{iter->coord, q});
+                renderPendingRemoved.push_back(TerrainTileLodRef{iter->coord, q});
                 iter = loadedTiles.erase(iter);
             } else {
                 ++iter;
@@ -239,6 +253,11 @@ namespace sky::terrain {
                 ok = field.AddTile(key.coord, iter->second->GetCopy());
             }
             if (ok) {
+                TerrainRenderTileLodData decoded;
+                if (DecodeTileLodData(key.coord, key.lod, iter->second->GetCopy(), decoded)) {
+                    loadedLodData[key] = std::move(decoded);
+                    renderPendingAdded.push_back(key);
+                }
                 loadedTiles.insert(key);
                 pendingAdded.push_back(TerrainTileLodRef{key.coord, key.lod});
             }
@@ -250,10 +269,120 @@ namespace sky::terrain {
     void TerrainSystem::Tick(float time)
     {
         UpdateStreaming();
+        PublishRenderSnapshot();
         EnsureNavigationBridge();
         if (navBridge && navBridge->IsAttached()) {
             navBridge->GetRebuildCoordinator().Update();
         }
+    }
+
+    void TerrainSystem::SetMaterialConfig(const TerrainMaterialConfig &config)
+    {
+        materialConfig    = config;
+        renderConfigDirty = true;
+    }
+
+    bool TerrainSystem::DecodeTileLodData(const TerrainTileCoord  &coord,
+                                          uint32_t                 lod,
+                                          const TerrainLodPayload &payload,
+                                          TerrainRenderTileLodData &outData) const
+    {
+        const TerrainMeta &meta       = field.GetMeta();
+        const uint32_t     vertSize   = meta.GetLodVertexSize(lod);
+        const uint32_t     vertCount  = vertSize * vertSize;
+        const uint32_t     sampleSize = meta.GetHeightSampleSize();
+        if (vertSize < 2u || payload.height.size() < static_cast<size_t>(vertCount) * sampleSize) {
+            return false;
+        }
+
+        outData            = {};
+        outData.coord      = coord;
+        outData.lod        = lod;
+        outData.vertexSize = vertSize;
+        outData.heights.resize(vertCount);
+
+        float minH = std::numeric_limits<float>::max();
+        float maxH = std::numeric_limits<float>::lowest();
+        for (uint32_t i = 0; i < vertCount; ++i) {
+            float h = 0.f;
+            if (meta.heightFormat == TerrainHeightFormat::R16_UNORM) {
+                uint16_t raw = 0u;
+                std::memcpy(&raw, payload.height.data() + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
+                h = (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
+            } else {
+                float raw = 0.f;
+                std::memcpy(&raw, payload.height.data() + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+                h = raw * meta.heightScale + meta.heightOffset;
+            }
+            outData.heights[i] = h;
+            minH               = std::min(minH, h);
+            maxH               = std::max(maxH, h);
+        }
+        outData.minHeight = minH;
+        outData.maxHeight = maxH;
+
+        const size_t expectedSplat = static_cast<size_t>(vertCount) * 4u;
+        if (!payload.splat.empty() && payload.splat[0].size() >= expectedSplat) {
+            outData.splatRgba.assign(payload.splat[0].begin(), payload.splat[0].begin() + static_cast<ptrdiff_t>(expectedSplat));
+        }
+        return true;
+    }
+
+    bool TerrainSystem::GetLoadedTileLodData(const TerrainTileCoord &coord, uint32_t lod, TerrainRenderTileLodData &outData) const
+    {
+        const auto iter = loadedLodData.find(TileLodKey{coord, lod});
+        if (iter == loadedLodData.end()) {
+            return false;
+        }
+        outData = iter->second;
+        return true;
+    }
+
+    void TerrainSystem::PublishRenderSnapshot()
+    {
+        if (attachedWorld == nullptr || !hasData) {
+            return;
+        }
+        auto *sink = Interface<ITerrainRenderSink>::Get()->GetApi();
+        if (sink == nullptr) {
+            lastSubmittedSink = nullptr;
+            return;
+        }
+
+        const bool sinkChanged = (sink != lastSubmittedSink);
+        if (!sinkChanged && !renderResetPending && !renderConfigDirty && renderPendingAdded.empty() && renderPendingRemoved.empty()) {
+            return;
+        }
+
+        auto snapshot      = std::make_shared<TerrainRenderSnapshot>();
+        snapshot->worldId  = attachedWorld->GetRuntimeId();
+        snapshot->revision = ++renderRevision;
+        snapshot->resetAll = sinkChanged || renderResetPending;
+        snapshot->meta     = field.GetMeta();
+        snapshot->material = materialConfig;
+
+        if (snapshot->resetAll) {
+            snapshot->addedOrUpdated.reserve(loadedLodData.size());
+            for (const auto &[key, data] : loadedLodData) {
+                snapshot->addedOrUpdated.push_back(data);
+            }
+        } else {
+            snapshot->removed = renderPendingRemoved;
+            std::unordered_set<TileLodKey, TileLodHash> uniqueAdded(renderPendingAdded.begin(), renderPendingAdded.end());
+            snapshot->addedOrUpdated.reserve(uniqueAdded.size());
+            for (const auto &key : uniqueAdded) {
+                if (const auto iter = loadedLodData.find(key); iter != loadedLodData.end()) {
+                    snapshot->addedOrUpdated.push_back(iter->second);
+                }
+            }
+        }
+
+        renderPendingAdded.clear();
+        renderPendingRemoved.clear();
+        renderResetPending = false;
+        renderConfigDirty  = false;
+        lastSubmittedSink  = sink;
+        sink->Submit(std::move(snapshot));
     }
 
     bool TerrainSystem::SampleRegionLod0(const AABB &bounds, ITerrainRegionSink &sink) const
@@ -311,7 +440,9 @@ namespace sky::terrain {
                     if (iter->lod == 0) {
                         field.RemoveTile(c);
                     }
+                    loadedLodData.erase(*iter);
                     pendingRemoved.push_back(TerrainTileLodRef{iter->coord, iter->lod});
+                    renderPendingRemoved.push_back(TerrainTileLodRef{iter->coord, iter->lod});
                     iter = loadedTiles.erase(iter);
                 } else {
                     ++iter;
@@ -382,7 +513,13 @@ namespace sky::terrain {
             navBridge->Shutdown(liveNav != nullptr && liveNav == navBridge->GetNavigationSystem());
             navBridge.reset();
         }
-        attachedWorld = nullptr;
+        if (attachedWorld != nullptr) {
+            if (auto *sink = Interface<ITerrainRenderSink>::Get()->GetApi(); sink != nullptr) {
+                sink->RemoveWorld(attachedWorld->GetRuntimeId());
+            }
+        }
+        lastSubmittedSink = nullptr;
+        attachedWorld     = nullptr;
         for (auto &entry : pendingLoads) {
             entry.second->ResetTask();
         }
@@ -392,6 +529,11 @@ namespace sky::terrain {
         pendingLoads.clear();
         pendingGenerates.clear();
         loadedTiles.clear();
+        loadedLodData.clear();
+        renderPendingAdded.clear();
+        renderPendingRemoved.clear();
+        renderResetPending = false;
+        renderConfigDirty  = false;
         generatedTiles.clear();
         availableTiles.clear();
         field.Clear();

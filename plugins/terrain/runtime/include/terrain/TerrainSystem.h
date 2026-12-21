@@ -68,6 +68,8 @@ namespace sky::terrain {
         void SetLoadBudget(uint32_t tilesPerTick) { loadBudgetPerTick = tilesPerTick; }
         void SetGenerationEnabled(bool enable) { generationEnabled = enable; }
         void SetGenerateConfig(const TerrainGenerateConfig &config) { generateConfig = config; }
+        void SetMaterialConfig(const TerrainMaterialConfig &config);
+        const TerrainMaterialConfig &GetMaterialConfig() const { return materialConfig; }
 
         uint32_t GetLoadedTileCount() const override { return static_cast<uint32_t>(loadedTiles.size()); }
         uint32_t GetLoadedLodCount(uint32_t lod) const;
@@ -86,6 +88,10 @@ namespace sky::terrain {
 
         bool ConsumeResidencyDelta(std::vector<TerrainTileLodRef> &added,
                                    std::vector<TerrainTileLodRef> &removed) override;
+        bool GetLoadedTileLodData(const TerrainTileCoord &coord, uint32_t lod, TerrainRenderTileLodData &outData) const override;
+
+        // Publishes any pending incremental tile-LOD changes to the registered ITerrainRenderSink (if any).
+        void PublishRenderSnapshot();
 
         void AddChangeListener(ITerrainChangeListener *listener) override;
         void RemoveChangeListener(ITerrainChangeListener *listener) override;
@@ -98,6 +104,7 @@ namespace sky::terrain {
         void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
         void EnsureNavigationBridge();
+        bool DecodeTileLodData(const TerrainTileCoord &coord, uint32_t lod, const TerrainLodPayload &payload, TerrainRenderTileLodData &outData) const;
 
         float LodOuterLoad(uint32_t lod) const { return loadRadius * static_cast<float>(1u << lod); }
         float LodOuterUnload(uint32_t lod) const { return unloadRadius * static_cast<float>(1u << lod); }
@@ -111,15 +118,23 @@ namespace sky::terrain {
         std::unordered_map<TerrainTileCoord, const TerrainTilePayload *, TerrainTileHash> availableTiles;
         std::unordered_set<TerrainTileCoord, TerrainTileHash>                             holeTiles;
         std::unordered_set<TileLodKey, TileLodHash>                                       loadedTiles;
+        std::unordered_map<TileLodKey, TerrainRenderTileLodData, TileLodHash>             loadedLodData;
 
         std::vector<TerrainTileLodRef> pendingAdded;
         std::vector<TerrainTileLodRef> pendingRemoved;
+        std::vector<TileLodKey>        renderPendingAdded;
+        std::vector<TerrainTileLodRef> renderPendingRemoved;
         std::unordered_map<TileLodKey, CounterPtr<TerrainTileLoadTask>, TileLodHash>      pendingLoads;
 
         std::unordered_map<TerrainTileCoord, TerrainTilePayload, TerrainTileHash>         generatedTiles;
         std::unordered_map<TerrainTileCoord, CounterPtr<TerrainTileGenerateTask>, TerrainTileHash> pendingGenerates;
 
         TerrainGenerateConfig generateConfig;
+        TerrainMaterialConfig materialConfig;
+        uint64_t              renderRevision      = 0u;
+        bool                  renderResetPending  = false;
+        bool                  renderConfigDirty   = false;
+        ITerrainRenderSink   *lastSubmittedSink   = nullptr;
         bool     generationEnabled = false;
         bool     hasData          = false;
         bool     streamingEnabled = false;

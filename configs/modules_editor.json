@@ -132,6 +132,7 @@
         "Particle.Editor",
         "Weather.Render",
         "Weather.Editor",
+        "Terrain.AuroraRender",
         "SkyUsd.Editor"
       ]
     },
@@ -318,6 +319,19 @@
       "name": "Network.Transport.Stream",
       "buildOption": "SKY_BUILD_NETWORK_STREAM_PLUGIN",
       "dependencies": []
+    },
+    {
+      "name": "TerrainRender",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": []
+    },
+    {
+      "name": "Terrain.AuroraRender",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": [
+        "TerrainRender",
+        "Aurora.Render"
+      ]
     },
     {
       "name": "Network.World",

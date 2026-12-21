@@ -1,8 +1,51 @@
 {
+    "resources": {
+        "owner": "terrain",
+        "roots": [
+            {
+                "kind": "shader",
+                "path": "assets/shaders",
+                "dependencies": ["aurora"],
+                "exports": [
+                    {
+                        "source": "adaptor/decl/TerrainPass.h",
+                        "include": "terrain/TerrainPass.h"
+                    },
+                    {
+                        "source": "adaptor/decl/TerrainCullPass.h",
+                        "include": "terrain/TerrainCullPass.h"
+                    }
+                ],
+                "programs": [
+                    {
+                        "path": "terrain/TerrainClipmap.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"},
+                            {"stage": "fragment", "name": "FSDepth"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "terrain/TerrainCull.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSResetArgs"},
+                            {"stage": "compute", "name": "CSCullBlocks"}
+                        ],
+                        "variants": [{}]
+                    }
+                ]
+            }
+        ]
+    },
     "targets": [
         {
             "name": "TerrainRender",
             "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
+        },
+        {
+            "name": "Terrain.AuroraRender",
+            "dependencies": ["Launcher", "SandboxEditor"]
         }
     ]
 }

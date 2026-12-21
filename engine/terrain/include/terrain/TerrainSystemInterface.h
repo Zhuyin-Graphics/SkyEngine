@@ -6,6 +6,7 @@
 
 #include <terrain/TerrainQuery.h>
 #include <terrain/TerrainRegion.h>
+#include <terrain/TerrainRenderSink.h>
 #include <terrain/TerrainTypes.h>
 
 #include <core/shapes/AABB.h>
@@ -32,6 +33,14 @@ namespace sky::terrain {
         // updates. Returns true when there was any change.
         virtual bool ConsumeResidencyDelta(std::vector<TerrainTileLodRef> &added,
                                            std::vector<TerrainTileLodRef> &removed) = 0;
+
+        virtual bool GetLoadedTileLodData(const TerrainTileCoord &coord, uint32_t lod, TerrainRenderTileLodData &outData) const
+        {
+            (void)coord;
+            (void)lod;
+            (void)outData;
+            return false;
+        }
 
         virtual void AddChangeListener(ITerrainChangeListener *listener) = 0;
         virtual void RemoveChangeListener(ITerrainChangeListener *listener) = 0;
