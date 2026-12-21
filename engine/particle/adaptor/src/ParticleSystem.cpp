@@ -579,6 +579,9 @@ namespace sky::particle {
         if (!isInstant && !isStateBegin)
             return;
 
+        if (!static_cast<bool>(TypeInfoObj<ParticleCueComponent>::Get()->RtInfo()->registeredId))
+            return;
+
         const std::string_view tagStr = signal.name.GetStr();
         for (const auto &actorPtr : world->GetActors()) {
             Actor *actor = actorPtr.get();
@@ -1258,9 +1261,11 @@ namespace sky::particle {
             cueAssetCache.clear();
         }
         std::unordered_map<Uuid, std::shared_ptr<Asset<ParticleEffectAsset>>> nextCueCache;
-        auto                                                                 *assetMgr = AssetManager::Get();
-        auto                                                                 *preview  = ParticlePreviewEffectRegistry::Get();
-        if (assetMgr != nullptr) {
+        auto                                                                 *assetMgr      = AssetManager::Get();
+        auto                                                                 *preview       = ParticlePreviewEffectRegistry::Get();
+        const bool                                                            cueRegistered =
+            static_cast<bool>(TypeInfoObj<ParticleCueComponent>::Get()->RtInfo()->registeredId);
+        if (assetMgr != nullptr && cueRegistered) {
             for (const auto &actor : inWorld.GetActors()) {
                 const auto *cueComp = actor ? actor->GetComponent<ParticleCueComponent>() : nullptr;
                 if (cueComp == nullptr || !cueComp->IsEnabled())

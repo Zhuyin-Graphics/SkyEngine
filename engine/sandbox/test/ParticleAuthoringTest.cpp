@@ -16,6 +16,7 @@
 #include <particle/builder/ParticleEffectBuilder.h>
 #include <particle/editor/ParticleEditor.h>
 #include <particle/world/ParticleComponent.h>
+#include <particle/world/ParticleCueComponent.h>
 #include <particle/world/ParticleSystem.h>
 
 #include <cmath>
@@ -31,6 +32,7 @@ namespace {
         auto *context = SerializationContext::Get();
         RegisterParticleAssets(context);
         ParticleComponent::Reflect(context);
+        ParticleCueComponent::Reflect(context);
         RegisterParticleWorldConfig(context);
         RegisterParticleBuilder();
     });
