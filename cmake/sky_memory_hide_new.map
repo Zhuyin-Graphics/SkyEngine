@@ -1,0 +1,7 @@
+{
+  global:
+    *;
+  local:
+    _Zn*;
+    _Zd*;
+};

@@ -16,7 +16,7 @@
     #include <os/proc.h>
 #endif
 
-namespace sky::mem {
+namespace sky {
 
     namespace {
         bool IsPowerOfTwo(size_t value) noexcept
@@ -216,4 +216,4 @@ namespace sky::mem {
         return ::mprotect(pageStart, spanBytes, prot) == 0;
     }
 
-} // namespace sky::mem
+} // namespace sky

@@ -50,6 +50,10 @@ option(SKY_MATH_SIMD   "enable simd math"     OFF)
 # match across compilers/architectures (required for lockstep / deterministic
 # physics). Off by default; enable for deterministic/replay builds.
 option(SKY_DETERMINISTIC_FP "deterministic floating point (no FMA contraction)" OFF)
+option(SKY_OVERRIDE_GLOBAL_NEW "override global operator new/delete per executable/shared module via SkyMemory" OFF)
+if (SKY_OVERRIDE_GLOBAL_NEW)
+    add_compile_definitions(SKY_OVERRIDE_GLOBAL_NEW=1)
+endif ()
 option(SKY_ANIMATION_ACL "enable acl2 animation compression" ON)
 option(SKY_BUILD_ANIMATION "enable animation World and editor integration" ON)
 option(SKY_BUILD_PARTICLE "enable engine particle assets, world, render and tool integration" ON)

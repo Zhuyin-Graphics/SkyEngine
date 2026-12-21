@@ -1,6 +1,6 @@
 set(CURRENT_FOLDER Engine/Foundation/Tests/Core)
 
-file(GLOB_RECURSE TEST_SRC ./*)
+file(GLOB TEST_SRC ./*.cpp ./*.h)
 
 sky_add_test(TARGET CoreTest
     SOURCES
@@ -9,3 +9,13 @@ sky_add_test(TARGET CoreTest
         Core
         3rdParty::googletest
     )
+
+if (NOT SKY_MODULE_PACKAGING STREQUAL "static" AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    sky_add_library(TARGET MemoryRuntimeProbe SHARED
+        SOURCES
+            probe/MemoryRuntimeProbe.cpp
+        LINK_LIBS
+            Core
+        )
+    add_dependencies(CoreTest MemoryRuntimeProbe)
+endif ()
