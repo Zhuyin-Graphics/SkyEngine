@@ -8,6 +8,7 @@
 #include <core/cmdline/CmdParser.h>
 #include <core/file/FileIO.h>
 #include <core/file/MultiFileSystem.h>
+#include <core/hash/Sha256.h>
 #include <core/logger/Logger.h>
 #include <framework/application/Application.h>
 #include <framework/application/ModuleManifest.h>
@@ -17,16 +18,19 @@
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/CookCache.h>
+#include <framework/asset/JsonLines.h>
 #include <framework/asset/ProductIndex.h>
+#include <framework/asset/SourceGroup.h>
 #include <framework/platform/PlatformBase.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -41,30 +45,29 @@ namespace {
 
     void PrintUsage(FILE *stream)
     {
-        std::fprintf(stream,
-                     "Usage: AssetTool <mode> [options]\n"
-                     "\n"
-                     "Modes (specify one):\n"
-                     "  --cook-all                     Cook all project sources in topological waves (incremental + orphan GC)\n"
-                     "  --cook-ids <uuid1,uuid2,...>   Cook specific source UUIDs\n"
-                     "  --export-scene <scene.world>   Export a native layered scene via registered export plugin\n"
-                     "  --audit-products <manifest>    Verify a staged package asset-roots.json without source access\n"
-                     "  --dump-index <product.idx>     Inspect a binary SPDI v1 product.idx file\n"
-                     "  -m, --migrate                  Seed legacy (bundle, path) UUIDs into source manifests\n"
-                     "  -h, --help                     Print this help message\n"
-                     "\n"
-                     "Options:\n"
-                     "  -p, --project <dir>            Project workspace directory\n"
-                     "  -e, --engine <dir>             Engine root directory\n"
-                     "  -i, --intermediate <dir>       Intermediate directory (default: <project>/Intermediate)\n"
-                     "  --target <name>                Target platform / quality tier (alias: --platform)\n"
-                     "  --bundles <b1,b2,...>          Restrict cooking to the listed product bundles\n"
-                     "  --format <id>                  Export format ID (default: usd)\n"
-                     "  --output <path>                Destination path for --export-scene\n"
-                     "  --flatten                      Export a single flattened file instead of preserving layers\n"
-                     "  --no-meshes                    Skip standard geometry export during --export-scene\n"
-                     "  --no-materials                 Skip standard material export during --export-scene\n"
-                     "  --include-custom-components    Also emit engine sky:comp:* attributes during --export-scene\n");
+        std::fprintf(stream, "Usage: AssetTool <mode> [options]\n"
+                             "\n"
+                             "Modes (specify one):\n"
+                             "  --cook-all                     Cook all project sources in topological waves (incremental + orphan GC)\n"
+                             "  --cook-ids <uuid1,uuid2,...>   Cook specific source UUIDs\n"
+                             "  --export-scene <scene.world>   Export a native layered scene via registered export plugin\n"
+                             "  --audit-products <manifest>    Verify a staged package asset-roots.json without source access\n"
+                             "  --dump-index <product.idx>     Inspect a binary SPDI v1 product.idx file\n"
+                             "  -m, --migrate                  Seed legacy (bundle, path) UUIDs into source manifests\n"
+                             "  -h, --help                     Print this help message\n"
+                             "\n"
+                             "Options:\n"
+                             "  -p, --project <dir>            Project workspace directory\n"
+                             "  -e, --engine <dir>             Engine root directory\n"
+                             "  -i, --intermediate <dir>       Intermediate directory (default: <project>/Intermediate)\n"
+                             "  --target <name>                Target platform / quality tier (alias: --platform)\n"
+                             "  --bundles <b1,b2,...>          Restrict cooking to the listed product bundles\n"
+                             "  --format <id>                  Export format ID (default: usd)\n"
+                             "  --output <path>                Destination path for --export-scene\n"
+                             "  --flatten                      Export a single flattened file instead of preserving layers\n"
+                             "  --no-meshes                    Skip standard geometry export during --export-scene\n"
+                             "  --no-materials                 Skip standard material export during --export-scene\n"
+                             "  --include-custom-components    Also emit engine sky:comp:* attributes during --export-scene\n");
     }
 
     std::vector<std::string> SplitCsv(const std::string &csv)
@@ -164,24 +167,36 @@ namespace {
         {
             return exportIncludeCustomComponents;
         }
+        const std::string &StatisticsOutput() const
+        {
+            return statisticsOutput;
+        }
+        const std::string &SourcePrefix() const
+        {
+            return sourcePrefix;
+        }
 
     protected:
         void ParseStartArgs() override
         {
             CmdOptions options("AssetTool", "SkyEngine stateless batch asset cook & audit CLI");
             options.allow_unrecognised_options();
-            options.add_options()("audit-products", "Verify a staged package asset-roots.json without source access or cook", CmdValue<std::string>())(
-                "dump-index", "Inspect a binary SPDI v1 product.idx file", CmdValue<std::string>())("p,project", "Project Directory", CmdValue<std::string>())(
+            options.add_options()("audit-products", "Verify a staged package asset-roots.json without source access or cook",
+                                  CmdValue<std::string>())("dump-index", "Inspect a binary SPDI v1 product.idx file", CmdValue<std::string>())(
+                "mesh-statistics", "Export producer-owned statistics after successful cook",
+                CmdValue<std::string>())("source-prefix", "Restrict cook-all to a logical source directory",
+                                         CmdValue<std::string>())("p,project", "Project Directory", CmdValue<std::string>())(
                 "e,engine", "Engine Directory", CmdValue<std::string>())("i,intermediate", "Intermediate Directory", CmdValue<std::string>())(
-                "m,migrate", "Seed legacy (bundle, path) UUIDs into every source manifest")("cook-all", "Cook all project sources for --target/--platform")(
-                "cook-ids", "Comma-separated source UUIDs to cook", CmdValue<std::string>())("target", "Target name / platform", CmdValue<std::string>())(
-                "platform", "Target platform alias for --target", CmdValue<std::string>())("bundles", "Comma-separated product bundles to cook",
-                                                                                           CmdValue<std::string>())(
-                "export-scene", "Native layered .world scene to export", CmdValue<std::string>())(
-                "format", "Export format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export",
-                                                                                  CmdValue<std::string>())(
-                "flatten", "Export flattened single-file scene")("no-meshes", "Skip mesh geometry export")(
-                "no-materials", "Skip material export")("include-custom-components", "Include custom sky:comp:* attributes")("h,help", "Print usage");
+                "m,migrate", "Seed legacy (bundle, path) UUIDs into every source manifest")("cook-all",
+                                                                                            "Cook all project sources for --target/--platform")(
+                "cook-ids", "Comma-separated source UUIDs to cook",
+                CmdValue<std::string>())("target", "Target name / platform",
+                                         CmdValue<std::string>())("platform", "Target platform alias for --target", CmdValue<std::string>())(
+                "bundles", "Comma-separated product bundles to cook",
+                CmdValue<std::string>())("export-scene", "Native layered .world scene to export", CmdValue<std::string>())(
+                "format", "Export format ID (e.g. usd)", CmdValue<std::string>())("output", "Output path for scene export", CmdValue<std::string>())(
+                "flatten", "Export flattened single-file scene")("no-meshes", "Skip mesh geometry export")("no-materials", "Skip material export")(
+                "include-custom-components", "Include custom sky:comp:* attributes")("h,help", "Print usage");
 
             std::vector<const char *> argv(arguments.args.begin(), arguments.args.end());
             if (argv.empty() || (argv.front() != nullptr && argv.front()[0] == '-')) {
@@ -228,6 +243,12 @@ namespace {
             exportNoMeshes                = result.count("no-meshes") != 0u;
             exportNoMaterials             = result.count("no-materials") != 0u;
             exportIncludeCustomComponents = result.count("include-custom-components") != 0u;
+            if (result.count("mesh-statistics") != 0u) {
+                statisticsOutput = result["mesh-statistics"].as<std::string>();
+            }
+            if (result.count("source-prefix") != 0u) {
+                sourcePrefix = result["source-prefix"].as<std::string>();
+            }
         }
 
         bool LoadConfigs() override
@@ -312,6 +333,8 @@ namespace {
         std::string                     exportScenePath;
         std::string                     exportFormat;
         std::string                     exportOutput;
+        std::string                     statisticsOutput;
+        std::string                     sourcePrefix;
         bool                            migrate                       = false;
         bool                            cookAll                       = false;
         bool                            exportFlatten                 = false;
@@ -364,6 +387,13 @@ namespace {
             }
         } else {
             for (const auto &[id, src] : allSources) {
+                if (!app.SourcePrefix().empty() && src) {
+                    auto logical = src->path.GetStr();
+                    std::replace(logical.begin(), logical.end(), '\\', '/');
+                    if (!logical.starts_with(app.SourcePrefix())) {
+                        continue;
+                    }
+                }
                 selectedSources.insert(id);
             }
         }
@@ -387,10 +417,11 @@ namespace {
         NativeFileSystemPtr workspaceFs = new NativeFileSystem(app.ProjectPath());
         CookCache           cookCache(workspaceFs);
 
-        std::unordered_set<std::string>                                  loadedStates;
-        std::map<std::pair<std::string, std::string>, bool>              dirtyStates;
+        std::unordered_set<std::string>                           loadedStates;
+        std::map<std::pair<std::string, std::string>, bool>       dirtyStates;
         std::unordered_map<std::string, std::unordered_set<Uuid>> activeProductsByBundle;
-        if (!isSubset) {
+        const bool                                                hasSubsetFilter = isSubset || !app.SourcePrefix().empty();
+        if (!hasSubsetFilter) {
             // Seed all bundles targeted by this run so bundles whose sources were all deleted are still GC'd.
             for (const auto &target : effectiveCfg.GetTargets("", activePlatform)) {
                 const std::string bundle = effectiveCfg.ResolveBundleForTarget(target);
@@ -410,11 +441,10 @@ namespace {
             }
         };
 
-        uint32_t cookedCount   = 0;
-        uint32_t skippedCount  = 0;
-        uint32_t reusedCount   = 0;
-        uint32_t failedCount   = 0;
-        uint32_t resolvedJobs  = 0;
+        uint32_t cookedCount  = 0;
+        uint32_t skippedCount = 0;
+        uint32_t failedCount  = 0;
+        uint32_t resolvedJobs = 0;
 
         for (const auto &wave : waves) {
             struct PendingJob {
@@ -422,7 +452,6 @@ namespace {
                 std::string    target;
                 std::string    bundle;
                 std::string    cookKey;
-                bool           isPlatformDependent = false;
                 FileSystemPtr  bundleFs;
             };
 
@@ -455,11 +484,11 @@ namespace {
                         continue;
                     }
 
-                    // Compute SHA-256 CookKey for incremental skip & cross-target portable reuse.
+                    // Compute SHA-256 CookKey for incremental skip.
                     std::string cookKey;
                     const bool  platformDependent = builder ? builder->IsPlatformDependent() : false;
                     if (builder != nullptr) {
-                        const auto snapshot = db->CaptureSource(uuid);
+                        const auto           snapshot = db->CaptureSource(uuid);
                         std::vector<uint8_t> sourceBytes;
                         if (snapshot.filesystem && snapshot.source) {
                             if (const auto f = snapshot.filesystem->OpenFile(snapshot.source->path)) {
@@ -467,11 +496,11 @@ namespace {
                             }
                         }
                         CookKeyInput keyIn;
-                        keyIn.sourceUuid          = uuid;
-                        keyIn.builderId           = src->ext;
-                        keyIn.builderVersion      = builder->GetVersion();
-                        keyIn.isPlatformDependent = platformDependent;
-                        keyIn.target              = target;
+                        keyIn.sourceUuid                   = uuid;
+                        keyIn.builderId                    = src->ext;
+                        keyIn.builderVersion               = builder->GetVersion();
+                        keyIn.isPlatformDependent          = platformDependent;
+                        keyIn.target                       = target;
                         const std::string domain           = std::string(builder->QueryType(src->ext));
                         const auto        overrideSettings = effectiveCfg.GetEffectiveTargetSettings(cookJson, target, domain);
                         for (const auto &[k, v] : builderMgr->GetBuilderSettings(src->ext, bundle, overrideSettings)) {
@@ -480,7 +509,7 @@ namespace {
                         for (const auto &[k, v] : overrideSettings) {
                             keyIn.effectiveSettings[k] = v;
                         }
-                        keyIn.sourceBytes = sourceBytes;
+                        keyIn.sourceBytes        = sourceBytes;
                         bool extraInputsComplete = true;
                         if (snapshot.filesystem && snapshot.source) {
                             std::vector<std::string> extraFiles;
@@ -498,11 +527,11 @@ namespace {
                                 extraInputsComplete = false;
                             }
                         }
+                        const auto &keyMap = computedCookKeys[target];
                         for (const auto &depId : src->dependencies) {
                             Uuid depOwner = depId;
                             db->GetOwner(depId, depOwner);
-                            const auto &keyMap = computedCookKeys[target];
-                            const auto  kIt    = keyMap.find(depOwner);
+                            const auto kIt = keyMap.find(depOwner);
                             keyIn.directDepCookKeys.emplace_back(depId, kIt != keyMap.end() ? kIt->second : std::string{});
                         }
                         if (extraInputsComplete) {
@@ -510,7 +539,7 @@ namespace {
                         }
                     }
 
-                    // 1. Incremental cache hit check (fast 64B SPRD v2 header check).
+                    // Incremental cache hit check (fast 64B SPRD v2 header check).
                     if (!cookKey.empty() && cookCache.CanSkip(target, bundle, uuid, cookKey, bundleFs)) {
                         CookStateEntry entry;
                         if (cookCache.GetEntry(target, bundle, uuid, entry)) {
@@ -523,24 +552,7 @@ namespace {
                         continue;
                     }
 
-                    // 2. Cross-target portable object reuse (!IsPlatformDependent).
-                    if (!cookKey.empty() && !platformDependent) {
-                        std::vector<Uuid> reusedProducts;
-                        if (cookCache.TryReusePortableObjects(cookKey, bundleFs, reusedProducts, src->path.GetStr(), uuid)) {
-                            am->RefreshProductIndex();
-                            cookCache.PutEntry(target, bundle, {uuid, cookKey, reusedProducts});
-                            dirtyStates[{target, bundle}] = true;
-                            for (const auto &pid : reusedProducts) {
-                                activeProductsByBundle[bundle].insert(pid);
-                            }
-                            computedCookKeys[target][uuid] = cookKey;
-                            ++reusedCount;
-                            ++skippedCount;
-                            continue;
-                        }
-                    }
-
-                    toBuild.push_back({src, target, bundle, cookKey, platformDependent, bundleFs});
+                    toBuild.push_back({src, target, bundle, cookKey, bundleFs});
                 }
             }
 
@@ -583,11 +595,8 @@ namespace {
                 }
                 if (!job.cookKey.empty()) {
                     cookCache.PutEntry(job.target, job.bundle, {job.src->uuid, job.cookKey, products});
-                    dirtyStates[{job.target, job.bundle}] = true;
+                    dirtyStates[{job.target, job.bundle}]       = true;
                     computedCookKeys[job.target][job.src->uuid] = job.cookKey;
-                    if (!job.isPlatformDependent) {
-                        cookCache.StorePortableObjects(job.cookKey, products, job.bundleFs);
-                    }
                 }
                 ++cookedCount;
             }
@@ -607,7 +616,7 @@ namespace {
 
         uint32_t reclaimedFiles = 0;
         uint32_t reclaimedIdx   = 0;
-        if (!isSubset && failedCount == 0) {
+        if (!hasSubsetFilter && failedCount == 0) {
             for (const auto &[bundle, activeIds] : activeProductsByBundle) {
                 if (const auto bundleFs = am->GetBundleFileSystem(bundle)) {
                     const auto gc = CookCache::ReclaimOrphanProducts(bundleFs, activeIds);
@@ -620,15 +629,114 @@ namespace {
             }
         }
 
-        LOG_I(TAG,
-              "cook-all: %u product(s), %u failed for platform '%s' (%u skipped, %u portable reused, %u orphan file(s) / %u index entry(ies) reclaimed)",
-              cookedCount, failedCount, activePlatform.c_str(), skippedCount, reusedCount, reclaimedFiles, reclaimedIdx);
+        if (!app.StatisticsOutput().empty() && failedCount == 0) {
+            rapidjson::Document statistics(rapidjson::kArrayType);
+            for (const auto &uuid : selectedSources) {
+                const auto srcIt = allSources.find(uuid);
+                if (srcIt == allSources.end() || !srcIt->second)
+                    continue;
+                const auto &src      = srcIt->second;
+                const auto *builder  = builderMgr->QueryBuilder(src->ext);
+                const auto  cookJson = db->GetCookJson(uuid);
+                for (const auto &target : effectiveCfg.GetTargets(cookJson, activePlatform)) {
+                    AssetBuildRequest captured;
+                    if (const auto status = builderMgr->PrepareRequest(uuid, target, captured); !status) {
+                        LOG_E(TAG, "statistics: preparation failed: %s", status.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    std::string report;
+                    const auto  status = builder ? builder->InspectProductStatistics(captured, report) : ProductStatus{ProductError::Unsupported, {}};
+                    if (status.error == ProductError::Unsupported)
+                        continue;
+                    if (!status) {
+                        LOG_E(TAG, "statistics: %s", status.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    rapidjson::Document value;
+                    value.Parse(report.data(), report.size());
+                    if (value.HasParseError() || !value.IsObject()) {
+                        LOG_E(TAG, "statistics: invalid producer report");
+                        ++failedCount;
+                        continue;
+                    }
+                    auto            &allocator = value.GetAllocator();
+                    rapidjson::Value configurations(rapidjson::kArrayType);
+                    bool             valid = true;
+                    for (const auto &relative : builder->ConfigurationFiles()) {
+                        const auto           filePath = FilePath("configs") / relative;
+                        const bool           project  = builderMgr->GetWorkSpaceFs()->FileExist(filePath);
+                        const auto           root     = project ? builderMgr->GetWorkSpaceFs() : builderMgr->GetEngineFs();
+                        const auto           file     = root ? root->OpenFile(filePath) : FilePtr{};
+                        std::vector<uint8_t> bytes;
+                        if (!file || !file->ReadBin(bytes)) {
+                            valid = false;
+                            break;
+                        }
+                        const auto  digest = Sha256(bytes);
+                        std::string hash;
+                        for (const auto byte : digest) {
+                            hash += "0123456789abcdef"[byte >> 4];
+                            hash += "0123456789abcdef"[byte & 15];
+                        }
+                        rapidjson::Value configuration(rapidjson::kObjectType);
+                        const auto       path = (project ? std::string{} : std::string("@engine/")) + filePath.GetStr();
+                        configuration.AddMember("path", rapidjson::Value(path.c_str(), allocator), allocator);
+                        configuration.AddMember("sha256", rapidjson::Value(hash.c_str(), allocator), allocator);
+                        configurations.PushBack(configuration, allocator);
+                    }
+                    if (!valid) {
+                        LOG_E(TAG, "statistics: configuration snapshot failed");
+                        ++failedCount;
+                        continue;
+                    }
+                    std::unique_ptr<AssetPublicationScope> statisticsScope;
+                    if (const auto pubStatus = captured.publication->Acquire(statisticsScope); !pubStatus) {
+                        LOG_E(TAG, "statistics: %s", pubStatus.Describe().c_str());
+                        ++failedCount;
+                        continue;
+                    }
+                    value.AddMember("configurationFiles", configurations, allocator);
+                    rapidjson::Value copied;
+                    copied.CopyFrom(value, statistics.GetAllocator());
+                    statistics.PushBack(copied, statistics.GetAllocator());
+                }
+            }
+            if (statistics.Empty()) {
+                LOG_E(TAG, "statistics: no supported mesh products matched the request");
+                ++failedCount;
+            } else if (failedCount == 0) {
+                rapidjson::StringBuffer                    buffer;
+                rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+                statistics.Accept(writer);
+                const std::filesystem::path path(app.StatisticsOutput());
+                std::error_code             error;
+                const auto                  parent = path.parent_path().empty() ? std::filesystem::current_path(error) : path.parent_path();
+                if (!error && !path.parent_path().empty())
+                    std::filesystem::create_directories(parent, error);
+                if (error || path.filename().empty()) {
+                    LOG_E(TAG, "statistics: invalid output path");
+                    ++failedCount;
+                } else {
+                    FileSystemPtr outputFs = new NativeFileSystem(FilePath(parent));
+                    const auto    written  = SaveAtomic(outputFs, FilePath(path.filename()), std::string(buffer.GetString(), buffer.GetSize()));
+                    if (!written) {
+                        LOG_E(TAG, "statistics: output write failed: %s", written.status.message.c_str());
+                        ++failedCount;
+                    }
+                }
+            }
+        }
+
+        LOG_I(TAG, "cook-all: %u product(s), %u failed for platform '%s' (%u skipped, %u orphan file(s) / %u index entry(ies) reclaimed)",
+              cookedCount, failedCount, activePlatform.c_str(), skippedCount, reclaimedFiles, reclaimedIdx);
         return failedCount == 0 ? 0 : 1;
     }
 
     int RunSceneExport(const AssetToolApplication &app)
     {
-        const std::string format = app.ExportFormat().empty() ? std::string("usd") : app.ExportFormat();
+        const std::string format   = app.ExportFormat().empty() ? std::string("usd") : app.ExportFormat();
         const auto        exporter = scene::SceneInterchangeRegistry::Get()->FindExporter(format);
         if (!exporter) {
             LOG_E(TAG, "export-scene: no scene exporter registered for format '%s' (ensure its export module is enabled)", format.c_str());
@@ -683,6 +791,20 @@ int main(int argc, char **argv)
     }
 
     Logger::SetOutputStream(stderr);
+    if (argc >= 2 && (std::string_view(argv[1]) == "--publish-source-group" || std::string_view(argv[1]) == "--recover-source-group")) {
+        if (argc != 3) {
+            LOG_E(TAG, "Source group operation requires exactly one path");
+            return 1;
+        }
+        const auto result = std::string_view(argv[1]) == "--publish-source-group"
+                                ? PublishSourceGroupRequest(FilePath(argv[2]))
+                                : RecoverSourceGroup(FileSystemPtr(new NativeFileSystem(FilePath(argv[2]))));
+        if (!result)
+            LOG_E(TAG, "%s", result.Describe().c_str());
+        else
+            LOG_I(TAG, "Source group operation completed");
+        return result ? 0 : 1;
+    }
 
     Platform *platform = Platform::Get();
     if (!platform->Init({})) {
@@ -710,8 +832,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (const auto error = AssetDataBase::Get()->Load(); !error.Succeeded()) {
-        LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+    if (const auto error = AssetDataBase::Get()->Load(); !error.Complete()) {
+        if (!error.errors.empty())
+            LOG_E(TAG, "asset scan failed at '%s': %s", error.errors.front().path.GetStr().c_str(), error.errors.front().code.message().c_str());
+        else
+            LOG_E(TAG, "asset scan skipped %zu blocked directories; resolve pending publication before cook", error.blockedDirs.size());
         return 1;
     }
 

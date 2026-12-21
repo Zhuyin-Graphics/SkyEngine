@@ -102,12 +102,11 @@ TEST(CookCacheTest, CookKeySensitivityAndPortableInvariance)
     EXPECT_NE(CookCache::ComputeCookKey(diffDep), keyPortableWin);
 }
 
-TEST(CookCacheTest, StatePersistenceSkipPortableReuseAndOrphanGC)
+TEST(CookCacheTest, StatePersistenceSkipAndOrphanGC)
 {
     const auto          root      = MakeTempDir("sky-cook-cache");
     NativeFileSystemPtr workspace = new NativeFileSystem(FilePath(root));
     FileSystemPtr       winBundle = workspace->CreateSubSystem("products/win", true);
-    FileSystemPtr       andBundle = workspace->CreateSubSystem("products/android", true);
 
     const Uuid srcId    = Uuid::Create();
     const Uuid childId  = Uuid::Create();
@@ -133,20 +132,8 @@ TEST(CookCacheTest, StatePersistenceSkipPortableReuseAndOrphanGC)
     EXPECT_TRUE(reloaded.CanSkip("windows", "win", srcId, cookKey, winBundle));
     EXPECT_FALSE(reloaded.CanSkip("windows", "win", srcId, "different-key", winBundle));
 
-    // Store portable objects and reuse into android bundle without running any builder.
-    ASSERT_TRUE(reloaded.StorePortableObjects(cookKey, {srcId, childId}, winBundle));
-    std::vector<Uuid> reusedProducts;
-    ASSERT_TRUE(reloaded.TryReusePortableObjects(cookKey, andBundle, reusedProducts, "meshes/hero.gltf", srcId));
-    EXPECT_EQ(reusedProducts.size(), 2U);
-    EXPECT_TRUE(andBundle->FileExist(ProductFilePath(srcId)));
-    EXPECT_TRUE(andBundle->FileExist(ProductFilePath(childId)));
-
-    ProductIndex andIdx;
-    ASSERT_TRUE(ProductIndex::Load(andBundle, andIdx));
-    EXPECT_EQ(andIdx.Find("meshes/hero.gltf"), srcId);
-
     // Corrupting a product must prevent skipping.
-    const auto corruptTmp = FilePath(ProductFilePath(childId).GetStr() + ".corrupt");
+    const auto                 corruptTmp = FilePath(ProductFilePath(childId).GetStr() + ".corrupt");
     const std::vector<uint8_t> garbage(80, 0xFF);
     ASSERT_TRUE(winBundle->WriteFileExclusive(corruptTmp, garbage));
     ASSERT_TRUE(winBundle->ReplaceFileAtomic(corruptTmp, ProductFilePath(childId)));
@@ -291,12 +278,12 @@ TEST(FrameChannelTest, CleanEofClearsRunningFlag)
 {
     std::atomic<bool> done{false};
     FrameChannel      channel(
-        [&](uint8_t *, size_t, bool &eof) -> size_t {
+             [&](uint8_t *, size_t, bool &eof) -> size_t {
             eof = true;
             done.store(true);
             return 0;
-        },
-        [](const uint8_t *, size_t) { return true; });
+             },
+             [](const uint8_t *, size_t) { return true; });
     channel.Start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (channel.IsRunning() && std::chrono::steady_clock::now() < deadline) {

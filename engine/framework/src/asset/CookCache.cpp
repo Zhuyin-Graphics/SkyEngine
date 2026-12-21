@@ -147,18 +147,6 @@ namespace sky {
         return FilePath("cache/cook_state/" + SanitizeToken(target) + "__" + SanitizeToken(bundle) + "_" + disambiguator + ".cookstate");
     }
 
-    FilePath CookCache::PortableManifestRelPath(const std::string &cookKey)
-    {
-        const std::string prefix = cookKey.size() >= 2 ? cookKey.substr(0, 2) : std::string("00");
-        return FilePath("cache/cook_objects/" + prefix + "/" + cookKey + ".manifest");
-    }
-
-    FilePath CookCache::PortableObjectRelPath(const std::string &cookKey, const Uuid &productUuid)
-    {
-        const std::string prefix = cookKey.size() >= 2 ? cookKey.substr(0, 2) : std::string("00");
-        return FilePath("cache/cook_objects/" + prefix + "/" + cookKey + "_" + productUuid.ToString() + ".bin");
-    }
-
     bool CookCache::VerifyProductFast(const FileSystemPtr &bundleFs, const Uuid &productUuid)
     {
         if (!bundleFs || !productUuid) {
@@ -175,58 +163,6 @@ namespace sky {
     bool CookCache::SaveTextAtomic(const FileSystemPtr &fs, const FilePath &relPath, std::string_view content)
     {
         return asset_io::SaveTextAtomic(fs, relPath, content);
-    }
-
-    bool CookCache::InstallObjectIntoBundle(const NativeFileSystemPtr &workspaceFs,
-                                            const FilePath            &srcRelPath,
-                                            const FileSystemPtr       &destBundleFs,
-                                            const FilePath            &destRelPath)
-    {
-        if (!workspaceFs || !destBundleFs || destBundleFs->IsReadOnly()) {
-            return false;
-        }
-        const FilePath tmpRel(destRelPath.GetStr() + "." + Uuid::Create().ToString() + ".tmp");
-
-        // Fast path: hardlink into a temporary sibling only when both roots exist on the native filesystem.
-        const std::filesystem::path srcFull((workspaceFs->GetPath() / srcRelPath).FullPath().GetStr());
-        const std::filesystem::path destRoot(destBundleFs->GetPath().FullPath().GetStr());
-        const std::filesystem::path destFull((destBundleFs->GetPath() / destRelPath).FullPath().GetStr());
-        const std::filesystem::path tmpFull((destBundleFs->GetPath() / tmpRel).FullPath().GetStr());
-        std::error_code             ec;
-        if (!srcFull.empty() && !destRoot.empty() && !destFull.empty() && !tmpFull.empty() && std::filesystem::is_directory(destRoot, ec) && !ec) {
-            std::error_code eqEc;
-            if (std::filesystem::equivalent(srcFull, destFull, eqEc) && !eqEc) {
-                return true;
-            }
-            const auto parent = tmpFull.parent_path();
-            if (!parent.empty()) {
-                std::filesystem::create_directories(parent, ec);
-            }
-            if (!ec) {
-                std::filesystem::create_hard_link(srcFull, tmpFull, ec);
-                if (!ec) {
-                    if (destBundleFs->ReplaceFileAtomic(tmpRel, destRelPath)) {
-                        // POSIX rename() is a no-op if tmp and dest resolve to the same inode; remove any leftover tmp.
-                        if (destBundleFs->FileExist(tmpRel)) {
-                            destBundleFs->RemoveFile(tmpRel);
-                        }
-                        return true;
-                    }
-                    destBundleFs->RemoveFile(tmpRel);
-                }
-            }
-        }
-
-        // Cross-device or non-native fallback: copy bytes atomically.
-        const auto srcFile = workspaceFs->OpenFile(srcRelPath);
-        if (!srcFile) {
-            return false;
-        }
-        std::vector<uint8_t> bytes;
-        if (!srcFile->ReadBin(bytes) || bytes.empty()) {
-            return false;
-        }
-        return asset_io::SaveBytesAtomic(destBundleFs, destRelPath, bytes);
     }
 
     bool CookCache::LoadState(const std::string &target, const std::string &bundle)
@@ -315,9 +251,8 @@ namespace sky {
                 }
             }
         }
-        std::sort(sorted.begin(), sorted.end(), [](const CookStateEntry &a, const CookStateEntry &b) {
-            return a.sourceUuid.ToString() < b.sourceUuid.ToString();
-        });
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const CookStateEntry &a, const CookStateEntry &b) { return a.sourceUuid.ToString() < b.sourceUuid.ToString(); });
 
         std::string out;
         for (const auto &entry : sorted) {
@@ -398,139 +333,6 @@ namespace sky {
                 return false;
             }
         }
-        return true;
-    }
-
-    bool CookCache::StorePortableObjects(const std::string &cookKey, const std::vector<Uuid> &productUuids, const FileSystemPtr &sourceBundleFs) const
-    {
-        NativeFileSystemPtr fs;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            fs = workspace;
-        }
-        if (!fs || !sourceBundleFs || cookKey.size() < 2 || productUuids.empty()) {
-            return false;
-        }
-
-        std::vector<Uuid> sorted = productUuids;
-        std::sort(sorted.begin(), sorted.end(), [](const Uuid &a, const Uuid &b) { return a.ToString() < b.ToString(); });
-        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-
-        for (const auto &pid : sorted) {
-            if (!pid) {
-                return false;
-            }
-            const auto objRel = PortableObjectRelPath(cookKey, pid);
-            bool       validExisting = false;
-            if (const auto existingFile = fs->OpenFile(objRel)) {
-                AssetProductInspection inspection{};
-                validExisting = static_cast<bool>(ProductCodec::ReadPrefixAndHeader(existingFile, pid, inspection));
-            }
-            if (!validExisting) {
-                const auto srcFile = sourceBundleFs->OpenFile(ProductFilePath(pid));
-                if (!srcFile) {
-                    return false;
-                }
-                std::vector<uint8_t> bytes;
-                if (!srcFile->ReadBin(bytes) || bytes.empty()) {
-                    return false;
-                }
-                if (!asset_io::SaveBytesAtomic(fs, objRel, bytes)) {
-                    return false;
-                }
-            }
-        }
-
-        rapidjson::StringBuffer                    sb;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-        writer.StartObject();
-        writer.Key("products");
-        writer.StartArray();
-        for (const auto &pid : sorted) {
-            const auto s = pid.ToString();
-            writer.String(s.c_str(), static_cast<rapidjson::SizeType>(s.size()));
-        }
-        writer.EndArray();
-        writer.EndObject();
-        return SaveTextAtomic(fs, PortableManifestRelPath(cookKey), std::string_view(sb.GetString(), sb.GetSize()));
-    }
-
-    bool CookCache::TryReusePortableObjects(const std::string   &cookKey,
-                                            const FileSystemPtr &destBundleFs,
-                                            std::vector<Uuid>   &outProductUuids,
-                                            std::string_view     logicalPath,
-                                            const Uuid          &primaryUuid) const
-    {
-        outProductUuids.clear();
-        NativeFileSystemPtr fs;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            fs = workspace;
-        }
-        if (!fs || !destBundleFs || destBundleFs->IsReadOnly() || cookKey.size() < 2) {
-            return false;
-        }
-
-        const auto manifestFile = fs->OpenFile(PortableManifestRelPath(cookKey));
-        if (!manifestFile) {
-            return false;
-        }
-        std::string manifestText;
-        if (!manifestFile->ReadString(manifestText)) {
-            return false;
-        }
-        rapidjson::Document doc;
-        doc.Parse(manifestText.c_str(), manifestText.size());
-        if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("products") || !doc["products"].IsArray()) {
-            return false;
-        }
-
-        std::vector<Uuid> products;
-        for (const auto &v : doc["products"].GetArray()) {
-            if (!v.IsString()) {
-                return false;
-            }
-            const auto pid = Uuid::CreateFromString(v.GetString());
-            if (!pid) {
-                return false;
-            }
-            products.push_back(pid);
-        }
-        if (products.empty()) {
-            return false;
-        }
-
-        FileLockPtr lock;
-        if (!AcquireBundleLock(destBundleFs, lock)) {
-            return false;
-        }
-        for (const auto &pid : products) {
-            const auto objRel  = PortableObjectRelPath(cookKey, pid);
-            const auto destRel = ProductFilePath(pid);
-            if (!fs->FileExist(objRel)) {
-                return false;
-            }
-            if (!InstallObjectIntoBundle(fs, objRel, destBundleFs, destRel) || !VerifyProductFast(destBundleFs, pid)) {
-                return false;
-            }
-        }
-
-        if (!logicalPath.empty() && primaryUuid) {
-            std::string canonical;
-            if (NormalizeLogicalPath(logicalPath, canonical)) {
-                ProductIndex index;
-                bool         existed = false;
-                if (!ProductIndex::Load(destBundleFs, index, &existed) && existed) {
-                    return false;
-                }
-                index.Upsert(canonical, primaryUuid);
-                if (!ProductIndex::SaveAtomic(destBundleFs, index)) {
-                    return false;
-                }
-            }
-        }
-
-        outProductUuids = std::move(products);
         return true;
     }
 

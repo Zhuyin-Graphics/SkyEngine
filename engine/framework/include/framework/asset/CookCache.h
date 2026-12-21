@@ -44,7 +44,7 @@ namespace sky {
         bool     succeeded           = true;
     };
 
-    // Versioned SHA-256 incremental cook cache with portable cross-target object reuse and orphan GC.
+    // Versioned SHA-256 incremental cook state (.cookstate) and orphan product GC.
     class CookCache {
     public:
         explicit CookCache(NativeFileSystemPtr workspaceRoot = {});
@@ -54,7 +54,7 @@ namespace sky {
         static std::string Sha256Hex(std::span<const uint8_t> bytes);
         static std::string ComputeCookKey(const CookKeyInput &input);
 
-        // Load/save per-(target, bundle) state at <workspace>/cache/cook_state/<target>_<bundle>.cookstate.
+        // Load/save per-(target, bundle) state at <workspace>/cache/cook_state/<target>__<bundle>_<hash>.cookstate.
         bool LoadState(const std::string &target, const std::string &bundle);
         bool SaveState(const std::string &target, const std::string &bundle) const;
 
@@ -69,16 +69,6 @@ namespace sky {
                      const std::string   &cookKey,
                      const FileSystemPtr &destBundleFs) const;
 
-        // Store portable (!IsPlatformDependent) cooked products into <workspace>/cache/cook_objects/.
-        bool StorePortableObjects(const std::string &cookKey, const std::vector<Uuid> &productUuids, const FileSystemPtr &sourceBundleFs) const;
-
-        // Reuse portable cooked products for cookKey into destBundleFs via hardlink or atomic copy.
-        bool TryReusePortableObjects(const std::string   &cookKey,
-                                     const FileSystemPtr &destBundleFs,
-                                     std::vector<Uuid>   &outProductUuids,
-                                     std::string_view     logicalPath = {},
-                                     const Uuid          &primaryUuid = {}) const;
-
         // Remove unreferenced <xx>/<uuid>.bin files and prune product.idx entries in destBundleFs.
         static OrphanReclaimReport ReclaimOrphanProducts(const FileSystemPtr &destBundleFs, const std::unordered_set<Uuid> &activeProductUuids);
 
@@ -86,14 +76,8 @@ namespace sky {
         static std::string StateKey(const std::string &target, const std::string &bundle);
         static std::string SanitizeToken(std::string_view token);
         static FilePath    StateRelPath(const std::string &target, const std::string &bundle);
-        static FilePath    PortableManifestRelPath(const std::string &cookKey);
-        static FilePath    PortableObjectRelPath(const std::string &cookKey, const Uuid &productUuid);
         static bool        VerifyProductFast(const FileSystemPtr &bundleFs, const Uuid &productUuid);
         static bool        SaveTextAtomic(const FileSystemPtr &fs, const FilePath &relPath, std::string_view content);
-        static bool        InstallObjectIntoBundle(const NativeFileSystemPtr &workspaceFs,
-                                                   const FilePath            &srcRelPath,
-                                                   const FileSystemPtr       &destBundleFs,
-                                                   const FilePath            &destRelPath);
 
         mutable std::mutex                                                        mutex;
         NativeFileSystemPtr                                                       workspace;
