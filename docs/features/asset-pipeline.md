@@ -2,7 +2,7 @@
 title: "Asset Pipeline"
 description: "Source identities, the mounted source namespace, product bundles, loading, cook configuration and the dependency graph."
 module: "framework"
-updated: "2026-12-19"
+updated: "2026-12-21"
 ---
 
 ## Overview
@@ -56,16 +56,20 @@ The type is a single `AssetTypeId` string shared by the builder registry, the ha
 |-- assets/                     # source tree (mounts; each dir has assets.jsonl)
 `-- products/
     |-- common/                 # cross-platform bundle
-    |   |-- product.index       # JSON Lines {"path","id"}
-    |   `-- 3f/3f9a1c2e-....bin
+    |   |-- product.idx         # binary SPDI v1 index (canonical path -> Uuid)
+    |   `-- 3f/3f9a1c2e-....bin # binary SPRD v2 product (64B prefix + header + bulk)
     `-- tex_pc/                 # platform bundle
-        |-- product.index
+        |-- product.idx
         `-- ...
 ```
 
-- Product payloads are `<uuid[0:2]>/<uuid>.bin`, keyed by UUID; the header carries type, dependencies and codec.
-- `AssetIndexFile` (keyed on `path`) maps a canonical logical path (`/` separators) to a UUID. It is platform-independent; only bundle
-  membership varies by preset.
+- Product payloads are `<uuid[0:2]>/<uuid>.bin`, keyed by UUID; the `SPRD v2` envelope stores a fixed 64-byte prefix
+  with separate header and bulk sizes/checksums, followed by an optionally LZ4-compressed header (type, dependencies,
+  typed metadata) and a raw bulk section.
+- `ProductIndex` (`product.idx`, binary `SPDI v1`) maps canonical logical paths (`/` separators) to UUIDs using a
+  32-byte header, FNV-1a64-sorted entry table, flat string table, and body checksum. Runtime `Find()` performs
+  lock-free `O(log N)` binary search directly on the validated buffer. It is platform-independent; only bundle
+  membership varies by cook target / distribution.
 
 ## Two-level path resolution
 
@@ -82,13 +86,15 @@ single asset**. `SPRD` `header.dependencies` remain pure static reference metada
 closure traversal, `BuildDependencyGraph`, hot-reload `reverseDeps`, and explicit closure loading); a single-asset load
 never implicitly loads dependencies or cascades a missing/corrupt child product into parent failure.
 
-1. **Product exists** -> deserialize the requested asset on the asset loader pool; sibling or child references remain
-   plain `Uuid` fields for each domain consumer to load lazily or skip (e.g. overridden materials, inactive textures,
-   out-of-range streaming cells).
+1. **Product exists** -> read and validate the 64-byte `SPRD v2` prefix + header via positional `IFile::ReadRange` on
+   `ioPool` (coalesced per UUID through `InFlightLoad` slots), then deserialize the requested asset on `loaderPool` and
+   bind lazy bulk access (`ReadBulk` / `ReadBulkAsync` / `ReleaseBulk`). Sibling or child references remain plain
+   `Uuid` / `AssetRef<T>` fields for each domain consumer to load lazily or skip (e.g. overridden materials, inactive
+   textures, out-of-range streaming cells).
 2. **Product missing + source exists** (`AssetLoadPolicy::AllowCook`, editor) -> create the typed asset placeholder,
-   return it in **LOADING**, and schedule an in-process cook on the cook pool (coalesced per UUID/owner under the slot
-   lock so synchronous completions cannot race). On success the asset decodes and becomes **LOADED**; on failure it
-   becomes **FAILED** with a structured `AssetLoadError`, and a later load re-attempts.
+   return it in **LOADING**, and schedule an in-process cook on the dedicated `cookPool` (coalesced per UUID/owner under
+   the slot lock so synchronous completions cannot race). On success the asset decodes and becomes **LOADED**; on
+   failure it becomes **FAILED** with a structured `AssetLoadError`, and a later load re-attempts.
 3. **Product missing + no source / `ProductsOnly`** -> immediate error (`AssetLoadError::MissingProduct`), no cook is
    started.
 
@@ -96,8 +102,8 @@ Every failed load records an `AssetLoadError` (accessible via `AssetBase::GetLoa
 `AssetLoadRequest::GetError()`, and `IAssetEvent::OnAssetLoadFinished(status, error)`). Terminal publication writes
 `loadError`, publishes `status` with release semantics, synchronously completes the load barrier so
 `BlockUntilLoaded()` / `IsReady()` observers immediately see the terminal status/error, and posts main-thread
-callbacks (`OnAssetLoaded` + `OnAssetLoadFinished`). `BlockUntilLoaded` must not be called from the executor's loader
-or cook pool threads.
+callbacks (`OnAssetLoaded` + `OnAssetLoadFinished`). `BlockUntilLoaded` must not be called from the executor's `ioPool`,
+`loaderPool`, or `cookPool` threads.
 
 ### Explicit closure loading
 
@@ -113,22 +119,38 @@ preflight, or export validation) use `AssetManager::LoadAssetClosure(rootUuid, p
 - Reports structured per-node failures (`AssetClosureResult::failures`, `Succeeded()`, `Find()`), allowing callers to
   inspect exact failed UUIDs and reasons while retaining loaded nodes.
 
-## Cook configuration
+## Cook configuration (`Target x Bundle`) and incremental `CookCache`
 
-`CookConfig` resolves the effective target for an asset:
+`CookConfig` orthogonally separates **targets** (platform / quality tier, with optional `extends` inheritance and
+per-domain `domainSettings`) from **bundles** (output directories):
 
-- Project-level `configs/asset_cook.jsonc` (JSONC): `platforms` (platform -> target), `targets`
-  (target -> bundle + per-kind settings), and `distributions` (export-preset name -> bundles) for packaging.
-  Quality tiers use **distinct bundle names** (e.g. `tex_low` vs `tex_hd`) so a shipped package never mixes tiers
-  under one asset uuid (the runtime resolves an asset from the first bundle that has it).
-- Asset-level `cook` block in `assets.jsonl`: `targets`, per-kind overrides and a free-form `user` block.
-- Effective target = asset override x project preset x current platform, defaulting to the primary bundle `common`.
+- Project-level `configs/asset_cook.jsonc` or `configs/asset_build_presets.json` (JSONC): `platforms` (platform -> target),
+  `targets` (target -> `bundle`, optional `extends`, and per-domain `domainSettings`), `bundles`, `presets`, and
+  `distributions` (export-preset name -> bundles) for packaging. Quality tiers use **distinct bundle names**
+  (e.g. `tex_low` vs `tex_hd`) so a shipped package never mixes tiers under one asset UUID (the runtime resolves an asset
+  from the first bundle that has it).
+- Asset-level `cook` block in `assets.jsonl`: `targets`, per-target `settings` overrides, and a free-form `user` block.
+- Effective target settings = target `domainSettings` (after `extends` inheritance) overlaid with per-asset
+  `cook.settings[target]`, defaulting to the primary bundle `common`.
+
+`CookCache` provides versioned SHA-256 incremental cooking, cross-target portable reuse, and orphan reclamation:
+
+- **SHA-256 `CookKey`**: length-prefixed hash over `sourceUuid`, builder ID & version, platform-dependency flag, target,
+  effective settings, source bytes, builder-declared additional inputs (`CollectAdditionalInputFiles`), and direct
+  dependency cook keys.
+- **Per-`(target, bundle)` state**: persisted atomically under `<workspace>/cache/cook_state/<target>_<bundle>.cookstate`.
+  `CanSkip` skips cooking when the recorded `cookKey` matches and every recorded product passes a fast 64-byte `SPRD v2`
+  header check.
+- **Portable object reuse**: platform-independent (`!IsPlatformDependent()`) products are stored under
+  `<workspace>/cache/cook_objects/` and reused across targets via hardlink or atomic copy.
+- **Orphan GC**: `ReclaimOrphanProducts` removes unreferenced `<xx>/<uuid>.bin` files and prunes stale `product.idx`
+  entries across targeted bundles.
 
 ## Dependency graph
 
 `IAssetDependencyProvider` exposes forward `Dependencies`, reverse `Dependents` (by inversion) and full-graph
 iteration. `AssetDependencyGraph` is the concrete store. Forward edges come from product headers at runtime and from
-`AssetSourceInfo::dependencies` in the editor; dependencies are not stored in `assets.jsonl` or `product.index`.
+`AssetSourceInfo::dependencies` in the editor; dependencies are not stored in `assets.jsonl` or `product.idx`.
 At runtime, `AssetManager` maintains paired forward and reverse dependency edge maps updated on load, product
 publication, and product removal so hot-reload notifications (`GetReverseDependencies`) never retain stale edges after
 dependencies change or products are deleted.
@@ -162,67 +184,78 @@ Recook and source moves preserve matching identities; copies allocate independen
 retain the child UUID while cook requests resolve the actual source owner. Requests for children of one source
 coalesce per target, and each waiter fails if its requested product was removed or not produced.
 
-Runtime products use only `<bundle>/<uuid[0:2]>/<uuid>.bin`. A 40-byte prefix stores magic `0x44525053` (SPRD),
-version `1`, UUID, exact body length and FNV-1a64 body checksum. The body contains type, UUID dependencies,
-optional codec, typed header and bulk bytes. Loading and inspection reject invalid version, identity, length
-or checksum before accepting content.
+Runtime products use only `<bundle>/<uuid[0:2]>/<uuid>.bin` encoded by `ProductCodec` (`SPRD v2`). A fixed 64-byte
+little-endian prefix stores magic `0x44525053` (`SPRD`), version `2`, flags (optional LZ4 header compression), codec ID,
+UUID, `headerSize`, FNV-1a64 `headerChecksum`, `bulkSize`, and FNV-1a64 `bulkChecksum`. The header section contains the
+asset type, UUID dependencies, and typed metadata; the raw bulk section follows immediately so runtime header loads
+validate and read only prefix + header via `IFile::ReadRange` without touching bulk bytes. `InspectProduct` /
+`VerifyFullProduct` additionally streams and validates `bulkChecksum`. Loading and inspection reject invalid version,
+identity, length, or checksum before accepting content.
 
-`SaveAsset` and `SaveProducts` return `ProductStatus`. All batch inputs are encoded/validated and all temporary
-files are written, flushed and read back before atomic per-file replacement. Failure before replacement leaves
-destinations untouched. A partial replacement or index failure invalidates the affected batch and propagates
-failure through cook/package; it does not promise restoration of the previous complete batch. Checked cleanup
-errors remain failures. No runtime ProductGroup, owner manifest or generation directory is used.
+`SaveAsset`, `SaveProducts`, and `SaveProductData` return `ProductStatus`. All batch inputs are encoded/validated and
+temporary files are staged outside locks and verified via `WriteFileExclusive` + `GetSize()` before atomic per-file
+replacement. Failure before replacement leaves destinations untouched. A partial replacement or `product.idx` failure
+invalidates the affected batch and propagates failure through cook/package; it does not promise restoration of the
+previous complete batch. Checked cleanup errors remain failures. No runtime ProductGroup, owner manifest or generation
+directory is used.
 
-A later load after a successful save creates a fresh immutable object with `GetInstanceId()` / `GetRevision()`.
-Retained objects keep their active CPU data and already-bound bulk stream/bytes. Bulk reads do not reopen the UUID
-path to select a newer file. Existing GPU leases/pins still determine submitted resource retirement.
+A later load after a successful save creates a fresh immutable object with `GetInstanceId()` / `GetRevision()`,
+broadcasts `OnAssetReload`, and records the UUID in `AssetManager`'s bounded `ProductChangeFeed`
+(`ConsumeProductChanges`) for targeted consumer cache invalidation (e.g. `SceneAssetSource::Refresh()`). Retained
+objects keep their active CPU data and already-bound bulk stream/bytes (pinned before replacement). Bulk reads do not
+reopen the UUID path to select a newer file. Existing GPU leases/pins still determine submitted resource retirement.
 `LoadAsset(..., AssetLoadPolicy::ProductsOnly)` never starts cook; `InspectProduct` returns checked type,
-dependencies, formatVersion, checksum and payload without loading dependencies or mutating the asset cache.
+dependencies, formatVersion, header/bulk checksums, and payload without loading dependencies or mutating the asset cache.
 
-This first-release change deliberately removes product-format compatibility. Clear old `groups`/`.groups` and
-headerless cook output, then recook/package all required bundles; no dual reader, fallback or automatic migration
-is provided. Stable source UUIDs and generated child identities remain authoring contracts. Format migration
-will be considered separately after the first formal release. See `simplify-asset-product-storage` for the
-current contract; it supersedes the product-group portions of `refactor-asset-product-transactions`.
+Format changes do not provide dual readers or automatic product migration; clear old product bundles and recook all
+required bundles via `AssetTool --cook-all`. Stable source UUIDs in `assets.jsonl` and generated child identities remain
+the authoring contracts.
 
 ## Async execution
 
-`AssetExecutor` owns three `sky::ThreadPool` instances: the **loader pool** for single-asset deserialization, the
-**cook pool** for in-process cooking, and the **I/O pool** (also used by `LoadAssetClosureAsync`), so a cook or
-closure wait never starves a loader worker. Single-asset completion uses a standalone idempotent `AssetLoadBarrier`
-(`std::promise<void>` + `std::shared_future<void>`, decoupled from `ThreadPool::TaskNode`), so load barriers resolve
-synchronously without an extra thread-pool hop.
-`Framework`'s public headers no longer expose taskflow.
+`AssetExecutor` owns three `sky::ThreadPool` instances with split atomic task counters (`activeLoadTasks`,
+`activeCookTasks`):
+
+- **`ioPool`**: positional header/bulk reads (`SubmitIoTask`) and `LoadAssetClosureAsync` traversal, so disk I/O or
+  closure waits never starve deserialization or calling threads.
+- **`loaderPool`**: single-asset deserialization and non-cook saves (`PushSavingTask`).
+- **`cookPool`** (lazily started, destroyed first on teardown): in-process editor/offline cooking (`PushCookTask`), so a
+  cook never occupies an I/O or loader worker and runtime builds that never cook spawn zero cook threads.
+
+Single-asset completion uses a standalone idempotent `AssetLoadBarrier` (`std::promise<void>` +
+`std::shared_future<void>`, decoupled from `ThreadPool::TaskNode`), so load barriers resolve synchronously without an
+extra thread-pool hop. `Framework`'s public headers do not expose taskflow.
 
 ## Source-asset mutation
 
-`AssetDataBase` provides framework mutation APIs (editor UI wiring is deferred):
+`AssetDataBase` provides copy-on-write (COW) framework mutation APIs (wired into `AssetMutationService` in the editor):
 
-- `MoveAsset(from, to)` keeps the UUID and relocates the manifest entry.
-- `DuplicateAsset(from, to)` copies the file and assigns a new UUID.
-- `RemoveAsset(id)` removes the file's manifest entry and identity; products are reclaimed by a later build.
+- `MoveAsset(from, to)` keeps the UUID, relocates the manifest entry, and cleans stale writable bundle `.bin` / `product.idx` entries.
+- `DuplicateAsset(from, to)` locks the source directory, copies the file, and assigns a new UUID.
+- `RemoveAsset(id)` / `DeleteAsset(id)` removes the manifest entry (and file for `DeleteAsset`) and cleans writable bundle products.
 
-## Runtime product index
+## Runtime product index (`SPDI v1`)
 
-At runtime the only lookup table is the per-bundle **`product.index`** (JSON Lines `{"path","id"}`); the source
-tree, manifests and `assets.db` are absent.
+At runtime the only lookup table is the per-bundle binary **`product.idx`** (`SPDI v1`, magic `0x49445053`, 32-byte
+header + FNV-1a64-sorted 32-byte entry table + flat string table + body checksum); the source tree and `assets.jsonl`
+manifests are absent.
 
-- **Register bundles**: `AssetManager::AddAssetProductBundle(new HashedAssetBundle(bundleFs, bundleKey))`
-  (e.g. `GameApplication` for the `common` bundle). Adding a bundle reads its `product.index` into the
-  in-memory `productPathMap[canonicalPath] = uuid`; `RefreshProductIndex()` rebuilds it across all bundles.
-- **Product paths**: `<bundleFs>/<uuid[0:2]>/<uuid>.bin`; each file carries the checked version/UUID/length/checksum envelope.
-- **By path**: `LoadAssetFromPath(path)` -> `MakeCanonicalPath(path)` -> `productPathMap` -> `LoadAsset(uuid)`.
-- **By UUID**: `LoadAsset(uuid)` validates the flat product envelope, then deserializes the typed header and binds its bulk bytes
-  (with optional per-product decompression via `CompressionManager`).
-- Runtime sets **no source catalog**, so there is no path fallback beyond `product.index`; a miss fails.
-- Single-file packaging (`PackageAssetBundle`, `.pak`) is a stub.
+- **Register bundles**: `AssetManager::AddAssetProductBundle(new AssetProductBundle(bundleFs, bundleKey))`
+  (unifying loose directory bundles and `PackageFileSystem` `.pkg` bundles). Per-bundle `ProductIndex` snapshots are
+  cached by `ProductIndexCache`; `RefreshProductIndex()` reloads `product.idx` without evicting unrelated cached assets.
+- **Product paths**: `<bundleFs>/<uuid[0:2]>/<uuid>.bin`; each file carries the checked `SPRD v2` prefix/header/bulk envelope.
+- **By path**: `LoadAssetFromPath(path)` -> `NormalizeLogicalPath(path)` -> `ProductIndex::Find()` (`O(log N)` binary search) -> `LoadAsset(uuid)`.
+- **By UUID**: `LoadAsset(uuid)` validates the `SPRD v2` prefix + header via `ReadRange`, deserializes the typed header
+  (with optional LZ4 decompression via `CompressionManager`), and binds lazy bulk access.
+- Runtime sets **no source catalog**, so there is no path fallback beyond `product.idx`; a miss fails.
 
 ## Source identity and legacy migration
 
-Source identity lives in the per-directory **manifest** (`assets.jsonl`, JSON Lines `{"file","id"[,"cook"]}`,
-sorted, committed). `assets.db` is a regenerable dev cache and an optional cross-check, never the source of truth.
+Per-directory **`assets.jsonl`** (JSON Lines `{"file","id"[,"cook"]}`, sorted, committed) is the **sole identity
+authority**; the legacy `assets.db` cache has been removed.
 
-Because the old identity was derived from `(bundle, path)`, the migration **reproduces the legacy UUID exactly**:
+Because historical engine assets derived identities from `(bundle, path)`, the one-shot migration **reproduces the legacy
+UUID exactly**:
 
 ```cpp
 // legacy: Uuid::CreateWithSeed(HashCombine32(bundle, Fnv1a32(path)))
@@ -233,40 +266,45 @@ HashCombine32(hash, Fnv1a32(path));
 uuid = Uuid::CreateWithSeed(hash);
 ```
 
-- `AssetDataBase::MigrateLegacyIdentity()` scans every mount (builder-known extensions **plus `.world`**) and seeds
-  each directory manifest with the legacy UUID. Existing manifest entries and `assets.db` rows win, so it is
+- `AssetDataBase::MigrateLegacyIdentity()` scans every healthy writable mount directory (builder-known extensions
+  **plus `.world`**) and seeds each directory manifest with the legacy UUID. Existing manifest entries win, so it is
   **idempotent**; only directories containing assets get a manifest.
 - Entry point: `AssetTool --project <dir> --engine <dir> --migrate` (one-shot, then exits).
-- **Rollback**: delete the manifests; path-derived identity (`CalculateUuidByPath`) resumes.
 
 ## Key types
 
 | Type | Role |
 |---|---|
-| `AssetDataBase` | Source catalog, manifests, mutation, build entry |
+| `AssetDataBase` | Single-authority COW source catalog, `assets.jsonl` manifests, mutation, build entry |
 | `ISourceCatalog` | Narrow editor-side query interface used by the loader |
-| `AssetIndexFile` / `AssetIndexFileCache` | Generic keyed JSON-Lines index file + parsed cache (backs `assets.jsonl` and `product.index`) |
-| `AssetManager` | Product bundles, product index, single-asset loading and explicit closure loading |
+| `AssetIndexFile` / `AssetIndexFileCache` | Generic keyed JSON-Lines index file + parsed cache (backs `assets.jsonl`) |
+| `ProductIndex` / `ProductIndexCache` | Binary `SPDI v1` runtime product index (`product.idx`) + thread-safe snapshot cache |
+| `ProductCodec` | Stateless `SPRD v2` 64-byte prefix + split header/bulk encoder and verifier |
+| `AssetRef<T>` | Typed serializable asset reference wrapper around `Uuid` |
+| `AssetManager` | Product bundles, binary product index lookups, single-asset & closure loading, change feed |
 | `AssetClosureRequest` / `AssetClosureResult` | Explicit transitive dependency closure loading, strong pins and per-node failure reporting |
 | `AssetLoadError` | Structured single-asset and closure load error taxonomy |
-| `CookConfig` | Project + asset cook target resolution |
+| `CookConfig` | Orthogonal `Target x Bundle` cook configuration (`extends` inheritance + per-asset overrides) |
+| `CookCache` | SHA-256 incremental cook cache, portable cross-target object reuse, orphan product GC |
 | `AssetDependencyGraph` | Forward/reverse dependency queries |
-| `AssetExecutor` | Loader/cook thread pools |
+| `AssetExecutor` | Three-pool executor (`ioPool`, `loaderPool`, lazily-started `cookPool`) |
 
 ## Packaging
 
-A shipped game package contains the **cooked product bundles** for the target platform (`product.index` +
+A shipped game package contains the **cooked product bundles** for the target platform (`product.idx` +
 `<uuid>.bin` payloads, under `common/` and `tex_*`/platform bundles) plus the engine and game modules. It does
 **not** contain the raw `assets/` source files, and the runtime has no source catalog: it resolves every asset
-from product bundles only. Packaging therefore runs the cook for the project's sources with that platform's
-`CookConfig` target and ships the resulting bundle. Running from a project directory (`--project <dir>`) reads
-`assets/` and cooks on demand in the editor — that is a development convenience, not the shipping layout.
+from product bundles only. Packaging therefore runs the headless batch cook for the project's sources with that
+platform's `CookConfig` target and ships the resulting bundles. Running from a project directory (`--project <dir>`)
+reads `assets/` and cooks on demand in the editor — that is a development convenience, not the shipping layout.
 
 A package ships only the **distribution's** selected bundles (export preset `bundles`, else the cook config's
-`distributions` entry): `python/package_project.py` runs the headless cook (`AssetTool --cook-all --platform <p>`),
-stages the bundles under `products/` (Android → APK `assets/products/`; desktop/iOS → next to the launcher), and
-writes a `products/bundles.json` manifest. The runtime reads that manifest (`GameApplication`) and mounts exactly
-the listed bundles, falling back to `common` when it is absent.
+`distributions` entry): `python/package_project.py` runs the stateless wave-parallel batch cook
+(`AssetTool --cook-all --target <t> --bundles <b1,b2>`), prunes staged `.bin` files and binary `product.idx` entries
+to the reachable dependency closure, stages the bundles under `products/` (Android → APK `assets/products/`;
+HarmonyOS → `resources/rawfile/products/`; desktop/iOS → next to the launcher), and writes a `products/bundles.json`
+manifest. The runtime reads that manifest (`GameApplication`) and mounts exactly the listed bundles, falling back to
+`common` when it is absent.
 
 ### Packed runtime (`assetPackaging: pkg`)
 
@@ -276,21 +314,29 @@ An export preset may set `assetPackaging: "pkg"` to ship the staged `configs/` a
 its own volume. `resource.meta` (JSON) at the bundle root lists `formatVersion`, `packageId`, `volumeCount`, and the
 volumes; it is the fixed-path discovery entry (needed on Android, where directory enumeration is unavailable).
 `Platform::GetBundleFileSystem()` reads `resource.meta` (and optional `shader.meta`) and mounts all volumes into one
-O(1) `PackageFileSystem` index, so the runtime keeps using the same logical paths and `product.index` lookups. Only
-non-development builds are packed; `--project`/`SKY_DEVELOP` stay loose. On Android the volumes stay in `assets/` (not
-`lib/<abi>/`) and Gradle disables compression for `pkg`/`meta` so `AAsset` random access works; HarmonyOS mounts them
-from `resources/rawfile/`. Packing itself is platform-independent. On Linux `Aurora.Cook` runs material/lodgroup/skeleton,
-mesh (assimp + meshoptimizer), and image cookers; Linux image cook uses ASTC (`tex_mobile`), while BC7 via `ispc_texcomp`
-is not built on Linux yet.
+O(1) `PackageFileSystem` index (supporting positional `ReadRange`), so the runtime keeps using the same logical paths
+and binary `product.idx` lookups. Only non-development builds are packed; `--project`/`SKY_DEVELOP` stay loose. On
+Android the volumes stay in `assets/` (not `lib/<abi>/`) and Gradle disables compression for `pkg`/`meta` so `AAsset`
+random access works; HarmonyOS mounts them from `resources/rawfile/`. Packing itself is platform-independent. On Linux
+`Aurora.Cook` runs material/lodgroup/skeleton, mesh (assimp + meshoptimizer), and image cookers; Linux image cook uses
+ASTC (`tex_mobile`), while BC7 via `ispc_texcomp` is not built on Linux yet.
 
 `shaderCachePackaging` controls where the cooked shader products go: `embedded` (default) keeps
 `products/shaders/` in the resource volumes; `separate` emits a second group `shader.meta` + `shaderNNN.pkg` and
 excludes `products/shaders/` from the resource group. Both groups use the same `assetPackagingVolumeBytes` limit and
 are mounted together, so the shader cache can be replaced or shipped independently of the asset volumes.
 
+## Cook execution modes
+
+- **Editor in-process cook**: `AssetCookService` dispatches `RequestCook` / `RequestCookAll` preparation and execution
+  onto `AssetExecutor`'s dedicated `cookPool` off the UI thread, publishing completion on `ThreadRole::Main` via
+  `IAssetEvent::OnAssetBuildFinished` and updating `AssetManager`'s product change feed. The historical persistent
+  out-of-process `AssetTool` IPC worker (`asset-cook-ipc`) has been retired.
+- **Headless CLI (`AssetTool`)**: `tools/asset_tool` runs as a stateless wave-parallel batch CLI supporting
+  `--cook-all`, `--cook-ids`, `--target` / `--platform`, `--bundles`, `--export-scene`, `--audit-products`, and
+  `--migrate`.
+
 ## Limitations
 
-- `assets.db` is rebuilt by scanning every mount for builder-known extensions plus `.world`; engine assets
-  without a committed manifest fall back to path-derived identity.
-- Out-of-process cooking is wired (the `AssetTool` background worker) and the asset-browser frontend triggers cooks,
-  including batch (`Cook All Sources`). The packaging tool also runs a headless batch cook (`AssetTool --cook-all`).
+- Engine assets without a committed `assets.jsonl` entry fall back to path-derived identity during mount scans.
+- On Linux, BC7 texture compression via `ispc_texcomp` is unavailable; Linux texture cook uses ASTC (`tex_mobile`).

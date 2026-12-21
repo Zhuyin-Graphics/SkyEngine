@@ -2,7 +2,7 @@
 title: "Shader System"
 description: "Pass declarations, persistent shader exports and module resource inventories."
 module: "aurora"
-updated: "2026-11-17"
+updated: "2026-12-18"
 ---
 
 ## Declaration source and asset paths
@@ -158,12 +158,36 @@ Producer identity is target-specific. Windows DXIL also hashes the deployed `dxc
 and `dxil.dll`, pins those files and loads from their verified directory. Missing libraries
 fail development resolution before cache lookup; their machine paths do not enter the key.
 
-`DEVELOPMENT` resolution requires sources and the current compiler identity. `PRODUCTS`
+`DEVELOPMENT` resolution requires sources and the current compiler identity; `PRODUCTS`
 resolution reads published request → ArtifactID without accessing sources or a compiler.
-The selected distribution environment supplies omitted runtime request options; explicit
-request environments must match. Products from another installed compiler remain consumable
-when their runtime ABI and device requirements are compatible. Source-free MSL products are
-MSL source compiled by Apple's native Metal API, not precompiled metallib products.
+The two workflows use **separate storage tracks**:
+
+1. **Development / incremental-cook DDC (`ShaderLocalCache`)**:
+   - Content-addressed, lock-free per-entry files under `<Platform::GetCachePath()>/shaders/v1/<platform>-<target>/`:
+     - `meta/<metaKey>.bin` (`ShaderLocalMetaRecord`: cached `variantBindings` + observed `depHashes`, enabling
+       zero-Slang variant projection on warm hits)
+     - `artifacts/<codeKey>.bin` (`ShaderLocalArtifactRecord`: full `ShaderCacheKey` + `depHashes` → `artifactId`)
+     - `blobs/<artifactId>.bin` (immutable v10 `ShaderCacheBlob` bytecode + reflection)
+   - Per-shader dependency closure combines static transitive `#include` / `import` scanning with compiler-observed
+     reads recorded through `SlangFileSystemAdapter` (no whole-bundle fingerprinting).
+   - Atomic temp-write + rename eliminates global `.shadercache.lock` files; corrupt entries self-heal by deleting and
+     falling through to compilation; bounded mtime LRU GC enforces `ShaderCacheOptions::maxDiskBytes` (default 512 MiB
+     desktop, 128 MiB `SKY_MOBILE`).
+   - Coordinated across DLLs by `ShaderCacheService` (`sky::Singleton<ShaderCacheService>`), which provides a bounded
+     L0 RAM LRU cache and caches parsed read-only `PRODUCTS` indices per `(root, target)`.
+   - Host overrides (in `Aurora.Adaptor`): `--no-shader-cache` / `--shader-cache <dir>`, `SKY_SHADER_CACHE=0` /
+     `SKY_SHADER_CACHE_DIR=<dir>`, defaulting to `<Platform::GetCachePath()>/shaders`.
+   - `DEVELOPMENT` lookup order: **L0 RAM (`ShaderCacheService`) → optional L2 read-only `products` seed → L1 writable
+     `ShaderLocalCache` (DDC) → L3 Slang compiler**. Applies to both Desktop and Mobile `SKY_DEVELOP=1` builds.
+
+2. **Shipping read-only products (`PRODUCTS`)**:
+   - Packaged under `<bundle>/products/shaders/` (`distribution.json` + `<target>/index.bin` v10 + `blobs/<artifactId>.bin`).
+   - Lookup order: **L0 RAM (`ShaderCacheService`) → L2 read-only `products/shaders/` → fail closed**. Zero source
+     reads, zero compiler calls, and zero local DDC writes.
+   - The selected distribution environment supplies omitted runtime request options; explicit request environments must
+     match. Products from another installed compiler remain consumable when their runtime ABI and device requirements
+     are compatible. Source-free MSL products are MSL source compiled by Apple's native Metal API, not precompiled
+     metallib products.
 
 The launcher passes the product root into the existing resolver. A source-only development
 launch uses the staged source inventory. Scene asset sources and features accept their

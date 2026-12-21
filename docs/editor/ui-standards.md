@@ -4,8 +4,7 @@ Single source of truth for editor chrome (toolbars, menus, buttons, panels). If 
 editable UI, follow this so the editor does not end up "east one, west one".
 
 Related docs: `editor-toolbar.md`, `ui-sizing-and-scaling.md`, `editor-framework-design.md`
-(§3.5 menus, §3.2 layout), `reflection-widget-framework.md`, and the forward plan
-`ui-layout-and-chrome-plan.md` (target architecture + phased migration).
+(§3.5 menus, §3.2 layout), `reflection-widget-framework.md`, and `preferences-and-settings.md`.
 
 ## 1. One declarative action source (mandatory)
 
@@ -91,24 +90,29 @@ scope (`EditorScopeStack`) while it is open; the chrome then resolves to that sc
   host-owned theme instead. Use `MakeDarkTheme(scale)` for scaling. **No pixel literals** in widgets.
 - See `docs/editor/ui-sizing-and-scaling.md`. Read it before any UI work.
 
-## 5. Current status and follow-ups
+## 5. UI foundation placement, layout model, and current status
 
-Shared IconRegistry, UiSkin::DrawIcon, extension icon-root scanning, ActionBarBuilder, scoped
-actions/accelerators, and EditorMenu/EditorGroup enums are implemented. MenuBar::Item supports
-icon, shortcut, separator, and checkable/checked display. EditorAction now supplies enabled,
-visible, checkable and checked state through registration snapshots and guarded registry invocation.
-Shell/Viewer refresh menu and toolbar state in place; hidden entries have no paint/hit slots or
-accelerator, while disabled accelerators are consumed without invocation. Retained controls cannot
-invoke replaced registrations. Per-owner scope identity and plugin unload cleanup remain **T10-B**
-in [the reviewed backlog](ui-layout-and-chrome-plan.md#9-reviewed-backlog-2026-10-16).
-
-Layout containers (`ui::StackPanel/DockPanel/GridPanel/Overlay`) exist; the asset-viewer top
-chrome and material-editor rows use them. PreferencesDialog still uses hand-computed rects
-(**UI-11**). Paired font-registry detach, explicit cancel/abandon binding semantics, asset-session
-history/persistence, and service-wide preview cancellation now have dedicated repairs and regressions
-(**UI-01/UI-03–UI-07**). Shared texture replay and deferred surface/resource release are implemented;
-their real floating-window GPU/visual gates remain open (**UI-02/UI-08**). See the task board for
-executed checks and remaining Win32/native acceptance.
+- **UI foundation placement (`engine/ui`)**: `UI.Interface` holds render-independent contracts,
+  `UIGeometry`, and `UISize`/`UIConstraints`. Runtime layout/widgets (`UI` in `engine/ui/core`),
+  optional FreeType font rendering (`UI.FreeType` in `engine/ui/freetype`), and headless document
+  editing (`UI.Editor` in `engine/ui/editor`) live under `engine/ui` as separate targets without
+  introducing a UI feature plugin; Aurora UI drawing is owned by Aurora's adaptor and `EditorRender`.
+- **Two-pass container layout**: `UIElement::MeasureDesired(UIConstraints)` (widgets override
+  protected `OnMeasure`) and `UIElement::Arrange(UIRect)` drive layout through shared containers
+  (`ui::StackPanel`, `GridPanel`, `DockPanel`, `Overlay`). Containers own child placement, and
+  `LayoutIfNeeded` / `ArrangeIfNeeded` provide opt-in incremental invalidation (`SetLayoutVolatile(false)`).
+- **Implemented chrome & screens**: shared `IconRegistry`, `UiSkin::DrawIcon`, extension icon-root
+  scanning, `ActionBarBuilder`, scoped actions/accelerators, and `EditorMenu`/`EditorGroup` enums
+  are implemented. `MenuBar::Item` supports icon, shortcut, separator, and checkable/checked display;
+  `EditorAction` supplies `enabled`, `visible`, `checkable`, and `checked` state through guarded
+  registry invocation. `PreferencesDialog` uses `ReflectedFormView` inside shared container layout
+  (`DockPanel` header/body/footer, category `ScrollView` + `VBox`, `GridPanel` footer) backed by a
+  dialog-owned `PreferencesSession` + `CommandService` and `PreferencesPersistence`
+  (`FilePreferenceStorage`); see `preferences-and-settings.md`. Asset-viewer top chrome,
+  material-editor rows, `FileBrowserDialog`, `NewWorldDialog`, `ProjectManagerView`, and
+  `WorldConfigPanel` also use shared outer container composition.
+- **Remaining follow-ups**: per-owner scope instance identity and plugin-unload cleanup (`T10-B`),
+  and native multi-window floating-surface GPU/visual acceptance remain open follow-ups.
 
 ## 6. Quick checklist for a new editor view/dialog
 

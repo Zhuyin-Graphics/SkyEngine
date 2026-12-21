@@ -57,14 +57,15 @@ design.
 
 ## Implementation status
 
-Current implementation state, build/run, gotchas and handoff live in **`editor-framework-status.md`**
-(single source of truth). In short:
+Current UI standards, container layout conventions, and active status live in
+[`ui-standards.md`](ui-standards.md) (with preferences, asset browser, and PIE documented in their
+own guides under `docs/editor/`). In short:
 
-- **Implemented**: the `SandboxEditor` hub + editor shell; interactive docking/floating for
-  `editor-interactive-docking` (Win32); per-user layout persistence.
+- **Implemented**: the `SandboxEditor` hub + editor shell (`EditorCore` / `EditorUi` / `EditorWidgets` /
+  `EditorShell` / `EditorRender` / `SandboxModule`), interactive docking/floating, per-user layout and
+  preferences persistence, reflection-driven inspector/preferences/world-config panels, asset browser,
+  Play-In-Editor (PIE), and native layered `.world` scene editing.
 - **v1 simplifications**: in-process project open (no `re-exec`); the hub is drawn in the main window.
-- **Removed / not yet**: SDL is removed (macOS unsupported pending a native backend); asset browser,
-  `--safe-mode`, named workspaces and PIE are not implemented.
 
 ## Entry & startup boundary (decided)
 

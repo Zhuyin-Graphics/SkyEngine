@@ -135,9 +135,8 @@ ownership. Shared borrowed services must still outlive the form.
 AssetViewer cancels/detaches before replacing settings and destroys child forms before owned models.
 WorldConfigPanel refresh safely abandons storage that may already have been replaced at the same
 document address. Its selected-subsystem switch cancels before saving a still-live config.
-The repair is specified in
-[`fix-editor-binding-lifetime`](../../openspec/changes/archive/2026-10-17-fix-editor-binding-lifetime/design.md),
-covering **UI-03** in [the reviewed backlog](ui-layout-and-chrome-plan.md#9-reviewed-backlog-2026-10-16).
+The repair (`fix-editor-binding-lifetime`) is consolidated in the
+[editor specification](../../openspec/specs/editor/spec.md).
 
 `CommandService::Undo/Redo` are now the shared before-history boundary (**UI-05**). Each form
 subscribes to its injected service through `AddBeforeHistoryCallback` and cancels its live
@@ -145,8 +144,8 @@ interactions before that service changes the history cursor. This covers shell s
 toolbars, and direct service calls using the same history. Form-local Ctrl+Z/Y still routes to
 that service before inline text dispatch; preview cancellation no longer depends on that key path.
 Preparation runs even for an empty stack, in registration order; removed subscribers are
-skipped, recursive Undo/Redo is rejected, and form destruction removes the subscription. See
-[`fix-editor-history-preview-order`](../../openspec/changes/archive/2026-10-17-fix-editor-history-preview-order/design.md).
+skipped, recursive Undo/Redo is rejected, and form destruction removes the subscription
+(`fix-editor-history-preview-order`, consolidated in the [editor specification](../../openspec/specs/editor/spec.md)).
 
 `CommandService::Clear()` also advances a history generation. If a synchronous Do/Undo/Redo callback
 clears or replaces the session, the in-flight old command is not pushed back into the new Undo/Redo
@@ -157,17 +156,16 @@ Preferences now injects a dialog-owned CommandService and binds type-aware owned
 Apply/OK writes eligible reflected members to still-matching live page registrations; Cancel/close
 discards unapplied changes. Page reorder retains stable working addresses and cross-page history;
 membership/re-registration changes clear history before old storage is released. The Shell routes
-Preferences keys before global actions. See
-[`fix-preferences-session-history`](../../openspec/changes/archive/2026-10-17-fix-preferences-session-history/design.md)
-for callback/lifetime limits; generic plugin-page persistence and native application remain T11-C.
+Preferences keys before global actions (`fix-preferences-session-history`, consolidated in the
+[editor specification](../../openspec/specs/editor/spec.md)). Generic plugin-page persistence and native application remain T11-C.
 
 AssetViewer now injects session-owned history into its forms and routes scoped chrome to that
 history. Its cook-setting command factory resolves a fresh effective settings copy and records
 asset UUID, target, schema UUID, and before/after sparse target overrides. Do/Undo/Redo share the
 same persistence/notification path; disposable settings reloads do not invalidate those commands.
 Open/reopen/switch/close clear the session; missing targets/assets/schema invalidate its history.
-See [`fix-asset-settings-history`](../../openspec/changes/archive/2026-10-17-fix-asset-settings-history/design.md)
-for **UI-04**, including safe stale-command behavior and borrowed catalog-service lifetime.
+(`fix-asset-settings-history` / **UI-04**, consolidated in the [editor specification](../../openspec/specs/editor/spec.md)),
+including safe stale-command behavior and borrowed catalog-service lifetime.
 
 `ReflectedForm::SetEditCommandFactory` is the UI-free seam for domain commands. Scalar, nested,
 reset, and AddSequenceElement/RemoveSequenceElement edits all use it; factories may not retain
@@ -181,7 +179,7 @@ storage. ReflectedForm sorts member metadata first, reserves final field/child c
 constructs fields in place with their final parent links. Moving or sorting built fields would
 invalidate these addresses. Borrowed field pointers/descriptors expire on Rebuild/Bind; generic
 commands must resolve through their valid root target rather than retain a disposable child field.
-See [`fix-reflected-field-storage-lifetime`](../../openspec/changes/archive/2026-10-17-fix-reflected-field-storage-lifetime/design.md).
+(`fix-reflected-field-storage-lifetime`, consolidated in the [editor specification](../../openspec/specs/editor/spec.md)).
 
 Catalog notifications are synchronous. `ReflectedForm::Edit` copies its factory/changed callback
 before dispatch and checks a weak core binding generation afterwards, so a destroyed/rebound form
@@ -215,8 +213,8 @@ Shell-owned asset-viewer action predicates/handlers also carry weak owner validi
 process registry and copied action records can outlive a shell. Shell destruction invalidates them
 before child teardown while preserving a newer shell's same-ID registrations. A live shell also
 clears its viewer target before rebuilding the owning tree, so chrome predicates cannot read the
-previous viewer between destruction and recreation; see
-[`fix-editor-action-owner-lifetime`](../../openspec/changes/archive/2026-10-17-fix-editor-action-owner-lifetime/design.md).
+previous viewer between destruction and recreation (`fix-editor-action-owner-lifetime`,
+consolidated in the [editor specification](../../openspec/specs/editor/spec.md)).
 This object guard does not implement scope-instance ownership or service-registration cleanup. Defining DLL
 code remains process resident; object guards still cannot authorize callbacks into destroyed service state.
 

@@ -415,7 +415,7 @@ Performance is evaluated against UE on the same hardware, resolution and compara
 The user replaced the earlier 2–3 ms hard target with this comparison. Measure the complete weather
 contribution, not only the final fullscreen pass; earlier timing records retain their original
 revision and measurement conditions in the
-[verification record](../../openspec/changes/complete-weather-initial-release/verification.md).
+[verification record](../../openspec/changes/archive/2026-12-19-complete-weather-initial-release/verification.md).
 
 The main steady-frame costs are nested cloud/fog light integration, repeated view transport,
 sky probe integration/filtering and cloud-column generation. Atmosphere/cloud LUT updates add

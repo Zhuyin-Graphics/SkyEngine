@@ -23,21 +23,28 @@ SkyEngine is a modular C++20 game engine with a layered runtime, Aurora renderer
 - Primary output location: `output/bin` for non-Android builds
 - Supported third-party bootstrap platforms: `Win32`, `MacOS-x86`, `MacOS-arm`, `IOS`, `Android`, `HarmonyOS`, `Linux`
 
-The codebase is organized around a small set of core engine modules and optional plugins:
+The codebase is organized around layered engine foundations, domain subsystems, and optional plugins:
 
 | Area | Path | Purpose |
 | --- | --- | --- |
-| Core runtime | `engine/core` | Math, memory, file system, logging, async utilities |
-| Application framework | `engine/framework` | Windowing, input, assets, world/application services |
-| Rendering | `engine/aurora` | Aurora RHI, render graph (RDG), shader compiler, scene/ECS |
-| Animation | `engine/animation` | Animation runtime and related systems |
-| Physics abstraction | `engine/physics` | Physics-facing engine interfaces |
-| Navigation abstraction | `engine/navigation` | Navigation-facing engine interfaces |
-| Editor | `engine/sandbox` | Sandbox editor (engine-drawn UI) and its shell/module |
-| Launcher | `<Project>/native` | Game/runtime executable entry point; the engine no longer ships a launcher |
-| Plugins | `plugins` | Optional modules such as Bullet, Recast, Terrain, Vegetation, Audio, Console, Python |
-| Assets | `assets` | Shaders, materials, textures, splash data, techniques |
-| Python tooling | `python` | Third-party bootstrap and project helper scripts |
+| Core runtime | `engine/core` | Math, curves, sparse `VdbTree` volumes, `VirtualMemory`/allocators, file system, logging, async utilities |
+| Application framework | `engine/framework` | Windowing, input, asset pipeline (`assets.jsonl` / `SPRD v2` / `SPDI v1` / `AssetRef` / `AssetClosure`), reflection visitor, `WorldSignal`, `WorldStreaming` |
+| Rendering (foundation) | `engine/aurora` | Aurora RHI (`Vulkan` / `DX12` / `Metal`), FrameGraph renderer (CSM, clustered lighting, GTAO/SSR, GPU-driven culling/Hi-Z), Slang shader compiler, cook, editor |
+| Content (foundation) | `engine/content` | Native layered `.world` scenes (`SceneStage` / prefabs), curve assets, builder, editor documents & views |
+| Animation | `engine/animation` | Skeleton/clip/graph core (`Animation` + optional ACL), assets, World adaptor (notify states & dynamic sockets), builder, editor |
+| Audio | `engine/audio` | Backend-neutral audio core, assets/metadata, World playback adaptor (`AudioCueBankComponent`) |
+| Particle | `engine/particle` | 5-stage CPU/GPU particle core, assets, World (`ParticleCueComponent`) & Aurora render adaptors, builder, editor |
+| Weather | `engine/weather` | Homogeneous & spatial-volume weather simulation, `.wpreset` assets, builder, World & Aurora sky/atmosphere/fog/cloud integration, editor |
+| UI (foundation) | `engine/ui` | Render-independent UI layout/widgets (`UI.Interface`, `UI`), optional FreeType font provider (`UI.FreeType`), headless document editor (`UI.Editor`) |
+| Network | `engine/network` | Backend-swappable multiplayer subsystem (`engine/network/{core,adaptor}`: `ITransport`, `TransportRegistry`, `LoopbackTransport`, `NetworkHost`, replication, prediction, lag compensation) |
+| Script & MCP contracts | `engine/script`, `engine/mcp` | Language-neutral script abstraction & reflection bridge; MCP tool/resource contracts & schema builder |
+| Feature interfaces | `engine/{physics,navigation,terrain,vegetation}` | Consumer-owned interfaces & shared types implemented by plugins |
+| Editor | `engine/sandbox` | Sandbox editor (`EditorCore`, `EditorUi`, `EditorWidgets`, `EditorShell`, `EditorRender`, `SandboxModule`, `SandboxEditor`) |
+| Launcher templates | `engine/templates` | Project-owned runtime launcher templates (generated under `<Project>/native`) |
+| Plugins | `plugins` | Optional modules: `jolt`, `recast`, `softbody`, `terrain`, `vegetation`, `pvs`, `audio`, `console`, `network` (ENet UDP + optional Asio stream), `python`, `usd` (export-only), `mcp` |
+| Tools | `tools` | `AssetTool` (headless batch cook/audit/export), `SkyMcpBridge` (native C++ MCP bridge), `SkyDedicatedServer` (control plane & cluster node) |
+| Engine assets | `assets` | Materials, textures, fonts, shapes, splash resources (Aurora Slang shaders live under `engine/aurora/assets/shaders/`) |
+| Python tooling | `python` | Third-party bootstrap, prebuilt fetcher, project packaging, shader header export, and test helpers |
 
 ## CI Status
 
@@ -58,14 +65,15 @@ GitHub Actions workflows run on pushes and pull requests to `main`, and can also
 
 ```text
 SkyEngine/
-├── assets/          # Shaders, materials, textures, techniques
+├── assets/          # Materials, textures, fonts, shapes, splash resources
 ├── cmake/           # Shared CMake configuration and helpers
-├── configs/         # Runtime module manifests and presets
-├── engine/          # Core engine modules, aurora renderer, sandbox editor, tests
-├── openspec/        # Change proposals, specs, archived design work
-├── plugins/         # Optional engine plugins controlled by CMake switches
-├── python/          # Third-party bootstrap and Python utilities
-└── tools/           # Extra tooling targets and experiments
+├── configs/         # Runtime module manifests and cook presets
+├── docs/            # Technical documentation (English Markdown)
+├── engine/          # Engine foundations, domain subsystems, interfaces, sandbox editor, launcher templates
+├── openspec/        # 20 canonical domain specs, active change proposals, and archives
+├── plugins/         # Optional engine plugins controlled by plugins/plugins.json
+├── python/          # Third-party bootstrap, packaging, and shader/test utilities
+└── tools/           # AssetTool, SkyMcpBridge, and SkyDedicatedServer
 ```
 
 ## Prerequisites
@@ -146,7 +154,7 @@ sky_3rd/
 └── Linux/
 ```
 
-`3RD_PATH` points to a platform subdirectory, such as `D:/Code/Engine/sky_3rd/Win32`; `-o` points to its parent. Multiple engine checkouts can consume the same installed packages when their dependency versions, build options and toolchains are compatible. Use a separate output root for incompatible versions, and do not run concurrent third-party builds into the same root. Metadata checks compare package declarations; they do not verify toolchain compatibility or file integrity.
+`3RD_PATH` points to a platform subdirectory, such as `<thirdparty_root>/Win32`; `-o` points to its parent. Multiple engine checkouts can consume the same installed packages when their dependency versions, build options and toolchains are compatible. Use a separate output root for incompatible versions, and do not run concurrent third-party builds into the same root. Metadata checks compare package declarations; they do not verify toolchain compatibility or file integrity.
 
 Examples:
 
@@ -155,13 +163,13 @@ Examples:
 python3 python/third_party.py -p MacOS-arm -o ../sky_3rd -j 8
 
 # Build all third-party packages for Windows
-python3 python/third_party.py -p Win32 -o D:/Code/Engine/sky_3rd -j 8
+python3 python/third_party.py -p Win32 -o <thirdparty_root> -j 8
 
 # Build one package into a custom output root
 python3 python/third_party.py -p Linux -o <thirdparty_root> -t sfmt
 
 # Check a shared Windows installation against this checkout's dependency list
-python3 python/third_party.py -p Win32 -o D:/Code/Engine/sky_3rd --check --strict
+python3 python/third_party.py -p Win32 -o <thirdparty_root> --check --strict
 
 # Or fetch a pinned prebuilt Debug SDK archive (Win32 / MacOS-x86 / MacOS-arm / Linux / Android / IOS)
 python3 python/third_party_fetch.py -p Linux -o ../sky_3rd --config Debug
@@ -174,10 +182,10 @@ General configure shape:
 ```bash
 cmake -S . -B <build_dir> \
   -G <generator> \
-  -D3RD_PATH=<thirdparty_platform_dir>
+  -D3RD_PATH=<thirdparty_root>/<platform>
 ```
 
-For an external shared root, pass `-D3RD_PATH=D:/Code/Engine/sky_3rd/Win32` explicitly or put that cache variable in an ignored `CMakeUserPresets.json` preset. Existing build trees remember it. Legacy in-repository `build_3rd/thirdparty_cache_<platform>.cmake` (or `thirdparty_cache.cmake`) is still auto-loaded when `3RD_PATH` is empty.
+For an external shared root, pass `-D3RD_PATH=<thirdparty_root>/<platform>` explicitly or put that cache variable in an ignored `CMakeUserPresets.json` preset. Existing build trees remember it. Legacy in-repository `build_3rd/thirdparty_cache_<platform>.cmake` (or `thirdparty_cache.cmake`) is still auto-loaded when `3RD_PATH` is empty.
 
 Common CMake switches:
 
@@ -185,20 +193,23 @@ Common CMake switches:
 | --- | --- |
 | `-DSKY_BUILD_SANDBOX=ON` | Build the sandbox editor and its shell/module |
 | `-DSKY_BUILD_TEST=ON` | Enable test targets and `ctest` |
-| `-DSKY_BUILD_TOOL=ON` | Build `tools/` developer targets |
-| `-DSKY_BUILD_BULLET=ON/OFF` | Toggle Bullet plugin |
-| `-DSKY_BUILD_RECAST=ON/OFF` | Toggle Recast plugin |
-| `-DSKY_BUILD_TERRAIN=ON/OFF` | Toggle Terrain plugin |
-| `-DSKY_BUILD_VEGETATION=ON/OFF` | Toggle Vegetation plugin |
-| `-DSKY_BUILD_COMPRESSION=ON/OFF` | Toggle Framework built-in LZ4 support |
-| `-DSKY_BUILD_PVS=ON/OFF` | Toggle PVS plugin |
-| `-DSKY_BUILD_AUDIO=ON/OFF` | Toggle Audio plugin |
-| `-DSKY_BUILD_CONSOLE=ON/OFF` | Toggle Console plugin |
-| `-DSKY_BUILD_NETWORK=ON/OFF` | Toggle Network World integration and `SkyDedicatedServer` |
+| `-DSKY_BUILD_TOOL=ON` | Build developer tool facilities (implies `SKY_DEVELOP=ON`) |
+| `-DSKY_BUILD_JOLT=ON/OFF` | Toggle Jolt physics plugin (`plugins/jolt`) |
+| `-DSKY_BUILD_RECAST=ON/OFF` | Toggle Recast navigation plugin (`plugins/recast`) |
+| `-DSKY_BUILD_SOFTBODY=ON/OFF` | Toggle SoftBody plugin (`plugins/softbody`) |
+| `-DSKY_BUILD_TERRAIN=ON/OFF` | Toggle Terrain plugin (`plugins/terrain`) |
+| `-DSKY_BUILD_VEGETATION=ON/OFF` | Toggle Vegetation plugin (`plugins/vegetation`) |
+| `-DSKY_BUILD_PVS=ON/OFF` | Toggle PVS plugin (`plugins/pvs`) |
+| `-DSKY_BUILD_AUDIO=ON/OFF` | Toggle miniaudio device/decoder plugin (`plugins/audio`) |
+| `-DSKY_BUILD_CONSOLE=ON/OFF` | Toggle Console plugin (`plugins/console`) |
+| `-DSKY_BUILD_NETWORK=ON/OFF` | Toggle Network World integration and `SkyDedicatedServer` (`cmake/options.cmake`) |
 | `-DSKY_BUILD_NETWORK_PLUGIN=ON/OFF` | Toggle consolidated `plugins/network` transport plugin |
-| `-DSKY_BUILD_NETWORK_STREAM=ON/OFF` | Toggle optional Asio TCP/mTLS + WebSocket transport and HTTP control plane |
-| `-DSKY_BUILD_PYTHON=ON/OFF` | Toggle Python plugin |
-| `-DSKY_BUILD_FREETYPE=ON/OFF` | Toggle the FreeType UI font provider |
+| `-DSKY_BUILD_NETWORK_STREAM=ON/OFF` | Toggle optional Asio TCP/mTLS + WebSocket transport and HTTP control plane (`cmake/options.cmake`) |
+| `-DSKY_BUILD_PYTHON=ON/OFF` | Toggle Python scripting plugin (`plugins/python`, default `OFF`) |
+| `-DSKY_BUILD_USD=ON/OFF` | Toggle OpenUSD export-only plugin (`plugins/usd`, default `OFF`, requires Editor + Develop) |
+| `-DSKY_BUILD_MCP=ON/OFF` | Toggle MCP local IPC server & editor plugin (`plugins/mcp`, default `OFF`, requires Develop) |
+| `-DSKY_BUILD_COMPRESSION=ON/OFF` | Toggle Framework built-in LZ4 support (`cmake/options.cmake`) |
+| `-DSKY_BUILD_FREETYPE=ON/OFF` | Toggle the FreeType UI font provider (`cmake/options.cmake`) |
 | `-DSKY_USE_TRACY=ON` | Enable Tracy profiling hooks |
 | `-DSKY_MATH_SIMD=ON` | Enable SIMD math optimizations |
 
@@ -216,7 +227,7 @@ cmake -S . -B build-macos-arm \
 :: Windows
 cmake -S . -B build-win32 ^
   -G "Visual Studio 17 2022" ^
-  -D3RD_PATH=D:/Code/Engine/sky_3rd/Win32 ^
+  -D3RD_PATH=<thirdparty_root>/Win32 ^
   -DSKY_BUILD_SANDBOX=ON
 ```
 
@@ -263,12 +274,13 @@ ctest --test-dir <build_dir> -C Release --output-on-failure
 
 Compile-time plugin selection is driven by `plugins/plugins.json`. Each entry defines the plugin directory, the controlling CMake variable, and whether the plugin requires editor mode.
 
-Animation is an engine subsystem under `engine/animation`. `SKY_BUILD_ANIMATION` defaults to `ON` and selects its assets/World integration, with Builder gated by `SKY_DEVELOP` and Editor also gated by `SKY_BUILD_SANDBOX`. The `Animation` algorithm library under `core` includes pure Graph definition/evaluation and remains available when integration is disabled. Asset serialization/registration stays in the separate `assets` layer. This engine option does not require a plugin manifest entry.
+Engine subsystems (`engine/animation`, `engine/particle`, `engine/weather`, `engine/network`) are controlled in `cmake/options.cmake` (`SKY_BUILD_ANIMATION=ON`, `SKY_BUILD_PARTICLE=ON`, `SKY_BUILD_WEATHER=ON`, `SKY_BUILD_NETWORK=ON`, `SKY_BUILD_NETWORK_STREAM=OFF`), with pure CPU core libraries remaining available even when World/editor integration is disabled. They do not require plugin manifest entries.
 
-Current repository defaults (see `plugins/plugins.json`):
+Current plugin defaults (all 12 entries in `plugins/plugins.json`):
 
-- `SKY_BUILD_BULLET=ON`
+- `SKY_BUILD_JOLT=ON`
 - `SKY_BUILD_RECAST=ON`
+- `SKY_BUILD_SOFTBODY=ON`
 - `SKY_BUILD_TERRAIN=ON`
 - `SKY_BUILD_VEGETATION=ON`
 - `SKY_BUILD_PVS=ON`
@@ -276,6 +288,8 @@ Current repository defaults (see `plugins/plugins.json`):
 - `SKY_BUILD_CONSOLE=ON`
 - `SKY_BUILD_NETWORK_PLUGIN=ON`
 - `SKY_BUILD_PYTHON=OFF`
+- `SKY_BUILD_USD=OFF` (`requires_editor: true`, export-only)
+- `SKY_BUILD_MCP=OFF` (requires `SKY_DEVELOP=ON`)
 
 This compile-time selection is separate from runtime module loading.
 
@@ -295,15 +309,18 @@ The top-level build commonly produces the following targets:
 | `SandboxEditor` | Sandbox editor executable (engine-drawn UI, non-Qt) |
 | `SandboxModule` | Editor shell/module loaded at runtime by `SandboxEditor`; rebuild it when changing editor UI code |
 | `Aurora.Render` | Aurora render module |
-| `Aurora.DX12` / `Aurora.Vulkan` | Aurora RHI backends |
-| `Aurora.ShaderCompiler` | Aurora shader compiler |
-| `AssetTool` | Command-line asset cooking / packaging tool |
+| `Aurora.Vulkan` / `Aurora.DX12` / `Aurora.Metal` | Aurora RHI backends (selected by platform/runtime) |
+| `Aurora.ShaderCompiler` | Aurora Slang shader compiler module |
+| `Aurora.Cook` | Aurora offline asset cook module |
+| `AssetTool` | Stateless command-line asset cooking, scene export, and product audit tool (`tools/asset_tool`) |
+| `SkyMcpBridge` | Native C++ MCP `stdio` bridge (`tools/sky_mcp`, built when `SKY_BUILD_MCP=ON`) |
+| `SkyDedicatedServer` | Dedicated multiplayer server executable (`tools/dedicated_server`) |
 
-The runtime host is project-owned (generated under `<Project>/native`); the engine no longer ships a runtime launcher executable. Some extra tools exist in the repository but are not all wired into the default top-level build path yet, so prefer the targets above unless you are extending the build graph yourself.
+The runtime host is project-owned (generated under `<Project>/native`); the engine no longer ships a runtime launcher executable.
 
 ## Running
 
-### Running
+### Game Runtime
 
 The engine no longer ships its own runtime launcher; the runtime host is **project-owned**. Create a project and
 build its launcher (see `docs/features/game-project-build.md`):
@@ -326,17 +343,13 @@ When built with `SKY_BUILD_SANDBOX=ON`:
 
 ## Assets And Shaders
 
-The repository ships engine-side assets under `assets/`, including:
+- **Aurora Slang shaders**: live under `engine/aurora/assets/shaders/` (built-in materials `aurora/materials/{Unlit,Lit,LitPbr,Transparent,Water,BuildingFacade,Shadow,Motion}.slang`, pipeline passes, and exported `.slangh` headers managed by `engine/aurora/resources.json` and staged by `ShaderResources.Stage`).
+- **Engine-side assets (`assets/`)**: material definitions (`assets/materials`), textures (`assets/textures`), fonts (`assets/fonts`), shapes (`assets/shapes`), and splash resources (`assets/splash`).
 
-- HLSL shaders in `assets/shaders`
-- material definitions in `assets/materials`
-- render techniques in `assets/techniques`
-- textures, fonts, and splash resources
-
-Shader compilation is provided by the Aurora Slang-based shader compiler (`Aurora.ShaderCompiler.Static` and the `Aurora.ShaderCompiler` module). The old README command that referenced `assets/shaders/compileshaders.py` is no longer a valid documented workflow in this repository.
+Shader compilation is provided by the Aurora Slang-based shader compiler (`Aurora.ShaderCompiler.Static` and the `Aurora.ShaderCompiler` module) with a two-track cache (`ShaderLocalCache` dev DDC vs shipping `PRODUCTS`; see `docs/features/shader-system.md`).
 
 ## Notes
 
 - The editor is the sandbox editor (`-DSKY_BUILD_SANDBOX=ON`)
 - The runtime launcher is project-owned (generated under `<Project>/native` + `<Project>/build/<platform>`); the engine ships launcher **templates** under `engine/templates/launcher/`
-- The top-level `tools/` directory contains additional experiments and tooling targets, but the default build currently focuses on engine, plugins, and aurora render tooling
+- Desktop builds also configure `tools/` (`AssetTool`, `SkyDedicatedServer`, and `SkyMcpBridge` when `SKY_BUILD_MCP=ON`)
