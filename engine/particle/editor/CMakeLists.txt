@@ -69,6 +69,7 @@ if (SKY_BUILD_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/../../aurora/rhi/test
         LIBS
             Particle.Editor.Static
+            Content.Assets.Static
             3rdParty::googletest
     )
 

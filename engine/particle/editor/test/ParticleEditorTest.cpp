@@ -1,9 +1,12 @@
+#include <editor/core/EditorCore.h>
 #include <editor/ui/AssetViewProvider.h>
+#include <editor/widgets/ReflectedFormView.h>
 #include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
 #include <particle/ParticleOps.h>
 #include <particle/ParticleState.h>
 #include <particle/editor/ParticleEditor.h>
+#include <ui/UIPaintContext.h>
 
 #include <string_view>
 
@@ -148,4 +151,80 @@ TEST(ParticleEditorDocument, NoOpPreservesHistoryAndRevision)
     EXPECT_EQ(document.Revision(), revision);
     EXPECT_FALSE(document.Commands().CanUndo());
     EXPECT_FALSE(document.IsDirty());
+}
+
+TEST(ParticleEditorCurves, OpsExposeCurveWidgetColorHintCurveAssetAndUndoablePopupEdits)
+{
+    Storage          storage;
+    ParticleDocument document(Uuid::Create(), storage.Bind());
+    ASSERT_TRUE(document.Load()) << document.LastError();
+
+    auto next = document.Effect();
+    next.emitters.front().solverUpdate.push_back(
+        ParticleStageOpNode{Name("size_life"), true,
+                            SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 0.5f}, {1.f, 1.5f}})}});
+    next.emitters.front().solverUpdate.push_back(
+        ParticleStageOpNode{Name("color_life"), true,
+                            ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
+                                            MakeColorCurve({{0.f, {1.f, 0.f, 0.f, 1.f}}, {1.f, {0.f, 0.f, 1.f, 0.f}}})}});
+    ASSERT_TRUE(document.Apply("Add curve ops", std::move(next)));
+    document.Commands().Clear();
+
+    auto &sizeOp  = std::get<SizeOverLifeOp>(document.Effect().emitters.front().solverUpdate[1].payload);
+    auto &colorOp = std::get<ColorOverLifeOp>(document.Effect().emitters.front().solverUpdate[2].payload);
+
+    const sky::editor::ReflectedFormContext ctx{document.Commands(), sky::editor::EditorCore::GetPropertyEditors(),
+                                                sky::editor::EditorCore::GetPropertyChanges(), sky::editor::GetDefaultUiTheme()};
+    sky::editor::ReflectedFormView form(nullptr, "Op", ctx);
+    form.Arrange({0.f, 0.f, 640.f, 480.f});
+
+    // Verify ColorOverLifeOp resolves Curve kind with color hint + Curve Asset picker.
+    form.Bind({&colorOp, sky::GetTypeNode(TypeInfo<ColorOverLifeOp>::RegisteredId())});
+    ASSERT_EQ(form.Form().GetSections().size(), 1u);
+    const sky::editor::PropertyField *gradField  = nullptr;
+    const sky::editor::PropertyField *assetField = nullptr;
+    for (const auto &f : form.Form().GetSections().front().fields) {
+        if (f.path == "gradient")
+            gradField = &f;
+        if (f.path == "curveAsset")
+            assetField = &f;
+    }
+    ASSERT_NE(gradField, nullptr);
+    EXPECT_EQ(gradField->kind, sky::editor::PropertyEditorKind::Curve);
+    EXPECT_EQ(gradField->control.editorHint, "color");
+    ASSERT_NE(assetField, nullptr);
+    EXPECT_EQ(assetField->kind, sky::editor::PropertyEditorKind::Asset);
+    EXPECT_EQ(assetField->control.assetType, "Curve");
+
+    // Verify SizeOverLifeOp curve edits through ParticleDocument::MakeEdit with full Undo/Redo.
+    ParticleSystemDesc snapshot = document.Effect();
+    auto              &editSize = std::get<SizeOverLifeOp>(snapshot.emitters.front().solverUpdate[1].payload);
+    form.Form().SetEditCommandFactory([&](const sky::editor::PropertyDescriptor &field, Any value) {
+        if (!field.SetValue(value))
+            return sky::editor::UndoCommandPtr{};
+        return document.MakeEdit("Edit Particle curve", snapshot);
+    });
+    form.Bind({&editSize, sky::GetTypeNode(TypeInfo<SizeOverLifeOp>::RegisteredId())});
+    sky::editor::PropertyField *curveField = nullptr;
+    for (auto &f : form.Form().GetSections().front().fields) {
+        if (f.path == "curve")
+            curveField = &f;
+    }
+    ASSERT_NE(curveField, nullptr);
+    EXPECT_EQ(curveField->kind, sky::editor::PropertyEditorKind::Curve);
+
+    curve::Curve cubic = MakeScalarCurve({{0.f, 0.2f}, {1.f, 2.f}}, curve::CurveInterpolation::CUBIC);
+    cubic.keys[0].tangentOut.x = 2.f;
+    auto cmd = form.Form().MakeEditCommand(*curveField, Any(cubic));
+    ASSERT_NE(cmd, nullptr);
+    ASSERT_TRUE(document.Commands().Execute(std::move(cmd)));
+    EXPECT_EQ(std::get<SizeOverLifeOp>(document.Effect().emitters.front().solverUpdate[1].payload).curve.interpolation,
+              curve::CurveInterpolation::CUBIC);
+
+    ASSERT_TRUE(document.Commands().Undo());
+    EXPECT_EQ(std::get<SizeOverLifeOp>(document.Effect().emitters.front().solverUpdate[1].payload).curve.interpolation,
+              curve::CurveInterpolation::LINEAR);
+    ASSERT_TRUE(document.Commands().Redo());
+    EXPECT_EQ(std::get<SizeOverLifeOp>(document.Effect().emitters.front().solverUpdate[1].payload).curve.interpolation,
+              curve::CurveInterpolation::CUBIC);
 }

@@ -135,9 +135,11 @@ if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)
             ${CMAKE_SOURCE_DIR}
         LIBS
             EditorWidgets
+            Content.Assets.Static
             3rdParty::googletest
     )
     target_compile_definitions(EditorWidgetsTest PRIVATE
+        SKY_TEST_CURVE_ASSETS=1
         "EDITOR_WIDGETS_PROBE_A_PATH=\"$<TARGET_FILE:EditorWidgetsProbeA>\""
         "EDITOR_WIDGETS_PROBE_B_PATH=\"$<TARGET_FILE:EditorWidgetsProbeB>\""
     )

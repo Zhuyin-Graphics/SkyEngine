@@ -33,13 +33,13 @@ namespace sky::particle {
             pushOp(e.solverUpdate, "turbulence", CurlNoiseForceOp{1.8f, MakeFloatConst(0.5f), {0.f, 0.8f, 0.f}, 1u, ParticleSimSpace::LOCAL});
             pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.4f), 0.1f, 6.f});
             pushOp(e.solverUpdate, "size_life",
-                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.6f}, {0.3f, 1.15f}, {1.f, 0.15f}}}});
+                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 0.6f}, {0.3f, 1.15f}, {1.f, 0.15f}})});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL,
-                                   {{{0.f, {1.f, 0.95f, 0.75f, 0.f}},
-                                     {0.15f, {1.f, 0.65f, 0.2f, 0.95f}},
-                                     {0.7f, {0.9f, 0.22f, 0.04f, 0.6f}},
-                                     {1.f, {0.3f, 0.05f, 0.01f, 0.f}}}}});
+                                   MakeColorCurve({{0.f, {1.f, 0.95f, 0.75f, 0.f}},
+                                                   {0.15f, {1.f, 0.65f, 0.2f, 0.95f}},
+                                                   {0.7f, {0.9f, 0.22f, 0.04f, 0.6f}},
+                                                   {1.f, {0.3f, 0.05f, 0.01f, 0.f}}})});
             SpriteRendererConfig r;
             r.blend = ParticleBlendMode::ADDITIVE;
             e.renderers.push_back(ParticleRendererNode{Name("sprite"), true, r});
@@ -62,12 +62,12 @@ namespace sky::particle {
             pushOp(e.solverUpdate, "curl", CurlNoiseForceOp{0.9f, MakeFloatConst(0.45f), {0.f, 0.35f, 0.f}, 1u, ParticleSimSpace::WORLD});
             pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.6f), 0.2f, 4.f});
             pushOp(e.solverUpdate, "size_life",
-                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.6f}, {0.5f, 1.6f}, {1.f, 2.5f}}}});
+                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 0.6f}, {0.5f, 1.6f}, {1.f, 2.5f}})});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
-                                   {{{0.f, {0.35f, 0.35f, 0.38f, 0.f}},
-                                     {0.2f, {0.35f, 0.35f, 0.38f, 0.45f}},
-                                     {1.f, {0.2f, 0.2f, 0.22f, 0.f}}}}});
+                                   MakeColorCurve({{0.f, {0.35f, 0.35f, 0.38f, 0.f}},
+                                                   {0.2f, {0.35f, 0.35f, 0.38f, 0.45f}},
+                                                   {1.f, {0.2f, 0.2f, 0.22f, 0.f}}})});
             SpriteRendererConfig r;
             r.blend = ParticleBlendMode::ALPHA;
             e.renderers.push_back(ParticleRendererNode{Name("sprite"), true, r});
@@ -86,10 +86,11 @@ namespace sky::particle {
             pushOp(e.particleSpawn, "radial_vel", InitVelocityRadialOp{MakeFloatRange(3.f, 7.f), {0.f, 0.f, 0.f}});
             pushOp(e.solverUpdate, "gravity", GravityForceOp{MakeVec3Const({0.f, -9.81f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD});
             pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(1.8f), 0.f, 20.f});
-            pushOp(e.solverUpdate, "size_life", SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 1.f}, {1.f, 0.1f}}}});
+            pushOp(e.solverUpdate, "size_life",
+                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 1.f}, {1.f, 0.1f}})});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
-                                   {{{0.f, {1.f, 0.9f, 0.5f, 1.f}}, {0.6f, {1.f, 0.35f, 0.05f, 0.8f}}, {1.f, {0.4f, 0.05f, 0.f, 0.f}}}}});
+                                   MakeColorCurve({{0.f, {1.f, 0.9f, 0.5f, 1.f}}, {0.6f, {1.f, 0.35f, 0.05f, 0.8f}}, {1.f, {0.4f, 0.05f, 0.f, 0.f}}})});
             SpriteRendererConfig r;
             r.alignment       = ParticleSpriteAlignment::VELOCITY_STRETCHED;
             r.blend           = ParticleBlendMode::ADDITIVE;
@@ -132,7 +133,7 @@ namespace sky::particle {
             pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.45f), 0.f, 10.f});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
-                                   {{{0.f, {0.3f, 0.8f, 1.f, 0.f}}, {0.2f, {0.4f, 0.9f, 1.f, 1.f}}, {1.f, {0.1f, 0.3f, 0.9f, 0.f}}}}});
+                                   MakeColorCurve({{0.f, {0.3f, 0.8f, 1.f, 0.f}}, {0.2f, {0.4f, 0.9f, 1.f, 1.f}}, {1.f, {0.1f, 0.3f, 0.9f, 0.f}}})});
             SpriteRendererConfig r;
             r.blend = ParticleBlendMode::ADDITIVE;
             e.renderers.push_back(ParticleRendererNode{Name("sprite"), true, r});
@@ -153,12 +154,12 @@ namespace sky::particle {
             pushOp(e.solverUpdate, "gravity", GravityForceOp{MakeVec3Const({0.f, -2.5f, 0.f}), MakeFloatConst(1.f), ParticleSimSpace::WORLD});
             pushOp(e.solverUpdate, "solve_motion", SolveForcesOp{MakeFloatConst(0.15f), 0.f, 15.f});
             pushOp(e.solverUpdate, "size_life",
-                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, {{{0.f, 0.8f}, {0.4f, 1.1f}, {1.f, 0.15f}}}});
+                   SizeOverLifeOp{ParticleModifierMode::MULTIPLY_INITIAL, MakeScalarCurve({{0.f, 0.8f}, {0.4f, 1.1f}, {1.f, 0.15f}})});
             pushOp(e.solverUpdate, "color_life",
                    ColorOverLifeOp{ParticleModifierMode::OVERRIDE,
-                                   {{{0.f, {1.f, 0.85f, 0.45f, 1.f}},
-                                     {0.5f, {1.f, 0.4f, 0.08f, 0.9f}},
-                                     {1.f, {0.4f, 0.05f, 0.f, 0.f}}}}});
+                                   MakeColorCurve({{0.f, {1.f, 0.85f, 0.45f, 1.f}},
+                                                   {0.5f, {1.f, 0.4f, 0.08f, 0.9f}},
+                                                   {1.f, {0.4f, 0.05f, 0.f, 0.f}}})});
             SpriteRendererConfig r;
             r.alignment       = ParticleSpriteAlignment::VELOCITY_STRETCHED;
             r.blend           = ParticleBlendMode::ADDITIVE;

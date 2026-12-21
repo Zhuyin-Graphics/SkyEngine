@@ -15,7 +15,7 @@ namespace sky::editor {
 
     // Toolkit-independent editor control kind, resolved from reflection metadata
     // (and optional attributes) so a view can pick a control without knowing C++.
-    enum class PropertyEditorKind : uint8_t { Unknown = 0, Bool, Integer, Float, String, Enum, Asset, Color, Vector, Rotation, Struct, Sequence };
+    enum class PropertyEditorKind : uint8_t { Unknown = 0, Bool, Integer, Float, String, Enum, Asset, Color, Vector, Rotation, Struct, Sequence, Curve, END };
 
     // Resolved control description for one reflected member.
     struct EditorControl {

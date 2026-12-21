@@ -133,7 +133,7 @@ namespace sky::editor {
         }
 
         int32_t kind = 0;
-        if (ReadInt(member, CommonPropertyKey::EDITOR_KIND, kind)) {
+        if (ReadInt(member, CommonPropertyKey::EDITOR_KIND, kind) && kind >= 0 && kind < static_cast<int32_t>(PropertyEditorKind::END)) {
             attrs.hasKindOverride = true;
             attrs.kindOverride    = static_cast<PropertyEditorKind>(kind);
         }

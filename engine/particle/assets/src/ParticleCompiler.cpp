@@ -56,7 +56,7 @@ namespace sky::particle {
                 return row;
             }
 
-            std::pair<uint32_t, uint32_t> BakeScalarCurve(const FloatCurve &curve)
+            std::pair<uint32_t, uint32_t> BakeScalarCurve(const curve::Curve &curve)
             {
                 if (scalarChannel >= 4u) {
                     scalarRow     = AllocateRow();
@@ -66,18 +66,18 @@ namespace sky::particle {
                 const uint32_t ch  = scalarChannel++;
                 const float    inv = atlas.width > 1u ? 1.f / static_cast<float>(atlas.width - 1u) : 0.f;
                 for (uint32_t i = 0; i < atlas.width; ++i) {
-                    const float t                                            = static_cast<float>(i) * inv;
-                    atlas.texels[static_cast<size_t>(row) * atlas.width + i].v[ch] = curve.Evaluate(t);
+                    const float t                                                   = static_cast<float>(i) * inv;
+                    atlas.texels[static_cast<size_t>(row) * atlas.width + i].v[ch] = EvaluateScalarCurve(curve, t);
                 }
                 return {row, ch};
             }
 
-            uint32_t BakeColorGradient(const ColorGradient &gradient)
+            uint32_t BakeColorCurve(const curve::Curve &gradient)
             {
                 const uint32_t row = AllocateRow();
                 const float    inv = atlas.width > 1u ? 1.f / static_cast<float>(atlas.width - 1u) : 0.f;
                 for (uint32_t i = 0; i < atlas.width; ++i) {
-                    const Color c                                      = gradient.Evaluate(static_cast<float>(i) * inv);
+                    const Color c                                            = EvaluateColorCurve(gradient, static_cast<float>(i) * inv);
                     atlas.texels[static_cast<size_t>(row) * atlas.width + i] = Vector4{c.r, c.g, c.b, c.a};
                 }
                 return row;
@@ -99,6 +99,108 @@ namespace sky::particle {
         }
 
     } // namespace
+
+    bool ResolveParticleCurveAssets(ParticleSystemDesc               &desc,
+                                    const ParticleCurveAssetResolver &resolver,
+                                    std::vector<Uuid>                &outDependencies,
+                                    std::string                      &error)
+    {
+        error.clear();
+        const auto recordDep = [&](const Uuid &id) {
+            if (id && std::find(outDependencies.begin(), outDependencies.end(), id) == outDependencies.end())
+                outDependencies.push_back(id);
+        };
+        const auto resolveInto = [&](curve::Curve &target, const Uuid &assetId, uint32_t expectedChannels) -> bool {
+            if (!assetId)
+                return true;
+            if (!resolver) {
+                error = "Curve asset resolver unavailable for " + assetId.ToString();
+                return false;
+            }
+            curve::Curve loaded;
+            if (!resolver(assetId, loaded, error)) {
+                if (error.empty())
+                    error = "Failed to resolve curve asset " + assetId.ToString();
+                return false;
+            }
+            if (!ValidateParticleCurve(loaded, expectedChannels, false, error))
+                return false;
+            target = std::move(loaded);
+            recordDep(assetId);
+            return true;
+        };
+        const auto resolveFloat = [&](FloatParam &p) -> bool {
+            return p.mode != ParticleParamMode::CURVE || resolveInto(p.curve, p.curveAsset, 1u);
+        };
+        const auto resolveVec3 = [&](Vec3Param &p) -> bool {
+            return p.mode != ParticleParamMode::CURVE || resolveInto(p.curve, p.curveAsset, 3u);
+        };
+        const auto resolveColor = [&](ColorParam &p) -> bool {
+            return p.mode != ParticleColorParamMode::GRADIENT || resolveInto(p.gradient, p.curveAsset, 4u);
+        };
+
+        auto visitOps = [&](std::vector<ParticleStageOpNode> &ops) -> bool {
+            for (auto &node : ops) {
+                if (!node.enabled)
+                    continue;
+                bool ok = true;
+                std::visit(
+                    [&](auto &cfg) {
+                        using T = std::decay_t<decltype(cfg)>;
+                        if constexpr (std::is_same_v<T, SpawnRateOp>) {
+                            ok = resolveFloat(cfg.rate);
+                        } else if constexpr (std::is_same_v<T, SpawnPerUnitOp>) {
+                            ok = resolveFloat(cfg.ratePerMeter);
+                        } else if constexpr (std::is_same_v<T, EmitterRateScaleOp>) {
+                            ok = resolveFloat(cfg.rateScale);
+                        } else if constexpr (std::is_same_v<T, InitAttributesOp>) {
+                            ok = resolveFloat(cfg.lifetime) && resolveFloat(cfg.mass) && resolveFloat(cfg.size) && resolveColor(cfg.color) &&
+                                 resolveFloat(cfg.rotation) && resolveFloat(cfg.angularVelocity) && resolveFloat(cfg.initialSubUv);
+                        } else if constexpr (std::is_same_v<T, SpawnShapeRingOp>) {
+                            ok = resolveFloat(cfg.radiusScale);
+                        } else if constexpr (std::is_same_v<T, InitVelocityLinearOp>) {
+                            ok = resolveVec3(cfg.velocity);
+                        } else if constexpr (std::is_same_v<T, InitVelocityRadialOp> || std::is_same_v<T, InitVelocityConeOp>) {
+                            ok = resolveFloat(cfg.speed);
+                        } else if constexpr (std::is_same_v<T, InitVelocityTangentialOp>) {
+                            ok = resolveFloat(cfg.tangentialSpeed) && resolveFloat(cfg.radialSpeed) && resolveFloat(cfg.axialSpeed);
+                        } else if constexpr (std::is_same_v<T, GravityForceOp> || std::is_same_v<T, AccelerationForceOp>) {
+                            ok = resolveVec3(cfg.acceleration) && resolveFloat(cfg.strength);
+                        } else if constexpr (std::is_same_v<T, WindForceOp>) {
+                            ok = resolveVec3(cfg.velocity) && resolveFloat(cfg.strength);
+                        } else if constexpr (std::is_same_v<T, PointAttractorForceOp>) {
+                            ok = resolveFloat(cfg.strength);
+                        } else if constexpr (std::is_same_v<T, VortexForceOp>) {
+                            ok = resolveFloat(cfg.tangentialStrength) && resolveFloat(cfg.radialPull);
+                        } else if constexpr (std::is_same_v<T, CurlNoiseForceOp>) {
+                            ok = resolveFloat(cfg.amplitude);
+                        } else if constexpr (std::is_same_v<T, RadialSpringForceOp>) {
+                            ok = resolveFloat(cfg.targetRadius) && resolveFloat(cfg.stiffness);
+                        } else if constexpr (std::is_same_v<T, SolveForcesOp>) {
+                            ok = resolveFloat(cfg.linearDrag);
+                        } else if constexpr (std::is_same_v<T, SizeOverLifeOp> || std::is_same_v<T, RotationOverLifeOp> ||
+                                             std::is_same_v<T, VelocityScaleOverLifeOp>) {
+                            ok = resolveInto(cfg.curve, cfg.curveAsset, 1u);
+                        } else if constexpr (std::is_same_v<T, ColorOverLifeOp> || std::is_same_v<T, ColorBySpeedOp>) {
+                            ok = resolveInto(cfg.gradient, cfg.curveAsset, 4u);
+                        } else if constexpr (std::is_same_v<T, SubUvAnimationOp>) {
+                            if (cfg.mode == ParticleSubUvMode::CURVE)
+                                ok = resolveInto(cfg.frameCurve, cfg.curveAsset, 1u);
+                        }
+                    },
+                    node.payload);
+                if (!ok)
+                    return false;
+            }
+            return true;
+        };
+
+        for (auto &em : desc.emitters) {
+            if (!visitOps(em.emitterUpdate) || !visitOps(em.particleSpawn) || !visitOps(em.solverUpdate))
+                return false;
+        }
+        return true;
+    }
 
     ParticleCompileResult CompileParticleSystem(const ParticleSystemDesc &desc)
     {
@@ -227,7 +329,7 @@ namespace sky::particle {
                         return;
                     }
                     const auto [row, lutCh] = baker.BakeScalarCurve(p.curve);
-                    const float defVal      = p.curve.Evaluate(0.f);
+                    const float defVal      = EvaluateScalarCurve(p.curve, 0.f);
                     outMin = outMax = defVal;
                     dynMask |= dynBit;
                     program.dynamicBindings.push_back(
@@ -342,6 +444,10 @@ namespace sky::particle {
                                 }
                                 program.control.spawnRateConstant += cfg.rate.constant;
                             } else if (cfg.rate.mode == ParticleParamMode::CURVE) {
+                                if (cfg.rate.curve.keys.empty()) {
+                                    addDiag(emIdx, ParticleStage::EMITTER_UPDATE, opIdx, "SpawnRateOp CURVE mode requires resolved curve keys");
+                                    return;
+                                }
                                 const auto [row, ch]               = baker.BakeScalarCurve(cfg.rate.curve);
                                 program.control.spawnRateLutRow     = row;
                                 program.control.spawnRateLutChannel = ch;
@@ -483,7 +589,11 @@ namespace sky::particle {
                                 p.colorMin = {cfg.color.min.r, cfg.color.min.g, cfg.color.min.b, cfg.color.min.a};
                                 p.colorMax = {cfg.color.max.r, cfg.color.max.g, cfg.color.max.b, cfg.color.max.a};
                             } else if (cfg.color.mode == ParticleColorParamMode::GRADIENT) {
-                                const uint32_t row         = baker.BakeColorGradient(cfg.color.gradient);
+                                if (cfg.color.gradient.keys.empty()) {
+                                    addDiag(emIdx, ParticleStage::PARTICLE_SPAWN, opIdx, "InitAttributesOp GRADIENT mode requires resolved curve keys");
+                                    return;
+                                }
+                                const uint32_t row         = baker.BakeColorCurve(cfg.color.gradient);
                                 p.sizeScale2DAndColorLut.z = static_cast<float>(row);
                             } else if (cfg.color.mode == ParticleColorParamMode::USER_PARAM) {
                                 const uint32_t idx = FindUserParamIndex(desc.userParameters, cfg.color.userParam, ParticleUserParamType::COLOR);
@@ -865,7 +975,7 @@ namespace sky::particle {
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, SizeOverLifeOp> || std::is_same_v<T, RotationOverLifeOp>) {
                             std::string err;
-                            if (!IsValidParticleEnum(cfg.mode) || !ValidateFloatCurve(cfg.curve, err) || cfg.curve.keys.empty()) {
+                            if (!IsValidParticleEnum(cfg.mode) || !ValidateParticleCurve(cfg.curve, 1u, false, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "OverLife curve op invalid" : err);
                                 return;
                             }
@@ -880,7 +990,7 @@ namespace sky::particle {
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, VelocityScaleOverLifeOp>) {
                             std::string err;
-                            if (!ValidateFloatCurve(cfg.curve, err) || cfg.curve.keys.empty()) {
+                            if (!ValidateParticleCurve(cfg.curve, 1u, false, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "VelocityScaleOverLifeOp curve empty" : err);
                                 return;
                             }
@@ -890,11 +1000,11 @@ namespace sky::particle {
                             program.opStream.push_back(gpuOp);
                         } else if constexpr (std::is_same_v<T, ColorOverLifeOp>) {
                             std::string err;
-                            if (!IsValidParticleEnum(cfg.mode) || !ValidateColorGradient(cfg.gradient, err) || cfg.gradient.keys.empty()) {
+                            if (!IsValidParticleEnum(cfg.mode) || !ValidateParticleCurve(cfg.gradient, 4u, false, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "ColorOverLifeOp gradient invalid" : err);
                                 return;
                             }
-                            const uint32_t       row = baker.BakeColorGradient(cfg.gradient);
+                            const uint32_t       row = baker.BakeColorCurve(cfg.gradient);
                             GpuLutModifierParams p{row, 0xfu, static_cast<uint32_t>(cfg.mode), 1.f};
                             if (cfg.mode == ParticleModifierMode::MULTIPLY_INITIAL || cfg.mode == ParticleModifierMode::OVERRIDE)
                                 solverResetsColor = true;
@@ -904,11 +1014,11 @@ namespace sky::particle {
                         } else if constexpr (std::is_same_v<T, ColorBySpeedOp>) {
                             std::string err;
                             if (!IsValidParticleEnum(cfg.mode) || !IsFinite(cfg.minSpeed) || !IsFinite(cfg.maxSpeed) || cfg.minSpeed < 0.f ||
-                                cfg.maxSpeed <= cfg.minSpeed || !ValidateColorGradient(cfg.gradient, err) || cfg.gradient.keys.empty()) {
+                                cfg.maxSpeed <= cfg.minSpeed || !ValidateParticleCurve(cfg.gradient, 4u, false, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "ColorBySpeedOp invalid" : err);
                                 return;
                             }
-                            const uint32_t        row = baker.BakeColorGradient(cfg.gradient);
+                            const uint32_t        row = baker.BakeColorCurve(cfg.gradient);
                             GpuColorBySpeedParams p{row, static_cast<uint32_t>(cfg.mode), cfg.minSpeed, 1.f / (cfg.maxSpeed - cfg.minSpeed)};
                             if (cfg.mode == ParticleModifierMode::MULTIPLY_INITIAL || cfg.mode == ParticleModifierMode::OVERRIDE)
                                 solverResetsColor = true;
@@ -919,12 +1029,8 @@ namespace sky::particle {
                             std::string err;
                             if (!IsValidParticleEnum(cfg.mode) || cfg.columns < 1u || cfg.columns > MAX_PARTICLE_SUB_UV_DIMENSION || cfg.rows < 1u ||
                                 cfg.rows > MAX_PARTICLE_SUB_UV_DIMENSION || !IsFinite(cfg.fps) || cfg.fps < 0.f ||
-                                !ValidateFloatCurve(cfg.frameCurve, err)) {
+                                !ValidateParticleCurve(cfg.frameCurve, 1u, cfg.mode != ParticleSubUvMode::CURVE, err)) {
                                 addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, err.empty() ? "SubUvAnimationOp invalid" : err);
-                                return;
-                            }
-                            if (cfg.mode == ParticleSubUvMode::CURVE && cfg.frameCurve.keys.empty()) {
-                                addDiag(emIdx, ParticleStage::SOLVER_UPDATE, opIdx, "SubUvAnimationOp CURVE mode requires keys");
                                 return;
                             }
                             GpuSubUvParams p{{static_cast<float>(cfg.columns), static_cast<float>(cfg.rows), cfg.fps,

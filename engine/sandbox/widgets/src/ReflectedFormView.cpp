@@ -7,6 +7,7 @@
 #include <editor/ui/UiDraw.h>
 #include <editor/widgets/AssetReflectedWidget.h>
 #include <editor/widgets/ColorReflectedWidget.h>
+#include <editor/widgets/CurveReflectedWidget.h>
 #include <editor/widgets/EnumReflectedWidget.h>
 #include <editor/widgets/GenericReflectedWidget.h>
 #include <editor/widgets/RotationReflectedWidget.h>
@@ -87,6 +88,7 @@ namespace sky::editor {
         SetFocusable(true);
         EditorCore::RegisterDefaultPropertyEditors(*registry);
         widgets.Register(PropertyEditorKind::Color, std::make_shared<ColorReflectedWidget>());
+        widgets.Register(PropertyEditorKind::Curve, std::make_shared<CurveReflectedWidget>());
         widgets.Register(PropertyEditorKind::Rotation, std::make_shared<RotationReflectedWidget>());
         widgets.Register(PropertyEditorKind::Asset, std::make_shared<AssetReflectedWidget>());
         widgets.Register(PropertyEditorKind::Enum, std::make_shared<EnumReflectedWidget>());
@@ -602,13 +604,19 @@ namespace sky::editor {
             }
         }
 
-        if (event.keyCode == kKeyEscape) {
-            if (auto popup = ActivePopup(); popup != nullptr) {
+        if (auto popup = ActivePopup(); popup != nullptr) {
+            if (event.keyCode == kKeyEscape) {
                 popup->OnEscape(*this);
                 if (!popup->IsInteracting() && activeWidget == popup) {
                     activeWidget.reset();
                 }
                 MarkPaintDirty();
+                return sky::ui::UIEventResult::HANDLED;
+            }
+            if (popup->OnPopupKey(*this, event)) {
+                if (!popup->IsInteracting() && activeWidget == popup) {
+                    activeWidget.reset();
+                }
                 return sky::ui::UIEventResult::HANDLED;
             }
         }
@@ -617,7 +625,13 @@ namespace sky::editor {
 
     sky::ui::UIEventResult ReflectedFormView::OnTextInput(const sky::ui::UITextInputEvent &event)
     {
-        if (editField == nullptr || event.text.empty()) {
+        if (editField == nullptr) {
+            if (auto popup = ActivePopup(); popup != nullptr && popup->OnPopupTextInput(*this, event)) {
+                return sky::ui::UIEventResult::HANDLED;
+            }
+            return sky::ui::UIEventResult::UNHANDLED;
+        }
+        if (event.text.empty()) {
             return sky::ui::UIEventResult::UNHANDLED;
         }
         for (char c : event.text) {

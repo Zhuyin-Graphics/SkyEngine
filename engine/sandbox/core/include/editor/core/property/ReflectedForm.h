@@ -88,6 +88,10 @@ namespace sky::editor {
         }
         bool              Edit(PropertyField &field, Any value, CommandService &commands);
         CommandSubmission RequestEdit(PropertyField &field, Any value, CommandService &commands);
+        // Builds a root-level undo command for `field` without executing it; leaves parent ownedValue intact.
+        UndoCommandPtr    MakeEditCommand(PropertyField &field, Any value);
+        // Refreshes ancestor ownedValue copies in-place so child descriptors see external/command writes.
+        void              SyncFieldStorage(PropertyField &field);
         CommandSubmission RequestResetToDefault(PropertyField &field, CommandService &commands);
         CommandSubmission RequestAddSequenceElement(PropertyField &field, CommandService &commands);
         CommandSubmission RequestRemoveSequenceElement(PropertyField &field, uint32_t index, CommandService &commands);

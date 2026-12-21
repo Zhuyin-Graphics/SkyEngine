@@ -95,6 +95,110 @@ TEST(ParticleEffectBuilder, PublishesProductTracksDependenciesAndRejectsInvalidS
         ASSERT_TRUE(failed->ReadBin(retained));
         EXPECT_EQ(retained, recooked);
 
+        EXPECT_TRUE(manager->ResetRuntimeState());
+        catalog->Reset();
+        manager->SetSourceCatalog(nullptr);
+        AssetExecutor::Get()->WaitForAll();
+    }
+    std::filesystem::remove_all(root, error);
+}
+
+TEST(ParticleEffectBuilder, ResolvesReferencedCurveAssetsTracksDependenciesAndRejectsChannelMismatch)
+{
+    RegisterParticleBuilder();
+    std::error_code error;
+    const auto      root = std::filesystem::temp_directory_path(error) / ("sky-particle-curve-builder-" + Uuid::Create().ToString());
+    ASSERT_FALSE(error);
+    {
+        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
+        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        auto               *catalog  = AssetDataBase::Get();
+        catalog->SetWorkSpaceFs(sourceFs);
+        auto *manager = AssetManager::Get();
+        manager->SetSourceCatalog(catalog);
+        manager->AddAssetProductBundle(new HashedAssetBundle(products, "particle-curve-tests"));
+
+        const auto writeFile = [&](const std::string &path, std::string_view text) {
+            const auto file   = sourceFs->CreateOrOpenFile(path);
+            ASSERT_NE(file, nullptr);
+            const auto stream = file->WriteAsArchive();
+            ASSERT_TRUE(stream->SaveRaw(text.data(), text.size()));
+            stream->Flush();
+        };
+
+        // 1-channel cubic ease-out curve asset: at t=0.5 with m0=3, m1=0 -> 0.875.
+        writeFile("size_ease.curve", R"({
+            "version": 1,
+            "channels": 1,
+            "interpolation": "cubic",
+            "preWrap": "clamp",
+            "postWrap": "clamp",
+            "keys": [
+                {"time": 0.0, "value": [0.0], "tangentIn": [0.0], "tangentOut": [3.0]},
+                {"time": 1.0, "value": [1.0], "tangentIn": [0.0], "tangentOut": [0.0]}
+            ]
+        })");
+        const auto curveInfo = catalog->RegisterAsset("size_ease.curve", false);
+        ASSERT_NE(curveInfo, nullptr);
+
+        const std::string particleJson = std::string(R"({
+            "schemaVersion": 1,
+            "emitters": [{
+                "name": "curve_driven",
+                "simTarget": "CPU",
+                "capacity": 32,
+                "emitterUpdate": [{"type": "SpawnRateOp", "params": {"rate": 10.0}}],
+                "particleSpawn": [{"type": "InitAttributesOp", "params": {"lifetime": 1.0}}],
+                "solverUpdate": [
+                    {"type": "SolveForcesOp", "params": {}},
+                    {"type": "SizeOverLifeOp", "params": {"mode": "OVERRIDE", "curveAsset": ")") +
+                                         curveInfo->uuid.ToString() + R"("}}
+                ],
+                "renderers": [{"type": "SpriteRendererConfig", "params": {"blend": "ALPHA"}}]
+            }]
+        })";
+        writeFile("curve_driven.particle", particleJson);
+        const auto partInfo = catalog->RegisterAsset("curve_driven.particle", false);
+        ASSERT_NE(partInfo, nullptr);
+
+        AssetBuilderManager::Get()->RequestCook(partInfo->uuid, "particle-curve-tests");
+        AssetExecutor::Get()->WaitForAll();
+
+        auto cooked = manager->LoadAsset<ParticleEffectAsset>(partInfo->uuid, AssetLoadPolicy::ProductsOnly);
+        ASSERT_NE(cooked, nullptr);
+        AssetExecutor::Get()->WaitForAll();
+        ASSERT_TRUE(cooked->IsLoaded());
+        ASSERT_TRUE(cooked->Data().valid);
+        ASSERT_EQ(cooked->Data().system.emitters.size(), 1u);
+        EXPECT_NEAR(cooked->Data().system.emitters[0].lutAtlas.SampleChannel(0u, 0u, 0.5f), 0.875f, 0.02f);
+
+        const auto deps = cooked->GetDependencies();
+        EXPECT_NE(std::find(deps.begin(), deps.end(), curveInfo->uuid), deps.end());
+
+        // Assigning a 1-channel curve to 4-channel ColorOverLifeOp must fail cook cleanly.
+        const std::string badParticle = std::string(R"({
+            "schemaVersion": 1,
+            "emitters": [{
+                "name": "bad_curve_ch",
+                "simTarget": "CPU",
+                "capacity": 16,
+                "emitterUpdate": [{"type": "SpawnRateOp", "params": {"rate": 5.0}}],
+                "particleSpawn": [{"type": "InitAttributesOp", "params": {"lifetime": 1.0}}],
+                "solverUpdate": [
+                    {"type": "ColorOverLifeOp", "params": {"mode": "OVERRIDE", "curveAsset": ")") +
+                                        curveInfo->uuid.ToString() + R"("}}
+                ],
+                "renderers": [{"type": "SpriteRendererConfig", "params": {"blend": "ALPHA"}}]
+            }]
+        })";
+        writeFile("bad_curve.particle", badParticle);
+        const auto badInfo = catalog->RegisterAsset("bad_curve.particle", false);
+        ASSERT_NE(badInfo, nullptr);
+        AssetBuilderManager::Get()->RequestCook(badInfo->uuid, "particle-curve-tests");
+        AssetExecutor::Get()->WaitForAll();
+        EXPECT_EQ(products->OpenFile(ProductFilePath(badInfo->uuid)), nullptr);
+
+        EXPECT_TRUE(manager->ResetRuntimeState());
         catalog->Reset();
         manager->SetSourceCatalog(nullptr);
         AssetExecutor::Get()->WaitForAll();

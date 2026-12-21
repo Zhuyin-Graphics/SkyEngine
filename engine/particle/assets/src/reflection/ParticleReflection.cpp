@@ -6,9 +6,10 @@
 
 namespace sky::particle {
     namespace {
-        constexpr uint32_t kMin      = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
-        constexpr uint32_t kMax      = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
-        constexpr uint32_t kReadOnly = static_cast<uint32_t>(CommonPropertyKey::READONLY);
+        constexpr uint32_t kMin        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
+        constexpr uint32_t kMax        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr uint32_t kReadOnly   = static_cast<uint32_t>(CommonPropertyKey::READONLY);
+        constexpr uint32_t kEditorHint = static_cast<uint32_t>(CommonPropertyKey::EDITOR_HINT);
     } // namespace
 
 #define SKY_PF(Struct, Field) .Member<&Struct::Field>(#Field)
@@ -260,39 +261,10 @@ namespace sky::particle {
                  .GetStatus() && ok;
 
         // ---- Curves, Gradients, Distributions & System Types ----
+        // sky::curve::Curve reflection is uniquely owned by Content.Metadata.
         ok = ctx->Register<ParticleBounds>("ParticleBounds")
                  SKY_PF(ParticleBounds, min)
                  SKY_PF(ParticleBounds, max)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-
-        ok = ctx->Register<FloatCurveKey>("FloatCurveKey")
-                 SKY_PF(FloatCurveKey, time).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
-                 SKY_PF(FloatCurveKey, value)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-        ok = ctx->Register<FloatCurve>("FloatCurve")
-                 SKY_PF(FloatCurve, keys)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-
-        ok = ctx->Register<Vec3CurveKey>("Vec3CurveKey")
-                 SKY_PF(Vec3CurveKey, time).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
-                 SKY_PF(Vec3CurveKey, value)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-        ok = ctx->Register<Vec3Curve>("Vec3Curve")
-                 SKY_PF(Vec3Curve, keys)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-
-        ok = ctx->Register<ColorGradientKey>("ColorGradientKey")
-                 SKY_PF(ColorGradientKey, time).Property(kMin, Any(0.f)).Property(kMax, Any(1.f))
-                 SKY_PF(ColorGradientKey, color)
-                 .VerifyAllMembersRegistered()
-                 .GetStatus() && ok;
-        ok = ctx->Register<ColorGradient>("ColorGradient")
-                 SKY_PF(ColorGradient, keys)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
 
@@ -302,6 +274,7 @@ namespace sky::particle {
                  SKY_PF(FloatParam, min)
                  SKY_PF(FloatParam, max)
                  SKY_PF(FloatParam, curve)
+                 SKY_PF(FloatParam, curveAsset)
                  SKY_PF(FloatParam, userParam)
                  SKY_PF(FloatParam, scale)
                  SKY_PF(FloatParam, bias)
@@ -314,6 +287,7 @@ namespace sky::particle {
                  SKY_PF(Vec3Param, min)
                  SKY_PF(Vec3Param, max)
                  SKY_PF(Vec3Param, curve)
+                 SKY_PF(Vec3Param, curveAsset)
                  SKY_PF(Vec3Param, userParam)
                  SKY_PF(Vec3Param, scale)
                  SKY_PF(Vec3Param, bias)
@@ -325,7 +299,8 @@ namespace sky::particle {
                  SKY_PF(ColorParam, constant)
                  SKY_PF(ColorParam, min)
                  SKY_PF(ColorParam, max)
-                 SKY_PF(ColorParam, gradient)
+                 SKY_PF(ColorParam, gradient).Property(kEditorHint, Any(std::string("color")))
+                 SKY_PF(ColorParam, curveAsset)
                  SKY_PF(ColorParam, userParam)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
@@ -636,13 +611,15 @@ namespace sky::particle {
         ok = ctx->Register<SizeOverLifeOp>("SizeOverLifeOp")
                  SKY_PF(SizeOverLifeOp, mode)
                  SKY_PF(SizeOverLifeOp, curve)
+                 SKY_PF(SizeOverLifeOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<SizeOverLifeOp>(ctx, ParticleOpCode::MOD_SIZE_OVER_LIFE, ParticleStage::SOLVER_UPDATE, true);
 
         ok = ctx->Register<ColorOverLifeOp>("ColorOverLifeOp")
                  SKY_PF(ColorOverLifeOp, mode)
-                 SKY_PF(ColorOverLifeOp, gradient)
+                 SKY_PF(ColorOverLifeOp, gradient).Property(kEditorHint, Any(std::string("color")))
+                 SKY_PF(ColorOverLifeOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<ColorOverLifeOp>(ctx, ParticleOpCode::MOD_COLOR_OVER_LIFE, ParticleStage::SOLVER_UPDATE, true);
@@ -650,12 +627,14 @@ namespace sky::particle {
         ok = ctx->Register<RotationOverLifeOp>("RotationOverLifeOp")
                  SKY_PF(RotationOverLifeOp, mode)
                  SKY_PF(RotationOverLifeOp, curve)
+                 SKY_PF(RotationOverLifeOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<RotationOverLifeOp>(ctx, ParticleOpCode::MOD_ROTATION_OVER_LIFE, ParticleStage::SOLVER_UPDATE, true);
 
         ok = ctx->Register<VelocityScaleOverLifeOp>("VelocityScaleOverLifeOp")
                  SKY_PF(VelocityScaleOverLifeOp, curve)
+                 SKY_PF(VelocityScaleOverLifeOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<VelocityScaleOverLifeOp>(ctx, ParticleOpCode::MOD_VELOCITY_SCALE_OVER_LIFE, ParticleStage::SOLVER_UPDATE, true);
@@ -664,7 +643,8 @@ namespace sky::particle {
                  SKY_PF(ColorBySpeedOp, mode)
                  SKY_PF(ColorBySpeedOp, minSpeed).Property(kMin, Any(0.f))
                  SKY_PF(ColorBySpeedOp, maxSpeed).Property(kMin, Any(0.001f))
-                 SKY_PF(ColorBySpeedOp, gradient)
+                 SKY_PF(ColorBySpeedOp, gradient).Property(kEditorHint, Any(std::string("color")))
+                 SKY_PF(ColorBySpeedOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<ColorBySpeedOp>(ctx, ParticleOpCode::MOD_COLOR_BY_SPEED, ParticleStage::SOLVER_UPDATE, true);
@@ -675,6 +655,7 @@ namespace sky::particle {
                  SKY_PF(SubUvAnimationOp, rows).Property(kMin, Any(1u)).Property(kMax, Any(MAX_PARTICLE_SUB_UV_DIMENSION))
                  SKY_PF(SubUvAnimationOp, fps).Property(kMin, Any(0.f))
                  SKY_PF(SubUvAnimationOp, frameCurve)
+                 SKY_PF(SubUvAnimationOp, curveAsset)
                  .VerifyAllMembersRegistered()
                  .GetStatus() && ok;
         cat.BindOp<SubUvAnimationOp>(ctx, ParticleOpCode::MOD_SUB_UV, ParticleStage::SOLVER_UPDATE, true);

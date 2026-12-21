@@ -3,14 +3,17 @@
 // Headless coverage for reusable reflected widgets and document service contexts.
 //
 
+#include <core/math/Curve.h>
 #include <core/math/Transform.h>
 #include <core/math/Vector2.h>
 #include <core/math/Vector3.h>
 #include <core/type/TypeInfo.h>
 #include <editor/core/EditorCore.h>
+#include <editor/core/asset/EditorCurvePreview.h>
 #include <editor/core/input/KeyModifiers.h>
 #include <editor/widgets/AssetReflectedWidget.h>
 #include <editor/widgets/ColorPicker.h>
+#include <editor/widgets/CurveReflectedWidget.h>
 #include <editor/widgets/GenericReflectedWidget.h>
 #include <editor/widgets/ReflectedFormView.h>
 #include <editor/widgets/RotationReflectedWidget.h>
@@ -112,6 +115,16 @@ namespace sky::editor::widget_test {
         DoubleVector precise;
     };
 
+    struct CurveHostObject {
+        curve::Curve            curve;
+        curve::Curve            gradient{4u};
+        TaggedAssetRef<"Curve"> curveRef;
+    };
+
+    struct NestedCurveHolder {
+        CurveHostObject nested;
+    };
+
     namespace {
 
         const auto *reflectionEnvironment = sky::editor::test::AddReflectionEnvironment([] {
@@ -171,6 +184,13 @@ namespace sky::editor::widget_test {
             serialization->Register<TypedAssetObject>("ReflectedWidgetTypedAsset")
                 .Member<&TypedAssetObject::clip>("clip")
                 .Member<&TypedAssetObject::materials>("materials");
+            serialization->Register<CurveHostObject>("ReflectedWidgetCurveHost")
+                .Member<&CurveHostObject::curve>("curve")
+                .Member<&CurveHostObject::gradient>("gradient")
+                .Property(CommonPropertyKey::EDITOR_HINT, Any(std::string("color")))
+                .Member<&CurveHostObject::curveRef>("curveRef");
+            serialization->Register<NestedCurveHolder>("ReflectedWidgetNestedCurveHolder")
+                .Member<&NestedCurveHolder::nested>("nested");
         });
 
         const TypeNode *ObjectType()
@@ -2322,6 +2342,191 @@ namespace sky::editor::widget_test {
         EXPECT_EQ(object.materials[0].GetId(), matB);
         ASSERT_TRUE(services.commands.Undo());
         EXPECT_EQ(object.materials[0].GetId(), matA);
+    }
+
+    TEST(ReflectedFormWidgetsTest, CurveReflectedWidgetRendersEditsInPopupUndoesAndHandlesNestedFields)
+    {
+        CurveHostObject object;
+        object.curve.channels = 1u;
+        object.curve.keys     = {{0.f, {0.f, 0.f, 0.f, 0.f}}, {1.f, {1.f, 0.f, 0.f, 0.f}}};
+        object.gradient.channels = 4u;
+        object.gradient.keys     = {{0.f, {1.f, 0.f, 0.f, 1.f}}, {1.f, {0.f, 0.f, 1.f, 0.f}}};
+
+        Services          services;
+        ReflectedFormView view(nullptr, "Curves", services.Context());
+        int               editCount = 0;
+        view.SetOnEdited([&] { ++editCount; });
+        view.Bind({&object, GetTypeNode(TypeInfo<CurveHostObject>::RegisteredId())});
+        view.Arrange({0.f, 0.f, 800.f, 600.f});
+
+        auto *curveField = Field(view, "curve");
+        auto *gradField  = Field(view, "gradient");
+        ASSERT_NE(curveField, nullptr);
+        ASSERT_NE(gradField, nullptr);
+        EXPECT_EQ(curveField->kind, PropertyEditorKind::Curve);
+        EXPECT_EQ(gradField->kind, PropertyEditorKind::Curve);
+        EXPECT_EQ(gradField->control.editorHint, "color");
+
+        auto widget = view.Widgets().FindShared(PropertyEditorKind::Curve);
+        ASSERT_NE(widget, nullptr);
+        EXPECT_EQ(widget->RowCount(), 2);
+
+        // Inline paint & tooltip coverage for both scalar curve and color gradient.
+        Paint(view);
+        std::string tip;
+        EXPECT_TRUE(widget->BuildTooltip(*curveField, 1, tip));
+        EXPECT_NE(tip.find("1ch Linear curve (2 keys)"), std::string::npos);
+
+        // Open floating CurveEditorWidget popup on the curve row.
+        const ui::UIRect rowControl{200.f, 40.f, 520.f, 88.f};
+        ASSERT_TRUE(widget->OnDown(view, *curveField, Pointer(ui::UIPointerAction::DOWN, 240.f, 60.f), rowControl));
+        ASSERT_TRUE(view.WantsPointerCapture());
+        Paint(view);
+
+        // Click "Cub" button in the popup title bar (right-aligned: X=24, Fit=30, -Key=38, +Key=38, Stp=32, Cub=34, Lin=32 with 4px gaps).
+        const float popupLeft  = 200.f;
+        const float popupRight = popupLeft + 540.f;
+        const float barY       = rowControl.bottom + 4.f + 15.f;
+        const float pad        = services.theme.metrics.controlPad;
+        const float rightEdge  = popupRight - pad;
+        const float xRight     = rightEdge;
+        const float fitRight   = xRight - 24.f - 4.f;
+        const float remRight   = fitRight - 30.f - 4.f;
+        const float addRight   = remRight - 38.f - 4.f;
+        const float stpRight   = addRight - 38.f - 4.f;
+        const float cubRight   = stpRight - 32.f - 4.f;
+        const float cubCenterX = cubRight - 17.f;
+        const float addCenterX = addRight - 19.f;
+
+        EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, cubCenterX, barY)), ui::UIEventResult::HANDLED);
+        EXPECT_EQ(object.curve.interpolation, curve::CurveInterpolation::CUBIC);
+        EXPECT_EQ(services.commands.GetUndoCount(), 1u);
+        EXPECT_GE(editCount, 1);
+
+        EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, addCenterX, barY)), ui::UIEventResult::HANDLED);
+        EXPECT_EQ(object.curve.keys.size(), 3u);
+        EXPECT_EQ(services.commands.GetUndoCount(), 2u);
+
+        // Ctrl+Z closes the popup via beforeHistory and undoes the added key, then interpolation.
+        ui::UIKeyEvent undo;
+        undo.keyCode   = 0x5A;
+        undo.modifiers = kModCtrl;
+        EXPECT_EQ(view.OnKeyEvent(undo), ui::UIEventResult::HANDLED);
+        EXPECT_FALSE(view.WantsPointerCapture());
+        EXPECT_EQ(object.curve.keys.size(), 2u);
+        EXPECT_EQ(object.curve.interpolation, curve::CurveInterpolation::CUBIC);
+        ASSERT_TRUE(services.commands.Undo());
+        EXPECT_EQ(object.curve.interpolation, curve::CurveInterpolation::LINEAR);
+        ASSERT_TRUE(services.commands.Redo());
+        EXPECT_EQ(object.curve.interpolation, curve::CurveInterpolation::CUBIC);
+
+        // Escape closes an open popup; Unbind abandons safely without dangling.
+        curveField = Field(view, "curve");
+        ASSERT_NE(curveField, nullptr);
+        ASSERT_TRUE(widget->OnDown(view, *curveField, Pointer(ui::UIPointerAction::DOWN, 240.f, 60.f), rowControl));
+        ASSERT_TRUE(view.WantsPointerCapture());
+        ui::UIKeyEvent esc;
+        esc.keyCode = 0x1B;
+        EXPECT_EQ(view.OnKeyEvent(esc), ui::UIEventResult::HANDLED);
+        EXPECT_FALSE(view.WantsPointerCapture());
+
+        // Nested curve field edit + undo via ReflectedForm::MakeEditCommand + SyncFieldStorage.
+        NestedCurveHolder nested;
+        nested.nested.curve.channels = 1u;
+        nested.nested.curve.keys     = {{0.f, {0.2f, 0.f, 0.f, 0.f}}, {1.f, {0.8f, 0.f, 0.f, 0.f}}};
+        services.commands.Clear();
+        view.Bind({&nested, GetTypeNode(TypeInfo<NestedCurveHolder>::RegisteredId())});
+        auto *nestedStruct = Field(view, "nested");
+        ASSERT_NE(nestedStruct, nullptr);
+        nestedStruct->expanded = true;
+        ASSERT_GE(nestedStruct->children.size(), 1u);
+        auto *nestedCurve = &nestedStruct->children[0];
+        ASSERT_EQ(nestedCurve->path, "nested.curve");
+        ASSERT_EQ(nestedCurve->kind, PropertyEditorKind::Curve);
+        ASSERT_TRUE(widget->OnDown(view, *nestedCurve, Pointer(ui::UIPointerAction::DOWN, 240.f, 60.f), rowControl));
+        ASSERT_TRUE(view.WantsPointerCapture());
+        const float stpCenterX = stpRight - 16.f;
+        EXPECT_EQ(view.OnPointerEvent(Pointer(ui::UIPointerAction::DOWN, stpCenterX, barY)), ui::UIEventResult::HANDLED);
+        EXPECT_EQ(nested.nested.curve.interpolation, curve::CurveInterpolation::STEP);
+        ASSERT_TRUE(services.commands.Undo());
+        EXPECT_EQ(nested.nested.curve.interpolation, curve::CurveInterpolation::LINEAR);
+        view.Unbind();
+    }
+
+    TEST(ReflectedFormWidgetsTest, AssetReflectedWidgetRendersCurvePreviewSparklineAndTooltipViaRegistry)
+    {
+        struct ProviderGuard {
+            ~ProviderGuard()
+            {
+                SetEditorCurvePreviewProvider({});
+            }
+        } guard;
+
+        const Uuid      curveId = Uuid::CreateWithSeed(909);
+        CurveHostObject object;
+        object.curveRef = TaggedAssetRef<"Curve">(curveId);
+
+        class CurveCatalog final : public IEditorAssetCatalog {
+        public:
+            explicit CurveCatalog(Uuid inId) : id(inId)
+            {
+            }
+            Uuid                         id;
+            std::vector<EditorAssetItem> Gather(const std::string &type) const override
+            {
+                return {{id, "EaseOut", "Project/curves/ease_out.curve", type}};
+            }
+            bool GetType(const Uuid &q, std::string &out) const override
+            {
+                out = "Curve";
+                return q == id;
+            }
+            bool GetName(const Uuid &q, std::string &out) const override
+            {
+                out = "EaseOut";
+                return q == id;
+            }
+            bool GetPath(const Uuid &q, std::string &out) const override
+            {
+                out = "Project/curves/ease_out.curve";
+                return q == id;
+            }
+        } catalog{curveId};
+
+        Services          services;
+        ReflectedFormView view(nullptr, "", services.Context());
+        auto              assetWidget = std::make_shared<AssetReflectedWidget>(&catalog);
+        view.Widgets().Register(PropertyEditorKind::Asset, assetWidget);
+        view.Bind({&object, GetTypeNode(TypeInfo<CurveHostObject>::RegisteredId())});
+        view.Arrange({0.f, 0.f, 600.f, 300.f});
+
+        auto *refField = Field(view, "curveRef");
+        ASSERT_NE(refField, nullptr);
+        EXPECT_EQ(refField->kind, PropertyEditorKind::Asset);
+        EXPECT_EQ(refField->control.assetType, "Curve");
+
+        ui::UIPaintContext withoutPreview;
+        withoutPreview.Begin(view.GetBounds());
+        assetWidget->Paint(view, withoutPreview, *refField, {180.f, 20.f, 460.f, 44.f});
+        const size_t baseVertices = withoutPreview.GetDrawData().vertices.size();
+
+        SetEditorCurvePreviewProvider([curveId](const Uuid &id, curve::Curve &out) {
+            if (id != curveId)
+                return false;
+            out.channels      = 1u;
+            out.interpolation = curve::CurveInterpolation::CUBIC;
+            out.keys          = {{0.f, {0.f, 0.f, 0.f, 0.f}}, {1.f, {1.f, 0.f, 0.f, 0.f}}};
+            return true;
+        });
+
+        ui::UIPaintContext withPreview;
+        withPreview.Begin(view.GetBounds());
+        assetWidget->Paint(view, withPreview, *refField, {180.f, 20.f, 460.f, 44.f});
+        EXPECT_GT(withPreview.GetDrawData().vertices.size(), baseVertices);
+
+        std::string tip;
+        ASSERT_TRUE(assetWidget->BuildTooltip(*refField, 1, tip));
+        EXPECT_NE(tip.find("Curve: 1ch cubic (2 keys)"), std::string::npos);
     }
 
 } // namespace sky::editor::widget_test

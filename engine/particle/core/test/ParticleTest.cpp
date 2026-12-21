@@ -30,12 +30,25 @@ TEST(ParticleCoreTest, StateAndGpuLayoutsAreCrossPlatform16ByteAligned)
 
 TEST(ParticleCoreTest, CurvesLutAtlasValidationAndCompiledHashingWorkWithoutFramework)
 {
-    FloatCurve curve;
-    curve.keys = {{0.f, 0.f}, {0.5f, 2.f}, {1.f, 4.f}};
-    std::string error;
-    EXPECT_TRUE(ValidateFloatCurve(curve, error)) << error;
-    EXPECT_FLOAT_EQ(curve.Evaluate(0.25f), 1.f);
-    EXPECT_FLOAT_EQ(curve.Evaluate(0.75f), 3.f);
+    curve::Curve curve = MakeScalarCurve({{0.f, 0.f}, {0.5f, 2.f}, {1.f, 4.f}});
+    std::string  error;
+    EXPECT_TRUE(ValidateParticleCurve(curve, 1u, false, error)) << error;
+    EXPECT_FLOAT_EQ(EvaluateScalarCurve(curve, 0.25f), 1.f);
+    EXPECT_FLOAT_EQ(EvaluateScalarCurve(curve, 0.75f), 3.f);
+
+    curve::Curve cubic = MakeScalarCurve({{0.f, 0.f}, {1.f, 1.f}}, curve::CurveInterpolation::CUBIC);
+    cubic.keys[0].tangentOut.x = 3.f;
+    cubic.keys[1].tangentIn.x  = 0.f;
+    EXPECT_TRUE(ValidateParticleCurve(cubic, 1u, false, error)) << error;
+    EXPECT_GT(EvaluateScalarCurve(cubic, 0.5f), 0.75f);
+
+    curve::Curve colorCurve = MakeColorCurve({{0.f, {1.f, 0.f, 0.f, 1.f}}, {1.f, {0.f, 1.f, 0.f, 0.f}}});
+    EXPECT_TRUE(ValidateParticleCurve(colorCurve, 4u, false, error)) << error;
+    EXPECT_FALSE(ValidateParticleCurve(colorCurve, 1u, false, error));
+    const Color midColor = EvaluateColorCurve(colorCurve, 0.5f);
+    EXPECT_NEAR(midColor.r, 0.5f, 1e-4f);
+    EXPECT_NEAR(midColor.g, 0.5f, 1e-4f);
+    EXPECT_NEAR(midColor.a, 0.5f, 1e-4f);
 
     ParticleLutAtlas atlas;
     atlas.width    = PARTICLE_LUT_WIDTH;

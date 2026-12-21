@@ -1,11 +1,15 @@
 #pragma once
 
 #include <core/math/Color.h>
+#include <core/math/Curve.h>
 #include <core/math/Vector3.h>
 #include <core/name/Name.h>
+#include <core/util/Uuid.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sky::particle {
@@ -19,7 +23,7 @@ namespace sky::particle {
     inline constexpr uint32_t MAX_PARTICLE_SUB_EMITTERS     = 8u;
     inline constexpr uint32_t MAX_PARTICLE_SIGNAL_RULES     = 16u;
     inline constexpr uint32_t MAX_PARTICLE_EVENTS_PER_FRAME = 4096u;
-    inline constexpr uint32_t MAX_PARTICLE_KEYS             = 4096u;
+    inline constexpr uint32_t MAX_PARTICLE_KEYS             = curve::MAX_CURVE_KEYS;
     inline constexpr uint32_t MAX_PARTICLE_SUB_UV_DIMENSION = 65535u;
     inline constexpr float    MAX_PARTICLE_WARMUP_SECONDS   = 60.f;
     inline constexpr uint32_t PARTICLE_LUT_WIDTH            = 64u;
@@ -72,45 +76,65 @@ namespace sky::particle {
         bool NonEmpty() const noexcept;
     };
 
-    struct FloatCurveKey {
-        float time  = 0.f;
-        float value = 1.f;
-    };
+    inline curve::Curve MakeScalarCurve(std::initializer_list<std::pair<float, float>> keys,
+                                        curve::CurveInterpolation                      interpolation = curve::CurveInterpolation::LINEAR)
+    {
+        curve::Curve c;
+        c.channels      = 1u;
+        c.interpolation = interpolation;
+        c.keys.reserve(keys.size());
+        for (const auto &[t, v] : keys) {
+            curve::CurveKey k;
+            k.time    = t;
+            k.value.x = v;
+            c.keys.push_back(k);
+        }
+        return c;
+    }
 
-    struct FloatCurve {
-        std::vector<FloatCurveKey> keys;
+    inline curve::Curve MakeVec3Curve(std::initializer_list<std::pair<float, Vector3>> keys,
+                                      curve::CurveInterpolation                        interpolation = curve::CurveInterpolation::LINEAR)
+    {
+        curve::Curve c;
+        c.channels      = 3u;
+        c.interpolation = interpolation;
+        c.keys.reserve(keys.size());
+        for (const auto &[t, v] : keys) {
+            curve::CurveKey k;
+            k.time  = t;
+            k.value = {v.x, v.y, v.z, 0.f};
+            c.keys.push_back(k);
+        }
+        return c;
+    }
 
-        float Evaluate(float time) const noexcept;
-    };
+    inline curve::Curve MakeColorCurve(std::initializer_list<std::pair<float, Color>> keys,
+                                       curve::CurveInterpolation                      interpolation = curve::CurveInterpolation::LINEAR)
+    {
+        curve::Curve c;
+        c.channels      = 4u;
+        c.interpolation = interpolation;
+        c.keys.reserve(keys.size());
+        for (const auto &[t, col] : keys) {
+            curve::CurveKey k;
+            k.time  = t;
+            k.value = {col.r, col.g, col.b, col.a};
+            c.keys.push_back(k);
+        }
+        return c;
+    }
 
-    struct Vec3CurveKey {
-        float   time = 0.f;
-        Vector3 value{0.f, 0.f, 0.f};
-    };
-
-    struct Vec3Curve {
-        std::vector<Vec3CurveKey> keys;
-
-        Vector3 Evaluate(float time) const noexcept;
-    };
-
-    struct ColorGradientKey {
-        float time = 0.f;
-        Color color{1.f, 1.f, 1.f, 1.f};
-    };
-
-    struct ColorGradient {
-        std::vector<ColorGradientKey> keys;
-
-        Color Evaluate(float time) const noexcept;
-    };
+    float   EvaluateScalarCurve(const curve::Curve &curve, float time) noexcept;
+    Vector3 EvaluateVec3Curve(const curve::Curve &curve, float time) noexcept;
+    Color   EvaluateColorCurve(const curve::Curve &curve, float time) noexcept;
 
     struct FloatParam {
         ParticleParamMode mode     = ParticleParamMode::CONSTANT;
         float             constant = 0.f;
         float             min      = 0.f;
         float             max      = 0.f;
-        FloatCurve        curve;
+        curve::Curve      curve{};
+        Uuid              curveAsset;
         Name              userParam;
         float             scale = 1.f;
         float             bias  = 0.f;
@@ -121,7 +145,8 @@ namespace sky::particle {
         Vector3           constant{0.f, 0.f, 0.f};
         Vector3           min{0.f, 0.f, 0.f};
         Vector3           max{0.f, 0.f, 0.f};
-        Vec3Curve         curve;
+        curve::Curve      curve{3u};
+        Uuid              curveAsset;
         Name              userParam;
         float             scale = 1.f;
         Vector3           bias{0.f, 0.f, 0.f};
@@ -132,7 +157,8 @@ namespace sky::particle {
         Color                  constant{1.f, 1.f, 1.f, 1.f};
         Color                  min{1.f, 1.f, 1.f, 1.f};
         Color                  max{1.f, 1.f, 1.f, 1.f};
-        ColorGradient          gradient;
+        curve::Curve           gradient{4u};
+        Uuid                   curveAsset;
         Name                   userParam;
     };
 
@@ -185,12 +211,19 @@ namespace sky::particle {
         return p;
     }
 
-    inline FloatParam MakeFloatCurve(std::vector<FloatCurveKey> keys)
+    inline FloatParam MakeFloatCurve(curve::Curve curve)
     {
         FloatParam p;
-        p.mode       = ParticleParamMode::CURVE;
-        p.curve.keys = std::move(keys);
+        p.mode           = ParticleParamMode::CURVE;
+        p.curve          = std::move(curve);
+        p.curve.channels = 1u;
         return p;
+    }
+
+    inline FloatParam MakeFloatCurve(std::initializer_list<std::pair<float, float>> keys,
+                                     curve::CurveInterpolation                      interpolation = curve::CurveInterpolation::LINEAR)
+    {
+        return MakeFloatCurve(MakeScalarCurve(keys, interpolation));
     }
 
     inline FloatParam MakeFloatUserParam(const char *paramName, float scale = 1.f, float bias = 0.f)
@@ -247,12 +280,19 @@ namespace sky::particle {
         return p;
     }
 
-    inline ColorParam MakeColorGradient(std::vector<ColorGradientKey> keys)
+    inline ColorParam MakeColorGradient(curve::Curve gradient)
     {
         ColorParam p;
-        p.mode          = ParticleColorParamMode::GRADIENT;
-        p.gradient.keys = std::move(keys);
+        p.mode              = ParticleColorParamMode::GRADIENT;
+        p.gradient          = std::move(gradient);
+        p.gradient.channels = 4u;
         return p;
+    }
+
+    inline ColorParam MakeColorGradient(std::initializer_list<std::pair<float, Color>> keys,
+                                        curve::CurveInterpolation                      interpolation = curve::CurveInterpolation::LINEAR)
+    {
+        return MakeColorGradient(MakeColorCurve(keys, interpolation));
     }
 
     inline ColorParam MakeColorUserParam(const char *paramName)
@@ -263,9 +303,7 @@ namespace sky::particle {
         return p;
     }
 
-    bool ValidateFloatCurve(const FloatCurve &curve, std::string &error);
-    bool ValidateVec3Curve(const Vec3Curve &curve, std::string &error);
-    bool ValidateColorGradient(const ColorGradient &gradient, std::string &error);
+    bool ValidateParticleCurve(const curve::Curve &curve, uint32_t expectedChannels, bool allowEmpty, std::string &error);
     bool ValidateFloatParam(const FloatParam &param, std::string &error);
     bool ValidateVec3Param(const Vec3Param &param, std::string &error);
     bool ValidateColorParam(const ColorParam &param, std::string &error);

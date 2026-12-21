@@ -4,8 +4,10 @@
 #include <core/logger/Logger.h>
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/AssetPreviewProvider.h>
+#include <editor/core/asset/EditorCurvePreview.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/property/PropertyDescriptor.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
 #include <editor/ui/UiDraw.h>
 #include <editor/ui/UiTheme.h>
 #include <editor/widgets/ReflectedFormView.h>
@@ -96,6 +98,30 @@ namespace sky::particle::editor {
                 label = "[OFF] " + label;
             return label;
         }
+        ParticleCompileResult CompileEffectForEditor(const ParticleSystemDesc &effect, std::string &outError)
+        {
+            ParticleSystemDesc resolved = effect;
+            std::vector<Uuid>  deps;
+            const auto         resolver = [](const Uuid &assetId, curve::Curve &outCurve, std::string &err) -> bool {
+                if (!sky::editor::TryResolveEditorCurvePreview(assetId, outCurve)) {
+                    err = "Referenced curve asset preview unavailable: " + assetId.ToString();
+                    return false;
+                }
+                return true;
+            };
+            if (!ResolveParticleCurveAssets(resolved, resolver, deps, outError)) {
+                ParticleCompileResult failed;
+                failed.diagnostics.push_back({0u, ParticleStage::EMITTER_INIT, 0u, outError});
+                return failed;
+            }
+            auto result = CompileParticleSystem(resolved);
+            if (!result.succeeded) {
+                outError = result.diagnostics.empty() ? "Particle compilation failed" : result.diagnostics.front().message;
+            } else {
+                outError.clear();
+            }
+            return result;
+        }
     } // namespace
 
     ParticleSourceStorage ParticleEffectStorage(const Uuid &asset)
@@ -147,9 +173,10 @@ namespace sky::particle::editor {
             lastError = error;
             return false;
         }
-        auto nextCompiled = CompileParticleSystem(next);
+        std::string compileErr;
+        auto        nextCompiled = CompileEffectForEditor(next, compileErr);
         if (!nextCompiled.succeeded) {
-            lastError = nextCompiled.diagnostics.empty() ? "Particle compilation failed" : nextCompiled.diagnostics.front().message;
+            lastError = std::move(compileErr);
             return false;
         }
         if (!WriteParticleSystemJson(next, text, error)) {
@@ -166,9 +193,10 @@ namespace sky::particle::editor {
     {
         if (!state.BeginSave(lastError))
             return false;
-        compiled = CompileParticleSystem(effect);
+        std::string compileErr;
+        compiled = CompileEffectForEditor(effect, compileErr);
         if (!compiled.succeeded) {
-            lastError = compiled.diagnostics.empty() ? "Particle compilation failed" : compiled.diagnostics.front().message;
+            lastError = std::move(compileErr);
             return false;
         }
         std::string text, serErr;
@@ -235,9 +263,10 @@ namespace sky::particle::editor {
     }
     void ParticleDocument::MarkEdited()
     {
-        compiled = CompileParticleSystem(effect);
+        std::string compileErr;
+        compiled = CompileEffectForEditor(effect, compileErr);
         if (!compiled.succeeded)
-            lastError = compiled.diagnostics.empty() ? "Particle compilation failed" : compiled.diagnostics.front().message;
+            lastError = std::move(compileErr);
         else
             lastError.clear();
         std::string encoded, serErr;
@@ -1092,5 +1121,34 @@ namespace sky::particle::editor {
     std::unique_ptr<sky::editor::IAssetViewProvider> CreateParticleViewProvider()
     {
         return std::make_unique<ParticleViewProvider>();
+    }
+
+    void RegisterParticleCurveUiMeta()
+    {
+        auto                             *uiMeta = sky::editor::PropertyUiMetaRegistry::Get();
+        const sky::editor::PropertyUiMeta curveRef{.assetType = std::string("Curve")};
+        uiMeta->ForType<FloatParam>().Member("curveAsset", curveRef);
+        uiMeta->ForType<Vec3Param>().Member("curveAsset", curveRef);
+        uiMeta->ForType<ColorParam>().Member("curveAsset", curveRef);
+        uiMeta->ForType<SizeOverLifeOp>().Member("curveAsset", curveRef);
+        uiMeta->ForType<ColorOverLifeOp>().Member("curveAsset", curveRef);
+        uiMeta->ForType<RotationOverLifeOp>().Member("curveAsset", curveRef);
+        uiMeta->ForType<VelocityScaleOverLifeOp>().Member("curveAsset", curveRef);
+        uiMeta->ForType<ColorBySpeedOp>().Member("curveAsset", curveRef);
+        uiMeta->ForType<SubUvAnimationOp>().Member("curveAsset", curveRef);
+    }
+
+    void UnregisterParticleCurveUiMeta()
+    {
+        auto *uiMeta = sky::editor::PropertyUiMetaRegistry::Get();
+        uiMeta->Unregister(TypeInfo<FloatParam>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<Vec3Param>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<ColorParam>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<SizeOverLifeOp>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<ColorOverLifeOp>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<RotationOverLifeOp>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<VelocityScaleOverLifeOp>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<ColorBySpeedOp>::RegisteredId(), "curveAsset");
+        uiMeta->Unregister(TypeInfo<SubUvAnimationOp>::RegisteredId(), "curveAsset");
     }
 } // namespace sky::particle::editor

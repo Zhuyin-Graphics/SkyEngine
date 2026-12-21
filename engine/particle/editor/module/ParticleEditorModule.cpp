@@ -33,6 +33,7 @@ namespace sky::particle::editor {
             sky::editor::PropertyUiMetaRegistry::Get()
                 ->ForType(MakeComponentTypeId("ParticleComponentData"))
                 .Member("rateScale", sky::editor::PropertyUiMeta{.rangeMin = 0.0});
+            RegisterParticleCurveUiMeta();
             sky::editor::ComponentEditorRegistry::Get()->Register({
                 .componentTypeId = MakeComponentTypeId("ParticleComponent"),
                 .menuCategory    = "Particle",
@@ -61,6 +62,7 @@ namespace sky::particle::editor {
             if (!provider)
                 return;
             UnregisterParticleAssetViews();
+            UnregisterParticleCurveUiMeta();
             sky::editor::ComponentEditorRegistry::Get()->Unregister(MakeComponentTypeId("ParticleComponent"));
             sky::editor::PropertyUiMetaRegistry::Get()->UnregisterType(MakeComponentTypeId("ParticleComponentData"));
             sky::editor::AssetViewProviderRegistry::Get()->Unregister("ParticleEffect", provider.get());
