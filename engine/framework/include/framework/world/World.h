@@ -19,6 +19,7 @@
 namespace sky {
 
     class World;
+    class TransformComponent;
     struct WorldDesc;
     struct WorldSignal;
     class WorldStreaming;
@@ -192,11 +193,38 @@ namespace sky {
             return simulating;
         }
 
+        // Defers transform matrix recomputation and ITransformEvent delivery until FlushDirtyTransforms()
+        // or the outermost EndTransformBatch() / ScopedTransformBatch exit; const getters stay write-free.
+        void     BeginTransformBatch() noexcept;
+        void     EndTransformBatch();
+        bool     IsTransformBatchActive() const noexcept
+        {
+            return transformBatchDepth > 0u;
+        }
+        bool     HasDirtyTransforms() const noexcept
+        {
+            return !dirtyTransforms.empty();
+        }
+        void     FlushDirtyTransforms();
+        uint64_t GetTransformRecomputeCount() const noexcept
+        {
+            return transformRecomputeCount;
+        }
+
     private:
         friend class Actor;
+        friend class TransformComponent;
+        friend class PreparedTransformUpdates;
         World() = default;
         void RegisterComponentTick(ComponentBase &component);
         void UnregisterComponentTick(ComponentBase &component);
+        void EnqueueDirtyTransform(TransformComponent *component);
+        void UnregisterDirtyTransform(TransformComponent *component) noexcept;
+        void ClearDirtyTransformsForTeardown() noexcept;
+        bool IsTearingDown() const noexcept
+        {
+            return tearingDown;
+        }
         void RebuildSubSystemOrder();
 
         struct OrderedSubSystemEntry {
@@ -210,16 +238,40 @@ namespace sky {
         std::vector<OrderedSubSystemEntry>                         orderedSubSystems;
         std::vector<ComponentBase *>                               tickComponents;
         std::vector<ComponentBase *>                               postTickComponents;
+        std::vector<TransformComponent *>                          dirtyTransforms;
 
         Uuid persistID;
         Uuid runtimeId = Uuid::Create();
 
         std::unique_ptr<WorldDesc>      worldDesc;
-        bool                            membershipLocked    = false;
-        bool                            built               = false;
-        bool                            simulating          = false;
-        uint32_t                        signalDispatchDepth = 0u;
+        bool                            membershipLocked        = false;
+        bool                            built                   = false;
+        bool                            simulating              = false;
+        bool                            tearingDown             = false;
+        uint32_t                        signalDispatchDepth     = 0u;
+        uint32_t                        transformBatchDepth     = 0u;
+        uint64_t                        transformRecomputeCount = 0u;
         std::string                     lastError;
         std::unique_ptr<WorldStreaming> streaming;
+    };
+
+    class ScopedTransformBatch {
+    public:
+        explicit ScopedTransformBatch(World &inWorld) noexcept : world(inWorld)
+        {
+            world.BeginTransformBatch();
+        }
+        ~ScopedTransformBatch() noexcept
+        {
+            world.EndTransformBatch();
+        }
+
+        ScopedTransformBatch(const ScopedTransformBatch &)            = delete;
+        ScopedTransformBatch &operator=(const ScopedTransformBatch &) = delete;
+        ScopedTransformBatch(ScopedTransformBatch &&)                 = delete;
+        ScopedTransformBatch &operator=(ScopedTransformBatch &&)      = delete;
+
+    private:
+        World &world;
     };
 } // namespace sky

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <core/math/Math.h>
 #include <core/math/Matrix3.h>
 #include <core/math/Matrix4.h>
@@ -31,6 +33,8 @@ namespace sky {
             return result;
         }
 
+        // Pure TRS composition (component-wise scale); cannot represent shear under rotated non-uniform parent scale.
+        // Use Matrix4 composition (e.g. TransformComponent::GetWorldMatrix()) when exact affine shear is required.
         inline Transform operator*(const Transform &rhs) const
         {
             Transform result;
@@ -38,6 +42,38 @@ namespace sky {
             result.scale       = scale * rhs.scale;
             result.translation = Translate(rhs.translation);
             return result;
+        }
+
+        inline bool HasNonUniformScale(float eps = 1e-4f) const
+        {
+            const float maxAbs = std::max({1.f, std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
+            const float tol    = eps * maxAbs;
+            return std::fabs(scale.x - scale.y) > tol || std::fabs(scale.y - scale.z) > tol || std::fabs(scale.x - scale.z) > tol;
+        }
+
+        // Returns true when parent.scale fails to commute with child.rotation (S_parent * R_child != R_child * S_parent).
+        static inline bool WouldShear(const Transform &parent, const Transform &child, float eps = 1e-4f)
+        {
+            if (!parent.HasNonUniformScale(eps)) {
+                return false;
+            }
+            Quaternion q = child.rotation;
+            q.Normalize();
+            const float qTol = eps * 0.25f;
+            if (std::fabs(q.x) <= qTol && std::fabs(q.y) <= qTol && std::fabs(q.z) <= qTol) {
+                return false;
+            }
+            const Matrix4 r      = q.ToMatrix();
+            const float   maxAbs = std::max({1.f, std::fabs(parent.scale.x), std::fabs(parent.scale.y), std::fabs(parent.scale.z)});
+            const float   tol    = eps * maxAbs;
+            for (uint32_t row = 0; row < 3; ++row) {
+                for (uint32_t col = 0; col < 3; ++col) {
+                    if (row != col && std::fabs((parent.scale[row] - parent.scale[col]) * r.m[col][row]) > tol) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         inline Vector3 GetRotationEuler() const { return rotation.ToEulerYZX(); }
@@ -58,7 +94,7 @@ namespace sky {
 
         static const Transform &GetIdentity()
         {
-            static Transform transform;
+            static const Transform transform;
             return transform;
         }
     };
