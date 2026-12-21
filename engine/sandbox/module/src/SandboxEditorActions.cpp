@@ -13,6 +13,7 @@
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
 #include <editor/core/extension/ComponentEditorRegistry.h>
 #include <editor/core/extension/EditorActionRegistry.h>
+#include <editor/core/property/PropertyModel.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/world/ComponentFactory.h>
@@ -335,9 +336,11 @@ namespace sky::editor {
         actions->Add({.id = "view.assets", .label = "Assets", .menu = EditorMenu::View, .order = 4, .invoke = [this]() {
                           shell.SetPanelVisible("assets", true);
                       }});
+#ifdef SKY_DEVELOP
         actions->Add({.id = "help.demo", .label = "Demo", .menu = EditorMenu::Help, .order = 0, .invoke = [this]() {
                           shell.SetPanelVisible("refldemo", true);
                       }});
+#endif
         actions->Add(
             {.id = "help.about", .label = "About", .menu = EditorMenu::Help, .order = 1, .invoke = []() { LOG_I(TAG, "SkyEngine Editor"); }});
 
@@ -383,9 +386,6 @@ namespace sky::editor {
                               if (assetCatalog != nullptr) {
                                   assetCatalog->Refresh();
                               }
-                          }});
-            actions->Add({.id = "asset.new", .label = "New Asset", .menu = EditorMenu::Assets, .order = 1, .invoke = []() {
-                              LOG_I(TAG, "New Asset (not implemented)");
                           }});
             actions->Add({.id = "asset.import", .label = "Import...", .menu = EditorMenu::Assets, .order = 2, .invoke = [this, assetCatalog]() {
                               FileBrowserRequest request;
@@ -433,10 +433,6 @@ namespace sky::editor {
                                       sky::Platform::Get()->RevealInFileExplorer(absolute);
                                   }
                               }});
-            actions->Add({.id      = "asset.findReferences",
-                          .label   = "Find References",
-                          .enabled = [selectedAsset]() { return static_cast<bool>(selectedAsset()); },
-                          .invoke  = []() { LOG_I(TAG, "Find References (not implemented)"); }});
             actions->Add({.id = "asset.rename", .label = "Rename", .enabled = selectedWritable, .invoke = [this]() { shell.BeginAssetRename(); }});
             actions->Add({.id = "asset.move", .label = "Move", .enabled = selectedWritable, .invoke = [this]() {
                               shell.BeginAssetRename(); // the inline editor accepts a full path

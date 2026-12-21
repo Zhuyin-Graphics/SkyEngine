@@ -340,7 +340,6 @@ namespace sky::ui {
     private:
         friend class UIContext;
         friend class UIEventRouter;
-        static uint32_t nextId;
 
         void        RenewInputAttachment();
         void        CollectSubtreeInput(std::vector<InputCancellation> &out);

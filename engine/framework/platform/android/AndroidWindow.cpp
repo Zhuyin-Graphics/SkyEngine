@@ -228,19 +228,4 @@ namespace sky {
         }
     }
 
-    NativeWindow *NativeWindow::Create(const Descriptor &descriptor)
-    {
-        auto *platform = static_cast<AndroidPlatform *>(Platform::Get()->GetImpl());
-        if (platform->GetMainWindow() != nullptr) {
-            return nullptr; // Android owns one main surface per activity.
-        }
-        NativeWindow *window = new AndroidWindow();
-        if (!window->Init(descriptor)) {
-            delete window;
-            return nullptr;
-        }
-        platform->SetNativeWindow(static_cast<AndroidWindow *>(window));
-        return window;
-    }
-
 } // namespace sky

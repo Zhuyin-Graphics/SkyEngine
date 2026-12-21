@@ -24,10 +24,6 @@ namespace sky::editor {
 
     namespace uc = uidraw;
 
-    // Dock geometry constants shared by the shell and its dock widgets.
-    inline constexpr float kTabHeaderH        = 26.0f;
-    inline constexpr float kSplitterThickness = 6.0f;
-
     // Tab header row: one title per panel plus a close box; clicking a title
     // switches the active panel; dragging a title drives tab dock.
     class TabHeader : public sky::ui::UIElement {
@@ -69,8 +65,8 @@ namespace sky::editor {
                 const sky::ui::UIRect cellRect{left, b.top, left + cell, b.bottom};
                 skin.DrawTab(context, cellRect, titles[i], static_cast<int32_t>(i) == activeIndex,
                              static_cast<int32_t>(i) == hoverIndex);
-                const float closeX = cellRect.right - 14.0f;
-                uc::Text(context, "x", 12, sky::ui::UIRect{closeX, b.top, closeX + 10.0f, b.bottom}, th.colors.text,
+                const float closeX = cellRect.right - th.metrics.indentX;
+                uc::Text(context, "x", th.fonts.label, sky::ui::UIRect{closeX, b.top, closeX + th.metrics.padX, b.bottom}, th.colors.text,
                          textSystem);
             }
         }
@@ -138,11 +134,12 @@ namespace sky::editor {
 
         bool InCloseBox(float x, int32_t index) const
         {
-            const sky::ui::UIRect b = GetBounds();
-            const float span = std::max(1.0f, b.right - b.left);
-            const float cell = span / static_cast<float>(titles.size());
-            const float left = b.left + cell * static_cast<float>(index);
-            return x >= left + cell - 18.0f;
+            const UiMetrics      &m    = GetDefaultUiTheme().metrics;
+            const sky::ui::UIRect b    = GetBounds();
+            const float           span = std::max(1.0f, b.right - b.left);
+            const float           cell = span / static_cast<float>(titles.size());
+            const float           left = b.left + cell * static_cast<float>(index);
+            return x >= left + cell - (m.indentSmall + m.checkboxPad);
         }
 
         std::vector<std::string>     titles;
@@ -181,7 +178,7 @@ namespace sky::editor {
 
             // Grab band: reveals the hit area on hover/drag (kept subtle).
             if (active) {
-                uc::Fill(context, b, dragging ? 0x332E7CD6u : 0x1F2E7CD6u);
+                uc::Fill(context, b, uc::WithAlpha(th.colors.accentSoft, dragging ? 0.20f : 0.12f));
             }
 
             // Seam line (understated, UE-like).
@@ -195,17 +192,17 @@ namespace sky::editor {
 
             // Centered grip handle on hover/drag.
             if (active) {
-                constexpr float kGripLen = 22.0f;
-                constexpr float kGripThick = 3.0f;
+                const float gripLen   = th.metrics.listHeaderHeight;
+                const float gripThick = th.metrics.hairline;
                 if (horizontal) {
                     uc::Fill(context,
-                             sky::ui::UIRect{cx - kGripThick * 0.5f, cy - kGripLen * 0.5f, cx + kGripThick * 0.5f,
-                                             cy + kGripLen * 0.5f},
+                             sky::ui::UIRect{cx - gripThick * 0.5f, cy - gripLen * 0.5f, cx + gripThick * 0.5f,
+                                             cy + gripLen * 0.5f},
                              th.colors.textMuted);
                 } else {
                     uc::Fill(context,
-                             sky::ui::UIRect{cx - kGripLen * 0.5f, cy - kGripThick * 0.5f, cx + kGripLen * 0.5f,
-                                             cy + kGripThick * 0.5f},
+                             sky::ui::UIRect{cx - gripLen * 0.5f, cy - gripThick * 0.5f, cx + gripLen * 0.5f,
+                                             cy + gripThick * 0.5f},
                              th.colors.text);
                 }
             }
@@ -261,7 +258,7 @@ namespace sky::editor {
         const char *GetTypeName() const override { return "DropHighlight"; }
         void OnPaint(sky::ui::UIPaintContext &context) override
         {
-            uc::Fill(context, GetBounds(), 0x882E7CD6u);
+            uc::Fill(context, GetBounds(), uc::WithAlpha(GetDefaultUiTheme().colors.accentSoft, 0.53f));
         }
     };
 
@@ -275,11 +272,12 @@ namespace sky::editor {
 
         void OnPaint(sky::ui::UIPaintContext &context) override
         {
-            const UiTheme &th = GetDefaultUiTheme();
-            const sky::ui::UIRect b = GetBounds();
-            uc::Fill(context, b, 0xE0141414u);
+            const UiTheme        &th = GetDefaultUiTheme();
+            const sky::ui::UIRect b  = GetBounds();
+            uc::Fill(context, b, uc::WithAlpha(th.colors.window, 0.88f));
             uc::Border(context, b, th.colors.accent);
-            uc::Text(context, text, 12, sky::ui::UIRect{b.left + 8.0f, b.top, b.right - 8.0f, b.bottom}, th.colors.text,
+            uc::Text(context, text, th.fonts.label,
+                     sky::ui::UIRect{b.left + th.metrics.controlPad, b.top, b.right - th.metrics.controlPad, b.bottom}, th.colors.text,
                      textSystem);
         }
 

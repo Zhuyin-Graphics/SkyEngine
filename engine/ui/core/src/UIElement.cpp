@@ -6,7 +6,10 @@
 #include <ui/UIElement.h>
 #include <ui/UIPaintContext.h>
 
+#include <core/environment/Singleton.h>
+
 #include <algorithm>
+#include <atomic>
 
 namespace sky::ui {
 
@@ -54,9 +57,22 @@ namespace sky::ui {
         bool       previous;
     };
 
-    uint32_t UIElement::nextId = 1;
+    class UIElementIdAllocator : public Singleton<UIElementIdAllocator> {
+    public:
+        friend class Singleton<UIElementIdAllocator>;
 
-    UIElement::UIElement() : id(nextId++)
+        uint32_t Allocate()
+        {
+            return nextId.fetch_add(1, std::memory_order_relaxed);
+        }
+
+    private:
+        UIElementIdAllocator() = default;
+
+        std::atomic<uint32_t> nextId{1};
+    };
+
+    UIElement::UIElement() : id(UIElementIdAllocator::Get()->Allocate())
     {
     }
 

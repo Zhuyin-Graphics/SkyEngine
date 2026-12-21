@@ -13,18 +13,20 @@
 namespace sky {
     class IWindowEvent;
 
+    struct NativeWindowDescriptor {
+        uint32_t    width  = 1366;
+        uint32_t    height = 768;
+        std::string className;
+        std::string titleName;
+        void       *handle = nullptr;
+    };
+
     class NativeWindow : public IWindow {
     public:
+        using Descriptor = NativeWindowDescriptor;
+
         NativeWindow();
         ~NativeWindow() override;
-
-        struct Descriptor {
-            uint32_t    width  = 1366;
-            uint32_t    height = 768;
-            std::string className;
-            std::string titleName;
-            void       *handle = nullptr;
-        };
 
         static NativeWindow *Create(const Descriptor &);
 

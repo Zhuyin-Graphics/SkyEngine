@@ -6,23 +6,64 @@
 
 #include "logger/PlatformLog.h"
 
+#include <core/environment/Singleton.h>
+
+#include <atomic>
+#include <mutex>
 #include <stdarg.h>
 #include <string>
+#include <utility>
 #include <wchar.h>
 
 namespace sky {
 
-    LogOutputCallback Logger::sOutputCallback;
-    FILE             *Logger::sOutputStream = nullptr;
+    // Process-wide singleton so host stream/callback settings apply across all module DLLs.
+    class LoggerState : public Singleton<LoggerState> {
+    public:
+        friend class Singleton<LoggerState>;
+
+        void SetOutputCallback(LogOutputCallback cb)
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex);
+            outputCallback = std::move(cb);
+        }
+
+        LogOutputCallback CopyOutputCallback()
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex);
+            return outputCallback;
+        }
+
+        void SetOutputStream(FILE *stream)
+        {
+            outputStream.store(stream, std::memory_order_release);
+        }
+
+        FILE *GetOutputStream() const
+        {
+            return outputStream.load(std::memory_order_acquire);
+        }
+
+    private:
+        LoggerState() = default;
+
+        std::mutex          callbackMutex;
+        LogOutputCallback   outputCallback;
+        std::atomic<FILE *> outputStream{nullptr};
+    };
 
     void Logger::SetOutputCallback(LogOutputCallback callback)
     {
-        sOutputCallback = std::move(callback);
+        if (auto *state = LoggerState::Get()) {
+            state->SetOutputCallback(std::move(callback));
+        }
     }
 
     void Logger::SetOutputStream(FILE *stream)
     {
-        sOutputStream = stream;
+        if (auto *state = LoggerState::Get()) {
+            state->SetOutputStream(stream);
+        }
     }
 
     void Logger::Print(const char *tag, const char *type, const char *fmt, ...)
@@ -35,10 +76,15 @@ namespace sky {
         va_end(params);
         buffer[MAX_SIZE - 1] = '\0';
 
-        WritePlatformLog(sOutputStream, tag, type, buffer);
+        // Use TryGet so logging before Environment init or after Destroy/Detach never allocates.
+        auto *state  = LoggerState::TryGet();
+        FILE *stream = state != nullptr ? state->GetOutputStream() : nullptr;
+        WritePlatformLog(stream, tag, type, buffer);
 
-        if (sOutputCallback) {
-            sOutputCallback(tag, type, buffer);
+        if (state != nullptr) {
+            if (const auto callback = state->CopyOutputCallback()) {
+                callback(tag, type, buffer);
+            }
         }
     }
 
@@ -51,6 +97,9 @@ namespace sky {
         vswprintf(buffer, MAX_SIZE - 1, fmt, params);
         va_end(params);
         buffer[MAX_SIZE - 1] = '\0';
-        fwprintf(sOutputStream != nullptr ? sOutputStream : stdout, L"[%ls] [%ls] : %ls\n", tag, type, buffer);
+
+        auto *state  = LoggerState::TryGet();
+        FILE *stream = state != nullptr ? state->GetOutputStream() : nullptr;
+        fwprintf(stream != nullptr ? stream : stdout, L"[%ls] [%ls] : %ls\n", tag, type, buffer);
     }
 } // namespace sky

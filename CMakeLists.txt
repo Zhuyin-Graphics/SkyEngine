@@ -62,8 +62,9 @@ if(SKY_BUILD_TEST)
         CONSUMERS Aurora.ShaderTest Aurora.Shader.GpuTest Aurora.PipelineTest Aurora.Pipeline.GpuTest)
 endif()
 
-# Runtime selections also determine targeted module build dependencies.
+# Runtime selections and plugin target registrations determine editor build dependencies.
 if (TARGET SandboxEditor)
+    sky_set_dependency(TARGET SandboxEditor)
     sky_resolve_module_manifest(_sandbox_modules "${ENGINE_ROOT}/configs/modules_editor.json")
     add_dependencies(SandboxEditor ${_sandbox_modules})
 endif ()

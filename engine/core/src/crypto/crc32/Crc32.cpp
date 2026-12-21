@@ -23,7 +23,7 @@ namespace sky {
     namespace {
 
         // -----------------------------------------------------------------
-        // Fixed lookup tables (constexpr — evaluated at compile time,
+        // Fixed lookup tables (constexpr -- evaluated at compile time,
         // stored in .rodata; identical to a hand-written literal array)
         // -----------------------------------------------------------------
 
@@ -289,7 +289,7 @@ namespace sky {
         {
             crc = ~crc;
 
-            // 3-way parallel: process 3 × BLOCK bytes per iteration
+            // 3-way parallel: process 3 * BLOCK bytes per iteration
             while (size >= 3 * BLOCK) {
                 uint32_t crc0 = crc;
                 uint32_t crc1 = 0;
@@ -300,7 +300,7 @@ namespace sky {
                 const uint8_t *p2 = data + BLOCK * 2;
                 const uint8_t *end = p0 + BLOCK;
 
-                // Inner loop: 8× unrolled (64 bytes per stream per iteration)
+                // Inner loop: 8x unrolled (64 bytes per stream per iteration)
                 while (p0 < end) {
                     CrcPrefetch(p0 + PREFETCH_HORIZON);
                     CrcPrefetch(p1 + PREFETCH_HORIZON);
@@ -376,7 +376,7 @@ namespace sky {
     } // anonymous namespace
 
     // -----------------------------------------------------------------
-    // Public API — CRC32C
+    // Public API -- CRC32C
     // -----------------------------------------------------------------
 
     uint32_t Crc32C(const uint8_t *data, size_t size)
@@ -398,7 +398,7 @@ namespace sky {
     }
 
     // -----------------------------------------------------------------
-    // Public API — CRC32 IEEE (software only, no HW instruction)
+    // Public API -- CRC32 IEEE (software only, no HW instruction)
     // -----------------------------------------------------------------
 
     uint32_t CalcCrc32(const uint8_t *data, size_t size)

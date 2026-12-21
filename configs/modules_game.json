@@ -49,19 +49,23 @@
     },
     {
       "name": "JoltPhysicsModule",
-      "dependencies": []
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_JOLT"
     },
     {
       "name": "JoltPhysicsRenderModule",
-      "dependencies": []
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_JOLT"
     },
     {
       "name": "TerrainRender",
-      "dependencies": []
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_TERRAIN"
     },
     {
       "name": "VegetationRender",
-      "dependencies": []
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_VEGETATION"
     },
     {
       "name": "Animation.World",

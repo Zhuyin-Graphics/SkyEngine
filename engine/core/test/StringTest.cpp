@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by Copilot on 2026/3/15.
 //
 
@@ -33,12 +33,12 @@ TEST(StringTest, Utf8ToUtf16_Empty)
 
 TEST(StringTest, Utf8ToUtf16_CJK)
 {
-    // "你好" in UTF-8 is 6 bytes (0xE4BDA0 0xE5A5BD)
+    // U+4F60 U+597D in UTF-8 is 6 bytes (0xE4BDA0 0xE5A5BD)
     std::string src = "\xE4\xBD\xA0\xE5\xA5\xBD";
     std::wstring wide = Utf8ToUtf16(src);
     ASSERT_EQ(wide.size(), 2u);
-    ASSERT_EQ(wide[0], L'\u4F60'); // 你
-    ASSERT_EQ(wide[1], L'\u597D'); // 好
+    ASSERT_EQ(wide[0], L'\u4F60'); // U+4F60
+    ASSERT_EQ(wide[1], L'\u597D'); // U+597D
 }
 
 TEST(StringTest, Utf8Utf16_CJK_RoundTrip)
@@ -51,7 +51,7 @@ TEST(StringTest, Utf8Utf16_CJK_RoundTrip)
 
 TEST(StringTest, Utf8ToUtf16_TwoByte)
 {
-    // "café" — 'é' is U+00E9, encoded as 0xC3 0xA9
+    // "cafe" with U+00E9 (e-acute), encoded as 0xC3 0xA9
     std::string src = "caf\xC3\xA9";
     std::wstring wide = Utf8ToUtf16(src);
     ASSERT_EQ(wide.size(), 4u);
@@ -64,7 +64,7 @@ TEST(StringTest, Utf8ToUtf16_TwoByte)
 
 TEST(StringTest, Utf8ToUtf16_Surrogate)
 {
-    // U+1F600 (😀) in UTF-8: F0 9F 98 80
+    // U+1F600 (grinning face) in UTF-8: F0 9F 98 80
     std::string src = "\xF0\x9F\x98\x80";
     std::wstring wide = Utf8ToUtf16(src);
 

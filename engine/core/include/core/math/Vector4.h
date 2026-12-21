@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "core/math/Math.h"
+#include <core/math/Math.h>
 
 namespace sky {
 
@@ -66,7 +66,7 @@ namespace sky {
     };
 }
 
-#include "core/math/Vector4.inl"
+#include <core/math/Vector4.inl>
 
 namespace sky {
     static constexpr Vector4 VEC4_ZERO = Vector4();

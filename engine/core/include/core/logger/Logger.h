@@ -24,12 +24,7 @@ namespace sky {
         static void SetOutputCallback(LogOutputCallback callback);
 
         // Redirects the console stream used by Print/PrintW. Defaults to stdout.
-        // Call before other threads start logging so the change is not racy.
         static void SetOutputStream(FILE *stream);
-
-    private:
-        static LogOutputCallback sOutputCallback;
-        static FILE             *sOutputStream;
     };
 
 } // namespace sky

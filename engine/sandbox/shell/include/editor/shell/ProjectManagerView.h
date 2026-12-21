@@ -68,7 +68,7 @@ namespace sky::editor {
         sky::ui::UIEventResult OnPointerEvent(const sky::ui::UIPointerEvent &event) override;
 
         // Prepare owned container slots before layout/input or a geometry query.
-        void            SynchronizeLayout();
+        void            SynchronizeLayout() override;
         sky::ui::UIRect BannerRect() const;
         sky::ui::UIRect ListViewportRect() const;
         sky::ui::UIRect StatusRect() const;

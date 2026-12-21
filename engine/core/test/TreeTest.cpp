@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by blues on 2024/10/18.
 //
 
@@ -516,7 +516,7 @@ TEST(BvhTest, QueryAABBBasic)
     };
     bvh.Build(elems);
 
-    // Query near element 1 �� should find only element 1
+    // Query near element 1 -- should find only element 1
     std::vector<TestBvhElement> result;
     AABB query{Vector3(0.8f, -0.2f, -0.2f), Vector3(1.2f, 0.2f, 0.2f)};
     bvh.QueryAABB(query, [&result](const TestBvhElement &e) { result.push_back(e); });
@@ -606,7 +606,7 @@ TEST(BvhTest, QueryRayNoHit)
     };
     bvh.Build(elems);
 
-    // Ray along +Z at the origin �� misses all elements
+    // Ray along +Z at the origin -- misses all elements
     std::vector<TestBvhElement> result;
     bvh.QueryRay(VEC3_ZERO, VEC3_Z, 100.f,
                  [&result](const TestBvhElement &e) { result.push_back(e); });
@@ -696,7 +696,7 @@ TEST(BvhTest, LargeScaleAABBQuery)
 
     ASSERT_EQ(bvh.GetElementCount(), static_cast<uint32_t>(N));
 
-    // Query a 2��2��2 box around the origin
+    // Query a 2x2x2 box around the origin
     std::vector<TestBvhElement> result;
     bvh.QueryAABB(AABB{Vector3(-1.f, -1.f, -0.5f), Vector3(1.f, 1.f, 0.5f)},
                   [&result](const TestBvhElement &e) { result.push_back(e); });

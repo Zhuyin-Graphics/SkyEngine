@@ -167,14 +167,4 @@ namespace sky {
         pendingTextDeletes = 0;
     }
 
-    NativeWindow *NativeWindow::Create(const Descriptor &desc)
-    {
-        auto *implementation = Platform::Get()->GetImpl();
-        if (implementation == nullptr || implementation->GetType() != PlatformType::HarmonyOS) {
-            return nullptr;
-        }
-        auto window = std::make_unique<OHOSWindow>(static_cast<OHOSPlatform *>(implementation));
-        return window->Init(desc) ? window.release() : nullptr;
-    }
-
 } // namespace sky

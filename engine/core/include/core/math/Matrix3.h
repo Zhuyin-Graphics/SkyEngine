@@ -5,9 +5,9 @@
 
 #pragma once
 
-#include "core/math/Math.h"
-#include "core/math/Vector3.h"
-#include "core/math/Euler.h"
+#include <core/math/Math.h>
+#include <core/math/Vector3.h>
+#include <core/math/Euler.h>
 
 namespace sky {
 
@@ -47,4 +47,4 @@ namespace sky {
     };
 }
 
-#include "core/math/Matrix3.inl"
+#include <core/math/Matrix3.inl>

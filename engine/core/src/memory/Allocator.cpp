@@ -3,9 +3,14 @@
 //
 
 #include <core/memory/Allocator.h>
-#include "core/platform/Platform.h"
+#include <core/platform/Platform.h>
 
 #include <algorithm>
+#ifdef SKY_PLATFORM_WINDOWS
+    #include <malloc.h>
+#else
+    #include <cstdlib>
+#endif
 
 namespace sky {
 
@@ -34,27 +39,35 @@ namespace sky {
 
     void *SystemAllocator::Allocate(size_t size, size_t alignment)
     {
-        return impl->Allocate(size, alignment);
+        if (impl != nullptr) {
+            return impl->Allocate(size, alignment);
+        }
+        return AlignMalloc(size, alignment);
     }
 
     void SystemAllocator::Deallocate(void *ptr)
     {
-        impl->Deallocate(ptr);
+        if (impl != nullptr) {
+            impl->Deallocate(ptr);
+            return;
+        }
+        AlignFree(ptr);
     }
 
     void* AlignMalloc(size_t size, size_t alignment)
     {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
-            SKY_ASSERT("invalid align malloc");
+            SKY_ASSERT(false && "invalid align malloc");
             return nullptr;
         }
 
 #ifdef SKY_PLATFORM_WINDOWS
         return _aligned_malloc(size, alignment);
 #else
-        void* ptr = nullptr;
+        const size_t posixAlignment = std::max(alignment, sizeof(void *));
+        void*        ptr            = nullptr;
 
-        if (posix_memalign(&ptr, alignment, size) == 0) {
+        if (posix_memalign(&ptr, posixAlignment, size) == 0) {
             return ptr;
         }
 
@@ -67,7 +80,7 @@ namespace sky {
 #ifdef SKY_PLATFORM_WINDOWS
         _aligned_free(ptr);
 #else
-        free(ptr);
+        std::free(ptr);
 #endif
     }
 } // namespace sky

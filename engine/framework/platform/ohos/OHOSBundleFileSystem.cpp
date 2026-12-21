@@ -16,35 +16,6 @@ namespace sky {
     namespace {
         constexpr const char *TAG = "OHOSRawfile";
 
-        bool NormalizePath(std::string_view path, std::string &out)
-        {
-            out.clear();
-            if ((!path.empty() && (path.front() == '/' || path.front() == '\\')) || path.find('\0') != std::string_view::npos ||
-                path.find(':') != std::string_view::npos) {
-                return false;
-            }
-            size_t offset = 0;
-            while (offset < path.size()) {
-                const size_t end     = path.find_first_of("/\\", offset);
-                const auto   segment = path.substr(offset, (end == std::string_view::npos ? path.size() : end) - offset);
-                if (segment == "..") {
-                    out.clear();
-                    return false;
-                }
-                if (!segment.empty() && segment != ".") {
-                    if (!out.empty()) {
-                        out += '/';
-                    }
-                    out.append(segment);
-                }
-                if (end == std::string_view::npos) {
-                    break;
-                }
-                offset = end + 1;
-            }
-            return true;
-        }
-
         struct RawFileCloser {
             void operator()(RawFile64 *file) const
             {
@@ -283,7 +254,7 @@ namespace sky {
             FileSystemPtr CreateSubSystem(const std::string &path, bool createDir) override
             {
                 std::string name;
-                if (createDir || !NormalizePath(path, name)) {
+                if (createDir || !NormalizeLogicalPath(path, name, true)) {
                     return {};
                 }
                 name = base + name;
@@ -300,7 +271,7 @@ namespace sky {
         private:
             bool Resolve(const std::string &path, std::string &out) const
             {
-                if (!NormalizePath(path, out) || out.empty()) {
+                if (!NormalizeLogicalPath(path, out)) {
                     return false;
                 }
                 out = base + out;

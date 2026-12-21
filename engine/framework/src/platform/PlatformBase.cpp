@@ -179,7 +179,19 @@ namespace sky {
 
     void Platform::RevealInFileExplorer(const std::string &path)
     {
-        platform->RevealInFileExplorer(path);
+        if (platform != nullptr) {
+            platform->RevealInFileExplorer(path);
+        }
+    }
+
+    NativeWindow *Platform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        return platform != nullptr ? platform->CreateNativeWindow(desc) : nullptr;
+    }
+
+    bool Platform::OpenFileWithDefaultApp(const std::string &path)
+    {
+        return platform != nullptr && platform->OpenFileWithDefaultApp(path);
     }
 
     void Platform::StartTextInput()

@@ -14,7 +14,6 @@
 #include <editor/core/play/PlaySession.h>
 #include <editor/core/profiler/FrameProfilerModel.h>
 #include <editor/core/property/EditorPropertySource.h>
-#include <editor/core/property/PropertyModel.h>
 #include <editor/core/selection/SelectionService.h>
 #include <editor/shell/PreferencesDialog.h>
 #include <editor/widgets/TooltipHost.h>
@@ -52,6 +51,9 @@ namespace sky::editor {
     class EditorAssetCatalog;
     class AssetBrowserPanel;
     class AssetViewerWidget;
+    class DragGhost;
+    class IPanelChrome;
+    class SplitterHandle;
 
     // UI-linked editor shell.
     //
@@ -77,8 +79,6 @@ namespace sky::editor {
         void SetLogService(LogService *log);
         void SetCommandController(CommandController *console);
         void SetProfilerModel(FrameProfilerModel *model);
-        // Optional: the object the Inspector renders. Null shows an empty state.
-        void SetInspectorModel(PropertyModel *model);
 
         // Asset browser: the catalog it reads, plus handlers for invoking a registered asset
         // action by id and for opening an asset (product-load path).
@@ -136,6 +136,8 @@ namespace sky::editor {
         // Project export presets (`export_presets.json`), edited by the reflected
         // "Export Presets" panel; `path` is where edits are persisted.
         void SetExportPresets(sky::ExportPresets *presets, std::string path);
+        // Writes deferred export-preset edits on the main thread (called from tick/shutdown).
+        void FlushExportPresets();
 
         // Actions: the toolbar, menus, and keyboard shortcuts all drive
         // EditorActionRegistry entries by id (there are no per-command handlers).
@@ -297,6 +299,7 @@ namespace sky::editor {
             std::unique_ptr<sky::ui::UIEventRouter> router;
             std::string                             panelId;
             sky::ui::UIElement                     *view          = nullptr;
+            IPanelChrome                           *chrome        = nullptr;
             uint64_t                                themeRevision = 0;
             AssetViewerWidget                      *assetTool     = nullptr;
             Uuid                                    asset;
@@ -320,6 +323,14 @@ namespace sky::editor {
         void                                ApplyTheme(sky::ui::UIContext *target = nullptr);
         void                                CreateNode(LayoutNode *node, const sky::ui::UIRect &rect);
         void                                ApplyNode(LayoutNode *node, const sky::ui::UIRect &rect, size_t &panelCursor);
+        template <typename T>
+        std::unique_ptr<sky::ui::UIElement> TrackChromePanel(std::unique_ptr<T> panel)
+        {
+            if (panel != nullptr) {
+                panelChromes[panel.get()] = panel.get();
+            }
+            return panel;
+        }
         sky::ui::UIElement                 *CreatePanelView(const std::string &panelId);
         std::unique_ptr<sky::ui::UIElement> MakePanelView(const std::string &panelId);
         sky::ui::UIElement                 *AdoptView(const std::string &panelId, std::unique_ptr<sky::ui::UIElement> element);
@@ -347,7 +358,6 @@ namespace sky::editor {
         LogService                                           *logService        = nullptr;
         CommandController                                    *commandController = nullptr;
         FrameProfilerModel                                   *profilerModel     = nullptr;
-        PropertyModel                                        *inspectorModel    = nullptr;
         IEditorPropertySource                                *propertySource    = nullptr;
         float                                                 uiScale           = 1.0f;
         float                                                 deviceUiScale     = 1.0f;
@@ -365,6 +375,7 @@ namespace sky::editor {
         // (floating/hidden) so identity survives Rebuild.
         std::unordered_map<std::string, std::unique_ptr<sky::ui::UIElement>> detachedViews;
         std::unordered_map<std::string, sky::ui::UIElement *>                attachedViews;
+        std::unordered_map<const sky::ui::UIElement *, IPanelChrome *>       panelChromes;
 
         std::unordered_map<uint32_t, Surface>             surfaces;        // surfaceId -> floating UI
         std::unordered_map<std::string, uint32_t>         panelSurfaceIds; // panelId -> surfaceId
@@ -375,10 +386,10 @@ namespace sky::editor {
         uint64_t                                          mainThemeRevision = 0;
 
         std::vector<Slot>                              slots; // per-tab, matching tree traversal order
-        std::vector<sky::ui::UIElement *>              splitterHandles;
+        std::vector<SplitterHandle *>                  splitterHandles;
         std::vector<SplitterBand>                      splitterBands;
         sky::ui::UIElement                            *dropHighlight = nullptr;
-        sky::ui::UIElement                            *dragGhost     = nullptr;
+        DragGhost                                     *dragGhost     = nullptr;
         std::string                                    dragPanel;
         std::string                                    dragGhostText;
         std::string                                    pendingFloatPanel;
@@ -429,6 +440,7 @@ namespace sky::editor {
 
         sky::ExportPresets *exportPresets = nullptr;
         std::string         exportPresetsPath;
+        bool                exportPresetsDirty = false;
 
         std::string interactionStatus;
         std::string statusProject = "SkyEngine";

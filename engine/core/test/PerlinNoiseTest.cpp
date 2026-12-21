@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by blues on 2026/3/16.
 //
 
@@ -38,7 +38,7 @@ TEST(PerlinNoiseTest, Octave3DOutputRange)
 }
 
 // ---------------------------------------------------------------------------
-// Determinism: same seed → same output
+// Determinism: same seed -> same output
 // ---------------------------------------------------------------------------
 TEST(PerlinNoiseTest, Deterministic2D)
 {
@@ -64,7 +64,7 @@ TEST(PerlinNoiseTest, Deterministic3D)
 }
 
 // ---------------------------------------------------------------------------
-// Different seeds → different permutations → different output
+// Different seeds -> different permutations -> different output
 // ---------------------------------------------------------------------------
 TEST(PerlinNoiseTest, DifferentSeeds)
 {
@@ -83,7 +83,7 @@ TEST(PerlinNoiseTest, DifferentSeeds)
 }
 
 // ---------------------------------------------------------------------------
-// Continuity: nearby inputs → small difference
+// Continuity: nearby inputs -> small difference
 // ---------------------------------------------------------------------------
 TEST(PerlinNoiseTest, Continuity2D)
 {
@@ -115,7 +115,7 @@ TEST(PerlinNoiseTest, Continuity3D)
 // ---------------------------------------------------------------------------
 // Integer lattice points: noise should be exactly 0.5
 //   At integer coords, fractional part = 0, Fade(0) = 0,
-//   all gradients evaluate to 0 → raw noise = 0 → octave_01 = 0.5
+//   all gradients evaluate to 0 -> raw noise = 0 -> octave_01 = 0.5
 // ---------------------------------------------------------------------------
 TEST(PerlinNoiseTest, IntegerPointsReturnHalf2D)
 {
@@ -142,7 +142,7 @@ TEST(PerlinNoiseTest, IntegerPointsReturnHalf3D)
 }
 
 // ---------------------------------------------------------------------------
-// Octave accumulation: more octaves → finer detail, output still in [0,1]
+// Octave accumulation: more octaves -> finer detail, output still in [0,1]
 // ---------------------------------------------------------------------------
 TEST(PerlinNoiseTest, OctaveAccumulation)
 {

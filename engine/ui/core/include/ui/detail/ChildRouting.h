@@ -11,14 +11,8 @@
 
 namespace sky::ui {
 
-    // `event` is in the parent's untransformed layout space, as received from
-    // UIEventRouter. Maps it into each child's layout space, follows reverse
-    // paint order, and checks ancestor clips unless captured (or a popup requests
-    // capture). Clears `captured` before dispatching UP. `capturedPointerId`,
-    // when supplied, records the DOWN that established this direct capture and
-    // keeps other pointer ids from consuming or replacing it.
-    // `topmostFirst` is a legacy ordering flag;
-    // every container now follows z order, stable among equal-z siblings.
+    // Routes a parent-space pointer event to children in reverse z-order, respecting ancestor clips unless captured.
+    // Clears `captured` before UP dispatch; `capturedPointerId` pins direct capture to the originating DOWN pointer.
     UIEventResult RouteChildPointer(const std::vector<UIElementPtr> &children,
                                     UIElement                      *&captured,
                                     const UIPointerEvent            &event,

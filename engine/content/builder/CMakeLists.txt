@@ -25,7 +25,7 @@ sky_add_module(TARGET Content.Builder.Module
         Content.Builder.Static
         Framework
 )
-sky_add_dependency(TARGET Content.Builder.Module DEPENDENCIES Launcher SandboxEditor AssetTool)
+sky_add_dependency(TARGET Content.Builder.Module DEPENDENCIES SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     file(GLOB_RECURSE TEST_SRC test/*)

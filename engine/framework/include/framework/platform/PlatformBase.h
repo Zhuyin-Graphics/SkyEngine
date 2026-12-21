@@ -18,6 +18,9 @@
 
 namespace sky {
 
+    class NativeWindow;
+    struct NativeWindowDescriptor;
+
     struct PlatformInfo {
         void *application = nullptr;
     };
@@ -121,6 +124,16 @@ namespace sky {
         virtual void RevealInFileExplorer(const std::string &path)
         {
         }
+        virtual NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc)
+        {
+            (void)desc;
+            return nullptr;
+        }
+        virtual bool OpenFileWithDefaultApp(const std::string &path)
+        {
+            (void)path;
+            return false;
+        }
         virtual void StartTextInput()
         {
         }
@@ -181,6 +194,8 @@ namespace sky {
         bool ShowOpenFileDialog(void *owner, std::string &outPath, const std::string &title = {}, const std::string &filter = {}) const;
         bool ShowSaveFileDialog(void *owner, std::string &outPath, const std::string &title = {}, const std::string &filter = {}) const;
         void RevealInFileExplorer(const std::string &path);
+        NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc);
+        bool          OpenFileWithDefaultApp(const std::string &path);
         void StartTextInput();
         bool ShowTextInputDialog(const NativeTextInputOptions &options, NativeTextInputCallback callback);
         void HideTextInputDialog();

@@ -19,6 +19,13 @@ namespace sky {
             return GetPtr(true);
         }
 
+        // Non-creating lookup; returns nullptr when Environment or instance does not exist.
+        static T *TryGet()
+        {
+            auto *environment = Environment::TryGet();
+            return environment != nullptr ? static_cast<T *>(environment->Find(ID)) : nullptr;
+        }
+
         static void Destroy()
         {
             delete static_cast<T *>(Environment::Get()->UnRegister(ID));

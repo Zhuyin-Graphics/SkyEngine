@@ -3,6 +3,7 @@
 #include "SourceManifestTransaction.h"
 #include <atomic>
 #include <core/archive/MemoryStreamArchive.h>
+#include <core/hash/Fnv1a.h>
 #include <cstring>
 #include <framework/asset/AssetProduct.h>
 #include <limits>
@@ -10,10 +11,7 @@
 namespace sky {
     inline uint64_t BuildInputHash(std::span<const uint8_t> bytes)
     {
-        uint64_t hash = 14695981039346656037ULL;
-        for (const auto value : bytes)
-            hash = (hash ^ value) * 1099511628211ULL;
-        return hash;
+        return Fnv1a64(bytes);
     }
 
     inline void AppendBuildKey(std::string &key, std::string_view value)

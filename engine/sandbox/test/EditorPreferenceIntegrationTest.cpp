@@ -22,7 +22,7 @@
 namespace sky::editor::editor_preference_integration_test {
     struct PluginSettings {
         int32_t     value = 3;
-        std::string label = "插件 default";
+        std::string label = "\xE6\x8F\x92\xE4\xBB\xB6 default";
     };
     namespace {
         class ScaleInputProbe : public ui::UIElement {
@@ -189,7 +189,7 @@ namespace sky::editor::editor_preference_integration_test {
         ASSERT_NE(dialog, nullptr);
         ASSERT_EQ(dialog->GetPageCount(), 4);
         Edit(*dialog, "value", int32_t{17});
-        Edit(*dialog, "label", std::string("插件 saved"));
+        Edit(*dialog, "label", std::string("\xE6\x8F\x92\xE4\xBB\xB6 saved"));
         dialog->SetPageIndex(2);
         Edit(*dialog, "uiScale", 1.5f);
         EXPECT_EQ(plugin.value, 3);
@@ -219,7 +219,7 @@ namespace sky::editor::editor_preference_integration_test {
         const auto             loaded = reopened.Load(*pages);
         ASSERT_TRUE(loaded.Succeeded()) << loaded.message;
         EXPECT_EQ(plugin.value, 17);
-        EXPECT_EQ(plugin.label, "插件 saved");
+        EXPECT_EQ(plugin.label, "\xE6\x8F\x92\xE4\xBB\xB6 saved");
         EXPECT_FLOAT_EQ(freshEditor.uiScale, 1.5f);
         EXPECT_FLOAT_EQ(shell.GetSurfaceUiScale(), 2.25f);
         shell.SetPreferences(nullptr, {});

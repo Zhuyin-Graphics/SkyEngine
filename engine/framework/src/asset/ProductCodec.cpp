@@ -1,5 +1,7 @@
 #include <framework/asset/ProductCodec.h>
 
+#include "AssetIoInternal.h"
+
 #include <algorithm>
 #include <array>
 #include <core/archive/MemoryStreamArchive.h>
@@ -10,35 +12,11 @@
 
 namespace sky {
     namespace {
-        void WriteU32LE(uint8_t *dst, uint32_t value)
-        {
-            dst[0] = static_cast<uint8_t>(value & 0xFFu);
-            dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
-            dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
-            dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
-        }
-
-        void WriteU64LE(uint8_t *dst, uint64_t value)
-        {
-            for (int i = 0; i < 8; ++i) {
-                dst[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFu);
-            }
-        }
-
-        uint32_t ReadU32LE(const uint8_t *src)
-        {
-            return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) | (static_cast<uint32_t>(src[2]) << 16) |
-                   (static_cast<uint32_t>(src[3]) << 24);
-        }
-
-        uint64_t ReadU64LE(const uint8_t *src)
-        {
-            uint64_t value = 0;
-            for (int i = 0; i < 8; ++i) {
-                value |= static_cast<uint64_t>(src[i]) << (i * 8);
-            }
-            return value;
-        }
+        using asset_io::AppendU32LE;
+        using asset_io::ReadU32LE;
+        using asset_io::ReadU64LE;
+        using asset_io::WriteU32LE;
+        using asset_io::WriteU64LE;
 
         struct SpanReader {
             std::span<const uint8_t> data;
@@ -82,13 +60,6 @@ namespace sky {
                 return pos <= data.size() ? data.size() - pos : 0;
             }
         };
-
-        void AppendU32LE(std::vector<uint8_t> &buf, uint32_t value)
-        {
-            const size_t offset = buf.size();
-            buf.resize(offset + 4);
-            WriteU32LE(buf.data() + offset, value);
-        }
 
         void AppendBytes(std::vector<uint8_t> &buf, const void *data, size_t size)
         {

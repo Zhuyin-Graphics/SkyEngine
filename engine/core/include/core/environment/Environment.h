@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string_view>
@@ -14,6 +15,8 @@ namespace sky {
     class Environment {
     public:
         static Environment *Get();
+        // Non-creating atomic lookup safe during static init and post-Destroy teardown.
+        static Environment *TryGet() noexcept;
 
         static void Destroy();
 
@@ -31,9 +34,8 @@ namespace sky {
         void *FindOrCreate(uint64_t key, void *(*create)(), std::string_view debugTag = {});
 
     protected:
-        static Environment *instance;
-        static std::mutex   globalMutex;
-        static bool         attached;
+        static std::atomic<Environment *> instance;
+        static std::atomic<bool>          attached;
 
         Environment()  = default;
         ~Environment() = default;

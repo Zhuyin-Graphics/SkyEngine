@@ -38,10 +38,12 @@
     },
     {
       "name": "JoltPhysicsModule",
+      "buildOption": "SKY_BUILD_JOLT",
       "dependencies": []
     },
     {
       "name": "JoltPhysicsRenderModule",
+      "buildOption": "SKY_BUILD_JOLT",
       "dependencies": []
     },
     {

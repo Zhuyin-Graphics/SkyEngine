@@ -7,44 +7,62 @@
 
 namespace sky {
 
-    Environment *Environment::instance = nullptr;
-    std::mutex   Environment::globalMutex;
-    bool         Environment::attached = false;
+    namespace {
+        // Intentional leak avoids static-destruction-order UB when late destructors log.
+        std::mutex &GlobalEnvironmentMutex()
+        {
+            static auto *mtx = new std::mutex();
+            return *mtx;
+        }
+    } // namespace
+
+    std::atomic<Environment *> Environment::instance{nullptr};
+    std::atomic<bool>          Environment::attached{false};
+
+    Environment *Environment::TryGet() noexcept
+    {
+        return instance.load(std::memory_order_acquire);
+    }
 
     Environment *Environment::Get()
     {
-        if (instance == nullptr) {
-            std::lock_guard<std::mutex> lock(globalMutex);
-            if (instance == nullptr) {
-                instance = new Environment();
+        Environment *env = instance.load(std::memory_order_acquire);
+        if (env == nullptr) {
+            std::lock_guard<std::mutex> lock(GlobalEnvironmentMutex());
+            env = instance.load(std::memory_order_relaxed);
+            if (env == nullptr) {
+                env = new Environment();
+                instance.store(env, std::memory_order_release);
             }
         }
-        return instance;
+        return env;
     }
 
     void Environment::Destroy()
     {
-        if (instance != nullptr) {
-            delete instance;
-            instance = nullptr;
-        }
+        std::lock_guard<std::mutex> lock(GlobalEnvironmentMutex());
+        Environment                *env = instance.exchange(nullptr, std::memory_order_acq_rel);
+        attached.store(false, std::memory_order_release);
+        delete env;
     }
 
     void Environment::Attach(Environment *env)
     {
-        instance = env;
-        attached = env != nullptr;
+        std::lock_guard<std::mutex> lock(GlobalEnvironmentMutex());
+        instance.store(env, std::memory_order_release);
+        attached.store(env != nullptr, std::memory_order_release);
     }
 
     void Environment::Detach()
     {
-        instance = nullptr;
-        attached = false;
+        std::lock_guard<std::mutex> lock(GlobalEnvironmentMutex());
+        instance.store(nullptr, std::memory_order_release);
+        attached.store(false, std::memory_order_release);
     }
 
     bool Environment::IsAttached()
     {
-        return attached;
+        return attached.load(std::memory_order_acquire);
     }
 
     void Environment::Register(uint64_t key, void *ptr, std::string_view debugTag)

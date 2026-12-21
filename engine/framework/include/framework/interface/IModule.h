@@ -60,13 +60,7 @@ namespace sky {
         sky::Environment::Detach();                                                                                                                  \
     }
 
-// Module registration for static bundling. When the module is compiled into the
-// host (`SKY_MODULE_STATIC`), it exposes a uniquely-named factory instead of the
-// `StartModule` dlopen shim, so several modules link together without symbol
-// clashes; a generated registration cpp calls `sky_module_create_<tag>()` for each.
-// `SKY_MODULE_TAG` is injected per module by `sky_add_module()` (the target name with
-// non-identifier chars replaced by '_'), so the factory name always matches the
-// generated registration without the module hand-writing a tag.
+// Static bundling (`SKY_MODULE_STATIC`) exposes a unique `SKY_MODULE_TAG` factory per module to avoid dlopen symbol clashes.
 #if defined(SKY_MODULE_STATIC)
     #define SKY_MODULE_CAT_(a, b) a##b
     #define SKY_MODULE_CAT(a, b)  SKY_MODULE_CAT_(a, b)

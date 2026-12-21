@@ -347,7 +347,7 @@ namespace sky::editor {
         }
         context.PopClip();
 
-        const uint32_t thumbColor = (scrollDrag || hoverScroll) ? uc::color::Text : th.colors.scrollBar;
+        const uint32_t thumbColor = (scrollDrag || hoverScroll) ? th.colors.text : th.colors.scrollBar;
         uc::ScrollBar(context, content, contentHeight, scroll, thumbColor);
         if (auto popup = ActivePopup(); popup != nullptr) {
             popup->PaintPopup(*this, context);

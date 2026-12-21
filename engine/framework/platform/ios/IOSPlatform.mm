@@ -312,6 +312,16 @@ namespace sky {
         }
     }
 
+    NativeWindow *IOSPlatform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        NativeWindow *window = new IOSWindow();
+        if (!window->Init(desc)) {
+            delete window;
+            window = nullptr;
+        }
+        return window;
+    }
+
     void IOSPlatform::SetFrameCallback(std::function<void()> callback)
     {
         frameCallback = std::move(callback);

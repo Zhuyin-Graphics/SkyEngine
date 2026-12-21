@@ -4,15 +4,8 @@
 
 #include <editor/shell/AssetViewerWidget.h>
 
-#include <core/platform/Platform.h>
 #include <framework/asset/AssetDataBase.h>
-
-#if defined(SKY_PLATFORM_WINDOWS)
-// Declared manually to avoid <windows.h> macro pollution (e.g. RGB) in this TU.
-extern "C" __declspec(dllimport) void *__stdcall ShellExecuteW(
-    void *hwnd, const wchar_t *op, const wchar_t *file, const wchar_t *params, const wchar_t *dir, int show);
-    #pragma comment(lib, "shell32.lib")
-#endif
+#include <framework/platform/PlatformBase.h>
 
 #include <editor/core/EditorCore.h>
 #include <editor/core/asset/AssetCookService.h>
@@ -44,16 +37,10 @@ namespace sky::editor {
 
         namespace uc = uidraw;
 
-        constexpr uint32_t kTextSize    = 12;
-        constexpr float    kRowHeight   = 20.0f;
-        constexpr float    kPad         = 10.0f;
-        constexpr float    kMinW        = 480.0f;
-        constexpr float    kMinH        = 320.0f;
-        constexpr float    kGrip        = 16.0f;
-        constexpr float    kPanelGap    = 8.0f;
-        constexpr float    kScrollbarW  = 8.0f;
-        constexpr float    kTargetFormH = 172.0f; // fallback height when a form has no preferred height
-        constexpr float    kCardMaxH    = 160.0f; // cap per-target card so long settings scroll inside the card
+        constexpr float kMinW        = 480.0f;
+        constexpr float kMinH        = 320.0f;
+        constexpr float kTargetFormH = 172.0f; // fallback height when a form has no preferred height
+        constexpr float kCardMaxH    = 160.0f; // cap per-target card so long settings scroll inside the card
 
         // The viewer assigns each scrollable child's final rectangle after
         // measuring its column. This element supplies only the shared clip.
@@ -718,7 +705,8 @@ namespace sky::editor {
 
     sky::ui::UIRect AssetViewerWidget::PanelRect() const
     {
-        return standalone ? GetBounds() : CenteredPanel(panelW, panelH, kMinW, kMinH);
+        const float scale = skin.Theme().scale;
+        return standalone ? GetBounds() : CenteredPanel(panelW, panelH, kMinW * scale, kMinH * scale);
     }
     bool AssetViewerWidget::WantsPointerCapture() const
     {
@@ -734,21 +722,24 @@ namespace sky::editor {
         CancelFormInteractions();
     }
 
-    sky::ui::UIRect AssetViewerWidget::ContentRect(const sky::ui::UIRect &panel) const
-    {
-        const float header = skin.Theme().metrics.panelHeaderHeight;
-        return {panel.left, panel.top + header, panel.right, panel.bottom};
-    }
-
     sky::ui::UIRect AssetViewerWidget::RightRect(const sky::ui::UIRect &content) const
     {
+        const float pad      = skin.Theme().metrics.padX;
         const float previewW = customPreview != nullptr ? (content.right - content.left) * 0.38f : 0.f;
-        return {content.left + previewW + kPad, content.top + kPad, content.right - kPad, content.bottom - kPad};
+        return {content.left + previewW + pad, content.top + pad, content.right - pad, content.bottom - pad};
+    }
+
+    float AssetViewerWidget::ContentViewTop(const sky::ui::UIRect &right) const
+    {
+        const UiMetrics &m = skin.Theme().metrics;
+        return right.top + 2.0f * m.rowHeight + m.hairline;
     }
 
     sky::ui::UIRect AssetViewerWidget::CloseRect(const sky::ui::UIRect &panel) const
     {
-        return {panel.right - 26.0f, panel.top + 6.0f, panel.right - 6.0f, panel.top + 26.0f};
+        const UiMetrics &m    = skin.Theme().metrics;
+        const float      size = std::max(m.iconSize, m.panelHeaderHeight - 2.0f * m.hairline);
+        return {panel.right - m.cellPadding - size, panel.top + m.hairline, panel.right - m.cellPadding, panel.top + m.hairline + size};
     }
 
     void AssetViewerWidget::SaveAsset()
@@ -783,34 +774,24 @@ namespace sky::editor {
         if (db == nullptr || !db->GetAbsoluteSourcePath(asset, sourcePath) || sourcePath.empty()) {
             return;
         }
-#if defined(SKY_PLATFORM_WINDOWS)
-        const std::wstring wide(sourcePath.begin(), sourcePath.end());
-        ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
-#endif
+        if (auto *platform = Platform::Get(); platform != nullptr) {
+            platform->OpenFileWithDefaultApp(sourcePath);
+        }
     }
 
     sky::ui::UIRect AssetViewerWidget::ResizeRect(const sky::ui::UIRect &panel) const
     {
-        return {panel.right - kGrip, panel.bottom - kGrip, panel.right, panel.bottom};
+        const float grip = skin.Theme().metrics.iconSize;
+        return {panel.right - grip, panel.bottom - grip, panel.right, panel.bottom};
     }
 
     sky::ui::UIRect AssetViewerWidget::ScrollTrackRect() const
     {
-        const sky::ui::UIRect right   = RightRect(ContentRect(PanelRect()));
-        const float           viewTop = right.top + 2.0f * kRowHeight + 4.0f;
-        return {right.right - kScrollbarW, viewTop, right.right, right.bottom};
-    }
-
-    sky::ui::UIRect AssetViewerWidget::ScrollThumbRect() const
-    {
-        const sky::ui::UIRect track     = ScrollTrackRect();
-        const float           viewH     = std::max(0.0f, track.bottom - track.top);
-        const float           maxScroll = std::max(0.0f, contentTotal - contentViewH);
-        const float           span      = contentTotal > 0.0f ? std::min(1.0f, contentViewH / contentTotal) : 1.0f;
-        const float           thumbH    = std::max(24.0f, viewH * span);
-        const float           t         = maxScroll > 0.0f ? contentScroll / maxScroll : 0.0f;
-        const float           thumbTop  = track.top + (viewH - thumbH) * t;
-        return {track.left + 1.0f, thumbTop, track.right - 1.0f, thumbTop + thumbH};
+        const UiMetrics      &m       = skin.Theme().metrics;
+        const sky::ui::UIRect body    = bodyArea != nullptr ? bodyArea->GetBounds() : skin.PanelContentRect(PanelRect());
+        const sky::ui::UIRect right   = RightRect(body);
+        const float           viewTop = ContentViewTop(right);
+        return {right.right - m.scrollBarWidth, viewTop, right.right, right.bottom};
     }
 
     void AssetViewerWidget::ArrangeChildren(const sky::ui::UIRect & /*content*/)
@@ -827,29 +808,33 @@ namespace sky::editor {
         arrangingContent = false;
         if (!IsOpen())
             return;
+        const UiTheme        &theme   = skin.Theme();
+        const UiMetrics      &m       = theme.metrics;
         const sky::ui::UIRect content = skin.PanelContentRect(PanelRect());
 
         // Menu bar (a direct child above the toolbar, below the close prompt) and the
         // toolbar+body dock below it.
-        const float menuH = skin.Theme().metrics.menuBarHeight;
+        const float menuH = m.menuBarHeight;
         menuBar->Arrange({content.left, content.top, content.right, content.top + menuH});
         topDock->Arrange({content.left, content.top + menuH, content.right, content.bottom});
         if (customPreview) {
             const auto body = bodyArea->GetBounds();
-            customPreview->Arrange({body.left + kPad, body.top + kPad, body.left + body.Width() * .38f, body.bottom - kPad});
+            customPreview->Arrange({body.left + m.padX, body.top + m.padX, body.left + body.Width() * .38f, body.bottom - m.padX});
         }
         const sky::ui::UIRect right   = RightRect(bodyArea->GetBounds());
-        const float           viewTop = right.top + 2.0f * kRowHeight + 4.0f;
+        const float           viewTop = ContentViewTop(right);
         const float           viewH   = std::max(0.0f, right.bottom - viewTop);
         contentViewH                  = viewH;
 
         // Right region scrolls as one: the DATA section (asset view) then one form per cook target.
-        const bool hasData = (customContent != nullptr) || (dataView != nullptr);
+        const bool  hasData     = (customContent != nullptr) || (dataView != nullptr);
+        const float targetFormH = kTargetFormH * theme.scale;
+        const float cardMaxH    = kCardMaxH * theme.scale;
 
         float formsTotal = 0.0f;
         for (auto &tp : panels) {
-            const float formH = std::min((tp.view != nullptr) ? tp.view->GetPreferredHeight() : kTargetFormH, kCardMaxH);
-            tp.h              = kRowHeight + formH + kPanelGap;
+            const float formH = std::min((tp.view != nullptr) ? tp.view->GetPreferredHeight() : targetFormH, cardMaxH);
+            tp.h              = m.rowHeight + formH + m.itemSpacing;
             formsTotal += tp.h;
         }
 
@@ -858,23 +843,23 @@ namespace sky::editor {
                 return dataView->GetPreferredHeight();
             }
             if (customContent != nullptr) {
-                const float height  = viewDocument.document && viewDocument.document->FitsContentToViewport() ? std::max(0.f, viewH - kPanelGap)
-                                                                                                              : std::numeric_limits<float>::infinity();
+                const float height = viewDocument.document && viewDocument.document->FitsContentToViewport() ? std::max(0.f, viewH - m.itemSpacing)
+                                                                                                             : std::numeric_limits<float>::infinity();
                 const auto  desired = customContent->MeasureDesired({{}, {std::max(0.0f, width), height}});
-                return std::max(desired.height, kRowHeight);
+                return std::max(desired.height, m.rowHeight);
             }
             return 0.0f;
         };
         float                 dataH  = measureData(right.Width());
-        const bool            hasBar = formsTotal + (hasData ? dataH + kPanelGap : 0.0f) > viewH + 0.5f;
-        const float           barW   = hasBar ? kScrollbarW : 0.0f;
+        const bool            hasBar = formsTotal + (hasData ? dataH + m.itemSpacing : 0.0f) > viewH + 0.5f;
+        const float           barW   = hasBar ? m.scrollBarWidth : 0.0f;
         const sky::ui::UIRect contentRight{right.left, right.top, std::max(right.left, right.right - barW), right.bottom};
         if (hasBar && customContent != nullptr) {
             // Reserve a stable scrollbar column, then measure at the exact
             // width that will be arranged (including any extra wrapped lines).
             dataH = measureData(contentRight.Width());
         }
-        contentTotal          = formsTotal + (hasData ? dataH + kPanelGap : 0.0f);
+        contentTotal          = formsTotal + (hasData ? dataH + m.itemSpacing : 0.0f);
         const float maxScroll = std::max(0.0f, contentTotal - viewH);
         contentScroll         = std::clamp(contentScroll, 0.0f, maxScroll);
 
@@ -894,7 +879,7 @@ namespace sky::editor {
             // reconstructing it by subtracting absolute-coordinate edges.
             dataElement->ArrangeIfNeeded({contentRight.left, top, contentRight.right, bottom}, {contentRight.Width(), dataH});
             dataElement->SetVisible(visible);
-            py += dataH + kPanelGap;
+            py += dataH + m.itemSpacing;
         } else {
             if (customContent != nullptr) {
                 customContent->SetVisible(false);
@@ -905,8 +890,8 @@ namespace sky::editor {
         }
 
         for (auto &tp : panels) {
-            const float formTop    = py + kRowHeight;
-            const float formBottom = py + kRowHeight + (tp.h - kRowHeight - kPanelGap);
+            const float formTop    = py + m.rowHeight;
+            const float formBottom = py + m.rowHeight + (tp.h - m.rowHeight - m.itemSpacing);
             const bool  visible    = tp.settings.IsValid() && (formBottom > viewTop) && (formTop < right.bottom);
             tp.view->Arrange({contentRight.left, formTop, contentRight.right, formBottom});
             tp.view->SetVisible(visible);
@@ -921,50 +906,48 @@ namespace sky::editor {
         }
         PaintBackdrop(context);
 
+        const UiTheme        &theme = skin.Theme();
+        const UiMetrics      &m     = theme.metrics;
+        const UiColors       &c     = theme.colors;
         const sky::ui::UIRect panel = PanelRect();
         skin.DrawPanel(context, panel, assetName.empty() ? std::string("Asset Viewer") : assetName, true);
-        const sky::ui::UIRect body     = bodyArea->GetBounds();
+        const sky::ui::UIRect body  = bodyArea->GetBounds();
         const sky::ui::UIRect right = RightRect(body);
 
-        uc::Text(context, assetName + "  [" + assetType + "]", kTextSize, {right.left, right.top, right.right, right.top + kRowHeight},
-                 uc::color::Text, textSystem);
+        uc::Text(context, assetName + "  [" + assetType + "]", theme.fonts.label, {right.left, right.top, right.right, right.top + m.rowHeight},
+                 c.text, textSystem);
         auto status = viewDocument.document ? viewDocument.document->Status() : assetPath;
-        uc::Text(context, status, kTextSize, {right.left, right.top + kRowHeight, right.right, right.top + 2.0f * kRowHeight}, uc::color::TextMuted,
-                 textSystem);
+        uc::Text(context, status, theme.fonts.label, {right.left, right.top + m.rowHeight, right.right, right.top + 2.0f * m.rowHeight},
+                 c.textMuted, textSystem);
 
-        const float         viewTop      = right.top + 2.0f * kRowHeight + 4.0f;
+        const float         viewTop      = ContentViewTop(right);
         const bool          hasBar       = contentTotal > contentViewH + 0.5f;
-        const float         contentRight = right.right - (hasBar ? kScrollbarW : 0.0f);
+        const float         contentRight = right.right - (hasBar ? m.scrollBarWidth : 0.0f);
         float               py           = viewTop - contentScroll;
         sky::ui::UIElement *dataElement  = customContent != nullptr ? customContent : static_cast<sky::ui::UIElement *>(dataView);
         if (dataElement != nullptr) {
-            py += dataElement->GetBounds().Height() + kPanelGap;
+            py += dataElement->GetBounds().Height() + m.itemSpacing;
         }
         for (const auto &tp : panels) {
-            const sky::ui::UIRect labelRect{right.left, py, contentRight, py + kRowHeight};
+            const sky::ui::UIRect labelRect{right.left, py, contentRight, py + m.rowHeight};
             if (labelRect.bottom > viewTop && labelRect.top < right.bottom) {
                 skin.DrawSectionHeader(context, labelRect, tp.target);
             }
             py += tp.h;
         }
 
-        // Outer scrollbar (hover + drag + wheel): one bar for the whole right region.
+        // Outer scrollbar (drag + wheel): one bar for the whole right region.
         if (hasBar) {
-            const sky::ui::UIRect track = ScrollTrackRect();
-            uc::RoundedField(context, track, uc::color::Section, uc::color::BorderSoft, kScrollbarW * 0.5f);
-            const sky::ui::UIRect thumb      = ScrollThumbRect();
-            const auto            thumbColor = (dragScroll || hoverScroll) ? uc::color::Text : uc::color::TextMuted;
-            uc::RoundedField(context, thumb, thumbColor, uc::color::BorderSoft, kScrollbarW * 0.5f);
+            skin.DrawScrollbar(context, ScrollTrackRect(), contentTotal, contentScroll);
         }
 
         const sky::ui::UIRect close = CloseRect(panel);
-        uc::Text(context, "x", kTextSize, close, hoverClose ? uc::color::Text : uc::color::TextMuted, textSystem, uc::HAlign::Center,
-                 uc::VAlign::Middle, true);
+        uc::Text(context, "x", theme.fonts.label, close, hoverClose ? c.text : c.textMuted, textSystem, uc::HAlign::Center, uc::VAlign::Middle, true);
 
         const sky::ui::UIRect grip      = ResizeRect(panel);
-        const auto            gripColor = (hoverResize || resizing) ? uc::color::Text : uc::color::TextDisabled;
+        const auto            gripColor = (hoverResize || resizing) ? c.text : c.textDisabled;
         if (!standalone)
-            uc::Text(context, "//", kTextSize, grip, gripColor, textSystem, uc::HAlign::Center, uc::VAlign::Middle, true);
+            uc::Text(context, "//", theme.fonts.label, grip, gripColor, textSystem, uc::HAlign::Center, uc::VAlign::Middle, true);
     }
 
     sky::ui::UIEventResult AssetViewerWidget::OnPointerEvent(const sky::ui::UIPointerEvent &event)
@@ -1004,8 +987,12 @@ namespace sky::editor {
 
         if (event.action == sky::ui::UIPointerAction::MOVE) {
             if (resizing) {
-                panelW = std::clamp(resizeStartW + (event.x - resizeStartX), kMinW, GetBounds().right - 2.0f * kPad);
-                panelH = std::clamp(resizeStartH + (event.y - resizeStartY), kMinH, GetBounds().bottom - 2.0f * kPad);
+                const UiTheme &theme = skin.Theme();
+                const float    minW  = kMinW * theme.scale;
+                const float    minH  = kMinH * theme.scale;
+                const float    pad   = theme.metrics.padX;
+                panelW               = std::clamp(resizeStartW + (event.x - resizeStartX), minW, std::max(minW, GetBounds().right - 2.0f * pad));
+                panelH               = std::clamp(resizeStartH + (event.y - resizeStartY), minH, std::max(minH, GetBounds().bottom - 2.0f * pad));
                 MarkArrangeDirty();
                 return sky::ui::UIEventResult::HANDLED;
             }
@@ -1018,7 +1005,6 @@ namespace sky::editor {
             }
             hoverClose  = CloseRect(panel).Contains(event.x, event.y);
             hoverResize = !standalone && ResizeRect(panel).Contains(event.x, event.y);
-            hoverScroll = contentTotal > contentViewH && ScrollTrackRect().Contains(event.x, event.y);
             MarkPaintDirty();
         } else if (event.action == sky::ui::UIPointerAction::DOWN) {
             if (CloseRect(panel).Contains(event.x, event.y)) {
@@ -1029,11 +1015,11 @@ namespace sky::editor {
                 resizing     = true;
                 resizeStartX = event.x;
                 resizeStartY = event.y;
-                resizeStartW = panelW;
-                resizeStartH = panelH;
+                resizeStartW = panel.Width();
+                resizeStartH = panel.Height();
                 return sky::ui::UIEventResult::HANDLED;
             }
-            if (contentTotal > contentViewH && ScrollTrackRect().Contains(event.x, event.y)) {
+            if (contentTotal > contentViewH + 0.5f && ScrollTrackRect().Contains(event.x, event.y)) {
                 dragScroll            = true;
                 scrollDragStartY      = event.y;
                 scrollDragStartScroll = contentScroll;
@@ -1047,8 +1033,9 @@ namespace sky::editor {
             if (RouteContentPointer(event) == sky::ui::UIEventResult::HANDLED) {
                 return sky::ui::UIEventResult::HANDLED;
             }
-            const sky::ui::UIRect right = RightRect(ContentRect(panel));
-            if (right.Contains(event.x, event.y) && contentTotal > contentViewH) {
+            const sky::ui::UIRect body  = bodyArea != nullptr ? bodyArea->GetBounds() : skin.PanelContentRect(panel);
+            const sky::ui::UIRect right = RightRect(body);
+            if (right.Contains(event.x, event.y) && contentTotal > contentViewH + 0.5f) {
                 contentScroll = std::clamp(contentScroll - event.wheelDelta * 0.6f, 0.0f, contentTotal - contentViewH);
                 MarkArrangeDirty();
             }

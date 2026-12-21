@@ -218,6 +218,20 @@ namespace sky {
         AndroidNativeTextInput::Get()->Hide();
     }
 
+    NativeWindow *AndroidPlatform::CreateNativeWindow(const NativeWindowDescriptor &descriptor)
+    {
+        if (GetMainWindow() != nullptr) {
+            return nullptr; // Android owns one main surface per activity.
+        }
+        NativeWindow *window = new AndroidWindow();
+        if (!window->Init(descriptor)) {
+            delete window;
+            return nullptr;
+        }
+        SetNativeWindow(static_cast<AndroidWindow *>(window));
+        return window;
+    }
+
     void AndroidPlatform::StartTextInput()
     {
         if (app != nullptr) {

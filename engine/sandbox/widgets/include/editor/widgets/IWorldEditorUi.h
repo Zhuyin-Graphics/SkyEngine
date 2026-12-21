@@ -26,5 +26,10 @@ namespace sky::editor {
         virtual std::unique_ptr<INewWorldDialog> CreateNewWorldDialog(sky::ui::UITextSystem *text)         = 0;
         // Only panels created by this provider are accepted; unknown elements are unchanged.
         virtual void BindDocument(sky::ui::UIElement *element, IWorldDocument *document, bool refresh) = 0;
+        virtual void SetPanelTitleBarVisible(sky::ui::UIElement *element, bool visible)
+        {
+            (void)element;
+            (void)visible;
+        }
     };
 } // namespace sky::editor

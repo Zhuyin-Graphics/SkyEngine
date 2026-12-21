@@ -74,10 +74,10 @@ namespace sky::editor::file_preference_storage_test {
 
     TEST_F(FilePreferenceStorageTest, CreatesParentsAndPreservesBinaryBytesAcrossFreshInstances)
     {
-        const auto  path = root / fs::path(u8"设置目录") / fs::path(u8"偏好.json");
+        const auto  path = root / fs::path(u8"\xE8\xAE\xBE\xE7\xBD\xAE\xE7\x9B\xAE\xE5\xBD\x95") / fs::path(u8"\xE5\x81\x8F\xE5\xA5\xBD.json");
         std::string expected(85000, 'x');
         expected.replace(42, 3, std::string("\0\r\n", 3));
-        expected += " UTF-8: 插件";
+        expected += " UTF-8: \xE6\x8F\x92\xE4\xBB\xB6";
         {
             FilePreferenceStorage storage(path);
             EXPECT_EQ(storage.GetPath(), path);
@@ -185,7 +185,7 @@ namespace sky::editor::file_preference_storage_test {
                 PreferencePageRegistry::Get()->Clear();
             }
         } reset;
-        Settings   live{17, "saved 插件"};
+        Settings   live{17, "saved \xE6\x8F\x92\xE4\xBB\xB6"};
         const auto path = root / "preferences.json";
         pages->Add({"plugin", "Plugin", &live, GetTypeNode(TypeInfo<Settings>::RegisteredId())});
         {
@@ -200,7 +200,7 @@ namespace sky::editor::file_preference_storage_test {
         PreferencesPersistence restarted(std::make_shared<FilePreferenceStorage>(path));
         ASSERT_TRUE(restarted.Load(*pages).Succeeded());
         EXPECT_EQ(restored.value, 17);
-        EXPECT_EQ(restored.label, "saved 插件");
+        EXPECT_EQ(restored.label, "saved \xE6\x8F\x92\xE4\xBB\xB6");
         Put(path, "{ malformed existing document");
         std::vector<PreferenceValue> values;
         ASSERT_TRUE(CapturePreferenceValues(pages->GetPages(), values).Succeeded());

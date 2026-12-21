@@ -8,6 +8,3 @@ endif ()
 if (TARGET McpIpc.Static)
     add_subdirectory(sky_mcp)
 endif ()
-
-#add_subdirectory(assettools)
-#add_subdirectory(terrain)

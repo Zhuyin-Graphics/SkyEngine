@@ -11,6 +11,7 @@
 #include <core/logger/Logger.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *TAG = "LinuxPlatform";
@@ -263,6 +265,41 @@ namespace sky {
 
     void LinuxPlatform::RevealInFileExplorer(const std::string & /*path*/)
     {
+    }
+
+    NativeWindow *LinuxPlatform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        NativeWindow *window = new LinuxWindow();
+        if (!window->Init(desc)) {
+            delete window;
+            return nullptr;
+        }
+        return window;
+    }
+
+    bool LinuxPlatform::OpenFileWithDefaultApp(const std::string &path)
+    {
+        if (path.empty()) {
+            return false;
+        }
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            return false;
+        }
+        if (pid == 0) {
+            const pid_t grandchild = ::fork();
+            if (grandchild == 0) {
+                ::execlp("xdg-open", "xdg-open", path.c_str(), static_cast<char *>(nullptr));
+                ::_exit(127);
+            }
+            ::_exit(grandchild < 0 ? 1 : 0);
+        }
+        int   status = 0;
+        pid_t waited = -1;
+        do {
+            waited = ::waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
 
 } // namespace sky

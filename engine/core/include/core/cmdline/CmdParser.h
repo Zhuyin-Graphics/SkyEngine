@@ -4,20 +4,21 @@
 
 #pragma once
 
-#include <string>
-#include <vector>
-#include <unordered_map>
-#include <sstream>
-#include <stdexcept>
 #include <algorithm>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace sky {
 
     template <typename T>
     struct CmdValueTag {
         std::string defaultValue;
-        bool hasDefault = false;
+        bool        hasDefault = false;
     };
 
     template <typename T>
@@ -48,54 +49,102 @@ namespace sky {
     public:
         CmdParseResult() = default;
 
+        bool IsValid() const { return error.empty(); }
+        explicit operator bool() const { return IsValid(); }
+        const std::string &GetError() const { return error; }
+
         size_t count(const std::string &name) const
         {
-            auto it = values_.find(name);
+            const auto it = values_.find(name);
             return (it != values_.end() && it->second.set) ? 1 : 0;
         }
 
         struct Proxy {
-            const std::vector<std::string> &raw;
+            const std::vector<std::string> *raw = nullptr;
 
             template <typename T>
-            T as() const;
+            bool TryAs(T &out) const;
+
+            template <typename T>
+            T as() const
+            {
+                T value{};
+                TryAs(value);
+                return value;
+            }
         };
 
         Proxy operator[](const std::string &name) const
         {
-            auto it = values_.find(name);
+            const auto it = values_.find(name);
             if (it == values_.end()) {
-                throw std::runtime_error("Option '" + name + "' not found");
+                return Proxy{nullptr};
             }
-            return Proxy{it->second.rawValues};
+            return Proxy{&it->second.rawValues};
+        }
+
+        template <typename T>
+        bool TryGetValue(const std::string &name, T &out) const
+        {
+            const auto it = values_.find(name);
+            if (it == values_.end() || !it->second.set) {
+                return false;
+            }
+            return Proxy{&it->second.rawValues}.TryAs(out);
+        }
+
+        template <typename T>
+        T GetValue(const std::string &name, T fallback = T{}) const
+        {
+            T out{};
+            return TryGetValue(name, out) ? out : fallback;
         }
 
     private:
         friend class CmdOptions;
 
         struct Entry {
-            bool set = false;
+            bool                     set = false;
             std::vector<std::string> rawValues;
         };
         std::unordered_map<std::string, Entry> values_;
+        std::string                            error;
     };
 
     template <>
-    inline std::string CmdParseResult::Proxy::as<std::string>() const
+    inline bool CmdParseResult::Proxy::TryAs<std::string>(std::string &out) const
     {
-        return raw.empty() ? std::string{} : raw.back();
+        if (raw == nullptr || raw->empty()) {
+            return false;
+        }
+        out = raw->back();
+        return true;
     }
 
     template <>
-    inline std::vector<std::string> CmdParseResult::Proxy::as<std::vector<std::string>>() const
+    inline bool CmdParseResult::Proxy::TryAs<std::vector<std::string>>(std::vector<std::string> &out) const
     {
-        return raw;
+        if (raw == nullptr) {
+            return false;
+        }
+        out = *raw;
+        return true;
     }
 
     template <>
-    inline uint32_t CmdParseResult::Proxy::as<uint32_t>() const
+    inline bool CmdParseResult::Proxy::TryAs<uint32_t>(uint32_t &out) const
     {
-        return raw.empty() ? 0u : static_cast<uint32_t>(std::stoul(raw.back()));
+        if (raw == nullptr || raw->empty()) {
+            return false;
+        }
+        const std::string &text   = raw->back();
+        uint32_t           parsed = 0;
+        const auto [ptr, ec]      = std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
+        if (ec != std::errc() || ptr != text.data() + text.size()) {
+            return false;
+        }
+        out = parsed;
+        return true;
     }
 
     class CmdOptions {
@@ -128,39 +177,47 @@ namespace sky {
 
         void allow_unrecognised_options() { allowUnrecognised_ = true; }
 
-        CmdParseResult parse(int argc, const char *const *argv) const
+        bool Parse(int argc, const char *const *argv, CmdParseResult &result) const
         {
-            CmdParseResult result;
-            for (auto &[name, info] : optionMap_) {
+            result = CmdParseResult{};
+            for (const auto &[name, info] : optionMap_) {
+                (void)info;
                 result.values_[name] = {};
             }
 
+            if (argv == nullptr) {
+                return argc <= 1;
+            }
             for (int i = 1; i < argc; ++i) {
+                if (argv[i] == nullptr) {
+                    continue;
+                }
                 std::string arg = argv[i];
                 std::string name;
                 std::string val;
-                bool hasVal = false;
+                bool        hasVal = false;
 
                 if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
-                    auto eq = arg.find('=');
+                    const auto eq = arg.find('=');
                     if (eq != std::string::npos) {
-                        name = arg.substr(2, eq - 2);
-                        val = arg.substr(eq + 1);
+                        name   = arg.substr(2, eq - 2);
+                        val    = arg.substr(eq + 1);
                         hasVal = true;
                     } else {
                         name = arg.substr(2);
                     }
                 } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] != '-') {
-                    std::string shortKey = arg.substr(1, 1);
-                    auto it = shortToLong_.find(shortKey);
+                    const std::string shortKey = arg.substr(1, 1);
+                    const auto        it       = shortToLong_.find(shortKey);
                     if (it != shortToLong_.end()) {
                         name = it->second;
                         if (arg.size() > 2) {
-                            val = arg.substr(2);
+                            val    = arg.substr(2);
                             hasVal = true;
                         }
                     } else if (!allowUnrecognised_) {
-                        throw std::runtime_error("Unknown option: " + arg);
+                        result.error = "Unknown option: " + arg;
+                        return false;
                     } else {
                         continue;
                     }
@@ -168,16 +225,17 @@ namespace sky {
                     continue;
                 }
 
-                auto optIt = optionMap_.find(name);
+                const auto optIt = optionMap_.find(name);
                 if (optIt == optionMap_.end()) {
                     if (!allowUnrecognised_) {
-                        throw std::runtime_error("Unknown option: --" + name);
+                        result.error = "Unknown option: --" + name;
+                        return false;
                     }
                     continue;
                 }
 
                 auto &entry = result.values_[name];
-                entry.set = true;
+                entry.set   = true;
 
                 if (optIt->second.takesValue && !hasVal) {
                     if (i + 1 < argc) {
@@ -191,7 +249,7 @@ namespace sky {
                 }
             }
 
-            for (auto &[optName, info] : optionMap_) {
+            for (const auto &[optName, info] : optionMap_) {
                 auto &entry = result.values_[optName];
                 if (!entry.set && info.hasDefault) {
                     entry.set = true;
@@ -199,6 +257,18 @@ namespace sky {
                 }
             }
 
+            return true;
+        }
+
+        bool Parse(int argc, char **argv, CmdParseResult &result) const
+        {
+            return Parse(argc, const_cast<const char *const *>(argv), result);
+        }
+
+        CmdParseResult parse(int argc, const char *const *argv) const
+        {
+            CmdParseResult result;
+            Parse(argc, argv, result);
             return result;
         }
 
@@ -211,7 +281,7 @@ namespace sky {
         {
             std::ostringstream os;
             os << program_ << " - " << description_ << "\n\nOptions:\n";
-            for (auto &info : optionList_) {
+            for (const auto &info : optionList_) {
                 os << "  ";
                 if (!info.shortName.empty()) {
                     os << "-" << info.shortName << ", ";
@@ -235,10 +305,10 @@ namespace sky {
                     const std::string &defaultValue = {}, bool hasDefault = false)
         {
             std::string shortName, longName;
-            auto comma = flags.find(',');
+            const auto  comma = flags.find(',');
             if (comma != std::string::npos) {
                 shortName = Trim(flags.substr(0, comma));
-                longName = Trim(flags.substr(comma + 1));
+                longName  = Trim(flags.substr(comma + 1));
             } else {
                 longName = Trim(flags);
             }
@@ -253,9 +323,9 @@ namespace sky {
 
         static std::string Trim(const std::string &s)
         {
-            auto start = s.find_first_not_of(' ');
+            const auto start = s.find_first_not_of(' ');
             if (start == std::string::npos) return {};
-            auto end = s.find_last_not_of(' ');
+            const auto end = s.find_last_not_of(' ');
             return s.substr(start, end - start + 1);
         }
 
@@ -263,17 +333,17 @@ namespace sky {
             std::string shortName;
             std::string longName;
             std::string description;
-            bool takesValue = false;
+            bool        takesValue = false;
             std::string defaultValue;
-            bool hasDefault = false;
+            bool        hasDefault = false;
         };
 
-        std::string program_;
-        std::string description_;
-        std::unordered_map<std::string, OptionInfo> optionMap_;
-        std::vector<OptionInfo> optionList_;
+        std::string                                  program_;
+        std::string                                  description_;
+        std::unordered_map<std::string, OptionInfo>  optionMap_;
+        std::vector<OptionInfo>                      optionList_;
         std::unordered_map<std::string, std::string> shortToLong_;
-        bool allowUnrecognised_ = false;
+        bool                                         allowUnrecognised_ = false;
     };
 
 } // namespace sky

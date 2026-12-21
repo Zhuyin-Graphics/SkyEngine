@@ -39,6 +39,8 @@ namespace sky {
         bool ShowOpenFileDialog(void *owner, std::string &outPath, const std::string &title, const std::string &filter) override;
         bool ShowSaveFileDialog(void *owner, std::string &outPath, const std::string &title, const std::string &filter) override;
         void RevealInFileExplorer(const std::string &path) override;
+        NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc) override;
+        bool          OpenFileWithDefaultApp(const std::string &path) override;
 
         // Records the first created window as the main window.
         void SetMainWindow(void *handle)

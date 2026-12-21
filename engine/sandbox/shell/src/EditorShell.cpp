@@ -151,10 +151,6 @@ namespace sky::editor {
     {
         profilerModel = value;
     }
-    void EditorShell::SetInspectorModel(PropertyModel *model)
-    {
-        inspectorModel = model;
-    }
 
     void EditorShell::SetPropertySource(IEditorPropertySource *source)
     {
@@ -239,10 +235,11 @@ namespace sky::editor {
             return fallback;
         };
 
-        RegisterPanelView("viewport",
-                          [this, t = titleOf("viewport", "Viewport")]() { return std::unique_ptr<sky::ui::UIElement>(new ShellPanel(t)); });
+        RegisterPanelView("viewport", [this, t = titleOf("viewport", "Viewport")]() {
+            return TrackChromePanel(std::make_unique<ShellPanel>(t, textSystem));
+        });
         RegisterPanelView("outliner", [this, t = titleOf("outliner", "Outliner")]() {
-            return std::unique_ptr<sky::ui::UIElement>(new OutlinerPanel(selection, textSystem, t, propertySource));
+            return TrackChromePanel(std::make_unique<OutlinerPanel>(selection, textSystem, t, propertySource));
         });
         RegisterPanelView("inspector", [this, t = titleOf("inspector", "Inspector")]() {
             return std::unique_ptr<sky::ui::UIElement>(new ReflectedInspectorPanel(textSystem, propertySource, selection, t));
@@ -256,17 +253,17 @@ namespace sky::editor {
                 textSystem, [this]() { return exportPresets; },
                 [this]() {
                     if (exportPresets != nullptr && !exportPresetsPath.empty()) {
-                        exportPresets->Save(exportPresetsPath);
+                        exportPresetsDirty = true;
                     }
                 },
                 t));
         });
         RegisterPanelView("refldemo", [this, t = titleOf("refldemo", "Reflection Demo")]() { return CreateReflectionDemoPanel(textSystem, t); });
         RegisterPanelView("outputlog", [this, t = titleOf("outputlog", "Output Log")]() {
-            return std::unique_ptr<sky::ui::UIElement>(new OutputLogPanel(logService, textSystem, t));
+            return TrackChromePanel(std::make_unique<OutputLogPanel>(logService, textSystem, t));
         });
         RegisterPanelView("console", [this, t = titleOf("console", "Console")]() {
-            return std::unique_ptr<sky::ui::UIElement>(new ConsolePanel(commandController, textSystem, t));
+            return TrackChromePanel(std::make_unique<ConsolePanel>(commandController, textSystem, t));
         });
         RegisterPanelView("assets", [this, t = titleOf("assets", "Assets")]() {
             auto panel = std::make_unique<AssetBrowserPanel>(t);
@@ -277,10 +274,10 @@ namespace sky::editor {
             panel->SetOpenHandler(assetOpenHandler);
             panel->SetRenameHandler(assetRenameHandler);
             assetPanel = panel.get();
-            return std::unique_ptr<sky::ui::UIElement>(std::move(panel));
+            return TrackChromePanel(std::move(panel));
         });
         RegisterPanelView("profiler", [this, t = titleOf("profiler", "FrameGraph Profiler")]() {
-            return std::unique_ptr<sky::ui::UIElement>(new FrameGraphProfilerPanel(profilerModel, textSystem, t));
+            return TrackChromePanel(std::make_unique<FrameGraphProfilerPanel>(profilerModel, textSystem, t));
         });
     }
 
@@ -298,12 +295,9 @@ namespace sky::editor {
             element = it->second();
         }
         if (element == nullptr) {
-            element = std::make_unique<ShellPanel>(title);
+            element = TrackChromePanel(std::make_unique<ShellPanel>(title, textSystem));
         }
         element->AddStyleClass("panel");
-        if (auto *frame = dynamic_cast<ShellPanel *>(element.get())) {
-            frame->SetTextSystem(textSystem);
-        }
         element->SetName(panelId);
         return element;
     }
@@ -373,11 +367,13 @@ namespace sky::editor {
         if (const auto it = attachedViews.find(panelId); it != attachedViews.end()) {
             sky::ui::UIElement *raw = it->second;
             attachedViews.erase(it);
+            panelChromes.erase(raw);
             return context->GetRoot()->RemoveChild(raw);
         }
         if (const auto it = detachedViews.find(panelId); it != detachedViews.end()) {
             auto owned = std::move(it->second);
             detachedViews.erase(it);
+            panelChromes.erase(owned.get());
             return owned;
         }
         return nullptr;
@@ -421,11 +417,27 @@ namespace sky::editor {
         surface.context->GetTheme() = context->GetTheme();
         surface.panelId             = panelId;
 
+        IPanelChrome *preservedChrome = nullptr;
+        if (const auto it = attachedViews.find(panelId); it != attachedViews.end()) {
+            if (const auto cit = panelChromes.find(it->second); cit != panelChromes.end()) {
+                preservedChrome = cit->second;
+            }
+        } else if (const auto it = detachedViews.find(panelId); it != detachedViews.end()) {
+            if (const auto cit = panelChromes.find(it->second.get()); cit != panelChromes.end()) {
+                preservedChrome = cit->second;
+            }
+        }
+
         std::unique_ptr<sky::ui::UIElement> view = TakePanelView(panelId);
         if (view == nullptr) {
             view = MakePanelView(panelId);
+            if (const auto cit = panelChromes.find(view.get()); cit != panelChromes.end()) {
+                preservedChrome = cit->second;
+                panelChromes.erase(cit);
+            }
         }
-        surface.view = surface.context->AddChild(std::move(view));
+        surface.chrome = preservedChrome;
+        surface.view   = surface.context->AddChild(std::move(view));
         SynchronizeDefaultUiTheme(*surface.context->GetRoot(), surface.themeRevision);
         SynchronizePanelLayout(surface.view);
         surface.view->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
@@ -455,6 +467,9 @@ namespace sky::editor {
             Surface &surface = sit->second;
             if (surface.view != nullptr) {
                 if (auto owned = surface.context->GetRoot()->RemoveChild(surface.view)) {
+                    if (surface.chrome != nullptr) {
+                        panelChromes[owned.get()] = surface.chrome;
+                    }
                     detachedViews[panelId] = std::move(owned);
                 }
             }
@@ -800,11 +815,14 @@ namespace sky::editor {
     {
         splitterHandles.clear();
         splitterBands.clear();
+        dropHighlight = nullptr;
+        dragGhost     = nullptr;
         if (layoutModel == nullptr || layoutModel->IsEmpty()) {
             return;
         }
+        const float      splitterThickness = GetDefaultUiTheme().metrics.cellPadding;
         const LayoutRect content{contentRect.left, contentRect.top, contentRect.right, contentRect.bottom};
-        CollectSplitterBands(layoutModel->GetRoot(), content, kSplitterThickness, splitterBands);
+        CollectSplitterBands(layoutModel->GetRoot(), content, splitterThickness, splitterBands);
         for (const auto &band : splitterBands) {
             auto handle = std::make_unique<SplitterHandle>();
             handle->SetBand(band);
@@ -814,11 +832,15 @@ namespace sky::editor {
                 }
             });
             handle->SetOnDragEnd([this]() { layoutDirty = true; });
-            splitterHandles.push_back(context->AddChild(std::move(handle)));
+            SplitterHandle *rawHandle = handle.get();
+            context->AddChild(std::move(handle));
+            splitterHandles.push_back(rawHandle);
         }
         dropHighlight = context->AddChild(std::make_unique<DropHighlight>());
         dropHighlight->SetVisible(false);
-        dragGhost = context->AddChild(std::make_unique<DragGhost>(textSystem));
+        auto ghost = std::make_unique<DragGhost>(textSystem);
+        dragGhost  = ghost.get();
+        context->AddChild(std::move(ghost));
         dragGhost->SetVisible(false);
     }
 
@@ -827,16 +849,17 @@ namespace sky::editor {
         if (splitterHandles.empty() || layoutModel == nullptr) {
             return;
         }
+        const float               splitterThickness = GetDefaultUiTheme().metrics.cellPadding;
         const LayoutRect          content{contentRect.left, contentRect.top, contentRect.right, contentRect.bottom};
         std::vector<SplitterBand> bands;
-        CollectSplitterBands(layoutModel->GetRoot(), content, kSplitterThickness, bands);
+        CollectSplitterBands(layoutModel->GetRoot(), content, splitterThickness, bands);
         if (bands.size() != splitterHandles.size()) {
             pendingRebuild = true;
             return;
         }
         splitterBands = bands;
         for (size_t i = 0; i < bands.size(); ++i) {
-            if (auto *handle = dynamic_cast<SplitterHandle *>(splitterHandles[i])) {
+            if (SplitterHandle *handle = splitterHandles[i]; handle != nullptr) {
                 handle->SetBand(bands[i]);
                 handle->Arrange(sky::ui::UIRect{bands[i].rect.left, bands[i].rect.top, bands[i].rect.right, bands[i].rect.bottom});
             }
@@ -883,11 +906,12 @@ namespace sky::editor {
         }
         UpdateDropHighlight(x, y);
         if (dragGhost != nullptr) {
-            if (auto *ghost = dynamic_cast<DragGhost *>(dragGhost)) {
-                ghost->SetText(dragGhostText);
-            }
-            const float ghostWidth = std::max(60.0f, uc::TextWidth(dragGhostText, 12, textSystem) + 20.0f);
-            dragGhost->Arrange(sky::ui::UIRect{x + 12.0f, y + 12.0f, x + 12.0f + ghostWidth, y + 12.0f + 24.0f});
+            dragGhost->SetText(dragGhostText);
+            const UiTheme &th = GetDefaultUiTheme();
+            const float    ghostWidth =
+                std::max(th.metrics.sliderValueWidth + th.metrics.hairline, uc::TextWidth(dragGhostText, th.fonts.label, textSystem) + 2.0f * th.metrics.padX);
+            const float offset = th.metrics.sliderKnobWidth;
+            dragGhost->Arrange(sky::ui::UIRect{x + offset, y + offset, x + offset + ghostWidth, y + offset + th.metrics.rowHeight});
             dragGhost->SetVisible(true);
             dragGhost->MarkPaintDirty();
         }
@@ -905,7 +929,7 @@ namespace sky::editor {
         }
         const Slot     &slot         = slots[static_cast<size_t>(slotIndex)];
         sky::ui::UIRect zone         = slot.rect;
-        const float     headerBottom = slot.rect.top + kTabHeaderH;
+        const float     headerBottom = slot.rect.top + GetDefaultUiTheme().metrics.tabHeaderHeight;
         if (y >= headerBottom) {
             const LayoutRect body{slot.rect.left, headerBottom, slot.rect.right, slot.rect.bottom};
             const float      hw = body.Width() * 0.5f;
@@ -936,7 +960,7 @@ namespace sky::editor {
             return;
         }
         DockPosition position     = DockPosition::CENTER;
-        const float  headerBottom = slot.rect.top + kTabHeaderH;
+        const float  headerBottom = slot.rect.top + GetDefaultUiTheme().metrics.tabHeaderHeight;
         if (y >= headerBottom) {
             const LayoutRect body{slot.rect.left, headerBottom, slot.rect.right, slot.rect.bottom};
             position = ResolveDockPosition(body, x, y, 0.25f);
@@ -987,8 +1011,11 @@ namespace sky::editor {
         if (router == nullptr) {
             return sky::StandardCursor::Arrow;
         }
-        if (auto *handle = dynamic_cast<SplitterHandle *>(router->GetHovered())) {
-            return handle->IsHorizontal() ? sky::StandardCursor::ResizeHorizontal : sky::StandardCursor::ResizeVertical;
+        const sky::ui::UIElement *hovered = router->GetHovered();
+        for (const SplitterHandle *handle : splitterHandles) {
+            if (handle == hovered) {
+                return handle->IsHorizontal() ? sky::StandardCursor::ResizeHorizontal : sky::StandardCursor::ResizeVertical;
+            }
         }
         return sky::StandardCursor::Arrow;
     }
@@ -1050,8 +1077,10 @@ namespace sky::editor {
                 slot.body = body; // already recorded in `panels` by AdoptView
                 // The tab header shows the title, so hide the panel's own title bar.
                 if (slot.header != nullptr) {
-                    if (auto *chrome = dynamic_cast<IPanelChrome *>(body)) {
-                        chrome->SetTitleBarVisible(false);
+                    if (const auto cit = panelChromes.find(body); cit != panelChromes.end() && cit->second != nullptr) {
+                        cit->second->SetTitleBarVisible(false);
+                    } else if (auto *worldUi = Interface<IWorldEditorUi>::Get()->GetApi()) {
+                        worldUi->SetPanelTitleBarVisible(body, false);
                     }
                 }
             }
@@ -1102,7 +1131,7 @@ namespace sky::editor {
             sky::ui::UIRect       bodyRect = inner;
             if (slot.header != nullptr) {
                 sky::ui::UIRect headerRect = inner;
-                headerRect.bottom          = inner.top + kTabHeaderH;
+                headerRect.bottom          = inner.top + GetDefaultUiTheme().metrics.tabHeaderHeight;
                 slot.header->Arrange(headerRect);
                 bodyRect.top = headerRect.bottom;
             }
@@ -1370,8 +1399,20 @@ namespace sky::editor {
 
     void EditorShell::SetExportPresets(sky::ExportPresets *presets, std::string path)
     {
-        exportPresets     = presets;
-        exportPresetsPath = std::move(path);
+        exportPresets      = presets;
+        exportPresetsPath  = std::move(path);
+        exportPresetsDirty = false;
+    }
+
+    void EditorShell::FlushExportPresets()
+    {
+        if (!exportPresetsDirty) {
+            return;
+        }
+        exportPresetsDirty = false;
+        if (exportPresets != nullptr && !exportPresetsPath.empty()) {
+            exportPresets->Save(exportPresetsPath);
+        }
     }
 
     void EditorShell::SetPreferences(PreferencePageRegistry *registry, std::function<void()> onApplied)
@@ -1586,6 +1627,7 @@ namespace sky::editor {
 
     void EditorShell::TickAssetViews(float delta)
     {
+        FlushExportPresets();
         OpenPendingAssetTools();
         if (assetViewerElement) {
             assetViewerElement->Tick(delta);
