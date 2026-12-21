@@ -738,3 +738,107 @@ TEST(ParticleWorld, EmitsLifecycleBurstAggregatedDeathSignalsAndDrivesParticleCu
     ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), cueEffectId);
     world.Reset(nullptr);
 }
+
+TEST(ParticleWorld, ParticleCueDrainsAndReclaimsBurstAndStateWindowInstances)
+{
+    ParticleSystemDesc cueDesc;
+    cueDesc.settings.fixedBounds = {{-10.f, -10.f, -10.f}, {10.f, 10.f, 10.f}};
+    auto cueEm                   = MakeParticleEmitterPreset(ParticlePresetKind::SPARKS, Name("cue_drain"));
+    cueEm.simTarget              = ParticleSimTarget::CPU;
+    cueEm.simSpace               = ParticleSimSpace::WORLD;
+    cueEm.capacity               = 64u;
+    cueEm.emitterInit            = {ParticleStageOpNode{Name("life"), true,
+                                                        EmitterLifecycleOp{5.0f, 0.f, ParticleLoopMode::INFINITE, 1u}}};
+    cueEm.emitterUpdate          = {ParticleStageOpNode{Name("burst"), true, SpawnBurstOp{0.f, 4u, 4u, 1u, 0.f, 1.f}},
+                                    ParticleStageOpNode{Name("rate"), true, SpawnRateOp{MakeFloatConst(30.f)}}};
+    InitAttributesOp cueInit;
+    cueInit.lifetime    = MakeFloatConst(0.20f);
+    cueInit.size        = MakeFloatConst(0.25f);
+    cueEm.particleSpawn = {ParticleStageOpNode{Name("init"), true, cueInit}};
+    cueDesc.emitters.push_back(std::move(cueEm));
+    const auto cueData = CompilePreview(cueDesc);
+
+    CounterPtr<World> world(World::CreateWorld());
+    ASSERT_TRUE(world);
+    auto *system = new ParticleSystem();
+    world->AddSubSystem(Name(ParticleSystem::NAME.data()), system);
+
+    auto *actor = world->CreateActor("WarriorCue");
+    ASSERT_TRUE(actor);
+    auto *cueComp = actor->AddComponent<ParticleCueComponent>();
+    ASSERT_TRUE(cueComp);
+    const Uuid effectId = Uuid::Create();
+
+    ParticleCueEntry burstEntry;
+    burstEntry.signalTag     = "vfx.burst";
+    burstEntry.effect        = TaggedAssetRef<"ParticleEffect">(effectId);
+    burstEntry.mode          = ParticleCueMode::BurstAtSignal;
+    burstEntry.burstDuration = 0.10f;
+
+    ParticleCueEntry stateEntry;
+    stateEntry.signalTag            = "vfx.trail";
+    stateEntry.effect               = TaggedAssetRef<"ParticleEffect">(effectId);
+    stateEntry.mode                 = ParticleCueMode::StateWindowFollow;
+    stateEntry.followStateTransform = true;
+
+    cueComp->SetListenSelf(true);
+    cueComp->SetCues({burstEntry, stateEntry});
+    ParticlePreviewEffectRegistry::Get()->Set(world->GetRuntimeId(), effectId, cueData);
+
+    world->StartSimulation();
+
+    // 1. BurstAtSignal emits particles, then stops spawning after burstDuration and drains naturally to 0.
+    WorldSignal burstSig;
+    burstSig.actor = actor->GetUuid();
+    burstSig.name  = Name("vfx.burst");
+    world->DispatchSignal(burstSig);
+    EXPECT_EQ(system->GetActiveCueInstanceCount(), 1u);
+
+    world->Tick(0.05f);
+    EXPECT_GT(system->GetActiveParticleCount(), 0u);
+    EXPECT_EQ(system->GetActiveCueInstanceCount(), 1u);
+
+    // Advance past burstDuration (0.10s) and particle lifetime (0.20s): particles must keep aging and die.
+    for (int i = 0; i < 12; ++i) {
+        world->Tick(0.05f);
+    }
+    EXPECT_EQ(system->GetActiveParticleCount(), 0u);
+    EXPECT_EQ(system->GetActiveCueInstanceCount(), 0u);
+
+    // 2. StateWindowFollow stays alive across StateTick, then drains naturally after StateEnd without freezing.
+    const Uuid  stateId = Uuid::Create();
+    Transform   tr;
+    tr.translation = Vector3{1.f, 1.f, 1.f};
+    WorldSignal beginSig;
+    beginSig.actor = actor->GetUuid();
+    beginSig.name  = Name("vfx.trail");
+    beginSig.Set(Name("phase"), Name("StateBegin")).Set(Name("stateId"), stateId).Set(Name("transform"), tr);
+    world->DispatchSignal(beginSig);
+
+    world->Tick(0.05f);
+    EXPECT_GT(system->GetActiveParticleCount(), 0u);
+    EXPECT_EQ(system->GetActiveCueInstanceCount(), 1u);
+
+    tr.translation = Vector3{2.f, 1.f, 1.f};
+    WorldSignal tickSig = beginSig;
+    tickSig.Set(Name("phase"), Name("StateTick")).Set(Name("transform"), tr);
+    world->DispatchSignal(tickSig);
+    world->Tick(0.05f);
+    EXPECT_GT(system->GetActiveParticleCount(), 0u);
+
+    WorldSignal endSig = tickSig;
+    endSig.Set(Name("phase"), Name("StateEnd")).Set(Name("endReason"), Name("Completed"));
+    world->DispatchSignal(endSig);
+
+    // Immediately after StateEnd particles are still draining (not popped), then reach 0 after lifetime expires.
+    world->Tick(0.05f);
+    EXPECT_GT(system->GetActiveParticleCount(), 0u);
+    for (int i = 0; i < 10; ++i) {
+        world->Tick(0.05f);
+    }
+    EXPECT_EQ(system->GetActiveParticleCount(), 0u);
+    EXPECT_EQ(system->GetActiveCueInstanceCount(), 0u);
+
+    ParticlePreviewEffectRegistry::Get()->Clear(world->GetRuntimeId(), effectId);
+    world.Reset(nullptr);
+}

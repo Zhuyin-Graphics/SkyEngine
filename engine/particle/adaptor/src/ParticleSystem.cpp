@@ -160,6 +160,7 @@ namespace sky::particle {
         pendingCueSpawns.clear();
         toggledActorStates.clear();
         cueLastTriggerTime.clear();
+        cueAssetCache.clear();
         assetSerial = AssetManager::Get()->GetProductChangeSerial();
         ParticleRuntimeTelemetryRegistry::Get()->RegisterWorld(inWorld.GetRuntimeId(), [this]() { return CollectRuntimeTelemetry(); });
         signalBinder.Bind(this, &inWorld);
@@ -181,6 +182,7 @@ namespace sky::particle {
         pendingCueSpawns.clear();
         toggledActorStates.clear();
         cueLastTriggerTime.clear();
+        cueAssetCache.clear();
         world = nullptr;
     }
 
@@ -203,6 +205,7 @@ namespace sky::particle {
         pendingCueSpawns.clear();
         toggledActorStates.clear();
         cueLastTriggerTime.clear();
+        cueAssetCache.clear();
         elapsedSeconds = 0.0;
     }
 
@@ -221,6 +224,7 @@ namespace sky::particle {
         pendingCueSpawns.clear();
         toggledActorStates.clear();
         cueLastTriggerTime.clear();
+        cueAssetCache.clear();
     }
 
     bool ParticleSystem::SetConfig(const ParticleWorldConfig &value)
@@ -551,8 +555,7 @@ namespace sky::particle {
                 return;
             const auto endCue = [&](CueSpawnedInstance &cue) {
                 if (cue.stateInstanceId == stateId) {
-                    cue.draining                 = true;
-                    cue.instance.config.autoplay = false;
+                    cue.draining = true;
                 }
             };
             for (auto &cue : cueInstances)
@@ -709,12 +712,11 @@ namespace sky::particle {
         for (size_t i = 0; i < cueInstances.size(); ++i) {
             auto &cue = cueInstances[i];
             PollInstance(cue.instance);
-            SimulateInstance(cue.instance, views, time, remainingCpu, remainingGpu);
-            if (!cue.draining && cue.mode == ParticleCueMode::BurstAtSignal) {
+            SimulateInstance(cue.instance, views, time, remainingCpu, remainingGpu, cue.draining);
+            if (!cue.draining && !cue.instance.pending && cue.mode == ParticleCueMode::BurstAtSignal) {
                 cue.remainingTime -= dt;
                 if (cue.remainingTime <= 0.f) {
-                    cue.draining                 = true;
-                    cue.instance.config.autoplay = false;
+                    cue.draining = true;
                 }
             }
 
@@ -757,7 +759,8 @@ namespace sky::particle {
                                           std::span<const ParticleViewInfo> views,
                                           float                             time,
                                           uint32_t                         &remainingCpu,
-                                          uint32_t                         &remainingGpu)
+                                          uint32_t                         &remainingGpu,
+                                          bool                              draining)
     {
         instance.culled    = false;
         instance.rateScale = 1.f;
@@ -813,13 +816,14 @@ namespace sky::particle {
                 (emitter.actualSimTarget == ParticleSimTarget::CPU)
                     ? (allowedCpu > emitter.pool.aliveCount ? (allowedCpu - emitter.pool.aliveCount) : 0u)
                     : allowedGpu;
+            const bool        shouldSimulate = !instance.culled && (instance.config.autoplay || draining);
             EmitterFrameInput frameIn;
-            frameIn.deltaSeconds       = (!instance.culled && instance.config.autoplay) ? time : 0.f;
+            frameIn.deltaSeconds       = shouldSimulate ? time : 0.f;
             frameIn.emitterToWorld     = instance.transform;
             frameIn.worldToEmitter     = worldToEm;
             frameIn.componentRateScale = instance.config.rateScale;
             frameIn.lodRateScale       = instance.rateScale;
-            frameIn.allowSpawn         = !instance.culled && instance.config.autoplay;
+            frameIn.allowSpawn         = !instance.culled && instance.config.autoplay && !draining;
             frameIn.culled             = instance.culled;
             frameIn.maxSpawnBudget     = cpuHeadroom;
             frameIn.resolvedUserParams = instance.resolvedUserParams;
@@ -1248,6 +1252,36 @@ namespace sky::particle {
                 ++it;
             }
         }
+
+        // Pre-warm referenced ParticleCueComponent products so first signal triggers without async hitch.
+        if (reload) {
+            cueAssetCache.clear();
+        }
+        std::unordered_map<Uuid, std::shared_ptr<Asset<ParticleEffectAsset>>> nextCueCache;
+        auto                                                                 *assetMgr = AssetManager::Get();
+        auto                                                                 *preview  = ParticlePreviewEffectRegistry::Get();
+        if (assetMgr != nullptr) {
+            for (const auto &actor : inWorld.GetActors()) {
+                const auto *cueComp = actor ? actor->GetComponent<ParticleCueComponent>() : nullptr;
+                if (cueComp == nullptr || !cueComp->IsEnabled())
+                    continue;
+                for (const auto &entry : cueComp->GetCues()) {
+                    if (entry.mode == ParticleCueMode::ToggleActorComponent || !entry.effect)
+                        continue;
+                    const Uuid effId = entry.effect.GetId();
+                    if (nextCueCache.contains(effId))
+                        continue;
+                    if (preview != nullptr && preview->Find(inWorld.GetRuntimeId(), effId) != nullptr)
+                        continue;
+                    if (const auto prevIt = cueAssetCache.find(effId); prevIt != cueAssetCache.end()) {
+                        nextCueCache.emplace(effId, prevIt->second);
+                    } else if (auto loaded = assetMgr->LoadAsset<ParticleEffectAsset>(effId, AssetLoadPolicy::ProductsOnly)) {
+                        nextCueCache.emplace(effId, std::move(loaded));
+                    }
+                }
+            }
+        }
+        cueAssetCache = std::move(nextCueCache);
     }
 
     std::shared_ptr<ParticleRenderFrame> ParticleSystem::BuildFrame(const World &inWorld, uint64_t frameRevision) const
