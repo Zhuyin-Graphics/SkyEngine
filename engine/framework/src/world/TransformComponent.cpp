@@ -4,11 +4,13 @@
 
 #include <framework/world/TransformComponent.h>
 
+#include <core/logger/Logger.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/Actor.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/World.h>
 
+#include <algorithm>
 #include <cmath>
 #include <thread>
 #include <unordered_map>
@@ -46,9 +48,11 @@ namespace sky {
         struct Entry {
             Uuid                actor, actorIncarnation, componentIncarnation, parent;
             Transform           beforeLocal, beforeGlobal, afterLocal, afterGlobal;
+            Matrix4             afterWorldMatrix = Matrix4::Identity();
             std::vector<Uuid>   children;
             TransformComponent *checkedTarget = nullptr;
             bool                apply         = false;
+            bool                afterSheared  = false;
         };
         WorldPtr           world;
         Uuid               worldId;
@@ -78,7 +82,8 @@ namespace sky {
                 state->world   = actor->GetWorld();
                 state->worldId = state->world->GetRuntimeId();
             }
-            if (actor->GetWorld() != state->world.Get() || !FiniteTransform(component->data.local) || !FiniteTransform(component->data.global))
+            if (actor->GetWorld() != state->world.Get() || component->worldDirty || !FiniteTransform(component->data.local) ||
+                !FiniteTransform(component->data.global))
                 return false;
             if (indices.contains(component))
                 return true;
@@ -96,6 +101,8 @@ namespace sky {
             }
             entry.beforeLocal = entry.afterLocal = component->data.local;
             entry.beforeGlobal = entry.afterGlobal = component->data.global;
+            entry.afterWorldMatrix                 = component->worldMatrix;
+            entry.afterSheared                     = component->worldMatrixSheared;
             indices.emplace(component, state->entries.size());
             state->entries.push_back(std::move(entry));
             return true;
@@ -146,7 +153,16 @@ namespace sky {
             const auto index = order[i];
             auto      &entry = state->entries[index];
             if (entry.apply) {
-                entry.afterGlobal = entry.parent ? state->entries[actors.at(entry.parent)].afterGlobal * entry.afterLocal : entry.afterLocal;
+                if (entry.parent) {
+                    const auto &parentEntry = state->entries[actors.at(entry.parent)];
+                    entry.afterGlobal       = parentEntry.afterGlobal * entry.afterLocal;
+                    entry.afterWorldMatrix  = parentEntry.afterWorldMatrix * entry.afterLocal.ToMatrix();
+                    entry.afterSheared      = parentEntry.afterSheared || Transform::WouldShear(parentEntry.afterGlobal, entry.afterLocal);
+                } else {
+                    entry.afterGlobal      = entry.afterLocal;
+                    entry.afterWorldMatrix = entry.afterLocal.ToMatrix();
+                    entry.afterSheared     = false;
+                }
                 if (!FiniteTransform(entry.afterGlobal))
                     return fail("Transform batch produces a non-finite world transform");
             }
@@ -176,7 +192,7 @@ namespace sky {
             auto       *actor     = state->world->GetActorByUuid(entry.actor);
             auto       *component = actor && actor->GetIncarnation() == entry.actorIncarnation ? actor->GetComponent<TransformComponent>() : nullptr;
             const auto *parentActor = component && component->parent ? component->parent->GetActor() : nullptr;
-            if (!component || component->GetIncarnation() != entry.componentIncarnation || (component->parent && !parentActor) ||
+            if (!component || component->GetIncarnation() != entry.componentIncarnation || component->worldDirty || (component->parent && !parentActor) ||
                 (parentActor ? parentActor->GetUuid() : Uuid{}) != entry.parent || !EqualTransform(component->data.local, entry.beforeLocal) ||
                 !EqualTransform(component->data.global, entry.beforeGlobal)) {
                 error = "Transform batch target, hierarchy or baseline changed";
@@ -208,8 +224,25 @@ namespace sky {
         SKY_ASSERT(state && state->owner == std::this_thread::get_id() && state->checked && !state->committed)
         for (const auto &entry : state->entries) {
             if (entry.apply) {
-                entry.checkedTarget->data.local  = entry.afterLocal;
-                entry.checkedTarget->data.global = entry.afterGlobal;
+                auto *target        = entry.checkedTarget;
+                target->data.local  = entry.afterLocal;
+                target->data.global = entry.afterGlobal;
+                target->worldMatrix = entry.afterWorldMatrix;
+                if (entry.afterSheared && !target->worldMatrixSheared) {
+                    const auto *actor     = target->GetActor();
+                    const char *actorName = (actor != nullptr && !actor->GetName().empty()) ? actor->GetName().c_str() : "<unnamed>";
+                    LOG_W(TAG,
+                          "Actor '%s' inherits non-uniform parent scale under rotation; GetWorldMatrix() preserves exact affine shear while "
+                          "GetWorldTransform() remains a TRS approximation.",
+                          actorName);
+                }
+                target->worldMatrixSheared = entry.afterSheared;
+                target->worldDirty         = false;
+                target->notifyPending      = false;
+                ++target->recomputeCount;
+                if (state->world) {
+                    ++state->world->transformRecomputeCount;
+                }
             }
         }
         state->committed = true;
@@ -256,6 +289,8 @@ namespace sky {
 
     TransformComponent::~TransformComponent()
     {
+        UnregisterFromDirtyQueue(/*enqueueDirtyChildren=*/true);
+
         if (parent != nullptr) {
             auto &siblings = parent->children;
             siblings.erase(std::remove(siblings.begin(), siblings.end(), this), siblings.end());
@@ -269,19 +304,24 @@ namespace sky {
         for (auto *child : childCopy) {
             if (child != nullptr) {
                 child->LinkParent(nullptr);
-                child->UpdateGlobal();
+                child->HandleLocalMutation(/*notify=*/false);
             }
         }
     }
 
-    Matrix4 TransformComponent::GetWorldMatrix() const
+    const Matrix4 &TransformComponent::GetWorldMatrix() const noexcept
     {
-        return data.global.ToMatrix();
+        return worldMatrix;
     }
 
-    const Transform &TransformComponent::GetWorldTransform() const
+    const Transform &TransformComponent::GetWorldTransform() const noexcept
     {
         return data.global;
+    }
+
+    World *TransformComponent::GetAttachedWorld() const noexcept
+    {
+        return actor != nullptr ? actor->GetWorld() : nullptr;
     }
 
     bool TransformComponent::HasAncestor(const TransformComponent *target) const
@@ -294,13 +334,13 @@ namespace sky {
         return false;
     }
 
-    bool TransformComponent::LinkParent(TransformComponent *parent_)
+    bool TransformComponent::LinkParent(TransformComponent *newParent)
     {
-        if (parent_ == parent || parent_ == this) {
+        if (newParent == parent || newParent == this) {
             return false;
         }
-        // Reject links that would create a cycle (parent_ is already a descendant of this).
-        if (parent_ != nullptr && parent_->HasAncestor(this)) {
+        // Reject links that would create a cycle (newParent is already a descendant of this).
+        if (newParent != nullptr && newParent->HasAncestor(this)) {
             return false;
         }
 
@@ -309,96 +349,360 @@ namespace sky {
             siblings.erase(std::remove(siblings.begin(), siblings.end(), this), siblings.end());
         }
 
-        parent      = parent_;
-        data.parent = (parent_ != nullptr && parent_->actor != nullptr) ? parent_->actor->GetUuid() : Uuid::GetEmpty();
+        parent      = newParent;
+        data.parent = (newParent != nullptr && newParent->actor != nullptr) ? newParent->actor->GetUuid() : Uuid::GetEmpty();
 
-        if (parent_ != nullptr) {
-            parent_->children.emplace_back(this);
+        if (newParent != nullptr) {
+            newParent->children.emplace_back(this);
         }
         return true;
     }
 
-    void TransformComponent::SetParent(TransformComponent *parent_)
+    void TransformComponent::SetParent(TransformComponent *newParent)
     {
-        // Preserve the current world transform (used for runtime re-parenting).
-        if (LinkParent(parent_)) {
+        if (newParent == parent || newParent == this) {
+            return;
+        }
+        if (newParent != nullptr && newParent->HasAncestor(this)) {
+            return;
+        }
+        // Resolve pending batch writes before deriving local from world.
+        ResolveChainForWrite();
+        if (newParent != nullptr) {
+            newParent->ResolveChainForWrite();
+        }
+        if (LinkParent(newParent)) {
             UpdateLocal();
+            HandleLocalMutation(/*notify=*/false);
         }
     }
 
-    void TransformComponent::SetParentPreserveLocal(TransformComponent *parent_)
+    void TransformComponent::SetParentPreserveLocal(TransformComponent *newParent)
     {
         // Preserve the authored/serialized local transform and derive the world transform.
-        if (LinkParent(parent_)) {
-            UpdateGlobal();
+        if (LinkParent(newParent)) {
+            HandleLocalMutation(/*notify=*/true);
         }
     }
 
-    void TransformComponent::OnTransformChanged() // NOLINT
+    void TransformComponent::ComputeWorldValues()
     {
-        TransformEvent::BroadCast(actor, &ITransformEvent::OnTransformChanged, data.global, data.local);
-        for (auto *child : children) {
-            if (child != nullptr) {
-                child->data.global = child->parent != nullptr ? child->parent->data.global * child->data.local : child->data.local;
-                child->OnTransformChanged();
+        bool nextSheared = false;
+        if (parent != nullptr) {
+            data.global = parent->data.global * data.local;
+            worldMatrix = parent->worldMatrix * data.local.ToMatrix();
+            nextSheared = parent->worldMatrixSheared || Transform::WouldShear(parent->data.global, data.local);
+        } else {
+            data.global = data.local;
+            worldMatrix = data.local.ToMatrix();
+            nextSheared = false;
+        }
+
+        if (nextSheared && !worldMatrixSheared) {
+            const char *actorName = (actor != nullptr && !actor->GetName().empty()) ? actor->GetName().c_str() : "<unnamed>";
+            LOG_W(TAG,
+                  "Actor '%s' inherits non-uniform parent scale under rotation; GetWorldMatrix() preserves exact affine shear while "
+                  "GetWorldTransform() remains a TRS approximation.",
+                  actorName);
+        }
+        worldMatrixSheared = nextSheared;
+        ++recomputeCount;
+        if (auto *world = GetAttachedWorld(); world != nullptr) {
+            ++world->transformRecomputeCount;
+        }
+    }
+
+    void TransformComponent::ResolveSelfOnly(bool preservePendingNotify)
+    {
+        ComputeWorldValues();
+        worldDirty = false;
+
+        if (auto *world = GetAttachedWorld(); world != nullptr && !world->IsTearingDown()) {
+            // Preserve the dirty-queue root invariant once this ancestor becomes clean.
+            for (auto *child : children) {
+                if (child != nullptr && child->worldDirty && child->GetAttachedWorld() == world) {
+                    world->EnqueueDirtyTransform(child);
+                }
+            }
+            if (preservePendingNotify && notifyPending) {
+                world->EnqueueDirtyTransform(this);
             }
         }
     }
 
+    void TransformComponent::ResolveChainForWrite()
+    {
+        if (!worldDirty) {
+            return;
+        }
+        std::vector<TransformComponent *> chain;
+        for (auto *node = this; node != nullptr && node->worldDirty; node = node->parent) {
+            chain.push_back(node);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            (*it)->ResolveSelfOnly(/*preservePendingNotify=*/true);
+        }
+    }
+
+    void TransformComponent::MarkSubtreeDirty(bool notify)
+    {
+        if (auto *world = GetAttachedWorld(); world != nullptr) {
+            world->EnqueueDirtyTransform(this);
+        }
+
+        const bool alreadyCovered = worldDirty && (!notify || notifyPending);
+        if (alreadyCovered) {
+            return;
+        }
+
+        worldDirty = true;
+        if (notify) {
+            notifyPending = true;
+        }
+        if (children.empty()) {
+            return;
+        }
+
+        // Inline stack avoids heap allocation for typical hierarchy fan-out while preventing recursion overflow.
+        constexpr size_t    kInlineCap = 64u;
+        TransformComponent *inlineStack[kInlineCap];
+        size_t              inlineCount = 0u;
+        std::vector<TransformComponent *> overflowStack;
+
+        const auto pushNode = [&](TransformComponent *node) {
+            if (node == nullptr) {
+                return;
+            }
+            if (inlineCount < kInlineCap) {
+                inlineStack[inlineCount++] = node;
+            } else {
+                overflowStack.push_back(node);
+            }
+        };
+
+        for (auto *child : children) {
+            pushNode(child);
+        }
+
+        while (inlineCount > 0u || !overflowStack.empty()) {
+            TransformComponent *node = nullptr;
+            if (!overflowStack.empty()) {
+                node = overflowStack.back();
+                overflowStack.pop_back();
+            } else {
+                node = inlineStack[--inlineCount];
+            }
+            const bool nodeCovered = node->worldDirty && (!notify || node->notifyPending);
+            if (nodeCovered) {
+                continue;
+            }
+            node->worldDirty = true;
+            if (notify) {
+                node->notifyPending = true;
+            }
+            for (auto *child : node->children) {
+                pushNode(child);
+            }
+        }
+    }
+
+    void TransformComponent::CollectSubtreeResolveAndNotify(std::vector<PendingNotification> &notifications, bool forceResolve, bool forceNotify)
+    {
+        if (!forceResolve && !worldDirty && !forceNotify && !notifyPending) {
+            return;
+        }
+
+        const bool resolved = forceResolve || worldDirty;
+        if (resolved) {
+            ComputeWorldValues();
+            worldDirty = false;
+        }
+        const bool shouldNotify = forceNotify || notifyPending;
+        notifyPending           = false;
+
+        if (inDirtyQueue && dirtyWorld != nullptr) {
+            dirtyWorld->UnregisterDirtyTransform(this);
+        }
+
+        if (shouldNotify && actor != nullptr) {
+            PendingNotification entry;
+            entry.world                = GetAttachedWorld();
+            entry.detachedActor        = entry.world == nullptr ? actor : nullptr;
+            entry.actorId              = actor->GetUuid();
+            entry.actorIncarnation     = actor->GetIncarnation();
+            entry.componentIncarnation = GetIncarnation();
+            entry.global               = data.global;
+            entry.local                = data.local;
+            notifications.push_back(entry);
+        }
+
+        for (auto *child : children) {
+            if (child != nullptr && (resolved || child->worldDirty || child->notifyPending)) {
+                child->CollectSubtreeResolveAndNotify(notifications, resolved, forceNotify);
+            }
+        }
+    }
+
+    void TransformComponent::DispatchNotifications(const std::vector<PendingNotification> &notifications)
+    {
+        for (const auto &entry : notifications) {
+            if (entry.world != nullptr) {
+                auto *liveActor = entry.world->GetActorByUuid(entry.actorId);
+                auto *liveComp  = (liveActor != nullptr && liveActor->GetIncarnation() == entry.actorIncarnation)
+                                      ? liveActor->GetComponent<TransformComponent>()
+                                      : nullptr;
+                if (liveComp == nullptr || liveComp->GetIncarnation() != entry.componentIncarnation) {
+                    continue;
+                }
+                const auto global = liveComp->data.global;
+                const auto local  = liveComp->data.local;
+                TransformEvent::BroadCast(liveActor, &ITransformEvent::OnTransformChanged, global, local);
+            } else if (entry.detachedActor != nullptr) {
+                TransformEvent::BroadCast(entry.detachedActor, &ITransformEvent::OnTransformChanged, entry.global, entry.local);
+            }
+        }
+    }
+
+    void TransformComponent::UpdateSubtreeImmediate(bool notify)
+    {
+        if (children.empty()) {
+            if (inDirtyQueue && dirtyWorld != nullptr) {
+                dirtyWorld->UnregisterDirtyTransform(this);
+            }
+            ComputeWorldValues();
+            worldDirty          = false;
+            const bool fireEvt  = notify || notifyPending;
+            notifyPending       = false;
+            if (fireEvt && actor != nullptr) {
+                const auto global = data.global;
+                const auto local  = data.local;
+                TransformEvent::BroadCast(actor, &ITransformEvent::OnTransformChanged, global, local);
+            }
+            return;
+        }
+
+        std::vector<PendingNotification> notifications;
+        CollectSubtreeResolveAndNotify(notifications, /*forceResolve=*/true, notify);
+        DispatchNotifications(notifications);
+    }
+
+    void TransformComponent::HandleLocalMutation(bool notify)
+    {
+        if (auto *world = GetAttachedWorld(); world != nullptr && world->IsTransformBatchActive()) {
+            MarkSubtreeDirty(notify);
+            return;
+        }
+        UpdateSubtreeImmediate(notify);
+    }
+
+    void TransformComponent::UnregisterFromDirtyQueue(bool enqueueDirtyChildren)
+    {
+        auto *ownerWorld = dirtyWorld;
+        if (ownerWorld != nullptr) {
+            if (enqueueDirtyChildren && worldDirty && !ownerWorld->IsTearingDown()) {
+                for (auto *child : children) {
+                    if (child != nullptr && child->worldDirty && child->GetAttachedWorld() == ownerWorld) {
+                        ownerWorld->EnqueueDirtyTransform(child);
+                    }
+                }
+            }
+            ownerWorld->UnregisterDirtyTransform(this);
+        }
+    }
+
+    void TransformComponent::OnDetachFromWorld()
+    {
+        notifyPending = false;
+        auto *world   = GetAttachedWorld();
+        if (world != nullptr && world->IsTearingDown()) {
+            worldDirty = false;
+            UnregisterFromDirtyQueue(/*enqueueDirtyChildren=*/false);
+            return;
+        }
+        if (worldDirty) {
+            if (parent != nullptr) {
+                parent->ResolveChainForWrite();
+            }
+            ComputeWorldValues();
+            worldDirty = false;
+        }
+        if (world != nullptr) {
+            for (auto *child : children) {
+                if (child != nullptr && child->worldDirty && child->GetAttachedWorld() == world) {
+                    world->EnqueueDirtyTransform(child);
+                }
+            }
+        }
+        UnregisterFromDirtyQueue(/*enqueueDirtyChildren=*/false);
+    }
+
+    void TransformComponent::OnTransformChanged()
+    {
+        HandleLocalMutation(/*notify=*/true);
+    }
+
     void TransformComponent::SetWorldTransform(const Transform &trans)
     {
+        if (parent != nullptr) {
+            parent->ResolveChainForWrite();
+        }
         data.global = trans;
         UpdateLocal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
 
     void TransformComponent::SetWorldTranslation(const Vector3 &translation)
     {
+        ResolveChainForWrite();
         data.global.translation = translation;
         UpdateLocal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetWorldRotation(const Quaternion &rotation)
     {
+        ResolveChainForWrite();
         data.global.rotation = rotation;
         UpdateLocal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetWorldScale(const Vector3 &scale)
     {
+        ResolveChainForWrite();
         data.global.scale = scale;
         UpdateLocal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetLocalTransform(const Transform &trans)
     {
         data.local = trans;
-        UpdateGlobal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetLocalTranslation(const Vector3 &translation)
     {
         data.local.translation = translation;
-        UpdateGlobal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetLocalRotationEuler(const Vector3 &euler)
     {
         data.local.rotation.FromEulerYZX(euler);
-        UpdateGlobal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetLocalRotation(const Quaternion &rotation)
     {
         data.local.rotation = rotation;
-        UpdateGlobal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
+
     void TransformComponent::SetLocalScale(const Vector3 &scale)
     {
         data.local.scale = scale;
-        UpdateGlobal();
-        OnTransformChanged();
+        HandleLocalMutation(/*notify=*/true);
     }
 
     Vector3 TransformComponent::GetLocalRotationEuler() const
@@ -426,11 +730,11 @@ namespace sky {
 
     void TransformComponent::UpdateGlobal()
     {
-        data.global = parent != nullptr ? parent->data.global * data.local : data.local;
+        ComputeWorldValues();
     }
 
     void TransformComponent::OnSerialized()
     {
-        UpdateGlobal();
+        HandleLocalMutation(/*notify=*/false);
     }
 } // namespace sky

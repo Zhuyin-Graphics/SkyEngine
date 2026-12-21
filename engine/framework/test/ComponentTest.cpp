@@ -1,5 +1,8 @@
 #include "ComponentTestTypes.h"
 
+#include <atomic>
+#include <thread>
+
 // TEST_F(ComponentTest, ActorHierarchy)
 //{
 //     {
@@ -530,4 +533,355 @@ TEST_F(ComponentTest, SetPersistentFieldAndEditDataValidateAndNotify)
     EXPECT_EQ(comp->GetData().tag, "edited");
     EXPECT_EQ(comp->changeCount, 2u);
     EXPECT_EQ(comp->lastChangedField, "tag");
+}
+
+namespace {
+    class RecordingTransformListener final : public ITransformEvent {
+    public:
+        explicit RecordingTransformListener(std::string inName, std::vector<std::string> *inOrder = nullptr)
+            : name(std::move(inName)), order(inOrder)
+        {
+        }
+
+        std::string                    name;
+        std::vector<std::string>      *order = nullptr;
+        uint32_t                       count = 0u;
+        Transform                      lastGlobal;
+        Transform                      lastLocal;
+
+        void OnTransformChanged(const Transform &global, const Transform &local) override
+        {
+            ++count;
+            lastGlobal = global;
+            lastLocal  = local;
+            if (order != nullptr) {
+                order->push_back(name);
+            }
+        }
+    };
+} // namespace
+
+TEST_F(ComponentTest, ScopedTransformBatchCoalescesRepeatedWritesAndEvents)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto                  *rootActor = world->CreateActor("Root");
+    auto                  *midActor  = world->CreateActor("Mid");
+    auto                  *leafActor = world->CreateActor("Leaf");
+
+    auto *root = rootActor->GetComponent<TransformComponent>();
+    auto *mid  = midActor->GetComponent<TransformComponent>();
+    auto *leaf = leafActor->GetComponent<TransformComponent>();
+
+    mid->SetLocalTranslation(Vector3(1.f, 0.f, 0.f));
+    mid->SetParentPreserveLocal(root);
+    leaf->SetLocalTranslation(Vector3(2.f, 0.f, 0.f));
+    leaf->SetParentPreserveLocal(mid);
+
+    std::vector<std::string>     notifyOrder;
+    RecordingTransformListener   rootListener{"Root", &notifyOrder};
+    RecordingTransformListener   midListener{"Mid", &notifyOrder};
+    RecordingTransformListener   leafListener{"Leaf", &notifyOrder};
+    EventBinder<ITransformEvent> rootBinder;
+    EventBinder<ITransformEvent> midBinder;
+    EventBinder<ITransformEvent> leafBinder;
+    rootBinder.Bind(&rootListener, rootActor);
+    midBinder.Bind(&midListener, midActor);
+    leafBinder.Bind(&leafListener, leafActor);
+
+    const uint64_t rootCountBefore = root->GetRecomputeCount();
+    const uint64_t midCountBefore  = mid->GetRecomputeCount();
+    const uint64_t leafCountBefore = leaf->GetRecomputeCount();
+
+    {
+        ScopedTransformBatch outer(*world);
+        EXPECT_TRUE(world->IsTransformBatchActive());
+        {
+            ScopedTransformBatch inner(*world);
+            for (int i = 1; i <= 50; ++i) {
+                root->SetLocalTranslation(Vector3(static_cast<float>(i), 0.f, 0.f));
+                root->SetLocalScale(Vector3(1.f, 1.f, 1.f));
+            }
+            for (int i = 1; i <= 10; ++i) {
+                leaf->SetLocalTranslation(Vector3(static_cast<float>(i), 2.f, 0.f));
+            }
+            EXPECT_TRUE(world->HasDirtyTransforms());
+            EXPECT_TRUE(root->IsWorldDirty());
+            EXPECT_TRUE(mid->IsWorldDirty());
+            EXPECT_TRUE(leaf->IsWorldDirty());
+            EXPECT_EQ(root->GetRecomputeCount(), rootCountBefore);
+            EXPECT_EQ(mid->GetRecomputeCount(), midCountBefore);
+            EXPECT_EQ(leaf->GetRecomputeCount(), leafCountBefore);
+            EXPECT_EQ(rootListener.count, 0u);
+            EXPECT_EQ(midListener.count, 0u);
+            EXPECT_EQ(leafListener.count, 0u);
+        }
+        // Exiting the nested batch must not flush prematurely.
+        EXPECT_TRUE(world->IsTransformBatchActive());
+        EXPECT_TRUE(world->HasDirtyTransforms());
+        EXPECT_EQ(rootListener.count, 0u);
+    }
+
+    EXPECT_FALSE(world->IsTransformBatchActive());
+    EXPECT_FALSE(world->HasDirtyTransforms());
+    EXPECT_FALSE(root->IsWorldDirty());
+    EXPECT_FALSE(mid->IsWorldDirty());
+    EXPECT_FALSE(leaf->IsWorldDirty());
+
+    // Exactly one recompute and one event per node, with final coalesced values (no compounding).
+    EXPECT_EQ(root->GetRecomputeCount(), rootCountBefore + 1u);
+    EXPECT_EQ(mid->GetRecomputeCount(), midCountBefore + 1u);
+    EXPECT_EQ(leaf->GetRecomputeCount(), leafCountBefore + 1u);
+
+    EXPECT_EQ(rootListener.count, 1u);
+    EXPECT_EQ(midListener.count, 1u);
+    EXPECT_EQ(leafListener.count, 1u);
+    ASSERT_EQ(notifyOrder.size(), 3u);
+    EXPECT_EQ(notifyOrder[0], "Root");
+    EXPECT_EQ(notifyOrder[1], "Mid");
+    EXPECT_EQ(notifyOrder[2], "Leaf");
+
+    ExpectTranslation(root->GetWorldTransform(), 50.f, 0.f, 0.f);
+    ExpectTranslation(mid->GetWorldTransform(), 51.f, 0.f, 0.f);
+    ExpectTranslation(leaf->GetWorldTransform(), 61.f, 2.f, 0.f);
+    ExpectTranslation(leafListener.lastGlobal, 61.f, 2.f, 0.f);
+    EXPECT_NEAR(leaf->GetWorldMatrix()[3][0], 61.f, 1e-4f);
+    EXPECT_NEAR(leaf->GetWorldMatrix()[3][1], 2.f, 1e-4f);
+}
+
+TEST_F(ComponentTest, ScopedTransformBatchHandlesWorldSettersReparentAndDetachMidBatch)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto                  *parentActor    = world->CreateActor("Parent");
+    auto                  *childActor     = world->CreateActor("Child");
+    auto                  *siblingActor   = world->CreateActor("Sibling");
+    auto                  *reparentActor  = world->CreateActor("Reparent");
+    auto                  *transientActor = world->CreateActor("Transient");
+    auto                  *dyingParentAct = world->CreateActor("DyingParent");
+    auto                  *orphanChildAct = world->CreateActor("OrphanChild");
+
+    auto *parent      = parentActor->GetComponent<TransformComponent>();
+    auto *child       = childActor->GetComponent<TransformComponent>();
+    auto *sibling     = siblingActor->GetComponent<TransformComponent>();
+    auto *reparent    = reparentActor->GetComponent<TransformComponent>();
+    auto *transient   = transientActor->GetComponent<TransformComponent>();
+    auto *dyingParent = dyingParentAct->GetComponent<TransformComponent>();
+    auto *orphanChild = orphanChildAct->GetComponent<TransformComponent>();
+
+    child->SetParentPreserveLocal(parent);
+    sibling->SetLocalTranslation(Vector3(2.f, 0.f, 0.f));
+    sibling->SetParentPreserveLocal(parent);
+    reparent->SetLocalTranslation(Vector3(3.f, 0.f, 0.f));
+    dyingParent->SetLocalTranslation(Vector3(4.f, 0.f, 0.f));
+    orphanChild->SetLocalTranslation(Vector3(5.f, 0.f, 0.f));
+    orphanChild->SetParentPreserveLocal(dyingParent);
+
+    RecordingTransformListener   parentListener{"Parent"};
+    RecordingTransformListener   childListener{"Child"};
+    RecordingTransformListener   siblingListener{"Sibling"};
+    EventBinder<ITransformEvent> parentBinder;
+    EventBinder<ITransformEvent> childBinder;
+    EventBinder<ITransformEvent> siblingBinder;
+    parentBinder.Bind(&parentListener, parentActor);
+    childBinder.Bind(&childListener, childActor);
+    siblingBinder.Bind(&siblingListener, siblingActor);
+
+    std::unique_ptr<Actor> detachedTransient;
+    {
+        ScopedTransformBatch batch(*world);
+        parent->SetLocalTranslation(Vector3(10.f, 0.f, 0.f));
+        transient->SetLocalTranslation(Vector3(7.f, 8.f, 9.f));
+
+        // Mid-batch world setter resolves ancestor chain without losing parent's pending event or sibling's dirty flag.
+        child->SetWorldTranslation(Vector3(15.f, 3.f, 0.f));
+
+        // Mid-batch world-preserving reparent resolves against parent's new batched world transform.
+        reparent->SetParent(parent);
+
+        // Detaching a dirty actor mid-batch resolves its world transform cleanly and leaves no dangling entry.
+        detachedTransient = world->DetachFromWorld(transientActor);
+        ASSERT_NE(detachedTransient, nullptr);
+        const auto *detachedTr = detachedTransient->GetComponent<TransformComponent>();
+        EXPECT_FALSE(detachedTr->IsWorldDirty());
+        ExpectTranslation(detachedTr->GetWorldTransform(), 7.f, 8.f, 9.f);
+        EXPECT_NEAR(detachedTr->GetWorldMatrix()[3][0], 7.f, 1e-4f);
+
+        // Destroying a dirty parent mid-batch reparents its child to root and flushes cleanly.
+        dyingParent->SetLocalTranslation(Vector3(40.f, 0.f, 0.f));
+        EXPECT_TRUE(orphanChild->IsWorldDirty());
+        world->DetachFromWorld(dyingParentAct).reset();
+    }
+
+    EXPECT_FALSE(world->HasDirtyTransforms());
+    EXPECT_EQ(parentListener.count, 1u);
+    EXPECT_EQ(childListener.count, 1u);
+    EXPECT_EQ(siblingListener.count, 1u);
+
+    ExpectTranslation(parent->GetWorldTransform(), 10.f, 0.f, 0.f);
+    ExpectTranslation(child->GetLocalTransform(), 5.f, 3.f, 0.f);
+    ExpectTranslation(child->GetWorldTransform(), 15.f, 3.f, 0.f);
+    ExpectTranslation(sibling->GetWorldTransform(), 12.f, 0.f, 0.f);
+    ExpectTranslation(reparent->GetLocalTransform(), -7.f, 0.f, 0.f);
+    ExpectTranslation(reparent->GetWorldTransform(), 3.f, 0.f, 0.f);
+    EXPECT_EQ(orphanChild->GetParent(), nullptr);
+    EXPECT_FALSE(orphanChild->IsWorldDirty());
+    ExpectTranslation(orphanChild->GetWorldTransform(), 5.f, 0.f, 0.f);
+    EXPECT_NEAR(orphanChild->GetWorldMatrix()[3][0], 5.f, 1e-4f);
+}
+
+TEST_F(ComponentTest, WorldTickFlushesDirtyTransformsAndSupportsConcurrentMultithreadedReads)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    constexpr uint32_t     kRootCount = 32u;
+    constexpr uint32_t     kChainLen  = 4u;
+
+    std::vector<const TransformComponent *> allTransforms;
+    std::vector<float>                      expectedWorldX;
+    allTransforms.reserve(kRootCount * kChainLen);
+    expectedWorldX.reserve(kRootCount * kChainLen);
+
+    std::vector<TransformComponent *> roots;
+    roots.reserve(kRootCount);
+
+    for (uint32_t r = 0; r < kRootCount; ++r) {
+        auto *rootActor = world->CreateActor();
+        auto *parent    = rootActor->GetComponent<TransformComponent>();
+        roots.push_back(parent);
+        allTransforms.push_back(parent);
+        const float rootX = static_cast<float>(r + 1u) * 10.f;
+        expectedWorldX.push_back(rootX);
+
+        float accumX = rootX;
+        for (uint32_t d = 1; d < kChainLen; ++d) {
+            auto *nodeActor = world->CreateActor();
+            auto *node      = nodeActor->GetComponent<TransformComponent>();
+            node->SetLocalTranslation(Vector3(static_cast<float>(d), 0.f, 0.f));
+            node->SetParentPreserveLocal(parent);
+            accumX += static_cast<float>(d);
+            allTransforms.push_back(node);
+            expectedWorldX.push_back(accumX);
+            parent = node;
+        }
+    }
+
+    // Queue batched writes and rely on World::Tick phase sync to flush before parallel readers start.
+    world->BeginTransformBatch();
+    for (uint32_t r = 0; r < kRootCount; ++r) {
+        roots[r]->SetLocalTranslation(Vector3(static_cast<float>(r + 1u) * 10.f, 0.f, 0.f));
+    }
+    EXPECT_TRUE(world->HasDirtyTransforms());
+    world->Tick(0.016f);
+    EXPECT_FALSE(world->HasDirtyTransforms());
+    world->EndTransformBatch();
+
+    std::atomic<uint32_t> mismatches{0u};
+    constexpr uint32_t    kThreadCount = 4u;
+    constexpr uint32_t    kIterations  = 500u;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreadCount);
+    for (uint32_t t = 0; t < kThreadCount; ++t) {
+        workers.emplace_back([&]() {
+            for (uint32_t iter = 0; iter < kIterations; ++iter) {
+                for (size_t i = 0; i < allTransforms.size(); ++i) {
+                    const auto     *tr     = allTransforms[i];
+                    const Transform &worldT = tr->GetWorldTransform();
+                    const Matrix4   &worldM = tr->GetWorldMatrix();
+                    if (std::fabs(worldT.translation.x - expectedWorldX[i]) > 1e-4f ||
+                        std::fabs(worldM[3][0] - expectedWorldX[i]) > 1e-4f ||
+                        std::fabs(worldM[3][3] - 1.f) > 1e-4f) {
+                        mismatches.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto &worker : workers) {
+        worker.join();
+    }
+    EXPECT_EQ(mismatches.load(), 0u);
+}
+
+TEST_F(ComponentTest, NonUniformScaleUnderRotationPreservesExactWorldMatrixShearAndFlag)
+{
+    std::unique_ptr<World> world(World::CreateWorld());
+    auto                  *parentActor = world->CreateActor("NonUniformParent");
+    auto                  *childActor  = world->CreateActor("RotatedChild");
+    auto                  *leafActor   = world->CreateActor("ShearedLeaf");
+
+    auto *parent = parentActor->GetComponent<TransformComponent>();
+    auto *child  = childActor->GetComponent<TransformComponent>();
+    auto *leaf   = leafActor->GetComponent<TransformComponent>();
+
+    parent->SetLocalScale(Vector3(2.f, 1.f, 1.f));
+    child->SetLocalRotation(Quaternion(0.5f * PI, Vector3(0.f, 1.f, 0.f)));
+    child->SetParentPreserveLocal(parent);
+    leaf->SetLocalTranslation(Vector3(1.f, 0.f, 0.f));
+    leaf->SetParentPreserveLocal(child);
+
+    EXPECT_FALSE(parent->HasShearedWorldMatrix());
+    EXPECT_TRUE(child->HasShearedWorldMatrix());
+    EXPECT_TRUE(leaf->HasShearedWorldMatrix());
+
+    // Exact affine matrix maps child local X (1,0,0) -> (0,0,-1) and Z (0,0,1) -> (2,0,0).
+    const Matrix4 &childMat = child->GetWorldMatrix();
+    const Vector4  childX   = childMat * Vector4(1.f, 0.f, 0.f, 1.f);
+    const Vector4  childZ   = childMat * Vector4(0.f, 0.f, 1.f, 1.f);
+    EXPECT_NEAR(childX.x, 0.f, 1e-4f);
+    EXPECT_NEAR(childX.y, 0.f, 1e-4f);
+    EXPECT_NEAR(childX.z, -1.f, 1e-4f);
+    EXPECT_NEAR(childZ.x, 2.f, 1e-4f);
+    EXPECT_NEAR(childZ.y, 0.f, 1e-4f);
+    EXPECT_NEAR(childZ.z, 0.f, 1e-4f);
+
+    // Leaf world position in exact affine matrix is childMat * (1,0,0,1) = (0,0,-1).
+    const Matrix4 &leafMat = leaf->GetWorldMatrix();
+    EXPECT_NEAR(leafMat[3][0], 0.f, 1e-4f);
+    EXPECT_NEAR(leafMat[3][1], 0.f, 1e-4f);
+    EXPECT_NEAR(leafMat[3][2], -1.f, 1e-4f);
+
+    // Restoring uniform parent scale clears the shear flag across the subtree.
+    parent->SetLocalScale(Vector3(2.f, 2.f, 2.f));
+    EXPECT_FALSE(child->HasShearedWorldMatrix());
+    EXPECT_FALSE(leaf->HasShearedWorldMatrix());
+    EXPECT_NEAR(leaf->GetWorldMatrix()[3][2], -2.f, 1e-4f);
+}
+
+TEST_F(ComponentTest, PreparedTransformUpdatesRejectsDirtyBatchAndUpdatesWorldMatrix)
+{
+    const WorldPtr world       = World::CreateWorld();
+    auto          *parentActor = world->CreateActor("BatchParent");
+    auto          *childActor  = world->CreateActor("BatchChild");
+
+    auto *parent = parentActor->GetComponent<TransformComponent>();
+    auto *child  = childActor->GetComponent<TransformComponent>();
+    child->SetLocalTranslation(Vector3(1.f, 0.f, 0.f));
+    child->SetParentPreserveLocal(parent);
+
+    Transform newParent;
+    newParent.translation = Vector3(5.f, 0.f, 0.f);
+    newParent.scale       = Vector3(2.f, 1.f, 1.f);
+    Transform newChild;
+    newChild.translation = Vector3(1.f, 0.f, 0.f);
+    newChild.rotation    = Quaternion(0.5f * PI, Vector3(0.f, 1.f, 0.f));
+
+    const TransformUpdate    updates[]{{parent, newParent}, {child, newChild}};
+    PreparedTransformUpdates prepared;
+    std::string              error;
+
+    {
+        ScopedTransformBatch batch(*world);
+        parent->SetLocalTranslation(Vector3(1.f, 0.f, 0.f));
+        EXPECT_FALSE(PreparedTransformUpdates::Prepare(updates, prepared, error));
+
+        world->FlushDirtyTransforms();
+        ASSERT_TRUE(PreparedTransformUpdates::Prepare(updates, prepared, error)) << error;
+        ASSERT_TRUE(prepared.Check(error)) << error;
+        prepared.Commit();
+        prepared.Notify();
+    }
+
+    EXPECT_TRUE(child->HasShearedWorldMatrix());
+    EXPECT_NEAR(child->GetWorldMatrix()[3][0], 7.f, 1e-4f);
+    const Vector4 childXAxis = child->GetWorldMatrix() * Vector4(1.f, 0.f, 0.f, 0.f);
+    EXPECT_NEAR(childXAxis.x, 0.f, 1e-4f);
+    EXPECT_NEAR(childXAxis.z, -1.f, 1e-4f);
 }

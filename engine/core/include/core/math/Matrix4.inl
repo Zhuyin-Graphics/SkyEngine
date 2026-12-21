@@ -12,11 +12,11 @@ namespace sky {
 
     FORCEINLINE const Matrix4 &Matrix4::Identity()
     {
-        static Matrix4 matrix;
-        matrix.m[0][0] = 1.f;
-        matrix.m[1][1] = 1.f;
-        matrix.m[2][2] = 1.f;
-        matrix.m[3][3] = 1.f;
+        static const Matrix4 matrix(
+            Vector4(1.f, 0.f, 0.f, 0.f),
+            Vector4(0.f, 1.f, 0.f, 0.f),
+            Vector4(0.f, 0.f, 1.f, 0.f),
+            Vector4(0.f, 0.f, 0.f, 1.f));
         return matrix;
     }
 

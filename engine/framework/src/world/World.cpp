@@ -28,6 +28,8 @@ namespace sky {
 
     World::~World()
     {
+        tearingDown = true;
+        ClearDirtyTransformsForTeardown();
         streaming.reset();
         for (auto &actor : actors) {
             actor->DetachFromWorld();
@@ -36,6 +38,7 @@ namespace sky {
         actorIndex.clear();
         tickComponents.clear();
         postTickComponents.clear();
+        dirtyTransforms.clear();
         simulating = false;
 
         for (auto it = orderedSubSystems.rbegin(); it != orderedSubSystems.rend(); ++it) {
@@ -183,15 +186,18 @@ namespace sky {
     {
         if (streaming)
             streaming->Tick();
+        FlushDirtyTransforms();
         for (const auto &entry : orderedSubSystems) {
             entry.system->PreTick(time);
         }
+        FlushDirtyTransforms();
         {
             SKY_PROFILE_NAME("Actors Tick")
             for (auto *component : tickComponents) {
                 component->Tick(time);
             }
         }
+        FlushDirtyTransforms();
 
         {
             SKY_PROFILE_NAME("SubSystem Tick")
@@ -199,18 +205,21 @@ namespace sky {
                 entry.system->Tick(time);
             }
         }
+        FlushDirtyTransforms();
         {
             SKY_PROFILE_NAME("Actors PostTick")
             for (auto *component : postTickComponents) {
                 component->PostTick(time);
             }
         }
+        FlushDirtyTransforms();
         {
             SKY_PROFILE_NAME("SubSystem PostTick")
             for (const auto &entry : orderedSubSystems) {
                 entry.system->PostTick(time);
             }
         }
+        FlushDirtyTransforms();
     }
 
     Actor *World::CreateActor(const char *name, bool withTrans)
@@ -307,9 +316,12 @@ namespace sky {
             lastError = "Cannot reset during group publication";
             return;
         }
+        tearingDown = true;
+        ClearDirtyTransformsForTeardown();
         streaming.reset();
-        simulating = false;
-        runtimeId  = Uuid::Create();
+        simulating              = false;
+        transformRecomputeCount = 0u;
+        runtimeId               = Uuid::Create();
         for (auto &actor : actors) {
             actor->DetachFromWorld();
         }
@@ -317,6 +329,8 @@ namespace sky {
         actorIndex.clear();
         tickComponents.clear();
         postTickComponents.clear();
+        dirtyTransforms.clear();
+        tearingDown = false;
         for (const auto &entry : orderedSubSystems) {
             entry.system->OnWorldReset(*this);
         }
@@ -583,6 +597,137 @@ namespace sky {
         }
         if (HasTickFlag(flags, ComponentTickFlags::PostTick)) {
             std::erase(postTickComponents, &component);
+        }
+    }
+
+    void World::BeginTransformBatch() noexcept
+    {
+        ++transformBatchDepth;
+    }
+
+    void World::EndTransformBatch()
+    {
+        SKY_ASSERT(transformBatchDepth > 0u);
+        if (transformBatchDepth == 0u) {
+            return;
+        }
+        --transformBatchDepth;
+        if (transformBatchDepth == 0u) {
+            FlushDirtyTransforms();
+        }
+    }
+
+    void World::EnqueueDirtyTransform(TransformComponent *component)
+    {
+        if (component == nullptr || tearingDown) {
+            return;
+        }
+        if (component->inDirtyQueue) {
+            if (component->dirtyWorld == this) {
+                return;
+            }
+            if (component->dirtyWorld != nullptr) {
+                component->dirtyWorld->UnregisterDirtyTransform(component);
+            }
+        }
+        component->dirtyQueueIdx = dirtyTransforms.size();
+        component->inDirtyQueue  = true;
+        component->dirtyWorld    = this;
+        dirtyTransforms.push_back(component);
+    }
+
+    void World::UnregisterDirtyTransform(TransformComponent *component) noexcept
+    {
+        if (component == nullptr || !component->inDirtyQueue || component->dirtyWorld != this) {
+            return;
+        }
+        const size_t idx  = component->dirtyQueueIdx;
+        const size_t last = dirtyTransforms.size() - 1u;
+        SKY_ASSERT(idx < dirtyTransforms.size() && dirtyTransforms[idx] == component);
+        if (idx < dirtyTransforms.size() && dirtyTransforms[idx] == component) {
+            if (idx != last) {
+                auto *moved          = dirtyTransforms[last];
+                dirtyTransforms[idx] = moved;
+                if (moved != nullptr) {
+                    moved->dirtyQueueIdx = idx;
+                }
+            }
+            dirtyTransforms.pop_back();
+        }
+        component->inDirtyQueue  = false;
+        component->dirtyQueueIdx = 0u;
+        component->dirtyWorld    = nullptr;
+    }
+
+    void World::ClearDirtyTransformsForTeardown() noexcept
+    {
+        for (auto *comp : dirtyTransforms) {
+            if (comp != nullptr) {
+                comp->inDirtyQueue  = false;
+                comp->dirtyQueueIdx = 0u;
+                comp->dirtyWorld    = nullptr;
+                comp->worldDirty    = false;
+                comp->notifyPending = false;
+            }
+        }
+        dirtyTransforms.clear();
+        transformBatchDepth = 0u;
+    }
+
+    void World::FlushDirtyTransforms()
+    {
+        if (dirtyTransforms.empty()) {
+            return;
+        }
+
+        std::vector<TransformComponent *> queued;
+        queued.swap(dirtyTransforms);
+        for (auto *comp : queued) {
+            if (comp != nullptr) {
+                comp->inDirtyQueue  = false;
+                comp->dirtyQueueIdx = 0u;
+                comp->dirtyWorld    = nullptr;
+            }
+        }
+
+        std::vector<TransformComponent::PendingNotification> notifications;
+        notifications.reserve(queued.size());
+
+        for (auto *comp : queued) {
+            if (comp == nullptr) {
+                continue;
+            }
+            if (comp->worldDirty) {
+                auto *top = comp;
+                while (top->parent != nullptr && top->parent->worldDirty) {
+                    top = top->parent;
+                }
+                if (top->inDirtyQueue && top->dirtyWorld != nullptr) {
+                    top->dirtyWorld->UnregisterDirtyTransform(top);
+                }
+                top->CollectSubtreeResolveAndNotify(notifications, /*forceResolve=*/false, /*forceNotify=*/false);
+            } else if (comp->notifyPending) {
+                comp->notifyPending = false;
+                if (auto *actor = comp->GetActor(); actor != nullptr) {
+                    TransformComponent::PendingNotification entry;
+                    entry.world                = comp->GetAttachedWorld();
+                    entry.detachedActor        = entry.world == nullptr ? actor : nullptr;
+                    entry.actorId              = actor->GetUuid();
+                    entry.actorIncarnation     = actor->GetIncarnation();
+                    entry.componentIncarnation = comp->GetIncarnation();
+                    entry.global               = comp->data.global;
+                    entry.local                = comp->data.local;
+                    notifications.push_back(entry);
+                }
+            }
+        }
+
+        TransformComponent::DispatchNotifications(notifications);
+
+        // Return reserved capacity to dirtyTransforms when no re-entrant writes queued new entries.
+        if (dirtyTransforms.empty()) {
+            queued.clear();
+            dirtyTransforms.swap(queued);
         }
     }
 
