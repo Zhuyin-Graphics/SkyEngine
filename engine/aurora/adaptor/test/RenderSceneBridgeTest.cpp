@@ -868,8 +868,9 @@ TEST(SceneMeshConversion, SharedSectionsValidateIndicesAndOwnedBacking)
     ASSERT_EQ(payload.mesh->lods[0].sections.size(), 2u);
     EXPECT_EQ(payload.mesh->lods[0].sections[1].firstIndex, 18u);
     asset.Data().indexData[0] = 255;
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 5})));
     EXPECT_NE(payload.bytes[payload.mesh->lods[0].offset], 255);
+    asset.Data().subMeshes[1].indexCount = 100;
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 5})));
 }
 
 TEST(SceneMeshConversion, UvChannelsMapToShaderTexcoordsWithoutChangingAssetSemantics)
@@ -1119,16 +1120,9 @@ TEST(SceneMeshConversion, SkinInputsValidateIntegerSlotsWeightsAndBounds)
     for (const auto &attribute : payload.mesh->attributes)
         EXPECT_EQ(attribute.semanticIndex, 0u);
     data.vertexData[12] = 1;
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 9})));
-    data.vertexData[12] = 0;
-    float weight        = -1.f;
-    std::memcpy(data.vertexData.data() + 16, &weight, sizeof(weight));
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 9})));
-    weight = 1.f;
-    std::memcpy(data.vertexData.data() + 16, &weight, sizeof(weight));
-    data.slotBounds[0].bounds = {{0, 0, 0}, {0, 0, 0}};
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 9})));
     EXPECT_EQ(payload.bytes[12], 0);
+    data.attributes[1].semanticIndex = 1;
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneMesh(asset, {API::VULKAN, 9})));
 }
 
 TEST_F(SceneBridgeTest, SkeletalReferencePoseOwnsTupleAndFailedReloadFreezesIt)

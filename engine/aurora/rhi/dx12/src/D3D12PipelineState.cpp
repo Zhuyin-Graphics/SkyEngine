@@ -3,7 +3,6 @@
 //
 
 #include <D3D12PipelineState.h>
-#include <D3D12ShaderFunction.h>
 
 #include <D3D12Conversion.h>
 #include <D3D12Device.h>
@@ -23,16 +22,25 @@ namespace sky::aurora {
     {
     }
 
+    const Device *D3D12GraphicsPipeline::GetDevice() const noexcept
+    {
+        return &device;
+    }
+
     bool D3D12GraphicsPipeline::Init(const Descriptor &desc)
     {
-        if (desc.state == nullptr || desc.shader == nullptr) {
-            LOG_E(TAG, "graphics pipeline descriptor missing state or shader");
+        if (desc.state == nullptr || desc.shader == nullptr || desc.shader->GetDevice() != &device) {
+            LOG_E(TAG, "graphics pipeline descriptor missing state or shader belongs to a different device");
             return false;
         }
 
         const auto &state     = *desc.state;
         auto       *d3dShader = static_cast<D3D12Shader *>(desc.shader);
-        shader                = d3dShader;
+        if (d3dShader->GetRootSignature() == nullptr) {
+            LOG_E(TAG, "graphics pipeline missing root signature (shader has none)");
+            return false;
+        }
+        shader = d3dShader;
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
         psoDesc.pRootSignature                     = d3dShader->GetRootSignature()->GetNativeHandle();
@@ -144,23 +152,6 @@ namespace sky::aurora {
         psoDesc.NodeMask = 0;
         psoDesc.Flags    = D3D12_PIPELINE_STATE_FLAG_NONE;
 
-        // D3D12 view instancing for multiview
-        D3D12_VIEW_INSTANCING_DESC                viewInstancing = {};
-        std::vector<D3D12_VIEW_INSTANCE_LOCATION> viewLocations;
-        if (fmt.viewMask != 0) {
-            for (uint32_t bit = 0; bit < 32; ++bit) {
-                if (fmt.viewMask & (1u << bit)) {
-                    D3D12_VIEW_INSTANCE_LOCATION loc = {};
-                    loc.ViewportArrayIndex           = bit;
-                    loc.RenderTargetArrayIndex       = bit;
-                    viewLocations.push_back(loc);
-                }
-            }
-            viewInstancing.ViewInstanceCount      = static_cast<UINT>(viewLocations.size());
-            viewInstancing.pViewInstanceLocations = viewLocations.data();
-            viewInstancing.Flags                  = D3D12_VIEW_INSTANCING_FLAG_NONE;
-        }
-
         const HRESULT hr = createResult = device.GetFunctions().createGraphicsPipeline(device.GetNativeHandle(), &psoDesc, pso.GetAddressOf());
         if (FAILED(hr)) {
             LOG_E(TAG, "failed to create graphics pipeline state, hr=0x%08X", static_cast<unsigned>(hr));
@@ -187,6 +178,11 @@ namespace sky::aurora {
 
     D3D12ComputePipeline::D3D12ComputePipeline(D3D12Device &dev) : device(dev)
     {
+    }
+
+    const Device *D3D12ComputePipeline::GetDevice() const noexcept
+    {
+        return &device;
     }
 
     bool D3D12ComputePipeline::Init(const Descriptor &desc)

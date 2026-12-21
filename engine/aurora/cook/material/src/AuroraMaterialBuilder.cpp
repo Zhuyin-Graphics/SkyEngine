@@ -43,6 +43,10 @@ namespace sky::aurora {
         asset->ResetDependencies();
         MaterialAssetData data;
         archive.LoadValueObject(data);
+        if (!archive.GetError().empty()) {
+            result.error = archive.GetError();
+            return;
+        }
         if (!ValidateMaterialAssetData(data, result.error))
             return;
         asset->Data() = std::move(data);

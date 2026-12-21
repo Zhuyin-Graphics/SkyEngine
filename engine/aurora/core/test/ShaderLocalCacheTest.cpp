@@ -6,10 +6,12 @@
 
 #include "ShaderArtifactTest.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <thread>
 
 using namespace sky;
@@ -21,18 +23,26 @@ namespace {
     public:
         bool InspectVariants(const ShaderCompileDesc &desc, std::vector<ShaderVariantBinding> &bindings, std::string &error) override
         {
-            ++inspectCount;
+            inspectCount.fetch_add(1, std::memory_order_relaxed);
             return TestShaderCompiler::InspectVariants(desc, bindings, error);
         }
         bool Compile(const ShaderCompileDesc &desc, ShaderCompileResult &out) override
         {
-            if (desc.preinspectedBindings != nullptr) {
-                ++compileWithPreinspectedCount;
-                lastPreinspectedBindings = *desc.preinspectedBindings;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                if (desc.preinspectedBindings != nullptr) {
+                    compileWithPreinspectedCount.fetch_add(1, std::memory_order_relaxed);
+                    lastPreinspectedBindings = *desc.preinspectedBindings;
+                }
             }
             const bool ok = TestShaderCompiler::Compile(desc, out);
             if (ok) {
-                for (const auto &extra : extraObservedDeps) {
+                std::vector<std::string> deps;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    deps = extraObservedDeps;
+                }
+                for (const auto &extra : deps) {
                     uint64_t hash = 0;
                     if (desc.fileSystem != nullptr && desc.fileSystem->FileHash(extra, hash)) {
                         out.depHashes.push_back({extra, hash});
@@ -42,8 +52,9 @@ namespace {
             return ok;
         }
 
-        uint32_t                          inspectCount                 = 0;
-        uint32_t                          compileWithPreinspectedCount = 0;
+        std::mutex                        stateMutex;
+        std::atomic<uint32_t>             inspectCount{0};
+        std::atomic<uint32_t>             compileWithPreinspectedCount{0};
         std::vector<ShaderVariantBinding> lastPreinspectedBindings;
         std::vector<std::string>          extraObservedDeps;
     };

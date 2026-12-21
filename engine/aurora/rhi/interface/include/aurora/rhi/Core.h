@@ -228,14 +228,15 @@ namespace sky::aurora {
         END,
     };
 
-    enum class LoadOp : uint32_t { DONT_CARE = 0, LOAD = 1, CLEAR = 2 };
+    enum class LoadOp : uint32_t { DONT_CARE = 0, LOAD = 1, CLEAR = 2, END };
 
     enum class StoreOp : uint32_t {
         DONT_CARE = 0,
         STORE     = 1,
+        END,
     };
 
-    enum class VertexInputRate : uint8_t { PER_VERTEX = 0, PER_INSTANCE = 1 };
+    enum class VertexInputRate : uint8_t { PER_VERTEX = 0, PER_INSTANCE = 1, END };
 
     enum class QueueType : uint8_t {
         GRAPHICS,

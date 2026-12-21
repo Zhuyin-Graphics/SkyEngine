@@ -877,7 +877,7 @@ namespace sky::aurora {
                     return Invalid("Invalid raster draw");
                 if (draw.vertices.size() > MAX_VERTEX_BINDINGS || draw.attributes.size() > 16 ||
                     bindings.uniforms.size() + bindings.storage.size() + bindings.images.size() + bindings.samplers.size() > 32 ||
-                    draw.depth.compare > CompareOp::ALWAYS || (draw.depth.write && !draw.depth.test) ||
+                    draw.depth.compare >= CompareOp::END || (draw.depth.write && !draw.depth.test) ||
                     ((draw.depth.test || draw.depth.write) && !raster.depth))
                     return Invalid("Invalid raster input budget or depth state");
                 if (draw.depth.test && raster.depth->load == LoadOp::DONT_CARE)
@@ -918,7 +918,7 @@ namespace sky::aurora {
                 }
                 for (const auto &stream : draw.vertices) {
                     if (!stream.stride || stream.stride > 2048 || stream.range.size > UINT32_MAX || stream.range.offset % 4 || stream.stride % 4 ||
-                        stream.rate > VertexInputRate::PER_INSTANCE || stream.range.size < stream.stride ||
+                        stream.rate >= VertexInputRate::END || stream.range.size < stream.stride ||
                         !readBuffer(stream.range, FrameBufferUseKind::VERTEX))
                         return WithBuffer(Invalid("Invalid vertex input range/stride"), stream.range.buffer, stream.range.offset, stream.range.size);
                     if (indirect)
@@ -1034,10 +1034,10 @@ namespace sky::aurora {
                 if (auto error = ValidateRasterBindingsImpl(draw, draw.shader->GetReflection(), bindings))
                     return error;
                 const auto validBlend = [](const BlendState &blend) {
-                    return blend.writeMask <= 0xF && blend.srcColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
-                           blend.dstColor <= BlendFactor::ONE_MINUS_SRC1_ALPHA && blend.srcAlpha <= BlendFactor::ONE_MINUS_SRC1_ALPHA &&
-                           blend.dstAlpha <= BlendFactor::ONE_MINUS_SRC1_ALPHA && blend.colorBlendOp <= BlendOp::SUBTRACT &&
-                           blend.alphaBlendOp <= BlendOp::SUBTRACT;
+                    return blend.writeMask <= 0xF && blend.srcColor < BlendFactor::END &&
+                           blend.dstColor < BlendFactor::END && blend.srcAlpha < BlendFactor::END &&
+                           blend.dstAlpha < BlendFactor::END && blend.colorBlendOp < BlendOp::END &&
+                           blend.alphaBlendOp < BlendOp::END;
                 };
                 if (!validBlend(draw.blend))
                     return Invalid("Invalid raster blend state");
@@ -1313,7 +1313,7 @@ namespace sky::aurora {
                 std::array<ResolvedRasterAttachmentView, MAX_COLOR_ATTACHMENTS> colorViews{};
                 for (uint32_t i = 0; i < colors.count; ++i) {
                     const auto &att = colors.attachments[i];
-                    if (!ValidImage(att.image) || att.load > LoadOp::CLEAR || att.store > StoreOp::STORE)
+                    if (!ValidImage(att.image) || att.load >= LoadOp::END || att.store >= StoreOp::END)
                         return Invalid("Invalid raster attachment or draw budget");
                     const auto &desc = data.images[att.image.index].descriptor;
                     if (!ColorFormat(desc.format) || !desc.usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
@@ -1355,7 +1355,7 @@ namespace sky::aurora {
                 }
                 if (raster.depth) {
                     const auto &depth = *raster.depth;
-                    if (!ValidImage(depth.image) || depth.load > LoadOp::CLEAR || depth.store > StoreOp::STORE || !std::isfinite(depth.clear) ||
+                    if (!ValidImage(depth.image) || depth.load >= LoadOp::END || depth.store >= StoreOp::END || !std::isfinite(depth.clear) ||
                         depth.clear < 0.f || depth.clear > 1.f)
                         return Invalid("Invalid depth attachment");
                     if (depth.readOnly && (depth.load != LoadOp::LOAD || depth.store != StoreOp::STORE || depth.resolve.has_value()))

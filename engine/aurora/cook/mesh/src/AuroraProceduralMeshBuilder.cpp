@@ -37,20 +37,6 @@ namespace sky::aurora {
             return true;
         }
 
-        // Move scratch vertex/index streams into product bulk matching WriteMeshAsset offsets.
-        void CommitProceduralMeshBulk(Asset<Mesh> &asset)
-        {
-            auto &data = asset.Data();
-            if (!data.vertexData.empty()) {
-                asset.AddBulk(data.vertexData.data(), data.vertexData.size());
-            }
-            if (!data.indexData.empty()) {
-                asset.AddBulk(data.indexData.data(), data.indexData.size());
-            }
-            data.vertexData.clear();
-            data.indexData.clear();
-        }
-
     } // namespace
 
     std::string_view AuroraProceduralMeshBuilder::QueryType(const std::string &) const
@@ -60,23 +46,7 @@ namespace sky::aurora {
 
     void AuroraProceduralMeshBuilder::LoadConfig(const FileSystemPtr &cfg)
     {
-        *presets = {};
-        if (cfg == nullptr) {
-            return;
-        }
-        auto file = cfg->OpenFile(FilePath("mesh_build_presets.json"));
-        if (!file) {
-            return;
-        }
-        std::string text;
-        if (!file->ReadString(text)) {
-            presets->loadError = "Mesh build presets could not be read";
-            return;
-        }
-        if (const auto status = presets->LoadJson(text); !status) {
-            presets->loadError = status.message;
-            LOG_E(TAG, "%s", presets->loadError.c_str());
-        }
+        presets->LoadFromConfig(cfg, TAG, false);
     }
 
     void AuroraProceduralMeshBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -211,7 +181,7 @@ namespace sky::aurora {
                 dependencies.push_back(material);
             }
         }
-        CommitProceduralMeshBulk(*asset);
+        cook::CommitMeshBulk(*asset);
 
         const auto            bundle = request.bundle.empty() ? bundleKey : request.bundle;
         std::vector<AssetPtr> products{product};

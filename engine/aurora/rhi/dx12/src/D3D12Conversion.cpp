@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by Zach Lee on 2026/3/31.
 //
 
@@ -345,7 +345,7 @@ namespace sky::aurora {
         return TABLE[static_cast<uint32_t>(mode)];
     }
 
-    // ---- access mask → D3D12_RESOURCE_STATES ----
+    // ---- access mask -> D3D12_RESOURCE_STATES ----
     D3D12_RESOURCE_STATES ToD3D12States(const AccessFlags &flags)
     {
         D3D12_RESOURCE_STATES s = D3D12_RESOURCE_STATE_COMMON;

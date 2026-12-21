@@ -129,8 +129,9 @@ namespace sky::aurora::cook {
                         return {MeshCookError::InvalidData, "Mesh defaultMaterial must be a nonzero material UUID"};
                 }
             }
-            for (const auto &[name, value] :
-                 {std::pair{"tangents", &config.tangents}, std::pair{"optimize", &config.optimize}, std::pair{"skinning", &config.skinning}}) {
+            for (const auto &[name, value] : {std::pair{"tangents", &config.tangents}, std::pair{"optimize", &config.optimize},
+                                              std::pair{"skinning", &config.skinning},
+                                              std::pair{"mergeSubMeshesByMaterial", &config.mergeSubMeshesByMaterial}}) {
                 if (const auto setting = entry.value.FindMember(name); setting != entry.value.MemberEnd()) {
                     if (!setting->value.IsBool())
                         return {MeshCookError::InvalidData, std::string("Mesh setting must be boolean: ") + name};
@@ -161,6 +162,33 @@ namespace sky::aurora::cook {
         }
         *this = std::move(candidate);
         return {};
+    }
+
+    void MeshBuildPresets::LoadFromConfig(const FileSystemPtr &cfg, const char *logTag, bool warnMissing)
+    {
+        const char *tag = logTag != nullptr ? logTag : TAG;
+        *this           = {};
+        if (cfg == nullptr) {
+            return;
+        }
+        auto file = cfg->OpenFile(FilePath("mesh_build_presets.json"));
+        if (!file) {
+            if (warnMissing) {
+                LOG_W(tag, "mesh_build_presets.json not found; using fallback config");
+            }
+            return;
+        }
+        std::string text;
+        if (!file->ReadString(text)) {
+            loadError = "Mesh build presets could not be read";
+            return;
+        }
+        if (const auto status = LoadJson(text); !status) {
+            loadError = status.message;
+            LOG_E(tag, "%s", loadError.c_str());
+            return;
+        }
+        LOG_I(tag, "loaded %u mesh build bundles (default '%s')", static_cast<uint32_t>(bundles.size()), defaultBundle.c_str());
     }
 
     const MeshBuildConfig *MeshBuildPresets::Resolve(const std::string &requested, std::string &resolvedKey) const

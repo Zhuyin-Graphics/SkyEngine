@@ -47,4 +47,4 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
     )
 endif ()
 
-sky_add_dependency(TARGET Aurora.Metal DEPENDENCIES Launcher Editor AuroraTest SandboxEditor)
+sky_add_dependency(TARGET Aurora.Metal DEPENDENCIES Launcher SandboxEditor)

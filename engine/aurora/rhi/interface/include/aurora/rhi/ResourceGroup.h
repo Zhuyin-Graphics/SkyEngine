@@ -91,4 +91,9 @@ namespace sky::aurora {
 
     using ResourceGroupPtr = CounterPtr<ResourceGroup>;
 
+    ShaderScalarType  InferPixelFormatScalarType(PixelFormat format) noexcept;
+    ShaderTextureType InferImageTextureShape(const Image::Descriptor &desc) noexcept;
+    bool              MatchesShaderTextureShape(const ShaderTextureType &actual, const ShaderTextureType &expected) noexcept;
+    bool              MatchesShaderTextureShape(const Image::Descriptor &desc, const ShaderTextureType &expected) noexcept;
+
 } // namespace sky::aurora

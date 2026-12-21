@@ -8,6 +8,7 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 
@@ -155,7 +156,7 @@ namespace sky::aurora::test {
 
     class TestShaderCompiler : public IShaderCompiler {
     public:
-        uint32_t               count    = 0;
+        std::atomic<uint32_t>  count{0};
         ShaderProducerIdentity producer = TestProducer();
         ShaderProducerIdentity GetProducerIdentity() const override
         {

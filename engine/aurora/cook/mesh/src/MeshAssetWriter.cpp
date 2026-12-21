@@ -29,6 +29,26 @@ namespace sky::aurora::cook {
         return {};
     }
 
+    void CommitMeshBulk(Asset<Mesh> &asset)
+    {
+        // Order must match vertexOffset / indexOffset / extraLods written by WriteMeshAssetHeader.
+        auto &data = asset.Data();
+        if (!data.vertexData.empty()) {
+            asset.AddBulk(data.vertexData.data(), data.vertexData.size());
+        }
+        if (!data.indexData.empty()) {
+            asset.AddBulk(data.indexData.data(), data.indexData.size());
+        }
+        for (const auto &lodBytes : data.extraLodIndexData) {
+            if (!lodBytes.empty()) {
+                asset.AddBulk(lodBytes.data(), lodBytes.size());
+            }
+        }
+        data.vertexData.clear();
+        data.indexData.clear();
+        data.extraLodIndexData.clear();
+    }
+
     void WriteMeshAsset(const CookedMesh &mesh, MeshAssetData &out)
     {
         WriteMeshAssetHeader(mesh, out);

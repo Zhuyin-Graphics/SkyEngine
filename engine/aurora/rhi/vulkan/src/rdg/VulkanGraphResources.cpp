@@ -1,4 +1,5 @@
 #include "VulkanGraphResources.h"
+#include "VulkanFramebufferCache.h"
 
 #include <aurora/rdg/FrameBindings.h>
 
@@ -219,15 +220,17 @@ namespace sky::aurora {
         }
         return {};
     }
-    VulkanResourceAccess VulkanGraphResources::ActivateAliasedBuffer(uint32_t index, VulkanBarriers &out)
+    VulkanResourceAccess VulkanGraphResources::ActivateAliasedResource(uint32_t                                   physical,
+                                                                       std::vector<uint8_t>                      &activated,
+                                                                       const std::vector<std::vector<AliasPred>> &preds,
+                                                                       VulkanBarriers                            &out)
     {
-        index = bindings.bufferBacking[index];
-        if (aliasBufferActivated[index] || aliasBufferPreds[index].empty())
+        if (activated[physical] || preds[physical].empty())
             return {};
-        aliasBufferActivated[index] = 1;
+        activated[physical]             = 1;
         VkPipelineStageFlags2 srcStage  = VK_PIPELINE_STAGE_2_NONE;
         VkAccessFlags2        srcAccess = VK_ACCESS_2_NONE;
-        for (const auto &pred : aliasBufferPreds[index]) {
+        for (const auto &pred : preds[physical]) {
             if (pred.isImage) {
                 for (const auto state : imageStates[pred.physical]) {
                     const auto acc = ImageAccess(state);
@@ -251,37 +254,13 @@ namespace sky::aurora {
         out.memory.push_back(mem);
         return {srcStage, srcAccess};
     }
+    VulkanResourceAccess VulkanGraphResources::ActivateAliasedBuffer(uint32_t index, VulkanBarriers &out)
+    {
+        return ActivateAliasedResource(bindings.bufferBacking[index], aliasBufferActivated, aliasBufferPreds, out);
+    }
     VulkanResourceAccess VulkanGraphResources::ActivateAliasedImage(uint32_t index, VulkanBarriers &out)
     {
-        index = bindings.imageBacking[index];
-        if (aliasImageActivated[index] || aliasImagePreds[index].empty())
-            return {};
-        aliasImageActivated[index] = 1;
-        VkPipelineStageFlags2 srcStage  = VK_PIPELINE_STAGE_2_NONE;
-        VkAccessFlags2        srcAccess = VK_ACCESS_2_NONE;
-        for (const auto &pred : aliasImagePreds[index]) {
-            if (pred.isImage) {
-                for (const auto state : imageStates[pred.physical]) {
-                    const auto acc = ImageAccess(state);
-                    srcStage |= acc.stage;
-                    srcAccess |= acc.access;
-                }
-            } else {
-                srcStage |= bufferStates[pred.physical].stage;
-                srcAccess |= bufferStates[pred.physical].access;
-            }
-        }
-        if (srcStage == VK_PIPELINE_STAGE_2_NONE) {
-            srcStage  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            srcAccess = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        }
-        VkMemoryBarrier2 mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        mem.srcStageMask  = srcStage;
-        mem.srcAccessMask = srcAccess;
-        mem.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        mem.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        out.memory.push_back(mem);
-        return {srcStage, srcAccess};
+        return ActivateAliasedResource(bindings.imageBacking[index], aliasImageActivated, aliasImagePreds, out);
     }
     void VulkanGraphResources::BufferBarrier(
         uint32_t index, CopyBufferState target, VulkanBarriers &out, VkPipelineStageFlags2 stages, VkAccessFlags2 access)
@@ -969,5 +948,52 @@ namespace sky::aurora {
                 fn.vkCmdDraw(command, draw.command.vertexCount, draw.command.instanceCount, draw.command.firstVertex, draw.command.firstInstance);
             }
         }
+    }
+    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
+    PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept
+    {
+        auto analysis = AnalyzeFrameGraph(graph);
+        if (auto *error = std::get_if<FrameError>(&analysis))
+            return std::move(*error);
+        auto semantic = std::move(std::get<FrameGraphAnalysis>(analysis));
+        if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
+            return FrameNoWork{};
+        const auto &data = graph.GetData();
+
+        const auto           &caps         = device.GetCapability();
+        const bool            hasLocalRead = caps.supportsTileLocalRead;
+        RenderPassMergePolicy policy{};
+        policy.allowPassClustering             = dynamicRendering ? hasLocalRead : true;
+        policy.allowSubpassMerge               = dynamicRendering ? hasLocalRead : true;
+        policy.allowInputAttachments           = hasLocalRead;
+        policy.allowDepthInputAttachment       = caps.supportsDepthTileLocalRead;
+        policy.allowIndependentOutputRemapping = !caps.tileLocalReadRequiresAlignedSlots;
+        policy.allowSparseColorSlots           = dynamicRendering ? hasLocalRead : true;
+        policy.allowTailResolveMerge           = !dynamicRendering;
+        policy.supportsMemoryless              = caps.supportsMemoryless;
+        policy.elideDeadTransientStores        = true;
+        policy.maxColorAttachments             = MAX_COLOR_ATTACHMENTS;
+        policy.maxTotalAttachments             = MAX_VULKAN_RENDER_PASS_ATTACHMENTS;
+        policy.maxTileColorBytesPerPixel       = caps.maxTileColorBytesPerPixel;
+        auto planned = PlanRenderPasses(data, semantic, policy);
+        if (auto *error = std::get_if<FrameError>(&planned))
+            return std::move(*error);
+        auto rpPlan = std::move(std::get<RenderPassPlan>(planned));
+
+        FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
+                                         rpPlan.transientInputAttachmentImages};
+        auto                       resources = std::make_unique<VulkanGraphResources>(device, data, lease.context.deviceEpoch);
+        if (auto error = resources->Resolve(semantic, &hints))
+            return std::move(*error);
+
+        auto plan                  = std::make_unique<VulkanCompiledFrame>();
+        plan->livePasses           = rpPlan.scheduledPasses;
+        plan->finalImageContents   = semantic.finalImageContents;
+        plan->mergedRenderPasses   = rpPlan.mergedRenderPasses;
+        plan->mergedSubpasses      = rpPlan.mergedSubpasses;
+        plan->memorylessImages     = rpPlan.memorylessImageCount;
+        plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
+        plan->elidedStoreOps       = rpPlan.elidedStoreOps;
+        return VulkanPreparedCompile{std::move(semantic), std::move(rpPlan), std::move(resources), std::move(plan)};
     }
 } // namespace sky::aurora

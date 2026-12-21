@@ -165,7 +165,7 @@ namespace sky::aurora::editor {
             sky::IMemoryArchive   memory(json.data(), json.size());
             sky::JsonInputArchive archive(memory);
             archive.LoadValueObject(out);
-            return true;
+            return archive.GetError().empty();
         }
 
         template <typename T>

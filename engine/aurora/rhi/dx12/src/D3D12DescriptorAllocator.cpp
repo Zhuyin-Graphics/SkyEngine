@@ -69,8 +69,8 @@ namespace sky::aurora {
         rtvIncrement       = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         dsvIncrement       = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 
-        cbvSrvUavFree.push_back({0, cbvSrvUavSize});
-        samplerFree.push_back({0, samplerSize});
+        cbvSrvUavFree.Reset(0, cbvSrvUavSize);
+        samplerFree.Reset(0, samplerSize);
         return true;
     }
 
@@ -119,11 +119,11 @@ namespace sky::aurora {
     {
         uint32_t cbvSrvUavFirst = 0;
         uint32_t samplerFirst   = 0;
-        if (!AllocateFrom(cbvSrvUavFree, cbvSrvUavCount, cbvSrvUavFirst)) {
+        if (!cbvSrvUavFree.Allocate(cbvSrvUavCount, cbvSrvUavFirst)) {
             return false;
         }
-        if (!AllocateFrom(samplerFree, samplerCount, samplerFirst)) {
-            FreeTo(cbvSrvUavFree, cbvSrvUavFirst, cbvSrvUavCount);
+        if (!samplerFree.Allocate(samplerCount, samplerFirst)) {
+            cbvSrvUavFree.Free(cbvSrvUavFirst, cbvSrvUavCount);
             return false;
         }
         out.cbvSrvUavFirst = cbvSrvUavFirst;
@@ -135,50 +135,8 @@ namespace sky::aurora {
 
     void D3D12DescriptorAllocator::Free(const DescriptorAllocation &alloc)
     {
-        FreeTo(cbvSrvUavFree, alloc.cbvSrvUavFirst, alloc.cbvSrvUavCount);
-        FreeTo(samplerFree, alloc.samplerFirst, alloc.samplerCount);
-    }
-
-    bool D3D12DescriptorAllocator::AllocateFrom(std::vector<FreeRange> &freeList, uint32_t count, uint32_t &outFirst)
-    {
-        if (count == 0) {
-            outFirst = 0;
-            return true;
-        }
-        for (auto it = freeList.begin(); it != freeList.end(); ++it) {
-            if (it->count >= count) {
-                outFirst = it->first;
-                it->first += count;
-                it->count -= count;
-                if (it->count == 0) {
-                    freeList.erase(it);
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void D3D12DescriptorAllocator::FreeTo(std::vector<FreeRange> &freeList, uint32_t first, uint32_t count)
-    {
-        if (count == 0) {
-            return;
-        }
-        freeList.push_back({first, count});
-        std::sort(freeList.begin(), freeList.end(), [](const FreeRange &a, const FreeRange &b) {
-            return a.first < b.first;
-        });
-
-        std::vector<FreeRange> merged;
-        merged.reserve(freeList.size());
-        for (const auto &range : freeList) {
-            if (!merged.empty() && merged.back().first + merged.back().count == range.first) {
-                merged.back().count += range.count;
-            } else {
-                merged.push_back(range);
-            }
-        }
-        freeList = std::move(merged);
+        cbvSrvUavFree.Free(alloc.cbvSrvUavFirst, alloc.cbvSrvUavCount);
+        samplerFree.Free(alloc.samplerFirst, alloc.samplerCount);
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE D3D12DescriptorAllocator::GetCbvSrvUavCpuHandle(uint32_t index) const

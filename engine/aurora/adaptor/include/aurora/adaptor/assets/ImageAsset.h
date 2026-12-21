@@ -82,8 +82,7 @@ namespace sky::aurora {
             ar.LoadValue(candidate.version);
             ar.LoadValue(formatValue);
             ar.LoadValue(typeValue);
-            if (!ar.IsValid() || candidate.version != CURRENT_VERSION || formatValue <= uint32_t(PixelFormat::UNDEFINED) ||
-                formatValue >= uint32_t(PixelFormat::MAX) || typeValue >= uint32_t(ImageAssetType::END)) {
+            if (!ar.IsValid() || candidate.version != CURRENT_VERSION) {
                 ar.Invalidate();
                 return;
             }
@@ -95,16 +94,8 @@ namespace sky::aurora {
             ar.LoadValue(candidate.mipLevels);
             ar.LoadValue(candidate.arrayLayers);
             ar.LoadValue(sliceCount);
-            if (!ar.IsValid() || sliceCount > 65536) {
-                ar.Invalidate();
-                return;
-            }
-            auto      &stream = ar.GetStream().GetStream();
-            const auto begin  = stream.tellg();
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(begin);
-            if (!stream || begin < 0 || end < begin || uint64_t(end - begin) < uint64_t(sliceCount) * 5 * sizeof(uint32_t) + sizeof(uint64_t)) {
+            if (!ar.IsValid() || sliceCount > 65536 ||
+                ar.GetRemainingBytes() < uint64_t(sliceCount) * 5 * sizeof(uint32_t) + sizeof(uint64_t)) {
                 ar.Invalidate();
                 return;
             }

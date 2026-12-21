@@ -157,40 +157,37 @@ namespace sky::aurora {
         if (!texture) {
             return Fail("Metal image descriptor has no native texture");
         }
-        ShaderTextureDimension dimension = ShaderTextureDimension::UNKNOWN;
-        bool                   arrayed = false, multisampled = false;
+        ShaderTextureType actual;
         switch (texture.textureType) {
-        case MTLTextureType1D: dimension = ShaderTextureDimension::D1; break;
+        case MTLTextureType1D: actual.dimension = ShaderTextureDimension::D1; break;
         case MTLTextureType1DArray:
-            dimension = ShaderTextureDimension::D1;
-            arrayed   = true;
+            actual.dimension = ShaderTextureDimension::D1;
+            actual.arrayed   = true;
             break;
-        case MTLTextureType2D: dimension = ShaderTextureDimension::D2; break;
+        case MTLTextureType2D: actual.dimension = ShaderTextureDimension::D2; break;
         case MTLTextureType2DArray:
-            dimension = ShaderTextureDimension::D2;
-            arrayed   = true;
+            actual.dimension = ShaderTextureDimension::D2;
+            actual.arrayed   = true;
             break;
         case MTLTextureType2DMultisample:
-            dimension    = ShaderTextureDimension::D2;
-            multisampled = true;
+            actual.dimension    = ShaderTextureDimension::D2;
+            actual.multisampled = true;
             break;
         case MTLTextureType2DMultisampleArray:
-            dimension    = ShaderTextureDimension::D2;
-            arrayed      = true;
-            multisampled = true;
+            actual.dimension    = ShaderTextureDimension::D2;
+            actual.arrayed      = true;
+            actual.multisampled = true;
             break;
-        case MTLTextureTypeCube: dimension = ShaderTextureDimension::CUBE; break;
+        case MTLTextureTypeCube: actual.dimension = ShaderTextureDimension::CUBE; break;
         case MTLTextureTypeCubeArray:
-            dimension = ShaderTextureDimension::CUBE;
-            arrayed   = true;
+            actual.dimension = ShaderTextureDimension::CUBE;
+            actual.arrayed   = true;
             break;
-        case MTLTextureType3D: dimension = ShaderTextureDimension::D3; break;
+        case MTLTextureType3D: actual.dimension = ShaderTextureDimension::D3; break;
         default: break;
         }
-        const auto format         = native->GetPixelFormat();
-        const bool unsignedFormat = format == PixelFormat::R8_UINT || (format >= PixelFormat::R32_UINT && format <= PixelFormat::RGBA32_UINT);
-        if (dimension != resource->texture.dimension || arrayed != resource->texture.arrayed || multisampled != resource->texture.multisampled ||
-            resource->texture.scalarType != (unsignedFormat ? ShaderScalarType::UINT : ShaderScalarType::FLOAT)) {
+        actual.scalarType = InferPixelFormatScalarType(native->GetPixelFormat());
+        if (!MatchesShaderTextureShape(actual, resource->texture)) {
             return Fail("Metal texture shape or scalar type differs from target reflection");
         }
         textures[binding] = native;

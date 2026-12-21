@@ -183,6 +183,15 @@ namespace sky::aurora {
             } else {
                 srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
             }
+        } else if (descriptor.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) && arrayLayers >= 6) {
+            if (arrayLayers > 6) {
+                srv.ViewDimension              = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                srv.TextureCubeArray.MipLevels = mipLevels;
+                srv.TextureCubeArray.NumCubes  = arrayLayers / 6;
+            } else {
+                srv.ViewDimension         = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                srv.TextureCube.MipLevels = mipLevels;
+            }
         } else if (arrayLayers > 1) {
             srv.ViewDimension            = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
             srv.Texture2DArray.MipLevels = mipLevels;

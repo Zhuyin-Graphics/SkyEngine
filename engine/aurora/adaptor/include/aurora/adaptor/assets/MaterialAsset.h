@@ -47,9 +47,7 @@ namespace sky::aurora {
             ar.LoadValue(passOp);
             ar.LoadValue(depthFailOp);
             ar.LoadValue(compareOp);
-            if (!ar.IsValid() || failOp >= static_cast<uint32_t>(StencilOp::END) || passOp >= static_cast<uint32_t>(StencilOp::END) ||
-                depthFailOp >= static_cast<uint32_t>(StencilOp::END) || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             s.failOp      = static_cast<StencilOp>(failOp);
@@ -144,8 +142,7 @@ namespace sky::aurora {
             ar.LoadValue(rs.depthStencil.stencilTest);
             ar.LoadValue(rs.depthStencil.rsv);
             ar.LoadValue(compareOp);
-            if (!ar.IsValid() || compareOp >= static_cast<uint32_t>(CompareOp::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             rs.depthStencil.compareOp = static_cast<CompareOp>(compareOp);
@@ -171,10 +168,7 @@ namespace sky::aurora {
             ar.LoadValue(cullModeBits);
             ar.LoadValue(frontFace);
             ar.LoadValue(polygonMode);
-            constexpr uint32_t validCullMask = static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
-            if (!ar.IsValid() || (cullModeBits & ~validCullMask) != 0 || frontFace >= static_cast<uint32_t>(FrontFace::END) ||
-                polygonMode >= static_cast<uint32_t>(PolygonMode::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             rs.rasterState.cullMode    = CullingModeFlags(cullModeBits);
@@ -224,10 +218,7 @@ namespace sky::aurora {
             ar.LoadValue(u);
             ar.LoadValue(v);
             ar.LoadValue(w);
-            if (!ar.IsValid() || mag >= static_cast<uint32_t>(Filter::END) || min >= static_cast<uint32_t>(Filter::END) ||
-                mip >= static_cast<uint32_t>(MipFilter::END) || u >= static_cast<uint32_t>(WrapMode::END) ||
-                v >= static_cast<uint32_t>(WrapMode::END) || w >= static_cast<uint32_t>(WrapMode::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             value.magFilter    = static_cast<Filter>(mag);
@@ -368,9 +359,7 @@ namespace sky::aurora {
                 uint32_t type = 0;
                 if (!legacy)
                     ar.LoadValue(type);
-                if (!ar.IsValid() || type >= static_cast<uint32_t>(ShaderVariantType::END) ||
-                    (type == static_cast<uint32_t>(ShaderVariantType::BOOL) && entry.value > 1)) {
-                    ar.Invalidate();
+                if (!ar.IsValid()) {
                     return;
                 }
                 entry.type = static_cast<ShaderVariantType>(type);
@@ -413,8 +402,7 @@ namespace sky::aurora {
             uint32_t typeValue = 0;
             ar.LoadValue(name);
             ar.LoadValue(typeValue);
-            if (!ar.IsValid() || typeValue >= static_cast<uint32_t>(MaterialPropertyType::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             type = static_cast<MaterialPropertyType>(typeValue);

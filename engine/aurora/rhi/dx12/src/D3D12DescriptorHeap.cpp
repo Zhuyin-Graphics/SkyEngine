@@ -150,6 +150,11 @@ namespace sky::aurora {
 
     // ---- D3D12DescriptorHeap ----
 
+    const Device *D3D12DescriptorHeap::GetDevice() const noexcept
+    {
+        return device;
+    }
+
     bool D3D12DescriptorHeap::Init(D3D12Device &inDevice, const Descriptor &desc)
     {
         device      = &inDevice;
@@ -171,8 +176,8 @@ namespace sky::aurora {
                 LOG_E(TAG, "descriptor heap (resource) creation failed: 0x%08x", static_cast<unsigned>(hr));
                 return false;
             }
-            texFree.push_back({0, desc.maxTextures});
-            bufFree.push_back({desc.maxTextures, desc.maxBuffers});
+            texFree.Reset(0, desc.maxTextures);
+            bufFree.Reset(desc.maxTextures, desc.maxBuffers);
         }
 
         if (desc.maxSamplers > 0) {
@@ -185,7 +190,7 @@ namespace sky::aurora {
                 LOG_E(TAG, "descriptor heap (sampler) creation failed: 0x%08x", static_cast<unsigned>(hr));
                 return false;
             }
-            smpFree.push_back({0, desc.maxSamplers});
+            smpFree.Reset(0, desc.maxSamplers);
         }
 
         resourceIncrement = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -193,58 +198,19 @@ namespace sky::aurora {
         return true;
     }
 
-    bool D3D12DescriptorHeap::AllocateFrom(std::vector<FreeRange> &freeList, uint32_t count, uint32_t &outFirst)
-    {
-        if (count == 0) {
-            outFirst = 0;
-            return true;
-        }
-        for (auto it = freeList.begin(); it != freeList.end(); ++it) {
-            if (it->count >= count) {
-                outFirst = it->first;
-                it->first += count;
-                it->count -= count;
-                if (it->count == 0) {
-                    freeList.erase(it);
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void D3D12DescriptorHeap::FreeTo(std::vector<FreeRange> &freeList, uint32_t first, uint32_t count)
-    {
-        if (count == 0) {
-            return;
-        }
-        freeList.push_back({first, count});
-        std::sort(freeList.begin(), freeList.end(), [](const FreeRange &a, const FreeRange &b) { return a.first < b.first; });
-        std::vector<FreeRange> merged;
-        merged.reserve(freeList.size());
-        for (const auto &range : freeList) {
-            if (!merged.empty() && merged.back().first + merged.back().count == range.first) {
-                merged.back().count += range.count;
-            } else {
-                merged.push_back(range);
-            }
-        }
-        freeList = std::move(merged);
-    }
-
     DescriptorHeap::Allocation D3D12DescriptorHeap::Allocate(const Descriptor &desc)
     {
         Allocation allocation;
-        if (!AllocateFrom(texFree, desc.maxTextures, allocation.texFirst)) {
+        if (!texFree.Allocate(desc.maxTextures, allocation.texFirst)) {
             return {};
         }
-        if (!AllocateFrom(bufFree, desc.maxBuffers, allocation.bufFirst)) {
-            FreeTo(texFree, allocation.texFirst, desc.maxTextures);
+        if (!bufFree.Allocate(desc.maxBuffers, allocation.bufFirst)) {
+            texFree.Free(allocation.texFirst, desc.maxTextures);
             return {};
         }
-        if (!AllocateFrom(smpFree, desc.maxSamplers, allocation.smpFirst)) {
-            FreeTo(texFree, allocation.texFirst, desc.maxTextures);
-            FreeTo(bufFree, allocation.bufFirst, desc.maxBuffers);
+        if (!smpFree.Allocate(desc.maxSamplers, allocation.smpFirst)) {
+            texFree.Free(allocation.texFirst, desc.maxTextures);
+            bufFree.Free(allocation.bufFirst, desc.maxBuffers);
             return {};
         }
         allocation.texCount = desc.maxTextures;
@@ -255,9 +221,9 @@ namespace sky::aurora {
 
     void D3D12DescriptorHeap::Free(const Allocation &allocation)
     {
-        FreeTo(texFree, allocation.texFirst, allocation.texCount);
-        FreeTo(bufFree, allocation.bufFirst, allocation.bufCount);
-        FreeTo(smpFree, allocation.smpFirst, allocation.smpCount);
+        texFree.Free(allocation.texFirst, allocation.texCount);
+        bufFree.Free(allocation.bufFirst, allocation.bufCount);
+        smpFree.Free(allocation.smpFirst, allocation.smpCount);
     }
 
     void D3D12DescriptorHeap::Update(const Allocation & /*allocation*/, DescriptorEncoder & /*encoder*/)

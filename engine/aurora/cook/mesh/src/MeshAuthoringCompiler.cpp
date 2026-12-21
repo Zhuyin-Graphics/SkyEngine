@@ -164,7 +164,8 @@ namespace sky::aurora::cook {
                     assembled.primitives.push_back(std::move(converted));
                 }
                 MeshBuildConfig config;
-                config.optimize = false;
+                config.optimize                = false;
+                config.mergeSubMeshesByMaterial = false;
                 CookedMesh cooked;
                 if (const auto status = MeshAssembler({&assembled, &config, &cooked}).DoWork(); !status) {
                     return Invalid(status.message);

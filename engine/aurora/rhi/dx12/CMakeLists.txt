@@ -7,6 +7,7 @@ sky_add_library(TARGET Aurora.DX12 SHARED
         ${INC_FILES}
     PRIVATE_INC
         src
+        gen
     PUBLIC_INC
         include
     LINK_LIBS
@@ -18,4 +19,4 @@ sky_add_library(TARGET Aurora.DX12 SHARED
         dxgi
 )
 
-sky_add_dependency(TARGET Aurora.DX12 DEPENDENCIES Launcher Editor AuroraTest SandboxEditor)
+sky_add_dependency(TARGET Aurora.DX12 DEPENDENCIES Launcher SandboxEditor)

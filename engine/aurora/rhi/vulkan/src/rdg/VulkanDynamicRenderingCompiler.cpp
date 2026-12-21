@@ -69,25 +69,11 @@ namespace sky::aurora {
                         CommandBuffer                   &rhi,
                         std::span<const VkCommandBuffer> fragments) noexcept override
             {
+                const auto querySlotOf = [this](uint32_t logicalPass) { return QuerySlot(logicalPass); };
                 for (const auto &step : steps) {
-                    if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
-                        copy->Encode(fn, command, profilePool, QuerySlot(copy->profilePass));
-                        continue;
-                    }
-                    if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
-                        compute->Encode(fn, command, profilePool, QuerySlot(compute->profilePass));
-                        continue;
-                    }
-                    if (const auto *custom = std::get_if<VulkanCustomStep>(&step)) {
-                        if (auto result = custom->Encode(fn, command, rhi, profilePool, QuerySlot(custom->profilePass));
-                            auto *error = std::get_if<FrameError>(&result)) {
-                            encodeError = std::move(*error);
+                    if (EncodeVulkanCommonStep<decltype(step), DynamicClearStep>(fn, command, rhi, profilePool, querySlotOf, step, encodeError)) {
+                        if (encodeError)
                             return;
-                        }
-                        continue;
-                    }
-                    if (const auto *clear = std::get_if<DynamicClearStep>(&step)) {
-                        clear->Encode(fn, command, profilePool, QuerySlot(clear->logicalPass));
                         continue;
                     }
                     const auto &raster = std::get<DynamicRasterStep>(step);
@@ -203,49 +189,19 @@ namespace sky::aurora {
                                                                 VulkanDeviceFrameContext               &context,
                                                                 const DeviceFrameLease                 &lease) noexcept
     {
-        auto analysis = AnalyzeFrameGraph(*graph);
-        if (auto *error = std::get_if<FrameError>(&analysis))
+        auto prepared = PrepareVulkanCompile(device, *graph, lease, true);
+        if (auto *error = std::get_if<FrameError>(&prepared))
             return std::move(*error);
-        const auto &semantic = std::get<FrameGraphAnalysis>(analysis);
-        if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
+        if (std::holds_alternative<FrameNoWork>(prepared))
             return FrameNoWork{};
-        const auto &data = graph->GetData();
-
-        const auto           &caps         = device.GetCapability();
-        const bool            hasLocalRead = caps.supportsTileLocalRead;
-        RenderPassMergePolicy dynPolicy{};
-        dynPolicy.allowPassClustering             = hasLocalRead;
-        dynPolicy.allowSubpassMerge               = hasLocalRead;
-        dynPolicy.allowInputAttachments           = hasLocalRead;
-        dynPolicy.allowDepthInputAttachment       = caps.supportsDepthTileLocalRead;
-        dynPolicy.allowIndependentOutputRemapping = !caps.tileLocalReadRequiresAlignedSlots;
-        dynPolicy.allowSparseColorSlots           = hasLocalRead;
-        dynPolicy.allowTailResolveMerge           = false;
-        dynPolicy.supportsMemoryless              = caps.supportsMemoryless;
-        dynPolicy.elideDeadTransientStores        = true;
-        dynPolicy.maxColorAttachments             = MAX_COLOR_ATTACHMENTS;
-        dynPolicy.maxTotalAttachments             = MAX_VULKAN_RENDER_PASS_ATTACHMENTS;
-        dynPolicy.maxTileColorBytesPerPixel       = caps.maxTileColorBytesPerPixel;
-        auto planned = PlanRenderPasses(data, semantic, dynPolicy);
-        if (auto *error = std::get_if<FrameError>(&planned))
-            return std::move(*error);
-        const auto &rpPlan = std::get<RenderPassPlan>(planned);
-
-        FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
-                                         rpPlan.transientInputAttachmentImages};
-        VulkanGraphResources       resources(device, data, lease.context.deviceEpoch);
-        if (auto error = resources.Resolve(semantic, &hints))
-            return std::move(*error);
-
-        auto encoder               = std::make_unique<VulkanDynamicRenderingEncoder>();
-        auto plan                  = std::make_unique<VulkanCompiledFrame>();
-        plan->livePasses           = rpPlan.scheduledPasses;
-        plan->finalImageContents   = semantic.finalImageContents;
-        plan->mergedRenderPasses   = rpPlan.mergedRenderPasses;
-        plan->mergedSubpasses      = rpPlan.mergedSubpasses;
-        plan->memorylessImages     = rpPlan.memorylessImageCount;
-        plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
-        plan->elidedStoreOps       = rpPlan.elidedStoreOps;
+        auto       &compiled     = std::get<VulkanPreparedCompile>(prepared);
+        const auto &semantic     = compiled.semantic;
+        const auto &rpPlan       = compiled.rpPlan;
+        auto       &resources    = *compiled.resources;
+        auto        plan         = std::move(compiled.plan);
+        const auto &data         = graph->GetData();
+        const bool  hasLocalRead = device.GetCapability().supportsTileLocalRead;
+        auto        encoder      = std::make_unique<VulkanDynamicRenderingEncoder>();
 
         std::vector<uint32_t> rasterDrawCounts;
         for (const auto &plannedStep : rpPlan.steps) {

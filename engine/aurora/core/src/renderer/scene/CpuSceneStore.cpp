@@ -645,7 +645,7 @@ namespace sky::aurora {
     {
         const auto *scene  = FindScene(entityRef.scene);
         const auto *entity = scene ? scene->FindEntity(entityRef.entity) : nullptr;
-        if (!entity || slot > ResourceBindingSlot::MATERIAL)
+        if (!entity || slot >= ResourceBindingSlot::END)
             return nullptr;
         const auto *mesh = scene->registry.Get<RenderMesh>(entity->entity);
         if (!mesh)

@@ -141,7 +141,7 @@ namespace sky::aurora {
                std::isfinite(box.max.y) && std::isfinite(box.max.z) && box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z;
     }
 
-    enum class ResourceBindingSlot : uint8_t { MESH, MATERIAL };
+    enum class ResourceBindingSlot : uint8_t { MESH, MATERIAL, END };
     struct ResourceSubscriber {
         RenderEntityRef     entity;
         ResourceBindingSlot slot                                         = ResourceBindingSlot::MESH;

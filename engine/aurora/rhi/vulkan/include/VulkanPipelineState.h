@@ -34,6 +34,8 @@ namespace sky::aurora {
         explicit VulkanGraphicsPipeline(VulkanDevice &dev);
         ~VulkanGraphicsPipeline() override;
 
+        const Device *GetDevice() const noexcept override;
+
         // Dynamic rendering path (Vulkan 1.3+ / VK_KHR_dynamic_rendering + optional local read)
         bool Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead = nullptr);
 
@@ -66,6 +68,8 @@ namespace sky::aurora {
     public:
         explicit VulkanComputePipeline(VulkanDevice &dev);
         ~VulkanComputePipeline() override;
+
+        const Device *GetDevice() const noexcept override;
 
         bool Init(const Descriptor &desc);
 

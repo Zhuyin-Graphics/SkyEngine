@@ -124,9 +124,9 @@ namespace sky::aurora {
 
     inline bool IsValidMaterialSampler(const Sampler::Descriptor &value)
     {
-        return value.minFilter <= Filter::LINEAR && value.magFilter <= Filter::LINEAR && value.mipmapMode <= MipFilter::LINEAR &&
-               value.addressModeU <= WrapMode::MIRROR_CLAMP_TO_EDGE && value.addressModeV <= WrapMode::MIRROR_CLAMP_TO_EDGE &&
-               value.addressModeW <= WrapMode::MIRROR_CLAMP_TO_EDGE && std::isfinite(value.minLod) && std::isfinite(value.maxLod) &&
+        return value.minFilter < Filter::END && value.magFilter < Filter::END && value.mipmapMode < MipFilter::END &&
+               value.addressModeU < WrapMode::END && value.addressModeV < WrapMode::END &&
+               value.addressModeW < WrapMode::END && std::isfinite(value.minLod) && std::isfinite(value.maxLod) &&
                std::isfinite(value.maxAnisotropy) && value.minLod >= 0 && value.maxLod >= value.minLod && value.maxAnisotropy >= 1;
     }
 

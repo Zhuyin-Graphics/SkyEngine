@@ -590,8 +590,8 @@ namespace sky::aurora {
         }
     }
 
-    // ---- aspect inference for barrier subresource ----
-    VkImageAspectFlags InferAspectFromLayout(ImageLayout layout, VkFormat format)
+    // ---- aspect inference ----
+    VkImageAspectFlags InferImageAspectFlags(VkFormat format, bool depthOnly)
     {
         switch (format) {
         case VK_FORMAT_D16_UNORM:
@@ -599,9 +599,39 @@ namespace sky::aurora {
         case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
         case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
         case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        default: (void)layout; return VK_IMAGE_ASPECT_COLOR_BIT;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return depthOnly ? VK_IMAGE_ASPECT_DEPTH_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        default: return VK_IMAGE_ASPECT_COLOR_BIT;
         }
+    }
+
+    VkImageAspectFlags InferAspectFromLayout(ImageLayout layout, VkFormat format)
+    {
+        (void)layout;
+        return InferImageAspectFlags(format, false);
+    }
+
+    VkImageCreateInfo BuildVkImageCreateInfo(const Image::Descriptor &desc, VkFormat vkFormat, VkImageCreateFlags extraFlags)
+    {
+        VkImageCreateInfo imageCI = {};
+        imageCI.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageCI.flags             = extraFlags;
+        imageCI.imageType         = FromImageType(desc.imageType);
+        imageCI.format            = vkFormat;
+        imageCI.extent.width      = desc.extent.width;
+        imageCI.extent.height     = desc.extent.height;
+        imageCI.extent.depth      = desc.extent.depth;
+        imageCI.mipLevels         = desc.mipLevels;
+        imageCI.arrayLayers       = desc.arrayLayers;
+        imageCI.samples           = FromSampleCount(desc.samples);
+        imageCI.tiling            = VK_IMAGE_TILING_OPTIMAL;
+        imageCI.usage             = FromImageUsageFlags(desc.usage);
+        imageCI.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
+        imageCI.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (desc.viewUsage & ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE) {
+            imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
+        return imageCI;
     }
 
     // ---- ImageSubresourceLayers ----

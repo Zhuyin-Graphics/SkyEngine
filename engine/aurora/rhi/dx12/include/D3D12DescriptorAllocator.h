@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <D3D12FreeRangeList.h>
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -69,14 +70,6 @@ namespace sky::aurora {
         ID3D12DescriptorHeap *GetSamplerHeap() const;
 
     private:
-        struct FreeRange {
-            uint32_t first = 0;
-            uint32_t count = 0;
-        };
-
-        static bool AllocateFrom(std::vector<FreeRange> &freeList, uint32_t count, uint32_t &outFirst);
-        static void FreeTo(std::vector<FreeRange> &freeList, uint32_t first, uint32_t count);
-
         D3D12Device *mDevice = nullptr;
 
         ComPtr<ID3D12DescriptorHeap> cbvSrvUavHeap; // CPU-only staging
@@ -101,8 +94,8 @@ namespace sky::aurora {
         uint32_t mCurrentFrame = 0;
         uint32_t mRingSize     = 1;
 
-        std::vector<FreeRange> cbvSrvUavFree;
-        std::vector<FreeRange> samplerFree;
+        D3D12FreeRangeList cbvSrvUavFree;
+        D3D12FreeRangeList samplerFree;
     };
 
 } // namespace sky::aurora

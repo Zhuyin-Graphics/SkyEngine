@@ -394,10 +394,18 @@ namespace sky::aurora {
         directProtocol     = true;
         VkSemaphore vkSema = VK_NULL_HANDLE;
         if (signalSema != nullptr) {
+            if (signalSema->GetDevice() != &device) {
+                LOG_E(TAG, "AcquireNextImage semaphore belongs to a different device");
+                return INVALID_INDEX;
+            }
             vkSema = static_cast<VulkanSemaphore *>(signalSema)->GetNativeHandle();
         }
         VkFence vkFence = VK_NULL_HANDLE;
         if (fence != nullptr) {
+            if (fence->GetDevice() != &device) {
+                LOG_E(TAG, "AcquireNextImage fence belongs to a different device");
+                return INVALID_INDEX;
+            }
             vkFence = static_cast<VulkanFence *>(fence)->GetNativeHandle();
         }
 
@@ -428,10 +436,18 @@ namespace sky::aurora {
         if (checkedProtocol)
             return;
         directProtocol = true;
+        if (numWaitSemas > 0 && waitSemas == nullptr) {
+            LOG_E(TAG, "Present waitSemas is null");
+            return;
+        }
         std::vector<VkSemaphore> waits;
         waits.reserve(numWaitSemas);
         for (uint32_t i = 0; i < numWaitSemas; ++i) {
             if (waitSemas[i] != nullptr) {
+                if (waitSemas[i]->GetDevice() != &device) {
+                    LOG_E(TAG, "Present semaphore belongs to a different device");
+                    return;
+                }
                 waits.push_back(static_cast<VulkanSemaphore *>(waitSemas[i])->GetNativeHandle());
             }
         }

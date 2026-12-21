@@ -70,7 +70,11 @@ namespace sky::aurora {
             if (queue == nullptr) {
                 return false;
             }
-            pendingHandle = queue->UploadImage(image.Get(), requests);
+            const auto handle = queue->UploadImage(image.Get(), requests);
+            if (handle == 0) {
+                return false;
+            }
+            pendingHandle = handle;
             pendingQueue  = queue;
             return true;
         }

@@ -1,6 +1,6 @@
 //
 // RenderGeometry: composite render resource bundling vertex streams, an
-// optional index buffer, and local bounds. Pure wrapper — the caller creates
+// optional index buffer, and local bounds. Pure wrapper -- the caller creates
 // and uploads the VertexBuffer/IndexBuffer resources, then hands them over;
 // the geometry owns them and exposes accessors for later DrawItem binding.
 //

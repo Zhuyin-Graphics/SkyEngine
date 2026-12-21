@@ -86,7 +86,7 @@ sky_add_library(TARGET Aurora.Cook SHARED
     LINK_LIBS
         AuroraCook.Static
     )
-sky_add_dependency(TARGET Aurora.Cook DEPENDENCIES Launcher Editor SandboxEditor AssetTool)
+sky_add_dependency(TARGET Aurora.Cook DEPENDENCIES Launcher SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     file(GLOB_RECURSE TEST_FILES test/*)

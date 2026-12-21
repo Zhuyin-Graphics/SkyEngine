@@ -35,8 +35,7 @@ namespace sky::aurora {
             uint32_t typeValue = 0;
             ar.LoadValue(name);
             ar.LoadValue(typeValue);
-            if (!ar.IsValid() || typeValue >= static_cast<uint32_t>(MaterialPropertyType::END)) {
-                ar.Invalidate();
+            if (!ar.IsValid()) {
                 return;
             }
             type = static_cast<MaterialPropertyType>(typeValue);

@@ -6,18 +6,25 @@
 
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/SubmissionResult.h>
+#include <memory>
 #include <vector>
 
 namespace sky::aurora {
 
     struct SubmitInfo;
     class Buffer;
+    class Device;
     class Image;
 
     class Queue {
     public:
-        Queue()          = default;
-        virtual ~Queue() = default;
+        explicit Queue(Device &dev);
+        virtual ~Queue();
+
+        Device *GetDevice() const noexcept
+        {
+            return &ownerDevice;
+        }
 
         virtual void Submit(const SubmitInfo &info) = 0;
         // REJECTED guarantees no enqueue; INDETERMINATE retains all referenced resources until safe teardown/completion.
@@ -29,14 +36,22 @@ namespace sky::aurora {
         virtual void      WaitIdle()      = 0;
         virtual QueueType GetType() const = 0;
 
-        // Asynchronous uploads: submit a staging copy to the transfer/upload
-        // queue and return a waitable handle. The caller is responsible for
-        // synchronizing (Wait/HasComplete) before the data is consumed.
-        virtual TransferTaskHandle UploadBuffer(Buffer *buffer, const std::vector<BufferUploadRequest> &requests) = 0;
-        virtual TransferTaskHandle UploadImage(Image *image, const std::vector<ImageUploadRequest> &requests)     = 0;
+        // Returns 1-based TransferTaskHandle on success, or 0 on failure.
+        virtual TransferTaskHandle UploadBuffer(Buffer *buffer, const std::vector<BufferUploadRequest> &requests);
+        virtual TransferTaskHandle UploadImage(Image *image, const std::vector<ImageUploadRequest> &requests);
 
-        virtual void Wait(TransferTaskHandle handle)              = 0;
-        virtual bool HasComplete(TransferTaskHandle handle) const = 0;
+        virtual void Wait(TransferTaskHandle handle);
+        virtual bool HasComplete(TransferTaskHandle handle) const;
+
+    protected:
+        // Derived queues call this before destroying native queue handles.
+        void ReleasePendingUploads();
+
+    private:
+        struct UploadState;
+
+        Device                      &ownerDevice;
+        std::unique_ptr<UploadState> uploadState;
     };
 
 } // namespace sky::aurora

@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by Zach Lee on 2026/3/30.
 //
 
@@ -8,6 +8,7 @@
 #include <aurora/rhi/Core.h>
 
 namespace sky::aurora {
+    class Device;
     class Shader;
 
     struct AttachmentFormat {
@@ -28,6 +29,11 @@ namespace sky::aurora {
 
         GraphicsPipeline() = default;
         ~GraphicsPipeline() override = default;
+
+        virtual const Device *GetDevice() const noexcept
+        {
+            return nullptr;
+        }
     };
 
     class ComputePipeline : public RefObject {
@@ -38,6 +44,11 @@ namespace sky::aurora {
 
         ComputePipeline() = default;
         ~ComputePipeline() override = default;
+
+        virtual const Device *GetDevice() const noexcept
+        {
+            return nullptr;
+        }
     };
 
     class RayTracingPipeline : public RefObject {

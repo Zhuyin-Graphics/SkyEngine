@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rhi/Core.h>
+#include <aurora/rhi/Image.h>
 #include <aurora/rhi/ShaderReflection.h>
 #include <vk_mem_alloc.h>
 
@@ -20,6 +21,7 @@ namespace sky::aurora {
     VkImageViewType       FromImageViewType(ImageViewType type);
     VkImageUsageFlags     FromImageUsageFlags(const ImageUsageFlags &flags);
     VkImageAspectFlags    FromAspectFlags(const AspectFlags &flags);
+    VkImageCreateInfo     BuildVkImageCreateInfo(const Image::Descriptor &desc, VkFormat vkFormat, VkImageCreateFlags extraFlags = 0);
 
     // buffer
     VkBufferUsageFlags    FromBufferUsageFlags(const BufferUsageFlags &flags);
@@ -62,6 +64,7 @@ namespace sky::aurora {
     VkPipelineStageFlags2    FromPipelineStageFlags2(const PipelineStageFlags &flags);
     VkAccessFlags2           FromAccessFlags2(const AccessFlags &flags);
     VkImageLayout            FromImageLayout(ImageLayout layout);
+    VkImageAspectFlags       InferImageAspectFlags(VkFormat format, bool depthOnly = false);
     VkImageAspectFlags       InferAspectFromLayout(ImageLayout layout, VkFormat format);
 
     // query

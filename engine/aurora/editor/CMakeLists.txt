@@ -50,7 +50,7 @@ sky_add_library(TARGET Aurora.Render.Editor SHARED
         ${AURORA_EDITOR_EXTRA_LIBS}
 )
 
-sky_add_dependency(TARGET Aurora.Render.Editor DEPENDENCIES Launcher Editor SandboxEditor)
+sky_add_dependency(TARGET Aurora.Render.Editor DEPENDENCIES SandboxEditor)
 
 if (SKY_BUILD_TEST AND TARGET Aurora.Editor.Mcp.Static)
     sky_add_test(TARGET Aurora.EditorMcpTest

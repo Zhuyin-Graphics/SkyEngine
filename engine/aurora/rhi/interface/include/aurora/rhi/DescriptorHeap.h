@@ -12,6 +12,8 @@
 
 namespace sky::aurora {
 
+    class Device;
+
     // Descriptor heap (VK_EXT_descriptor_heap): two backing buffers (resource
     // heap + sampler heap), per-type descriptor stride, index-based allocation.
     // Bindless tier2 only; CreateDescriptorHeap returns nullptr when the
@@ -34,6 +36,11 @@ namespace sky::aurora {
 
         DescriptorHeap()           = default;
         ~DescriptorHeap() override = default;
+
+        virtual const Device *GetDevice() const noexcept
+        {
+            return nullptr;
+        }
 
         virtual Allocation Allocate(const Descriptor &desc)   = 0;
         virtual void       Free(const Allocation &allocation) = 0;
