@@ -7,8 +7,8 @@ foreach(resource_config IN LISTS engine_resource_configs)
     sky_register_module_resources(CONFIG "${resource_config}")
 endforeach()
 
-add_subdirectory(framework)
 add_subdirectory(core)
+add_subdirectory(framework)
 add_subdirectory(animation)
 add_subdirectory(animation/assets)
 

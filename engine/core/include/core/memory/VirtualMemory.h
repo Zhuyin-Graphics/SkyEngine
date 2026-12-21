@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <core/memory/MemoryRuntime.h>
+
 #include <cstddef>
 #include <cstdint>
 
-namespace sky::mem {
+namespace sky {
 
     enum class PageAccess : uint8_t {
         NONE       = 0,
@@ -24,7 +26,7 @@ namespace sky::mem {
     };
 
     // Platform L0 virtual memory primitive. All methods are no-throw and safe before Engine Init.
-    class VirtualMemory {
+    class SKY_MEMORY_API VirtualMemory {
     public:
         static SystemMemoryInfo QuerySystemInfo() noexcept;
 
@@ -38,4 +40,4 @@ namespace sky::mem {
         static bool Protect(void *addr, size_t size, PageAccess access) noexcept;
     };
 
-} // namespace sky::mem
+} // namespace sky

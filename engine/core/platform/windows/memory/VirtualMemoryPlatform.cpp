@@ -12,7 +12,7 @@
 
 #include <algorithm>
 
-namespace sky::mem {
+namespace sky {
 
     namespace {
         bool IsPowerOfTwo(size_t value) noexcept
@@ -183,4 +183,4 @@ namespace sky::mem {
         return ::VirtualProtect(pageStart, spanBytes, protect, &oldProtect) != 0;
     }
 
-} // namespace sky::mem
+} // namespace sky

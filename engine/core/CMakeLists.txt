@@ -2,6 +2,7 @@ set(CURRENT_FOLDER Engine/Foundation)
 
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
+file(GLOB_RECURSE MEMORY_RT_SRC runtime/*)
 
 file(GLOB_RECURSE UNIX_ASYNC_SRC platform/unix/async/*)
 file(GLOB_RECURSE UNIX_FILE_SRC platform/unix/file/*)
@@ -9,26 +10,35 @@ file(GLOB_RECURSE UNIX_MEMORY_SRC platform/unix/memory/*)
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
-        platform/windows/*)
+        platform/windows/async/*
+        platform/windows/file/*)
+    file(GLOB_RECURSE CORE_MEMORY_PLATFORM_SRC
+        platform/windows/memory/*)
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
-        platform/macos/*)
+        platform/macos/async/*)
     list(APPEND CORE_PLATFORM_SRC ${UNIX_FILE_SRC})
+    file(GLOB_RECURSE CORE_MEMORY_PLATFORM_SRC
+        platform/macos/memory/*)
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
     # iOS reuses the macOS mach-based async primitives (Semaphore/Thread).
     file(GLOB_RECURSE CORE_PLATFORM_SRC
-        platform/macos/*)
+        platform/macos/async/*)
     list(APPEND CORE_PLATFORM_SRC ${UNIX_FILE_SRC})
+    file(GLOB_RECURSE CORE_MEMORY_PLATFORM_SRC
+        platform/macos/memory/*)
 elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Android")
     file(GLOB_RECURSE CORE_PLATFORM_SRC
         platform/android/*)
-    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC} ${UNIX_MEMORY_SRC})
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC})
+    set(CORE_MEMORY_PLATFORM_SRC ${UNIX_MEMORY_SRC})
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    file(GLOB_RECURSE CORE_PLATFORM_SRC
-        platform/unix/*)
+    set(CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC})
+    set(CORE_MEMORY_PLATFORM_SRC ${UNIX_MEMORY_SRC})
 elseif(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
     file(GLOB_RECURSE CORE_PLATFORM_SRC platform/ohos/*)
-    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC} ${UNIX_MEMORY_SRC})
+    list(APPEND CORE_PLATFORM_SRC ${UNIX_ASYNC_SRC} ${UNIX_FILE_SRC})
+    set(CORE_MEMORY_PLATFORM_SRC ${UNIX_MEMORY_SRC})
 endif ()
 
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS")
@@ -37,8 +47,41 @@ endif ()
 
 set(CORE_OPT_LIBS)
 if (SKY_USE_TRACY)
-    list(APPEND CORE_OPT_LIBS   3rdParty::tracy)
+    list(APPEND CORE_OPT_LIBS 3rdParty::tracy)
 endif ()
+
+set(MEMORY_PLATFORM_LIBS)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND MEMORY_PLATFORM_LIBS Threads::Threads)
+endif ()
+
+# Process-wide memory anchor: SHARED in dynamic module packaging, STATIC on static/iOS packaging.
+if (SKY_MODULE_PACKAGING STREQUAL "static" OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(SKY_MEMORY_LIB_TYPE STATIC)
+    set(SKY_MEMORY_PUBLIC_DEFS SKY_MEMORY_STATIC=1)
+    set(SKY_MEMORY_PRIVATE_DEFS)
+else ()
+    set(SKY_MEMORY_LIB_TYPE SHARED)
+    set(SKY_MEMORY_PUBLIC_DEFS)
+    set(SKY_MEMORY_PRIVATE_DEFS SKY_MEMORY_EXPORTS=1)
+endif ()
+
+sky_add_library(TARGET SkyMemory ${SKY_MEMORY_LIB_TYPE} NO_MEMORY_OVERRIDE
+    SOURCES
+        ${MEMORY_RT_SRC}
+        ${CORE_MEMORY_PLATFORM_SRC}
+    PRIVATE_INC
+        runtime
+    PUBLIC_INC
+        include
+    PUBLIC_DEFS
+        ${SKY_MEMORY_PUBLIC_DEFS}
+    PRIVATE_DEFS
+        ${SKY_MEMORY_PRIVATE_DEFS}
+    LINK_LIBS
+        ${CORE_OPT_LIBS}
+        ${MEMORY_PLATFORM_LIBS}
+    )
 
 # The LOG_* macros map to __android_log_print on Android; every artifact that
 # uses them must link liblog. Attaching it to Core makes it propagate to all
@@ -62,6 +105,7 @@ sky_add_library(TARGET Core STATIC
     PUBLIC_INC
         include
     LINK_LIBS
+        SkyMemory
         3rdParty::sfmt
         3rdParty::rapidjson
         ${CORE_OPT_LIBS}

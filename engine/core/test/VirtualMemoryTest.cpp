@@ -16,7 +16,6 @@
 #include <vector>
 
 using namespace sky;
-using namespace sky::mem;
 
 namespace {
 

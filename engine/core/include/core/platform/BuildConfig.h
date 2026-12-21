@@ -37,3 +37,12 @@
         #define SKY_ENABLE_RESOURCE_NAME 0
     #endif
 #endif
+
+// Per-module/per-tag allocation sidecar tracking compiles out to 0 bytes in Shipping.
+#ifndef SKY_MEMORY_TRACKING
+    #if defined(_DEBUG) || SKY_DEVELOP || defined(TRACY_ENABLE)
+        #define SKY_MEMORY_TRACKING 1
+    #else
+        #define SKY_MEMORY_TRACKING 0
+    #endif
+#endif

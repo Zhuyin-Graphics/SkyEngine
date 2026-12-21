@@ -1,5 +1,45 @@
 include(${CMAKE_CURRENT_LIST_DIR}/source_ownership.cmake)
 
+# Generates a target-unique operator new/delete stub bound to SkyMemory with module attribution.
+function(sky_attach_memory_stub)
+    cmake_parse_arguments(MEM "" "TARGET;VISIBILITY;LINK_STYLE" "" ${ARGN})
+    if (NOT SKY_OVERRIDE_GLOBAL_NEW OR NOT TARGET SkyMemory OR NOT MEM_TARGET)
+        return()
+    endif ()
+    if (MEM_TARGET STREQUAL "SkyMemory")
+        return()
+    endif ()
+    if (CMAKE_CXX_FLAGS MATCHES "fsanitize=address" OR CMAKE_C_FLAGS MATCHES "fsanitize=address")
+        return()
+    endif ()
+
+    string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _safe_name "${MEM_TARGET}")
+    set(_stub_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(_stub_file "${_stub_dir}/sky_mem_stub_${_safe_name}.cpp")
+    file(MAKE_DIRECTORY "${_stub_dir}")
+
+    set(SKY_MEM_STUB_TARGET "${MEM_TARGET}")
+    configure_file("${ENGINE_ROOT}/cmake/sky_memory_stub.cpp.in" "${_stub_file}" @ONLY)
+    set_source_files_properties("${_stub_file}" PROPERTIES GENERATED TRUE)
+    target_sources(${MEM_TARGET} PRIVATE "${_stub_file}")
+    if (MEM_LINK_STYLE STREQUAL "KEYWORD")
+        target_link_libraries(${MEM_TARGET} PRIVATE SkyMemory)
+    else ()
+        target_link_libraries(${MEM_TARGET} SkyMemory)
+    endif ()
+
+    if (MEM_VISIBILITY STREQUAL "hidden")
+        if (APPLE)
+            target_link_options(${MEM_TARGET} PRIVATE
+                "LINKER:-unexported_symbol,__Zn*"
+                "LINKER:-unexported_symbol,__Zd*")
+        elseif (UNIX)
+            target_link_options(${MEM_TARGET} PRIVATE
+                "LINKER:--version-script=${ENGINE_ROOT}/cmake/sky_memory_hide_new.map")
+        endif ()
+    endif ()
+endfunction()
+
 function(sky_add_exe)
     cmake_parse_arguments(TMP
         "WIN32;MACOSX_BUNDLE"
@@ -22,6 +62,7 @@ function(sky_add_exe)
     add_executable(${TMP_TARGET} ${TMP_TYPE} ${TMP_SOURCES})
     target_include_directories(${TMP_TARGET} PRIVATE ${TMP_INCS})
     target_link_libraries(${TMP_TARGET} ${TMP_LIBS})
+    sky_attach_memory_stub(TARGET ${TMP_TARGET} VISIBILITY default LINK_STYLE PLAIN)
     if(CURRENT_FOLDER)
         set_target_properties(${TMP_TARGET} PROPERTIES FOLDER ${CURRENT_FOLDER})
     endif ()
@@ -31,7 +72,7 @@ endfunction()
 
 function(sky_add_library)
     cmake_parse_arguments(TMP
-        "STATIC;SHARED"
+        "STATIC;SHARED;NO_MEMORY_OVERRIDE"
         "TARGET"
         "SOURCES;PRIVATE_INC;PUBLIC_INC;LINK_LIBS;PUBLIC_LINK_LIBS;PRIVATE_LINK_LIBS;INSTALL_DIR;PUBLIC_DEFS;PRIVATE_DEFS"
         ${ARGN}
@@ -117,6 +158,14 @@ function(sky_add_library)
         ${TMP_PRIVATE_DEFS}
     )
 
+    if (TMP_SHARED AND NOT TMP_NO_MEMORY_OVERRIDE)
+        if (TMP_PUBLIC_LINK_LIBS OR TMP_PRIVATE_LINK_LIBS)
+            sky_attach_memory_stub(TARGET ${TMP_TARGET} VISIBILITY hidden LINK_STYLE KEYWORD)
+        else ()
+            sky_attach_memory_stub(TARGET ${TMP_TARGET} VISIBILITY hidden LINK_STYLE PLAIN)
+        endif ()
+    endif ()
+
     if (TMP_INSTALL_DIR)
         install(TARGETS ${TMP_TARGET}
             EXPORT SkyEngineExport
@@ -151,6 +200,7 @@ function(sky_add_test)
     set_property(TARGET ${TMP_TARGET} PROPERTY SKY_TEST_TARGET TRUE)
     target_include_directories(${TMP_TARGET} PRIVATE ${TMP_INCS})
     target_link_libraries(${TMP_TARGET} ${TMP_LIBS})
+    sky_attach_memory_stub(TARGET ${TMP_TARGET} VISIBILITY default LINK_STYLE PLAIN)
     if(NOT TMP_NO_TEST)
         add_test(
             NAME ${TMP_TARGET}
