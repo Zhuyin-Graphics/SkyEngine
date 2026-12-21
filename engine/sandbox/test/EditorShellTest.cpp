@@ -954,7 +954,7 @@ TEST(EditorShellTest, NewWorldDialogOpens)
     shell.Layout(1000.0f, 700.0f);
 
     EXPECT_FALSE(shell.WantsInput());
-    shell.OpenNewWorldDialog("C:/tmp", "main", [](const std::string &) {});
+    shell.OpenNewWorldDialog(std::filesystem::temp_directory_path().string(), "main", [](const std::string &) {});
     EXPECT_TRUE(shell.WantsInput()); // the new-world dialog is now the active modal
 }
 

@@ -14,10 +14,6 @@
 
 namespace sky::editor {
 
-    namespace {
-        constexpr float kHeight = 22.0f;
-    } // namespace
-
     ToolItemButton::ToolItemButton(UiSkin *skinPtr, std::string text, std::function<void()> callback)
         : skin(skinPtr), label(std::move(text)), onClick(std::move(callback))
     {
@@ -25,22 +21,20 @@ namespace sky::editor {
 
     void ToolItemButton::Measure(float &outWidth, float &outHeight)
     {
-        float pad = 8.0f;
-        if (skin != nullptr) {
-            pad = skin->Theme().metrics.controlPad;
-        }
+        const UiTheme   &theme = skin != nullptr ? skin->Theme() : GetDefaultUiTheme();
+        const UiMetrics &m     = theme.metrics;
+        const float      pad   = m.controlPad;
         if (hasIcon) {
-            const float iconSize = skin != nullptr ? skin->Theme().metrics.iconSize : 16.0f;
-            outWidth             = iconSize + 2.0f * pad;
-            outHeight            = iconSize + 2.0f * 4.0f;
+            outWidth  = m.iconSize + 2.0f * pad;
+            outHeight = m.rowHeight;
             return;
         }
         float textW = 0.0f;
         if (skin != nullptr) {
-            textW = uidraw::TextWidth(label, skin->Theme().fonts.label, skin->Text());
+            textW = uidraw::TextWidth(label, theme.fonts.label, skin->Text());
         }
         outWidth  = textW + 2.0f * pad;
-        outHeight = kHeight;
+        outHeight = m.listHeaderHeight;
     }
 
     void ToolItemButton::OnPaint(sky::ui::UIPaintContext &context)

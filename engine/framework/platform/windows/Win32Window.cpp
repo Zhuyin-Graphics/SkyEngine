@@ -10,6 +10,7 @@
 
 #include <core/event/Event.h>
 #include <core/logger/Logger.h>
+#include <core/util/String.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/window/IWindowEvent.h>
 #include <framework/window/NativeWindowManager.h>
@@ -168,13 +169,6 @@ namespace sky {
             return mod;
         }
 
-        std::string WideCharToUtf8(wchar_t ch)
-        {
-            char      buffer[8] = {0};
-            const int length    = ::WideCharToMultiByte(CP_UTF8, 0, &ch, 1, buffer, sizeof(buffer), nullptr, nullptr);
-            return (length > 0) ? std::string(buffer, static_cast<size_t>(length)) : std::string();
-        }
-
         HCURSOR CursorHandle(StandardCursor cursor)
         {
             LPCWSTR id = IDC_ARROW;
@@ -235,7 +229,7 @@ namespace sky {
                 break;
             }
             case WM_CHAR: {
-                const std::string text = WideCharToUtf8(static_cast<wchar_t>(wparam));
+                const std::string text = Utf16ToUtf8(std::wstring(1, static_cast<wchar_t>(wparam)));
                 if (!text.empty()) {
                     Event<IKeyboardEvent>::BroadCast(&IKeyboardEvent::OnTextInput, winID, text.c_str());
                 }
@@ -371,7 +365,7 @@ namespace sky {
         }
 
         descriptor = desc;
-        const std::wstring title(desc.titleName.begin(), desc.titleName.end());
+        const std::wstring title = Utf8ToUtf16(desc.titleName);
 
         RECT rect = {0, 0, static_cast<LONG>(desc.width), static_cast<LONG>(desc.height)};
         ::AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
@@ -395,8 +389,8 @@ namespace sky {
         SetID(static_cast<WindowID>(reinterpret_cast<uintptr_t>(handle)));
         NativeWindowManager::Get()->Register(this);
 
-        if (auto *win32Platform = dynamic_cast<Win32Platform *>(Platform::Get()->GetImpl())) {
-            win32Platform->SetMainWindow(handle);
+        if (auto *impl = Platform::Get()->GetImpl(); impl != nullptr && impl->GetType() == PlatformType::Windows) {
+            static_cast<Win32Platform *>(impl)->SetMainWindow(handle);
         }
 
         ::ShowWindow(handle, SW_SHOW);
@@ -493,23 +487,13 @@ namespace sky {
             return;
         }
         descriptor.titleName = title;
-        const std::wstring wide(title.begin(), title.end());
+        const std::wstring wide = Utf8ToUtf16(title);
         ::SetWindowTextW(static_cast<HWND>(hwnd), wide.c_str());
     }
 
     bool Win32Window::IsMainWindow() const
     {
         return Platform::Get() != nullptr && hwnd != nullptr && hwnd == Platform::Get()->GetMainWinHandle();
-    }
-
-    NativeWindow *NativeWindow::Create(const Descriptor &des)
-    {
-        NativeWindow *window = new Win32Window();
-        if (!window->Init(des)) {
-            delete window;
-            window = nullptr;
-        }
-        return window;
     }
 
 } // namespace sky

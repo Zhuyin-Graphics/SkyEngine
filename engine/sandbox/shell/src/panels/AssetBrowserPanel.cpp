@@ -62,26 +62,25 @@ namespace sky::editor {
             }
         }
 
-        uint32_t CookStateColor(AssetCookState state)
+        uint32_t CookStateColor(AssetCookState state, const UiColors &c)
         {
             switch (state) {
-            case AssetCookState::Cooking: return uc::color::TextMuted;
-            case AssetCookState::Ready: return uc::color::AccentSoft;
-            case AssetCookState::Failed: return uc::RGB(0xE0, 0x5A, 0x5A);
-            default: return uc::color::TextDisabled;
+            case AssetCookState::Cooking: return c.textMuted;
+            case AssetCookState::Ready: return c.accentSoft;
+            case AssetCookState::Failed: return c.error;
+            default: return c.textDisabled;
             }
         }
 
         // Type-derived icon tint (fallback when no thumbnail provider has an image).
-        uint32_t TypeIconColor(const std::string &type)
+        uint32_t TypeIconColor(const std::string &type, const UiColors &c)
         {
-            static const uint32_t palette[] = {
-                uc::RGB(0x5A, 0x9B, 0xD5), uc::RGB(0x7F, 0xC2, 0x7F), uc::RGB(0xD6, 0xA6, 0x5E),
-                uc::RGB(0xC2, 0x7F, 0xB0), uc::RGB(0x8F, 0x7F, 0xD0), uc::RGB(0x63, 0xB6, 0xB0),
+            const uint32_t palette[] = {
+                c.accentSoft, c.gizmoY, c.selectionOutline, c.gizmoZ, c.gizmoHighlight, c.gizmoX,
             };
             uint32_t hash = 2166136261u;
-            for (const char c : type) {
-                hash = (hash ^ static_cast<uint8_t>(c)) * 16777619u;
+            for (const char ch : type) {
+                hash = (hash ^ static_cast<uint8_t>(ch)) * 16777619u;
             }
             return palette[hash % (sizeof(palette) / sizeof(palette[0]))];
         }
@@ -301,7 +300,6 @@ namespace sky::editor {
             {"asset.cook", "Cook", true},
             {"asset.copyReference", "Copy Reference", true},
             {"asset.showInExplorer", "Show in Explorer", true},
-            {"asset.findReferences", "Find References", true},
             {"asset.rename", "Rename", item.writable},
             {"asset.duplicate", "Duplicate", item.writable},
             {"asset.move", "Move", item.writable},
@@ -354,14 +352,14 @@ namespace sky::editor {
     {
         const UiTheme   &theme    = GetDefaultUiTheme();
         const UiMetrics &m        = theme.metrics;
+        const UiColors  &c        = theme.colors;
         const uint32_t   textSize = theme.fonts.label;
         UiSkin           skin(theme, textSystem);
         const auto       content = skin.DrawPanel(context, GetBounds(), title, titleVisible);
 
         if (catalog == nullptr) {
             uc::Text(context, "(asset catalog unavailable)", textSize,
-                     {content.left + m.controlPad, content.top, content.right - m.controlPad, content.top + m.rowHeight}, uc::color::TextMuted,
-                     textSystem);
+                     {content.left + m.controlPad, content.top, content.right - m.controlPad, content.top + m.rowHeight}, c.textMuted, textSystem);
             return;
         }
 
@@ -375,15 +373,15 @@ namespace sky::editor {
         // Breadcrumb.
         {
             const sky::ui::UIRect crumb{content.left, content.top, content.right, content.top + m.listHeaderHeight};
-            uc::Fill(context, crumb, uc::color::Section);
+            uc::Fill(context, crumb, c.section);
             uc::Text(context, currentPath.empty() ? "/" : currentPath, textSize,
-                     {crumb.left + m.cellPadding, crumb.top, crumb.right - m.cellPadding, crumb.bottom}, uc::color::Text, textSystem);
+                     {crumb.left + m.cellPadding, crumb.top, crumb.right - m.cellPadding, crumb.bottom}, c.text, textSystem);
         }
 
         // Folder tree (left): collapsible virtual-path hierarchy.
         {
             const auto &tree = layout.tree;
-            uc::Fill(context, tree, uc::color::Panel);
+            uc::Fill(context, tree, c.panel);
             float y = tree.top + m.checkboxPad;
             for (const auto &row : treeCache) {
                 if (y + layout.rowHeight > tree.bottom) {
@@ -391,12 +389,11 @@ namespace sky::editor {
                 }
                 const sky::ui::UIRect rowRect{tree.left + m.checkboxPad, y, tree.right - m.checkboxPad, y + layout.rowHeight};
                 if (row.path == currentPath) {
-                    uc::Fill(context, rowRect, uc::color::RowSelected);
+                    uc::Fill(context, rowRect, c.rowSelected);
                 }
                 const float       indent = tree.left + m.cellPadding + static_cast<float>(row.depth) * m.indentX;
                 const std::string arrow  = row.hasChildren ? (row.expanded ? "v " : "> ") : "  ";
-                uc::Text(context, arrow + row.name, textSize, {indent, y, tree.right - m.controlPad, y + layout.rowHeight}, uc::color::Text,
-                         textSystem);
+                uc::Text(context, arrow + row.name, textSize, {indent, y, tree.right - m.controlPad, y + layout.rowHeight}, c.text, textSystem);
                 y += layout.rowHeight;
             }
         }
@@ -405,7 +402,7 @@ namespace sky::editor {
         {
             const auto &items = layout.items;
             context.PushClip(items);
-            uc::Fill(context, items, uc::color::Panel);
+            uc::Fill(context, items, c.panel);
             const int cols = TileColumns(items, m);
             for (size_t i = 0; i < folder.items.size(); ++i) {
                 const auto           &item = folder.items[i];
@@ -414,15 +411,15 @@ namespace sky::editor {
                     break;
                 }
                 if (selected == item.uuid) {
-                    uc::Fill(context, tile, uc::color::RowSelected);
+                    uc::Fill(context, tile, c.rowSelected);
                 }
 
                 // Thumbnail seam: real image when a provider supplies one, else a type-tinted icon.
                 std::string thumbKey;
-                uint32_t    iconColor = TypeIconColor(item.type);
+                uint32_t    iconColor = TypeIconColor(item.type, c);
                 if (auto *provider = AssetThumbnailProviderRegistry::Get()->GetProvider(); provider != nullptr) {
                     if (provider->GetThumbnail(item.uuid, item.type, thumbKey) && !thumbKey.empty()) {
-                        iconColor = uc::color::AccentSoft;
+                        iconColor = c.accentSoft;
                     }
                 }
                 const sky::ui::UIRect icon{tile.left + (m.assetTileSize - m.assetThumbnailSize) * 0.5f, tile.top + m.cellPadding,
@@ -432,16 +429,16 @@ namespace sky::editor {
                 if (item.state != AssetCookState::NotCooked) {
                     uc::RoundedRect(
                         context, {icon.left + m.checkboxPad, icon.top + m.checkboxPad, icon.left + m.iconSize * 0.5f, icon.top + m.iconSize * 0.5f},
-                        CookStateColor(item.state), m.checkboxRadius);
+                        CookStateColor(item.state, c), m.checkboxRadius);
                 }
 
                 const sky::ui::UIRect nameRect{tile.left + m.checkboxPad, icon.bottom + m.checkboxPad, tile.right - m.checkboxPad,
                                                tile.bottom - m.checkboxPad};
                 if (editing && item.uuid == editingUuid) {
                     skin.DrawField(context, nameRect, true, false);
-                    uc::Text(context, edit.GetText(), textSize, nameRect, uc::color::Text, textSystem, uc::HAlign::Center);
+                    uc::Text(context, edit.GetText(), textSize, nameRect, c.text, textSystem, uc::HAlign::Center);
                 } else {
-                    uc::Text(context, item.name, textSize, nameRect, uc::color::Text, textSystem, uc::HAlign::Center);
+                    uc::Text(context, item.name, textSize, nameRect, c.text, textSystem, uc::HAlign::Center);
                 }
             }
             context.PopClip();
@@ -451,7 +448,7 @@ namespace sky::editor {
         {
             const auto &detail = layout.detail;
             context.PushClip(detail);
-            uc::Fill(context, detail, uc::color::Section);
+            uc::Fill(context, detail, c.section);
             EditorAssetItem selectedItem;
             bool            hasSelection = false;
             for (const auto &item : folder.items) {
@@ -470,11 +467,10 @@ namespace sky::editor {
             };
 
             if (!hasSelection) {
-                uc::Text(context, "(no asset selected)", textSize, nextRow(layout.rowHeight), uc::color::TextMuted, textSystem);
+                uc::Text(context, "(no asset selected)", textSize, nextRow(layout.rowHeight), c.textMuted, textSystem);
             } else {
-                uc::Text(context, selectedItem.name + "  [" + selectedItem.type + "]", textSize, nextRow(layout.rowHeight), uc::color::Text,
-                         textSystem);
-                uc::Text(context, selectedItem.path, textSize, nextRow(layout.rowHeight), uc::color::TextMuted, textSystem);
+                uc::Text(context, selectedItem.name + "  [" + selectedItem.type + "]", textSize, nextRow(layout.rowHeight), c.text, textSystem);
+                uc::Text(context, selectedItem.path, textSize, nextRow(layout.rowHeight), c.textMuted, textSystem);
 
                 // Target selector (click to cycle) + active platform on one compact row.
                 {
@@ -490,13 +486,13 @@ namespace sky::editor {
                     const std::string line =
                         "target: < " + (detailTarget.empty() ? std::string("(none)") : detailTarget) + " >  " + CookStateLabel(state) + "   /   " +
                         (cookCfg.activePlatform.empty() ? std::string("platform: (unset)") : "platform: " + cookCfg.activePlatform);
-                    uc::Text(context, line, textSize, r, selectedItem.writable ? uc::color::Text : uc::color::TextMuted, textSystem);
+                    uc::Text(context, line, textSize, r, selectedItem.writable ? c.text : c.textMuted, textSystem);
                 }
 
-                uc::Text(context, "double-click to open the asset viewer (cook settings)", textSize, nextRow(layout.rowHeight),
-                         uc::color::TextDisabled, textSystem);
+                uc::Text(context, "double-click to open the asset viewer (cook settings)", textSize, nextRow(layout.rowHeight), c.textDisabled,
+                         textSystem);
                 if (!selectedItem.writable) {
-                    uc::Text(context, "(read-only mount)", textSize, nextRow(layout.rowHeight), uc::color::TextDisabled, textSystem);
+                    uc::Text(context, "(read-only mount)", textSize, nextRow(layout.rowHeight), c.textDisabled, textSystem);
                 }
             }
             context.PopClip();
@@ -510,7 +506,7 @@ namespace sky::editor {
                 const auto           &entry    = menuEntries[i];
                 const sky::ui::UIRect itemRect = {menuRect.left + m.controlPad, y, menuRect.right - m.controlPad, y + m.popupItemHeight};
                 skin.DrawPopupItem(context, itemRect, i == hoverMenuIndex, false);
-                uc::Text(context, entry.label, textSize, itemRect, entry.enabled ? uc::color::Text : uc::color::TextDisabled, textSystem);
+                uc::Text(context, entry.label, textSize, itemRect, entry.enabled ? c.text : c.textDisabled, textSystem);
                 y += m.popupItemHeight;
             }
         }

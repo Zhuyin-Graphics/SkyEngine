@@ -4,6 +4,8 @@
 
 #include <framework/asset/CookCache.h>
 
+#include "AssetIoInternal.h"
+
 #include <core/hash/Sha256.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/asset/ProductCodec.h>
@@ -22,17 +24,9 @@ namespace sky {
 
     namespace {
 
-        void AppendU32(std::vector<uint8_t> &dst, uint32_t value)
-        {
-            dst.push_back(static_cast<uint8_t>(value & 0xFFu));
-            dst.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
-            dst.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
-            dst.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
-        }
-
         void AppendLengthPrefixed(std::vector<uint8_t> &dst, std::string_view value)
         {
-            AppendU32(dst, static_cast<uint32_t>(value.size()));
+            asset_io::AppendU32LE(dst, static_cast<uint32_t>(value.size()));
             dst.insert(dst.end(), value.begin(), value.end());
         }
 
@@ -86,10 +80,10 @@ namespace sky {
         AppendLengthPrefixed(buf, "SKY_COOK_V2");
         AppendLengthPrefixed(buf, input.sourceUuid.ToString());
         AppendLengthPrefixed(buf, input.builderId);
-        AppendU32(buf, input.builderVersion);
+        asset_io::AppendU32LE(buf, input.builderVersion);
         AppendLengthPrefixed(buf, input.isPlatformDependent ? input.target : std::string_view("<portable>"));
 
-        AppendU32(buf, static_cast<uint32_t>(input.effectiveSettings.size()));
+        asset_io::AppendU32LE(buf, static_cast<uint32_t>(input.effectiveSettings.size()));
         for (const auto &[k, v] : input.effectiveSettings) {
             AppendLengthPrefixed(buf, k);
             AppendLengthPrefixed(buf, v);
@@ -99,7 +93,7 @@ namespace sky {
 
         auto extra = input.extraInputSha256;
         std::sort(extra.begin(), extra.end());
-        AppendU32(buf, static_cast<uint32_t>(extra.size()));
+        asset_io::AppendU32LE(buf, static_cast<uint32_t>(extra.size()));
         for (const auto &[path, digest] : extra) {
             AppendLengthPrefixed(buf, path);
             AppendLengthPrefixed(buf, digest);
@@ -113,7 +107,7 @@ namespace sky {
             }
         }
         std::sort(deps.begin(), deps.end());
-        AppendU32(buf, static_cast<uint32_t>(deps.size()));
+        asset_io::AppendU32LE(buf, static_cast<uint32_t>(deps.size()));
         for (const auto &[uuidStr, key] : deps) {
             AppendLengthPrefixed(buf, uuidStr);
             AppendLengthPrefixed(buf, key);
@@ -180,22 +174,7 @@ namespace sky {
 
     bool CookCache::SaveTextAtomic(const FileSystemPtr &fs, const FilePath &relPath, std::string_view content)
     {
-        if (!fs || fs->IsReadOnly()) {
-            return false;
-        }
-        const auto           tmpPath = FilePath(relPath.GetStr() + "." + Uuid::Create().ToString() + ".tmp");
-        const auto           bytes   = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(content.data()), content.size());
-        if (const auto written = fs->WriteFileExclusive(tmpPath, bytes); !written) {
-            if (written.error != FileOperationError::AlreadyExists && fs->FileExist(tmpPath)) {
-                fs->RemoveFile(tmpPath);
-            }
-            return false;
-        }
-        if (!fs->ReplaceFileAtomic(tmpPath, relPath)) {
-            fs->RemoveFile(tmpPath);
-            return false;
-        }
-        return true;
+        return asset_io::SaveTextAtomic(fs, relPath, content);
     }
 
     bool CookCache::InstallObjectIntoBundle(const NativeFileSystemPtr &workspaceFs,
@@ -247,14 +226,7 @@ namespace sky {
         if (!srcFile->ReadBin(bytes) || bytes.empty()) {
             return false;
         }
-        if (!destBundleFs->WriteFileExclusive(tmpRel, bytes)) {
-            return false;
-        }
-        if (!destBundleFs->ReplaceFileAtomic(tmpRel, destRelPath)) {
-            destBundleFs->RemoveFile(tmpRel);
-            return false;
-        }
-        return true;
+        return asset_io::SaveBytesAtomic(destBundleFs, destRelPath, bytes);
     }
 
     bool CookCache::LoadState(const std::string &target, const std::string &bundle)
@@ -463,15 +435,7 @@ namespace sky {
                 if (!srcFile->ReadBin(bytes) || bytes.empty()) {
                     return false;
                 }
-                const auto tmpRel = FilePath(objRel.GetStr() + "." + Uuid::Create().ToString() + ".tmp");
-                if (const auto written = fs->WriteFileExclusive(tmpRel, bytes); !written) {
-                    if (written.error != FileOperationError::AlreadyExists && fs->FileExist(tmpRel)) {
-                        fs->RemoveFile(tmpRel);
-                    }
-                    return false;
-                }
-                if (!fs->ReplaceFileAtomic(tmpRel, objRel)) {
-                    fs->RemoveFile(tmpRel);
+                if (!asset_io::SaveBytesAtomic(fs, objRel, bytes)) {
                     return false;
                 }
             }

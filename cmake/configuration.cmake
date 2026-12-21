@@ -9,17 +9,11 @@ endif ()
 
 if (${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
     set(PLATFORM_EXT_LIBS
-        iconv
-        "-framework AudioToolbox"
-        "-framework Carbon"
         "-framework Cocoa"
-        "-framework CoreAudio"
-        "-framework CoreHaptics"
-        "-framework CoreVideo"
-        "-framework ForceFeedback"
-        "-framework GameController"
-        "-framework IOKit"
-        "-framework Metal")
+        "-framework CoreGraphics"
+        "-framework Foundation"
+        "-framework Metal"
+        "-framework QuartzCore")
 #    set(PLATFORM_BUNDLE MACOSX_BUNDLE)
 elseif (${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
     set(PLATFORM_BUNDLE MACOSX_BUNDLE)

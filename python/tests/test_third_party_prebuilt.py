@@ -95,7 +95,7 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
         excluded = PREBUILT.resolve_exclude_set(cfg)
         selected_names = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'Win32', excluded=excluded)}
 
-        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'ios-cmake'):
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'ios-cmake'):
             self.assertNotIn(omitted, selected_names)
         for required in ('sfmt', 'slang', 'dxcompiler', 'jolt', 'recast', 'miniaudio', 'enet', 'tracy', 'assimp'):
             self.assertIn(required, selected_names)
@@ -447,7 +447,7 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
         selected = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'Linux', excluded=excluded)}
         for required in ('sfmt', 'slang', 'jolt', 'recast', 'miniaudio', 'enet', 'tracy', 'freetype', 'assimp', 'meshoptimizer', 'stb', 'nanosvg', 'astc'):
             self.assertIn(required, selected)
-        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
             self.assertNotIn(omitted, selected)
         self.assertEqual(UPLOAD.main(['-p', 'Linux', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--dry-run']), 0)
 
@@ -459,7 +459,7 @@ class ThirdPartyPrebuiltTest(unittest.TestCase):
         selected = {pkg['name'] for pkg in PREBUILT.select_prebuilt_packages(packages, 'MacOS-arm', excluded=excluded)}
         for required in ('sfmt', 'rapidjson', 'miniaudio', 'googletest', 'vulkan_headers', 'vma', 'recast', 'enet', 'jolt', 'lz4', 'zlib', 'tracy', 'freetype', 'assimp', 'meshoptimizer', 'stb', 'nanosvg', 'astc', 'slang', 'acl'):
             self.assertIn(required, selected)
-        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'GKlib', 'metis', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
+        for omitted in ('usd', 'onetbb', 'cpython', 'openssl', 'dxcompiler', 'd3d12ma', 'ispc_texcomp', 'ios-cmake'):
             self.assertNotIn(omitted, selected)
         self.assertEqual(UPLOAD.main(['-p', 'MacOS-arm', '-o', '/tmp/sky_3rd', '--build', '--config', 'Debug', '--dry-run']), 0)
 

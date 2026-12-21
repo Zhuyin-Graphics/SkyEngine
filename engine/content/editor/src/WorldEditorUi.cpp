@@ -47,6 +47,12 @@ namespace sky::editor {
                 if (refresh)
                     found->second->RefreshDocument();
             }
+            void SetPanelTitleBarVisible(sky::ui::UIElement *element, bool visible) override
+            {
+                const auto found = panels->find(element);
+                if (found != panels->end())
+                    found->second->SetTitleBarVisible(visible);
+            }
 
         private:
             std::shared_ptr<Panels> panels = std::make_shared<Panels>();

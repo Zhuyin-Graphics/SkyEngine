@@ -1,5 +1,7 @@
 #include <framework/asset/ProductIndex.h>
 
+#include "AssetIoInternal.h"
+
 #include <algorithm>
 #include <core/hash/Fnv1a.h>
 #include <cstring>
@@ -9,35 +11,10 @@ namespace sky {
         constexpr uint32_t MAX_INDEX_ENTRIES = 1000000U;
         constexpr uint64_t MAX_STRING_TABLE  = 256ULL * 1024ULL * 1024ULL;
 
-        void WriteU32LE(uint8_t *dst, uint32_t value)
-        {
-            dst[0] = static_cast<uint8_t>(value & 0xFFu);
-            dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
-            dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
-            dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
-        }
-
-        void WriteU64LE(uint8_t *dst, uint64_t value)
-        {
-            for (int i = 0; i < 8; ++i) {
-                dst[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFu);
-            }
-        }
-
-        uint32_t ReadU32LE(const uint8_t *src)
-        {
-            return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) | (static_cast<uint32_t>(src[2]) << 16) |
-                   (static_cast<uint32_t>(src[3]) << 24);
-        }
-
-        uint64_t ReadU64LE(const uint8_t *src)
-        {
-            uint64_t value = 0;
-            for (int i = 0; i < 8; ++i) {
-                value |= static_cast<uint64_t>(src[i]) << (i * 8);
-            }
-            return value;
-        }
+        using asset_io::ReadU32LE;
+        using asset_io::ReadU64LE;
+        using asset_io::WriteU32LE;
+        using asset_io::WriteU64LE;
 
         std::string_view EntryPathView(const uint8_t *buf, uint32_t entryCount, uint32_t index)
         {
@@ -380,24 +357,10 @@ namespace sky {
         if (!index.Serialize(bytes)) {
             return {{FileOperationError::IOError, "product index exceeds serialization limits"}, {}};
         }
-        const FilePath staging(std::string(PRODUCT_INDEX_FILENAME) + "." + Uuid::Create().ToString() + ".tmp");
-        if (const auto written = fs->WriteFileExclusive(staging, bytes); !written) {
-            ProductIndexSaveResult result{written, {}};
-            if (written.error != FileOperationError::AlreadyExists && fs->FileExist(staging)) {
-                if (const auto removed = fs->RemoveFile(staging); !removed) {
-                    result.recovery.push_back({"stage-product-index", fs->GetPath() / staging, removed});
-                }
-            }
-            return result;
-        }
-        if (const auto replaced = fs->ReplaceFileAtomic(staging, FilePath(PRODUCT_INDEX_FILENAME)); !replaced) {
-            ProductIndexSaveResult result{replaced, {}};
-            if (const auto removed = fs->RemoveFile(staging); !removed) {
-                result.recovery.push_back({"cleanup-product-index-staging", fs->GetPath() / staging, removed});
-            }
-            return result;
-        }
-        return {};
+        ProductIndexSaveResult result;
+        asset_io::SaveBytesAtomic(fs, FilePath(PRODUCT_INDEX_FILENAME), bytes, &result.status, &result.recovery,
+                                  "stage-product-index", "cleanup-product-index-staging", true);
+        return result;
     }
 
     std::shared_ptr<ProductIndexCache::Slot> ProductIndexCache::GetSlot(const FileSystemPtr &fs)

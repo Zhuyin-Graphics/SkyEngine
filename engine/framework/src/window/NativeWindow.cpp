@@ -5,6 +5,7 @@
 
 #include <framework/window/NativeWindow.h>
 #include <core/platform/Platform.h>
+#include <framework/platform/PlatformBase.h>
 #include <framework/window/NativeWindowManager.h>
 
 namespace sky {
@@ -16,6 +17,12 @@ namespace sky {
     NativeWindow::~NativeWindow()
     {
         NativeWindowManager::Get()->UnRegister(this);
+    }
+
+    NativeWindow *NativeWindow::Create(const Descriptor &desc)
+    {
+        auto *platform = Platform::Get();
+        return platform != nullptr ? platform->CreateNativeWindow(desc) : nullptr;
     }
 
     void *NativeWindow::GetNativeHandle() const

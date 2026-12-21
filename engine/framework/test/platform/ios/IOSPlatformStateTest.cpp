@@ -2,7 +2,7 @@
 // Portable regression coverage for UIKit's lifecycle and primary-touch policy.
 //
 
-#include "../../../../framework/platform/ios/IOSPlatformState.h"
+#include "IOSPlatformState.h"
 
 #include <gtest/gtest.h>
 

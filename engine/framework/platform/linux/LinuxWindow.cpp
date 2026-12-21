@@ -398,14 +398,4 @@ namespace sky {
         }
     }
 
-    NativeWindow *NativeWindow::Create(const Descriptor &des)
-    {
-        NativeWindow *window = new LinuxWindow();
-        if (!window->Init(des)) {
-            delete window;
-            return nullptr;
-        }
-        return window;
-    }
-
 } // namespace sky

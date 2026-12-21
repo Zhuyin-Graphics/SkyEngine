@@ -814,14 +814,4 @@ namespace sky {
         return platform != nullptr && metalLayer != nullptr && platform->GetMainWinHandle() == metalLayer;
     }
 
-    NativeWindow *NativeWindow::Create(const Descriptor &des)
-    {
-        NativeWindow *window = new CocoaWindow();
-        if (!window->Init(des)) {
-            delete window;
-            window = nullptr;
-        }
-        return window;
-    }
-
 } // namespace sky

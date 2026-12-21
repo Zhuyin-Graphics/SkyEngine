@@ -13,12 +13,16 @@ static const char *TAG = "{{PROJECT_NAME}}";
 
 namespace sky {
 
+    void {{PROJECT_NAME}}Module::RegisterMeta()
+    {
+        // Register game components / serialization types once per process, e.g.
+        // SomeComponent::Reflect(SerializationContext::Get());
+    }
+
     bool {{PROJECT_NAME}}Module::Init(const StartArguments &args)
     {
         (void)args;
         LOG_I(TAG, "{{PROJECT_NAME}} module init");
-        // Register game components / serialization types here, e.g.
-        // SomeComponent::Reflect(SerializationContext::Get());
         return true;
     }
 

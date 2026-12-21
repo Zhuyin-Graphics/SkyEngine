@@ -11,10 +11,12 @@
 
 #include <commdlg.h>
 #include <core/logger/Logger.h>
+#include <core/util/String.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <shellapi.h>
 #include <shlobj_core.h>
 
 static const char *TAG = "Win32Platform";
@@ -23,41 +25,12 @@ namespace sky {
 
     namespace {
 
-        std::wstring UTF8ToWide(const std::string &utf8Text)
-        {
-            if (utf8Text.empty()) {
-                return {};
-            }
-            const int wideLength = ::MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
-            if (wideLength == 0) {
-                return {};
-            }
-            std::wstring wideText(static_cast<size_t>(wideLength), 0);
-            ::MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), wideText.data(), wideLength);
-            return wideText;
-        }
-
-        std::string WideToUTF8(const std::wstring &wideText)
-        {
-            if (wideText.empty()) {
-                return {};
-            }
-            const int narrowLength =
-                ::WideCharToMultiByte(CP_UTF8, 0, wideText.data(), static_cast<int>(wideText.size()), nullptr, 0, nullptr, nullptr);
-            if (narrowLength == 0) {
-                return {};
-            }
-            std::string narrowText(static_cast<size_t>(narrowLength), 0);
-            ::WideCharToMultiByte(CP_UTF8, 0, wideText.data(), static_cast<int>(wideText.size()), narrowText.data(), narrowLength, nullptr, nullptr);
-            return narrowText;
-        }
-
         // Builds a double-null-terminated Win32 filter string.
         std::wstring BuildDialogFilter(const std::string &filter)
         {
             std::wstring result = L"All Files\0*.*\0";
             if (!filter.empty()) {
-                std::wstring pattern = UTF8ToWide(filter);
+                std::wstring pattern = Utf8ToUtf16(filter);
                 result += pattern;
                 result += L'\0';
                 result += pattern;
@@ -104,7 +77,7 @@ namespace sky {
     {
         wchar_t fullPath[MAX_PATH + 1] = {0};
         ::GetModuleFileNameW(nullptr, fullPath, MAX_PATH + 1);
-        return std::filesystem::path(WideToUTF8(fullPath)).parent_path().string();
+        return std::filesystem::path(Utf16ToUtf8(fullPath)).parent_path().string();
     }
 
     std::string Win32Platform::GetBundlePath() const
@@ -146,7 +119,7 @@ namespace sky {
             return {};
         }
 
-        std::string result = WideToUTF8(cacheDir.wstring());
+        std::string result = Utf16ToUtf8(cacheDir.wstring());
         if (!result.empty() && result.back() != '\\' && result.back() != '/') {
             result += '\\';
         }
@@ -155,7 +128,7 @@ namespace sky {
 
     std::string Win32Platform::GetEnvVariable(const std::string &name) const
     {
-        const std::wstring envKey = UTF8ToWide(name);
+        const std::wstring envKey = Utf8ToUtf16(name);
         const DWORD        size   = ::GetEnvironmentVariableW(envKey.c_str(), nullptr, 0);
         if (size == 0 || size == 1) {
             return {};
@@ -166,7 +139,7 @@ namespace sky {
             return {};
         }
         envValue.resize(length);
-        return WideToUTF8(envValue);
+        return Utf16ToUtf8(envValue);
     }
 
     bool Win32Platform::RunCmd(const std::string &cmd, std::string &out) const
@@ -192,7 +165,7 @@ namespace sky {
         if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT)) {
             auto *wide = static_cast<const wchar_t *>(::GlobalLock(handle));
             if (wide != nullptr) {
-                const std::string utf8 = WideToUTF8(wide);
+                const std::string utf8 = Utf16ToUtf8(wide);
                 result                 = static_cast<char *>(std::malloc(utf8.size() + 1));
                 if (result != nullptr) {
                     std::memcpy(result, utf8.c_str(), utf8.size() + 1);
@@ -211,7 +184,7 @@ namespace sky {
 
     void Win32Platform::SetClipBoardText(const std::string &text)
     {
-        const std::wstring wide  = UTF8ToWide(text);
+        const std::wstring wide  = Utf8ToUtf16(text);
         const size_t       bytes = (wide.size() + 1) * sizeof(wchar_t);
 
         if (::OpenClipboard(nullptr) == FALSE) {
@@ -244,7 +217,7 @@ namespace sky {
     bool Win32Platform::ShowOpenFileDialog(void *owner, std::string &outPath, const std::string &title, const std::string &filter)
     {
         wchar_t            fileName[MAX_PATH] = {0};
-        const std::wstring wideTitle          = UTF8ToWide(title);
+        const std::wstring wideTitle          = Utf8ToUtf16(title);
         const std::wstring wideFilter         = BuildDialogFilter(filter);
 
         OPENFILENAMEW ofn = {};
@@ -257,7 +230,7 @@ namespace sky {
         ofn.Flags         = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
 
         if (::GetOpenFileNameW(&ofn) == TRUE) {
-            outPath = WideToUTF8(fileName);
+            outPath = Utf16ToUtf8(fileName);
             return true;
         }
         return false;
@@ -266,7 +239,7 @@ namespace sky {
     bool Win32Platform::ShowSaveFileDialog(void *owner, std::string &outPath, const std::string &title, const std::string &filter)
     {
         wchar_t            fileName[MAX_PATH] = {0};
-        const std::wstring wideTitle          = UTF8ToWide(title);
+        const std::wstring wideTitle          = Utf8ToUtf16(title);
         const std::wstring wideFilter         = BuildDialogFilter(filter);
 
         OPENFILENAMEW ofn = {};
@@ -279,7 +252,7 @@ namespace sky {
         ofn.Flags         = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_EXPLORER;
 
         if (::GetSaveFileNameW(&ofn) == TRUE) {
-            outPath = WideToUTF8(fileName);
+            outPath = Utf16ToUtf8(fileName);
             return true;
         }
         return false;
@@ -295,6 +268,29 @@ namespace sky {
         }
         const std::string command = "explorer /select,\"" + native + "\"";
         ::WinExec(command.c_str(), SW_SHOWNORMAL);
+    }
+
+    NativeWindow *Win32Platform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        NativeWindow *window = new Win32Window();
+        if (!window->Init(desc)) {
+            delete window;
+            window = nullptr;
+        }
+        return window;
+    }
+
+    bool Win32Platform::OpenFileWithDefaultApp(const std::string &path)
+    {
+        if (path.empty()) {
+            return false;
+        }
+        const std::wstring wide = Utf8ToUtf16(path);
+        if (wide.empty()) {
+            return false;
+        }
+        const auto result = reinterpret_cast<intptr_t>(::ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        return result > 32;
     }
 
 } // namespace sky

@@ -14,12 +14,8 @@
 
 namespace sky {
 
-    // Length-prefixed frame channel over a byte transport: the frame stream carries
-    // ([u32 LE length][payload bytes]), the optional log stream carries text lines.
-    // Payloads are opaque bytes; JSON is layered on top by the cook protocol.
-    //
-    // Reads must block for at most a short interval and return 0 with eof=false when no
-    // data is available, so the reader thread can observe Stop() without a cancel API.
+    // Length-prefixed byte frame channel ([u32 LE length][payload]) with an optional line-based log stream.
+    // Readers must time out briefly and return 0 with eof=false so Stop() exits without closing active handles.
     class FrameChannel {
     public:
         using ReadFn = std::function<size_t(uint8_t *dst, size_t cap, bool &eof)>;

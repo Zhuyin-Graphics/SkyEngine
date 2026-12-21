@@ -1,12 +1,14 @@
 #include <aurora/shader/ShaderCacheStore.h>
 
 #include <core/archive/StreamArchive.h>
+#include <core/environment/Singleton.h>
 #include <core/file/FileSystem.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -18,9 +20,43 @@
 #endif
 
 namespace sky::aurora {
-    namespace {
-        std::atomic<uint64_t> gAtomicWriteSeq{1};
+    // Cross-DLL shared state for temp-file sequences and fallback in-process locks.
+    class ShaderCacheStoreState : public sky::Singleton<ShaderCacheStoreState> {
+    public:
+        uint64_t NextWriteSeq()
+        {
+            return atomicWriteSeq.fetch_add(1, std::memory_order_relaxed);
+        }
 
+        std::shared_ptr<std::mutex> FallbackMutexFor(const sky::IFileSystem *fs)
+        {
+            std::lock_guard<std::mutex> lock(tableMutex);
+            for (auto it = table.begin(); it != table.end();) {
+                if (it->second.expired()) {
+                    it = table.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            auto &slot = table[fs];
+            auto  mtx  = slot.lock();
+            if (!mtx) {
+                mtx  = std::make_shared<std::mutex>();
+                slot = mtx;
+            }
+            return mtx;
+        }
+
+    private:
+        friend class sky::Singleton<ShaderCacheStoreState>;
+        ShaderCacheStoreState() = default;
+
+        std::atomic<uint64_t>                                             atomicWriteSeq{1};
+        std::mutex                                                        tableMutex;
+        std::unordered_map<const sky::IFileSystem *, std::weak_ptr<std::mutex>> table;
+    };
+
+    namespace {
         uint64_t CurrentProcessId()
         {
 #if defined(_WIN32)
@@ -52,20 +88,6 @@ namespace sky::aurora {
             std::shared_ptr<std::mutex>   mMutex;
             std::unique_lock<std::mutex>  mGuard;
         };
-
-        std::shared_ptr<std::mutex> FallbackMutexFor(const sky::IFileSystem *fs)
-        {
-            static std::mutex                                                      tableMutex;
-            static std::unordered_map<const sky::IFileSystem *, std::weak_ptr<std::mutex>> table;
-            std::lock_guard<std::mutex>                                            lock(tableMutex);
-            auto                                                                  &slot = table[fs];
-            auto                                                                   mtx  = slot.lock();
-            if (!mtx) {
-                mtx  = std::make_shared<std::mutex>();
-                slot = mtx;
-            }
-            return mtx;
-        }
 
         void CleanupLegacyDirLock(const sky::IFileSystem &fs)
         {
@@ -130,7 +152,7 @@ namespace sky::aurora {
                 return outLock != nullptr;
             }
             if (status.error == sky::FileOperationError::Unsupported) {
-                outLock = std::make_unique<InProcessFileLock>(FallbackMutexFor(&fs));
+                outLock = std::make_unique<InProcessFileLock>(ShaderCacheStoreState::Get()->FallbackMutexFor(&fs));
                 return true;
             }
             if (status.error != sky::FileOperationError::Busy && status.error != sky::FileOperationError::AlreadyExists &&
@@ -280,7 +302,7 @@ namespace sky::aurora {
     }
     bool WriteFileAtomic(sky::IFileSystem &root, const std::string &path, const std::vector<uint8_t> &bytes)
     {
-        const uint64_t    seq       = gAtomicWriteSeq.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t    seq       = ShaderCacheStoreState::Get()->NextWriteSeq();
         const std::string temporary = path + "." + std::to_string(CurrentProcessId()) + "." + std::to_string(seq) + ".tmp";
         const auto        status    = root.WriteFileExclusive(sky::FilePath(temporary), bytes);
         if (!status) {

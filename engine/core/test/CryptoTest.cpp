@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by blues on 2024/12/29.
 //
 
@@ -38,7 +38,7 @@ TEST(CryptoTest, MD5Test)
 }
 
 // ===========================================================================
-// CRC32C Tests — basic
+// CRC32C Tests -- basic
 // ===========================================================================
 
 TEST(CryptoTest, CRC32CEmpty)
@@ -93,7 +93,7 @@ TEST(CryptoTest, CRC32CAllOnes)
 }
 
 // ===========================================================================
-// CRC32C Tests — incremental (2-arg overload)
+// CRC32C Tests -- incremental (2-arg overload)
 // ===========================================================================
 
 TEST(CryptoTest, CRC32CIncrementalSmall)
@@ -132,18 +132,18 @@ TEST(CryptoTest, CRC32CIncrementalMultiPart)
 }
 
 // ===========================================================================
-// CRC32C Tests — tier boundary coverage
+// CRC32C Tests -- tier boundary coverage
 //
 // Hardware path tiers:
-//   Tier 0: size >= 3×4096 = 12288   (8× unrolled, 3-way parallel)
-//   Tier 1: size >= 3×1360 = 4080    (3-way parallel)
-//   Tier 2: size >= 3×336  = 1008    (3-way parallel)
+//   Tier 0: size >= 3*4096 = 12288   (8x unrolled, 3-way parallel)
+//   Tier 1: size >= 3*1360 = 4080    (3-way parallel)
+//   Tier 2: size >= 3*336  = 1008    (3-way parallel)
 //   Tail:   size < 1008              (single-stream)
 // ===========================================================================
 
 TEST(CryptoTest, CRC32CTierBoundaries)
 {
-    // Test at exact thresholds and ±1 to cover edge cases
+    // Test at exact thresholds and +/-1 to cover edge cases
     struct { size_t size; uint32_t expected; } cases[] = {
         { 1007, 0xF71A9321u},  // just below Tier 2
         { 1008, 0x930CB7EBu},  // exact Tier 2 threshold
@@ -165,18 +165,18 @@ TEST(CryptoTest, CRC32CTierBoundaries)
 
 TEST(CryptoTest, CRC32CLargeBlocks)
 {
-    // 16 KB — exercises Tier 0 once + Tier 1 once + tail
+    // 16 KB -- exercises Tier 0 once + Tier 1 once + tail
     auto d16k = MakePattern(16384);
     ASSERT_EQ(Crc32C(d16k.data(), d16k.size()), 0xEAFCA51Du);
 
-    // 64 KB — exercises Tier 0 multiple times
+    // 64 KB -- exercises Tier 0 multiple times
     auto d64k = MakePattern(65536);
     ASSERT_EQ(Crc32C(d64k.data(), d64k.size()), 0x0DAAFCDEu);
 }
 
 TEST(CryptoTest, CRC32C1MB)
 {
-    // 1 MB of 0xAB — a known constant for benchmark cross-check
+    // 1 MB of 0xAB -- a known constant for benchmark cross-check
     std::vector<uint8_t> buf(1024 * 1024, 0xAB);
     ASSERT_EQ(Crc32C(buf.data(), buf.size()), 0xF8F79F82u);
 }

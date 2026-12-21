@@ -7,7 +7,6 @@
 #include <editor/core/console/CommandController.h>
 #include <editor/core/log/LogService.h>
 #include <editor/core/property/EditorPropertySource.h>
-#include <editor/core/property/PropertyModel.h>
 #include <editor/core/selection/SelectionService.h>
 #include <editor/ui/PanelChrome.h>
 #include <editor/ui/UiDraw.h>
@@ -26,12 +25,14 @@ namespace sky::editor {
 
     namespace uc = uidraw;
 
-    inline constexpr float kPanelInset = 10.0f;
-
     // Titled, themed panel frame (fallback / viewport).
     class ShellPanel : public sky::ui::UIElement, public IPanelChrome {
     public:
-        explicit ShellPanel(std::string inTitle) : title(std::move(inTitle)) {}
+        explicit ShellPanel(std::string inTitle, sky::ui::UITextSystem *text = nullptr)
+            : title(std::move(inTitle))
+            , textSystem(text)
+        {
+        }
         ~ShellPanel() override = default;
 
         const char *GetTypeName() const override { return "ShellPanel"; }
@@ -74,25 +75,27 @@ namespace sky::editor {
 
         void OnPaint(sky::ui::UIPaintContext &context) override
         {
-            UiSkin skin(GetDefaultUiTheme(), textSystem);
+            const UiTheme        &theme   = GetDefaultUiTheme();
+            UiSkin                skin(theme, textSystem);
             const sky::ui::UIRect content = skin.DrawPanel(context, GetBounds(), title, titleVisible);
-            float y = content.top + 6.0f;
+            float                 y       = content.top + theme.metrics.cellPadding;
             DrawBody(context, GetBounds(), y);
         }
 
     protected:
         virtual void DrawBody(sky::ui::UIPaintContext &context, const sky::ui::UIRect &bounds, float &y) = 0;
 
-        void Line(sky::ui::UIPaintContext &context, float &y, const std::string &text, uint32_t color = 0xFFDCDCDC,
-                  float size = 13.0f)
+        void Line(sky::ui::UIPaintContext &context, float &y, const std::string &text, uint32_t color = 0)
         {
-            if (textSystem == nullptr || y > GetBounds().bottom - 2.0f) {
+            const UiTheme &theme = GetDefaultUiTheme();
+            if (textSystem == nullptr || y > GetBounds().bottom - theme.metrics.checkboxPad) {
                 return;
             }
-            const float rowH = size + 6.0f;
-            uc::Text(context, text, static_cast<uint32_t>(size),
-                     sky::ui::UIRect{GetBounds().left + kPanelInset, y, GetBounds().right - kPanelInset, y + rowH},
-                     color, textSystem);
+            const float    rowH = theme.metrics.rowHeight;
+            const uint32_t ink  = color != 0 ? color : theme.colors.text;
+            uc::Text(context, text, theme.fonts.label,
+                     sky::ui::UIRect{GetBounds().left + theme.metrics.padX, y, GetBounds().right - theme.metrics.padX, y + rowH},
+                     ink, textSystem);
             y += rowH;
         }
 
@@ -186,30 +189,6 @@ namespace sky::editor {
         float                  scroll    = 0;
     };
 
-    class InspectorPanel : public ServicePanel {
-    public:
-        InspectorPanel(PropertyModel *inModel, sky::ui::UITextSystem *text, std::string inTitle)
-            : ServicePanel(std::move(inTitle), text)
-            , model(inModel)
-        {
-        }
-
-    protected:
-        void DrawBody(sky::ui::UIPaintContext &context, const sky::ui::UIRect & /*bounds*/, float &y) override
-        {
-            if (model == nullptr || !model->IsValid()) {
-                Line(context, y, "(no object selected)");
-                return;
-            }
-            for (const auto &descriptor : model->GetDescriptors()) {
-                Line(context, y, descriptor.GetDisplayName());
-            }
-        }
-
-    private:
-        PropertyModel *model = nullptr;
-    };
-
     class OutputLogPanel : public ServicePanel {
     public:
         OutputLogPanel(LogService *inLog, sky::ui::UITextSystem *text, std::string inTitle)
@@ -252,7 +231,7 @@ namespace sky::editor {
     protected:
         void DrawBody(sky::ui::UIPaintContext &context, const sky::ui::UIRect & /*bounds*/, float &y) override
         {
-            Line(context, y, "> _", 0xFFFFFFFF);
+            Line(context, y, "> _", GetDefaultUiTheme().colors.white);
             if (controller != nullptr) {
                 Line(context, y, "history: " + std::to_string(controller->GetHistory().Size()));
             }

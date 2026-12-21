@@ -92,7 +92,7 @@ namespace sky::editor {
         sky::ui::UIRect FilterItemRect(int index) const; // 0 = "All", i+1 = filters[i]
         sky::ui::UIRect NameFieldRect() const;
         sky::ui::UIRect ButtonRect(int index) const; // 0 = OK, 1 = Cancel
-        void            SynchronizeLayout();
+        void            SynchronizeLayout() override;
 
         sky::ui::UIRect ContextMenuRect() const;
         sky::ui::UIRect ContextItemRect(int index) const;

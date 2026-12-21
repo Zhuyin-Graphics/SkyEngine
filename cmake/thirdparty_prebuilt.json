@@ -10,8 +10,6 @@
     "openssl",
     "asio",
     "protobuf",
-    "gns",
-    "GKlib",
-    "metis"
+    "gns"
   ]
 }

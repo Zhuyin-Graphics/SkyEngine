@@ -13,6 +13,7 @@ namespace sky {
         {{PROJECT_NAME}}Module()           = default;
         ~{{PROJECT_NAME}}Module() override = default;
 
+        void RegisterMeta() override;
         bool Init(const StartArguments &args) override;
         void Start() override;
         void Tick(float delta) override;

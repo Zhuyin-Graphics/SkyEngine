@@ -86,9 +86,7 @@ namespace sky::detail {
 
 // LIKELY DEFINES
 #ifndef LIKELY
-#if defined(__cplusplus) && __cplusplus >= 202002L
-    #define LIKELY(expr)   (expr) [[likely]]
-#elif defined(__clang__) || defined(__GNUC__)
+#if defined(__clang__) || defined(__GNUC__)
     #define LIKELY(expr)   __builtin_expect(!!(expr), 1)
 #else
     #define LIKELY(expr)   (expr)
@@ -96,9 +94,7 @@ namespace sky::detail {
 #endif // LIKELY
 
 #ifndef UNLIKELY
-#if defined(__cplusplus) && __cplusplus >= 202002L
-    #define UNLIKELY(expr) (expr) [[unlikely]]
-#elif defined(__clang__) || defined(__GNUC__)
+#if defined(__clang__) || defined(__GNUC__)
     #define UNLIKELY(expr) __builtin_expect(!!(expr), 0)
 #else
     #define UNLIKELY(expr) (expr)

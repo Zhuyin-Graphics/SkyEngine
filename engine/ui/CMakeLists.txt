@@ -15,7 +15,6 @@ sky_add_library(TARGET UI.Interface STATIC
 
 # UI is an engine foundation, not an optional feature plugin.
 add_subdirectory(core)
-add_subdirectory(render)
 if (SKY_BUILD_FREETYPE)
     add_subdirectory(freetype)
 endif ()

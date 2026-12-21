@@ -4,7 +4,7 @@
 
 #include <framework/asset/JsonLines.h>
 
-#include <core/util/Uuid.h>
+#include "AssetIoInternal.h"
 
 namespace sky {
 
@@ -35,23 +35,9 @@ namespace sky {
     AssetFileWriteResult SaveAtomic(const FileSystemPtr &fs, const FilePath &path, const std::string &text)
     {
         AssetFileWriteResult result;
-        if (!fs) {
-            result.status = {FileOperationError::InvalidPath, "Atomic write requires a filesystem"};
-            return result;
-        }
-        const FilePath temporary(path.GetStr() + "." + Uuid::Create().ToString() + ".tmp");
-        result.status = fs->WriteFileExclusive(temporary, {reinterpret_cast<const uint8_t *>(text.data()), text.size()});
-        if (!result.status) {
-            // A failed exclusive write does not prove ownership of a surviving path.
-            if (result.status.error != FileOperationError::AlreadyExists && fs->FileExist(temporary))
-                result.recovery.push_back({"write-temporary", fs->GetPath() / temporary, result.status});
-            return result;
-        }
-        result.status = fs->ReplaceFileAtomic(temporary, path);
-        if (!result.status) {
-            if (const auto cleanup = fs->RemoveFile(temporary); !cleanup)
-                result.recovery.push_back({"remove-temporary", fs->GetPath() / temporary, cleanup});
-        }
+        const auto           bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+        // Preserve failed exclusive-write files for recovery rather than removing unowned paths.
+        asset_io::SaveBytesAtomic(fs, path, bytes, &result.status, &result.recovery, "write-temporary", "remove-temporary", false);
         return result;
     }
 

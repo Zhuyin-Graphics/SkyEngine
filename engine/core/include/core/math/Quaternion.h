@@ -53,4 +53,4 @@ namespace sky {
     };
 } // namespace sky
 
-#include "core/math/Quaternion.inl"
+#include <core/math/Quaternion.inl>

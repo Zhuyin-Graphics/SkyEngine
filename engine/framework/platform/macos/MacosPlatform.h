@@ -45,6 +45,8 @@ namespace sky {
         void          PollEvent(bool &exit, EventPollMode mode = EventPollMode::WAIT_IF_INACTIVE) override;
         bool          IsFrameActive() const override;
         void          RevealInFileExplorer(const std::string &path) override;
+        NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc) override;
+        bool          OpenFileWithDefaultApp(const std::string &path) override;
         void          StartTextInput() override;
         void          StopTextInput() override;
         void          SetTextInputRect(int32_t x, int32_t y, int32_t width, int32_t height) override;

@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by blues on 2026/2/19.
 //
 
@@ -331,8 +331,8 @@ TEST(BoundsTest, TransformUniformScaleTest)
     ASSERT_NEAR(result.extent.z, 3.f, EPSILON);
 
     // radius = min(originalRadius * maxScale, newExtent.Length())
-    // originalRadius = sqrt(3), maxScale = 3, so originalRadius * maxScale = 3*sqrt(3) ≈ 5.196
-    // newExtent.Length() = sqrt(9+9+9) = 3*sqrt(3) ≈ 5.196
+    // originalRadius = sqrt(3), maxScale = 3, so originalRadius * maxScale = 3*sqrt(3) ~= 5.196
+    // newExtent.Length() = sqrt(9+9+9) = 3*sqrt(3) ~= 5.196
     // They should be equal for uniform scale
     ASSERT_NEAR(result.radius, std::sqrt(3.f) * 3.f, EPSILON);
 }
@@ -353,8 +353,8 @@ TEST(BoundsTest, TransformNonUniformScaleTest)
     ASSERT_NEAR(result.extent.y, 1.f, EPSILON);
     ASSERT_NEAR(result.extent.z, 1.f, EPSILON);
 
-    // originalRadius = sqrt(3), maxScale = 2, so originalRadius * maxScale = 2*sqrt(3) ≈ 3.464
-    // newExtent.Length() = sqrt(4+1+1) = sqrt(6) ≈ 2.449
+    // originalRadius = sqrt(3), maxScale = 2, so originalRadius * maxScale = 2*sqrt(3) ~= 3.464
+    // newExtent.Length() = sqrt(4+1+1) = sqrt(6) ~= 2.449
     // radius = min(2*sqrt(3), sqrt(6)) = sqrt(6)
     ASSERT_NEAR(result.radius, std::sqrt(6.f), EPSILON);
 }

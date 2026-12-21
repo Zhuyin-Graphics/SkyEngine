@@ -4,6 +4,7 @@
 
 #include "Win32Process.h"
 
+#include <core/util/String.h>
 #include <windows.h>
 #include <algorithm>
 #include <string>
@@ -15,20 +16,6 @@ namespace sky {
 
         constexpr uint32_t POLL_TIMEOUT_MS = 20;
         constexpr uint32_t POLL_STEP_MS    = 5;
-
-        std::wstring Utf8ToWide(const std::string &text)
-        {
-            if (text.empty()) {
-                return {};
-            }
-            const int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
-            if (len <= 0) {
-                return {};
-            }
-            std::wstring out(static_cast<size_t>(len), L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), len);
-            return out;
-        }
 
         void AppendQuotedArg(std::wstring &out, const std::wstring &arg)
         {
@@ -65,7 +52,7 @@ namespace sky {
         {
             std::wstring line;
             for (const auto &arg : args) {
-                AppendQuotedArg(line, Utf8ToWide(arg));
+                AppendQuotedArg(line, Utf8ToUtf16(arg));
             }
             return line;
         }
@@ -78,7 +65,7 @@ namespace sky {
                 return block;
             }
             for (const auto &entry : env) {
-                const std::wstring wide = Utf8ToWide(entry);
+                const std::wstring wide = Utf8ToUtf16(entry);
                 block.insert(block.end(), wide.begin(), wide.end());
                 block.push_back(L'\0');
             }
@@ -155,7 +142,7 @@ namespace sky {
 
             std::wstring commandLine = BuildCommandLine(desc.args);
             std::vector<wchar_t> envBlock = BuildEnvironment(desc.env);
-            std::wstring cwd = Utf8ToWide(desc.cwd);
+            std::wstring cwd = Utf8ToUtf16(desc.cwd);
 
             const BOOL ok = CreateProcessW(
                 nullptr, commandLine.data(),

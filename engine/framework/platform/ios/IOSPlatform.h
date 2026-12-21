@@ -63,6 +63,7 @@ namespace sky {
         void HideTextInputDialog() override;
         void StopTextInput() override;
         void SetTextInputRect(int32_t x, int32_t y, int32_t width, int32_t height) override;
+        NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc) override;
 
         // Invoked by the CADisplayLink target.
         void OnDisplayTick();

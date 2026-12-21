@@ -1640,7 +1640,9 @@ namespace sky::editor {
         renderer.SetEditorCamera(std::nullopt);
         renderer.SetFallbackCamera(std::nullopt);
         CancelProjectCreation();
-        // Flush any pending layout edit before teardown.
+        // Flush any pending layout or export-preset edits before teardown.
+        shell.FlushExportPresets();
+        shell.SetExportPresets(nullptr, {});
         if (!hubMode && shell.IsBuilt() && shell.ConsumeLayoutDirty() && !layoutPath.empty()) {
             LayoutPersistence::Save(layoutModel, layoutPath);
         }

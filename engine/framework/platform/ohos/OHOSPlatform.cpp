@@ -264,6 +264,12 @@ namespace sky {
             HideOHOSTextInputDialog();
     }
 
+    NativeWindow *OHOSPlatform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        auto created = std::make_unique<OHOSWindow>(this);
+        return created->Init(desc) ? created.release() : nullptr;
+    }
+
     bool OHOSPlatform::RequestExit()
     {
         if (!IsOwnerThread()) {

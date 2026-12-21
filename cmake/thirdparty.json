@@ -359,28 +359,6 @@
 			]
 		},
 		{
-			"name": "GKlib",
-			"url": "https://github.com/KarypisLab/GKlib.git",
-			"tag": "METIS-v5.1.1-DistDGL-0.5",
-			"header_only": false,
-			"platforms": [
-				"Win32",
-				"MacOS-x86",
-				"MacOS-arm"
-			]
-		},
-		{
-			"name": "metis",
-			"url": "https://github.com/KarypisLab/METIS.git",
-			"tag": "v5.2.1",
-			"header_only": false,
-			"platforms": [
-				"Win32",
-				"MacOS-x86",
-				"MacOS-arm"
-			]
-		},
-		{
 			"name": "astc",
 			"url": "https://github.com/ARM-software/astc-encoder.git",
 			"tag": "5.7.0",

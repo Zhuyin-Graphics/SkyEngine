@@ -10,7 +10,12 @@
 
 #include <rapidjson/document.h>
 
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace sky::ui {
 
@@ -27,15 +32,21 @@ namespace sky::ui {
 
         uint32_t ParseHexColor(const char *text)
         {
-            std::string value = text != nullptr ? text : "";
-            if (!value.empty() && value[0] == '#') {
-                value = value.substr(1);
-            }
-            try {
-                return static_cast<uint32_t>(std::stoul(value, nullptr, 16));
-            } catch (...) {
+            if (text == nullptr) {
                 return 0;
             }
+            std::string_view view(text);
+            if (!view.empty() && view.front() == '#') {
+                view.remove_prefix(1);
+            } else if (view.size() >= 2 && view[0] == '0' && (view[1] == 'x' || view[1] == 'X')) {
+                view.remove_prefix(2);
+            }
+            if (view.empty()) {
+                return 0;
+            }
+            uint32_t         color = 0;
+            const auto [ptr, ec]   = std::from_chars(view.data(), view.data() + view.size(), color, 16);
+            return (ec == std::errc() && ptr == view.data() + view.size()) ? color : 0;
         }
 
         void ApplyLayout(UIElement &element, const rapidjson::Value &layout)
@@ -43,24 +54,30 @@ namespace sky::ui {
             UILayoutParams params;
             if (layout.HasMember("anchor") && layout["anchor"].IsArray() && layout["anchor"].Size() == 4) {
                 const auto &a = layout["anchor"];
-                params.anchorMinX = a[0].GetFloat();
-                params.anchorMinY = a[1].GetFloat();
-                params.anchorMaxX = a[2].GetFloat();
-                params.anchorMaxY = a[3].GetFloat();
+                if (a[0].IsNumber() && a[1].IsNumber() && a[2].IsNumber() && a[3].IsNumber()) {
+                    params.anchorMinX = a[0].GetFloat();
+                    params.anchorMinY = a[1].GetFloat();
+                    params.anchorMaxX = a[2].GetFloat();
+                    params.anchorMaxY = a[3].GetFloat();
+                }
             }
             if (layout.HasMember("offset") && layout["offset"].IsArray() && layout["offset"].Size() == 4) {
                 const auto &o = layout["offset"];
-                params.offsetLeft = o[0].GetFloat();
-                params.offsetTop = o[1].GetFloat();
-                params.offsetRight = o[2].GetFloat();
-                params.offsetBottom = o[3].GetFloat();
+                if (o[0].IsNumber() && o[1].IsNumber() && o[2].IsNumber() && o[3].IsNumber()) {
+                    params.offsetLeft   = o[0].GetFloat();
+                    params.offsetTop    = o[1].GetFloat();
+                    params.offsetRight  = o[2].GetFloat();
+                    params.offsetBottom = o[3].GetFloat();
+                }
             }
             if (layout.HasMember("padding") && layout["padding"].IsArray() && layout["padding"].Size() == 4) {
                 const auto &p = layout["padding"];
-                params.paddingLeft = p[0].GetFloat();
-                params.paddingTop = p[1].GetFloat();
-                params.paddingRight = p[2].GetFloat();
-                params.paddingBottom = p[3].GetFloat();
+                if (p[0].IsNumber() && p[1].IsNumber() && p[2].IsNumber() && p[3].IsNumber()) {
+                    params.paddingLeft   = p[0].GetFloat();
+                    params.paddingTop    = p[1].GetFloat();
+                    params.paddingRight  = p[2].GetFloat();
+                    params.paddingBottom = p[3].GetFloat();
+                }
             }
             auto parseSize = [](const rapidjson::Value &value, UISizeRule &rule) {
                 if (value.IsString()) {
@@ -68,8 +85,16 @@ namespace sky::ui {
                     if (mode == "fill") {
                         rule.mode = UISizeMode::FILL;
                     } else if (!mode.empty() && mode.back() == '%') {
-                        rule.mode = UISizeMode::PERCENT;
-                        rule.value = std::stof(mode.substr(0, mode.size() - 1)) / 100.0f;
+                        const std::string numStr = mode.substr(0, mode.size() - 1);
+                        char             *endPtr = nullptr;
+                        errno                    = 0;
+                        const float       pct    = std::strtof(numStr.c_str(), &endPtr);
+                        if (endPtr != numStr.c_str() && *endPtr == '\0' && errno != ERANGE && std::isfinite(pct)) {
+                            rule.mode  = UISizeMode::PERCENT;
+                            rule.value = pct / 100.0f;
+                        } else {
+                            rule.mode = UISizeMode::AUTO;
+                        }
                     } else {
                         rule.mode = UISizeMode::AUTO;
                     }
@@ -186,7 +211,8 @@ namespace sky::ui {
 
             if (node.HasMember("bindings") && node["bindings"].IsArray()) {
                 for (const auto &entry : node["bindings"].GetArray()) {
-                    if (!entry.IsObject() || !entry.HasMember("target") || !entry.HasMember("source")) {
+                    if (!entry.IsObject() || !entry.HasMember("target") || !entry["target"].IsString() || !entry.HasMember("source") ||
+                        !entry["source"].IsString()) {
                         continue;
                     }
                     UIBinding binding;
@@ -199,7 +225,8 @@ namespace sky::ui {
                     if (entry.HasMember("args") && entry["args"].IsObject()) {
                         const auto &args = entry["args"];
                         auto readRange = [&args](const char *key, float &low, float &high) {
-                            if (args.HasMember(key) && args[key].IsArray() && args[key].Size() == 2) {
+                            if (args.HasMember(key) && args[key].IsArray() && args[key].Size() == 2 && args[key][0].IsNumber() &&
+                                args[key][1].IsNumber()) {
                                 low = args[key][0].GetFloat();
                                 high = args[key][1].GetFloat();
                             }

@@ -10,6 +10,7 @@
 #include <editor/core/actor/EditorActorCreation.h>
 #include <editor/core/extension/EditorActionRegistry.h>
 #include <editor/core/property/EditorPropertySource.h>
+#include <editor/core/property/PropertyModel.h>
 #include <filesystem>
 #include <framework/world/ComponentFactory.h>
 #include <optional>

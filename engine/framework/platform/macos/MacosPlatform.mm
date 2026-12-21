@@ -349,6 +349,34 @@ namespace sky {
         }
     }
 
+    NativeWindow *MacosPlatform::CreateNativeWindow(const NativeWindowDescriptor &desc)
+    {
+        NativeWindow *window = new CocoaWindow();
+        if (!window->Init(desc)) {
+            delete window;
+            window = nullptr;
+        }
+        return window;
+    }
+
+    bool MacosPlatform::OpenFileWithDefaultApp(const std::string &path)
+    {
+        if (path.empty()) {
+            return false;
+        }
+        @autoreleasepool {
+            NSString *nsPath = [NSString stringWithUTF8String:path.c_str()];
+            if (nsPath == nil) {
+                return false;
+            }
+            NSURL *url = [NSURL fileURLWithPath:nsPath];
+            if (url == nil) {
+                return false;
+            }
+            return [[NSWorkspace sharedWorkspace] openURL:url] == YES;
+        }
+    }
+
     void MacosPlatform::StartTextInput()
     {
         NSView *view = ActiveTextView();

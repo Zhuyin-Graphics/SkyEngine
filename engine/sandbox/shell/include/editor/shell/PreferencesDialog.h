@@ -94,7 +94,7 @@ namespace sky::editor {
 
         // Consume model/theme changes and arrange before painting or input.
         // Geometry queries use the same path, including before the first paint.
-        void SynchronizeLayout();
+        void SynchronizeLayout() override;
 
         // Layout queries (public for hosts and tests).
         sky::ui::UIRect PanelRect() const;

@@ -548,14 +548,4 @@ namespace sky {
         descriptor.titleName = title;
     }
 
-    NativeWindow *NativeWindow::Create(const Descriptor &desc)
-    {
-        NativeWindow *window = new IOSWindow();
-        if (!window->Init(desc)) {
-            delete window;
-            window = nullptr;
-        }
-        return window;
-    }
-
 } // namespace sky

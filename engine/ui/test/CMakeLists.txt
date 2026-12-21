@@ -26,23 +26,6 @@ sky_add_test(TARGET UICoreTest
         3rdParty::googletest
     )
 
-# Embedded UI shader contract checks run without linking the UI runtime or renderer.
-if (TARGET Aurora.ShaderCompiler.Static)
-    sky_add_test(TARGET UIShaderTest
-        SOURCES
-            ${CMAKE_CURRENT_SOURCE_DIR}/../render/test/UIShaderTest.cpp
-            main.cpp
-        INCS
-            ${CMAKE_CURRENT_SOURCE_DIR}/../render/src
-        WORKING_DIR
-            ${CMAKE_SOURCE_DIR}
-        LIBS
-            Aurora.ShaderCompiler.Static
-            Core
-            3rdParty::googletest
-    )
-endif ()
-
 sky_add_test(TARGET UITextTest
     SOURCES
         UITextTest.cpp

@@ -127,12 +127,11 @@ namespace sky::editor {
         void            RebuildDataView();
         void            ReleaseCustomContent();
         sky::ui::UIRect PanelRect() const;
-        sky::ui::UIRect ContentRect(const sky::ui::UIRect &panel) const;
         sky::ui::UIRect RightRect(const sky::ui::UIRect &content) const;
+        float           ContentViewTop(const sky::ui::UIRect &right) const;
         sky::ui::UIRect CloseRect(const sky::ui::UIRect &panel) const;
         sky::ui::UIRect ResizeRect(const sky::ui::UIRect &panel) const;
         sky::ui::UIRect ScrollTrackRect() const;
-        sky::ui::UIRect ScrollThumbRect() const;
 
         sky::ui::UITextSystem *textSystem = nullptr;
         EditorAssetCatalog    *catalog    = nullptr;
@@ -200,7 +199,6 @@ namespace sky::editor {
         bool  hoverResize  = false;
 
         // Outer (stacked-content) scrollbar.
-        bool  hoverScroll           = false;
         bool  dragScroll            = false;
         float scrollDragStartY      = 0.0f;
         float scrollDragStartScroll = 0.0f;

@@ -28,6 +28,7 @@ namespace sky {
         void          SetTextInputRect(int32_t x, int32_t y, int32_t width, int32_t height) override;
         bool          ShowTextInputDialog(const NativeTextInputOptions &options, NativeTextInputCallback callback) override;
         void          HideTextInputDialog() override;
+        NativeWindow *CreateNativeWindow(const NativeWindowDescriptor &desc) override;
 
         bool        SetSurface(std::shared_ptr<const void> handle, uint32_t width, uint32_t height, float scale);
         bool        SetActive(bool active);

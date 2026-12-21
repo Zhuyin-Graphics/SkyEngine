@@ -1,4 +1,5 @@
 #include <core/math/Curve.h>
+#include <core/math/MathUtil.h>
 
 #include <algorithm>
 #include <cmath>
@@ -6,10 +7,6 @@
 
 namespace sky::curve {
     namespace {
-        bool Finite(const Vector4 &value)
-        {
-            return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && std::isfinite(value.w);
-        }
         bool Fail(std::string &error, const char *message)
         {
             error = message;
@@ -89,7 +86,7 @@ namespace sky::curve {
         for (const auto &key : keys) {
             if (!std::isfinite(key.time) || key.time < 0.f || key.time > 1.f || key.time <= previous)
                 return Fail(error, "Curve keys must be finite and strictly ordered in [0, 1]");
-            if (!Finite(key.value) || !Finite(key.tangentIn) || !Finite(key.tangentOut))
+            if (!IsFinite(key.value) || !IsFinite(key.tangentIn) || !IsFinite(key.tangentOut))
                 return Fail(error, "Curve key value or tangent is invalid");
             previous = key.time;
         }
