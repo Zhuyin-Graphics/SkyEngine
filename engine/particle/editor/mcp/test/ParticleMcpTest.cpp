@@ -25,6 +25,7 @@
 #include <particle/builder/ParticleEffectBuilder.h>
 #include <particle/editor/ParticleMcpProvider.h>
 #include <particle/world/ParticleComponent.h>
+#include <particle/world/ParticleCueComponent.h>
 #include <particle/world/ParticleSystem.h>
 #include <particle/world/ParticleWorldConfig.h>
 #include <rapidjson/document.h>
@@ -90,6 +91,7 @@ namespace {
             ASSERT_TRUE(RegisterParticleAssets(ctx));
             ASSERT_TRUE(RegisterParticleWorldConfig(ctx));
             ParticleComponent::Reflect(ctx);
+            ParticleCueComponent::Reflect(ctx);
             RegisterParticleBuilder();
 
             auto &subReg = WorldSubSystemRegistry::Get();
