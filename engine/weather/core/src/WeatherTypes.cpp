@@ -4,6 +4,7 @@
 
 #include <weather/WeatherTypes.h>
 
+#include <core/math/MathUtil.h>
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
@@ -13,10 +14,6 @@ namespace sky::weather {
         bool InRange(double value, double min, double max)
         {
             return std::isfinite(value) && value >= min && value <= max;
-        }
-        bool Finite(const Vector3 &value)
-        {
-            return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
         }
         bool FiniteMatrix(const Matrix4 &matrix)
         {
@@ -223,7 +220,7 @@ namespace sky::weather {
 
     WeatherStatus WeatherSnapshot::Sample(const Vector3 &position, WeatherState &out) const
     {
-        if (!Finite(position))
+        if (!IsFinite(position))
             return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather sample position must be finite"};
         out = volumes.empty() ? state : SamplePoint(state, volumes, position);
         return {};
@@ -231,7 +228,8 @@ namespace sky::weather {
 
     WeatherStatus WeatherSnapshot::SampleBatch(std::span<const Vector3> positions, std::span<WeatherState> out) const
     {
-        if (positions.size() != out.size() || !std::all_of(positions.begin(), positions.end(), Finite))
+        if (positions.size() != out.size() ||
+            !std::all_of(positions.begin(), positions.end(), [](const Vector3 &p) { return IsFinite(p); }))
             return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather sample batch requires matching sizes and finite positions"};
         if (volumes.empty()) {
             std::fill(out.begin(), out.end(), state);

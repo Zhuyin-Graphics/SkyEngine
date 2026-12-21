@@ -2,13 +2,13 @@
 
 Examples:
   # Package existing Win32 Debug output only (inspect size breakdown without uploading)
-  python python/third_party_upload.py -p Win32 -o D:/Code/Engine/sky_3rd --package-only
+  python python/third_party_upload.py -p Win32 -o build_3rd --package-only
 
   # One-click build and upload Android arm64-v8a Debug archive to v1.0.0
-  python python/third_party_upload.py -p Android -o D:/Code/Engine/sky_3rd --build --clobber
+  python python/third_party_upload.py -p Android -o build_3rd --build --clobber
 
   # One-click build and upload both Debug and Release archives for a platform
-  python python/third_party_upload.py -p Android -o D:/Code/Engine/sky_3rd --build --config Debug,Release --clobber
+  python python/third_party_upload.py -p Android -o build_3rd --build --config Debug,Release --clobber
 """
 
 import argparse

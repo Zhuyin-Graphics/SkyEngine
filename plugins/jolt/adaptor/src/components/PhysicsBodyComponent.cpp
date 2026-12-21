@@ -86,7 +86,7 @@ namespace sky::phy {
             return false;
         }
         const auto &next = *static_cast<const PhysicsBodyData *>(candidate);
-        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind > BodyKind::Kinematic ||
+        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind >= BodyKind::Count ||
             next.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(next.linearDamping) || next.linearDamping < 0 ||
             !std::isfinite(next.angularDamping) || next.angularDamping < 0) {
             error = "Invalid body authoring properties";
@@ -119,7 +119,7 @@ namespace sky::phy {
 
     bool PhysicsBodyComponent::Apply(const PhysicsBodyData &candidate)
     {
-        if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind > BodyKind::Kinematic ||
+        if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind >= BodyKind::Count ||
             candidate.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(candidate.linearDamping) || candidate.linearDamping < 0 ||
             !std::isfinite(candidate.angularDamping) || candidate.angularDamping < 0) {
             status = {PhysicsError::InvalidArgument, "Invalid body authoring properties"};

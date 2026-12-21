@@ -1,6 +1,5 @@
 #include <softbody/world/SoftBodyComponent.h>
 
-#include "JoltBackend.h"
 #include <animation/IAnimationPoseContributor.h>
 #include <core/math/Matrix3.h>
 #include <framework/asset/AssetManager.h>
@@ -212,7 +211,7 @@ namespace {
     protected:
         void SetUp() override
         {
-            ASSERT_TRUE(PhysicsBackendRegistry::Get().Register(std::make_unique<JoltBackend>()));
+            ASSERT_TRUE(PhysicsBackendRegistry::Get().Register(CreateJoltBackend()));
             Interface<IAnimationInstanceControl>::Get()->Register(animation);
             Interface<IAnimationPoseContributionRegistry>::Get()->Register(animation);
             ASSERT_TRUE(StartSoftBodyWorldControl());

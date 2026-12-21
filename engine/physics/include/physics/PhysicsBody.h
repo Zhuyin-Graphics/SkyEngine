@@ -16,7 +16,7 @@
 
 namespace sky::phy {
 
-    enum class BodyKind : uint8_t { Static = 0, Dynamic, Kinematic };
+    enum class BodyKind : uint8_t { Static = 0, Dynamic, Kinematic, Count };
 
     // Backend-neutral body description. The world owns the created body; the caller keeps only the
     // returned PhysicsObjectId.

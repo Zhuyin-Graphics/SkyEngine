@@ -97,6 +97,9 @@ namespace sky::phy {
         bool                                               closing           = false;
     };
 
+    // Creates a Jolt backend instance for registration with PhysicsBackendRegistry.
+    std::unique_ptr<IPhysicsBackend> CreateJoltBackend();
+
     // Creates a physics world from the registered backend, wraps it in a PhysicsSystem and attaches it
     // to the world. Returns nullptr when no backend is registered.
     PhysicsSystem *AttachPhysicsSystem(World &world, const PhysicsWorldDesc &desc = {});

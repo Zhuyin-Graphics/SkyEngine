@@ -1507,7 +1507,7 @@ namespace {
             }) && ok;
         }
 
-        // Tool: scene_layer_manage (Tier 1) — OpenUSD multi-layer AI collaboration via SceneDocument
+        // Tool: scene_layer_manage (Tier 1) -- OpenUSD multi-layer AI collaboration via SceneDocument
         {
             McpToolDesc desc;
             desc.name = "scene_layer_manage";

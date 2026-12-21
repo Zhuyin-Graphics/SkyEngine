@@ -1,5 +1,6 @@
 #include <physics/softbody/SoftBodyTypes.h>
 
+#include <core/math/MathUtil.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -8,10 +9,6 @@
 
 namespace sky::phy {
     namespace {
-        bool Finite(const Vector3 &v)
-        {
-            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-        }
         bool Nonnegative(float value)
         {
             return std::isfinite(value) && value >= 0;
@@ -30,7 +27,7 @@ namespace sky::phy {
     PhysicsStatus ValidateSoftBodyDesc(const SoftBodyDesc &desc)
     {
         const auto &q = desc.transform.rotation;
-        if (!Finite(desc.transform.translation) || desc.transform.scale != VEC3_ONE || !std::isfinite(q.x) || !std::isfinite(q.y) ||
+        if (!IsFinite(desc.transform.translation) || desc.transform.scale != VEC3_ONE || !std::isfinite(q.x) || !std::isfinite(q.y) ||
             !std::isfinite(q.z) || !std::isfinite(q.w) || std::abs(q.Dot(q) - 1.f) > .0001f)
             return Invalid("Soft body root requires a finite rigid transform");
         if (!desc.solverIterations || desc.solverIterations > 64 || !Nonnegative(desc.pressure) || !Nonnegative(desc.gravityFactor) ||
@@ -42,7 +39,7 @@ namespace sky::phy {
             return Invalid("Soft body requires indexed vertices, edges and surface faces");
         bool dynamic = false;
         for (const auto &v : mesh.vertices) {
-            if (!Finite(v.position) || !Finite(v.velocity) || !Nonnegative(v.inverseMass) || v.mode >= SoftBodyAttachmentMode::END)
+            if (!IsFinite(v.position) || !IsFinite(v.velocity) || !Nonnegative(v.inverseMass) || v.mode >= SoftBodyAttachmentMode::END)
                 return Invalid("Invalid soft body vertex or attachment mode");
             if (v.mode == SoftBodyAttachmentMode::Dynamic) {
                 if (v.inverseMass <= 0)
@@ -68,7 +65,7 @@ namespace sky::phy {
             if (!valid(sorted[1]) || sorted[0] == sorted[1] || !Nonnegative(e.compliance) || !edges.insert(sorted).second)
                 return Invalid("Invalid or duplicate soft body edge");
             const auto delta = mesh.vertices[sorted[0]].position - mesh.vertices[sorted[1]].position;
-            if (!Finite(delta) || !std::isfinite(delta.Dot(delta)) || delta.Dot(delta) <= 1e-16f)
+            if (!IsFinite(delta) || !std::isfinite(delta.Dot(delta)) || delta.Dot(delta) <= 1e-16f)
                 return Invalid("Soft body edges require finite positive rest lengths");
         }
         std::set<std::array<uint32_t, 4>> tets;
@@ -96,7 +93,7 @@ namespace sky::phy {
             const auto &b      = mesh.vertices[face[1]].position;
             const auto &c      = mesh.vertices[face[2]].position;
             const auto  normal = (b - a).Cross(c - a);
-            if (!Finite(normal) || !std::isfinite(normal.Dot(normal)) || normal.Dot(normal) <= 1e-16f)
+            if (!IsFinite(normal) || !std::isfinite(normal.Dot(normal)) || normal.Dot(normal) <= 1e-16f)
                 return Invalid("Soft body faces require nondegenerate geometry");
             surfaceVolume6 += Determinant(a, b, c);
             for (uint32_t i = 0; i < 3; ++i) {

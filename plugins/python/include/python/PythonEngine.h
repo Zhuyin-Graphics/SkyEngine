@@ -11,10 +11,14 @@
 #include <string>
 #include <string_view>
 
+struct _object;
+typedef struct _object PyObject;
 struct _ts;
 typedef struct _ts PyThreadState;
 
 namespace sky::py {
+
+    class PythonScriptInstance;
 
     class PythonEngine : public Singleton<PythonEngine>, public script::IScriptRuntime {
     public:
@@ -57,10 +61,16 @@ namespace sky::py {
         }
 
     private:
+        friend class PythonScriptInstance;
+
         static std::string ResolveHome(std::string_view configHome);
+        void               RegisterBuiltinModules();
+        PyObject          *GetOrCreateComponentProxyType();
 
         script::ScriptBackendDesc desc;
-        PyThreadState            *savedThreadState = nullptr;
+        PyThreadState            *savedThreadState         = nullptr;
+        PyObject                 *componentProxyType       = nullptr;
+        bool                      builtinModulesRegistered = false;
         std::atomic<bool>         isInited{false};
         std::atomic<uint64_t>     sessionGeneration{0};
     };

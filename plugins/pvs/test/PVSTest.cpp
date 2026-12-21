@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by Zach Lee on 2026/2/24.
 //
 
@@ -488,7 +488,7 @@ TEST_F(PVSConfigTest, CellWorldMinWithOffset)
     ASSERT_FLOAT_EQ(min.z, 500.f);
 }
 
-// -- Roundtrip: world pos → cell coord → cell world min → same cell coord --
+// -- Roundtrip: world pos -> cell coord -> cell world min -> same cell coord --
 
 TEST_F(PVSConfigTest, RoundtripPositive)
 {

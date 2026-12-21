@@ -445,7 +445,7 @@ def write_ue_octave_report(output, rows, thin):
              'Infinite plane-parallel slab, black boundaries, unit beam, true HG g=.7; no sky, ground, atmosphere, local light, or emission.',
              'R/T divide by incident horizontal flux E*mu. UE has no physical absorption output; no inferred 1-R-T is labelled absorption.',
              '', '## Formula verified against installed source',
-             'Source root: `D:/Program Files/Epic Games/UE_5.8/Engine/Shaders/Private/`.',
+             'Source root: `<UE_5.8>/Engine/Shaders/Private/`.',
              '- `VolumetricCloud.usf:374-393`: scattering/extinction multipliers (1,.5,.125) for two extra octaves.',
              '- `VolumetricCloud.usf:413-428`: phase mixture weights (1,.5,.25) between HG(.7) and isotropic, not scaled HG g.',
              '- `VolumetricCloud.usf:745-751`: clamp only input contribution/occlusion/eccentricity factors; no energy-budget clamp.',

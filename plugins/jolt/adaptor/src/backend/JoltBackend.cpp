@@ -5,6 +5,7 @@
 #include "JoltBackend.h"
 #include "JoltWorld.h"
 
+#include <jolt/PhysicsSystem.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/RegisterTypes.h>
 #include <mutex>
@@ -132,6 +133,11 @@ namespace sky::phy {
     void JoltBackend::DestroyWorld(IPhysicsWorld *world)
     {
         delete world;
+    }
+
+    std::unique_ptr<IPhysicsBackend> CreateJoltBackend()
+    {
+        return std::make_unique<JoltBackend>();
     }
 
 } // namespace sky::phy

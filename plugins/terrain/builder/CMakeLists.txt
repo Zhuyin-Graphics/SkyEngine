@@ -1,5 +1,3 @@
-set(CURRENT_FOLDER Engine)
-
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
@@ -18,7 +16,7 @@ sky_add_library(TARGET TerrainBuilder.Static STATIC
 
 file(GLOB_RECURSE MODULE_SRC module/*)
 
-sky_add_library(TARGET SkyTerrain.Builder SHARED
+sky_add_module(TARGET SkyTerrain.Builder
     SOURCES
         ${MODULE_SRC}
     LINK_LIBS
