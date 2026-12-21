@@ -63,6 +63,14 @@
       "buildOption": "SKY_BUILD_TERRAIN"
     },
     {
+      "name": "Terrain.AuroraRender",
+      "dependencies": [
+        "TerrainRender",
+        "Aurora.Render"
+      ],
+      "buildOption": "SKY_BUILD_TERRAIN"
+    },
+    {
       "name": "VegetationRender",
       "dependencies": [],
       "buildOption": "SKY_BUILD_VEGETATION"

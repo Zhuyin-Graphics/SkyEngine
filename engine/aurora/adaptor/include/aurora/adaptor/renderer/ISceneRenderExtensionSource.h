@@ -17,6 +17,7 @@ namespace sky::aurora {
         inline constexpr uint32_t EDITOR_SCENE  = 1;
         inline constexpr uint32_t PARTICLE      = 9;
         inline constexpr uint32_t WEATHER       = 10;
+        inline constexpr uint32_t TERRAIN       = 11;
     } // namespace BuiltinRenderFeatureIndex
 
     class ISceneResourceSource;
