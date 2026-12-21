@@ -8,7 +8,6 @@ sky_add_module(TARGET SoftBody.Assets
     SOURCES module/SoftBodyAssetsModule.cpp
     LINK_LIBS SoftBody.Assets.Static
 )
-sky_add_dependency(TARGET SoftBody.Assets DEPENDENCIES Launcher SandboxEditor AssetTool)
 if (SKY_BUILD_TEST)
     file(GLOB SOFTBODY_ASSET_TESTS test/*.cpp)
     sky_add_test(TARGET SoftBody.AssetsTest SOURCES ${SOFTBODY_ASSET_TESTS}

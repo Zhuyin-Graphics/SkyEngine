@@ -1,6 +1,17 @@
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
+# Header-only editor contract (MeshGeneratorDocumentContract) for plugin editor modules
+# that need mesh generator types without linking the Aurora.Render.Editor shared module.
+add_library(Aurora.Render.Editor.Contract INTERFACE)
+target_compile_features(Aurora.Render.Editor.Contract INTERFACE cxx_std_20)
+target_include_directories(Aurora.Render.Editor.Contract INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_link_libraries(Aurora.Render.Editor.Contract INTERFACE
+    EditorCore
+    Physics.SoftBody.Interface)
+
 set(AURORA_EDITOR_EXTRA_LIBS)
 set(AURORA_EDITOR_EXTRA_DEFS)
 if (SKY_DEVELOP AND TARGET AuroraProcedural.Static)
@@ -38,6 +49,7 @@ sky_add_library(TARGET Aurora.Render.Editor SHARED
         AURORA_EDITOR_IMPLEMENTATION
         ${AURORA_EDITOR_EXTRA_DEFS}
     LINK_LIBS
+        Aurora.Render.Editor.Contract
         Aurora.Adaptor.Static
         Animation
         EditorCore

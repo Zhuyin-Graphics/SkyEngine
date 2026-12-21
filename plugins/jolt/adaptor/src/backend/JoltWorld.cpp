@@ -338,7 +338,7 @@ namespace sky::phy {
         if (!Ready())
             return status;
         auto *entry = Resolve(id);
-        if (!entry || entry->kind != Kind::Body || kind > BodyKind::Kinematic || !Finite(mass) || mass <= 0) {
+        if (!entry || entry->kind != Kind::Body || kind >= BodyKind::Count || !Finite(mass) || mass <= 0) {
             Fail(PhysicsError::InvalidArgument, "Invalid body properties or handle");
             return status;
         }

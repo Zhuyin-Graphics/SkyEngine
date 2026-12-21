@@ -39,4 +39,4 @@ namespace sky::builder {
     };
 
 } // namespace sky::builder
-REGISTER_MODULE(sky::builder::TerrainBuilderModule)
+REGISTER_MODULE_TAGGED(sky::builder::TerrainBuilderModule)

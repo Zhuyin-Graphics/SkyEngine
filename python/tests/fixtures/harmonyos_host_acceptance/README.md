@@ -36,13 +36,13 @@ long-term leak bound.
 From the engine root in PowerShell, with existing HarmonyOS third-party output:
 
 ```powershell
-$nativeSdk = 'D:/Program Files/Huawei/sdk/default/openharmony/native'
+$nativeSdk = '<OHOS_SDK_ROOT>/default/openharmony/native'
 $sdkCmake = "$nativeSdk/build-tools/cmake/bin/cmake.exe"
 & $sdkCmake -S python/tests/fixtures/harmonyos_host_acceptance -B build/harmonyos-host-acceptance -G Ninja `
   "-DCMAKE_MAKE_PROGRAM=$nativeSdk/build-tools/cmake/bin/ninja.exe" `
   "-DCMAKE_TOOLCHAIN_FILE=$nativeSdk/build/cmake/ohos.toolchain.cmake" `
   -DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_shared -DCMAKE_BUILD_TYPE=Debug `
-  '-D3RD_PATH=D:/Code/Engine/SkyEngine2/build/harmonyos-thirdparty/HarmonyOS' `
+  '-D3RD_PATH=build/harmonyos-thirdparty/HarmonyOS' `
   -DSKY_BUILD_TEST=OFF -DSKY_BUILD_SANDBOX=OFF -DSKY_BUILD_TOOL=OFF -DSKY_USE_TRACY=OFF
 & $sdkCmake --build build/harmonyos-host-acceptance --parallel 8
 ```
@@ -62,9 +62,9 @@ python python/tests/fixtures/harmonyos_host_acceptance/prepare_hap.py `
   --template-hap examples/HarmonyPhysics/build/harmonyos `
   --native-library build/harmonyos-host-acceptance/libOHOSHostAcceptance.so `
   --native-sdk $nativeSdk --output build/harmonyos-host-acceptance-hap
-$env:DEVECO_SDK_HOME = 'D:/Program Files/Huawei/sdk'
-$env:JAVA_HOME = 'D:/Program Files/Huawei/DevEco Studio/jbr'
-$cltBin = 'D:/Program Files/Huawei/command-line-tools/bin'
+$env:DEVECO_SDK_HOME = '<DEVECO_SDK_HOME>'
+$env:JAVA_HOME = '<DEVECO_STUDIO_ROOT>/jbr'
+$cltBin = '<OHOS_CLI_TOOLS_ROOT>/bin'
 Push-Location build/harmonyos-host-acceptance-hap
 & "$cltBin/ohpm.bat" install --all
 & "$cltBin/hvigorw.bat" --mode module -p product=default -p module=entry@default -p buildMode=debug assembleHap --no-daemon

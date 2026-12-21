@@ -1,5 +1,7 @@
 set(CURRENT_FOLDER Plugins)
 
+include(${ENGINE_ROOT}/cmake/plugin_config.cmake)
+
 file(GLOB_RECURSE RUNTIME_SRC_FILES runtime/src/*)
 file(GLOB_RECURSE RUNTIME_INC_FILES runtime/include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
@@ -32,17 +34,22 @@ add_subdirectory(adaptor)
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
 
 if (SKY_BUILD_TEST)
+    set(VEGETATION_TEST_LIBS
+        Vegetation.Static
+        Vegetation
+        VegetationTerrain
+        Terrain
+        Physics
+        3rdParty::googletest
+    )
+    if (TARGET Terrain.Static)
+        list(APPEND VEGETATION_TEST_LIBS Terrain.Static)
+    endif ()
     sky_add_test(TARGET VegetationPluginTest
         SOURCES
             ${TEST_FILES}
         LIBS
-            Vegetation.Static
-            Vegetation
-            VegetationTerrain
-            Terrain
-            Terrain.Static
-            Physics
-            3rdParty::googletest
+            ${VEGETATION_TEST_LIBS}
         WORKING_DIR
             $<TARGET_FILE_DIR:VegetationPluginTest>
         )

@@ -9,6 +9,7 @@
 #include <physics/PhysicsShapes.h>
 #include <physics/PhysicsStepping.h>
 
+#include <core/math/MathUtil.h>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -25,19 +26,14 @@ namespace sky::phy {
             return false;
         }
 
-        bool Finite(const Vector3 &value)
-        {
-            return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
-        }
-
         bool ValidateShapeImpl(const ShapeDesc &desc, std::string *why, uint32_t depth = 0)
         {
             const float rotationLength = desc.rotation.Dot(desc.rotation);
-            if (depth > 32 || !Finite(desc.pivot) || !std::isfinite(rotationLength) || rotationLength <= 0)
+            if (depth > 32 || !IsFinite(desc.pivot) || !std::isfinite(rotationLength) || rotationLength <= 0)
                 return Fail(why, "invalid shape transform or compound depth");
             switch (desc.type) {
             case ShapeType::Box:
-                if (!Finite(desc.halfExt) || desc.halfExt.x <= 0.f || desc.halfExt.y <= 0.f || desc.halfExt.z <= 0.f) {
+                if (!IsFinite(desc.halfExt) || desc.halfExt.x <= 0.f || desc.halfExt.y <= 0.f || desc.halfExt.z <= 0.f) {
                     return Fail(why, "box half extent must be positive");
                 }
                 break;
@@ -76,7 +72,7 @@ namespace sky::phy {
                 }
                 break;
             case ShapeType::ConvexHull:
-                if (desc.points.size() < 4 || std::any_of(desc.points.begin(), desc.points.end(), [](const auto &point) { return !Finite(point); })) {
+                if (desc.points.size() < 4 || std::any_of(desc.points.begin(), desc.points.end(), [](const auto &point) { return !IsFinite(point); })) {
                     return Fail(why, "convex hull needs at least 4 points");
                 }
                 break;
@@ -107,21 +103,21 @@ namespace sky::phy {
         if (!ValidateShapeImpl(desc.shape, why)) {
             return false;
         }
-        if (desc.kind > BodyKind::Kinematic || !std::isfinite(desc.mass) || desc.mass <= 0.f) {
+        if (desc.kind >= BodyKind::Count || !std::isfinite(desc.mass) || desc.mass <= 0.f) {
             return Fail(why, "body kind and mass must be valid");
         }
         const auto &transform = desc.transform;
         const auto &rotation  = transform.rotation;
         const float length    = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
-        if (!Finite(transform.translation) || !Finite(transform.scale) || transform.scale.x <= 0 || transform.scale.y <= 0 ||
+        if (!IsFinite(transform.translation) || !IsFinite(transform.scale) || transform.scale.x <= 0 || transform.scale.y <= 0 ||
             transform.scale.z <= 0 || !std::isfinite(length) || length <= 0)
             return Fail(why, "body transform must be finite with positive scale and a nonzero rotation");
-        if (!Finite(desc.inertia) || desc.inertia.x < 0 || desc.inertia.y < 0 || desc.inertia.z < 0)
+        if (!IsFinite(desc.inertia) || desc.inertia.x < 0 || desc.inertia.y < 0 || desc.inertia.z < 0)
             return Fail(why, "invalid body inertia");
-        if (!Finite(desc.linearDamping) || desc.linearDamping.x < 0.f || desc.linearDamping.y < 0.f || desc.linearDamping.z < 0.f) {
+        if (!IsFinite(desc.linearDamping) || desc.linearDamping.x < 0.f || desc.linearDamping.y < 0.f || desc.linearDamping.z < 0.f) {
             return Fail(why, "linear damping must be non-negative");
         }
-        if (!Finite(desc.angularDamping) || desc.angularDamping.x < 0.f || desc.angularDamping.y < 0.f || desc.angularDamping.z < 0.f) {
+        if (!IsFinite(desc.angularDamping) || desc.angularDamping.x < 0.f || desc.angularDamping.y < 0.f || desc.angularDamping.z < 0.f) {
             return Fail(why, "angular damping must be non-negative");
         }
         return true;

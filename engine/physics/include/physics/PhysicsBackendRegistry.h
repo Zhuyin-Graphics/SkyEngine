@@ -12,11 +12,7 @@
 
 namespace sky::phy {
 
-    // Engine-side factory registry for the active physics backend. Exactly one backend is active at a
-    // time; registering a new one shuts the previous one down and releases it.
-    //
-    // Process-wide (cross-DLL): engine/physics is a static lib linked into the backend plugin and the
-    // hosts, so the instance lives in the shared Environment (Singleton), not a function-local static.
+    // Process-wide singleton registry for the single active physics backend (stored in Environment across DLLs).
     class PhysicsBackendRegistry : public Singleton<PhysicsBackendRegistry> {
     public:
         static PhysicsBackendRegistry &Get();

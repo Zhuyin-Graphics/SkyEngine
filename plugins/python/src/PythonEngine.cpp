@@ -68,34 +68,6 @@ namespace {
         PyGILState_STATE state;
     };
 
-    void RegisterBuiltinModules()
-    {
-#if defined(SKY_PLATFORM_WINDOWS)
-        static bool registered = false;
-        if (registered) {
-            return;
-        }
-        registered = true;
-
-        PyImport_AppendInittab("unicodedata", PyInit_unicodedata);
-        PyImport_AppendInittab("_decimal", PyInit__decimal);
-        PyImport_AppendInittab("_uuid", PyInit__uuid);
-        PyImport_AppendInittab("_zoneinfo", PyInit__zoneinfo);
-        PyImport_AppendInittab("_elementtree", PyInit__elementtree);
-        PyImport_AppendInittab("pyexpat", PyInit_pyexpat);
-        PyImport_AppendInittab("_bz2", PyInit__bz2);
-        PyImport_AppendInittab("_lzma", PyInit__lzma);
-        PyImport_AppendInittab("_socket", PyInit__socket);
-        PyImport_AppendInittab("select", PyInit_select);
-        PyImport_AppendInittab("_overlapped", PyInit__overlapped);
-        PyImport_AppendInittab("_queue", PyInit__queue);
-#if defined(SKY_PYTHON_SSL)
-        PyImport_AppendInittab("_ssl", PyInit__ssl);
-        PyImport_AppendInittab("_hashlib", PyInit__hashlib);
-#endif
-#endif
-    }
-
     bool HasStdLib(const std::string &home)
     {
         if (home.empty()) {
@@ -503,6 +475,7 @@ namespace {
 
         if (!InitializeReflectionBindings()) {
             LOG_E(TAG, "reflection bindings failed to initialize");
+            Py_CLEAR(componentProxyType);
             DetachReflectionBindings();
             (void)Py_FinalizeEx();
             isInited.store(false, std::memory_order_release);
@@ -535,9 +508,36 @@ namespace {
             savedThreadState = nullptr;
         }
 
+        Py_CLEAR(componentProxyType);
         DetachReflectionBindings();
         (void)Py_FinalizeEx();
         ReleaseReflectionBindingStorage();
+    }
+
+    void PythonEngine::RegisterBuiltinModules()
+    {
+        if (builtinModulesRegistered) {
+            return;
+        }
+        builtinModulesRegistered = true;
+#if defined(SKY_PLATFORM_WINDOWS)
+        PyImport_AppendInittab("unicodedata", PyInit_unicodedata);
+        PyImport_AppendInittab("_decimal", PyInit__decimal);
+        PyImport_AppendInittab("_uuid", PyInit__uuid);
+        PyImport_AppendInittab("_zoneinfo", PyInit__zoneinfo);
+        PyImport_AppendInittab("_elementtree", PyInit__elementtree);
+        PyImport_AppendInittab("pyexpat", PyInit_pyexpat);
+        PyImport_AppendInittab("_bz2", PyInit__bz2);
+        PyImport_AppendInittab("_lzma", PyInit__lzma);
+        PyImport_AppendInittab("_socket", PyInit__socket);
+        PyImport_AppendInittab("select", PyInit_select);
+        PyImport_AppendInittab("_overlapped", PyInit__overlapped);
+        PyImport_AppendInittab("_queue", PyInit__queue);
+#if defined(SKY_PYTHON_SSL)
+        PyImport_AppendInittab("_ssl", PyInit__ssl);
+        PyImport_AppendInittab("_hashlib", PyInit__hashlib);
+#endif
+#endif
     }
 
     script::ScriptDiagnostic PythonEngine::EvalString(std::string_view source, std::string_view sourceName)
@@ -773,28 +773,13 @@ namespace {
             return 0;
         }
 
-        PyObject *CreateComponentProxyObject(script::ScriptComponentHandle handle)
+        PyObject *CreateComponentProxyObject(PyObject *typeObj, script::ScriptComponentHandle handle)
         {
-            static PyType_Slot kSlots[] = {
-                {Py_tp_dealloc, reinterpret_cast<void *>(&ComponentProxyDealloc)},
-                {Py_tp_getattro, reinterpret_cast<void *>(&ComponentProxyGetAttr)},
-                {Py_tp_setattro, reinterpret_cast<void *>(&ComponentProxySetAttr)},
-                {0, nullptr},
-            };
-            static PyType_Spec kSpec = {
-                "sky.component_handle",
-                static_cast<int>(sizeof(PyComponentProxy)),
-                0,
-                Py_TPFLAGS_DEFAULT,
-                kSlots,
-            };
-            PyObject *typeObj = PyType_FromSpec(&kSpec);
             if (typeObj == nullptr) {
                 return nullptr;
             }
             auto *type = reinterpret_cast<PyTypeObject *>(typeObj);
             auto *obj  = reinterpret_cast<PyComponentProxy *>(type->tp_alloc(type, 0));
-            Py_DECREF(typeObj);
             if (obj == nullptr) {
                 return nullptr;
             }
@@ -803,6 +788,27 @@ namespace {
         }
 
     } // namespace
+
+    PyObject *PythonEngine::GetOrCreateComponentProxyType()
+    {
+        if (componentProxyType == nullptr) {
+            PyType_Slot slots[] = {
+                {Py_tp_dealloc, reinterpret_cast<void *>(&ComponentProxyDealloc)},
+                {Py_tp_getattro, reinterpret_cast<void *>(&ComponentProxyGetAttr)},
+                {Py_tp_setattro, reinterpret_cast<void *>(&ComponentProxySetAttr)},
+                {0, nullptr},
+            };
+            PyType_Spec spec = {
+                "sky.component_handle",
+                static_cast<int>(sizeof(PyComponentProxy)),
+                0,
+                Py_TPFLAGS_DEFAULT,
+                slots,
+            };
+            componentProxyType = PyType_FromSpec(&spec);
+        }
+        return componentProxyType;
+    }
 
     script::ScriptDiagnostic PythonEngine::ReloadModule(std::string_view moduleId)
     {
@@ -1054,7 +1060,8 @@ namespace {
                 }
                 if (world != nullptr && actor->GetComponent<TransformComponent>() != nullptr) {
                     script::ScriptComponentHandle handle{worldId, actor->GetUuid(), "TransformComponent"};
-                    PyObject                     *pyTrans = CreateComponentProxyObject(std::move(handle));
+                    PyObject                     *typeObj = engine != nullptr ? engine->GetOrCreateComponentProxyType() : nullptr;
+                    PyObject                     *pyTrans = CreateComponentProxyObject(typeObj, std::move(handle));
                     if (pyTrans != nullptr) {
                         PyObject_SetAttrString(instance, "transform", pyTrans);
                         Py_DECREF(pyTrans);
