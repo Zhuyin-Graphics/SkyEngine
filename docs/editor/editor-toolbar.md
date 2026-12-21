@@ -5,8 +5,7 @@ updated: "2026-10-16"
 ---
 
 This document retains the original 2026-10-07 proposal as history. The current implementation is
-described under **Status**; current rules and reviewed follow-ups live in `ui-standards.md` and
-`ui-layout-and-chrome-plan.md`.
+described under **Status**; current rules and follow-ups live in `ui-standards.md`.
 
 ## Original goal (2026-10-07)
 
@@ -127,6 +126,6 @@ Everything from the theme per `ui-sizing-and-scaling.md`: `metrics.toolbarHeight
 
 ## Follow-ups
 
-- See the task status in `ui-layout-and-chrome-plan.md`, especially floating-surface icon/GPU
-  acceptance (UI-02/UI-08) and remaining scope/registration ownership (T10-B).
+- See `ui-standards.md` for remaining floating-surface GPU/visual acceptance and per-owner
+  scope/registration cleanup (`T10-B`).
 - Tool modes / Play as a combined control, user-customizable / hideable toolbar.

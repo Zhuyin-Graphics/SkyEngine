@@ -238,7 +238,7 @@ the executable under `Contents/MacOS`. Apple DEFAULT selects Metal; explicit bac
 
 ### Packaging ships cooked products
 
-A shipped project packages the target platform's **cooked product bundles** (`product.index` plus `<uuid>.bin`
+A shipped project packages the target platform's **cooked product bundles** (`product.idx` plus `<uuid>.bin`
 payloads; see [Asset Pipeline](asset-pipeline.md)) together with the game module and engine bundles. The raw
 `assets/` sources are **not** shipped. The runtime loads product bundles only (engine `common`/`tex_*` plus the
 project's cooked bundle) and requires no source catalog.
@@ -249,15 +249,14 @@ and relies on on-demand cook in the editor. It is a convenience, not the shippin
 ### Asset cook paths
 
 Assets are authored under `assets/` and shipped as **cooked product bundles** (see [Asset Pipeline](asset-pipeline.md)).
-Cook is performed by `AssetBuilderManager` (builders registered by modules such as `Aurora.Cook`); three entry points exist:
+Cook is performed by `AssetBuilderManager` (builders registered by modules such as `Aurora.Cook`); two entry points exist:
 
-- **Editor on-demand**: the editor cooks a asset when it is first loaded (source catalog resolves missing products).
-- **Out-of-process worker**: `tools/asset_tool` (target `AssetTool`) is a headless worker that mounts the project +
-  engine filesystems, loads the builder modules, and serves cook requests over the length-prefixed frame protocol
-  (`asset-cook-ipc`) when the host selects the out-of-process runner.
-- **Headless batch (`--cook-all`)**: the same tool with `--project <dir> --engine <bundle> --cook-all --platform <p>`
-  cooks every source into `<project>/products/` and exits (used by `python/package_project.py` before packaging, and
-  the `--migrate` one-shot uses the same bootstrap).
+- **Editor in-process cook**: `AssetCookService` dispatches on-demand and manual cook requests onto `AssetExecutor`'s
+  dedicated `cookPool` off the UI thread (the legacy out-of-process IPC cook worker has been retired).
+- **Headless batch CLI (`AssetTool`)**: `tools/asset_tool` with `--project <dir> --engine <bundle> --cook-all --target <t>`
+  (or `--platform <p>`) cooks sources in topological waves into `<project>/products/` with incremental SHA-256 `CookCache`
+  and orphan reclamation (used by `python/package_project.py` before packaging; `--cook-ids`, `--audit-products`,
+  `--export-scene`, and `--migrate` share the same bootstrap).
 
 ### Product bundles in a package
 
@@ -312,6 +311,6 @@ acceptance project also uses it and is excluded from version control under `exam
 package commands. `python3 python/tests/run_asset_tool_package_tests.py` exercises valid/rejected image cooks
 against the built AssetTool. Set `SKY_3RD_PATH` for each platform and use a compatible JDK for Android.
 
-See the [resolved-issue ledger](../../openspec/changes/archive/2026-10-16-complete-native-platform-services/validation.md#修复与补齐问题总表)
-and [actual package acceptance](../../openspec/changes/archive/2026-10-16-complete-native-platform-services/package-validation.md)
-for executed checks, exact versions, artifact hashes and the untested device/signing/GPU cases.
+See the [platform specification](../../openspec/specs/platform/spec.md) and
+[build specification](../../openspec/specs/build/spec.md) for current packaging requirements,
+supported platform baselines, and remaining device/signing/GPU acceptance gates.

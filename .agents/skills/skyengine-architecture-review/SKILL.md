@@ -18,13 +18,15 @@ Keep SkyEngine aligned with its existing modular architecture instead of allowin
 
 Treat the current repository structure as the architectural baseline:
 
-- `engine/core` — math, memory, file system, logging, async utilities
+- `engine/core` — math, curves, memory, file system, logging, async utilities
 - `engine/framework` — windowing, input, assets, world/application services
-- `engine/aurora` — Aurora RHI and backends, Slang shader compiler, RDG, scene/ECS
-- `engine/animation`, `engine/physics`, `engine/navigation` — domain-specific engine subsystems
-- `engine/sandbox` — non-Qt (Aurora) editor: `EditorCore`, `EditorRender`, `SandboxModule`, `SandboxEditor`; launched through `Launcher`
+- `engine/aurora` — foundation renderer: Aurora RHI and backends, Slang shader compiler, FrameGraph, adaptor, cook, editor
+- `engine/content` — foundation content layer: native layered `.world` scenes (`SceneStage`/prefabs), curve assets, builder, editor
+- `engine/animation`, `engine/audio`, `engine/particle`, `engine/weather`, `engine/ui`, `engine/network`, `engine/script` — engine-owned domain subsystems and foundations (with strict internal core/assets/adaptor/builder/editor target separation)
+- `engine/physics`, `engine/navigation`, `engine/terrain`, `engine/vegetation`, `engine/mcp` — consumer-owned feature interfaces & shared types (concrete backends live in `plugins/`)
+- `engine/sandbox` — standalone non-Qt (Aurora) editor: `EditorCore`, `EditorUi`, `EditorWidgets`, `EditorShell`, `EditorRender`, `SandboxModule`, `SandboxEditor` (independent executable, not launched through `Launcher`)
 - project `native/` — runtime entry point (engine ships launcher templates in `engine/templates/launcher/`)
-- `plugins` — optional modules selected by CMake/plugin configuration
+- `plugins` — optional modules selected by `plugins/plugins.json` (`jolt`, `recast`, `softbody`, `terrain`, `vegetation`, `pvs`, `audio`, `console`, `network`, `python`, `usd` export-only, `mcp`)
 
 ## Working rules
 
@@ -95,17 +97,16 @@ Flag changes that push render state into components, gameplay objects, or framew
 
 ---
 
-## Rule 4 — Respect lifecycle ownership and feature-processor boundaries
+## Rule 4 — Respect lifecycle ownership and render feature boundaries
 
-The terrain redesign describes a legacy RenderScene pattern:
+Current Aurora production integration uses `RenderSceneBridge` / owned `FramePacket`, registered `IFrameGraphFeature`, and `FrameComposer` (replacing the retired legacy `RenderScene` / `RenderGraph` / `PipelinePass` pattern):
 
-- a feature processor is registered with `RenderScene`
-- the feature processor owns render-side state
-- it participates in the engine's Tick/Render lifecycle
-- renderer implementations sit behind an interface and can switch based on capability/configuration
+- render-side state lives in registered render features or scene bridges owned by the rendering subsystem, never directly on gameplay components
+- gameplay/world extraction produces immutable, value-only `FramePacket` snapshots (no live World/component/session pointers)
+- GPU resources and submitted frames follow explicit `DeviceFrameContext` lease and retirement boundaries
+- renderer implementations sit behind interfaces and degrade/switch explicitly based on capability/configuration
 
-Current Aurora production integration uses RenderSceneBridge/owned FramePacket, registered IFrameGraphFeature,
-and FrameComposer. Review each consumer against its actual lifecycle; do not require new features to use the legacy API.
+Do not reintroduce the retired `RenderScene` / `RenderGraph` API for new features. Review each consumer against its actual production lifecycle.
 
 Flag changes that:
 
@@ -139,11 +140,21 @@ Repository baseline:
 
 - `AssetBuilder` base and `AssetBuilderManager` singleton live in `engine/framework`
   (`engine/framework/include/framework/asset/AssetBuilder.h`, `AssetBuilderManager.h`).
-- Persist the builder **implementation in the owning plugin**, never in `engine/*` (engine holds interfaces/data only):
-  - render: `engine/aurora/cook/module/AuroraCookModule.cpp` → target `AuroraCook`
-  - audio: `plugins/audio/builder/module/AudioBuilderModule.cpp` → target `SkyAudio.Builder` (moved out of `engine/audio`)
+- Keep builder implementations isolated in their owning subsystem or plugin (per root `AGENTS.md`):
+  - **Engine-owned foundations & subsystems** own dedicated builder/cook subdirectories and targets (without depending on runtime World sessions or editor):
+    - Aurora: `engine/aurora/cook/module/AuroraCookModule.cpp` → target `Aurora.Cook` (backed by `AuroraCook.Static`)
+    - Content: `engine/content/builder/` → target `Content.Builder.Module` (backed by `Content.Builder.Static`)
+    - Animation: `engine/animation/builder/` → target `Animation.Builder` (backed by `Animation.Builder.Static`)
+    - Particle: `engine/particle/builder/` → target `Particle.Builder` (backed by `Particle.Builder.Static`)
+    - Weather: `engine/weather/builder/` → target `Weather.Builder` (backed by `Weather.Builder.Static`)
+  - **Business feature plugins** keep builder implementations inside their owning plugin, never in `engine/*`:
+    - Audio: `plugins/audio/builder/module/AudioBuilderModule.cpp` → target `SkyAudio.Builder`
+    - Physics: `plugins/jolt/builder/` → target `JoltPhysics.Builder`
+    - Navigation: `plugins/recast/builder/` → target `SkyNavigation.Builder`
+    - Terrain: `plugins/terrain/builder/` → target `SkyTerrain.Builder`
+    - SoftBody: `plugins/softbody/builder/` → target `SoftBody.Builder`
 - A builder module registers only builders of its own subsystem (or a subsystem it legitimately owns), and is
-  loaded by the asset-build tooling/editor, not by the game runtime.
+  loaded by the asset-build tooling/editor (`configs/modules_asset_tool.json`, `configs/modules_editor.json`), not by the game runtime (`configs/modules_game.json`).
 
 Flag changes that:
 

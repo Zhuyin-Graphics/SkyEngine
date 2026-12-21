@@ -32,8 +32,9 @@ The native service work does not establish GPU, signing, or packaged-game parity
 Hosts use `aurora::API::DEFAULT` unless an explicit backend is selected. DEFAULT maps to Metal on
 Apple platforms and Vulkan elsewhere. Explicit backend/project preferences still override this default.
 
-The consolidated [resolved-issue ledger](../../openspec/changes/archive/2026-10-16-complete-native-platform-services/validation.md#修复与补齐问题总表)
-records root causes, fixes, evidence and remaining work across the native-service, UIScene and package phases.
+The consolidated platform requirements and acceptance boundaries live in the
+[platform specification](../../openspec/specs/platform/spec.md) (consolidated from the earlier
+`complete-native-platform-services` validation ledger).
 Historical test counts and compile-only checks are kept separate from final package/runtime results.
 
 ## HarmonyOS integration in progress
@@ -121,7 +122,7 @@ Password contents and other input text are excluded from logs.
 
 The shared state passes 17 desktop behavior tests. Python ownership/runner checks verify tooling
 contracts; native execution is recorded separately in the
-[Apple verification record](../../openspec/changes/fix-apple-platform-parity/verification.md).
+[Apple verification record](../../openspec/changes/archive/2026-12-19-fix-apple-platform-parity/verification.md).
 UIKit retains its terminal decision until dismissal releases the presenter; explicit Hide/window
 teardown drains the same decision synchronously. Stale native callbacks cannot terminate a newer request.
 
@@ -249,11 +250,12 @@ The macOS app passed relocated startup/shutdown with default and explicit Metal.
 alignment, assets and ELF dependencies were inspected; no Android device/emulator was available. The iOS
 device-SDK app/framework layout, scene configuration and unsigned archive were inspected; that run had
 no signing identity/profile. It does not establish real-device lifecycle or signed distribution acceptance.
-See the [package validation record](../../openspec/changes/archive/2026-10-16-complete-native-platform-services/package-validation.md)
-for exact SDK/minimum OS versions, commands, artifacts and remaining limits.
+See the [platform specification](../../openspec/specs/platform/spec.md) and
+[build specification](../../openspec/specs/build/spec.md) for current SDK/minimum OS requirements
+and remaining limits.
 
 The November 2026 Apple follow-up uses the available Mac and paired iPad mini 6. Its
-[verification record](../../openspec/changes/fix-apple-platform-parity/verification.md) separates native
+[verification record](../../openspec/changes/archive/2026-12-19-fix-apple-platform-parity/verification.md) separates native
 platform tests, development signing/archive/export, persistent manual input and the outstanding GPU,
 physical keyboard/IME and release-distribution matrix.
 
@@ -319,12 +321,12 @@ see the [official migration guide](https://developer.apple.com/documentation/uik
 The source migration uses APIs available since iOS 13. This workspace currently has an iOS 18.5 SDK and
 iOS 18.6 simulator runtime; those runs do not establish an iOS 27 SDK build or runtime result.
 
-Exact executed results and compile-only limits are recorded in
-[native platform validation](../../openspec/changes/archive/2026-10-16-complete-native-platform-services/validation.md).
+Current platform contracts and compile-only limits are consolidated in the
+[platform specification](../../openspec/specs/platform/spec.md).
 
 ## References
 
 - RHI backend rules and defaults: `engine/aurora/AGENTS.md`.
 - Determinism constraints (fixed-width ints, endianness, FP): [Cross-Platform Determinism](../features/cross-platform-determinism.md).
 - Asset cook pipeline and bundles: [Asset Pipeline](../features/asset-pipeline.md).
-- Editor shell and panels: [Editor Framework Status](../editor/editor-framework-status.md).
+- Editor shell and panels: [Editor Framework Design](../editor/editor-framework-design.md) and [Editor UI Standards](../editor/ui-standards.md).

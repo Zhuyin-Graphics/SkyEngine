@@ -94,7 +94,7 @@ docs/
 4. **Scope**: One document should cover one topic, module, plugin, or feature.
 5. **Depth**: Explain design intent, major types, data flow, configuration, and extension points without turning the doc into a line-by-line code dump.
 6. **Diagrams**: Use Mermaid fenced blocks for architecture, flow, and dependency diagrams when they help comprehension.
-7. **Cross references**: Use relative links such as `[Render Module](../modules/render.md)`.
+7. **Cross references**: Use relative links such as `[Network Module](../modules/network.md)`.
 8. **Code snippets**: Use short fenced code blocks with language tags; prefer examples over large source dumps.
 9. **Frontmatter**: Start each document with YAML frontmatter:
    ```yaml

@@ -471,7 +471,7 @@ db->GetAbsoluteSourcePath(id, abs);
 
 ---
 
-## Rule 8 - Reuse existing implementations before adding new code
+## Rule 10 — Reuse existing implementations before adding new code
 
 ### Requirement
 
@@ -499,7 +499,7 @@ that re-implemented `AssetTool`'s project bootstrap and ignored its IPC path.)
 When adding a tool/target/file, if something similar already exists, flag it and reuse it. Re-implementing bootstrap,
 registration, or serialization that another component already performs is a red flag.
 
-## Rule 10 - Enum bounds and asset validation boundaries
+## Rule 11 — Enum bounds and asset validation boundaries
 
 ### Requirement
 

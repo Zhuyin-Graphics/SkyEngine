@@ -3,8 +3,8 @@
 The Preferences dialog renders and edits editor settings through the **generic reflected form**
 (`ReflectedFormView`), not per-type controls. Settings are reflected structs with UI metadata — the
 same model Unreal (`UDeveloperSettings`), Godot (`EditorSettings` + `PROPERTY_HINT_*`) and Blender
-(RNA) use. See the archived change
-`openspec/changes/archive/2026-10-11-editor-preferences-reflected/`.
+(RNA) use. The consolidated contract lives in the [editor specification](../../openspec/specs/editor/spec.md)
+(originating from `editor-preferences-reflected`).
 
 ## Model
 
@@ -144,8 +144,7 @@ remain necessary while synchronization can invoke observers.
 ## Portable persistence and application protocol
 
 T11-C (`persist-preference-pages-portably`) adds an opt-in, UI-free `PreferencesPersistence` service
-in EditorCore. Portable implementation and normal/ASan verification are complete, with results in
-`ui-layout-and-chrome-plan.md` §17. It uses a shared injected `IPreferenceStorage` rather than a
+in EditorCore. It uses a shared injected `IPreferenceStorage` rather than a
 native path. `Read` distinguishes absent storage (`NotFound`) from read failure. Failed
 `Write` must preserve the adapter's previous bytes; an adapter that can partially replace data on
 failure does not satisfy this protocol. The owner serializes calls on a store.
@@ -210,11 +209,9 @@ the original current history.
 generic service over `FilePreferenceStorage` and per-user `editor-preferences.json`, with built-ins
 and contributors registered before the controlled editor Load and shared persistence injected into
 Shell/Dialog. The old three-page archive Save callback is removed from that path. Hub startup also
-loads available preferences. T11 implementation and portable/file integration are complete in
-`ui-layout-and-chrome-plan.md` §18: at that checkpoint normal/ASan each passed 533 tests, including
-42 new closeout cases, and the module settings-source syntax check passed. The later foundation
-placement/exception/reentry review has separate evidence in §19. Actual native link/run/display
-execution is still a separate gate.
+loads available preferences. Portable and real-file integration tests cover built-in ownership,
+checked load/save, plugin preservation, scale/cross-window input, and container composition. Actual
+native link/run/display execution remains a separate gate.
 
 FilePreferenceStorage writes and closes an exclusive temporary file beside the destination before
 replacement, preserving previous bytes and cleaning its temporary file on failure. This supplies

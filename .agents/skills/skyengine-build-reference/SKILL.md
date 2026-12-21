@@ -13,7 +13,7 @@ Use this skill when the task involves building SkyEngine, proposing build comman
 ## Working rules
 
 - Always keep the documented order: third-party bootstrap first, then CMake configure/generate, then engine build, then optional tests or app packaging.
-- Treat `python/third_party.py` as the required entrypoint for third-party setup, generated `3RD_PATH`, and `build_3rd/thirdparty_cache.cmake` refresh.
+- Treat `python/third_party.py` as the required entrypoint for third-party setup, generated `3RD_PATH`, and `<out>/thirdparty_cache_<platform>.cmake` refresh.
 - Preserve placeholders like `<engine_root>`, `<build_dir>`, and `<thirdparty_output_dir>` unless the user provides concrete paths.
 - Use only platform names that exist in the repository tooling: `Win32`, `MacOS-x86`, `MacOS-arm`, `IOS`, `Android`, `HarmonyOS`, `Linux`.
 - Call out platform assumptions explicitly when adapting commands.
@@ -42,7 +42,7 @@ python3 python/third_party.py \
   -j <jobs>
 ```
 
-`-o/--output` is **required**: there is no implicit `<engine_root>/build_3rd` default. If `-e/--engine` is omitted, the script defaults to the current repository root. If `-i/--intermediate` is omitted, it defaults to `<output>/intermediate`. The tool writes the per-platform tree into `<output>/<platform>` and regenerates `<output>/thirdparty_cache.cmake` after each successful build. It no longer zips the output or writes an `archives` section into `cmake/thirdparty.json`.
+`-o/--output` is **required**: there is no implicit `<engine_root>/build_3rd` default. If `-e/--engine` is omitted, the script defaults to the current repository root. If `-i/--intermediate` is omitted, it defaults to `<output>/intermediate`. The tool writes the per-platform tree into `<output>/<platform>` and regenerates `<output>/thirdparty_cache_<platform>.cmake` after each successful build. It no longer zips the output or writes an `archives` section into `cmake/thirdparty.json`.
 
 Common options:
 
@@ -83,13 +83,13 @@ Common configure shape:
 ```bash
 cmake -S <engine_root> -B <build_dir> \
   -G <generator> \
-  -D3RD_PATH=<thirdparty_output_dir> \
+  -D3RD_PATH=<out>/<platform> \
   -DSKY_BUILD_TEST=OFF
 ```
 
-If `build_3rd/thirdparty_cache.cmake` exists and `3RD_PATH` is still empty, the repository CMake now auto-includes that generated cache file before third-party discovery.
+If legacy `build_3rd/thirdparty_cache_<platform>.cmake` (or `build_3rd/thirdparty_cache.cmake`) exists and `3RD_PATH` is still empty, `cmake/options.cmake` auto-includes that cache file before third-party discovery. With an external `-o <out>`, always pass `-D3RD_PATH=<out>/<platform>` explicitly.
 
-The generated cache maps `3RD_PATH` to the active platform subdirectory, so each platform keeps its own full third-party output tree under `build_3rd/<platform>`.
+The generated per-platform tree lives under `<out>/<platform>`, so each platform keeps its own independent third-party output directory.
 
 Frequently useful switches:
 
@@ -128,15 +128,26 @@ Working rules:
 - Do not document plugin enablement as runtime-only; this JSON controls configure/build inclusion
 - Distinguish compile selection from runtime loading: compile selection comes from `plugins/plugins.json`, while runtime module lists come from `configs/modules_game.json` and `configs/modules_editor.json`
 
-Current plugin defaults from `plugins/plugins.json`:
+Current plugin defaults from `plugins/plugins.json` (12 plugins):
 
-- `SKY_BUILD_PYTHON=OFF`
 - `SKY_BUILD_JOLT=ON`
 - `SKY_BUILD_RECAST=ON`
-- `SKY_BUILD_VEGETATION=ON`
 - `SKY_BUILD_TERRAIN=ON`
-- `SKY_BUILD_COMPRESSION=ON`
+- `SKY_BUILD_VEGETATION=ON`
 - `SKY_BUILD_PVS=ON`
+- `SKY_BUILD_AUDIO=ON`
+- `SKY_BUILD_CONSOLE=ON`
+- `SKY_BUILD_NETWORK_PLUGIN=ON`
+- `SKY_BUILD_SOFTBODY=ON`
+- `SKY_BUILD_PYTHON=OFF`
+- `SKY_BUILD_USD=OFF` (`requires_editor: true`, export-only)
+- `SKY_BUILD_MCP=OFF` (requires `SKY_DEVELOP=ON`)
+
+Engine-level feature switches (defined in `cmake/options.cmake`, **not** `plugins/plugins.json`):
+
+- `SKY_BUILD_COMPRESSION=ON` (Framework built-in LZ4 compression)
+- `SKY_BUILD_FREETYPE=ON` (`engine/ui/freetype` UI font provider)
+- `SKY_BUILD_ANIMATION=ON`, `SKY_BUILD_PARTICLE=ON`, `SKY_BUILD_WEATHER=ON`, `SKY_BUILD_NETWORK=ON`, `SKY_BUILD_NETWORK_STREAM=OFF`, `SKY_ANIMATION_ACL=ON`
 
 Useful configure examples:
 
@@ -144,20 +155,20 @@ Useful configure examples:
 # Keep repository defaults from plugins/plugins.json
 cmake -S <engine_root> -B <build_dir> \
   -G <generator> \
-  -D3RD_PATH=<thirdparty_output_dir>
+  -D3RD_PATH=<out>/<platform>
 
 # Enable sandbox editor and Python support
 cmake -S <engine_root> -B <build_dir> \
   -G <generator> \
-  -D3RD_PATH=<thirdparty_output_dir> \
+  -D3RD_PATH=<out>/<platform> \
   -DSKY_BUILD_SANDBOX=ON \
   -DSKY_BUILD_AUDIO=ON \
   -DSKY_BUILD_PYTHON=ON
 
-# Disable optional runtime plugins for a leaner build
+# Disable optional runtime plugins and built-in LZ4 compression for a leaner build
 cmake -S <engine_root> -B <build_dir> \
   -G <generator> \
-  -D3RD_PATH=<thirdparty_output_dir> \
+  -D3RD_PATH=<out>/<platform> \
   -DSKY_BUILD_JOLT=OFF \
   -DSKY_BUILD_RECAST=OFF \
   -DSKY_BUILD_COMPRESSION=OFF
@@ -224,7 +235,7 @@ python3 python/third_party.py -p Win32 -o <out> -j 8
 Expected third-party results:
 
 - `<out>/Win32/` exists and becomes the effective Win32 `3RD_PATH`
-- `<out>/thirdparty_cache.cmake` exists and caches the generated `3RD_PATH`
+- `<out>/thirdparty_cache_Win32.cmake` exists and caches the generated `3RD_PATH`
 
 Sandbox editor configure using that output:
 
@@ -238,8 +249,8 @@ cmake -S <engine_root> -B <build_dir> \
 
 Notes:
 
-- `cmake/options.cmake` auto-loads `build_3rd/thirdparty_cache.cmake` only when `3RD_PATH` is empty and that specific path exists; with an explicit `-o`, pass `-D3RD_PATH=<out>/<platform>` at configure time.
-- `cmake/thirdparty.cmake` also resolves Win32-only `dxcompiler` whenever `WIN32` is active.
+- `cmake/options.cmake` auto-loads legacy `build_3rd/thirdparty_cache_<platform>.cmake` (or `thirdparty_cache.cmake`) only when `3RD_PATH` is empty and that in-repo path exists; with an explicit `-o`, pass `-D3RD_PATH=<out>/<platform>` at configure time.
+- On `WIN32`, `cmake/thirdparty.cmake` resolves `d3d12ma`, while `engine/aurora/shader/CMakeLists.txt` resolves `3rdParty::dxcompiler` (`dxcompiler.dll` / `dxil.dll`) for Slang's runtime DXIL backend.
 
 ### macOS (Intel)
 
@@ -252,7 +263,7 @@ python3 python/third_party.py -i <int> -o <out> -e <engine_root> -p MacOS-x86 -j
 
 cmake -S <engine_root> -B <build_dir> \
   -G "Xcode" \
-  -D3RD_PATH=<out> \
+  -D3RD_PATH=<out>/MacOS-x86 \
   -DSKY_BUILD_TEST=OFF
 
 cmake --build <build_dir> --config Release --parallel 8
@@ -274,7 +285,7 @@ python3 python/third_party.py -i <int> -o <out> -e <engine_root> -p MacOS-arm -j
 
 cmake -S <engine_root> -B <build_dir> \
   -G "Xcode" \
-  -D3RD_PATH=<out> \
+  -D3RD_PATH=<out>/MacOS-arm \
   -DSKY_BUILD_TEST=OFF
 
 cmake --build <build_dir> --config Release --parallel 8
@@ -298,7 +309,7 @@ python3 python/third_party.py -i <int> -o <out> -e <engine_root> -p IOS -j 8
 
 cmake -S <engine_root> -B <build_dir> \
   -G "Xcode" \
-  -D3RD_PATH=<out> \
+  -D3RD_PATH=<out>/IOS \
   -DSKY_BUILD_TEST=OFF
 
 cmake --build <build_dir> --config Release --parallel 8
@@ -331,7 +342,7 @@ python3 python/third_party.py -i <int> -o <out> -e <engine_root> -p Android -j 8
 
 cmake -S <engine_root> -B <build_dir> \
   -G Ninja \
-  -D3RD_PATH=<out> \
+  -D3RD_PATH=<out>/Android \
   -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-31
@@ -365,7 +376,7 @@ python3 python/third_party.py -i <int> -o <out> -e <engine_root> -p Linux -j 8
 
 cmake -S <engine_root> -B <build_dir> \
   -G Ninja \
-  -D3RD_PATH=<out> \
+  -D3RD_PATH=<out>/Linux \
   -DSKY_BUILD_TEST=OFF
 
 cmake --build <build_dir> --config Release --parallel 8
@@ -373,7 +384,7 @@ cmake --build <build_dir> --config Release --parallel 8
 
 Notes:
 
-- Linux is supported by the third-party script even though the top-level README platform table is older and omits it.
+- Linux desktop builds are covered in CI (`build-linux.yml`, Ubuntu 24.04 + GCC + Ninja).
 - If Ninja is unavailable, `Unix Makefiles` is a repository-supported alternative from the Python preset generator map.
 
 ## Optional build targets

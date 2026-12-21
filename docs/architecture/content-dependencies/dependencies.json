@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "date": "2026-11-28",
+  "date": "2026-12-21",
   "columns": [
     {
       "title": "ENGINE / 基础、内容、渲染与编辑装配",
@@ -43,14 +43,20 @@
             },
             {
               "sources": [
-                "Network"
+                "Network",
+                "Network.World.Static / Network.World"
               ],
-              "role": "interface",
-              "note": "网络数据与后端消费接口",
+              "role": "runtime",
+              "owner": "Network.World",
+              "note": "多人网络子系统（engine/network/{core,adaptor}）；传输后端经 TransportRegistry 注入",
               "links": [
-                "Core"
+                "Core",
+                "Framework"
               ],
-              "loads": []
+              "loads": [
+                "Network.Transport.Udp（可选）",
+                "Network.Transport.Stream（可选）"
+              ]
             },
             {
               "sources": [
@@ -60,6 +66,17 @@
               "note": "软体跨模块数据与接口",
               "links": [
                 "Physics"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Mcp"
+              ],
+              "role": "interface",
+              "note": "MCP 工具/资源契约、Schema 生成与跨 DLL 注册表",
+              "links": [
+                "Framework"
               ],
               "loads": []
             }
@@ -557,7 +574,7 @@
         },
         {
           "name": "Weather · ENGINE",
-          "path": "engine/weather · 无独立 builder / editor target",
+          "path": "engine/weather · core / assets / builder / adaptor / render / editor",
           "rows": [
             {
               "sources": [
@@ -566,7 +583,7 @@
               ],
               "role": "assets",
               "owner": "Weather.Metadata",
-              "note": "天气数据、算法与资产",
+              "note": "天气数据、算法、.wpreset 预设与空间体积资产",
               "links": [
                 "Core",
                 "Framework"
@@ -575,14 +592,31 @@
             },
             {
               "sources": [
+                "Weather.Builder.Static",
+                "Weather.Builder"
+              ],
+              "role": "builder",
+              "note": "离线 .wpreset 预设构建（SKY_DEVELOP 门控）",
+              "links": [
+                "Weather.Interface",
+                "Weather.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "Weather.Metadata"
+              ]
+            },
+            {
+              "sources": [
                 "Weather.Adaptor.Static",
                 "Weather.World"
               ],
               "role": "runtime",
-              "note": "World 天气会话",
+              "note": "World 天气会话与 WeatherVolumeComponent",
               "links": [
                 "Weather.Interface",
                 "Weather",
+                "Weather.Assets.Static",
                 "Framework"
               ],
               "loads": [
@@ -611,20 +645,54 @@
             },
             {
               "sources": [
-                "Weather.Particle.Static",
-                "Weather.Particle"
+                "Weather.Editor.Static",
+                "Weather.Editor"
               ],
-              "role": "runtime",
-              "note": "提供方持有的粒子桥接",
+              "role": "editor",
+              "note": ".wpreset 预设编辑器与 weather.preview 实时预览面板",
               "links": [
                 "Weather.Interface",
-                "Particle",
+                "Weather.Assets.Static",
+                "EditorCore / EditorUi / EditorWidgets",
                 "Framework"
               ],
               "loads": [
                 "Weather.Metadata",
-                "Weather.World",
-                "Particle.World"
+                "Weather.World"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Script · ENGINE",
+          "path": "engine/script · 语言无关脚本抽象与 World 集成",
+          "rows": [
+            {
+              "sources": [
+                "Script"
+              ],
+              "role": "interface",
+              "note": "脚本后端契约、反射桥接与跨 DLL 注册表",
+              "links": [
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Script.World.Static",
+                "Script.Metadata",
+                "Script.World"
+              ],
+              "role": "runtime",
+              "owner": "Script.Metadata",
+              "note": "ScriptComponent 与 ScriptWorldSubSystem",
+              "links": [
+                "Script",
+                "Framework"
+              ],
+              "loads": [
+                "Script.Metadata"
               ]
             }
           ]
@@ -632,7 +700,7 @@
       ]
     },
     {
-      "title": "PLUGINS / 清单中的全部 10 个",
+      "title": "PLUGINS / 清单中的全部 12 个",
       "cards": [
         {
           "name": "01  jolt",
@@ -843,6 +911,19 @@
             },
             {
               "sources": [
+                "Terrain.Adaptor"
+              ],
+              "role": "runtime",
+              "note": "Aurora 地形渲染适配（skirted LOD 网格与增量 RenderCommands）",
+              "links": [
+                "Terrain",
+                "Aurora.Core.Static",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
                 "TerrainBuilder.Static",
                 "SkyTerrain.Builder"
               ],
@@ -886,6 +967,20 @@
               "note": "placement / World / 资产；当前不直接链接 Aurora",
               "links": [
                 "Vegetation",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Vegetation.Adaptor"
+              ],
+              "role": "runtime",
+              "note": "Aurora GPU 实例化植被渲染适配",
+              "links": [
+                "Vegetation.Static",
+                "Vegetation",
+                "Aurora.Core.Static",
                 "Framework"
               ],
               "loads": []
@@ -941,17 +1036,30 @@
           ]
         },
         {
-          "name": "07  network-enet",
-          "path": "plugins/network-enet · ENet 后端",
-          "plugin": "network-enet",
+          "name": "07  network",
+          "path": "plugins/network · 统一传输插件（udp ENet + 可选 stream Asio/mTLS/WS）",
+          "plugin": "network",
           "rows": [
             {
               "sources": [
-                "EnetNetwork.Static",
-                "EnetNetwork"
+                "Network.Transport.Udp.Static",
+                "Network.Transport.Udp"
               ],
               "role": "runtime",
-              "note": "网络 backend / module；无独立资产、builder、editor",
+              "note": "ENet UDP 传输后端；向 TransportRegistry 注册工厂",
+              "links": [
+                "Network",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "Network.Transport.Stream.Static",
+                "Network.Transport.Stream"
+              ],
+              "role": "runtime",
+              "note": "可选 Asio TCP/mTLS + RFC 6455 WebSocket 传输（SKY_BUILD_NETWORK_STREAM=ON）",
               "links": [
                 "Network",
                 "Framework"
@@ -1012,6 +1120,104 @@
                 "Framework"
               ],
               "loads": []
+            }
+          ]
+        },
+        {
+          "name": "11  mcp",
+          "path": "plugins/mcp · 清单默认关闭；需 SKY_DEVELOP=ON",
+          "plugin": "mcp",
+          "rows": [
+            {
+              "sources": [
+                "McpIpc.Static",
+                "McpServer.Static",
+                "McpModule"
+              ],
+              "role": "runtime",
+              "note": "本地 Named Pipe / UDS IPC 宿主与核心 MCP 提供方",
+              "links": [
+                "Mcp",
+                "Script",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "McpEditor.Static",
+                "McpEditorModule"
+              ],
+              "role": "editor",
+              "note": "编辑器世界/资产/视口 MCP 提供方",
+              "links": [
+                "Mcp",
+                "Script",
+                "EditorCore",
+                "Framework"
+              ],
+              "loads": [
+                "McpModule"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "12  usd",
+          "path": "plugins/usd · 仅导出插件；默认关闭且需 Editor + Develop",
+          "plugin": "usd",
+          "rows": [
+            {
+              "sources": [
+                "SkyUsd.Core",
+                "SkyUsd.Metadata"
+              ],
+              "role": "assets",
+              "owner": "SkyUsd.Metadata",
+              "note": "轻量 OpenUSD 导出 Writer 与 SDK 插件发现",
+              "links": [
+                "Core",
+                "Framework"
+              ],
+              "loads": []
+            },
+            {
+              "sources": [
+                "SkyUsd.Exporter.Static",
+                "SkyUsd.Exporter"
+              ],
+              "role": "builder",
+              "note": "保层/扁平标准 USD 场景导出；注册至 SceneInterchangeRegistry",
+              "links": [
+                "SkyUsd.Core",
+                "Content.Assets.Static",
+                "Aurora.Assets.Static",
+                "Animation.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "SkyUsd.Metadata",
+                "Content.Metadata",
+                "Aurora.Metadata"
+              ]
+            },
+            {
+              "sources": [
+                "SkyUsd.Editor.Static",
+                "SkyUsd.Editor"
+              ],
+              "role": "editor",
+              "note": "仅注册 File -> Export 菜单动作",
+              "links": [
+                "SkyUsd.Core",
+                "EditorCore",
+                "Content.Assets.Static",
+                "Framework"
+              ],
+              "loads": [
+                "SkyUsd.Metadata",
+                "SkyUsd.Exporter"
+              ]
             }
           ]
         }

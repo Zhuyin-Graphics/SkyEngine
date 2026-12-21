@@ -32,6 +32,11 @@
 
 - **Content 是 foundation 内容层**：World/Curve 等基础对象的资产 schema、源文件/产品编解码与 handler 归 `engine/content/assets` 的 `Content.Assets.Static`，唯一 metadata owner 为 `Content.Metadata`；World 资产加载服务归 `adaptor` 的 `Content.World.Static` / `Content.World`；离线构建归现有 `Content.Builder.Static` / `Content.Builder.Module`，专属文档与编辑视图归 `Content.Editor.Static` / `Content.Editor`。Curve 纯数据/算法并入 Core；World/Actor/Component 与通用装配留 Framework。Framework 只通过自身定义的接口消费 Content 服务，不得 include/link Content；Sandbox 编辑基础层同样只消费编辑器侧接口。builder 不依赖 World 会话或 editor。Content 不收纳 Animation/Aurora 等已有领域归属的资产。
 
+- **Weather 是完整 engine 子系统**：`engine/weather/core` 的 `Weather.Interface` 与 `Weather` 只依赖 Core；资产与持久数据归 `assets` 的 `Weather.Assets.Static`，唯一 metadata owner 为 `Weather.Metadata`；离线 `.wpreset` 构建归 `builder` 的 `Weather.Builder.Static` / `Weather.Builder`（`SKY_DEVELOP` 门控，不依赖 World/Render/Editor）；World 会话与 Aurora 渲染对接归 `adaptor`（`Weather.World`）、`render`（`Weather.Render.Static`）与 `adaptor/render`（`Weather.Render`）；编辑器预设视图与预览面板归 `editor` 的 `Weather.Editor.Static` / `Weather.Editor`（不得被 core/adaptor/render/builder 反向依赖）。不创建 `plugins/weather`，不耦合 `engine/particle`（降水评估保持 `Weather.Interface` 纯函数契约）。`SKY_BUILD_WEATHER` 控制引擎集成，不控制纯 CPU 核心。
+- **Script 是语言无关的 engine 抽象子系统**：`engine/script` 的 `Script` 持有后端契约、`ScriptReflectionBridge` 与跨 DLL `ScriptBackendRegistry`；`Script.World.Static` / `Script.World` 提供 `ScriptComponent` 与 `ScriptWorldSubSystem`，唯一 metadata owner 为 `Script.Metadata`。具体脚本运行时实现（如 `plugins/python`）保留为业务 plugin。
+- **MCP 按接口/实现分离**：`engine/mcp` 的 `Mcp` 只依赖 `Framework`/`Core`，持有工具与资源契约、`McpSchemaBuilder` 及跨 DLL `McpRegistry`；`plugins/mcp` 实现本地 IPC 宿主（`McpIpc.Static` / `McpServer.Static` / `McpModule`）与编辑器提供方（`McpEditor.Static` / `McpEditorModule`），由 `SKY_BUILD_MCP`（默认 `OFF`）与 `SKY_DEVELOP` 共同门控；`tools/sky_mcp`（`SkyMcpBridge`）提供零 Python 依赖的原生 C++ `stdio` 桥接。Shipping 游戏构建不得包含 MCP。
+- **USD 是纯导出可选插件**：编辑态分层场景与离线构建归 `engine/content`（零 OpenUSD 依赖、全平台可用）；`plugins/usd`（`SKY_BUILD_USD` 默认 `OFF`，仅限桌面 Develop + Editor）只提供只写导出能力（`SkyUsd.Core`、`SkyUsd.Metadata`、`SkyUsd.Exporter`、`SkyUsd.Editor`），通过 `SceneInterchangeRegistry` 向 `AssetTool` / `SandboxEditor` 注册 `ISceneExporter` 与导出菜单，不承担编辑内核或资产 Cook 源角色。
+
 ## 异常与错误处理规范
 
 - **禁止主动抛异常**：不得新增 `throw`（包括重新抛出 `throw;`），不得以异常作为业务或基础设施的错误返回方式。
@@ -144,7 +149,7 @@ engine 内部的大模块与每个 plugin 内部，按职责拆成四类 target�
   - 数据对象用反射注册：`context->Register<T>("T").Member<&T::field>("field")...`；UI 元数据用 `.Property(...)`（`LABEL` / `ORDER` / `CATEGORY` / `RANGE_MIN/MAX/STEP` / `ASSET_TYPE` / `EDITOR_KIND` 等，见 `framework/asset/.../PropertyCommon.h` 的 `CommonPropertyKey`）。
   - 视图用 `ReflectedFormView::Bind(PropertyObject{obj, node})`（`node = GetTypeNode(*any)`）；编辑经 `CommandService`（可撤销），`SetOnEdited` 通知宿主标 dirty；`ReflectedInspectorPanel` 是 selection 驱动版。
   - 参照：世界子系统 config（`WorldConfigPanel`）、组件 inspector（`ReflectedInspectorPanel`）、`docs/editor/reflection-widget-framework.md`。
-- **禁止**新增逐字段 `switch` / 自绘控件的手搓 config 表单；`PreferencesDialog` 的手搓实现是历史遗留例外，不再照搬（后续统一迁移到反射面板）。
+- **禁止**新增逐字段 `switch` / 自绘控件的手搓 config 表单；`PreferencesDialog` 已迁移至 `ReflectedFormView` 与通用容器布局，不再存在手搓例外。
 - config 的**数据/注册在 core / plugin 侧（不含 `ui`）**，shell 侧只做 `Bind`；数据与视图分离。
 - 动态、schema 驱动、无法用固定反射结构表达的设置（如 asset cook 的 per-builder settings），必须在 change 的 `design.md` 说明理由，并保持同样的数据/视图分离与可撤销编辑；**不得**把逐类型控件硬编码进面板。
 
@@ -155,7 +160,7 @@ engine 内部的大模块与每个 plugin 内部，按职责拆成四类 target�
 - 图标：`engine/sandbox/resources/icons/<name>.svg`（单色白，光栅化成 `UITextureId`，按主题色 tint）；工具栏**icon-only + hover tooltip**。
 - 尺寸/颜色**只来自 `UiTheme`**（`UiMetrics`/`UiColors`），禁止硬编码像素；见 `docs/editor/ui-sizing-and-scaling.md`。
 - **对话框/viewer 也必须复用同一套 ToolBar/MenuBar + action**（如 asset 编辑器要有 File→Open/Close/Save 菜单 + 图标工具栏），风格与主窗口一致。
-- 完整规范：`docs/editor/ui-standards.md`（含待补齐项：IconRegistry、菜单 icon/shortcut/separator、data-driven accelerator、统一 ActionBarBuilder）。
+- 完整规范：`docs/editor/ui-standards.md`（涵盖 `EditorActionRegistry`、`ActionBarBuilder`、`IconRegistry`、Scoped Accelerator 与两阶段容器布局）。
 
 ## 构建与验证（Win32 / VS 2022）
 
@@ -164,7 +169,7 @@ engine 内部的大模块与每个 plugin 内部，按职责拆成四类 target�
 - `cmake/functions.cmake` 自动启用源码归属检查，配置结束时核验全部 target。测试只编译测试源码；共享测试 main / mock / DLL probe 可复用。只有验证不同编译契约的测试才可用 `sky_source_compile_variant` 声明精确 owner、源码、差异宏和原因；不得增加全局关闭开关或目录白名单来绕过检查。
 - 修改构建组织时运行 `CMakeSourceOwnership`（或 `python python/tests/test_cmake_source_ownership.py`）以及受影响的真实库、模块和测试。不得仅以测试程序链接成功作为模块边界正确的依据。
 
-- 使用现有 `cmake-build-debug`（保留现有 cache 的 `3RD_PATH` 和 generator；2026-10-26 本工作区为 `D:/Code/Engine/sky_3rd/Win32`、`Visual Studio 17 2022`）。
+- 使用现有 `cmake-build-debug`（保留现有 cache 的 `3RD_PATH` 和 generator；首次配置显式传入 `-D3RD_PATH=<3RD_PATH>` 与目标平台 generator，例如 Windows 下 `Visual Studio 17 2022`）。
 - 顺序：关编辑器 → 配置 → 构建。
 
 ```bash
@@ -178,6 +183,6 @@ cmake --build cmake-build-debug --config Debug --parallel
   `cmake --build cmake-build-debug --config Debug --parallel --target Framework FrameworkTest EditorCoreTest EditorShellTest JoltPhysicsModule RecastNavigation SandboxModule SandboxEditor`
 - 测试（gtest）：
   `output/bin/Debug/FrameworkTest.exe` · `EditorCoreTest.exe` · `EditorShellTest.exe`
-- 三方库版本预检：`python python/third_party.py -p Win32 -o D:/Code/Engine/sky_3rd --check`
+- 三方库版本预检：`python python/third_party.py -p Win32 -o <thirdparty_root> --check`
 - 运行：`output/bin/Debug/SandboxEditor.exe`（`--project <path>.skyproj` 进编辑器；`--console` 出日志；`--frames N` 有界运行）。
 - 环境备注：编辑器（IDE/工具链）在写文件时会自动跑 clang-format，可能整文件重排或挪动块；新增/改动 C++ 文件后留意 include 与括号完整性。

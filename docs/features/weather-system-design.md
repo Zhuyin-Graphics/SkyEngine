@@ -2,23 +2,25 @@
 title: "Weather System Design"
 description: "Current Weather subsystem ownership, simulation, World integration, authoring and acceptance boundaries."
 module: "weather"
-updated: "2026-12-13"
+updated: "2026-12-21"
 ---
 
 ## Scope and current status
 
 Weather is an engine subsystem under `engine/weather`. Its simulation depends only on Core;
-World, rendering and Particle integration live in separate targets under the same subsystem.
+World, rendering, builder, and editor integration live in separate targets under the same subsystem.
 There is no Weather plugin. This arrangement permits headless weather simulation and static
 environment rendering without a simulation session, and keeps rendering refactors out of the
 weather state, command and checkpoint contracts.
 
-The implemented initial release provides global homogeneous weather, interruptible transitions,
-fixed stepping, owning snapshots, wind and precipitation rates, a day clock, reflected authoring,
-celestial light bindings, and rain/snow through Particle. The rendering path includes sky,
-atmosphere, height fog, volumetric fog and clouds. Its physical units, lighting resources,
-composition and performance constraints are specified in the
-[Aurora environment design](../aurora/environment-rendering-design.md).
+The implemented release provides global homogeneous weather, named override layers, spatial weather
+volumes, `.wpreset` preset assets with offline cook (`Weather.Builder`) and editor tooling
+(`Weather.Editor`), interruptible transitions, fixed stepping, owning snapshots, wind and
+precipitation rates, a day clock, reflected authoring, celestial light bindings, and
+consumer-independent precipitation evaluation (`PrecipitationSettings` / `EvaluatePrecipitation` /
+`EvaluatePrecipitationAt`). The rendering path includes sky, atmosphere, height fog, volumetric fog
+and clouds. Its physical units, lighting resources, composition and performance constraints are
+specified in the [Aurora environment design](../aurora/environment-rendering-design.md).
 
 Atmospheric multiple scattering and its incident-light input to fog/clouds are implemented.
 The combined Windows regression passes, with matched calibration captures unchanged by the
@@ -26,7 +28,7 @@ subsequent code cleanup. Post-cache Release pass profiles, the three-backend mot
 and a UE comparison with calibrated physical inputs are recorded, superseding the earlier 2–3 ms
 hard target. Cloud-crossing cost and visible cloud/indirect-light differences remain explicit limits;
 visual or performance parity with UE is not claimed. Measurements and revision-specific evidence
-are in the [verification record](../../openspec/changes/complete-weather-initial-release/verification.md).
+are in the [verification record](../../openspec/changes/archive/2026-12-19-complete-weather-initial-release/verification.md).
 
 ## Module ownership and dependencies
 
@@ -48,10 +50,13 @@ Each production source has one compilation owner; tests and module entry points 
 
 The adaptor is under `engine/weather/adaptor` because it belongs to the Weather subsystem and
 connects its contracts to other systems. It does not become a dependency of the CPU core.
-Aurora and Particle define the renderer/particle capabilities they consume; Weather implements
-those integration contracts. Neither consumes `WeatherSession` or links a Weather implementation
-to discover weather. Future gameplay consumers should follow the same consumer-owned interface
-rule rather than introducing a global all-subsystem interface module.
+Weather does not link or couple to `engine/particle` (the former `engine/weather/adaptor/particle`
+bridge was removed when Particle was redesigned as an independent subsystem). Aurora defines the
+renderer capabilities it consumes; Weather implements those integration contracts without Aurora
+consuming `WeatherSession` or linking a Weather implementation. Future gameplay or VFX consumers
+(including Particle effects driven by precipitation) should consume immutable `WeatherSnapshot` /
+`PrecipitationFrame` values through `Weather.Interface` rather than introducing coupled
+cross-subsystem bridge modules or a global all-subsystem interface module.
 
 The data flow is:
 
@@ -61,7 +66,7 @@ WeatherConfig + commands -> WeatherSession -> immutable WeatherSnapshot
 authored EnvironmentSettings ------------------+-> pure EnvironmentFrame
                                                |       |
                                                |       +-> render adaptor -> frozen Aurora packet
-authored PrecipitationSettings -----------------+-> Particle input adaptor
+authored PrecipitationSettings ----------------+-> pure PrecipitationFrame (consumer-owned wiring)
 ```
 
 Renderer replacement can change the render targets and their adaptor without changing simulation
@@ -169,11 +174,11 @@ Weather render adaptor requires its directional light while the celestial bindin
 Removing the binding first permits light removal. Whole-actor teardown releases all bindings through
 the normal lifecycle. Framework owns the generic rejection mechanism and consumes no Weather types.
 
-Weather metadata owns shared value reflection; `Weather.Render` owns its environment/celestial
-component metadata and `Weather.Particle` owns its precipitation component metadata. The generic
-reflected World configuration and inspector provide validation, undo/redo and persistence. There
-is no per-setting hand-built Weather form. Editor chrome uses `EditorActionRegistry`; offline cook
-uses metadata without bootstrapping a renderer.
+Weather metadata (`Weather.Metadata`) owns shared value reflection (including `PrecipitationSettings`
+and `WeatherPresetAsset`); `Weather.Render` owns its environment/celestial component metadata. The
+generic reflected World configuration, inspector, `.wpreset` editor, and live `"weather.preview"`
+panel provide validation, undo/redo and persistence. There is no per-setting hand-built Weather form.
+Editor chrome uses `EditorActionRegistry`; offline cook uses metadata without bootstrapping a renderer.
 
 The Weather environment component's `SetSettings` validates the complete candidate before replacing its
 settings. A rejected direct or reflected edit returns failure and preserves the last valid value.
@@ -198,32 +203,30 @@ does not need it. Keep the Aurora environment component for exposure/IBL setting
 environment component for sky/media settings, and explicit celestial bindings on the directional
 light actors. They have separate responsibilities, not competing environment authorities.
 
-## Precipitation through Particle
+## Precipitation evaluation contract (decoupled from Particle)
 
-Rain and snow use existing Particle effect assets and simulation/rendering. Weather contributes
-rate scale, authored exposure, wind advection, pause and source identity through Particle-owned
-external input contracts. It does not duplicate emitter assets, storage or a particle renderer.
-The rate multiplier derives from the selected water-equivalent flux and `referenceRate`.
+`Weather.Interface` (`<weather/Precipitation.h>`) provides pure, consumer-independent precipitation
+evaluation (`PrecipitationLimits`, `PrecipitationSettings`, `PrecipitationFrame`,
+`ValidatePrecipitation`, `EvaluatePrecipitation(settings, snapshot)`, and
+`EvaluatePrecipitationAt(settings, snapshot, position)`). From a live `WeatherSnapshot` and authored
+`PrecipitationSettings` (`snow`, `referenceRate`, `exposure`, `windInfluence`, `followPause`),
+Weather computes:
 
-The Particle component enables external inputs. Inputs for a World batch are validated before
-advancement; source failure withdraws that frame and skips elapsed simulation instead of accumulating
-a recovery burst. Weather pause can freeze the effect; source-generation or clock-revision changes
-clear cosmetic state. Particle host delta is not multiplied by Weather time scale, and externally
-driven emitters do not run a warmup with invented weather input.
+- `rateScale` (derived from rain/snow water-equivalent flux divided by `referenceRate`, bounded by
+  `PrecipitationLimits::MAX_RATE_SCALE`)
+- `exposure` (authored scalar, not automatic shelter detection)
+- `advectionVelocity` (physical wind velocity scaled by `windInfluence`, independent of consumer limits)
+- `paused` and source `WeatherStamp` (`world`, `generation`, `revision`, `tick`, `clockRevision`)
 
-Camera-relative precipitation uses WORLD simulation space and independent storage per view,
-bounded by Particle's published 16-view capability with a shared World particle budget. Moving the camera moves future spawn
-positions; existing particles retain their world positions. Renderer/session identities prevent
-stale views from being reused. First discovery of a view can take one simulation tick.
-
-Wind is a velocity input, transformed appropriately for local-space emitters; singular transforms
-fail explicitly. Weather domain limits and Particle input capabilities have separate owners. Wind
-times influence can be valid Weather output but exceed Particle's published advection limit; the
-adaptor rejects the complete batch without clamping velocity or advancing simulation. Metadata and
-Weather validators reuse named domain limits rather than duplicating ranges.
-`exposure` is an authored scalar, not automatic shelter detection. Indoor masking,
-rain collision, splashes, accumulation, dedicated streaks and soft-particle depth fading remain
-outside the current implementation.
+Weather does **not** ship a coupled `Weather.Particle` adaptor module or link `engine/particle`
+(the earlier `engine/weather/adaptor/particle` bridge was removed). On the Particle side,
+`ParticleComponent` independently exposes `cameraRelative`, `cameraOffset`, `rateScale`, and
+`userParamOverrides` (`ParticleUserParamValue`). Gameplay/host code that drives rain or snow
+particles reads `WeatherSnapshot` via `IWeatherWorldProvider`, evaluates `PrecipitationFrame`,
+and applies the resulting parameters to its `ParticleComponent` instances (checking consumer-side
+limits and handling pause/clock-revision resets without cross-subsystem compile coupling).
+Indoor masking, rain collision, splashes, accumulation, dedicated streaks and soft-particle depth
+fading remain outside the current implementation.
 
 ## Current follow-up backlog
 
@@ -238,5 +241,5 @@ outside the current implementation.
 Render-specific limits and the optimization sequence are maintained only in the
 [Aurora design](../aurora/environment-rendering-design.md#performance-and-acceptance).
 Detailed completed checks, captures and measurements remain in the immutable iteration evidence
-in [verification.md](../../openspec/changes/complete-weather-initial-release/verification.md);
-the [change tasks](../../openspec/changes/complete-weather-initial-release/tasks.md) track delivery.
+in [verification.md](../../openspec/changes/archive/2026-12-19-complete-weather-initial-release/verification.md);
+the [change tasks](../../openspec/changes/archive/2026-12-19-complete-weather-initial-release/tasks.md) track delivery.

@@ -237,7 +237,8 @@ Vulkan 的两套 compiler、DX12 frame compiler 与 Metal frame context 保留�
 | 类型 | 位置 | 含义 |
 |---|---|---|
 | `Skin` | `aurora/resource/Skin.h` | 独立只读绑定资源：输入槽契约、inverse bind、Named/Indexed 骨目标；不含姿势 |
-| `SkinnedMesh`（scene 组件） | `aurora/scene/SceneTypes.h` | 实例：持 `CounterPtr<Skin>` |
+| `RenderSkinningData` | `aurora/renderer/RenderCommands.h` | 渲染侧实例蒙皮绑定数据（引向独立 `SkinBindingKey` 与骨骼矩阵调色板） |
+| `SkeletalMeshComponent` | `aurora/adaptor/components/SkeletalMeshComponent.h` | 场景组件：分别引用独立的 Mesh / Skin / Skeleton 资产 UUID |
 
 约定：
 
@@ -246,24 +247,18 @@ Vulkan 的两套 compiler、DX12 frame compiler 与 Metal frame context 保留�
 - 渲染侧每帧求值若需独立类型，叫 `SkinningPalette` / `SkinMatrices`，不要占用 `Skin`。
 - 按已批准 `add-skeletal-animation-workflow`，Mesh 不持 Skin 或 Skeleton；实例显式选择独立 Mesh / Skin / Skeleton。禁止恢复 `Mesh::SetSkin/GetSkin/HasSkin`。
 
-## 后续 change 路线
+## 历史与活跃 change 路线
+
+早期里程碑 change（`aurora-quick-fixes`、`aurora-queue-submit-present`、`aurora-renderpass-begin-end`、`aurora-client-viewport`、`aurora-encoder-barriers`、`aurora-resource-group`、`aurora-remove-resource-group-layout`、`aurora-renderer`、`aurora-rdg`、`aurora-dynamic-ubo-pack`、`aurora-launcher-integration`、`aurora-adaptor`、`remove-unused-legacy-rendergraph`、`harden-and-simplify-framegraph`、`redesign-aurora-shader-cache`、`add-aurora-tbdr-subpass-tile-memory`、`aurora-scene-lighting`、`add-aurora-dynamic-gi`、`add-aurora-tsaa`、`refactor-aurora-shader-source-techniques`、`refactor-aurora-framegraph-contracts`、`refactor-aurora-runtime-boundaries`、`refactor-aurora-asset-editor-boundaries` 等）均已归档并汇总至 `openspec/specs/{aurora-rhi,aurora-renderer}/spec.md`。
+
+当前活跃的 Aurora 相关 change（详见 `openspec/changes/<name>/`）：
 
 | Change | 状态 | 说明 |
 |---|---|---|
-| `aurora-quick-fixes` | ✅ 已实施 | 本文档所述默认值/命名 |
-| `aurora-queue-submit-present` | ✅ 已实施 | Queue / Submit / SwapChain Present（3 后端） |
-| `aurora-renderpass` | ✅ 已实施 | `FullScreenPass` 基类 + `ScenePass`(HDR) + `TextureToScreenPass`（renderpass begin/end 契约） |
-| `aurora-client-viewport` | ✅ 已退役（由 scheduler lease 替代） | `RenderViewport` / `ClientViewport` 已在 `harden-and-simplify-framegraph` 清理；生产输出统一由 `RendererRuntime` + `FrameScheduler` + `FrameComposer` 驱动 |
-| `aurora-encoder-barriers` | ✅ 已实施 | `CommandBuffer::PipelineBarrier`（最终落在 cmdbuf 而非 encoder） |
-| `aurora-resource-group` | ✅ 已实施 | ResourceGroup / 描述符绑定（Vulkan + DX12 + Metal 直接绑定，dynamic offset 三后端齐） |
-| `aurora-remove-resource-group-layout` | ✅ 已实施 | 移除 ResourceGroupLayout，ResourceGroup 从 shader reflection 派生 |
-| `aurora-renderer` | Windows 主流程与宿主已接入 | Vulkan 双 compiler / DX12；Metal 对等仍待 P02 |
-| `aurora-rdg` | ✅ 已实施 | render graph（三段式 RDG） |
-| `aurora-dynamic-ubo-pack` | ✅ 已实施 | dynamic UBO stable binding 保留；旧 allocator/writer 已由 FrameContext lease 写入替代 |
-| `aurora-launcher-integration` | ✅ 已实施（最小闭环） | `AuroraRender` 动态模块（`IModule` + `REGISTER_MODULE`）+ 窗口/swapchain/clear/present 闭环；launcher 只加载 aurora，移除旧 `SkyRender`/`RenderAdaptor`；引擎内置 `configs/` |
-| `aurora-adaptor` | ✅ 已实施 | `engine/aurora/adaptor` 双 target：`AuroraRender`(SHARED) + `Aurora.Adaptor`(STATIC；`AuroraReflection` + assets + components)，对接 framework `SerializationContext`/`AssetManager`/`ComponentFactory` |
-
-详见 `openspec/changes/<name>/`。
+| `aurora-renderer-platform-parity` | 活跃 | Metal / iOS / Android 平台渲染对等与实机验收 |
+| `aurora-metal-bindless-descriptor-heap` | 活跃 | Metal `DescriptorHandle<T>` bindless / tier2 路线 |
+| `aurora-renderer-extensions` | 活跃 | Aurora 渲染管线扩展项（延迟/可选演进项） |
+| `refactor-aurora-target-shader-artifacts` / `refactor-aurora-slang-usage` | 活跃 | 目标 shader 产物与 Slang 用法收尾与验收 |
 
 ## Windows 宿主与模块生命周期
 
