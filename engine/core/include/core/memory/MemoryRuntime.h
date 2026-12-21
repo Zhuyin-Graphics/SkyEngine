@@ -8,7 +8,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(SKY_MEMORY_STATIC) || defined(SKY_MODULE_STATIC)
+#ifndef SKY_USE_CUSTOM_MEMORY
+    #define SKY_USE_CUSTOM_MEMORY 1
+#endif
+
+#if !SKY_USE_CUSTOM_MEMORY || defined(SKY_MEMORY_STATIC) || defined(SKY_MODULE_STATIC)
     #define SKY_MEMORY_API
 #elif defined(SKY_MEMORY_EXPORTS)
     #define SKY_MEMORY_API SKY_EXPORT
@@ -59,6 +63,7 @@ typedef struct SkyMemGlobalStats {
 typedef void (*SkyMemThreadDetachFn)(void *userData);
 typedef void (*SkyMemReclaimFn)(SkyMemPressureLevel level, void *userData);
 
+#if SKY_USE_CUSTOM_MEMORY
 // General heap C-ABI (always backed by the process-wide SkyMemory anchor).
 SKY_MEMORY_API void  *SkyMem_Alloc(size_t size, size_t alignment, uint8_t moduleId, uint8_t tagId);
 SKY_MEMORY_API void  *SkyMem_Realloc(void *ptr, size_t newSize, size_t alignment, uint8_t moduleId, uint8_t tagId);
@@ -103,6 +108,7 @@ SKY_MEMORY_API uint32_t SkyMem_RegisterReclaimListener(SkyMemReclaimFn fn, void 
 SKY_MEMORY_API void     SkyMem_UnregisterReclaimListener(uint32_t listenerId);
 SKY_MEMORY_API void     SkyMem_SetStompGuardEnabled(int enabled);
 SKY_MEMORY_API int      SkyMem_IsStompGuardEnabled(void);
+#endif // SKY_USE_CUSTOM_MEMORY
 
 #ifdef __cplusplus
 } // extern "C"

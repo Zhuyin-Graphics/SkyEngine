@@ -3,7 +3,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/source_ownership.cmake)
 # Generates a target-unique operator new/delete stub bound to SkyMemory with module attribution.
 function(sky_attach_memory_stub)
     cmake_parse_arguments(MEM "" "TARGET;VISIBILITY;LINK_STYLE" "" ${ARGN})
-    if (NOT SKY_OVERRIDE_GLOBAL_NEW OR NOT TARGET SkyMemory OR NOT MEM_TARGET)
+    if (NOT SKY_USE_CUSTOM_MEMORY OR NOT SKY_OVERRIDE_GLOBAL_NEW OR NOT TARGET SkyMemory OR NOT MEM_TARGET)
         return()
     endif ()
     if (MEM_TARGET STREQUAL "SkyMemory")

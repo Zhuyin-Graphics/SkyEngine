@@ -10,7 +10,7 @@ sky_add_test(TARGET CoreTest
         3rdParty::googletest
     )
 
-if (NOT SKY_MODULE_PACKAGING STREQUAL "static" AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if (SKY_USE_CUSTOM_MEMORY AND NOT SKY_MODULE_PACKAGING STREQUAL "static" AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     sky_add_library(TARGET MemoryRuntimeProbe SHARED
         SOURCES
             probe/MemoryRuntimeProbe.cpp
