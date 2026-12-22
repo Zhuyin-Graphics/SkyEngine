@@ -114,8 +114,8 @@ namespace sky::aurora {
         capability.minUniformBufferOffsetAlignment = gpuProperties.properties.limits.minUniformBufferOffsetAlignment;
         capability.minStorageBufferOffsetAlignment = gpuProperties.properties.limits.minStorageBufferOffsetAlignment;
 
-        // Vulkan NDC has +Y pointing down.
-        capability.clipSpaceYDown              = true;
+        // Vulkan 1.1 negative viewport unifies FrameGraph clip space to +Y up across all backends.
+        capability.clipSpaceYDown              = false;
         capability.supportsTransientHeapAliasing = allocator != VK_NULL_HANDLE && deviceFn.vkCreateImage != nullptr &&
                                                    deviceFn.vkGetImageMemoryRequirements != nullptr && deviceFn.vkCreateBuffer != nullptr &&
                                                    deviceFn.vkDestroyBuffer != nullptr && deviceFn.vkGetBufferMemoryRequirements != nullptr;

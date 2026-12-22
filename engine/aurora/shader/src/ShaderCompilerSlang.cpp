@@ -403,7 +403,7 @@ namespace sky::aurora {
                     (desc.target == ShaderTarget::MSL && entryLayout->getNameOverride()) ? std::string_view(entryLayout->getNameOverride())
                                                                                          : std::string_view{};
                 if (!CollectSlangResources(layout, candidate.reflection, desc.target, desc.stage, metadata.get(), candidate.errorInfo, false, mslText,
-                                           mslEntry))
+                                           mslEntry, true, candidate.data))
                     return false;
 
                 if (desc.stage == ShaderStageFlagBit::VS) {

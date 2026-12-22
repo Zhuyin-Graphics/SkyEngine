@@ -204,7 +204,7 @@ namespace sky::aurora {
     // ---- FrontFace ----
     VkFrontFace FromFrontFace(FrontFace face)
     {
-        return static_cast<VkFrontFace>(static_cast<uint32_t>(face));
+        return face == FrontFace::CCW ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     }
 
     // ---- CullMode ----

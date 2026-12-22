@@ -92,8 +92,14 @@ namespace sky::aurora {
     {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
         const bool compute = source.compute != nullptr;
-        if ((compute ? source.vertex || source.fragment : !source.vertex || !source.fragment) || !source.reflection.pushConstants.empty()) {
+        if (compute ? (source.vertex || source.fragment) : (!source.vertex || !source.fragment)) {
             return invalid("Technique requires complete graphics or compute artifacts exclusively");
+        }
+        for (const auto &range : source.reflection.pushConstants) {
+            if (!range.size || (range.offset % 4u) != 0u || (range.size % 4u) != 0u || range.offset > MAX_PUSH_CONSTANT_BYTES ||
+                range.size > MAX_PUSH_CONSTANT_BYTES - range.offset) {
+                return invalid("Technique push constant range exceeds 128 bytes or 4-byte alignment");
+            }
         }
         ShaderReflection linked;
         std::string      message;
@@ -247,10 +253,8 @@ namespace sky::aurora {
     void FrameComposer::AddOutput(FrameRenderTarget target, bool sampleable)
     {
         target.logicalToClip = ViewportMapping{target.output.extent, target.transform}.ClipTransform();
-        if (device.GetAPI() == API::DX12 || device.GetAPI() == API::METAL) {
-            target.logicalToClip.v[1] *= -1;
-            target.logicalToClip.v[5] *= -1;
-        }
+        target.logicalToClip.v[1] *= -1;
+        target.logicalToClip.v[5] *= -1;
         outputs.push_back({target, sampleable});
     }
     const FrameBuildInputs &FrameComposer::GetInputs() const

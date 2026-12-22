@@ -1,4 +1,5 @@
 #include "VulkanGraphResources.h"
+#include "VulkanBindingBackend.h"
 #include "VulkanFramebufferCache.h"
 
 #include <aurora/rdg/FrameBindings.h>
@@ -719,6 +720,7 @@ namespace sky::aurora {
                                                                          VulkanDeviceFrameContext           &context,
                                                                          const DeviceFrameLease             &lease,
                                                                          VulkanGraphResources               &resources,
+                                                                         const IVulkanBindingBackend        &bindingBackend,
                                                                          const FrameRasterPass              &pass,
                                                                          const ResolvedRasterColors         &colors,
                                                                          VkExtent2D                          extent,
@@ -889,19 +891,23 @@ namespace sky::aurora {
                 native.indirectDrawCount = draw.indirect->drawCount;
                 native.indirectStride    = std::get<IndirectArgumentLayout>(layout).stride;
             }
-            auto bindings = resources.ResolveBindings(context, lease, *shader, draw.groups, readOnlyDepthPhysical, inputCtx, &writeBatch);
+            auto bindings = bindingBackend.ResolveBindings(context, lease, resources, *shader, draw.groups, readOnlyDepthPhysical, inputCtx, &writeBatch);
             if (const auto *error = std::get_if<FrameError>(&bindings))
                 return *error;
-            auto resolved = std::get<VulkanFrameBindings>(std::move(bindings));
-            native.sets   = std::move(resolved.sets);
+            auto resolved             = std::get<VulkanFrameBindings>(std::move(bindings));
+            native.sets               = std::move(resolved.sets);
+            native.pushConstants      = draw.pushConstants;
+            native.pushConstantStages = shader->GetPushConstantStages();
+            native.pushConstantSize   = shader->GetPushConstantSize();
         }
-        writeBatch.Flush(device);
+        bindingBackend.FlushWrites(device, writeBatch);
         return result;
     }
     std::variant<FrameError, VulkanComputeStep> ResolveVulkanCompute(VulkanDevice                &device,
                                                                      VulkanDeviceFrameContext    &context,
                                                                      const DeviceFrameLease      &lease,
                                                                      VulkanGraphResources        &resources,
+                                                                     const IVulkanBindingBackend &bindingBackend,
                                                                      const FrameComputePass      &pass,
                                                                      const FramePassResourceUses &uses)
     {
@@ -940,11 +946,14 @@ namespace sky::aurora {
             return *error;
         step.pipeline.Reset(static_cast<VulkanComputePipeline *>(std::get<CounterPtr<ComputePipeline>>(pipeline).Get()));
 
-        auto bindings = resources.ResolveBindings(context, lease, *shader, pass.groups);
+        auto bindings = bindingBackend.ResolveBindings(context, lease, resources, *shader, pass.groups);
         if (const auto *error = std::get_if<FrameError>(&bindings))
             return *error;
-        auto resolved = std::get<VulkanFrameBindings>(std::move(bindings));
-        step.sets     = std::move(resolved.sets);
+        auto resolved           = std::get<VulkanFrameBindings>(std::move(bindings));
+        step.sets               = std::move(resolved.sets);
+        step.pushConstants      = pass.pushConstants;
+        step.pushConstantStages = shader->GetPushConstantStages();
+        step.pushConstantSize   = shader->GetPushConstantSize();
         if (const auto error = resources.ShaderInputs(uses, step.before))
             return *error;
         return step;
@@ -961,16 +970,18 @@ namespace sky::aurora {
             step.images.push_back(images[use.image.index]);
         return step;
     }
-    void VulkanComputeStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
+    void VulkanComputeStep::Encode(const VulkanDeviceFunctions &fn,
+                                   VkCommandBuffer              command,
+                                   const IVulkanBindingBackend &bindingBackend,
+                                   VkQueryPool                  pool,
+                                   uint32_t                     querySlot) const noexcept
     {
         before.Encode(fn, command);
         const bool profiled = pool && querySlot != UINT32_MAX;
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         fn.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->GetNativeHandle());
-        for (const auto &set : sets)
-            fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set.set, 1, &set.descriptor,
-                                       static_cast<uint32_t>(set.offsets.size()), set.offsets.data());
+        bindingBackend.BindCompute(fn, command, *this);
         if (indirect != VK_NULL_HANDLE)
             fn.vkCmdDispatchIndirect(command, indirect, indirectOffset);
         else
@@ -994,26 +1005,25 @@ namespace sky::aurora {
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
         return result;
     }
-    void EncodeVulkanDraws(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkExtent2D extent, std::span<const VulkanDraw> draws) noexcept
+    void EncodeVulkanDraws(const VulkanDeviceFunctions &fn,
+                           VkCommandBuffer              command,
+                           const IVulkanBindingBackend &bindingBackend,
+                           VkExtent2D                   extent,
+                           std::span<const VulkanDraw>  draws) noexcept
     {
-        VkViewport viewport{0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.f, 1.f};
+        // Vulkan 1.1 negative viewport height unifies clip space to +Y up while preserving CCW winding.
+        VkViewport viewport{0.f, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), 0.f, 1.f};
         fn.vkCmdSetViewport(command, 0, 1, &viewport);
-        VkPipeline       boundPipeline = VK_NULL_HANDLE;
-        VkPipelineLayout boundLayout   = VK_NULL_HANDLE;
-        bool             hasScissor    = false;
-        VkRect2D         boundScissor{};
-        struct BoundSet {
-            VkDescriptorSet descriptor = VK_NULL_HANDLE;
-            const uint32_t *offsets    = nullptr;
-            uint32_t        offsetCnt  = 0;
-        };
-        std::array<BoundSet, MAX_SHADER_SETS> boundSets{};
-        const VkBuffer                       *boundVertices      = nullptr;
-        const VkDeviceSize                   *boundVertexOffsets = nullptr;
-        size_t                                boundVertexCount   = 0;
-        VkBuffer                              boundIndex         = VK_NULL_HANDLE;
-        VkDeviceSize                          boundIndexOffset   = 0;
-        VkIndexType                           boundIndexType     = VK_INDEX_TYPE_UINT32;
+        VkPipeline              boundPipeline = VK_NULL_HANDLE;
+        bool                    hasScissor    = false;
+        VkRect2D                boundScissor{};
+        VulkanGraphicsBindState bindState{};
+        const VkBuffer         *boundVertices      = nullptr;
+        const VkDeviceSize     *boundVertexOffsets = nullptr;
+        size_t                  boundVertexCount   = 0;
+        VkBuffer                boundIndex         = VK_NULL_HANDLE;
+        VkDeviceSize            boundIndexOffset   = 0;
+        VkIndexType             boundIndexType     = VK_INDEX_TYPE_UINT32;
 
         for (const auto &draw : draws) {
             const auto pipeline = draw.pipeline->GetNativeHandle();
@@ -1027,30 +1037,7 @@ namespace sky::aurora {
                 boundScissor = draw.scissor;
                 hasScissor   = true;
             }
-            if (draw.layout != boundLayout) {
-                boundSets   = {};
-                boundLayout = draw.layout;
-            }
-            for (const auto &set : draw.sets) {
-                const uint32_t offsetCnt = static_cast<uint32_t>(set.offsets.size());
-                bool           sameSet   = set.set < MAX_SHADER_SETS && boundSets[set.set].descriptor == set.descriptor &&
-                                           boundSets[set.set].offsetCnt == offsetCnt;
-                if (sameSet && offsetCnt > 0) {
-                    for (uint32_t oi = 0; oi < offsetCnt; ++oi) {
-                        if (boundSets[set.set].offsets[oi] != set.offsets[oi]) {
-                            sameSet = false;
-                            break;
-                        }
-                    }
-                }
-                if (!sameSet) {
-                    fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, set.set, 1, &set.descriptor, offsetCnt,
-                                               set.offsets.data());
-                    if (set.set < MAX_SHADER_SETS) {
-                        boundSets[set.set] = {set.descriptor, set.offsets.data(), offsetCnt};
-                    }
-                }
-            }
+            bindingBackend.BindGraphics(fn, command, bindState, draw);
             if (!draw.vertices.empty()) {
                 bool sameVertices = draw.vertices.size() == boundVertexCount && boundVertices != nullptr;
                 for (size_t vi = 0; sameVertices && vi < boundVertexCount; ++vi) {

@@ -1025,18 +1025,18 @@ TEST(SceneViewSettingsTest, TransparentRendererSortsSafelyWithNaNAndNormalizesVu
     EXPECT_EQ(draws[2].subMesh, 1u);
     EXPECT_EQ(draws[3].subMesh, 2u);
 
-    // Vulkan logicalToClip leaves Y unflipped (+1); Metal/DX12 flips Y (-1). Both must reconstruct identical top-of-screen world Y.
+    // All backends share unified +Y up clip space (logicalToClip flips Y = -1) and reconstruct identical world Y.
     PreparedViewData view;
     view.view.view       = RenderIdentityMatrix();
     view.view.projection = RenderIdentityMatrix();
     view.view.cameraPosition = {0.f, 0.f, 5.f};
 
     FrameRenderTarget vkTarget;
-    vkTarget.output.extent = {1280u, 720u};
-    vkTarget.logicalToClip = RenderIdentityMatrix();
+    vkTarget.output.extent       = {1280u, 720u};
+    vkTarget.logicalToClip       = RenderIdentityMatrix();
+    vkTarget.logicalToClip.v[5]  = -1.f;
 
     FrameRenderTarget mtlTarget = vkTarget;
-    mtlTarget.logicalToClip.v[5] = -1.f;
 
     shared::TransparentPassParams vkParams{}, mtlParams{};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(

@@ -516,10 +516,8 @@ namespace sky::aurora::test {
                 if (target) {
                     target->transform     = transform;
                     target->logicalToClip = ViewportMapping{target->output.extent, transform}.ClipTransform();
-                    if (backend == API::DX12) {
-                        target->logicalToClip.v[1] *= -1;
-                        target->logicalToClip.v[5] *= -1;
-                    }
+                    target->logicalToClip.v[1] *= -1;
+                    target->logicalToClip.v[5] *= -1;
                 }
                 return target;
             }

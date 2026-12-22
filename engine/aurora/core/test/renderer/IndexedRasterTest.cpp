@@ -1357,3 +1357,314 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
         probe.readback->UnMap();
     }
 }
+
+TEST_P(IndexedRaster, UnifiedYUpOrientationAndCcwCullingMatchAcrossBackends)
+{
+    EXPECT_FALSE(device->GetCapability().clipSpaceYDown);
+
+    constexpr const char *kYUpSource = R"(
+struct VSOut {
+    float4 position : SV_Position;
+    float4 color    : COLOR0;
+};
+
+[shader("vertex")]
+VSOut VSMain(uint id : SV_VertexID)
+{
+    VSOut o;
+    if (id < 3) {
+        // CCW triangle in +Y up NDC, located strictly in the upper half (y > 0 -> top framebuffer rows).
+        const float2 verts[3] = { float2(-0.9, 0.1), float2(0.9, 0.1), float2(0.0, 0.95) };
+        o.position = float4(verts[id], 0.0, 1.0);
+        o.color    = float4(0.0, 1.0, 0.0, 1.0);
+    } else {
+        // CW triangle in +Y up NDC, located strictly in the lower half (y < 0); must be back-face culled.
+        const float2 verts[3] = { float2(-0.9, -0.95), float2(0.0, -0.1), float2(0.9, -0.95) };
+        o.position = float4(verts[id - 3], 0.0, 1.0);
+        o.color    = float4(1.0, 0.0, 0.0, 1.0);
+    }
+    return o;
+}
+
+[shader("fragment")]
+float4 FSMain(VSOut input) : SV_Target
+{
+    return input.color;
+}
+)";
+    const auto vs = CompileGpuFunction(*device, kYUpSource, ShaderStageFlagBit::VS, "VSMain");
+    const auto fs = CompileGpuFunction(*device, kYUpSource, ShaderStageFlagBit::FS, "FSMain");
+    ASSERT_TRUE(vs && fs);
+    Shader::Descriptor shaderDesc{};
+    shaderDesc.vs = vs.Get();
+    shaderDesc.ps = fs.Get();
+    ShaderPtr shader(device->CreateShader(shaderDesc));
+    ASSERT_TRUE(shader);
+
+    const auto        lease = Begin();
+    Probe             probe;
+    FrameGraphBuilder builder;
+    Image::Descriptor colorDesc{};
+    colorDesc.format   = PixelFormat::RGBA8_UNORM;
+    colorDesc.extent   = {8, 8, 1};
+    colorDesc.usage    = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const auto colorV  = builder.CreateTransient(colorDesc);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(colorV));
+    const auto color = std::get<GraphImageHandle>(colorV);
+
+    FrameRasterPass pass;
+    pass.color = color;
+    pass.load  = LoadOp::CLEAR;
+    pass.clear = ClearValue(0.f, 0.f, 0.f, 1.f);
+    RasterDraw draw;
+    draw.shader   = shader;
+    draw.command  = {6, 1, 0, 0};
+    draw.cullMode = CullModeFlagBits::BACK;
+    draw.scissor  = {{0, 0}, {8, 8}};
+    pass.draws.push_back(std::move(draw));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
+
+    Buffer::Descriptor readbackDesc{};
+    readbackDesc.size   = 8 * 8 * 4;
+    readbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+    readbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    probe.readback      = BufferPtr(device->CreateBuffer(readbackDesc));
+    ASSERT_TRUE(probe.readback);
+    const auto      outputBuffer = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
+    BufferImageCopy region{};
+    region.imageExtent = {8, 8, 1};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({outputBuffer, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({outputBuffer, 0, readbackDesc.size})));
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    auto recording = Record(lease, probe);
+    ASSERT_NE(recording, nullptr);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    Complete(1);
+
+    auto *pixels = probe.readback->Map();
+    ASSERT_NE(pixels, nullptr);
+    // Row 2, col 4 is inside the +Y upper-half CCW green triangle.
+    const size_t topCenter = (2u * 8u + 4u) * 4u;
+    EXPECT_EQ(pixels[topCenter + 0], 0u);
+    EXPECT_EQ(pixels[topCenter + 1], 255u);
+    EXPECT_EQ(pixels[topCenter + 2], 0u);
+    EXPECT_EQ(pixels[topCenter + 3], 255u);
+    // Row 6, col 4 is in the -Y lower half where the CW red triangle must have been back-face culled.
+    const size_t bottomCenter = (6u * 8u + 4u) * 4u;
+    EXPECT_EQ(pixels[bottomCenter + 0], 0u);
+    EXPECT_EQ(pixels[bottomCenter + 1], 0u);
+    EXPECT_EQ(pixels[bottomCenter + 2], 0u);
+    EXPECT_EQ(pixels[bottomCenter + 3], 255u);
+    probe.readback->UnMap();
+}
+
+TEST_P(IndexedRaster, PushConstantsExecuteIdenticallyAcrossRasterAndCompute)
+{
+    constexpr const char *kRasterPushSource = R"(
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraPushConstantAttribute {};
+
+struct DrawPush {
+    float4 color;
+    uint4  tag;
+};
+[AuroraPushConstant]
+[[vk::push_constant]] ConstantBuffer<DrawPush> gPush
+#if AURORA_TARGET_DXIL
+    : register(b7, space0)
+#endif
+;
+
+[shader("vertex")]
+float4 VSMain(uint id : SV_VertexID) : SV_Position
+{
+    const float2 verts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(verts[id], 0.0, 1.0);
+}
+
+[shader("fragment")]
+float4 FSMain() : SV_Target
+{
+    return gPush.color;
+}
+)";
+
+    constexpr const char *kComputePushSource = R"(
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraPushConstantAttribute {};
+
+struct ComputePush {
+    uint4 payload;
+};
+[AuroraPushConstant]
+[[vk::push_constant]] ConstantBuffer<ComputePush> gPush
+#if AURORA_TARGET_DXIL
+    : register(b6, space0)
+#endif
+;
+
+[AuroraResource(0, 0, "test/compute_push.slang")]
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint4> gOut
+#if !AURORA_TARGET_MSL
+    : register(u0, space0)
+#endif
+;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID)
+{
+    gOut[0] = gPush.payload;
+}
+)";
+
+    const auto vs = CompileGpuFunction(*device, kRasterPushSource, ShaderStageFlagBit::VS, "VSMain");
+    const auto fs = CompileGpuFunction(*device, kRasterPushSource, ShaderStageFlagBit::FS, "FSMain");
+    const auto cs = CompileGpuFunction(*device, kComputePushSource, ShaderStageFlagBit::CS, "CSMain");
+    ASSERT_TRUE(vs && fs && cs);
+
+    Shader::Descriptor gfxDesc{};
+    gfxDesc.vs = vs.Get();
+    gfxDesc.ps = fs.Get();
+    ShaderPtr gfxShader(device->CreateShader(gfxDesc));
+    ASSERT_TRUE(gfxShader);
+
+    Shader::Descriptor cmpDesc{};
+    cmpDesc.cs = cs.Get();
+    ShaderPtr cmpShader(device->CreateShader(cmpDesc));
+    ASSERT_TRUE(cmpShader);
+
+    struct DrawPushData {
+        float    color[4];
+        uint32_t tag[4];
+    };
+    struct ComputePushData {
+        uint32_t payload[4];
+    };
+    static_assert(sizeof(DrawPushData) == 32);
+    static_assert(sizeof(ComputePushData) == 16);
+
+    const auto        lease = Begin();
+    Probe             probe;
+    FrameGraphBuilder builder;
+
+    Image::Descriptor colorDesc{};
+    colorDesc.format  = PixelFormat::RGBA8_UNORM;
+    colorDesc.extent  = {8, 4, 1};
+    colorDesc.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+    const auto colorV = builder.CreateTransient(colorDesc);
+    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(colorV));
+    const auto color = std::get<GraphImageHandle>(colorV);
+
+    FrameRasterPass rasterPass;
+    rasterPass.color = color;
+    rasterPass.load  = LoadOp::CLEAR;
+    rasterPass.clear = ClearValue(0.f, 0.f, 0.f, 1.f);
+    {
+        RasterDraw leftDraw;
+        leftDraw.shader               = gfxShader;
+        leftDraw.command              = {3, 1, 0, 0};
+        leftDraw.scissor              = {{0, 0}, {4, 4}};
+        const DrawPushData leftPush{{1.f, 0.25f, 0.f, 1.f}, {1u, 0u, 0u, 0u}};
+        leftDraw.pushConstants.size   = sizeof(leftPush);
+        leftDraw.pushConstants.stages = ShaderStageFlagBit::FS;
+        std::memcpy(leftDraw.pushConstants.data.data(), &leftPush, sizeof(leftPush));
+        rasterPass.draws.push_back(std::move(leftDraw));
+
+        RasterDraw rightDraw;
+        rightDraw.shader               = gfxShader;
+        rightDraw.command              = {3, 1, 0, 0};
+        rightDraw.scissor              = {{4, 0}, {4, 4}};
+        const DrawPushData rightPush{{0.f, 0.5f, 1.f, 1.f}, {2u, 0u, 0u, 0u}};
+        rightDraw.pushConstants.size   = sizeof(rightPush);
+        rightDraw.pushConstants.stages = ShaderStageFlagBit::FS;
+        std::memcpy(rightDraw.pushConstants.data.data(), &rightPush, sizeof(rightPush));
+        rasterPass.draws.push_back(std::move(rightDraw));
+    }
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(rasterPass))));
+
+    Buffer::Descriptor storageDesc{};
+    storageDesc.size   = sizeof(ComputePushData);
+    storageDesc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
+    storageDesc.memory = MemoryType::GPU_ONLY;
+    const auto outBufV = builder.CreateTransient(storageDesc);
+    ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(outBufV));
+    const auto outBuf = std::get<GraphBufferHandle>(outBufV);
+
+    FrameBindingGroupData groupData;
+    groupData.layoutOwner = cmpShader;
+    groupData.set         = 0;
+    groupData.buffers.push_back({0, {outBuf, 0, sizeof(ComputePushData)}});
+    auto group = std::make_shared<FrameBindingGroup>(std::move(groupData));
+
+    FrameComputePass computePass;
+    computePass.shader          = cmpShader;
+    computePass.dispatch        = CmdDispatch{1, 1, 1};
+    computePass.groups[0].group = std::move(group);
+    computePass.groups[0].bufferUses.push_back({0, 0, FrameAccessMode::WRITE});
+    const ComputePushData expectedCompute{{0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u}};
+    computePass.pushConstants.size   = sizeof(expectedCompute);
+    computePass.pushConstants.stages = ShaderStageFlagBit::CS;
+    std::memcpy(computePass.pushConstants.data.data(), &expectedCompute, sizeof(expectedCompute));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(computePass))));
+
+    Buffer::Descriptor imgReadbackDesc{};
+    imgReadbackDesc.size   = 8 * 4 * 4;
+    imgReadbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+    imgReadbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    probe.readback         = BufferPtr(device->CreateBuffer(imgReadbackDesc));
+    ASSERT_TRUE(probe.readback);
+
+    Buffer::Descriptor cmpReadbackDesc{};
+    cmpReadbackDesc.size   = sizeof(ComputePushData);
+    cmpReadbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+    cmpReadbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    BufferPtr cmpReadback(device->CreateBuffer(cmpReadbackDesc));
+    ASSERT_TRUE(cmpReadback);
+
+    const auto imgOutHandle = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
+    const auto cmpOutHandle = Import(builder, cmpReadback, CopyBufferState::HOST_READ, false);
+    BufferImageCopy region{};
+    region.imageExtent = {8, 4, 1};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
+        builder.Copy(BufferImageCopyPass{imgOutHandle, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+    BufferCopyPass copyOut;
+    copyOut.source      = outBuf;
+    copyOut.destination = cmpOutHandle;
+    copyOut.size        = sizeof(ComputePushData);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(std::move(copyOut))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({imgOutHandle, 0, imgReadbackDesc.size})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({cmpOutHandle, 0, cmpReadbackDesc.size})));
+
+    const auto frozen = builder.Freeze();
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
+    auto recording = Record(lease, probe);
+    ASSERT_NE(recording, nullptr);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    Complete(1);
+
+    auto *pixels = probe.readback->Map();
+    ASSERT_NE(pixels, nullptr);
+    const size_t leftPx  = (2u * 8u + 1u) * 4u;
+    const size_t rightPx = (2u * 8u + 6u) * 4u;
+    EXPECT_NEAR(pixels[leftPx + 0], 255, 1);
+    EXPECT_NEAR(pixels[leftPx + 1], 64, 1);
+    EXPECT_NEAR(pixels[leftPx + 2], 0, 1);
+    EXPECT_EQ(pixels[leftPx + 3], 255);
+    EXPECT_NEAR(pixels[rightPx + 0], 0, 1);
+    EXPECT_NEAR(pixels[rightPx + 1], 128, 1);
+    EXPECT_NEAR(pixels[rightPx + 2], 255, 1);
+    EXPECT_EQ(pixels[rightPx + 3], 255);
+    probe.readback->UnMap();
+
+    auto *cmpBytes = cmpReadback->Map();
+    ASSERT_NE(cmpBytes, nullptr);
+    ComputePushData actualCompute{};
+    std::memcpy(&actualCompute, cmpBytes, sizeof(actualCompute));
+    cmpReadback->UnMap();
+    for (uint32_t i = 0; i < 4; ++i)
+        EXPECT_EQ(actualCompute.payload[i], expectedCompute.payload[i]) << "lane=" << i;
+}

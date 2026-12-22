@@ -9,6 +9,7 @@
 #include <slang.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -21,16 +22,17 @@ namespace sky::aurora {
 
     bool ReflectSlangVertexInput(slang::VariableLayoutReflection *variable, uint32_t parentLocation, ShaderReflection &reflection);
 
-    bool CollectSlangResources(slang::ProgramLayout *layout,
-                               ShaderReflection     &reflection,
-                               ShaderTarget          target,
-                               ShaderStageFlagBit    stage,
-                               slang::IMetadata     *metadata,
-                               std::string          &error,
-                               bool                  includeEntryScope = false,
-                               std::string_view      mslSource         = {},
-                               std::string_view      mslEntryName      = {},
-                               bool                  requireAttributes = true);
+    bool CollectSlangResources(slang::ProgramLayout    *layout,
+                               ShaderReflection        &reflection,
+                               ShaderTarget             target,
+                               ShaderStageFlagBit       stage,
+                               slang::IMetadata        *metadata,
+                               std::string             &error,
+                               bool                     includeEntryScope = false,
+                               std::string_view         mslSource         = {},
+                               std::string_view         mslEntryName      = {},
+                               bool                     requireAttributes = true,
+                               std::span<const uint8_t> targetCode        = {});
 
     uint64_t ComputeMaterialGroup2Fingerprint(const ShaderReflection &reflection);
 

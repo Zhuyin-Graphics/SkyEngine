@@ -159,14 +159,27 @@ namespace sky::aurora {
             }
         }
 
-        // push constants
+        // Merge stage push-constant ranges into one canonical [0, pushConstantSize) range for VUID compliance.
+        pushConstantStages = 0;
+        pushConstantSize   = 0;
         std::vector<VkPushConstantRange> pushRanges;
-        pushRanges.reserve(reflection.pushConstants.size());
         for (const auto &pc : reflection.pushConstants) {
-            VkPushConstantRange range = {};
-            range.stageFlags          = FromShaderStageFlags(pc.stageFlags);
-            range.offset              = pc.offset;
-            range.size                = pc.size;
+            if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > 128u || pc.size > 128u - pc.offset) {
+                LOG_E(TAG, "Invalid Vulkan push constant range (offset=%u size=%u)", pc.offset, pc.size);
+                return false;
+            }
+            pushConstantStages |= FromShaderStageFlags(pc.stageFlags);
+            pushConstantSize = std::max(pushConstantSize, pc.offset + pc.size);
+        }
+        if (pushConstantSize > 0) {
+            if (!pushConstantStages || pushConstantSize > device.GetLimits().maxPushConstantsSize) {
+                LOG_E(TAG, "Vulkan push constant range exceeds device limit (%u > %u)", pushConstantSize, device.GetLimits().maxPushConstantsSize);
+                return false;
+            }
+            VkPushConstantRange range{};
+            range.stageFlags = pushConstantStages;
+            range.offset     = 0;
+            range.size       = pushConstantSize;
             pushRanges.push_back(range);
         }
 

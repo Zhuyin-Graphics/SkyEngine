@@ -134,7 +134,7 @@ namespace sky::weather {
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Environment requires invertible camera matrices"};
         params.depthPolicy = {stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f, 0, 0, 0};
         params.camera      = {camera.v[12], camera.v[13], camera.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, backend == aurora::API::VULKAN ? 1.f : -1.f,
+        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f,
                               static_cast<float>(wire.skyEnabled)};
         params.horizon     = {v.sky.horizon.x, v.sky.horizon.y, v.sky.horizon.z, 0.f};
         params.zenith      = {v.sky.zenith.x, v.sky.zenith.y, v.sky.zenith.z, 0.f};

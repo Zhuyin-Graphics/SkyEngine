@@ -1909,7 +1909,7 @@ namespace sky::aurora {
                 params.shadowCascadeSplits      = {25.f, 80.f, 250.f, 600.f};
                 params.shadowCascadeTexelSizes  = {0.05f, 0.15f, 0.4f, 1.0f};
                 params.shadowCascadeDepthRanges = {50.f, 100.f, 200.f, 400.f};
-                params.shadowControl            = {0.f, 0.5f, backend == API::VULKAN ? 1.f : -1.f, 1.5f};
+                params.shadowControl            = {0.f, 0.5f, -1.f, 1.5f};
                 params.shadowParams             = {1.5f, 0.10f, 0.15f, 4.f};
                 params.shadowCameraForward      = {0.f, 0.f, -1.f, 600.f};
 
@@ -1928,7 +1928,7 @@ namespace sky::aurora {
                     shadowPlan                      = std::get<ShadowCascadePlan>(cascades);
                     const auto &csm                 = *shadowPlan;
                     params.shadowControl            = {static_cast<float>(clustered.shadowLightIndex), csm.depthBiasTexels,
-                                                       backend == API::VULKAN ? 1.f : -1.f, csm.normalBiasTexels};
+                                                       -1.f, csm.normalBiasTexels};
                     params.shadowParams             = {csm.slopeBiasScale, csm.transitionFraction, csm.fadeFraction,
                                                        static_cast<float>(csm.cascadeCount)};
                     params.shadowCameraForward      = {csm.cameraForward.x, csm.cameraForward.y, csm.cameraForward.z, csm.maxShadowDistance};

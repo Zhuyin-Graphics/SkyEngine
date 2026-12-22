@@ -31,6 +31,11 @@ namespace sky::aurora {
         MetalGraphicsEncoder(MetalDevice &device, MetalCommandBuffer *owner);
         ~MetalGraphicsEncoder() override;
 
+        void *GetNativeHandle() const noexcept
+        {
+            return renderEncoder;
+        }
+
         void BeginRendering(const RenderingInfo &info) override;
         GpuOperationResult TryBeginRendering(const RenderingInfo &, const MetalRenderingResolves &);
         void EndRendering() override;
@@ -68,6 +73,11 @@ namespace sky::aurora {
     public:
         MetalComputeEncoder(MetalDevice &device, MetalCommandBuffer *owner);
         ~MetalComputeEncoder() override;
+
+        void *GetNativeHandle() const noexcept
+        {
+            return computeEncoder;
+        }
 
         void BindPipeline(ComputePipeline *pso) override;
         void BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets) override;

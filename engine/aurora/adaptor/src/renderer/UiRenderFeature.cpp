@@ -175,12 +175,9 @@ namespace sky::aurora {
                     return *error;
                 pass.draws.reserve(snapshot.draws.size());
                 for (const auto &command : snapshot.draws) {
-                    const auto a = transform(command.clip[0], command.clip[1]), b = transform(command.clip[2], command.clip[3]);
-                    const auto pixelY = [&](float y) {
-                        const auto backend = context.GetInputs().lease.context.backend;
-                        return backend == API::DX12 || backend == API::METAL ? (1 - y) * .5f : (y + 1) * .5f;
-                    };
-                    const auto minX = static_cast<int32_t>(std::floor((std::min(a[0], b[0]) + 1) * .5f * output->output.extent.width));
+                    const auto a      = transform(command.clip[0], command.clip[1]), b = transform(command.clip[2], command.clip[3]);
+                    const auto pixelY = [](float y) { return (1 - y) * .5f; };
+                    const auto minX   = static_cast<int32_t>(std::floor((std::min(a[0], b[0]) + 1) * .5f * output->output.extent.width));
                     const auto minY = static_cast<int32_t>(std::floor(std::min(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
                     const auto maxX = static_cast<int32_t>(std::ceil((std::max(a[0], b[0]) + 1) * .5f * output->output.extent.width));
                     const auto maxY = static_cast<int32_t>(std::ceil(std::max(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));

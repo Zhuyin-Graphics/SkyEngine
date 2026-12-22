@@ -3,10 +3,14 @@
 #include <MetalBuffer.h>
 #include <MetalEncoder.h>
 #include <MetalImage.h>
+#include <MetalSampler.h>
 #include <aurora/rhi/PipelineState.h>
-#include <aurora/rhi/ResourceGroup.h>
 #include <common/FrameContext.h>
 #include <common/FrameTransientPool.h>
+
+#include <array>
+#include <cstdint>
+#include <vector>
 
 namespace sky::aurora {
     class MetalDevice;
@@ -31,26 +35,53 @@ namespace sky::aurora {
         uint32_t    baseMip = 0, mipCount = 1, baseLayer = 0, layerCount = 1;
         Extent2D    extent;
     };
-    struct MetalSet {
-        uint32_t                  set = 0;
-        CounterPtr<ResourceGroup> group;
-        std::vector<uint32_t>     dynamicOffsets;
+
+    // Pre-resolved native MSL argument bindings (zero MetalResourceGroup/DescriptorEncoder overhead).
+    struct MetalDirectBufferBinding {
+        uint8_t      stage              = 0; // 0 = VS, 1 = FS, 2 = CS
+        uint32_t     slot               = 0;
+        MetalBuffer *buffer             = nullptr;
+        uint64_t     offset             = 0;
+        uint32_t     dynamicOffsetIndex = UINT32_MAX;
     };
+    struct MetalDirectTextureBinding {
+        uint8_t     stage = 0;
+        uint32_t    slot  = 0;
+        MetalImage *image = nullptr;
+    };
+    struct MetalDirectSamplerBinding {
+        uint8_t       stage   = 0;
+        uint32_t      slot    = 0;
+        MetalSampler *sampler = nullptr;
+    };
+    struct MetalDirectBindingTable {
+        std::vector<MetalDirectBufferBinding>  buffers;
+        std::vector<MetalDirectTextureBinding> textures;
+        std::vector<MetalDirectSamplerBinding> samplers;
+    };
+    struct MetalDirectBindingSet {
+        std::shared_ptr<const MetalDirectBindingTable> table;
+        std::vector<uint32_t>                          dynamicOffsets;
+    };
+
     struct MetalDraw {
-        CounterPtr<GraphicsPipeline> pipeline;
-        std::vector<MetalSet>        sets;
-        std::vector<BufferView>      vertexBuffers;
-        MetalBuffer                 *indexBuffer = nullptr;
-        uint64_t                     indexOffset = 0;
-        IndexType                    indexType   = IndexType::U32;
-        CmdDrawLinear                command;
-        CmdDrawIndexed               indexed;
-        Rect2D                       scissor;
-        bool                         isIndexed         = false;
-        MetalBuffer                 *indirectBuffer    = nullptr;
-        uint64_t                     indirectOffset    = 0;
-        uint32_t                     indirectDrawCount = 0;
-        uint32_t                     indirectStride    = 0;
+        CounterPtr<GraphicsPipeline>       pipeline;
+        std::vector<MetalDirectBindingSet> sets;
+        FramePushConstants                 pushConstants;
+        std::array<uint32_t, 2>            pushConstantSlots = {UINT32_MAX, UINT32_MAX};
+        uint32_t                           pushConstantSize  = 0;
+        std::vector<BufferView>            vertexBuffers;
+        MetalBuffer                       *indexBuffer = nullptr;
+        uint64_t                           indexOffset = 0;
+        IndexType                          indexType   = IndexType::U32;
+        CmdDrawLinear                      command;
+        CmdDrawIndexed                     indexed;
+        Rect2D                             scissor;
+        bool                               isIndexed         = false;
+        MetalBuffer                       *indirectBuffer    = nullptr;
+        uint64_t                           indirectOffset    = 0;
+        uint32_t                           indirectDrawCount = 0;
+        uint32_t                           indirectStride    = 0;
     };
     struct MetalColorAttachment {
         MetalImage *image = nullptr;
@@ -71,11 +102,14 @@ namespace sky::aurora {
         std::vector<MetalDraw>                                  draws;
     };
     struct MetalComputeStep {
-        CounterPtr<ComputePipeline> pipeline;
-        std::vector<MetalSet>       sets;
-        uint32_t                    groupsX = 1, groupsY = 1, groupsZ = 1;
-        MetalBuffer                *indirectBuffer = nullptr;
-        uint64_t                    indirectOffset = 0;
+        CounterPtr<ComputePipeline>        pipeline;
+        std::vector<MetalDirectBindingSet> sets;
+        FramePushConstants                 pushConstants;
+        uint32_t                           pushConstantSlot = UINT32_MAX;
+        uint32_t                           pushConstantSize = 0;
+        uint32_t                           groupsX = 1, groupsY = 1, groupsZ = 1;
+        MetalBuffer                       *indirectBuffer = nullptr;
+        uint64_t                           indirectOffset = 0;
     };
     struct MetalCustomStep {
         std::shared_ptr<const FrameCustomPassEncoder> encoder;
@@ -93,10 +127,11 @@ namespace sky::aurora {
     public:
         std::optional<FrameError> Encode(MetalDevice &, MetalCommandBuffer &) const;
 
-        std::vector<MetalStep>              steps;
-        std::vector<MetalStepSync>          stepSyncs;
-        uint32_t                            aliasFenceCount = 0;
-        std::vector<CounterPtr<MetalImage>> views;
+        std::vector<MetalStep>                steps;
+        std::vector<MetalStepSync>            stepSyncs;
+        uint32_t                              aliasFenceCount = 0;
+        std::vector<CounterPtr<MetalImage>>   views;
+        std::vector<CounterPtr<MetalSampler>> pinnedSamplers;
     };
 
     class MetalCompiledFrame final : public BackendCompiledFrame {

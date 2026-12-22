@@ -304,6 +304,8 @@ namespace sky::aurora {
             hash.U64(range.stageFlags.value);
             hash.U64(range.offset);
             hash.U64(range.size);
+            hash.U64(range.nativeRegister);
+            hash.U64(range.nativeSpace);
         }
         for (const auto value : reflection.threadGroupSize)
             hash.U64(value);
@@ -460,9 +462,12 @@ namespace sky::aurora {
                 resource->bufferKind != declaration->bufferKind || resource->inputAttachmentIndex != declaration->inputAttachmentIndex)
                 return Fail(error, "Active resource differs from its logical declaration");
         }
-        for (const auto &push : reflection.pushConstants)
+        for (const auto &push : reflection.pushConstants) {
             if (!push.size || push.offset > UINT32_MAX - push.size || !push.stageFlags || (push.stageFlags.value & ~reflection.stages.value))
                 return Fail(error, "Invalid push constant range or stages");
+            if (reflection.bindingModel == ShaderBindingModel::D3D12_REGISTERS && push.nativeRegister == UINT32_MAX)
+                return Fail(error, "DX12 push constant range requires an explicit native register");
+        }
         return true;
     }
 

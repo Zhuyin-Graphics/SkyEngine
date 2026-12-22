@@ -149,7 +149,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             aurora::shared::TsaaParams params{};
             params.inverseViewProjection = (target->logicalToClip * flip * stage.view.view.projection * stage.view.view.view).Inverse();
             params.cameraPosition        = {stage.view.view.cameraPosition.x, stage.view.view.cameraPosition.y, stage.view.view.cameraPosition.z, 1};
-            params.extentJitter          = {1.f / stage.extent.width, 1.f / stage.extent.height, backend == API::VULKAN ? 1.f : -1.f, 0};
+            params.extentJitter          = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f, 0};
             PassResourceBindings bindings(aurora::shared::GetTsaaPassReflection());
             auto                 result = bindings.UniformData(aurora::shared::TsaaPassBindings::gTsaa, params);
             if (std::holds_alternative<FrameError>(result))

@@ -1138,8 +1138,7 @@ namespace {
             target.output.viewport       = {0, 1};
             target.output.extent         = {256, 128};
             target.color                 = {1, 0};
-            if (backend == API::METAL || backend == API::DX12)
-                target.logicalToClip.v[5] = -1;
+            target.logicalToClip.v[5] = -1;
         }
         const FrameBuildInputs &GetInputs() const override
         {
@@ -1307,7 +1306,7 @@ TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRo
             EXPECT_EQ(scissor.extent.height, 32u);
         }
         ASSERT_EQ(context.vertices.size(), 3u);
-        EXPECT_EQ(context.vertices.front().y, backend == API::VULKAN ? -1.f : 1.f);
+        EXPECT_EQ(context.vertices.front().y, 1.f);
         UiBuildCapture   emptyContext(backend);
         RenderUiSnapshot emptySnapshot;
         emptySnapshot.output    = emptyContext.target.output.viewport;

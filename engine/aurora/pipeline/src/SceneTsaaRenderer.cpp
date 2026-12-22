@@ -173,9 +173,6 @@ namespace sky::aurora {
         auto    flip = RenderIdentityMatrix();
         flip.v[5]    = -1;
         auto mapping = target.logicalToClip * flip;
-        // Normalize native clip Y to the texture's top-left UV convention.
-        if (info.backend == API::VULKAN)
-            mapping = flip * mapping;
         // Codes are displayed as RGB bits by the reset diagnostic; zero means compatible.
         uint32_t reset = 1;
         if (auto found = accepted.find(key); found != accepted.end()) {

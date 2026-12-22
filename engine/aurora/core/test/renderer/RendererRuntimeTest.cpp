@@ -563,14 +563,14 @@ TEST_P(RendererRuntimeTest, RotatedSurfacePreservesLogicalCameraAndMapsItsOutput
     EXPECT_EQ(probe->transform, SurfaceTransform::ROTATE_90);
     auto expectedMapping = RenderIdentityMatrix();
     expectedMapping.v[0] = expectedMapping.v[5] = 0;
-    expectedMapping.v[1]                        = 1;
+    expectedMapping.v[1]                        = -1;
     expectedMapping.v[4]                        = -1;
     for (uint32_t i = 0; i < 16; ++i) {
         EXPECT_FLOAT_EQ(probe->projection.v[i], camera.projection.v[i]) << i;
         EXPECT_FLOAT_EQ(probe->mapping.v[i], expectedMapping.v[i]) << i;
     }
     EXPECT_NEAR(probe->clip.x, .1875f, 1e-6f);
-    EXPECT_NEAR(probe->clip.y, -.15f, 1e-6f);
+    EXPECT_NEAR(probe->clip.y, .15f, 1e-6f);
     EXPECT_FLOAT_EQ(probe->clip.z, .25f);
     EXPECT_FLOAT_EQ(probe->clip.w, 1);
 }

@@ -65,9 +65,19 @@ namespace sky::aurora {
             LOG_E(TAG, "%s", message.c_str());
             return false;
         }
-        if (!reflection.pushConstants.empty()) {
-            LOG_E(TAG, "DX12 push constants require an explicit native address and are currently unsupported");
-            return false;
+        for (const auto &pc : reflection.pushConstants) {
+            if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > 128u || pc.size > 128u - pc.offset ||
+                pc.nativeRegister == UINT32_MAX) {
+                LOG_E(TAG, "DX12 push constants require an explicit 4-byte aligned native register within 128 bytes");
+                return false;
+            }
+            for (const auto &native : reflection.nativeBindings) {
+                if (native.category == ShaderNativeCategory::CBV && native.space == pc.nativeSpace && pc.nativeRegister >= native.index &&
+                    pc.nativeRegister < native.index + native.count) {
+                    LOG_E(TAG, "DX12 push constant register collides with a reflected CBV binding");
+                    return false;
+                }
+            }
         }
         if (!InitParameterTable(desc, message)) {
             LOG_E(TAG, "%s", message.c_str());

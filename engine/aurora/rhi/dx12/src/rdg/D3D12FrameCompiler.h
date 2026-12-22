@@ -38,6 +38,9 @@ namespace sky::aurora {
         };
         std::vector<DescriptorTable> tables;
         std::vector<UniformAddress>  uniforms;
+        FramePushConstants           pushConstants;
+        uint32_t                     pushConstantRootParam = INVALID_INDEX;
+        uint32_t                     pushConstantDwords    = 0;
     };
     struct D3D12RasterScope {
         uint32_t                                                       targetCount = 0;
@@ -103,6 +106,9 @@ namespace sky::aurora {
         CounterPtr<D3D12ComputePipeline>  pipeline;
         std::vector<D3D12DescriptorTable> tables;
         std::vector<D3D12UniformAddress>  uniforms;
+        FramePushConstants                pushConstants;
+        uint32_t                          pushConstantRootParam = INVALID_INDEX;
+        uint32_t                          pushConstantDwords    = 0;
         uint32_t                          groupsX = 1, groupsY = 1, groupsZ = 1;
         ID3D12Resource                   *indirect = nullptr;
         ComPtr<ID3D12CommandSignature>    indirectSignature;

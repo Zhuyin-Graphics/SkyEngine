@@ -402,6 +402,8 @@ namespace sky::aurora {
                 w.U32(p.stageFlags.value);
                 w.U32(p.offset);
                 w.U32(p.size);
+                w.U32(p.nativeRegister);
+                w.U32(p.nativeSpace);
             });
             for (const auto size : v.threadGroupSize) {
                 w.U32(size);
@@ -410,7 +412,7 @@ namespace sky::aurora {
         bool ReadReflection(Reader &r, ShaderReflection &v)
         {
             uint32_t stages = 0;
-            if (!r.U32(v.protocolVersion) || !r.Enum(v.kind) || !r.Enum(v.bindingModel) || !r.Enum(v.usage) || !r.U32(stages) ||
+            if (!r.U32(v.protocolVersion) || v.protocolVersion != ShaderReflection::kProtocolVersion || !r.Enum(v.kind) || !r.Enum(v.bindingModel) || !r.Enum(v.usage) || !r.U32(stages) ||
                 !r.Bool(v.complete) ||
                 !ReadList(r, v.vertexInputs,
                           [](Reader &r, ShaderVertexInput &input) {
@@ -429,7 +431,7 @@ namespace sky::aurora {
                           }) ||
                 !ReadList(r, v.pushConstants, [](Reader &r, PushConstantRange &p) {
                     uint32_t stages = 0;
-                    if (!r.U32(stages) || !r.U32(p.offset) || !r.U32(p.size)) {
+                    if (!r.U32(stages) || !r.U32(p.offset) || !r.U32(p.size) || !r.U32(p.nativeRegister) || !r.U32(p.nativeSpace)) {
                         return false;
                     }
                     p.stageFlags = ShaderStageFlags(stages);

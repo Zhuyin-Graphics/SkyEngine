@@ -131,3 +131,52 @@ TEST(ShaderReflectionTest, ReflectTypeInfo)
     EXPECT_EQ(block->members[3].cols, 4u);
     EXPECT_EQ(block->members[3].offset, 192u);
 }
+
+TEST(ShaderReflectionTest, ReflectPushConstantsAcrossTargets)
+{
+    const char *kPushShader = R"(
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraPushConstantAttribute {};
+
+struct DrawPush {
+    float4 color;
+    uint4  flags;
+};
+[AuroraPushConstant]
+[[vk::push_constant]] ConstantBuffer<DrawPush> gPush
+#if AURORA_TARGET_DXIL
+    : register(b7, space0)
+#endif
+;
+
+[shader("fragment")]
+float4 mainFS() : SV_Target
+{
+    return gPush.color + float4(float(gPush.flags.x), 0.0, 0.0, 0.0);
+}
+)";
+    ShaderCompilerSlang compiler;
+    for (const ShaderTarget target : {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL}) {
+        SCOPED_TRACE(static_cast<uint32_t>(target));
+        ShaderCompileDesc desc{};
+        desc.source = kPushShader;
+        desc.entry  = "mainFS";
+        desc.stage  = ShaderStageFlagBit::FS;
+        desc.target = target;
+        ShaderCompileResult result{};
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+        ASSERT_EQ(result.reflection.pushConstants.size(), 1u);
+        const auto &pc = result.reflection.pushConstants[0];
+        EXPECT_EQ(pc.stageFlags, ShaderStageFlags(ShaderStageFlagBit::FS));
+        EXPECT_EQ(pc.offset, 0u);
+        EXPECT_EQ(pc.size, 32u);
+        if (target == ShaderTarget::SPIRV) {
+            EXPECT_EQ(pc.nativeRegister, UINT32_MAX);
+        } else if (target == ShaderTarget::DXIL) {
+            EXPECT_EQ(pc.nativeRegister, 7u);
+            EXPECT_EQ(pc.nativeSpace, 0u);
+        } else if (target == ShaderTarget::MSL) {
+            EXPECT_NE(pc.nativeRegister, UINT32_MAX);
+        }
+    }
+}

@@ -144,18 +144,17 @@ namespace sky::aurora {
 
     FrameOperationResult SceneTransparentRenderer::BuildPassParams(const FrameRenderTarget       &target,
                                                                    const PreparedViewData        &view,
-                                                                   API                            backend,
+                                                                   API                            /*backend*/,
                                                                    bool                           reverseDepth,
                                                                    shared::TransparentPassParams &out)
     {
         if (!target.output.extent.width || !target.output.extent.height)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires a non-zero render target extent"};
 
-        auto flip      = RenderIdentityMatrix();
-        flip.v[5]      = -1.f;
-        const auto vp  = target.logicalToClip * flip * view.view.projection * view.view.view;
-        // Normalize native clip Y so top-left UV NDC (uv*float2(2,-2)+float2(-1,1)) matches across all backends.
-        const auto normalizedVp = (backend == API::VULKAN ? flip : RenderIdentityMatrix()) * vp;
+        auto flip               = RenderIdentityMatrix();
+        flip.v[5]               = -1.f;
+        const auto vp           = target.logicalToClip * flip * view.view.projection * view.view.view;
+        const auto normalizedVp = vp;
         const float det         = normalizedVp.Determinant();
         if (!std::isfinite(det) || std::abs(det) < 1e-12f)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires an invertible finite camera"};

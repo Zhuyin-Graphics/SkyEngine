@@ -53,6 +53,53 @@ namespace sky::aurora {
             return false;
         }
 
+        bool SpirvUsesPushConstant(std::span<const uint8_t> code)
+        {
+            if (code.size() < 20 || (code.size() % 4) != 0)
+                return false;
+            const auto word = [&](size_t idx) {
+                const auto *b = code.data() + idx * 4;
+                return uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
+            };
+            if (word(0) != 0x07230203u)
+                return false;
+            const size_t totalWords = code.size() / 4;
+            for (size_t i = 5; i < totalWords;) {
+                const uint32_t inst   = word(i);
+                const uint32_t count  = inst >> 16;
+                const uint32_t opcode = inst & 0xffffu;
+                if (!count || count > totalWords - i)
+                    return false;
+                // OpVariable (59) with StorageClass PushConstant (9).
+                if (opcode == 59u && count >= 4u && word(i + 3) == 9u)
+                    return true;
+                i += count;
+            }
+            return false;
+        }
+
+        bool IsPushConstantParam(slang::VariableLayoutReflection *var)
+        {
+            if (!var)
+                return false;
+            if (HasCategory(var, slang::ParameterCategory::PushConstantBuffer))
+                return true;
+            if (auto *typeLayout = var->getTypeLayout()) {
+                for (uint32_t i = 0; i < typeLayout->getCategoryCount(); ++i)
+                    if (typeLayout->getCategoryByIndex(i) == slang::ParameterCategory::PushConstantBuffer)
+                        return true;
+            }
+            if (auto *variable = var->getVariable()) {
+                for (uint32_t i = 0; i < variable->getUserAttributeCount(); ++i) {
+                    auto *attr = variable->getUserAttributeByIndex(i);
+                    if (attr && attr->getName() &&
+                        (std::strcmp(attr->getName(), "AuroraPushConstant") == 0 || std::strcmp(attr->getName(), "vk_push_constant") == 0))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         bool ReflectResourceType(slang::TypeLayoutReflection *layout, ShaderResource &resource, std::string &error)
         {
             auto *type = layout ? layout->getType() : nullptr;
@@ -459,16 +506,17 @@ namespace sky::aurora {
         return true;
     }
 
-    bool CollectSlangResources(slang::ProgramLayout *layout,
-                               ShaderReflection     &reflection,
-                               ShaderTarget          target,
-                               ShaderStageFlagBit    stage,
-                               slang::IMetadata     *metadata,
-                               std::string          &error,
-                               bool                  includeEntryScope,
-                               std::string_view      mslSource,
-                               std::string_view      mslEntryName,
-                               bool                  requireAttributes)
+    bool CollectSlangResources(slang::ProgramLayout    *layout,
+                               ShaderReflection        &reflection,
+                               ShaderTarget             target,
+                               ShaderStageFlagBit       stage,
+                               slang::IMetadata        *metadata,
+                               std::string             &error,
+                               bool                     includeEntryScope,
+                               std::string_view         mslSource,
+                               std::string_view         mslEntryName,
+                               bool                     requireAttributes,
+                               std::span<const uint8_t> targetCode)
     {
         reflection.bindingModel = target == ShaderTarget::SPIRV ? ShaderBindingModel::VULKAN_DESCRIPTORS
                                   : target == ShaderTarget::MSL ? ShaderBindingModel::METAL_DIRECT_ARGUMENTS
@@ -490,6 +538,65 @@ namespace sky::aurora {
                 var->getCategory() == slang::ParameterCategory::SpecializationConstant ||
                 var->getCategory() == slang::ParameterCategory::VaryingInput || var->getCategory() == slang::ParameterCategory::VaryingOutput)
                 return true;
+            if (IsPushConstantParam(var)) {
+                auto *typeLayout = var->getTypeLayout();
+                auto *element    = (type->getKind() == slang::TypeReflection::Kind::ConstantBuffer)
+                                       ? (typeLayout ? typeLayout->getElementTypeLayout() : nullptr)
+                                       : typeLayout;
+                const auto size  = element ? element->getSize(slang::ParameterCategory::Uniform) : 0;
+                if (!size || size > 128u || (size % 4u) != 0u)
+                    return Fail(error, "Push constant block must be non-empty, 4-byte aligned, and at most 128 bytes");
+                if (!metadata)
+                    return true;
+                slang::ParameterCategory usageCategory = slang::ParameterCategory::PushConstantBuffer;
+                uint32_t                 nativeReg     = UINT32_MAX;
+                uint32_t                 nativeSpace   = 0;
+                uint64_t                 querySpace    = 0;
+                uint64_t                 queryIndex    = 0;
+                if (target == ShaderTarget::DXIL) {
+                    usageCategory = HasCategory(var, slang::ParameterCategory::ConstantBuffer)
+                                        ? slang::ParameterCategory::ConstantBuffer
+                                        : slang::ParameterCategory::PushConstantBuffer;
+                    const auto idx        = var->getOffset(usageCategory);
+                    const auto spc        = var->getBindingSpace(usageCategory);
+                    const auto scopeIdx   = scope && HasCategory(scope, usageCategory) ? scope->getOffset(usageCategory) : 0;
+                    const auto scopeSpc   = scope && HasCategory(scope, usageCategory) ? scope->getBindingSpace(usageCategory) : 0;
+                    if (idx > UINT32_MAX || spc > UINT32_MAX || scopeIdx > UINT32_MAX - idx || scopeSpc > UINT32_MAX - spc)
+                        return Fail(error, "Overflowing DXIL push constant register");
+                    nativeReg   = static_cast<uint32_t>(idx + scopeIdx);
+                    nativeSpace = static_cast<uint32_t>(spc + scopeSpc);
+                    querySpace  = nativeSpace;
+                    queryIndex  = nativeReg;
+                } else if (target == ShaderTarget::MSL) {
+                    usageCategory = HasCategory(var, slang::ParameterCategory::MetalBuffer)
+                                        ? slang::ParameterCategory::MetalBuffer
+                                        : slang::ParameterCategory::PushConstantBuffer;
+                    const auto idx      = var->getOffset(usageCategory);
+                    const auto spc      = var->getBindingSpace(usageCategory);
+                    const auto scopeIdx = scope && HasCategory(scope, usageCategory) ? scope->getOffset(usageCategory) : 0;
+                    const auto scopeSpc = scope && HasCategory(scope, usageCategory) ? scope->getBindingSpace(usageCategory) : 0;
+                    if (idx > UINT32_MAX || spc > UINT32_MAX || scopeIdx > UINT32_MAX - idx || scopeSpc > UINT32_MAX - spc)
+                        return Fail(error, "Overflowing MSL push constant buffer slot");
+                    nativeReg   = static_cast<uint32_t>(idx + scopeIdx);
+                    nativeSpace = 0;
+                    querySpace  = spc + scopeSpc;
+                    queryIndex  = nativeReg;
+                }
+                bool used = false;
+                if (target == ShaderTarget::SPIRV) {
+                    // Slang's IMetadata does not mark PushConstantBuffer usage; check emitted SPIR-V OpVariable(PushConstant).
+                    used = SpirvUsesPushConstant(targetCode);
+                } else if (SLANG_FAILED(metadata->isParameterLocationUsed(static_cast<SlangParameterCategory>(usageCategory), querySpace, queryIndex,
+                                                                          used))) {
+                    return Fail(error, "Push constant usage query failed");
+                }
+                if (!used)
+                    return true;
+                if (target == ShaderTarget::MSL && !metalSlots.emplace(ShaderNativeCategory::METAL_BUFFER, nativeReg).second)
+                    return Fail(error, "Metal push constant slot collides with another buffer binding");
+                reflection.pushConstants.push_back(PushConstantRange{stage, 0u, static_cast<uint32_t>(size), nativeReg, nativeSpace});
+                return true;
+            }
             ShaderResource resource;
             if (!ReflectResourceType(var->getTypeLayout(), resource, error))
                 return false;

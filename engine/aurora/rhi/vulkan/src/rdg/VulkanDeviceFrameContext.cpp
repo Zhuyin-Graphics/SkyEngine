@@ -236,12 +236,11 @@ namespace sky::aurora {
             if (!fn.vkCreateRenderPass2 || !fn.vkDestroyRenderPass || !fn.vkCreateFramebuffer || !fn.vkDestroyFramebuffer ||
                 !fn.vkCmdBeginRenderPass2 || !fn.vkCmdNextSubpass2 || !fn.vkCmdEndRenderPass2)
                 return false;
-            compiler = std::make_unique<VulkanRenderPassCompiler>(*device);
         } else {
             if (!fn.vkCmdBeginRendering || !fn.vkCmdEndRendering)
                 return false;
-            compiler = std::make_unique<VulkanDynamicRenderingCompiler>(*device);
         }
+        compiler = std::make_unique<VulkanGraphCompiler>(*device, device->IsDynamicRenderingEnabled());
         state->maxRecordings = info.maxRecordingsPerSlot;
         if (info.parallelNum > 1) {
             if (!fn.vkCmdExecuteCommands)

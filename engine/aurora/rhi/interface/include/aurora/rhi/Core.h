@@ -471,8 +471,11 @@ namespace sky::aurora {
 
     struct PushConstantRange {
         ShaderStageFlags stageFlags;
-        uint32_t         offset;
-        uint32_t         size;
+        uint32_t         offset         = 0;
+        uint32_t         size           = 0;
+        // Native CBV register (DXIL) or [[buffer(N)]] slot (MSL); UINT32_MAX for SPIR-V / unspecified.
+        uint32_t         nativeRegister = UINT32_MAX;
+        uint32_t         nativeSpace    = 0;
     };
 
     struct IUploadStream : public RefObject {
