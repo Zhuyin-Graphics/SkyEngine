@@ -20,7 +20,9 @@ function(sky_attach_memory_stub)
 
     set(SKY_MEM_STUB_TARGET "${MEM_TARGET}")
     configure_file("${ENGINE_ROOT}/cmake/sky_memory_stub.cpp.in" "${_stub_file}" @ONLY)
-    set_source_files_properties("${_stub_file}" PROPERTIES GENERATED TRUE)
+    # Use a custom marker rather than CMake's GENERATED: configure_file outputs exist at configure
+    # time, and setting GENERATED without add_custom_command breaks Ninja Multi-Config.
+    set_source_files_properties("${_stub_file}" PROPERTIES SKY_CONFIGURE_GENERATED TRUE)
     target_sources(${MEM_TARGET} PRIVATE "${_stub_file}")
     if (MEM_LINK_STYLE STREQUAL "KEYWORD")
         target_link_libraries(${MEM_TARGET} PRIVATE SkyMemory)

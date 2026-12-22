@@ -132,6 +132,14 @@ sky_add_test(TARGET A SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated.cpp")'''
         self.rejects('compiled by multiple targets', generated + '''
 sky_add_test(TARGET B SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated.cpp")''')
 
+    def test_configure_generated_sources_are_owned_not_blanket_exempt(self):
+        generated = '''file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cfg_generated.cpp" "int main(){return 0;}")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/cfg_generated.cpp" PROPERTIES SKY_CONFIGURE_GENERATED TRUE)
+sky_add_test(TARGET A SOURCES "${CMAKE_CURRENT_BINARY_DIR}/cfg_generated.cpp")'''
+        self.accepts(generated)
+        self.rejects('compiled by multiple targets', generated + '''
+sky_add_test(TARGET B SOURCES "${CMAKE_CURRENT_BINARY_DIR}/cfg_generated.cpp")''')
+
     def test_header_only_source_is_not_compiled(self):
         self.accepts('''set_source_files_properties(../owner/impl.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
 sky_add_test(TARGET Consumer SOURCES test/main.cpp ../owner/impl.cpp LIBS Owner)''')
