@@ -36,6 +36,7 @@ if ((SKY_DEVELOP OR SKY_BUILD_TEST) AND NOT SKY_MOBILE)
 endif ()
 add_subdirectory(physics)
 add_subdirectory(adaptor)
+add_subdirectory(water)
 
 sky_plugin_apply_target_dependencies(CONFIG "${CMAKE_CURRENT_LIST_DIR}/plugin.json")
 

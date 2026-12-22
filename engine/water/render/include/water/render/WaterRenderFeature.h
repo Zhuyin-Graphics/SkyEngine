@@ -134,27 +134,6 @@ namespace sky::water {
                 uploadedGraph = 0;
             }
         };
-        struct FftH0CacheKey {
-            bool  valid         = false;
-            float fetch         = 0.f;
-            float effectiveWind = 0.f;
-            float amp0          = 0.f;
-            float amp1          = 0.f;
-            float amp2          = 0.f;
-            float windC0X       = 0.f;
-            float windC0Z       = 0.f;
-            float windC1X       = 0.f;
-            float windC1Z       = 0.f;
-            float windC2X       = 0.f;
-            float windC2Z       = 0.f;
-
-            bool Matches(const FftH0CacheKey &o) const noexcept
-            {
-                return valid && o.valid && fetch == o.fetch && effectiveWind == o.effectiveWind && amp0 == o.amp0 && amp1 == o.amp1 &&
-                       amp2 == o.amp2 && windC0X == o.windC0X && windC0Z == o.windC0Z && windC1X == o.windC1X && windC1Z == o.windC1Z &&
-                       windC2X == o.windC2X && windC2Z == o.windC2Z;
-            }
-        };
         struct PersistentBufferSlot {
             aurora::BufferPtr staging;
             aurora::BufferPtr gpu;
@@ -213,7 +192,7 @@ namespace sky::water {
         uint64_t                                                                detailImageUploadedGraph   = 0;
         aurora::FramePersistentImage                                            fftH0Image;
         bool                                                                    fftH0Supported             = true;
-        FftH0CacheKey                                                           fftH0Key{};
+        OceanFftResolvedParams                                                  fftH0Key{};
         PersistentColor1x1                                                      flowFallback;
         PersistentColor1x1                                                      fftFallback;
         PersistentColor1x1                                                      sceneFallback;

@@ -2470,6 +2470,89 @@ TEST(WaterNative, ComputeSoftMeshletUltraNearDetailAndOcclusionOnGpu)
     host.Shutdown();
 }
 
+TEST(WaterNative, FftCpuSamplingMatchesGpuHeightmapAndCustomParamsWork)
+{
+    ASSERT_NE(WaterNativeTestEnvironment::Instance(), nullptr);
+    OceanHeightmapRig rig;
+    ASSERT_TRUE(rig.Init());
+
+    OceanBodyParams defaultParams;
+    defaultParams.seaLevel                     = 0.f;
+    defaultParams.bedElevation                 = -3.f;
+    defaultParams.procedural.shoreline.enabled = false;
+
+    GerstnerWaveConfig gerstner;
+    gerstner.waveCount = 2;
+    gerstner.waves[0]  = {30.f, 0.45f, 0.35f, 0.25f, 1.f, 0.f};
+    gerstner.waves[1]  = {14.f, 0.20f, 0.30f, -0.7f, 1.1f, 0.5f};
+
+    const Uuid     oceanId = Uuid::Create();
+    OceanWaterBody ocean(oceanId, defaultParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                         std::make_unique<InfiniteOceanGeometry>(InfiniteOceanMeshSettings{512.f, 4u, 16u, 2.0f, false}));
+
+    double maxErr = 0.0;
+    std::vector<uint8_t> defaultT0;
+    for (const double t : {0.0, 0.75, 1.5, 2.25}) {
+        ocean.Step(0.0, t);
+        const auto         surf = ocean.CaptureSurface();
+        WaterSurfaceSample cpuSample;
+        ASSERT_FALSE(surf->SampleSurface({0.f, 0.f, 0.f}, WaterGlobalState{}, cpuSample));
+
+        WaterRenderFrame frame;
+        frame.enabled          = true;
+        frame.drawCount        = 1u;
+        frame.wavePhaseSeconds = t;
+        frame.draws[0]         = surf->BuildRenderDraw(WaterGlobalState{});
+
+        std::vector<uint8_t> hm;
+        ASSERT_TRUE(rig.RenderHeightmap(frame, hm));
+        if (t == 0.0)
+            defaultT0 = hm;
+        const size_t centerIdx = (static_cast<size_t>(OceanHeightmapRig::kHeight / 2u) * OceanHeightmapRig::kWidth +
+                                  (OceanHeightmapRig::kWidth / 2u)) *
+                                 4u;
+        const double gpuH = (static_cast<double>(hm[centerIdx]) / 255.0) * 6.0 - 3.0;
+        const double err  = std::abs(static_cast<double>(cpuSample.surfaceHeight) - gpuH);
+        maxErr            = std::max(maxErr, err);
+        std::fprintf(stderr, "[WaterNativeFftParity] t=%.2f cpu=%.4f gpu=%.4f err=%.4f\n", t, cpuSample.surfaceHeight, gpuH, err);
+    }
+    EXPECT_LE(maxErr, 0.25);
+
+    // Custom FFT settings visibly change the GPU heightmap.
+    OceanBodyParams customParams          = defaultParams;
+    customParams.fft.amplitudeScale       = 1.8f;
+    customParams.fft.cascadeLengths       = {280.f, 64.f, 11.f};
+    OceanWaterBody customOcean(oceanId, customParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                               std::make_unique<InfiniteOceanGeometry>(InfiniteOceanMeshSettings{512.f, 4u, 16u, 2.0f, false}));
+    customOcean.Step(0.0, 0.0);
+    WaterRenderFrame customFrame;
+    customFrame.enabled          = true;
+    customFrame.drawCount        = 1u;
+    customFrame.wavePhaseSeconds = 0.0;
+    customFrame.draws[0]         = customOcean.CaptureSurface()->BuildRenderDraw(WaterGlobalState{});
+    std::vector<uint8_t> customHm;
+    ASSERT_TRUE(rig.RenderHeightmap(customFrame, customHm));
+    const auto customDiff = CompareHeightmaps(defaultT0, customHm);
+    EXPECT_GT(customDiff.mismatchedPixels, 1000u);
+
+    // fft.enabled = false renders pure Gerstner on GPU cleanly.
+    OceanBodyParams noFftParams = defaultParams;
+    noFftParams.fft.enabled     = false;
+    OceanWaterBody gerstOcean(oceanId, noFftParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                              std::make_unique<InfiniteOceanGeometry>(InfiniteOceanMeshSettings{512.f, 4u, 16u, 2.0f, false}));
+    gerstOcean.Step(0.0, 0.0);
+    WaterRenderFrame gerstFrame;
+    gerstFrame.enabled          = true;
+    gerstFrame.drawCount        = 1u;
+    gerstFrame.wavePhaseSeconds = 0.0;
+    gerstFrame.draws[0]         = gerstOcean.CaptureSurface()->BuildRenderDraw(WaterGlobalState{});
+    std::vector<uint8_t> gerstHm;
+    ASSERT_TRUE(rig.RenderHeightmap(gerstFrame, gerstHm));
+    EXPECT_GT(ComputeHeightmapStats(gerstHm).nonZero, 1000u);
+
+    rig.Shutdown();
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

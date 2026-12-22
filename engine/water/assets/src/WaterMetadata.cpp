@@ -18,6 +18,7 @@
 #include <water/geometry/InfiniteOceanGeometry.h>
 #include <water/geometry/SimpleMeshGeometry.h>
 #include <water/wave/GerstnerWaveSimulator.h>
+#include <water/wave/WaterFftSpectrum.h>
 #include <water/wave/WaveParticleSimulator.h>
 
 namespace sky::water {
@@ -140,6 +141,29 @@ namespace sky::water {
             .Member<&OceanProceduralSettings::breakingWave>("breakingWave")
             .Member<&OceanProceduralSettings::whirlpool>("whirlpool");
 
+        context->Register<OceanFftSettings>("OceanFftSettings")
+            .Member<&OceanFftSettings::enabled>("enabled")
+            .Property(label, Any(std::string_view("Enable Compute FFT")))
+            .Member<&OceanFftSettings::fetchMeters>("fetchMeters")
+            .Property(label, Any(std::string_view("Fetch (m)")))
+            .Property(min, Any(100.f))
+            .Property(max, Any(10000000.f))
+            .Member<&OceanFftSettings::amplitudeScale>("amplitudeScale")
+            .Property(min, Any(0.f))
+            .Property(max, Any(8.f))
+            .Member<&OceanFftSettings::choppiness>("choppiness")
+            .Property(min, Any(0.f))
+            .Property(max, Any(3.f))
+            .Member<&OceanFftSettings::foamScale>("foamScale")
+            .Property(min, Any(0.f))
+            .Property(max, Any(20.f))
+            .Member<&OceanFftSettings::cascadeLengths>("cascadeLengths")
+            .Member<&OceanFftSettings::cascadeAmpBoosts>("cascadeAmpBoosts")
+            .Member<&OceanFftSettings::cascadeChopScales>("cascadeChopScales")
+            .Member<&OceanFftSettings::cascadeFoamBiases>("cascadeFoamBiases")
+            .Member<&OceanFftSettings::cascadeDirAligns>("cascadeDirAligns")
+            .Member<&OceanFftSettings::cascadeSeeds>("cascadeSeeds");
+
         context->Register<OceanBodyParams>("OceanBodyParams")
             .Member<&OceanBodyParams::enabled>("enabled")
             .Member<&OceanBodyParams::infinite>("infinite")
@@ -147,6 +171,7 @@ namespace sky::water {
             .Member<&OceanBodyParams::bedElevation>("bedElevation")
             .Member<&OceanBodyParams::boundsMin>("boundsMin")
             .Member<&OceanBodyParams::boundsMax>("boundsMax")
+            .Member<&OceanBodyParams::fft>("fft")
             .Member<&OceanBodyParams::wavelet>("wavelet")
             .Member<&OceanBodyParams::procedural>("procedural");
 
@@ -235,6 +260,31 @@ namespace sky::water {
             .Member<&BuoyancySettings::angularDrag>("angularDrag")
             .Member<&BuoyancySettings::flowDriveScale>("flowDriveScale")
             .Member<&BuoyancySettings::maxAcceleration>("maxAcceleration");
+
+        context->Register<WaterWakeSettings>("WaterWakeSettings")
+            .Member<&WaterWakeSettings::enabled>("enabled")
+            .Property(label, Any(std::string_view("Enable Wake Emission")))
+            .Member<&WaterWakeSettings::minRelativeSpeed>("minRelativeSpeed")
+            .Property(min, Any(0.f))
+            .Property(max, Any(WaterStateLimits::MAX_SPEED))
+            .Member<&WaterWakeSettings::emitIntervalSeconds>("emitIntervalSeconds")
+            .Property(min, Any(0.01f))
+            .Property(max, Any(60.f))
+            .Member<&WaterWakeSettings::amplitudeScale>("amplitudeScale")
+            .Property(min, Any(0.f))
+            .Property(max, Any(10.f))
+            .Member<&WaterWakeSettings::maxAmplitude>("maxAmplitude")
+            .Property(min, Any(0.005f))
+            .Property(max, Any(WaterStateLimits::MAX_WAVE_AMPLITUDE))
+            .Member<&WaterWakeSettings::baseRadius>("baseRadius")
+            .Property(min, Any(0.05f))
+            .Property(max, Any(WaterStateLimits::MAX_PARTICLE_RADIUS))
+            .Member<&WaterWakeSettings::dispersionSpeed>("dispersionSpeed")
+            .Property(min, Any(0.05f))
+            .Property(max, Any(WaterStateLimits::MAX_SPEED))
+            .Member<&WaterWakeSettings::lifetimeSeconds>("lifetimeSeconds")
+            .Property(min, Any(0.05f))
+            .Property(max, Any(WaterStateLimits::MAX_PARTICLE_LIFETIME));
 
         context->Register<WaterReflectionSettings>("WaterReflectionSettings")
             .Member<&WaterReflectionSettings::enabled>("enabled")

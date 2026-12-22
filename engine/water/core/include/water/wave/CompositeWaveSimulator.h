@@ -17,6 +17,7 @@ namespace sky::water {
         }
         WaterWaveSyncCapability GetSyncCapability() const override;
         WaterStatus SampleWave(const Vector2 &positionXZ, WaterWaveSample &out) const override;
+        WaterStatus SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const override;
         void        ExportGpuImpulses(std::span<Vector4> originsAndRadii,
                                       std::span<Vector4> ampsAndDirs,
                                       uint32_t          &outCount) const override;

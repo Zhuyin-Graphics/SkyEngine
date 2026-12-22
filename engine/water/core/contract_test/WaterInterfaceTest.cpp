@@ -1169,6 +1169,137 @@ TEST(WaterInterface, OctreeIsStrictlyInvariantAcrossCameraPitchAndYawAtFixedPosi
     EXPECT_GT(totalOverlaps, 0u);
 }
 
+TEST(WaterInterface, BuoyancyDetailedWakeEmitterAndBedHeightProviderContracts)
+{
+    class StaticBedProvider final : public IWaterBedHeightProvider {
+    public:
+        bool QueryBedHeight(const Vector3 &pos, float &outBedHeight) const override
+        {
+            if (pos.x < -10.f)
+                return false;
+            if (pos.x > 10.f) {
+                outBedHeight = 2.f; // dry island above sea level 0
+                return true;
+            }
+            outBedHeight = -0.25f; // shallow 0.25 m bed
+            return true;
+        }
+    };
+
+    OceanBodyParams oceanParams;
+    oceanParams.seaLevel                     = 0.f;
+    oceanParams.bedElevation                 = -40.f;
+    oceanParams.procedural.shoreline.enabled = false;
+    GerstnerWaveConfig zeroWaves;
+    zeroWaves.waveCount = 0;
+    OceanWaterBody ocean(Uuid::Create(), oceanParams, std::make_unique<GerstnerWaveSimulator>(zeroWaves),
+                         std::make_unique<InfiniteOceanGeometry>());
+    WaterfallBodyParams wfParams;
+    wfParams.topElevation = 20.f;
+    wfParams.dropHeight   = 10.f;
+    wfParams.boundsMin    = {50.f, 0.f, -5.f};
+    wfParams.boundsMax    = {60.f, 20.f, 5.f};
+    WaterfallWaterBody waterfall(Uuid::Create(), wfParams, std::make_unique<WaveParticleSimulator>(),
+                                 std::make_unique<SimpleMeshGeometry>());
+
+    WaterSnapshot snapshot;
+    snapshot.bodies            = {ocean.CaptureSurface(), waterfall.CaptureSurface()};
+    snapshot.wavePhaseSeconds  = 2.5;
+    snapshot.bedHeightProvider = std::make_shared<StaticBedProvider>();
+
+    WaterSurfaceSample s;
+    ASSERT_FALSE(snapshot.SampleSurface({0.f, 0.f, 0.f}, s));
+    EXPECT_TRUE(s.insideWaterBody);
+    EXPECT_NEAR(s.waterDepth, 0.25f, 1e-4f);
+
+    // Dry land protrudes above surface.
+    ASSERT_FALSE(snapshot.SampleSurface({15.f, 0.f, 0.f}, s));
+    EXPECT_FALSE(s.insideWaterBody);
+    EXPECT_FLOAT_EQ(s.waterDepth, 0.f);
+
+    // Missing query falls back to authored depth.
+    ASSERT_FALSE(snapshot.SampleSurface({-15.f, 0.f, 0.f}, s));
+    EXPECT_TRUE(s.insideWaterBody);
+    EXPECT_NEAR(s.waterDepth, 40.f, 1e-3f);
+
+    // Waterfall keeps its authored depth regardless of terrain bed query.
+    ASSERT_FALSE(snapshot.SampleSurface({55.f, 10.f, 0.f}, s));
+    EXPECT_TRUE(s.insideWaterBody);
+    EXPECT_EQ(s.bodyType, WaterBodyType::WATERFALL);
+    EXPECT_FLOAT_EQ(s.waterDepth, 0.5f);
+
+    // Shallow bed clamps submersion depth to real water column depth (0.25 m).
+    WaterSubmersionResult sub;
+    ASSERT_FALSE(EvaluateWaterSubmersion(snapshot, {{0.f, -0.5f, 0.f}, 0.5f}, sub));
+    EXPECT_TRUE(sub.submerged);
+    EXPECT_NEAR(sub.immersionDepth, 0.25f, 1e-4f);
+    EXPECT_NEAR(sub.submergedRatio, 0.25f, 1e-4f);
+
+    // Detailed pontoon forces conserve net force and torque, including under maxAcceleration clamp.
+    snapshot.bedHeightProvider.reset();
+    WaterRigidBodyState body;
+    body.position        = {0.f, -2.f, 0.f};
+    body.linearVelocity  = {4.f, -2.f, 0.f};
+    body.angularVelocity = {0.f, 0.f, 0.f};
+    body.mass            = 100.f;
+    const std::array<BuoyancyPontoon, 2> pontoons = {{
+        {{-1.f, 0.f, 0.f}, 0.5f, 1.f},
+        {{1.f, 0.f, 0.f}, 0.5f, 3.f},
+    }};
+    std::array<BuoyancyPontoonForce, 1> wrongSize;
+    BuoyancyForceResult                 detailed;
+    EXPECT_TRUE(EvaluateBuoyancyDetailed(snapshot, body, BuoyancySettings{}, pontoons, detailed, wrongSize).has_value());
+
+    std::array<BuoyancyPontoonForce, 2> pf;
+    BuoyancySettings                    clampedSettings;
+    clampedSettings.maxAcceleration = 5.f;
+    ASSERT_FALSE(EvaluateBuoyancyDetailed(snapshot, body, clampedSettings, pontoons, detailed, pf));
+    EXPECT_EQ(detailed.submergedPontoons, 2u);
+    const Vector3 sumForce = pf[0].force + pf[1].force;
+    EXPECT_NEAR(sumForce.x, detailed.netForce.x, 1e-3f);
+    EXPECT_NEAR(sumForce.y, detailed.netForce.y, 1e-3f);
+    EXPECT_NEAR(sumForce.z, detailed.netForce.z, 1e-3f);
+    EXPECT_LE(detailed.netForce.Length(), clampedSettings.maxAcceleration * body.mass + 1e-2f);
+
+    // Wake disturbance emitter contracts: validation, threshold, splash entry, cooldown, amplitude clamp.
+    WaterWakeSettings badWake;
+    badWake.emitIntervalSeconds = 0.f;
+    WaterWakeEmitterState wakeState;
+    WaveDisturbance       dist;
+    bool                  emitted = false;
+    EXPECT_TRUE(EvaluateWakeDisturbance(snapshot, body, detailed, badWake, 0.1, wakeState, dist, emitted).has_value());
+
+    WaterWakeSettings wakeCfg;
+    wakeCfg.minRelativeSpeed    = 1.0f;
+    wakeCfg.emitIntervalSeconds = 0.5f;
+    wakeCfg.amplitudeScale      = 0.2f;
+    wakeCfg.maxAmplitude        = 0.35f;
+
+    WaterRigidBodyState slowBody = body;
+    slowBody.linearVelocity      = {0.2f, -0.1f, 0.f};
+    ASSERT_FALSE(EvaluateWakeDisturbance(snapshot, slowBody, detailed, wakeCfg, 0.1, wakeState, dist, emitted));
+    EXPECT_FALSE(emitted);
+    EXPECT_EQ(wakeState.emittedCount, 0u);
+
+    // Splash entry from unsubmerged state fires immediately and clamps to maxAmplitude.
+    wakeState.wasSubmerged = false;
+    WaterRigidBodyState splashBody = body;
+    splashBody.linearVelocity      = {0.f, -10.f, 0.f};
+    ASSERT_FALSE(EvaluateWakeDisturbance(snapshot, splashBody, detailed, wakeCfg, 0.1, wakeState, dist, emitted));
+    EXPECT_TRUE(emitted);
+    EXPECT_EQ(wakeState.emittedCount, 1u);
+    EXPECT_FLOAT_EQ(dist.amplitude, 0.35f);
+    ASSERT_TRUE(dist.spawnWavePhaseSeconds.has_value());
+    EXPECT_DOUBLE_EQ(*dist.spawnWavePhaseSeconds, 2.5);
+
+    // Cooldown suppresses repeated emission while moving.
+    ASSERT_FALSE(EvaluateWakeDisturbance(snapshot, body, detailed, wakeCfg, 0.1, wakeState, dist, emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_FALSE(EvaluateWakeDisturbance(snapshot, body, detailed, wakeCfg, 0.45, wakeState, dist, emitted));
+    EXPECT_TRUE(emitted);
+    EXPECT_EQ(wakeState.emittedCount, 2u);
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

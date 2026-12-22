@@ -1,9 +1,13 @@
+add_library(Water.PhysicsBridge.Interface INTERFACE)
+target_include_directories(Water.PhysicsBridge.Interface INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(Water.PhysicsBridge.Interface INTERFACE Physics Framework)
+
 file(GLOB_RECURSE SRC_FILES src/* include/*)
 sky_add_library(TARGET Water.Adaptor.Static STATIC
     SOURCES ${SRC_FILES}
     PUBLIC_INC include)
 target_link_libraries(Water.Adaptor.Static
-    PUBLIC Water.Interface Framework
+    PUBLIC Water.Interface Framework Physics
     PRIVATE Water Weather.Interface)
 sky_add_module(TARGET Water.World
     SOURCES module/WaterWorldModule.cpp

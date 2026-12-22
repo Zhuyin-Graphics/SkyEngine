@@ -11,7 +11,7 @@
 
 namespace sky::water {
     struct WaterPayload {
-        static constexpr uint32_t VERSION           = 4;
+        static constexpr uint32_t VERSION           = 5;
         static constexpr size_t   MAX_PAYLOAD_BYTES = 16u * 1024u * 1024u;
 
         uint32_t version           = VERSION;

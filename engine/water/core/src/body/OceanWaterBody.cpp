@@ -7,12 +7,47 @@
 #include "WaterValidation.h"
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <water/WaterSync.h>
 #include <water/geometry/InfiniteOceanGeometry.h>
 #include <water/wave/GerstnerWaveSimulator.h>
 
 namespace sky::water {
     namespace {
+        struct OceanFftCpuCache {
+            std::mutex                              mutex;
+            OceanFftResolvedParams                  resolved;
+            std::shared_ptr<const OceanFftH0Table>  h0;
+            std::shared_ptr<const OceanFftCpuField> field;
+            double                                  phaseSeconds = -1.0;
+
+            std::shared_ptr<const OceanFftCpuField> GetOrEvaluate(const OceanFftResolvedParams &next, double phase)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                const bool sameH0 = h0 && next.MatchesH0(resolved);
+                if (sameH0 && field && phaseSeconds == phase && resolved.speedScale == next.speedScale &&
+                    resolved.foamScale == next.foamScale && resolved.lambdas == next.lambdas &&
+                    resolved.foamBiases == next.foamBiases) {
+                    return field;
+                }
+                if (!sameH0)
+                    h0 = BuildOceanFftH0Table(next);
+                resolved     = next;
+                phaseSeconds = phase;
+                field        = h0 ? OceanFftCpuField::Evaluate(next, *h0, phase) : nullptr;
+                return field;
+            }
+
+            void Reset()
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                resolved     = {};
+                h0.reset();
+                field.reset();
+                phaseSeconds = -1.0;
+            }
+        };
+
         class OceanWaterSurface final : public IWaterBodySurface {
         public:
             OceanWaterSurface(Uuid                                  inId,
@@ -20,12 +55,14 @@ namespace sky::water {
                               std::shared_ptr<const IWaterWaveField> inField,
                               WaterGeometryRenderDesc               inGeom,
                               WaterShadingSettings                  inShading,
+                              std::shared_ptr<OceanFftCpuCache>     inFftCache,
                               double                                inPhase)
                 : id(inId)
                 , params(inParams)
                 , field(std::move(inField))
                 , geomDesc(inGeom)
                 , shading(inShading)
+                , fftCache(std::move(inFftCache))
                 , phaseSeconds(inPhase)
             {
             }
@@ -51,8 +88,45 @@ namespace sky::water {
                                       const WaterGlobalState &global,
                                       WaterSurfaceSample     &out) const override
             {
-                WaterWaveSample wave;
-                if (field) {
+                GerstnerWaveConfig gerstner{0};
+                const bool hasGerstner = field && field->ExtractGerstnerConfig(gerstner);
+                if (!hasGerstner)
+                    gerstner.waveCount = 0;
+
+                const OceanFftResolvedParams fftResolved = ResolveOceanFftRuntimeParams(params.fft, gerstner, global.wind);
+                WaterWaveSample              wave;
+                if (fftResolved.active) {
+                    if (!std::isfinite(position.x) || !std::isfinite(position.z))
+                        return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Ocean sample position must be finite"};
+                    std::shared_ptr<const OceanFftCpuField> cpuField;
+                    if (fftCache) {
+                        cpuField = fftCache->GetOrEvaluate(fftResolved, phaseSeconds);
+                    } else if (const auto h0 = BuildOceanFftH0Table(fftResolved)) {
+                        cpuField = OceanFftCpuField::Evaluate(fftResolved, *h0, phaseSeconds);
+                    }
+                    if (cpuField) {
+                        const OceanFftCpuSample fftSample = cpuField->Sample({position.x, position.z});
+                        wave.displacement                 = fftSample.displacement;
+                        wave.normal                       = fftSample.normal;
+                        wave.orbitalVelocity              = fftSample.orbitalVelocity;
+                        wave.crestFoam                    = fftSample.crestFoam;
+                    }
+                    if (field) {
+                        WaterWaveSample extra;
+                        if (const auto error = field->SampleNonGerstnerWave({position.x, position.z}, extra))
+                            return error;
+                        wave.displacement += extra.displacement;
+                        wave.orbitalVelocity += extra.orbitalVelocity;
+                        wave.crestFoam = std::clamp(wave.crestFoam + extra.crestFoam, 0.f, 1.f);
+                        Vector3 combinedN{wave.normal.x + extra.normal.x, wave.normal.y + extra.normal.y - 1.f,
+                                          wave.normal.z + extra.normal.z};
+                        if (combinedN.Dot(combinedN) <= 1e-8f)
+                            combinedN = {0.f, 1.f, 0.f};
+                        else
+                            combinedN.Normalize();
+                        wave.normal = combinedN;
+                    }
+                } else if (field) {
                     if (const auto error = field->SampleWave({position.x, position.z}, wave))
                         return error;
                 }
@@ -159,10 +233,12 @@ namespace sky::water {
                     ampSum += draw.gerstner.waves[i].amplitude;
                 const float surge      = params.procedural.shoreline.enabled ? params.procedural.shoreline.surgeAmplitude : 0.f;
                 const float waveletAmp = params.wavelet.enabled ? params.wavelet.amplitude : 0.f;
+                const float fftAmpMult = params.fft.enabled ? std::max(1.f, params.fft.amplitudeScale) : 1.f;
 
+                draw.fft                            = params.fft;
                 draw.geometry                       = geomDesc;
                 draw.geometry.elevation             = draw.baseElevation;
-                draw.geometry.verticalBoundsPadding = std::max(1.f, ampSum + surge + waveletAmp + draw.whirlpoolDrawdown + 1.f);
+                draw.geometry.verticalBoundsPadding = std::max(1.f, ampSum * fftAmpMult + surge + waveletAmp + draw.whirlpoolDrawdown + 1.f);
                 draw.shading                        = shading;
                 if (params.wavelet.enabled) {
                     draw.waveletParams = {params.wavelet.amplitude, params.wavelet.frequencyScale,
@@ -199,6 +275,7 @@ namespace sky::water {
             std::shared_ptr<const IWaterWaveField> field;
             WaterGeometryRenderDesc                geomDesc;
             WaterShadingSettings                   shading;
+            std::shared_ptr<OceanFftCpuCache>      fftCache;
             double                                 phaseSeconds = 0.0;
         };
     } // namespace
@@ -212,6 +289,8 @@ namespace sky::water {
             value.boundsMin.x > value.boundsMax.x || value.boundsMin.y > value.boundsMax.y || value.boundsMin.z > value.boundsMax.z) {
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid OceanBodyParams elevations or bounds"};
         }
+        if (const auto error = ValidateOceanFftSettings(value.fft))
+            return error;
         const auto &wl = value.wavelet;
         if (!detail::InRange(wl.amplitude, 0.0, WaterStateLimits::MAX_WAVE_AMPLITUDE) ||
             !detail::InRange(wl.frequencyScale, 0.0, 1000.0) ||
@@ -259,6 +338,7 @@ namespace sky::water {
         , simulator(inSimulator ? std::move(inSimulator) : std::make_unique<GerstnerWaveSimulator>())
         , geometry(inGeometry ? std::move(inGeometry) : std::make_unique<InfiniteOceanGeometry>())
         , shading(inShading)
+        , fftCache(std::make_shared<OceanFftCpuCache>())
     {
     }
 
@@ -268,6 +348,7 @@ namespace sky::water {
         state.bodyId     = id;
         state.bodyType   = WaterBodyType::OCEAN;
         state.capability = GetSyncCapability();
+        state.oceanFft   = params.fft;
         if (state.capability.syncable && simulator) {
             WaterWaveSimulatorSyncState waveState;
             if (const auto error = simulator->ExportSyncState(waveState))
@@ -282,6 +363,10 @@ namespace sky::water {
     {
         if (state.bodyType != WaterBodyType::OCEAN || !state.capability.syncable || !state.wave.has_value())
             return WaterError{WaterErrorCode::INCOMPATIBLE, "Sync state is incompatible with OceanWaterBody"};
+        if (state.oceanFft.has_value()) {
+            if (const auto error = ValidateOceanFftSettings(*state.oceanFft))
+                return error;
+        }
         if (!simulator)
             return WaterError{WaterErrorCode::NOT_READY, "OceanWaterBody simulator unavailable"};
         return simulator->CanApplySyncState(*state.wave);
@@ -293,6 +378,11 @@ namespace sky::water {
             return error;
         if (const auto error = simulator->ApplySyncState(*state.wave, wavePhaseSeconds))
             return error;
+        if (state.oceanFft.has_value()) {
+            params.fft = *state.oceanFft;
+            if (fftCache)
+                std::static_pointer_cast<OceanFftCpuCache>(fftCache)->Reset();
+        }
         latestPhaseSeconds = wavePhaseSeconds;
         return {};
     }
@@ -331,7 +421,8 @@ namespace sky::water {
         const auto field    = simulator ? simulator->CaptureField() : nullptr;
         const auto geomDesc = geometry ? geometry->DescribeRender(params.boundsMin, params.boundsMax, params.seaLevel)
                                        : WaterGeometryRenderDesc{};
-        return std::make_shared<OceanWaterSurface>(id, params, field, geomDesc, shading, latestPhaseSeconds);
+        return std::make_shared<OceanWaterSurface>(id, params, field, geomDesc, shading,
+                                                   std::static_pointer_cast<OceanFftCpuCache>(fftCache), latestPhaseSeconds);
     }
 
     std::unique_ptr<IWaterBody> OceanWaterBody::Clone() const

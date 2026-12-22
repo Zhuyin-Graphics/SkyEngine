@@ -36,6 +36,7 @@ namespace sky::water {
         WaterStatus Restore(const WaterCheckpoint &value) override;
         WaterStatus ExportSyncState(WaterSessionSyncState &out) const override;
         WaterStatus ApplySyncState(const WaterSessionSyncState &value) override;
+        void        SetBedHeightProvider(std::shared_ptr<const IWaterBedHeightProvider> provider) override;
 
         WaterResult<uint64_t>                Enqueue(const WaterCommand &) override;
         std::shared_ptr<const WaterSnapshot> AcquireSnapshot() const override;
@@ -56,6 +57,7 @@ namespace sky::water {
         std::vector<BodyEntry>                         bodies;
         std::unique_ptr<IWaterBody>                    defaultBody;
         std::optional<Vector3>                         externalWind;
+        std::shared_ptr<const IWaterBedHeightProvider> bedHeightProvider;
         std::vector<std::pair<uint64_t, WaterCommand>> pending;
         std::vector<WaterCommandCompletion>            completions;
         mutable std::mutex                             publishedMutex;

@@ -22,7 +22,8 @@ namespace sky::water {
         constexpr uint32_t PRESET_MAGIC     = 0x57545053;
         constexpr uint32_t BODY_MAGIC       = 0x5754424F;
         constexpr uint32_t CHECKPOINT_MAGIC = 0x5754434D;
-        constexpr uint32_t VERSION          = 3;
+        constexpr uint32_t SYNC_MAGIC       = 0x57545359;
+        constexpr uint32_t VERSION          = 4;
 
         void SaveVec2(BinaryOutputArchive &ar, const Vector2 &v)
         {
@@ -121,6 +122,49 @@ namespace sky::water {
             return ar.IsValid();
         }
 
+        void SaveOceanFftSettings(BinaryOutputArchive &ar, const OceanFftSettings &f)
+        {
+            SaveBool(ar, f.enabled);
+            ar.SaveValue(f.fetchMeters);
+            ar.SaveValue(f.amplitudeScale);
+            ar.SaveValue(f.choppiness);
+            ar.SaveValue(f.foamScale);
+            for (float v : f.cascadeLengths)
+                ar.SaveValue(v);
+            for (float v : f.cascadeAmpBoosts)
+                ar.SaveValue(v);
+            for (float v : f.cascadeChopScales)
+                ar.SaveValue(v);
+            for (float v : f.cascadeFoamBiases)
+                ar.SaveValue(v);
+            for (float v : f.cascadeDirAligns)
+                ar.SaveValue(v);
+            for (uint32_t v : f.cascadeSeeds)
+                ar.SaveValue(v);
+        }
+
+        bool LoadOceanFftSettings(BinaryInputArchive &ar, OceanFftSettings &f)
+        {
+            bool ok = LoadBool(ar, f.enabled);
+            ar.LoadValue(f.fetchMeters);
+            ar.LoadValue(f.amplitudeScale);
+            ar.LoadValue(f.choppiness);
+            ar.LoadValue(f.foamScale);
+            for (float &v : f.cascadeLengths)
+                ar.LoadValue(v);
+            for (float &v : f.cascadeAmpBoosts)
+                ar.LoadValue(v);
+            for (float &v : f.cascadeChopScales)
+                ar.LoadValue(v);
+            for (float &v : f.cascadeFoamBiases)
+                ar.LoadValue(v);
+            for (float &v : f.cascadeDirAligns)
+                ar.LoadValue(v);
+            for (uint32_t &v : f.cascadeSeeds)
+                ar.LoadValue(v);
+            return ok && ar.IsValid() && !ValidateOceanFftSettings(f);
+        }
+
         void SaveOceanParams(BinaryOutputArchive &ar, const OceanBodyParams &o)
         {
             SaveBool(ar, o.enabled);
@@ -129,6 +173,7 @@ namespace sky::water {
             ar.SaveValue(o.bedElevation);
             SaveVec3(ar, o.boundsMin);
             SaveVec3(ar, o.boundsMax);
+            SaveOceanFftSettings(ar, o.fft);
             SaveBool(ar, o.wavelet.enabled);
             ar.SaveValue(o.wavelet.amplitude);
             ar.SaveValue(o.wavelet.frequencyScale);
@@ -162,6 +207,7 @@ namespace sky::water {
             ar.LoadValue(o.bedElevation);
             LoadVec3(ar, o.boundsMin);
             LoadVec3(ar, o.boundsMax);
+            ok = ok && LoadOceanFftSettings(ar, o.fft);
             ok = ok && LoadBool(ar, o.wavelet.enabled);
             ar.LoadValue(o.wavelet.amplitude);
             ar.LoadValue(o.wavelet.frequencyScale);
@@ -688,6 +734,218 @@ namespace sky::water {
         if (!ok || !archive.IsValid() || ValidateWaterCheckpoint(value))
             return Invalid(archive);
         out = value;
+        return {};
+    }
+
+    namespace {
+        void SaveSyncCapability(BinaryOutputArchive &ar, const WaterWaveSyncCapability &cap)
+        {
+            SaveBool(ar, cap.syncable);
+            SaveBool(ar, cap.hasTimeIntegration);
+        }
+
+        bool LoadSyncCapability(BinaryInputArchive &ar, WaterWaveSyncCapability &cap)
+        {
+            return LoadBool(ar, cap.syncable) && LoadBool(ar, cap.hasTimeIntegration);
+        }
+
+        bool SaveSimulatorSyncState(BinaryOutputArchive &ar, const WaterWaveSimulatorSyncState &s, uint32_t depth = 0)
+        {
+            if (depth > 8u)
+                return false;
+            ar.SaveValue(static_cast<uint32_t>(s.kind));
+            SaveSyncCapability(ar, s.capability);
+            SaveBool(ar, s.gerstner.has_value());
+            if (s.gerstner.has_value())
+                SaveGerstnerConfig(ar, *s.gerstner);
+            SaveBool(ar, s.waveParticles.has_value());
+            if (s.waveParticles.has_value()) {
+                const auto &wp = *s.waveParticles;
+                ar.SaveValue(wp.config.maxParticles);
+                ar.SaveValue(wp.config.globalDamping);
+                ar.SaveValue(wp.config.foamTransferScale);
+                ar.SaveValue(wp.nextParticleId);
+                ar.SaveValue(static_cast<uint32_t>(wp.particles.size()));
+                for (const auto &rec : wp.particles) {
+                    ar.SaveValue(rec.particleId);
+                    SaveVec2(ar, rec.originXZ);
+                    SaveVec2(ar, rec.directionXZ);
+                    ar.SaveValue(rec.amplitude);
+                    ar.SaveValue(rec.radius);
+                    ar.SaveValue(rec.dispersionSpeed);
+                    ar.SaveValue(rec.lifetimeSeconds);
+                    ar.SaveValue(rec.spawnWavePhaseSeconds);
+                }
+            }
+            ar.SaveValue(static_cast<uint32_t>(s.children.size()));
+            for (const auto &child : s.children) {
+                if (!SaveSimulatorSyncState(ar, child, depth + 1u))
+                    return false;
+            }
+            return true;
+        }
+
+        bool LoadSimulatorSyncState(BinaryInputArchive &ar, WaterWaveSimulatorSyncState &s, uint32_t depth = 0)
+        {
+            if (depth > 8u)
+                return false;
+            uint32_t rawKind = 0;
+            ar.LoadValue(rawKind);
+            if (!ar.IsValid() || rawKind >= static_cast<uint32_t>(WaterWaveSimulatorKind::END))
+                return false;
+            s.kind = static_cast<WaterWaveSimulatorKind>(rawKind);
+            if (!LoadSyncCapability(ar, s.capability))
+                return false;
+
+            bool hasGerstner = false;
+            if (!LoadBool(ar, hasGerstner))
+                return false;
+            if (hasGerstner) {
+                GerstnerWaveConfig cfg;
+                if (!LoadGerstnerConfig(ar, cfg))
+                    return false;
+                s.gerstner = cfg;
+            }
+
+            bool hasWp = false;
+            if (!LoadBool(ar, hasWp))
+                return false;
+            if (hasWp) {
+                WaveParticleSyncState wp;
+                ar.LoadValue(wp.config.maxParticles);
+                ar.LoadValue(wp.config.globalDamping);
+                ar.LoadValue(wp.config.foamTransferScale);
+                ar.LoadValue(wp.nextParticleId);
+                uint32_t count = 0;
+                ar.LoadValue(count);
+                if (!ar.IsValid() || count > WaterStateLimits::MAX_WAVE_PARTICLES)
+                    return false;
+                wp.particles.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    WaveParticleSyncRecord rec;
+                    ar.LoadValue(rec.particleId);
+                    LoadVec2(ar, rec.originXZ);
+                    LoadVec2(ar, rec.directionXZ);
+                    ar.LoadValue(rec.amplitude);
+                    ar.LoadValue(rec.radius);
+                    ar.LoadValue(rec.dispersionSpeed);
+                    ar.LoadValue(rec.lifetimeSeconds);
+                    ar.LoadValue(rec.spawnWavePhaseSeconds);
+                    if (!ar.IsValid())
+                        return false;
+                    wp.particles.push_back(rec);
+                }
+                s.waveParticles = std::move(wp);
+            }
+
+            uint32_t childCount = 0;
+            ar.LoadValue(childCount);
+            if (!ar.IsValid() || childCount > 8u)
+                return false;
+            s.children.resize(childCount);
+            for (uint32_t i = 0; i < childCount; ++i) {
+                if (!LoadSimulatorSyncState(ar, s.children[i], depth + 1u))
+                    return false;
+            }
+            return ar.IsValid();
+        }
+    } // namespace
+
+    WaterStatus SaveWaterSyncState(BinaryOutputArchive &archive, const WaterSessionSyncState &value)
+    {
+        if (const auto error = ValidateWaterSessionSyncState(value))
+            return error;
+        archive.SaveValue(SYNC_MAGIC);
+        archive.SaveValue(VERSION);
+        archive.SaveValue(value.clock.wavePhaseSeconds);
+        archive.SaveValue(value.clock.simulationSeconds);
+        archive.SaveValue(value.clock.timeScale);
+        archive.SaveValue(value.clock.authorityTick);
+        archive.SaveValue(value.clock.clockRevision);
+        SaveBool(archive, value.clock.paused);
+        SaveGlobalState(archive, value.source);
+        SaveGlobalState(archive, value.target);
+        archive.SaveValue(value.transitionStart);
+        archive.SaveValue(value.transitionDuration);
+        SaveBool(archive, value.externalWind.has_value());
+        if (value.externalWind.has_value())
+            SaveVec3(archive, *value.externalWind);
+        SaveSyncCapability(archive, value.capability);
+        archive.SaveValue(static_cast<uint32_t>(value.bodies.size()));
+        for (const auto &body : value.bodies) {
+            archive.SaveValue(body.bodyId);
+            archive.SaveValue(static_cast<uint32_t>(body.bodyType));
+            SaveSyncCapability(archive, body.capability);
+            SaveBool(archive, body.wave.has_value());
+            if (body.wave.has_value() && !SaveSimulatorSyncState(archive, *body.wave))
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Failed to serialize water simulator sync state"};
+            SaveBool(archive, body.oceanFft.has_value());
+            if (body.oceanFft.has_value())
+                SaveOceanFftSettings(archive, *body.oceanFft);
+        }
+        return WriteResult(archive);
+    }
+
+    WaterStatus LoadWaterSyncState(BinaryInputArchive &archive, WaterSessionSyncState &out)
+    {
+        if (!Header(archive, SYNC_MAGIC))
+            return Invalid(archive);
+        WaterSessionSyncState value;
+        archive.LoadValue(value.clock.wavePhaseSeconds);
+        archive.LoadValue(value.clock.simulationSeconds);
+        archive.LoadValue(value.clock.timeScale);
+        archive.LoadValue(value.clock.authorityTick);
+        archive.LoadValue(value.clock.clockRevision);
+        bool ok = LoadBool(archive, value.clock.paused);
+        ok      = ok && LoadGlobalState(archive, value.source);
+        ok      = ok && LoadGlobalState(archive, value.target);
+        archive.LoadValue(value.transitionStart);
+        archive.LoadValue(value.transitionDuration);
+        bool hasWind = false;
+        ok           = ok && LoadBool(archive, hasWind);
+        if (ok && hasWind) {
+            Vector3 w{};
+            LoadVec3(archive, w);
+            value.externalWind = w;
+        }
+        ok                 = ok && LoadSyncCapability(archive, value.capability);
+        uint32_t bodyCount = 0;
+        archive.LoadValue(bodyCount);
+        if (!ok || !archive.IsValid() || bodyCount > WaterStateLimits::MAX_WATER_BODIES)
+            return Invalid(archive);
+        value.bodies.resize(bodyCount);
+        for (uint32_t i = 0; i < bodyCount; ++i) {
+            auto &body = value.bodies[i];
+            archive.LoadValue(body.bodyId);
+            uint32_t rawType = 0;
+            archive.LoadValue(rawType);
+            if (!archive.IsValid() || rawType >= static_cast<uint32_t>(WaterBodyType::END))
+                return Invalid(archive);
+            body.bodyType = static_cast<WaterBodyType>(rawType);
+            if (!LoadSyncCapability(archive, body.capability))
+                return Invalid(archive);
+            bool hasWave = false;
+            if (!LoadBool(archive, hasWave))
+                return Invalid(archive);
+            if (hasWave) {
+                WaterWaveSimulatorSyncState wave;
+                if (!LoadSimulatorSyncState(archive, wave))
+                    return Invalid(archive);
+                body.wave = std::move(wave);
+            }
+            bool hasFft = false;
+            if (!LoadBool(archive, hasFft))
+                return Invalid(archive);
+            if (hasFft) {
+                OceanFftSettings fft;
+                if (!LoadOceanFftSettings(archive, fft))
+                    return Invalid(archive);
+                body.oceanFft = fft;
+            }
+        }
+        if (!archive.IsValid() || ValidateWaterSessionSyncState(value))
+            return Invalid(archive);
+        out = std::move(value);
         return {};
     }
 } // namespace sky::water

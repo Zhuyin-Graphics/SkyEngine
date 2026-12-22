@@ -6,6 +6,7 @@
 
 #include "WaterValidation.h"
 #include <algorithm>
+#include <cmath>
 
 namespace sky::water {
     WaterWaveSyncCapability WaterSnapshot::GetSyncCapability() const
@@ -41,7 +42,20 @@ namespace sky::water {
             return {};
         }
 
-        return best->SampleSurface(position, state, out);
+        if (const auto error = best->SampleSurface(position, state, out))
+            return error;
+        if (out.insideWaterBody && bedHeightProvider && out.bodyType != WaterBodyType::WATERFALL) {
+            float bedHeight = 0.f;
+            if (bedHeightProvider->QueryBedHeight(position, bedHeight) && std::isfinite(bedHeight)) {
+                if (bedHeight >= out.surfaceHeight) {
+                    out.waterDepth      = 0.f;
+                    out.insideWaterBody = false;
+                } else {
+                    out.waterDepth = out.surfaceHeight - bedHeight;
+                }
+            }
+        }
+        return {};
     }
 
     WaterStatus WaterSnapshot::SampleSurfaceBatch(std::span<const Vector3> positions, std::span<WaterSurfaceSample> out) const

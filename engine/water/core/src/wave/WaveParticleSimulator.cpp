@@ -67,8 +67,9 @@ namespace sky::water {
                 slopeAccum.z += dPulse * rz;
                 displacement.x -= pulse * 0.15f * rx;
                 displacement.z -= pulse * 0.15f * rz;
-                velocity.x += rx * wp.dispersionSpeed * envelope * 0.5f;
-                velocity.z += rz * wp.dispersionSpeed * envelope * 0.5f;
+                const float orbitalSpeed = wp.dispersionSpeed * std::clamp(pulse / wp.radius, -1.f, 1.f) * 0.5f;
+                velocity.x += rx * orbitalSpeed;
+                velocity.z += rz * orbitalSpeed;
             }
             foam += std::abs(pulse) * config.foamTransferScale;
         }

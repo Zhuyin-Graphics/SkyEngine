@@ -224,7 +224,8 @@ namespace sky::water {
         for (uint32_t i = 0; i < header.drawCount; ++i) {
             const size_t drawOffset = static_cast<size_t>(offset + static_cast<uint64_t>(i) * sizeof(WireDrawRecord));
             const size_t baseDraw   = drawOffset + offsetof(WireDrawRecord, draw);
-            if (!ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, followCamera)) ||
+            if (!ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, fft) + offsetof(OceanFftSettings, enabled)) ||
+                !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, followCamera)) ||
                 !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, doubleSided)) ||
                 !ValidateShadingBools(payload, baseDraw + offsetof(WaterRenderBodyDraw, shading))) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid draw bool representation in water payload"};

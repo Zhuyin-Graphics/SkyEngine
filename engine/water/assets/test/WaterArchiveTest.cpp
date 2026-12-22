@@ -152,6 +152,7 @@ TEST(WaterAssets, MetadataRegistersSeparatedTypes)
     EXPECT_NE(ctx->FindType("WaterDebugView"), nullptr);
     EXPECT_NE(ctx->FindType("GerstnerWaveConfig"), nullptr);
     EXPECT_NE(ctx->FindType("WaveParticleSimulatorConfig"), nullptr);
+    EXPECT_NE(ctx->FindType("OceanFftSettings"), nullptr);
     EXPECT_NE(ctx->FindType("OceanBodyParams"), nullptr);
     EXPECT_NE(ctx->FindType("RiverBodyParams"), nullptr);
     EXPECT_NE(ctx->FindType("LakeBodyParams"), nullptr);
@@ -368,6 +369,133 @@ TEST(WaterAssets, VersionMismatchAndCorruptDebugViewAreRejected)
         EXPECT_TRUE(LoadWaterCheckpoint(in, loadedCp).has_value());
     }
     EXPECT_EQ(loadedCp.tick, 123u);
+}
+
+TEST(WaterAssets, V4OceanFftAndSyncStateBinaryRoundTripAndCorruptionRejection)
+{
+    OceanBodyParams oceanParams;
+    oceanParams.fft.enabled           = true;
+    oceanParams.fft.fetchMeters       = 120000.f;
+    oceanParams.fft.amplitudeScale    = 1.65f;
+    oceanParams.fft.choppiness        = 1.25f;
+    oceanParams.fft.foamScale         = 3.4f;
+    oceanParams.fft.cascadeLengths    = {420.f, 88.f, 16.f};
+    oceanParams.fft.cascadeAmpBoosts  = {2.0f, 1.4f, 0.85f};
+    oceanParams.fft.cascadeChopScales = {1.5f, 1.3f, 1.1f};
+    oceanParams.fft.cascadeFoamBiases = {0.95f, 0.82f, 0.72f};
+    oceanParams.fft.cascadeDirAligns  = {0.8f, 0.5f, 0.2f};
+    oceanParams.fft.cascadeSeeds      = {111u, 222u, 333u};
+
+    OceanWaterBody oceanBody(Uuid::Create(), oceanParams, std::make_unique<GerstnerWaveSimulator>(),
+                             std::make_unique<InfiniteOceanGeometry>());
+    std::stringstream bodySs;
+    {
+        OStreamArchive      os(bodySs);
+        BinaryOutputArchive out(os);
+        ASSERT_FALSE(SaveWaterBody(out, oceanBody));
+    }
+    std::unique_ptr<IWaterBody> loadedBody;
+    {
+        std::istringstream isRaw(bodySs.str());
+        IStreamArchive     is(isRaw);
+        BinaryInputArchive in(is);
+        ASSERT_FALSE(LoadWaterBody(in, loadedBody));
+    }
+    ASSERT_NE(loadedBody, nullptr);
+    const auto &loadedFft = static_cast<const OceanWaterBody &>(*loadedBody).GetParams().fft;
+    EXPECT_TRUE(loadedFft.enabled);
+    EXPECT_FLOAT_EQ(loadedFft.fetchMeters, 120000.f);
+    EXPECT_FLOAT_EQ(loadedFft.amplitudeScale, 1.65f);
+    EXPECT_FLOAT_EQ(loadedFft.cascadeLengths[0], 420.f);
+    EXPECT_EQ(loadedFft.cascadeSeeds[2], 333u);
+
+    // Build a full multi-body WaterSessionSyncState with custom oceanFft, WaveParticle records, and externalWind.
+    WaterSessionSyncState sync;
+    sync.clock.wavePhaseSeconds  = 7.5;
+    sync.clock.simulationSeconds = 12.25;
+    sync.clock.timeScale         = 1.25;
+    sync.clock.authorityTick     = 48;
+    sync.clock.clockRevision     = 3;
+    sync.clock.paused            = false;
+    sync.source.wind             = {2.f, 0.f, 1.f};
+    sync.target.wind             = {5.f, 0.f, -2.f};
+    sync.transitionStart         = 10.0;
+    sync.transitionDuration      = 4.0;
+    sync.externalWind            = Vector3{6.f, 0.f, 3.f};
+    sync.capability              = {true, false};
+
+    WaterBodySyncState oceanSync;
+    oceanSync.bodyId     = Uuid::Create();
+    oceanSync.bodyType   = WaterBodyType::OCEAN;
+    oceanSync.capability = {true, false};
+    oceanSync.oceanFft   = oceanParams.fft;
+    WaterWaveSimulatorSyncState compWave;
+    compWave.kind       = WaterWaveSimulatorKind::COMPOSITE;
+    compWave.capability = {true, false};
+    WaterWaveSimulatorSyncState gChild;
+    gChild.kind       = WaterWaveSimulatorKind::GERSTNER;
+    gChild.capability = {true, false};
+    gChild.gerstner   = GerstnerWaveConfig{};
+    WaterWaveSimulatorSyncState wpChild;
+    wpChild.kind       = WaterWaveSimulatorKind::WAVE_PARTICLE;
+    wpChild.capability = {true, false};
+    WaveParticleSyncState wpState;
+    wpState.nextParticleId = 4u;
+    wpState.particles.push_back({3u, {4.f, -5.f}, {1.f, 0.f}, 0.6f, 5.f, 4.5f, 3.f, 7.0});
+    wpChild.waveParticles = std::move(wpState);
+    compWave.children     = {gChild, wpChild};
+    oceanSync.wave        = std::move(compWave);
+    sync.bodies.push_back(std::move(oceanSync));
+
+    std::stringstream syncSs;
+    {
+        OStreamArchive      os(syncSs);
+        BinaryOutputArchive out(os);
+        ASSERT_FALSE(SaveWaterSyncState(out, sync));
+    }
+    WaterSessionSyncState loadedSync;
+    {
+        std::istringstream isRaw(syncSs.str());
+        IStreamArchive     is(isRaw);
+        BinaryInputArchive in(is);
+        ASSERT_FALSE(LoadWaterSyncState(in, loadedSync));
+    }
+    EXPECT_DOUBLE_EQ(loadedSync.clock.wavePhaseSeconds, 7.5);
+    ASSERT_TRUE(loadedSync.externalWind.has_value());
+    EXPECT_FLOAT_EQ(loadedSync.externalWind->x, 6.f);
+    ASSERT_EQ(loadedSync.bodies.size(), 1u);
+    ASSERT_TRUE(loadedSync.bodies[0].oceanFft.has_value());
+    EXPECT_FLOAT_EQ(loadedSync.bodies[0].oceanFft->amplitudeScale, 1.65f);
+    ASSERT_TRUE(loadedSync.bodies[0].wave.has_value());
+    ASSERT_EQ(loadedSync.bodies[0].wave->children.size(), 2u);
+    ASSERT_TRUE(loadedSync.bodies[0].wave->children[1].waveParticles.has_value());
+    EXPECT_EQ(loadedSync.bodies[0].wave->children[1].waveParticles->particles.size(), 1u);
+    EXPECT_EQ(loadedSync.bodies[0].wave->children[1].waveParticles->particles[0].particleId, 3u);
+
+    // Reject v3 version mismatch, truncation, and preserve destination out.
+    WaterSessionSyncState preserved;
+    preserved.clock.authorityTick = 999u;
+    std::string badVer            = syncSs.str();
+    const uint32_t v3             = 3u;
+    std::memcpy(badVer.data() + 4, &v3, sizeof(v3));
+    {
+        std::istringstream isRaw(badVer);
+        IStreamArchive     is(isRaw);
+        BinaryInputArchive in(is);
+        EXPECT_TRUE(LoadWaterSyncState(in, preserved).has_value());
+    }
+    EXPECT_EQ(preserved.clock.authorityTick, 999u);
+
+    std::string truncated = syncSs.str();
+    truncated.resize(truncated.size() / 2u);
+    {
+        std::istringstream isRaw(truncated);
+        IStreamArchive     is(isRaw);
+        BinaryInputArchive in(is);
+        EXPECT_TRUE(LoadWaterSyncState(in, preserved).has_value());
+    }
+    EXPECT_EQ(preserved.clock.authorityTick, 999u);
+    EXPECT_NE(SerializationContext::Get()->FindType("WaterWakeSettings"), nullptr);
 }
 
 int main(int argc, char **argv)

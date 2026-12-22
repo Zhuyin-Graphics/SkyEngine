@@ -17,6 +17,7 @@
 #include <water/WaterCommon.h>
 #include <water/geometry/IWaterGeometry.h>
 #include <water/wave/GerstnerWaveSimulator.h>
+#include <water/wave/WaterFftSpectrum.h>
 
 namespace sky::water {
     enum class WaterDebugView : uint32_t {
@@ -131,6 +132,7 @@ namespace sky::water {
         Uuid                                                          customMeshAsset;
         Uuid                                                          flowMapAsset;
         GerstnerWaveConfig                                            gerstner{0};
+        OceanFftSettings                                              fft;
         uint32_t                                                      gpuImpulseCount = 0;
         std::array<Vector4, WaterStateLimits::MAX_GPU_WAVE_IMPULSES>  impulseOriginsRadii{};
         std::array<Vector4, WaterStateLimits::MAX_GPU_WAVE_IMPULSES>  impulseAmpsDirs{};

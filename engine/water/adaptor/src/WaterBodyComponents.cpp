@@ -3,6 +3,7 @@
 //
 
 #include <water/world/WaterBodyComponents.h>
+#include <water/world/WaterBuoyancyComponent.h>
 
 #include <algorithm>
 #include <cmath>
@@ -790,6 +791,7 @@ namespace sky::water {
         LakeWaterComponent::Reflect(context);
         WaterfallWaterComponent::Reflect(context);
         WaterSurfaceDrifterComponent::Reflect(context);
+        WaterBuoyancyComponent::Reflect(context);
     }
 
     bool WaterDrifterRegistry::Attach(const Uuid &world, WaterSurfaceDrifterComponent &component)

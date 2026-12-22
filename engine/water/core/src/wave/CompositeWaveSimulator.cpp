@@ -58,6 +58,40 @@ namespace sky::water {
         return {};
     }
 
+    WaterStatus CompositeWaveField::SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const
+    {
+        if (!std::isfinite(positionXZ.x) || !std::isfinite(positionXZ.y))
+            return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Composite wave sample position must be finite"};
+
+        Vector3 displacement{};
+        Vector3 normalAccum{0.f, 0.f, 0.f};
+        Vector3 velocity{};
+        float   foam = 0.f;
+
+        for (const auto &f : fields) {
+            if (!f)
+                continue;
+            WaterWaveSample sub;
+            if (const auto error = f->SampleNonGerstnerWave(positionXZ, sub))
+                return error;
+            displacement += sub.displacement;
+            normalAccum += Vector3{sub.normal.x, sub.normal.y, sub.normal.z};
+            velocity += sub.orbitalVelocity;
+            foam += sub.crestFoam;
+        }
+
+        if (normalAccum.Dot(normalAccum) <= 1e-8f) {
+            normalAccum = {0.f, 1.f, 0.f};
+        } else {
+            normalAccum.Normalize();
+        }
+        out.displacement    = displacement;
+        out.normal          = normalAccum;
+        out.orbitalVelocity = velocity;
+        out.crestFoam       = std::clamp(foam, 0.f, 1.f);
+        return {};
+    }
+
     void CompositeWaveField::ExportGpuImpulses(std::span<Vector4> originsAndRadii,
                                                std::span<Vector4> ampsAndDirs,
                                                uint32_t          &outCount) const

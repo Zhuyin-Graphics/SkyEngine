@@ -94,6 +94,10 @@ namespace sky::water {
             if (const auto error = ValidateWaterWaveSimulatorSyncState(*value.wave))
                 return error;
         }
+        if (value.oceanFft.has_value()) {
+            if (const auto error = ValidateOceanFftSettings(*value.oceanFft))
+                return error;
+        }
         return {};
     }
 

@@ -654,6 +654,147 @@ TEST(Water, SessionSyncPropagatesNonSyncableFlagAndPreservesTransactionality)
     EXPECT_DOUBLE_EQ(session.AcquireSnapshot()->wavePhaseSeconds, beforePhase);
 }
 
+TEST(Water, OceanFftSettingsValidateComposeWithParticlesAndSync)
+{
+    OceanFftSettings valid;
+    EXPECT_FALSE(ValidateOceanFftSettings(valid));
+
+    OceanFftSettings badOrder = valid;
+    badOrder.cascadeLengths   = {100.f, 120.f, 20.f};
+    EXPECT_TRUE(ValidateOceanFftSettings(badOrder).has_value());
+
+    OceanFftSettings badAmp = valid;
+    badAmp.amplitudeScale   = -0.5f;
+    EXPECT_TRUE(ValidateOceanFftSettings(badAmp).has_value());
+
+    OceanFftSettings badFetch = valid;
+    badFetch.fetchMeters      = 10.f;
+    EXPECT_TRUE(ValidateOceanFftSettings(badFetch).has_value());
+
+    // Default and scaled FFT CPU sampling must differ proportionally and respect fft.enabled = false.
+    GerstnerWaveConfig gerstner;
+    gerstner.waveCount = 2;
+    gerstner.waves[0]  = {30.f, 0.45f, 0.35f, 0.25f, 1.f, 0.f};
+    gerstner.waves[1]  = {14.f, 0.20f, 0.30f, -0.7f, 1.1f, 0.5f};
+
+    OceanBodyParams defaultParams;
+    OceanBodyParams scaledParams;
+    scaledParams.fft.amplitudeScale = 1.8f;
+    OceanBodyParams gerstnerOnlyParams;
+    gerstnerOnlyParams.fft.enabled = false;
+
+    const Uuid oceanId = Uuid::Create();
+    OceanWaterBody defaultOcean(oceanId, defaultParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                                std::make_unique<InfiniteOceanGeometry>());
+    OceanWaterBody scaledOcean(oceanId, scaledParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                               std::make_unique<InfiniteOceanGeometry>());
+    OceanWaterBody gerstnerOcean(oceanId, gerstnerOnlyParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                                 std::make_unique<InfiniteOceanGeometry>());
+
+    defaultOcean.Step(0.0, 1.25);
+    scaledOcean.Step(0.0, 1.25);
+    gerstnerOcean.Step(0.0, 1.25);
+
+    WaterSurfaceSample sDef, sScaled, sGerst, sDirectGerst;
+    ASSERT_FALSE(defaultOcean.CaptureSurface()->SampleSurface({12.f, 0.f, -8.f}, WaterGlobalState{}, sDef));
+    ASSERT_FALSE(scaledOcean.CaptureSurface()->SampleSurface({12.f, 0.f, -8.f}, WaterGlobalState{}, sScaled));
+    ASSERT_FALSE(gerstnerOcean.CaptureSurface()->SampleSurface({12.f, 0.f, -8.f}, WaterGlobalState{}, sGerst));
+    WaterWaveSample rawGerst;
+    ASSERT_FALSE(GerstnerWaveField(gerstner, 1.25).SampleWave({12.f, -8.f}, rawGerst));
+    EXPECT_NEAR(sGerst.surfaceHeight, rawGerst.displacement.y, 1e-4f);
+    EXPECT_NE(std::abs(sDef.surfaceHeight - sScaled.surfaceHeight), 0.f);
+    EXPECT_NE(std::abs(sDef.surfaceHeight - sGerst.surfaceHeight), 0.f);
+
+    // Composite FFT + WaveParticle must preserve disturbance impulse without double-counting Gerstner.
+    auto compSim = std::make_unique<CompositeWaveSimulator>();
+    compSim->AddSimulator(std::make_unique<GerstnerWaveSimulator>(gerstner));
+    compSim->AddSimulator(std::make_unique<WaveParticleSimulator>());
+    OceanWaterBody compOcean(oceanId, defaultParams, std::move(compSim), std::make_unique<InfiniteOceanGeometry>());
+    compOcean.Step(0.0, 1.25);
+    WaterSurfaceSample beforeImp, afterImp;
+    ASSERT_FALSE(compOcean.CaptureSurface()->SampleSurface({0.f, 0.f, 0.f}, WaterGlobalState{}, beforeImp));
+    // With zero impulses, composite FFT surface matches Gerstner-only FFT ocean identically.
+    WaterSurfaceSample baseAtOrigin;
+    ASSERT_FALSE(defaultOcean.CaptureSurface()->SampleSurface({0.f, 0.f, 0.f}, WaterGlobalState{}, baseAtOrigin));
+    EXPECT_NEAR(beforeImp.surfaceHeight, baseAtOrigin.surfaceHeight, 1e-4f);
+
+    WaveDisturbance imp;
+    imp.originXZ              = {0.f, 0.f};
+    imp.amplitude             = 0.75f;
+    imp.radius                = 5.f;
+    imp.dispersionSpeed       = 4.f;
+    imp.lifetimeSeconds       = 3.f;
+    imp.spawnWavePhaseSeconds = 1.25;
+    ASSERT_FALSE(compOcean.ApplyDisturbance(imp));
+    ASSERT_FALSE(compOcean.CaptureSurface()->SampleSurface({0.f, 0.f, 0.f}, WaterGlobalState{}, afterImp));
+    EXPECT_NEAR(afterImp.surfaceHeight - beforeImp.surfaceHeight, 0.75f, 1e-3f);
+
+    // ExportSyncState / ApplySyncState propagates custom OceanFftSettings cleanly.
+    WaterSession srv, cli;
+    WaterConfig  cfg;
+    cfg.stepSeconds        = 0.1;
+    cfg.enableDefaultOcean = false;
+    ASSERT_FALSE(srv.Init(cfg, Uuid::Create(), 1));
+    ASSERT_FALSE(cli.Init(cfg, Uuid::Create(), 1));
+    std::array<SyncedWaterBodyInput, 1> srvBodies = {{
+        {oceanId, 1,
+         std::make_unique<OceanWaterBody>(oceanId, scaledParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                                          std::make_unique<InfiniteOceanGeometry>())},
+    }};
+    std::array<SyncedWaterBodyInput, 1> cliBodies = {{
+        {oceanId, 1,
+         std::make_unique<OceanWaterBody>(oceanId, defaultParams, std::make_unique<GerstnerWaveSimulator>(gerstner),
+                                          std::make_unique<InfiniteOceanGeometry>())},
+    }};
+    srv.SyncBodies(srvBodies);
+    cli.SyncBodies(cliBodies);
+    ASSERT_FALSE(srv.Advance(0.5));
+    WaterSessionSyncState sync;
+    ASSERT_FALSE(srv.ExportSyncState(sync));
+    ASSERT_TRUE(sync.bodies[0].oceanFft.has_value());
+    EXPECT_FLOAT_EQ(sync.bodies[0].oceanFft->amplitudeScale, 1.8f);
+    ASSERT_FALSE(cli.ApplySyncState(sync));
+
+    WaterSurfaceSample srvS, cliS;
+    ASSERT_FALSE(srv.AcquireSnapshot()->SampleSurface({18.f, 0.f, 9.f}, srvS));
+    ASSERT_FALSE(cli.AcquireSnapshot()->SampleSurface({18.f, 0.f, 9.f}, cliS));
+    EXPECT_NEAR(srvS.surfaceHeight, cliS.surfaceHeight, 1e-5f);
+    EXPECT_NEAR(srvS.normal.x, cliS.normal.x, 1e-5f);
+    EXPECT_NEAR(srvS.normal.z, cliS.normal.z, 1e-5f);
+}
+
+TEST(Water, BedHeightProviderPropagatesToPublishedSnapshots)
+{
+    class FlatBed final : public IWaterBedHeightProvider {
+    public:
+        explicit FlatBed(float h) : height(h) {}
+        bool QueryBedHeight(const Vector3 &, float &outBedHeight) const override
+        {
+            outBedHeight = height;
+            return true;
+        }
+        float height = -5.f;
+    };
+
+    WaterConfig cfg;
+    cfg.stepSeconds = 0.1;
+    WaterSession session;
+    ASSERT_FALSE(session.Init(cfg, Uuid::Create(), 1));
+
+    WaterSurfaceSample sample;
+    ASSERT_FALSE(session.AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_GT(sample.waterDepth, 10.f);
+
+    session.SetBedHeightProvider(std::make_shared<FlatBed>(-3.f));
+    ASSERT_FALSE(session.AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_TRUE(sample.insideWaterBody);
+    EXPECT_NEAR(sample.waterDepth, sample.surfaceHeight + 3.f, 1e-4f);
+
+    session.SetBedHeightProvider(nullptr);
+    ASSERT_FALSE(session.AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_GT(sample.waterDepth, 10.f);
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

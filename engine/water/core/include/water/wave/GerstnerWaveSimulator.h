@@ -41,6 +41,7 @@ namespace sky::water {
             return {true, false};
         }
         WaterStatus SampleWave(const Vector2 &positionXZ, WaterWaveSample &out) const override;
+        WaterStatus SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const override;
         bool        ExtractGerstnerConfig(GerstnerWaveConfig &out) const override;
         double      GetWavePhaseSeconds() const
         {

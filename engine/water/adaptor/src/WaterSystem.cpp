@@ -5,14 +5,18 @@
 #include <water/world/WaterSystem.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <framework/interface/Interface.h>
 #include <framework/world/Actor.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldSubSystemRegistry.h>
+#include <physics/IPhysicsSystem.h>
 #include <water/WaterIntegration.h>
+#include <water/WaterPhysics.h>
 #include <water/WaterSession.h>
 #include <water/world/WaterBodyComponents.h>
+#include <water/world/WaterBuoyancyComponent.h>
 #include <weather/IWeatherSession.h>
 
 namespace sky::water {
@@ -54,8 +58,147 @@ namespace sky::water {
             return WaterBodyRegistry::Get()->QueryWeatherBinding(world, out);
         }
 
-        bool                            active = false;
-        std::unordered_map<Uuid, Entry> entries;
+        WaterStatus SetBedHeightProvider(const Uuid &world, std::shared_ptr<const IWaterBedHeightProvider> provider) override
+        {
+            if (!active)
+                return WaterError{WaterErrorCode::NOT_READY, "Water World service is unavailable"};
+            if (!world)
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Water bed height binding requires a valid World identity"};
+            if (provider)
+                bedProviders[world] = provider;
+            else
+                bedProviders.erase(world);
+            if (const auto found = entries.find(world); found != entries.end() && found->second.session)
+                found->second.session->SetBedHeightProvider(std::move(provider));
+            return {};
+        }
+
+        bool                                                                     active = false;
+        std::unordered_map<Uuid, Entry>                                          entries;
+        std::unordered_map<Uuid, std::shared_ptr<const IWaterBedHeightProvider>> bedProviders;
+    };
+
+    class WaterPhysicsStepBridge final : public phy::IPhysicsStepListener {
+    public:
+        WaterPhysicsStepBridge(const Uuid                    &worldId,
+                               std::weak_ptr<WaterSession>    session,
+                               phy::IPhysicsSystem           *physicsSystem)
+            : worldId(worldId), session(std::move(session)), physicsSystem(physicsSystem)
+        {
+        }
+
+        bool Matches(const Uuid &id, const std::shared_ptr<WaterSession> &currentSession, const phy::IPhysicsSystem *currentPhysics) const
+        {
+            return active && worldId == id && physicsSystem == currentPhysics && session.lock() == currentSession;
+        }
+
+        void Detach()
+        {
+            active = false;
+            if (physicsSystem) {
+                physicsSystem->RemoveStepListener(this);
+                physicsSystem = nullptr;
+            }
+        }
+
+        phy::PhysicsStatus BeforePhysicsStep(phy::IPhysicsWorld &physicsWorld, float delta) override
+        {
+            if (!active || !std::isfinite(delta) || delta <= 0.f)
+                return {};
+            const auto liveSession = session.lock();
+            if (!liveSession)
+                return {};
+            const auto snapshot = liveSession->AcquireSnapshot();
+            if (!snapshot || snapshot->stopped || snapshot->paused || snapshot->bodies.empty())
+                return {};
+
+            std::vector<WaterBuoyancyComponent *> components;
+            WaterBuoyancyRegistry::Get()->CollectBuoyancyComponents(worldId, components);
+            if (components.empty())
+                return {};
+
+            std::array<BuoyancyPontoonForce, MAX_BUOYANCY_PONTOONS> pontoonForces;
+            for (auto *comp : components) {
+                if (!comp)
+                    continue;
+                const auto &settings = comp->GetSettings();
+                if (!settings.enabled || settings.pontoonCount == 0u || settings.pontoonCount > MAX_BUOYANCY_PONTOONS)
+                    continue;
+
+                WaterPhysicsBodyBinding binding;
+                if (!comp->ResolvePhysicsBody(binding) || !phy::IsValid(binding.objectId) || !binding.dynamic ||
+                    !physicsWorld.HasObject(binding.objectId)) {
+                    continue;
+                }
+
+                Transform trs;
+                Vector3   linVel{};
+                Vector3   angVel{};
+                if (!physicsWorld.GetBodyTransform(binding.objectId, trs) ||
+                    !physicsWorld.GetBodyVelocity(binding.objectId, linVel, angVel)) {
+                    continue;
+                }
+
+                const float effectiveMass = settings.massOverride > 0.f ? settings.massOverride : binding.mass;
+                if (!std::isfinite(effectiveMass) || effectiveMass <= 0.f)
+                    continue;
+
+                WaterRigidBodyState rbState;
+                rbState.position        = trs.translation;
+                rbState.rotation        = trs.rotation;
+                rbState.linearVelocity  = linVel;
+                rbState.angularVelocity = angVel;
+                rbState.mass            = effectiveMass;
+
+                const std::span<const BuoyancyPontoon> pontoonsSpan(settings.pontoons.data(), settings.pontoonCount);
+                const std::span<BuoyancyPontoonForce>  forcesSpan(pontoonForces.data(), settings.pontoonCount);
+                BuoyancyForceResult                    result;
+                if (EvaluateBuoyancyDetailed(*snapshot, rbState, settings.buoyancy, pontoonsSpan, result, forcesSpan))
+                    continue;
+
+                comp->SetLastBuoyancyResult(result);
+                if (result.submergedPontoons > 0u) {
+                    physicsWorld.Wake(binding.objectId);
+                    for (const auto &pf : forcesSpan) {
+                        if (pf.submerged)
+                            physicsWorld.ApplyForce(binding.objectId, pf.force, pf.worldPosition);
+                    }
+                    if (settings.buoyancy.angularDrag > 0.f && result.submergedRatio > 0.f) {
+                        const float decay = std::exp(-settings.buoyancy.angularDrag * result.submergedRatio * delta);
+                        physicsWorld.SetBodyVelocity(binding.objectId, linVel, angVel * decay);
+                    }
+                }
+
+                WaveDisturbance disturbance;
+                bool            emitted = false;
+                if (!EvaluateWakeDisturbance(*snapshot, rbState, result, settings.wake, static_cast<double>(delta),
+                                             comp->MutableWakeState(), disturbance, emitted) &&
+                    emitted) {
+                    WaterCommand cmd;
+                    cmd.type        = WaterCommandType::APPLY_WAVE_DISTURBANCE;
+                    cmd.disturbance = disturbance;
+                    (void)liveSession->Enqueue(cmd);
+                }
+            }
+            return {};
+        }
+
+        phy::PhysicsStatus AfterPhysicsStep(phy::IPhysicsWorld &, float) override
+        {
+            return {};
+        }
+
+        void OnPhysicsWorldClosing(phy::IPhysicsWorld &) override
+        {
+            active        = false;
+            physicsSystem = nullptr;
+        }
+
+    private:
+        Uuid                        worldId;
+        std::weak_ptr<WaterSession> session;
+        phy::IPhysicsSystem        *physicsSystem = nullptr;
+        bool                        active        = true;
     };
 
     namespace {
@@ -105,8 +248,45 @@ namespace sky::water {
         return {};
     }
 
+    void WaterSystem::SetBedHeightProvider(std::shared_ptr<const IWaterBedHeightProvider> provider)
+    {
+        if (identity)
+            (void)WaterWorldProvider::Get()->SetBedHeightProvider(identity, std::move(provider));
+        else if (session)
+            session->SetBedHeightProvider(std::move(provider));
+    }
+
+    void WaterSystem::DetachPhysicsBridge()
+    {
+        if (physicsBridge) {
+            physicsBridge->Detach();
+            physicsBridge.reset();
+        }
+    }
+
+    void WaterSystem::SyncPhysicsBridge()
+    {
+        if (!world || !session) {
+            DetachPhysicsBridge();
+            return;
+        }
+        auto *physicsSystem = static_cast<phy::IPhysicsSystem *>(world->GetSubSystem(Name(phy::PHYSICS_SYSTEM_NAME.data())));
+        if (!physicsSystem || !physicsSystem->GetWorld()) {
+            DetachPhysicsBridge();
+            return;
+        }
+        if (physicsBridge && physicsBridge->Matches(identity, session, physicsSystem))
+            return;
+        DetachPhysicsBridge();
+        auto bridge = std::make_shared<WaterPhysicsStepBridge>(identity, session, physicsSystem);
+        if (physicsSystem->AddStepListener(bridge))
+            physicsBridge = std::move(bridge);
+    }
+
     void WaterSystem::ResetSession()
     {
+        DetachPhysicsBridge();
+        const Uuid oldIdentity = identity;
         RemoveSession(identity, session);
         session.reset();
         identity       = world->GetRuntimeId();
@@ -115,10 +295,18 @@ namespace sky::water {
             lastError = WaterError{WaterErrorCode::NOT_READY, "Water World service is unavailable"};
             return;
         }
+        if (oldIdentity && oldIdentity != identity && provider.bedProviders.find(identity) == provider.bedProviders.end()) {
+            if (const auto oldBed = provider.bedProviders.find(oldIdentity); oldBed != provider.bedProviders.end()) {
+                provider.bedProviders[identity] = oldBed->second;
+                provider.bedProviders.erase(oldBed);
+            }
+        }
         auto next = std::make_shared<WaterSession>();
         lastError = next->Init(config, identity, ++generation);
         if (lastError)
             return;
+        if (const auto found = provider.bedProviders.find(identity); found != provider.bedProviders.end())
+            next->SetBedHeightProvider(found->second);
         if (!provider.entries.emplace(identity, WaterWorldProvider::Entry{world, next}).second) {
             next->Stop();
             lastError = WaterError{WaterErrorCode::BUSY, "Duplicate Water World binding"};
@@ -135,6 +323,7 @@ namespace sky::water {
 
     void WaterSystem::OnDetachFromWorld(World &)
     {
+        DetachPhysicsBridge();
         RemoveSession(identity, session);
         session.reset();
         world   = nullptr;
@@ -143,6 +332,7 @@ namespace sky::water {
 
     void WaterSystem::OnWorldReset(World &)
     {
+        DetachPhysicsBridge();
         RemoveSession(identity, session);
     }
 
@@ -164,6 +354,7 @@ namespace sky::water {
             ResetSession();
         if (!session)
             return;
+        SyncPhysicsBridge();
 
         std::vector<WaterBodySourceMeta> collected;
         WaterBodyRegistry::Get()->CollectSourceMeta(identity, collected);
@@ -309,5 +500,6 @@ namespace sky::water {
         for (const auto &[id, entry] : provider.entries)
             entry.session->Stop();
         provider.entries.clear();
+        provider.bedProviders.clear();
     }
 } // namespace sky::water

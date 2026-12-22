@@ -12,6 +12,7 @@ sky_add_library(TARGET Water.Interface STATIC
         src/wave/GerstnerWaveSimulator.cpp
         src/wave/WaveParticleSimulator.cpp
         src/wave/CompositeWaveSimulator.cpp
+        src/wave/WaterFftSpectrum.cpp
         src/geometry/InfiniteOceanGeometry.cpp
         src/geometry/SimpleMeshGeometry.cpp
         src/geometry/CustomMeshGeometry.cpp

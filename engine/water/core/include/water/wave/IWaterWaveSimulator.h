@@ -61,6 +61,10 @@ namespace sky::water {
             return GetSyncCapability().hasTimeIntegration;
         }
         virtual WaterStatus SampleWave(const Vector2 &positionXZ, WaterWaveSample &out) const = 0;
+        virtual WaterStatus SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const
+        {
+            return SampleWave(positionXZ, out);
+        }
         virtual void        ExportGpuImpulses(std::span<Vector4> originsAndRadii,
                                               std::span<Vector4> ampsAndDirs,
                                               uint32_t          &outCount) const

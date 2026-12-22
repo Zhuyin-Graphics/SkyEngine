@@ -116,6 +116,14 @@ namespace sky::water {
         return {};
     }
 
+    WaterStatus GerstnerWaveField::SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const
+    {
+        if (!std::isfinite(positionXZ.x) || !std::isfinite(positionXZ.y))
+            return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Gerstner sample position must be finite"};
+        out = {};
+        return {};
+    }
+
     bool GerstnerWaveField::ExtractGerstnerConfig(GerstnerWaveConfig &out) const
     {
         out = config;

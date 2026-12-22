@@ -90,6 +90,13 @@ namespace sky::water {
         externalWind = wind;
     }
 
+    void WaterSession::SetBedHeightProvider(std::shared_ptr<const IWaterBedHeightProvider> provider)
+    {
+        bedHeightProvider = std::move(provider);
+        if (ready && !stopped)
+            Publish();
+    }
+
     WaterResult<uint64_t> WaterSession::Enqueue(const WaterCommand &command)
     {
         if (!ready || stopped)
@@ -243,6 +250,7 @@ namespace sky::water {
         next->wavePhaseSeconds  = ComputeWavePhaseSeconds(state);
         next->paused            = state.paused;
         next->stopped           = stopped;
+        next->bedHeightProvider = bedHeightProvider;
 
         if (!bodies.empty()) {
             next->bodies.reserve(bodies.size());

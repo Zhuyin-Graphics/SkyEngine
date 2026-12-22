@@ -14,6 +14,10 @@ sky_add_module(TARGET JoltPhysicsModule
     PRIVATE_INC src/backend src/assets ../shared
     LINK_LIBS JoltPhysics.Adaptor.Static
 )
+if (SKY_BUILD_WATER)
+    target_link_libraries(JoltPhysicsModule JoltWater)
+    target_compile_definitions(JoltPhysicsModule PRIVATE JOLT_HAS_WATER_BRIDGE=1)
+endif ()
 
 add_custom_command(TARGET JoltPhysicsModule POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:JoltPhysicsModule>/licenses"

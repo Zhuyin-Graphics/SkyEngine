@@ -932,6 +932,80 @@ TEST(WaterRender, NonOceanFrameSkipsFftComputePassesAndUsesFallback)
     aurora::ShaderCompilerFactory::Get().Register(previous);
 }
 
+TEST(WaterRender, OceanFftDisabledSkipsFftPassesAndCustomSettingsRoundTrip)
+{
+    aurora::ShaderCompilerSlang compiler;
+    aurora::IShaderCompiler    *previous = aurora::ShaderCompilerFactory::Get().GetCompiler();
+    aurora::ShaderCompilerFactory::Get().Register(&compiler);
+
+    NativeFileSystem bundle{FilePath(WATER_TEST_BUNDLE)};
+    auto             loaded = aurora::LoadShaderResources(bundle, aurora::API::METAL, aurora::ShaderResourceMode::DEVELOPMENT);
+    ASSERT_TRUE(std::holds_alternative<aurora::ShaderResources>(loaded)) << std::get<std::string>(loaded);
+
+    TwoPassBuildContext ctx;
+    ctx.info.backend = aurora::API::METAL;
+    WaterRenderFeature feature(std::get<aurora::ShaderResources>(std::move(loaded)));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(feature.Prepare(ctx)));
+
+    WaterRenderFrame oceanNoFft = MakeMultiBodyFrame(WaterDebugView::NONE);
+    oceanNoFft.draws[0]         = oceanNoFft.draws[1];
+    oceanNoFft.drawCount        = 1u;
+    ASSERT_EQ(oceanNoFft.draws[0].bodyType, WaterBodyType::OCEAN);
+    ASSERT_GT(oceanNoFft.draws[0].gerstner.waveCount, 0u);
+    oceanNoFft.draws[0].fft.enabled        = false;
+    oceanNoFft.draws[0].fft.amplitudeScale = 1.75f;
+    oceanNoFft.draws[0].fft.cascadeLengths = {300.f, 70.f, 12.f};
+
+    const auto encoded = EncodeWaterFrame(oceanNoFft, {0, 1});
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encoded));
+    const auto decoded = DecodeWaterRenderFrame(std::get<aurora::FrameExtensionPayload>(encoded));
+    ASSERT_TRUE(std::holds_alternative<WaterRenderFrame>(decoded));
+    EXPECT_FALSE(std::get<WaterRenderFrame>(decoded).draws[0].fft.enabled);
+    EXPECT_FLOAT_EQ(std::get<WaterRenderFrame>(decoded).draws[0].fft.amplitudeScale, 1.75f);
+    EXPECT_FLOAT_EQ(std::get<WaterRenderFrame>(decoded).draws[0].fft.cascadeLengths[0], 300.f);
+
+    aurora::SceneRenderStageContext stage{ctx.view};
+    stage.color            = {1, 0};
+    stage.depth            = {1, 1};
+    stage.extent           = {64, 64};
+    stage.temporalResponse = {1, 2};
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
+        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encoded))));
+    for (const auto &pass : ctx.computePasses) {
+        EXPECT_NE(pass.profileLabel, "water.fft.init");
+        EXPECT_NE(pass.profileLabel, "water.fft.horiz");
+        EXPECT_NE(pass.profileLabel, "water.fft.vert");
+    }
+    bool foundFftFallback = false;
+    for (const auto &clear : ctx.clearPasses) {
+        if (clear.profileLabel == "water.fft.fallback")
+            foundFftFallback = true;
+    }
+    EXPECT_TRUE(foundFftFallback);
+
+    // Re-enable FFT with custom settings and verify FFT passes execute.
+    ctx.computePasses.clear();
+    oceanNoFft.draws[0].fft.enabled = true;
+    const auto encodedOn            = EncodeWaterFrame(oceanNoFft, {0, 1});
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameExtensionPayload>(encodedOn));
+    ASSERT_TRUE(std::holds_alternative<aurora::FrameOperationComplete>(
+        feature.Build(ctx, stage, std::get<aurora::FrameExtensionPayload>(encodedOn))));
+    bool foundFftInit = false, foundFftHoriz = false, foundFftVert = false;
+    for (const auto &pass : ctx.computePasses) {
+        if (pass.profileLabel == "water.fft.init")
+            foundFftInit = true;
+        if (pass.profileLabel == "water.fft.horiz")
+            foundFftHoriz = true;
+        if (pass.profileLabel == "water.fft.vert")
+            foundFftVert = true;
+    }
+    EXPECT_TRUE(foundFftInit);
+    EXPECT_TRUE(foundFftHoriz);
+    EXPECT_TRUE(foundFftVert);
+
+    aurora::ShaderCompilerFactory::Get().Register(previous);
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

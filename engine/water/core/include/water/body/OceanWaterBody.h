@@ -5,6 +5,7 @@
 #pragma once
 
 #include <water/body/IWaterBody.h>
+#include <water/wave/WaterFftSpectrum.h>
 
 namespace sky::water {
     struct WaveletSettings {
@@ -59,6 +60,7 @@ namespace sky::water {
         float                   bedElevation = -50.f;
         Vector3                 boundsMin{-1000.f, -100.f, -1000.f};
         Vector3                 boundsMax{1000.f, 100.f, 1000.f};
+        OceanFftSettings        fft;
         WaveletSettings         wavelet;
         OceanProceduralSettings procedural;
     };
@@ -96,6 +98,7 @@ namespace sky::water {
         std::unique_ptr<IWaterWaveSimulator> simulator;
         std::unique_ptr<IWaterGeometry>      geometry;
         WaterShadingSettings                 shading;
+        std::shared_ptr<void>                fftCache;
         double                               latestPhaseSeconds = 0.0;
     };
 } // namespace sky::water

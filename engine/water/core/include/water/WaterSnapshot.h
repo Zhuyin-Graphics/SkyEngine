@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <vector>
+#include <water/WaterBedHeight.h>
 #include <water/WaterCommon.h>
 #include <water/WaterRendering.h>
 #include <water/body/IWaterBody.h>
@@ -18,6 +19,7 @@ namespace sky::water {
         WaterGlobalState                                 state;
         WaterWaveSyncState                               sync;
         std::vector<std::shared_ptr<const IWaterBodySurface>> bodies;
+        std::shared_ptr<const IWaterBedHeightProvider>        bedHeightProvider;
         double                                           simulationSeconds = 0.0;
         double                                           wavePhaseSeconds  = 0.0;
         bool                                             paused            = false;

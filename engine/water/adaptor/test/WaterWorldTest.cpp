@@ -13,9 +13,11 @@
 #include <framework/world/WorldDesc.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
+#include <physics/IPhysicsSystem.h>
 #include <water/IWaterSession.h>
 #include <water/assets/WaterArchive.h>
 #include <water/world/WaterBodyComponents.h>
+#include <water/world/WaterBuoyancyComponent.h>
 #include <water/world/WaterSystem.h>
 
 #if __has_include(<water/WaterSession.h>)
@@ -524,6 +526,214 @@ TEST_F(WaterWorld, SurfaceDrifterSnapsAndAdvectsWithCurrent)
     EXPECT_GT(pos.x, 1.5f);
     EXPECT_GT(pos.z, 0.4f);
     EXPECT_NEAR(pos.y, 4.25f, 0.1f);
+}
+
+TEST_F(WaterWorld, BuoyancyComponentPhysicsStepBridgeAndBedProviderLifecycle)
+{
+    class FakePhysicsWorld final : public phy::IPhysicsWorld {
+    public:
+        phy::PhysicsBackendCaps caps;
+        phy::PhysicsObjectId    bodyId{7u, 1u};
+        Transform               bodyTransform;
+        Vector3                 linearVelocity{3.f, -2.f, 0.f};
+        Vector3                 angularVelocity{0.f, 1.f, 0.f};
+        uint32_t                wakeCount       = 0;
+        uint32_t                forceCalls      = 0;
+        Vector3                 totalForce{};
+        bool                    setVelCalled    = false;
+        Vector3                 lastAngularVel{};
+
+        const phy::PhysicsBackendCaps &GetCaps() const override { return caps; }
+        phy::PhysicsStatus             SetOptions(const phy::PhysicsOptions &) override { return {}; }
+        phy::PhysicsOptions            GetOptions() const override { return {}; }
+        phy::PhysicsStatus             GetLastStatus() const override { return {}; }
+        phy::PhysicsMaterialId         CreateMaterial(const phy::PhysicsMaterialData &) override { return {}; }
+        bool                           DestroyMaterial(phy::PhysicsMaterialId) override { return false; }
+        bool                           GetMaterial(phy::PhysicsMaterialId, phy::PhysicsMaterialData &) const override { return false; }
+        phy::PhysicsObjectId           CreateBody(const phy::PhysicsBodyDesc &) override { return {}; }
+        bool                           DestroyObject(phy::PhysicsObjectId) override { return false; }
+        bool                           HasObject(phy::PhysicsObjectId id) const override { return id == bodyId; }
+        bool                           GetBodyTransform(phy::PhysicsObjectId id, Transform &out) const override
+        {
+            if (id != bodyId)
+                return false;
+            out = bodyTransform;
+            return true;
+        }
+        bool SetBodyTransform(phy::PhysicsObjectId id, const Transform &t) override
+        {
+            if (id != bodyId)
+                return false;
+            bodyTransform = t;
+            return true;
+        }
+        void SetInterpolationAlpha(float) override {}
+        bool GetInterpolatedTransform(phy::PhysicsObjectId id, Transform &out) const override { return GetBodyTransform(id, out); }
+        bool GetBodyVelocity(phy::PhysicsObjectId id, Vector3 &l, Vector3 &a) const override
+        {
+            if (id != bodyId)
+                return false;
+            l = linearVelocity;
+            a = angularVelocity;
+            return true;
+        }
+        bool SetBodyVelocity(phy::PhysicsObjectId id, const Vector3 &l, const Vector3 &a) override
+        {
+            if (id != bodyId)
+                return false;
+            linearVelocity  = l;
+            angularVelocity = a;
+            lastAngularVel  = a;
+            setVelCalled    = true;
+            return true;
+        }
+        bool ApplyForce(phy::PhysicsObjectId id, const Vector3 &f, const Vector3 &) override
+        {
+            if (id != bodyId)
+                return false;
+            ++forceCalls;
+            totalForce += f;
+            return true;
+        }
+        bool ApplyImpulse(phy::PhysicsObjectId, const Vector3 &, const Vector3 &) override { return false; }
+        bool SetBodyFilter(phy::PhysicsObjectId, const phy::CollisionFilter &) override { return false; }
+        bool SetBodyMaterial(phy::PhysicsObjectId, phy::PhysicsMaterialId) override { return false; }
+        bool Wake(phy::PhysicsObjectId id) override
+        {
+            if (id != bodyId)
+                return false;
+            ++wakeCount;
+            return true;
+        }
+        phy::PhysicsObjectId     CreateConstraint(const phy::ConstraintDesc &) override { return {}; }
+        bool                     DestroyConstraint(phy::PhysicsObjectId) override { return false; }
+        phy::PhysicsObjectId     CreateCharacter(const phy::CharacterDesc &) override { return {}; }
+        bool                     DestroyCharacter(phy::PhysicsObjectId) override { return false; }
+        phy::CharacterMoveResult MoveCharacter(phy::PhysicsObjectId, const Vector3 &) override
+        {
+            return phy::CharacterMoveResult::NotAttached;
+        }
+        bool GetCharacterState(phy::PhysicsObjectId, phy::CharacterState &) const override { return false; }
+        bool SetCharacterTransform(phy::PhysicsObjectId, const Transform &) override { return false; }
+        bool SetCharacterCapsule(phy::PhysicsObjectId, float, float) override { return false; }
+        phy::PhysicsStatus Step(float) override { return {}; }
+        bool Raycast(const Vector3 &, const Vector3 &, float, const phy::PhysicsQueryFilter &, phy::PhysicsQueryHit &) const override
+        {
+            return false;
+        }
+        bool Sweep(const phy::ShapeDesc &, const Transform &, const Vector3 &, float, const phy::PhysicsQueryFilter &, phy::PhysicsQueryHit &) const override
+        {
+            return false;
+        }
+        void Overlap(const phy::ShapeDesc &, const Transform &, const phy::PhysicsQueryFilter &, std::vector<phy::PhysicsQueryOverlap> &) const override {}
+        void DrainEvents(std::vector<phy::PhysicsEvent> &) override {}
+        void CollectDebugGeometry(uint32_t, phy::PhysicsDebugGeometry &) const override {}
+        phy::PhysicsWorldStats GetStats() const override { return {}; }
+        bool CaptureState(phy::PhysicsWorldState &, phy::PhysicsSnapshotScope) const override { return false; }
+        bool RestoreState(const phy::PhysicsWorldState &) override { return false; }
+    };
+
+    class FakePhysicsSystem final : public phy::IPhysicsSystem {
+    public:
+        FakePhysicsWorld                                      physWorld;
+        std::vector<std::shared_ptr<phy::IPhysicsStepListener>> listeners;
+
+        phy::IPhysicsWorld *GetWorld() const override { return const_cast<FakePhysicsWorld *>(&physWorld); }
+        void                SetSimulating(bool) override {}
+        bool                IsSimulating() const override { return true; }
+        void                SingleStep() override { Tick(1.f / 60.f); }
+        phy::PhysicsStatus  AddStepListener(std::shared_ptr<phy::IPhysicsStepListener> l) override
+        {
+            listeners.push_back(std::move(l));
+            return {};
+        }
+        void RemoveStepListener(const phy::IPhysicsStepListener *l) override
+        {
+            std::erase_if(listeners, [l](const auto &e) { return e.get() == l; });
+        }
+        void GatherCollisionMeshes(std::vector<phy::CollisionMeshInstance> &) const override {}
+        void Tick(float dt) override
+        {
+            auto snap = listeners;
+            for (const auto &l : snap)
+                (void)l->BeforePhysicsStep(physWorld, dt);
+            (void)physWorld.Step(dt);
+            for (const auto &l : snap)
+                (void)l->AfterPhysicsStep(physWorld, dt);
+        }
+    };
+
+    class FixedBed final : public IWaterBedHeightProvider {
+    public:
+        explicit FixedBed(float h) : height(h) {}
+        bool QueryBedHeight(const Vector3 &, float &outBedHeight) const override
+        {
+            outBedHeight = height;
+            return true;
+        }
+        float height = -6.f;
+    };
+
+    // Reflection & persistent data validator checks.
+    EXPECT_NE(SerializationContext::Get()->FindType("WaterBuoyancyComponent"), nullptr);
+    EXPECT_NE(SerializationContext::Get()->FindType("WaterBuoyancyComponentData"), nullptr);
+    EXPECT_NE(ComponentFactory::Get()->GetPersistentDataValidator(TypeInfo<WaterBuoyancyComponent>::RegisteredId()), nullptr);
+
+    auto  world      = Create();
+    auto *fakePhys   = new FakePhysicsSystem();
+    fakePhys->physWorld.bodyTransform.translation = {0.f, -0.5f, 0.f};
+    world->AddSubSystem(Name(phy::PHYSICS_SYSTEM_NAME.data()), fakePhys);
+
+    const auto oceanActor = world->CreateActor("Ocean");
+    auto      *ocean      = oceanActor->AddComponent<OceanWaterComponent>();
+    OceanWaterComponentData oceanData;
+    oceanData.params.seaLevel                = 0.f;
+    oceanData.params.fft.enabled             = false;
+    oceanData.gerstner.waveCount             = 0;
+    oceanData.enableWaveParticles            = true;
+    ASSERT_TRUE(ocean->SetSettings(oceanData));
+    std::string err;
+    ASSERT_TRUE(ocean->TryAttachToWorld(err)) << err;
+
+    const auto boatActor = world->CreateActor("Boat");
+    auto      *buoy      = boatActor->AddComponent<WaterBuoyancyComponent>();
+    buoy->BindPhysicsBody(fakePhys->physWorld.bodyId, 100.f, true);
+    ASSERT_TRUE(buoy->TryAttachToWorld(err)) << err;
+
+    auto *provider = Interface<IWaterWorldProvider>::Get()->GetApi();
+    ASSERT_FALSE(provider->SetBedHeightProvider(world->GetRuntimeId(), std::make_shared<FixedBed>(-6.f)));
+
+    world->StartSimulation();
+    world->Tick(0.05f);
+
+    EXPECT_GT(fakePhys->physWorld.wakeCount, 0u);
+    EXPECT_EQ(fakePhys->physWorld.forceCalls, 4u);
+    EXPECT_GT(fakePhys->physWorld.totalForce.y, 0.f);
+    EXPECT_TRUE(fakePhys->physWorld.setVelCalled);
+    EXPECT_LT(fakePhys->physWorld.lastAngularVel.y, 1.f);
+    EXPECT_GT(buoy->GetWakeEmitterState().emittedCount, 0u);
+
+    // Advance one more tick so the enqueued wake disturbance is stepped into the WaterSnapshot.
+    world->Tick(0.05f);
+    const auto session = Resolve(*world);
+    ASSERT_NE(session, nullptr);
+    WaterSurfaceSample sample;
+    ASSERT_FALSE(session->AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_NEAR(sample.waterDepth, sample.surfaceHeight + 6.f, 1e-3f);
+    EXPECT_GT(sample.surfaceHeight, 0.01f);
+
+    // Bed-height provider survives World::Reset() until cleared.
+    world->Reset();
+    world->StartSimulation();
+    world->Tick(0.05f);
+    const auto afterReset = Resolve(*world);
+    ASSERT_NE(afterReset, nullptr);
+    ASSERT_FALSE(afterReset->AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_NEAR(sample.waterDepth, sample.surfaceHeight + 6.f, 1e-3f);
+
+    ASSERT_FALSE(provider->SetBedHeightProvider(world->GetRuntimeId(), nullptr));
+    ASSERT_FALSE(afterReset->AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_GT(sample.waterDepth, 10.f);
 }
 
 int main(int argc, char **argv)

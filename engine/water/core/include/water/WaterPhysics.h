@@ -9,6 +9,7 @@
 #include <span>
 #include <water/WaterCommon.h>
 #include <water/WaterSnapshot.h>
+#include <water/wave/IWaterWaveSimulator.h>
 
 namespace sky::water {
     struct WaterSubmersionQuery {
@@ -56,11 +57,50 @@ namespace sky::water {
         uint32_t submergedPontoons = 0;
     };
 
+    struct BuoyancyPontoonForce {
+        Vector3 worldPosition{};
+        Vector3 force{};
+        float   submergedRatio = 0.f;
+        bool    submerged      = false;
+    };
+
+    struct WaterWakeSettings {
+        bool  enabled             = true;
+        float minRelativeSpeed    = 0.75f;
+        float emitIntervalSeconds = 0.25f;
+        float amplitudeScale      = 0.04f;
+        float maxAmplitude        = 0.35f;
+        float baseRadius          = 0.8f;
+        float dispersionSpeed     = 4.0f;
+        float lifetimeSeconds     = 2.5f;
+    };
+
+    struct WaterWakeEmitterState {
+        double   cooldownSeconds = 0.0;
+        bool     wasSubmerged    = false;
+        uint64_t emittedCount    = 0;
+    };
+
     WaterStatus ValidateBuoyancySettings(const BuoyancySettings &value);
+    WaterStatus ValidateWaterWakeSettings(const WaterWakeSettings &value);
     WaterStatus EvaluateWaterSubmersion(const WaterSnapshot &snapshot, const WaterSubmersionQuery &query, WaterSubmersionResult &out);
     WaterStatus EvaluateBuoyancy(const WaterSnapshot              &snapshot,
                                  const WaterRigidBodyState        &body,
                                  const BuoyancySettings           &settings,
                                  std::span<const BuoyancyPontoon>  pontoons,
                                  BuoyancyForceResult              &out);
+    WaterStatus EvaluateBuoyancyDetailed(const WaterSnapshot              &snapshot,
+                                         const WaterRigidBodyState        &body,
+                                         const BuoyancySettings           &settings,
+                                         std::span<const BuoyancyPontoon>  pontoons,
+                                         BuoyancyForceResult              &out,
+                                         std::span<BuoyancyPontoonForce>   outPontoonForces);
+    WaterStatus EvaluateWakeDisturbance(const WaterSnapshot       &snapshot,
+                                        const WaterRigidBodyState &body,
+                                        const BuoyancyForceResult &buoyancy,
+                                        const WaterWakeSettings   &settings,
+                                        double                     dtSeconds,
+                                        WaterWakeEmitterState     &state,
+                                        WaveDisturbance           &outDisturbance,
+                                        bool                      &outEmitted);
 } // namespace sky::water

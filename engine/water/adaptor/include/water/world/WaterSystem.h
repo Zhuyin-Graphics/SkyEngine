@@ -5,17 +5,20 @@
 #pragma once
 
 #include <framework/world/World.h>
+#include <water/WaterBedHeight.h>
 #include <water/WaterTypes.h>
 
 #include <memory>
 
 namespace sky::water {
+    class WaterPhysicsStepBridge;
     class WaterSession;
 
     class WaterSystem final : public IWorldSubSystem {
     public:
         static constexpr std::string_view NAME = "Water";
         WaterStatus                       SetConfig(const WaterConfig &value);
+        void                              SetBedHeightProvider(std::shared_ptr<const IWaterBedHeightProvider> provider);
         void                              OnAttachToWorld(World &world) override;
         void                              OnDetachFromWorld(World &world) override;
         void                              OnWorldReset(World &world) override;
@@ -25,14 +28,17 @@ namespace sky::water {
         const WaterStatus                &GetLastError() const;
 
     private:
-        void                          ResetSession();
-        World                        *world = nullptr;
-        Uuid                          identity;
-        uint64_t                      generation = 0;
-        WaterConfig                   config;
-        std::shared_ptr<WaterSession> session;
-        WaterStatus                   lastError;
-        bool                          running = false;
+        void                                    ResetSession();
+        void                                    SyncPhysicsBridge();
+        void                                    DetachPhysicsBridge();
+        World                                  *world = nullptr;
+        Uuid                                    identity;
+        uint64_t                                generation = 0;
+        WaterConfig                             config;
+        std::shared_ptr<WaterSession>           session;
+        std::shared_ptr<WaterPhysicsStepBridge> physicsBridge;
+        WaterStatus                             lastError;
+        bool                                    running = false;
     };
 
     bool RegisterWaterWorld(std::string &error);

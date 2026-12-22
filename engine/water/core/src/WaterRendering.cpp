@@ -123,6 +123,8 @@ namespace sky::water {
         }
         if (const auto error = ValidateGerstnerWaveConfig(value.gerstner))
             return error;
+        if (const auto error = ValidateOceanFftSettings(value.fft))
+            return error;
         if (value.gpuImpulseCount > WaterStateLimits::MAX_GPU_WAVE_IMPULSES)
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "GPU wave impulse count exceeds limit"};
         for (uint32_t i = 0; i < value.gpuImpulseCount; ++i) {
