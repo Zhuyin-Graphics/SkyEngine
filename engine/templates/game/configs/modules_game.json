@@ -11,6 +11,10 @@
       ]
     },
     {
+      "name": "Animation.GraphAssets",
+      "dependencies": []
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": []
     },
