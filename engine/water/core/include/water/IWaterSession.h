@@ -1,0 +1,40 @@
+//
+// Created on 2026/12/17.
+//
+
+#pragma once
+
+#include <memory>
+#include <vector>
+#include <water/WaterRendering.h>
+#include <water/WaterSnapshot.h>
+#include <water/WaterTypes.h>
+
+namespace sky::water {
+    struct WaterSessionSyncState;
+
+    // Acquisition and retained snapshot reads are thread-safe; all other operations use the host thread.
+    class IWaterSession {
+    public:
+        virtual ~IWaterSession()                                                           = default;
+        virtual WaterResult<uint64_t>                Enqueue(const WaterCommand &)         = 0;
+        virtual std::shared_ptr<const WaterSnapshot> AcquireSnapshot() const               = 0;
+        virtual std::vector<WaterCommandCompletion>  DrainCompletions()                    = 0;
+        virtual WaterDiagnostics                     GetDiagnostics() const                = 0;
+        virtual WaterStatus                          Save(WaterCheckpoint &out) const      = 0;
+        virtual WaterStatus                          Restore(const WaterCheckpoint &value) = 0;
+        virtual WaterStatus                          ExportSyncState(WaterSessionSyncState &out) const = 0;
+        virtual WaterStatus                          ApplySyncState(const WaterSessionSyncState &value) = 0;
+    };
+
+    class IWaterWorldProvider {
+    public:
+        virtual ~IWaterWorldProvider()                                                                       = default;
+        virtual WaterResult<std::shared_ptr<IWaterSession>> Resolve(const Uuid &world)                       = 0;
+        virtual WaterStatus BuildAuthoredRenderFrame(const Uuid          &world,
+                                                     double               presentationSeconds,
+                                                     const Vector3       *externalWind,
+                                                     WaterRenderFrame    &out) const                         = 0;
+        virtual WaterStatus QueryWeatherBinding(const Uuid &world, WaterWeatherBinding &out) const           = 0;
+    };
+} // namespace sky::water

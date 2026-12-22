@@ -18,20 +18,23 @@ namespace sky::editor {
 
     namespace uc = uidraw;
 
-    MenuBar::MenuBar(std::vector<Menu> inMenus, sky::ui::UITextSystem *text) : menus(std::move(inMenus)), textSystem(text)
+    MenuBar::MenuBar(std::vector<Menu> inMenus, sky::ui::UITextSystem *text)
+        : menus(std::make_shared<std::vector<Menu>>(std::move(inMenus))), textSystem(text)
     {
         RefreshActionStates();
     }
 
     void MenuBar::SetMenus(std::vector<Menu> inMenus, bool preserveOpen)
     {
-        const std::string openLabel = preserveOpen && openIndex >= 0 ? menus[static_cast<size_t>(openIndex)].label : std::string{};
-        menus                       = std::move(inMenus);
+        const std::string openLabel = preserveOpen && openIndex >= 0 && openIndex < static_cast<int32_t>(menus->size())
+                                          ? (*menus)[static_cast<size_t>(openIndex)].label
+                                          : std::string{};
+        menus                       = std::make_shared<std::vector<Menu>>(std::move(inMenus));
         ++menusGeneration;
         openIndex = hoverLabel = hoverItem = hoverSubItem = -1;
         if (!openLabel.empty()) {
-            for (size_t i = 0; i < menus.size(); ++i) {
-                if (menus[i].label == openLabel) {
+            for (size_t i = 0; i < menus->size(); ++i) {
+                if ((*menus)[i].label == openLabel) {
                     openIndex = static_cast<int32_t>(i);
                     break;
                 }
@@ -48,12 +51,12 @@ namespace sky::editor {
 
     bool MenuBar::MenuVisible(size_t index) const
     {
-        return VisibleRowCount(menus[index].items) != 0;
+        return VisibleRowCount((*menus)[index].items) != 0;
     }
 
     bool MenuBar::RefreshActionStates()
     {
-        if (refreshingState)
+        if (refreshingState || !menus)
             return false;
         const std::weak_ptr<void> alive = lifetime;
         refreshingState                 = true;
@@ -66,15 +69,14 @@ namespace sky::editor {
                     *busy = false;
             }
         } guard{alive, &refreshingState};
-        const uint64_t generation = menusGeneration;
-        auto           refreshed  = menus;
-        bool           changed    = false;
-        const auto     refresh    = [&](const auto &self, std::vector<Item> &items) -> bool {
+        const uint64_t generation   = menusGeneration;
+        auto           currentMenus = menus;
+        bool           changed      = false;
+        const auto     refresh      = [&](const auto &self, std::vector<Item> &items) -> bool {
             for (auto &item : items) {
                 EditorActionState state{item.enabled, item.visible, item.checkable, item.checked};
                 if (item.resolveState) {
-                    const auto resolve = item.resolveState;
-                    state              = resolve();
+                    state = item.resolveState();
                     if (alive.expired() || generation != menusGeneration)
                         return false;
                 }
@@ -94,16 +96,14 @@ namespace sky::editor {
             }
             return true;
         };
-        for (auto &menu : refreshed)
+        for (auto &menu : *currentMenus)
             if (!refresh(refresh, menu.items))
                 return false;
-        if (changed)
-            menus = std::move(refreshed);
         if (openIndex >= 0) {
             if (!MenuVisible(static_cast<size_t>(openIndex))) {
                 openIndex = hoverItem = hoverSubItem = -1;
             } else if (hoverItem >= 0) {
-                const auto &items = menus[static_cast<size_t>(openIndex)].items;
+                const auto &items = (*menus)[static_cast<size_t>(openIndex)].items;
                 if (!items[static_cast<size_t>(hoverItem)].visible || !items[static_cast<size_t>(hoverItem)].enabled) {
                     hoverItem = hoverSubItem = -1;
                 }
@@ -129,11 +129,11 @@ namespace sky::editor {
 
     float MenuBar::PopupHeight() const
     {
-        if (openIndex < 0 || openIndex >= static_cast<int32_t>(menus.size())) {
+        if (openIndex < 0 || openIndex >= static_cast<int32_t>(menus->size())) {
             return 0.0f;
         }
         const UiMetrics &m    = GetDefaultUiTheme().metrics;
-        const float      rows = static_cast<float>(VisibleRowCount(menus[static_cast<size_t>(openIndex)].items));
+        const float      rows = static_cast<float>(VisibleRowCount((*menus)[static_cast<size_t>(openIndex)].items));
         return 2.0f * m.panelGap + RowHeight() * rows;
     }
 
@@ -260,7 +260,7 @@ namespace sky::editor {
         uc::Fill(context, bar, th.colors.window);
         uc::HLine(context, bar.left, bar.right, bar.bottom - 1.0f, th.colors.border);
         const UiMetrics &m = th.metrics;
-        for (size_t i = 0; i < menus.size(); ++i) {
+        for (size_t i = 0; i < menus->size(); ++i) {
             if (!MenuVisible(i))
                 continue;
             const sky::ui::UIRect r = LabelRect(i);
@@ -269,12 +269,12 @@ namespace sky::editor {
             if (on) {
                 uc::RoundedRect(context, pill, th.colors.rowHover, m.buttonRadius);
             }
-            uc::Text(context, menus[i].label, th.fonts.label, pill, th.colors.text, textSystem, uc::HAlign::Center, uc::VAlign::Middle, false);
+            uc::Text(context, (*menus)[i].label, th.fonts.label, pill, th.colors.text, textSystem, uc::HAlign::Center, uc::VAlign::Middle, false);
         }
         if (openIndex < 0) {
             return;
         }
-        const auto &items = menus[static_cast<size_t>(openIndex)].items;
+        const auto &items = (*menus)[static_cast<size_t>(openIndex)].items;
         PaintPopup(context, items, PopupRect(), hoverItem, true);
 
         // Second-level submenu for the hovered item.
@@ -312,7 +312,7 @@ namespace sky::editor {
             return sky::ui::UIEventResult::UNHANDLED;
         }
 
-        const auto &items = menus[static_cast<size_t>(openIndex)].items;
+        const auto &items = (*menus)[static_cast<size_t>(openIndex)].items;
 
         // Submenu click.
         if (hoverItem >= 0 && hoverItem < static_cast<int32_t>(items.size()) && items[static_cast<size_t>(hoverItem)].enabled &&
@@ -359,15 +359,15 @@ namespace sky::editor {
         float                 x = b.left + m.padX;
         for (size_t i = 0; i < index; ++i) {
             if (MenuVisible(i))
-                x += LabelWidth(menus[i].label) + m.itemSpacing;
+                x += LabelWidth((*menus)[i].label) + m.itemSpacing;
         }
-        return sky::ui::UIRect{x, b.top, x + LabelWidth(menus[index].label), b.top + barHeight};
+        return sky::ui::UIRect{x, b.top, x + LabelWidth((*menus)[index].label), b.top + barHeight};
     }
 
     sky::ui::UIRect MenuBar::PopupRect() const
     {
         const sky::ui::UIRect label = LabelRect(static_cast<size_t>(openIndex));
-        const float           w     = MeasurePopup(menus[static_cast<size_t>(openIndex)].items, GetDefaultUiTheme(), textSystem, true).width;
+        const float           w     = MeasurePopup((*menus)[static_cast<size_t>(openIndex)].items, GetDefaultUiTheme(), textSystem, true).width;
         return sky::ui::UIRect{label.left, label.bottom, label.left + w, label.bottom + PopupHeight()};
     }
 
@@ -377,13 +377,13 @@ namespace sky::editor {
         const UiMetrics      &m           = th.metrics;
         const sky::ui::UIRect popup       = PopupRect();
         const float           rowH        = RowHeight();
-        const auto           &parentItems = menus[static_cast<size_t>(openIndex)].items;
+        const auto           &parentItems = (*menus)[static_cast<size_t>(openIndex)].items;
         size_t                row         = 0;
         for (int32_t i = 0; i < hoverItem; ++i)
             if (parentItems[static_cast<size_t>(i)].visible)
                 ++row;
         const float top = popup.top + m.panelGap + rowH * static_cast<float>(row);
-        const auto &sub = menus[static_cast<size_t>(openIndex)].items[static_cast<size_t>(hoverItem)].children;
+        const auto &sub = (*menus)[static_cast<size_t>(openIndex)].items[static_cast<size_t>(hoverItem)].children;
         const float w   = MeasurePopup(sub, th, textSystem, false).width;
         const float h   = 2.0f * m.panelGap + rowH * static_cast<float>(VisibleRowCount(sub));
         return sky::ui::UIRect{popup.right, top, popup.right + w, top + h};
@@ -395,7 +395,7 @@ namespace sky::editor {
         if (y < b.top || y > b.top + barHeight) {
             return -1;
         }
-        for (size_t i = 0; i < menus.size(); ++i) {
+        for (size_t i = 0; i < menus->size(); ++i) {
             if (!MenuVisible(i))
                 continue;
             const sky::ui::UIRect r = LabelRect(i);
@@ -419,7 +419,7 @@ namespace sky::editor {
         if (y < popup.top + m.panelGap)
             return -1;
         int32_t     index = static_cast<int32_t>((y - popup.top - m.panelGap) / RowHeight());
-        const auto &items = menus[static_cast<size_t>(openIndex)].items;
+        const auto &items = (*menus)[static_cast<size_t>(openIndex)].items;
         for (size_t i = 0; i < items.size(); ++i)
             if (items[i].visible && index-- == 0)
                 return static_cast<int32_t>(i);
@@ -431,7 +431,7 @@ namespace sky::editor {
         if (openIndex < 0 || hoverItem < 0) {
             return -1;
         }
-        const auto &items = menus[static_cast<size_t>(openIndex)].items;
+        const auto &items = (*menus)[static_cast<size_t>(openIndex)].items;
         if (hoverItem >= static_cast<int32_t>(items.size()) || !items[static_cast<size_t>(hoverItem)].enabled ||
             items[static_cast<size_t>(hoverItem)].children.empty()) {
             return -1;

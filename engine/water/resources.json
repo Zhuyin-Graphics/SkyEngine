@@ -1,0 +1,95 @@
+{
+    "resources": {
+        "owner": "water",
+        "roots": [{
+            "kind": "shader",
+            "path": "assets/shaders",
+            "dependencies": ["aurora"],
+            "exports": [
+                {"source": "render/decl/WaterSceneCopyPass.h", "include": "water/WaterSceneCopyPass.h"},
+                {"source": "render/decl/WaterDepthPass.h", "include": "water/WaterDepthPass.h"},
+                {"source": "render/decl/WaterSurfacePass.h", "include": "water/WaterSurfacePass.h"},
+                {"source": "render/decl/WaterFftHorizontalPass.h", "include": "water/WaterFftHorizontalPass.h"},
+                {"source": "render/decl/WaterFftVerticalPass.h", "include": "water/WaterFftVerticalPass.h"},
+                {"source": "render/decl/WaterFftMipPass.h", "include": "water/WaterFftMipPass.h"},
+                {"source": "render/decl/WaterHiZPass.h", "include": "water/WaterHiZPass.h"},
+                {"source": "render/decl/WaterMeshletCullPass.h", "include": "water/WaterMeshletCullPass.h"}
+            ],
+            "programs": [
+                {
+                    "path": "water/WaterSceneCopy.slang",
+                    "entries": [
+                        {"stage": "vertex", "name": "VSMain"},
+                        {"stage": "fragment", "name": "FSMain"}
+                    ],
+                    "variants": [{}]
+                },
+                {
+                    "path": "water/WaterDepth.slang",
+                    "entries": [
+                        {"stage": "vertex", "name": "VSMain"},
+                        {"stage": "fragment", "name": "FSMain"}
+                    ],
+                    "variants": [
+                        {},
+                        {"WATER_DEBUG_VIEW": false},
+                        {"WATER_DEBUG_VIEW": true}
+                    ]
+                },
+                {
+                    "path": "water/WaterSurface.slang",
+                    "entries": [
+                        {"stage": "vertex", "name": "VSMain"},
+                        {"stage": "vertex", "name": "VSReactive"},
+                        {"stage": "fragment", "name": "FSMain"},
+                        {"stage": "fragment", "name": "FSReactive"}
+                    ],
+                    "variants": [
+                        {"AURORA_TILE_LOCAL_READ": false, "WATER_DEBUG_VIEW": false},
+                        {"AURORA_TILE_LOCAL_READ": true, "WATER_DEBUG_VIEW": false},
+                        {"AURORA_TILE_LOCAL_READ": false, "WATER_DEBUG_VIEW": true},
+                        {"AURORA_TILE_LOCAL_READ": true, "WATER_DEBUG_VIEW": true}
+                    ]
+                },
+                {
+                    "path": "water/WaterFftHorizontal.slang",
+                    "entries": [
+                        {"stage": "compute", "name": "CSInitSpectrum"},
+                        {"stage": "compute", "name": "CSMain"}
+                    ],
+                    "variants": [{}]
+                },
+                {
+                    "path": "water/WaterFftVertical.slang",
+                    "entries": [
+                        {"stage": "compute", "name": "CSMain"}
+                    ],
+                    "variants": [{}]
+                },
+                {
+                    "path": "water/WaterFftMip.slang",
+                    "entries": [
+                        {"stage": "compute", "name": "CSMain"}
+                    ],
+                    "variants": [{}]
+                },
+                {
+                    "path": "water/WaterHiZ.slang",
+                    "entries": [
+                        {"stage": "compute", "name": "CSBuildBase"},
+                        {"stage": "compute", "name": "CSMipChain"}
+                    ],
+                    "variants": [{}]
+                },
+                {
+                    "path": "water/WaterMeshletCull.slang",
+                    "entries": [
+                        {"stage": "compute", "name": "CSInit"},
+                        {"stage": "compute", "name": "CSMain"}
+                    ],
+                    "variants": [{}]
+                }
+            ]
+        }]
+    }
+}

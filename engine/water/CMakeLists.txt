@@ -1,0 +1,8 @@
+set(CURRENT_FOLDER Engine/Water)
+add_subdirectory(core)
+if (SKY_BUILD_WATER)
+    add_subdirectory(assets)
+    add_subdirectory(render)
+    add_subdirectory(adaptor)
+    add_subdirectory(adaptor/render)
+endif ()

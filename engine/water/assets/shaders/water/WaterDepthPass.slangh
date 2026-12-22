@@ -1,0 +1,122 @@
+// Generated from water/WaterDepthPass.h; do not edit.
+// Inputs: 3e9ce9192c1399120a115f29fceb1903ce1ed40fa0bfdbc9e4733760aefe2dea; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct WaterDepthParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("inverseViewProjection")] column_major float4x4 inverseViewProjection;
+    [AuroraField("modelMatrix")] column_major float4x4 modelMatrix;
+    [AuroraField("normalMatrix")] column_major float4x4 normalMatrix;
+    [AuroraField("camera")] float4 camera;
+    [AuroraField("display")] float4 display;
+    [AuroraField("depthPolicy")] float4 depthPolicy;
+    [AuroraField("surfaceLevel")] float4 surfaceLevel;
+    [AuroraField("windAndTime")] float4 windAndTime;
+    [AuroraField("bodyParams")] float4 bodyParams;
+    [AuroraField("flowParams")] float4 flowParams;
+    [AuroraField("cascadeParams")] float4 cascadeParams;
+    [AuroraField("waveletParams")] float4 waveletParams;
+    [AuroraField("whirlpoolParams")] float4 whirlpoolParams;
+    [AuroraField("whirlpoolMotionAndBreaking")] float4 whirlpoolMotionAndBreaking;
+    [AuroraField("proceduralMisc")] float4 proceduralMisc;
+    [AuroraField("lakeRippleOrWaterfall")] float4 lakeRippleOrWaterfall;
+    [AuroraField("bodyMeta")] float4 bodyMeta;
+    [AuroraField("waveSteepness")] float4 waveSteepness;
+    [AuroraField("fftCascadeInvLengths")] float4 fftCascadeInvLengths;
+    [AuroraField("waveDirections")] float4 waveDirections[4];
+    [AuroraField("waveParams")] float4 waveParams[4];
+    [AuroraField("impulseOrigins")] float4 impulseOrigins[4];
+    [AuroraField("impulseParams")] float4 impulseParams[4];
+};
+[AuroraResource(1, 0, "water/WaterDepthPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<WaterDepthParams> gWaterDepthParams
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "water/WaterDepthPass.h")]
+[[vk::binding(1, 1)]] Texture2D<float> gSceneDepth
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;
+
+[AuroraResource(1, 2, "water/WaterDepthPass.h")]
+[[vk::binding(2, 1)]] Texture2D<float4> gFlowMap
+#if !AURORA_TARGET_MSL
+    : register(t2, space1)
+#endif
+;
+
+[AuroraResource(1, 3, "water/WaterDepthPass.h")]
+[[vk::binding(3, 1)]] SamplerState gFlowSampler
+#if !AURORA_TARGET_MSL
+    : register(s3, space1)
+#endif
+;
+
+[AuroraResource(1, 4, "water/WaterDepthPass.h")]
+[[vk::binding(4, 1)]] SamplerState gDepthSampler
+#if !AURORA_TARGET_MSL
+    : register(s4, space1)
+#endif
+;
+
+[AuroraResource(1, 5, "water/WaterDepthPass.h")]
+[[vk::binding(5, 1)]] Texture2D<float4> gDetailTex
+#if !AURORA_TARGET_MSL
+    : register(t5, space1)
+#endif
+;
+
+[AuroraResource(1, 6, "water/WaterDepthPass.h")]
+[[vk::binding(6, 1)]] Texture2D<float4> gFftDisp0
+#if !AURORA_TARGET_MSL
+    : register(t6, space1)
+#endif
+;
+
+[AuroraResource(1, 7, "water/WaterDepthPass.h")]
+[[vk::binding(7, 1)]] Texture2D<float4> gFftDisp1
+#if !AURORA_TARGET_MSL
+    : register(t7, space1)
+#endif
+;
+
+[AuroraResource(1, 8, "water/WaterDepthPass.h")]
+[[vk::binding(8, 1)]] Texture2D<float4> gFftDisp2
+#if !AURORA_TARGET_MSL
+    : register(t8, space1)
+#endif
+;
+
+[AuroraResource(1, 9, "water/WaterDepthPass.h")]
+[[vk::binding(9, 1)]] Texture2D<float4> gFftDeriv0
+#if !AURORA_TARGET_MSL
+    : register(t9, space1)
+#endif
+;
+
+[AuroraResource(1, 10, "water/WaterDepthPass.h")]
+[[vk::binding(10, 1)]] Texture2D<float4> gFftDeriv1
+#if !AURORA_TARGET_MSL
+    : register(t10, space1)
+#endif
+;
+
+[AuroraResource(1, 11, "water/WaterDepthPass.h")]
+[[vk::binding(11, 1)]] Texture2D<float4> gFftDeriv2
+#if !AURORA_TARGET_MSL
+    : register(t11, space1)
+#endif
+;

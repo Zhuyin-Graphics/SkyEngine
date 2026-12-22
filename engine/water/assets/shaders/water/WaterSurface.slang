@@ -1,0 +1,372 @@
+// Created on 2026/12/17.
+#ifndef WATER_DEBUG_VIEW
+#define WATER_DEBUG_VIEW 0
+#endif
+#include <aurora/TileLocalRead.slangh>
+#include <water/WaterSurfacePass.slangh>
+
+// Dual-mode pixel-local water G-buffer inputs (SubpassInput on Apple Silicon/Vulkan TBDR, Texture2D elsewhere).
+[AuroraResource(1, 2, "water/WaterSurfacePass.h")] [[vk::binding(2, 1)]] AURORA_TILE_INPUT_ATTR(2) AURORA_TILE_INPUT_TYPE(float4) gWaterClipDepth;
+[AuroraResource(1, 3, "water/WaterSurfacePass.h")] [[vk::binding(3, 1)]] AURORA_TILE_INPUT_ATTR(0) AURORA_TILE_INPUT_TYPE(float4) gWaterSurfaceData;
+[AuroraResource(1, 4, "water/WaterSurfacePass.h")] [[vk::binding(4, 1)]] AURORA_TILE_INPUT_ATTR(1) AURORA_TILE_INPUT_TYPE(float4) gWaterBodyAux;
+
+static const float WATER_PI = 3.14159265359;
+
+struct VSOut {
+    float4 position : SV_Position;
+    float3 rayDir   : TEXCOORD0;
+};
+
+struct SurfaceOut {
+    AURORA_TILE_OUTPUT_ATTR(3, 0) float4 color : AURORA_TILE_OUTPUT_SEM(SV_Target3, SV_Target0);
+};
+
+struct ReactiveOut {
+    AURORA_TILE_OUTPUT_ATTR(4, 0) float4 reactive : AURORA_TILE_OUTPUT_SEM(SV_Target4, SV_Target0);
+};
+
+VSOut VSMain(uint id : SV_VertexID)
+{
+    float2 p    = float2((id << 1) & 2, id & 2);
+    float2 clip = p * 2.0 - 1.0;
+
+    VSOut result;
+    result.position = float4(clip, 0.0, 1.0);
+    result.rayDir   = 0.0;
+
+    if (gWaterSurface.depthPolicy.z > 0.5) {
+        static const float kRefDepth = 0.5;
+        float4 worldPt4 = mul(gWaterSurface.inverseViewProjection, float4(clip.x, clip.y, kRefDepth, 1.0));
+        float3 worldPt  = worldPt4.xyz / worldPt4.w;
+        float  projA    = gWaterSurface.depthPolicy.y;
+        float  projB    = gWaterSurface.depthPolicy.w;
+        float  refViewZ = projB / (kRefDepth - projA);
+        result.rayDir   = (worldPt - gWaterSurface.camera.xyz) / refViewZ;
+    }
+    return result;
+}
+
+float3 UnprojectWaterWorld(float2 pixelPos, float depth)
+{
+    float2 clip  = (pixelPos * gWaterSurface.display.xy * 2.0 - 1.0) * float2(1.0, gWaterSurface.display.z);
+    float4 world = mul(gWaterSurface.inverseViewProjection, float4(clip, depth, 1.0));
+    return world.xyz / world.w;
+}
+
+bool IsBackgroundDepth(float d, bool reverseDepth)
+{
+    return reverseDepth ? d <= 0.0 : d >= 1.0;
+}
+
+float DistributionGgx(float ndoth, float roughness)
+{
+    float a  = roughness * roughness;
+    float a2 = a * a;
+    float d  = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(WATER_PI * d * d, 1e-5);
+}
+
+#if WATER_DEBUG_VIEW
+float3 QuadtreeLodColor(float log2Span)
+{
+    float t = saturate((log2Span - 1.0) / 8.0);
+    if (t < 0.25)
+        return lerp(float3(0.10, 0.85, 0.35), float3(0.15, 0.80, 0.90), t * 4.0);
+    if (t < 0.50)
+        return lerp(float3(0.15, 0.80, 0.90), float3(0.95, 0.85, 0.15), (t - 0.25) * 4.0);
+    if (t < 0.75)
+        return lerp(float3(0.95, 0.85, 0.15), float3(0.95, 0.45, 0.10), (t - 0.50) * 4.0);
+    return lerp(float3(0.95, 0.45, 0.10), float3(0.90, 0.12, 0.20), (t - 0.75) * 4.0);
+}
+#endif
+
+SurfaceOut FSMain(VSOut input)
+{
+    float4 surfData = AURORA_TILE_LOAD(gWaterSurfaceData, input.position);
+    if (surfData.w <= 0.5)
+        discard;
+
+    SurfaceOut outTarget;
+
+#if WATER_DEBUG_VIEW
+    uint debugMode = (uint)(gWaterSurface.debugAndMisc.x + 0.5);
+    if (debugMode == 3u) {
+        outTarget.color = float4(surfData.rgb, 1.0);
+        return outTarget;
+    }
+    if (debugMode == 5u) {
+        float3 tierCol  = QuadtreeLodColor(surfData.x);
+        float3 gridCol  = lerp(tierCol, float3(0.98, 0.98, 0.98), saturate(surfData.y) * 0.75);
+        outTarget.color = float4(gridCol, 1.0);
+        return outTarget;
+    }
+    if (debugMode >= 6u) {
+        outTarget.color = float4(surfData.rgb, 1.0);
+        return outTarget;
+    }
+#endif
+
+    float4 bodyAux    = AURORA_TILE_LOAD(gWaterBodyAux, input.position);
+    float  waterDepth = AURORA_TILE_LOAD(gWaterClipDepth, input.position).x;
+    float  mist       = bodyAux.g;
+    bool   hasSeabed  = bodyAux.a > 0.5;
+
+    float  thickness = surfData.x;
+    float  foamMask  = surfData.y;
+    float  nx        = surfData.z;
+    float  nz        = surfData.w - 2.0;
+    float  ny        = sqrt(saturate(1.0 - nx * nx - nz * nz));
+    float3 normal    = normalize(float3(nx, ny, nz));
+
+    // Scalar-uniform fast path on single-body views allows Apple M4 driver promotion to constant registers.
+    float4 bScat, bShalAbs, bSssClar, bReflRefr, bFoamRough;
+    if (gWaterSurface.display.w <= 1.5) {
+        bScat      = gWaterSurface.bodyScattering[0];
+        bShalAbs   = gWaterSurface.bodyShallowAndAbsorb[0];
+        bSssClar   = gWaterSurface.bodySubsurfaceAndClarity[0];
+        bReflRefr  = gWaterSurface.bodyReflectionRefraction[0];
+        bFoamRough = gWaterSurface.bodyFoamAndRoughness[0];
+    } else {
+        uint bodyIdx = min((uint)floor(bodyAux.r * 8.0), 7u);
+        bScat        = gWaterSurface.bodyScattering[bodyIdx];
+        bShalAbs     = gWaterSurface.bodyShallowAndAbsorb[bodyIdx];
+        bSssClar     = gWaterSurface.bodySubsurfaceAndClarity[bodyIdx];
+        bReflRefr    = gWaterSurface.bodyReflectionRefraction[bodyIdx];
+        bFoamRough   = gWaterSurface.bodyFoamAndRoughness[bodyIdx];
+    }
+
+    float3 deepCol     = bScat.xyz;
+    float  sssWeight   = bScat.w;
+    float3 shallowCol  = bShalAbs.xyz;
+    float  absorbScale = max(bShalAbs.w, 0.01);
+    float3 sssColor    = bSssClar.xyz;
+    float  clarityDist = max(bSssClar.w, 0.1);
+    float  fresnelPow  = bReflRefr.x;
+    float  minRefl     = bReflRefr.y;
+    float  ssrWeight   = bReflRefr.z;
+    float  refractDist = bReflRefr.w;
+    float3 foamTint    = bFoamRough.xyz;
+    float  roughness   = clamp(bFoamRough.w, 0.02, 0.99);
+
+#if WATER_DEBUG_VIEW
+    if (debugMode == 1u) {
+        float vis       = saturate(thickness / clarityDist);
+        outTarget.color = float4(vis, 0.25 * (1.0 - vis), 1.0 - vis, 1.0);
+        return outTarget;
+    }
+    if (debugMode == 2u) {
+        outTarget.color = float4(normal * 0.5 + 0.5, 1.0);
+        return outTarget;
+    }
+    if (debugMode == 4u) {
+        outTarget.color = float4(foamMask.xxx, 1.0);
+        return outTarget;
+    }
+#endif
+
+    bool  reverseDepth  = gWaterSurface.depthPolicy.x > 0.5;
+    bool  isFastPersp   = gWaterSurface.depthPolicy.z > 0.5;
+    bool  hasSceneColor = gWaterSurface.sunColorAndHasSceneColor.w > 0.5;
+    float t             = gWaterSurface.debugAndMisc.w;
+    float projA         = gWaterSurface.depthPolicy.y;
+    float projB         = gWaterSurface.depthPolicy.w;
+
+    float  waterViewZ = 1.0;
+    float3 waterWorld;
+    if (isFastPersp) {
+        float denom = waterDepth - projA;
+        waterViewZ  = (abs(denom) > 1e-7) ? (projB / denom) : 1.0;
+        waterWorld  = gWaterSurface.camera.xyz + input.rayDir * waterViewZ;
+    } else {
+        waterWorld = UnprojectWaterWorld(input.position.xy, waterDepth);
+    }
+
+    float3 toCamera      = gWaterSurface.camera.xyz - waterWorld;
+    float  camDist       = length(toCamera);
+    float3 viewDir       = camDist > 1e-4 ? toCamera / camDist : float3(0.0, 1.0, 0.0);
+    bool   underwaterView = (gWaterSurface.camera.y < waterWorld.y - 0.08) && (dot(normal, viewDir) < 0.0);
+    float3 viewNormal    = underwaterView ? -normal : normal;
+    float  fftRough      = bodyAux.b * 0.42;
+    roughness            = saturate(sqrt(roughness * roughness + fftRough * fftRough));
+    roughness            = lerp(roughness, max(roughness, 0.24), smoothstep(140.0, 520.0, camDist));
+
+    float omNdotV = saturate(1.0 - saturate(dot(viewNormal, viewDir)));
+    float fresnelTerm;
+    if (abs(fresnelPow - 5.0) < 0.05) {
+        float f2    = omNdotV * omNdotV;
+        fresnelTerm = f2 * f2 * omNdotV;
+    } else {
+        fresnelTerm = pow(omNdotV, fresnelPow);
+    }
+    float fresnel = lerp(minRefl, 1.0, fresnelTerm);
+
+    float3 sunDir     = normalize(gWaterSurface.sunDirectionAndIntensity.xyz);
+    float3 sunLight   = gWaterSurface.sunColorAndHasSceneColor.rgb * gWaterSurface.sunDirectionAndIntensity.w;
+    float3 skyHorizon = gWaterSurface.skyHorizonAndTime.rgb;
+    float3 skyZenith  = gWaterSurface.skyZenithAndAmbient.rgb;
+    float  ambient    = gWaterSurface.skyZenithAndAmbient.w;
+
+    float2 screenUv    = input.position.xy * gWaterSurface.display.xy;
+    float3 transmit    = 0.0;
+    float  absorb      = 1.0;
+    float3 scatterTint = deepCol;
+    float3 waterBody   = deepCol;
+    float  edgeFade    = 1.0;
+
+    if (underwaterView) {
+        float  snell        = smoothstep(0.62, 0.72, saturate(dot(viewNormal, viewDir)));
+        float3 tirTint      = lerp(deepCol, shallowCol, 0.18) * (0.45 + 0.55 * ambient);
+        float3 skyUp        = lerp(skyHorizon, skyZenith, saturate(viewDir.y * -0.8 + 0.5));
+        float  sunDisc      = pow(saturate(dot(-viewDir, sunDir)), 48.0);
+        float3 snellSky     = skyUp * exp(-max(thickness, 0.0) * absorbScale * 0.12) + sunLight * sunDisc * 1.4;
+        float3 underwater   = lerp(tirTint, snellSky, snell);
+        outTarget.color     = float4(underwater, 1.0);
+        return outTarget;
+    }
+
+    if (hasSceneColor) {
+        if (hasSeabed) {
+            float3 absorbCoeff = float3(0.68, 0.24, 0.14) * absorbScale;
+            float  seabedBlend = 1.0 - smoothstep(22.0, 36.0, thickness);
+            transmit           = exp(-thickness * absorbCoeff) * seabedBlend;
+            absorb             = 1.0 - exp(-thickness * absorbScale);
+            scatterTint        = lerp(shallowCol, deepCol, saturate(absorb * 1.12));
+
+            float2 refractUv = screenUv;
+            if (refractDist > 0.001) {
+                float2 candidateUv = clamp(screenUv + normal.xz * (refractDist * 0.045 * saturate(thickness / clarityDist)), 0.002, 0.998);
+                float  candDepth   = gSceneDepth.SampleLevel(gDepthSampler, candidateUv, 0);
+                bool   behindWater = !IsBackgroundDepth(candDepth, reverseDepth) &&
+                                     (reverseDepth ? (candDepth <= waterDepth) : (candDepth >= waterDepth));
+                if (behindWater)
+                    refractUv = candidateUv;
+            }
+            float3 refractedBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb;
+
+            if (camDist < 95.0 && thickness > 0.03 && thickness < clarityDist * 2.0 && foamMask < 0.85) {
+                float3 scenePos = waterWorld - viewDir * thickness;
+                float  cFade    = smoothstep(0.03, 0.32, thickness) * (1.0 - smoothstep(clarityDist * 0.65, clarityDist * 1.85, thickness)) *
+                                  exp(-thickness * 0.18) * (1.0 - smoothstep(60.0, 95.0, camDist)) * (1.0 - foamMask);
+                float2 cUv1    = scenePos.xz * 0.14 + float2(t * 0.045, -t * 0.030);
+                float2 cUv2    = float2(scenePos.x * 0.65 - scenePos.z * 0.76, scenePos.x * 0.76 + scenePos.z * 0.65) * 0.19 -
+                                 float2(t * 0.036, t * 0.052);
+                float c1      = gDetailTex.SampleLevel(gDetailSampler, cUv1, 0).a;
+                float c2      = gDetailTex.SampleLevel(gDetailSampler, cUv2, 0).a;
+                float caustic = pow(min(c1, c2), 1.35) * 1.65;
+                refractedBg += sunLight * shallowCol * (caustic * cFade * 0.38 * max(sunDir.y, 0.15));
+            }
+            waterBody = refractedBg * transmit + scatterTint * (1.0 - transmit);
+            edgeFade  = saturate(thickness * 10.0 + foamMask + mist * 0.5);
+        }
+    } else {
+        absorb      = 1.0 - exp(-thickness * absorbScale);
+        scatterTint = lerp(shallowCol, deepCol, saturate(absorb * 1.12));
+        waterBody   = scatterTint + shallowCol * ((1.0 - absorb) * sssWeight * 0.25);
+    }
+
+    float  slopeSteep = saturate((1.0 - saturate(normal.y)) * 2.4);
+    float3 sssDir     = normalize(-sunDir + normal * 0.52);
+    float  sssRaw     = saturate(dot(viewDir, sssDir));
+    float  sssDot     = sssRaw * sssRaw * sssRaw;
+    float3 sss        = sssDot * sssWeight * sssColor * sunLight *
+                        (0.35 + 0.65 * saturate(1.0 - thickness * 0.05) + slopeSteep * 0.55);
+    waterBody += sss * (1.0 - transmit * 0.35) + scatterTint * (ambient * 0.18);
+
+    float3 reflDir = normalize(reflect(-viewDir, normal));
+    float  skyGrad = sqrt(saturate(reflDir.y));
+    float3 reflCol = lerp(skyHorizon * 1.05, skyZenith, skyGrad);
+    float  sunRefl = saturate(dot(reflDir, sunDir));
+    if (sunRefl > 0.84) {
+        float sr2  = sunRefl * sunRefl;
+        float sr4  = sr2 * sr2;
+        float sr8  = sr4 * sr4;
+        float sr16 = sr8 * sr8;
+        float sr32 = sr16 * sr16;
+        float sr48 = sr32 * sr16;
+        float sr64 = sr32 * sr32;
+        float sr128 = sr64 * sr64;
+        float sr256 = sr128 * sr128;
+        float sr512 = sr256 * sr256;
+        reflCol += sunLight * (sr48 * 0.25 + sr512 * 1.8);
+    }
+
+    // 2-step jittered SSR starting directly from screenUv/waterViewZ (saves one VP matrix multiply).
+    if (hasSceneColor && isFastPersp && ssrWeight > 0.01 && camDist < 42.0 && reflDir.y > -0.15 && reflDir.y < 0.18 &&
+        foamMask < 0.65 && fresnel > 0.16) {
+        float3 rayOrigin = waterWorld + normal * 0.06;
+        float  rayLen    = 14.0;
+        float4 clipEnd   = mul(gWaterSurface.viewProjection, float4(rayOrigin + reflDir * rayLen, 1.0));
+        if (clipEnd.w > 1e-4) {
+            float3 ndcEnd  = clipEnd.xyz / clipEnd.w;
+            float2 startUv = screenUv;
+            float2 endUv   = ndcEnd.xy * float2(0.5, gWaterSurface.display.z * 0.5) + 0.5;
+            float  denomE  = ndcEnd.z - projA;
+            if (abs(denomE) > 1e-7) {
+                float startInvZ = 1.0 / max(abs(waterViewZ), 0.05);
+                float endInvZ   = 1.0 / max(abs(projB / denomE), 0.05);
+                float jitter    = frac(52.9829189 * frac(dot(input.position.xy, float2(0.06711056, 0.00583715))));
+                for (uint step = 0u; step < 2u; ++step) {
+                    float  marchT   = ((float)step + 0.35 + jitter * 0.50) * 0.5;
+                    float2 sampleUv = lerp(startUv, endUv, marchT);
+                    if (any(sampleUv < 0.004) || any(sampleUv > 0.996))
+                        break;
+                    float  rayZ = 1.0 / lerp(startInvZ, endInvZ, marchT);
+                    float4 s    = gSceneColor.SampleLevel(gSceneColorSampler, sampleUv, 0);
+                    if (s.a < 55000.0 && rayZ >= s.a - 0.25 && rayZ <= s.a + max(1.6, rayZ * 0.14)) {
+                        float2 edge2    = min(sampleUv, 1.0 - sampleUv);
+                        float  edgeFade = saturate(min(edge2.x, edge2.y) * 8.0);
+                        float  elevFade = 1.0 - smoothstep(0.09, 0.18, max(reflDir.y, 0.0));
+                        reflCol         = lerp(reflCol, s.rgb, saturate(ssrWeight) * edgeFade * elevFade);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    float3 halfVec   = normalize(viewDir + sunDir);
+    float  ndoth     = saturate(dot(normal, halfVec));
+    float  ndotl     = saturate(dot(normal, sunDir));
+    float  tightSpec = DistributionGgx(ndoth, clamp(roughness * 0.60, 0.018, 0.45)) * 0.42;
+    float  broadSpec = DistributionGgx(ndoth, clamp(roughness * 2.50, 0.09, 0.55)) * 0.06;
+    float  specFoamDamp = 1.0 - smoothstep(0.22, 0.78, foamMask) * 0.90;
+    float3 spec         = sunLight * (tightSpec + broadSpec) * ndotl * specFoamDamp;
+
+    float3 color = lerp(waterBody, reflCol, fresnel) + spec;
+
+    float3 foamCoreLit = foamTint * (skyHorizon * 0.40 + sunLight * (0.34 + 0.56 * ndotl)) * 0.90;
+    float3 foamLit     = lerp(scatterTint * 0.35 + foamCoreLit * 0.65, foamCoreLit, smoothstep(0.15, 0.62, foamMask));
+    color = lerp(color, foamLit, foamMask);
+    if (mist > 0.001) {
+        float3 mistTint = lerp(skyHorizon, sunLight * 0.3 + float3(0.92, 0.96, 1.0), 0.58);
+        color = lerp(color, mistTint, saturate(mist * 0.52));
+    }
+
+    float aerialFog = smoothstep(260.0, 1150.0, camDist) * 0.62;
+    color           = lerp(color, skyHorizon, aerialFog);
+
+    if (hasSceneColor) {
+        outTarget.color = float4(color, edgeFade);
+        return outTarget;
+    }
+
+    float alpha     = saturate(max(absorb, max(fresnel * 0.85, max(foamMask, mist * 0.4))));
+    outTarget.color = float4(color * alpha, alpha);
+    return outTarget;
+}
+
+float4 VSReactive(uint id : SV_VertexID) : SV_Position
+{
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+ReactiveOut FSReactive(float4 position : SV_Position)
+{
+    float4 surfData = AURORA_TILE_LOAD(gWaterSurfaceData, position);
+    if (surfData.w <= 0.5)
+        discard;
+    ReactiveOut outReactive;
+    outReactive.reactive = 1.0;
+    return outReactive;
+}

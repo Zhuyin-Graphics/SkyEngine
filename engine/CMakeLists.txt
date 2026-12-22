@@ -17,6 +17,7 @@ add_subdirectory(audio)
 add_subdirectory(aurora)
 add_subdirectory(particle)
 add_subdirectory(weather)
+add_subdirectory(water)
 add_subdirectory(ui)
 add_subdirectory(physics)
 add_subdirectory(network)
@@ -61,6 +62,10 @@ endif ()
 
 if (SKY_BUILD_WEATHER AND SKY_DEVELOP AND SKY_BUILD_SANDBOX)
     add_subdirectory(weather/editor)
+endif ()
+
+if (SKY_BUILD_WATER AND SKY_BUILD_SANDBOX)
+    add_subdirectory(water/editor)
 endif ()
 
 if (SKY_BUILD_SANDBOX OR SKY_BUILD_TEST)

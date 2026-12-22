@@ -92,7 +92,7 @@ namespace sky::editor {
                                    int32_t                  hovered,
                                    bool                     withSubmenuArrows) const;
 
-        std::vector<Menu>      menus;
+        std::shared_ptr<std::vector<Menu>> menus;
         sky::ui::UITextSystem *textSystem      = nullptr;
         int32_t                openIndex       = -1;
         int32_t                hoverLabel      = -1;

@@ -107,6 +107,10 @@ if (TARGET Particle.Editor.Static AND TARGET Particle.Builder.Static AND TARGET 
     target_sources(EditorShellTest PRIVATE ParticleAuthoringTest.cpp)
     target_link_libraries(EditorShellTest Particle.Editor.Static Particle.Builder.Static Particle.Adaptor.Static)
 endif ()
+if (TARGET Water.RenderAdaptor.Static)
+    target_sources(EditorShellTest PRIVATE WaterAuthoringTest.cpp)
+    target_link_libraries(EditorShellTest Water.RenderAdaptor.Static Water.Adaptor.Static Water.Assets.Static)
+endif ()
 endif ()
 
 if (SKY_BUILD_SANDBOX AND SKY_BUILD_TEST)

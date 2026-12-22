@@ -115,6 +115,7 @@ namespace sky::editor {
         init.maxUploadBytesPerFrame                = 32ull * 1024 * 1024;
         init.backend                               = api;
         init.vulkan                                = vulkan;
+        init.transientPoolBytes                    = 1024ull * 1024 * 1024;
 #if SKY_ENABLE_GPU_VALIDATION
         init.enableValidation = true;
 #endif

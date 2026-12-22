@@ -68,6 +68,9 @@ namespace sky::editor {
         EditorShell();
         ~EditorShell();
 
+        // Tears down live UI trees and texture references before the host destroys UITextSystem.
+        void Shutdown();
+
         EditorShell(const EditorShell &)            = delete;
         EditorShell &operator=(const EditorShell &) = delete;
 

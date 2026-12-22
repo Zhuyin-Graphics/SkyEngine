@@ -88,12 +88,61 @@ namespace sky::editor {
 
     EditorShell::~EditorShell()
     {
+        Shutdown();
+    }
+
+    void EditorShell::Shutdown()
+    {
         actionLifetime.reset();
+        tooltip.Reset();
+        if (assetViewerScope) {
+            EditorScopeStack::Get()->Pop("assetViewer");
+            assetViewerScope = false;
+        }
         for (auto &[id, surface] : surfaces) {
             surface.actionLifetime.reset();
-            if (surface.assetTool)
+            if (surface.assetTool != nullptr)
                 EditorActionRegistry::Get()->RemoveScope(surface.actionScope);
+            surface.tooltip.Reset();
         }
+        surfaces.clear();
+        panelSurfaceIds.clear();
+        surfaceScales.clear();
+        panelCommands.clear();
+        pendingAssetTools.clear();
+        if (eventRouter != nullptr)
+            eventRouter->Reset();
+        assetPanel         = nullptr;
+        dropHighlight      = nullptr;
+        dragGhost          = nullptr;
+        menuBarElement     = nullptr;
+        toolBarElement     = nullptr;
+        statusBarElement   = nullptr;
+        fileBrowserElement = nullptr;
+        assetViewerElement = nullptr;
+        preferencesElement = nullptr;
+        newWorldElement    = nullptr;
+        attachedViews.clear();
+        slots.clear();
+        splitterHandles.clear();
+        splitterBands.clear();
+        if (context != nullptr && context->GetRoot() != nullptr)
+            context->GetRoot()->ClearChildren();
+        detachedViews.clear();
+        icons.clear();
+        textSystem      = nullptr;
+        built           = false;
+        pendingRebuild  = false;
+        layoutDirty     = false;
+        dragActive      = false;
+        dragPanel.clear();
+        dragGhostText.clear();
+        pendingFloatPanel.clear();
+        browserOpen      = false;
+        assetViewerOpen  = false;
+        assetViewerAsset = Uuid{};
+        preferencesOpen  = false;
+        newWorldOpen     = false;
     }
 
     void EditorShell::ApplyTheme(sky::ui::UIContext *target)
@@ -1155,6 +1204,9 @@ namespace sky::editor {
 
     void EditorShell::Rebuild()
     {
+        if (!actionLifetime) {
+            actionLifetime = std::make_shared<int>(0);
+        }
         const std::weak_ptr<void> alive      = actionLifetime;
         const uint64_t            generation = ++chromeGeneration;
         headerHeight                         = GetDefaultUiTheme().metrics.menuBarHeight;

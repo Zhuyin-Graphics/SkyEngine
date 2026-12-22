@@ -66,6 +66,7 @@ option(SKY_BUILD_PARTICLE "enable engine particle assets, world, render and tool
 option(SKY_BUILD_WEATHER "enable engine weather assets and world integration" ON)
 option(SKY_BUILD_NETWORK "enable engine network World integration and dedicated server" ON)
 option(SKY_BUILD_NETWORK_STREAM "enable Asio+OpenSSL TCP/mTLS/WebSocket transports and HTTP control server" OFF)
+option(SKY_BUILD_WATER "enable engine water assets and world integration" ON)
 option(SKY_BUILD_COMPRESSION "enable Framework built-in LZ4 compression" ON)
 
 # FreeType UI font adaptor (engine/ui/freetype + sandbox). Decoupled from the
