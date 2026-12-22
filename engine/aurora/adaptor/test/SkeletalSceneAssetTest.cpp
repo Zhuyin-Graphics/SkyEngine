@@ -186,7 +186,7 @@ TEST_F(SkeletalSceneAssets, ProductsOnlySelectionRetainsPipelineAndCompleteVerte
     ASSERT_FALSE(usage.empty());
     GlobalVariantLayout pipeline;
     std::string         error;
-    ASSERT_TRUE(pipeline.Load(*files, "aurora/config/pipeline_variants.slang", &error)) << error;
+    ASSERT_TRUE(pipeline.Load(*files, "aurora/config/pipeline_variants.json", &error)) << error;
     ShaderResolver cook(nullptr, products.fs.Get(), *files, 0, 0);
     ASSERT_TRUE(BuildUsageCache(cook, usage, &error, &pipeline.schema)) << error;
     const auto manifest = test::TestProductManifest(DefaultShaderEnvironment(ShaderTarget::SPIRV));

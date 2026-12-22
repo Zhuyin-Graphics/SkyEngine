@@ -4,7 +4,6 @@
 
 #include <aurora/shader/ShaderCompanion.h>
 #include <aurora/shader/ShaderFileSystem.h>
-#include <aurora/shader/gen/ShaderVariantGen.h>
 
 #include <gtest/gtest.h>
 
@@ -158,12 +157,7 @@ TEST(ShaderCompanionTest, LogicalSelectionSupportsMoreThanThePackedKeyBudget)
     ASSERT_TRUE(ResolveShaderVariant(schema, {}, nullptr, nullptr, selected, error)) << error;
     ASSERT_EQ(selected.identity.size(), 5u);
     EXPECT_EQ(selected.identity.back().value, 4u);
-    ShaderVariantKey packed;
-    EXPECT_FALSE(packed.Set(schema, Name("VALUE4"), 4));
-    EXPECT_FALSE(packed.Get(schema, Name("VALUE4")));
-    EXPECT_EQ(packed.totalBits, 0u);
-    EXPECT_EQ(packed.words[0], 0u);
-    EXPECT_EQ(packed.words[1], 0u);
+    EXPECT_NE(selected.fingerprint, 0u);
 }
 
 TEST(ShaderCompanionTest, PipelineOwnershipPreservesStageSourceAssociations)
@@ -196,25 +190,4 @@ TEST(ShaderCompanionTest, SourceBoundsAndDuplicateNamesAreRejected)
     schema.sources.pop_back();
     schema.sources[0].bitWidth = 3;
     EXPECT_FALSE(schema.Validate());
-}
-
-TEST(ShaderCompanionTest, VariantGenPreservesBoolEntryType)
-{
-    const char *source = R"(
-// ===== @variant =====
-// @reserved 8
-// @source pipeline
-//   FLAG_A : bool = 0
-//   MODE_B : uint32(2) = 1
-// ===================
-)";
-    ShaderVariantSchema schema;
-    uint16_t            reservedBits = 0;
-    std::string         error;
-    ASSERT_TRUE(ShaderVariantGen::Parse(source, schema, reservedBits, error)) << error;
-    ASSERT_EQ(schema.entries.size(), 2u);
-    EXPECT_EQ(schema.entries[0].key, Name("FLAG_A"));
-    EXPECT_EQ(schema.entries[0].type, ShaderVariantType::BOOL);
-    EXPECT_EQ(schema.entries[1].key, Name("MODE_B"));
-    EXPECT_EQ(schema.entries[1].type, ShaderVariantType::UINT32);
 }

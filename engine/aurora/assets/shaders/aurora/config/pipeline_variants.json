@@ -1,0 +1,15 @@
+{
+  "reservedBits": 16,
+  "variants": [
+    {
+      "key": "AURORA_TILE_LOCAL_READ",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "AURORA_TILE_DEPTH_LOCAL_READ",
+      "type": "bool",
+      "default": false
+    }
+  ]
+}

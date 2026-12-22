@@ -275,7 +275,7 @@ TEST(SceneMaterialSource, IndependentMaterialOwnsTextureVersionsWithoutLoadingAn
     material->Data().properties = {{"color", MaterialPropertyType::TEXTURE2D, texture->GetUuid()}};
     auto files                  = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
     auto               source = CreateSceneAssetSource(files, [material, texture](const Uuid &id) -> AssetPtr {
         if (id == material->GetUuid())
@@ -395,7 +395,7 @@ namespace {
             ShaderCacheService::Get().SetMemoryOnlyCacheEnabled(false);
             ASSERT_TRUE(ShaderCompilerFactory::Get().RegisterOwned(compiler));
             files = std::make_shared<ShaderFileSystem>();
-            files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+            files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
             files->AddVirtualFile("fixture/Scene.slang", "fixture");
             files->AddVirtualFile("fixture/Scene.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
             MaterialTechniqueData technique;
@@ -547,7 +547,7 @@ TEST(SceneMaterialSource, InactiveDeclarationsPreserveTypedValues)
         material->Data().properties = {std::move(property)};
         auto files                  = std::make_shared<ShaderFileSystem>();
         files->AddVirtualFile("fixture/Inactive.slang", "fixture");
-        files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+        files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
         files->AddVirtualFile("fixture/Inactive.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
         auto source = CreateTestSceneAssetSource(files, [material](const Uuid &id) -> AssetPtr {
             EXPECT_EQ(id, material->GetUuid()) << "Inactive textures must not invoke the asset loader";
@@ -1067,7 +1067,7 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Override.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Override.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
@@ -1137,7 +1137,7 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/InactiveTex.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/InactiveTex.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
@@ -1199,7 +1199,7 @@ TEST(SceneMaterialSource, ResolveMeshEmitsMultiLodIndexBuffersAndDistances)
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr {
@@ -1291,7 +1291,7 @@ TEST(SceneMaterialSource, ResolveMaterialPropagatesBackAndFrontFaceCulling)
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr { return id == material->GetUuid() ? material : AssetPtr{}; });

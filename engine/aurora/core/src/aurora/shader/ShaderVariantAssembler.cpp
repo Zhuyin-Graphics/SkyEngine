@@ -17,7 +17,6 @@ namespace sky::aurora {
         auto        schema = *inputs.schema;
         if (!global.schema.Validate(error) || !schema.Validate(error))
             return false;
-        const uint32_t total = global.reservedBits + kVertexSemanticBits + schema.totalBits;
         for (const auto &entry : global.schema.entries)
             if (schema.FindEntry(entry.key))
                 return fail("Variant key is declared by both pipeline and shader schema: " + std::string(entry.key.GetStr()));
@@ -44,23 +43,7 @@ namespace sky::aurora {
         candidate.values      = selection.values;
         candidate.selection   = std::move(selection);
         candidate.variantHash = candidate.selection.fingerprint;
-        if (total > ShaderVariantKey::kMaxBits) {
-            out = std::move(candidate);
-            return true;
-        }
-        candidate.hasPackedKey = true;
-        ShaderVariantKey local;
-        for (const auto &value : candidate.values.entries) {
-            const bool packed = global.schema.FindEntry(value.key) ? candidate.key.Set(global.schema, value.key, value.value)
-                                                                   : local.Set(schema, value.key, value.value);
-            if (!packed)
-                return fail("Selected value cannot be represented by the packed variant key");
-        }
-        local <<= global.ShaderRegionBase();
-        candidate.key |= local;
-        candidate.key.SetVertexSemantics(global.VertexRegionBase(), inputs.vertexMask);
-        candidate.key.totalBits = total;
-        out                     = std::move(candidate);
+        out                   = std::move(candidate);
         return true;
     }
 } // namespace sky::aurora

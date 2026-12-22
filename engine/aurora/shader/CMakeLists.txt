@@ -60,6 +60,18 @@ if (NOT SKY_MOBILE)
             Aurora.Core.Static
             Core
     )
+
+    # offline shader metadata header generator: .slang -> C++ struct/slot header
+    sky_add_exe(TARGET ShaderMetaTool
+        SOURCES
+            tool/ShaderMetaTool.cpp
+        INCS
+            include
+        LIBS
+            Aurora.ShaderCompiler.Static
+            Aurora.Core.Static
+            Core
+    )
 endif()
 
 if (SKY_BUILD_TEST)

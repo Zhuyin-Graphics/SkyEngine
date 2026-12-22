@@ -54,10 +54,7 @@ TEST(ShaderVariantAssemblerTest, VertexSemantics)
     std::string       error;
     ASSERT_TRUE(BuildShaderVariant(inputs, info, &error)) << error;
 
-    // raw V region carries the semantic mask
-    EXPECT_TRUE(info.key.GetVertexSemantics(global.VertexRegionBase()).Test(VertexSemantic::COLOR));
-    // vertex switch reflected in the per-shader region
-    const std::string s = info.key.ToString(schema, global.ShaderRegionBase());
+    const std::string s = info.values.ToString();
     EXPECT_NE(s.find("HAS_VERTEX_COLOR=1"), std::string::npos);
 }
 
@@ -72,7 +69,7 @@ TEST(ShaderVariantAssemblerTest, OverrideVsDefault)
 
     ShaderVariantInfo defInfo;
     ASSERT_TRUE(BuildShaderVariant(inputs, defInfo, nullptr));
-    EXPECT_NE(defInfo.key.ToString(schema, global.ShaderRegionBase()).find("USE_SHADOWS=0"), std::string::npos);
+    EXPECT_NE(defInfo.values.ToString().find("USE_SHADOWS=0"), std::string::npos);
 
     ShaderVariant overrides;
     overrides.entries.push_back({Name("USE_SHADOWS"), 1});
@@ -80,7 +77,7 @@ TEST(ShaderVariantAssemblerTest, OverrideVsDefault)
 
     ShaderVariantInfo ovInfo;
     ASSERT_TRUE(BuildShaderVariant(inputs, ovInfo, nullptr));
-    EXPECT_NE(ovInfo.key.ToString(schema, global.ShaderRegionBase()).find("USE_SHADOWS=1"), std::string::npos);
+    EXPECT_NE(ovInfo.values.ToString().find("USE_SHADOWS=1"), std::string::npos);
 
     // different variant -> different hash
     EXPECT_NE(defInfo.variantHash, ovInfo.variantHash);
@@ -133,7 +130,7 @@ TEST(ShaderVariantAssemblerTest, PipelineOwnsPipelineKeys)
     ShaderVariantInfo info;
     std::string       error;
     ASSERT_TRUE(BuildShaderVariant(inputs, info, &error)) << error;
-    EXPECT_NE(global.ToString(info.key).find("SHADOWS=1"), std::string::npos);
+    EXPECT_NE(info.values.ToString().find("SHADOWS=1"), std::string::npos);
 }
 
 TEST(ShaderVariantAssemblerTest, MaterialCannotWritePipelineOrVertexKeys)
@@ -264,11 +261,11 @@ TEST(ShaderVariantAssemblerTest, PipelineVertexMaterialMatrix)
                 ShaderVariantInfo info;
                 std::string       error;
                 ASSERT_TRUE(BuildShaderVariant(inputs, info, &error)) << error;
-                EXPECT_EQ(info.key.GetPipelineBit(0), shadows != 0);
 
-                const std::string perShader = info.key.ToString(schema, global.ShaderRegionBase());
-                EXPECT_NE(perShader.find(std::string("USE_SHADOWS=") + (material ? "1" : "0")), std::string::npos);
-                EXPECT_NE(perShader.find(std::string("HAS_VERTEX_COLOR=") + (vertex ? "1" : "0")), std::string::npos);
+                const std::string resolved = info.values.ToString();
+                EXPECT_NE(resolved.find(std::string("SHADOWS=") + (shadows ? "1" : "0")), std::string::npos);
+                EXPECT_NE(resolved.find(std::string("USE_SHADOWS=") + (material ? "1" : "0")), std::string::npos);
+                EXPECT_NE(resolved.find(std::string("HAS_VERTEX_COLOR=") + (vertex ? "1" : "0")), std::string::npos);
                 hashes.insert(info.variantHash);
             }
         }
@@ -288,6 +285,6 @@ TEST(ShaderVariantAssemblerTest, LargeSelectionsDoNotRequirePackedKeys)
     ShaderVariantInfo info;
     std::string       error;
     EXPECT_TRUE(BuildShaderVariant(inputs, info, &error)) << error;
-    EXPECT_FALSE(info.hasPackedKey);
     EXPECT_FALSE(info.selection.identity.empty());
+    EXPECT_NE(info.variantHash, 0u);
 }

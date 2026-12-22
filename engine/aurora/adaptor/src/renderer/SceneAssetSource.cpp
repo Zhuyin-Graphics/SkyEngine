@@ -979,7 +979,7 @@ namespace sky::aurora {
                 if (!pipelineLayoutReady) {
                     pipelineLayoutReady = (shaders.mode == ShaderResourceMode::PRODUCTS && shaders.products)
                                               ? pipelineLayout.LoadPublished(*shaders.products, &pipelineError)
-                                              : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.slang", &pipelineError);
+                                              : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.json", &pipelineError);
                 }
                 return pipelineLayout;
             }
@@ -1025,7 +1025,6 @@ namespace sky::aurora {
                 result.macros         = std::move(info.values);
                 result.vertexFeatures = inputs.vertexMask;
                 result.variantHash    = info.variantHash;
-                result.key            = info.key;
                 result.dump           = result.macros.ToString();
                 result.schema         = MergeVariantSchemas(schema, &PipelineLayout().schema);
                 return result;

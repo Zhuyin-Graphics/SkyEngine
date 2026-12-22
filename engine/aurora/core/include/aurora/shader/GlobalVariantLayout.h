@@ -1,6 +1,5 @@
 //
-// GlobalVariantLayout: the global pipeline variant layout, shared across all
-// shaders. Pipeline keys use the shared definition and reserved bit region.
+// GlobalVariantLayout: data-driven pipeline variant layout shared across all shaders.
 //
 
 #pragma once
@@ -32,14 +31,6 @@ namespace sky::aurora {
         {
             return reservedBits;
         }
-        uint16_t VertexRegionBase() const
-        {
-            return reservedBits;
-        }
-        uint16_t ShaderRegionBase() const
-        {
-            return static_cast<uint16_t>(reservedBits + kVertexSemanticBits);
-        }
 
         bool Init(std::string *error = nullptr);
 
@@ -47,9 +38,6 @@ namespace sky::aurora {
         bool LoadPublished(sky::IFileSystem &products, std::string *error = nullptr);
 
         const ShaderVariantSchema::Entry *Find(Name key) const;
-
-        std::string ToString(const ShaderVariantKey &key) const;
-        std::string ToString(const ShaderVariantKey &key, const ShaderVariantSchema &perShaderSchema) const;
     };
 
     void AppendTileLocalReadVariants(const DeviceCapability &caps, const GlobalVariantLayout &layout, ShaderVariant &pipelineValues);

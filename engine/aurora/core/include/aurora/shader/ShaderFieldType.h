@@ -8,7 +8,7 @@
 
 namespace sky::aurora {
 
-    enum class RgFieldType : uint8_t {
+    enum class ShaderValueType : uint8_t {
         FLOAT = 0,
         FLOAT2,
         FLOAT3,
@@ -22,5 +22,8 @@ namespace sky::aurora {
         BOOL,
         END,
     };
+
+    // Compatibility alias retained during incremental render-core migration.
+    using RgFieldType = ShaderValueType;
 
 } // namespace sky::aurora

@@ -132,6 +132,20 @@ namespace sky::aurora {
             }
             return hash;
         }
+        uint64_t SelectionLookupHash(const std::string                     &sourceEntry,
+                                     uint32_t                               stage,
+                                     uint64_t                               schemaFp,
+                                     uint64_t                               layoutFp,
+                                     const ShaderTargetEnvironment         &environment,
+                                     const std::vector<ShaderVariantValue> &selection)
+        {
+            auto hash = MixString(kFnv1aBasis, sourceEntry);
+            hash      = HashMixU64(hash, stage);
+            hash      = HashMixU64(hash, schemaFp);
+            hash      = HashMixU64(hash, layoutFp);
+            hash      = HashMixU64(hash, ShaderEnvironmentFingerprint(environment));
+            return MixVariants(hash, selection);
+        }
         bool Fail(std::string *error, const std::string &message)
         {
             if (error != nullptr) {
@@ -171,8 +185,26 @@ namespace sky::aurora {
             return lookup;
         }
         lookup->pathToIndex.reserve(index->paths.size());
+        lookup->pathLookups.resize(index->paths.size());
         for (size_t i = 0; i < index->paths.size(); ++i) {
             lookup->pathToIndex.emplace(index->paths[i].first, i);
+            auto       &pl        = lookup->pathLookups[i];
+            const auto &artifacts = index->paths[i].second.artifacts;
+            pl.pathIndex          = i;
+            pl.byCompileHash.reserve(artifacts.size());
+            pl.byPublishedHash.reserve(artifacts.size());
+            pl.bySelectionHash.reserve(artifacts.size());
+            for (size_t j = 0; j < artifacts.size(); ++j) {
+                const auto &pair   = artifacts[j];
+                const auto &record = pair.second;
+                pl.byCompileHash[record.compileHash].push_back(j);
+                pl.byPublishedHash[pair.first].push_back(j);
+                for (const auto &selection : record.selections) {
+                    const uint64_t selHash = SelectionLookupHash(record.key.sourceEntry, record.key.stage, record.key.schemaFp,
+                                                                 record.key.layoutFp, record.key.environment, selection);
+                    pl.bySelectionHash[selHash].push_back(j);
+                }
+            }
         }
         lookup->index = std::move(index);
         return lookup;
@@ -185,6 +217,119 @@ namespace sky::aurora {
         }
         const auto found = pathToIndex.find(path);
         return found != pathToIndex.end() ? &index->paths[found->second].second : nullptr;
+    }
+
+    const ShaderCacheArtifact *ShaderCacheIndexLookup::FindArtifact(const std::string &path, const ShaderCacheKey &key) const
+    {
+        if (!index) {
+            return nullptr;
+        }
+        const auto foundPath = pathToIndex.find(path);
+        if (foundPath == pathToIndex.end()) {
+            return nullptr;
+        }
+        const size_t pathIdx = foundPath->second;
+        const auto  &pl      = pathLookups[pathIdx];
+        const auto   hash    = CompileHash(key);
+        const auto   bucket  = pl.byCompileHash.find(hash);
+        if (bucket == pl.byCompileHash.end()) {
+            return nullptr;
+        }
+        const auto &artifacts = index->paths[pathIdx].second.artifacts;
+        for (const size_t idx : bucket->second) {
+            const auto &record = artifacts[idx].second;
+            if (record.compileHash == hash && record.key == key) {
+                return &record;
+            }
+        }
+        return nullptr;
+    }
+
+    const ShaderCacheArtifact *ShaderCacheIndexLookup::FindPublishedArtifact(const std::string &path, const ShaderPublishedRequest &request) const
+    {
+        if (!index) {
+            return nullptr;
+        }
+        const auto foundPath = pathToIndex.find(path);
+        if (foundPath == pathToIndex.end()) {
+            return nullptr;
+        }
+        const size_t pathIdx = foundPath->second;
+        const auto  &pl      = pathLookups[pathIdx];
+        const auto   hash    = ArtifactKey(request);
+        const auto   bucket  = pl.byPublishedHash.find(hash);
+        if (bucket == pl.byPublishedHash.end()) {
+            return nullptr;
+        }
+        const auto &artifacts = index->paths[pathIdx].second.artifacts;
+        for (const size_t idx : bucket->second) {
+            const auto &pair = artifacts[idx];
+            if (pair.first == hash && PublishedRequest(pair.second.key) == request) {
+                return &pair.second;
+            }
+        }
+        return nullptr;
+    }
+
+    const ShaderCacheArtifact *ShaderCacheIndexLookup::FindPublishedSelection(const std::string                     &path,
+                                                                              const ShaderPublishedRequest          &request,
+                                                                              const std::vector<ShaderVariantValue> &selection,
+                                                                              bool                                  *ambiguous) const
+    {
+        if (ambiguous != nullptr) {
+            *ambiguous = false;
+        }
+        if (!index) {
+            return nullptr;
+        }
+        const auto foundPath = pathToIndex.find(path);
+        if (foundPath == pathToIndex.end()) {
+            return nullptr;
+        }
+        const size_t   pathIdx = foundPath->second;
+        const auto    &pl      = pathLookups[pathIdx];
+        const uint32_t stage   = static_cast<uint32_t>(request.stage);
+        const uint64_t selHash = SelectionLookupHash(request.sourceEntry, stage, request.schemaFp, request.layoutFp, request.environment, selection);
+        const auto     bucket  = pl.bySelectionHash.find(selHash);
+        if (bucket == pl.bySelectionHash.end()) {
+            return nullptr;
+        }
+        const auto                &artifacts = index->paths[pathIdx].second.artifacts;
+        const ShaderCacheArtifact *matched   = nullptr;
+        for (const size_t idx : bucket->second) {
+            const auto &candidate = artifacts[idx].second;
+            if (candidate.key.sourceEntry == request.sourceEntry && candidate.key.stage == stage && candidate.key.schemaFp == request.schemaFp &&
+                candidate.key.layoutFp == request.layoutFp && candidate.key.environment == request.environment &&
+                std::ranges::find(candidate.selections, selection) != candidate.selections.end()) {
+                if (matched != nullptr && matched->artifactId != candidate.artifactId) {
+                    if (ambiguous != nullptr) {
+                        *ambiguous = true;
+                    }
+                    return nullptr;
+                }
+                matched = &candidate;
+            }
+        }
+        return matched;
+    }
+
+    ShaderCacheKey MakeCacheKeyFromIdentity(const ShaderStageIdentity &id)
+    {
+        ShaderCacheKey key;
+        key.sourceHash  = id.sourceHash;
+        key.variantHash = id.variantHash;
+        key.layoutFp    = id.layoutFp;
+        key.schemaFp    = id.schemaFp;
+        key.toolchainFp = ShaderProducerFingerprint(id.producer);
+        key.entryHash   = HashEntryName(id.sourceEntry);
+        key.target      = static_cast<uint32_t>(id.environment.target);
+        key.stage       = static_cast<uint32_t>(id.stage);
+        key.sourcePath  = id.sourcePath;
+        key.sourceEntry = id.sourceEntry;
+        key.variants    = id.variants;
+        key.environment = id.environment;
+        key.producer    = id.producer;
+        return key;
     }
 
     const char *ShaderTargetDirName(uint32_t target)
@@ -334,11 +479,10 @@ namespace sky::aurora {
     }
     bool SaveIndex(sky::IFileSystem &root, const std::string &subDir, const ShaderCacheIndex &index)
     {
-        const auto       bytes = EncodeIndex(index);
-        ShaderCacheIndex validated;
-        if (!DecodeIndex(bytes, validated)) {
+        if (!ValidateIndex(index)) {
             return false;
         }
+        const auto            bytes = EncodeIndex(index);
         const ScopedCacheLock lock(root);
         if (!lock.Held()) {
             return false;

@@ -1883,7 +1883,7 @@ namespace sky::aurora {
                 if (!pipelineReady) {
                     pipelineReady = (shaders.mode == ShaderResourceMode::PRODUCTS && shaders.products)
                                         ? pipelineLayout.LoadPublished(*shaders.products, &pipelineError)
-                                        : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.slang", &pipelineError);
+                                        : pipelineLayout.Load(*shaders.sources, "aurora/config/pipeline_variants.json", &pipelineError);
                 }
                 return pipelineLayout;
             }

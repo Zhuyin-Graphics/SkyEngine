@@ -11,8 +11,6 @@
 namespace sky::aurora {
 
     struct ShaderVariantInfo {
-        ShaderVariantKey       key;
-        bool                   hasPackedKey = false;
         ShaderVariantSelection selection;
         ShaderVariant          values; // Complete normalized V/P/S values.
         ShaderSpecialization   spec;
