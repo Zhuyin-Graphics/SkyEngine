@@ -7,6 +7,7 @@
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <common/TransientHeapPlanner.h>
 #include <mutex>
+#include <unordered_map>
 
 namespace sky::aurora {
     class Device;
@@ -59,6 +60,8 @@ namespace sky::aurora {
         uint32_t              objects            = 0, borrowed = 0;
         uint32_t              heapBlocks         = 0, borrowedHeapBlocks = 0;
         TransientAliasingMode aliasingMode       = TransientAliasingMode::HEAP;
+        uint64_t              reqCacheHits       = 0;
+        uint64_t              reqCacheMisses     = 0;
     };
     struct FrameTransientAcquireHints {
         std::span<const FrameResourceLifetime> bufferLifetimes;
@@ -140,6 +143,51 @@ namespace sky::aurora {
             std::vector<ImagePtr>                   images;
             std::vector<BufferPtr>                  buffers;
         };
+        struct BufferReqKey {
+            uint64_t   size   = 0;
+            uint32_t   usage  = 0;
+            MemoryType memory = MemoryType::GPU_ONLY;
+            bool       operator==(const BufferReqKey &) const = default;
+        };
+        struct BufferReqKeyHash {
+            size_t operator()(const BufferReqKey &k) const noexcept
+            {
+                uint64_t h = 14695981039346656037ull;
+                h          = (h ^ k.size) * 1099511628211ull;
+                h          = (h ^ uint64_t(k.usage)) * 1099511628211ull;
+                h          = (h ^ static_cast<uint64_t>(k.memory)) * 1099511628211ull;
+                return static_cast<size_t>(h);
+            }
+        };
+        struct ImageReqKey {
+            ImageType   imageType   = ImageType::IMAGE_2D;
+            PixelFormat format      = PixelFormat::UNDEFINED;
+            uint32_t    width       = 0;
+            uint32_t    height      = 0;
+            uint32_t    depth       = 0;
+            uint32_t    mipLevels   = 0;
+            uint32_t    arrayLayers = 0;
+            SampleCount samples     = SampleCount::X1;
+            uint32_t    usage       = 0;
+            uint32_t    viewUsage   = 0;
+            MemoryType  memory      = MemoryType::GPU_ONLY;
+            bool        operator==(const ImageReqKey &) const = default;
+        };
+        struct ImageReqKeyHash {
+            size_t operator()(const ImageReqKey &k) const noexcept
+            {
+                uint64_t h = 14695981039346656037ull;
+                auto     mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+                mix((uint64_t(k.imageType) << 32u) | uint64_t(k.format));
+                mix((uint64_t(k.width) << 32u) | k.height);
+                mix((uint64_t(k.depth) << 32u) | (uint64_t(k.mipLevels) << 16u) | k.arrayLayers);
+                mix((uint64_t(k.samples) << 40u) | (uint64_t(k.usage) << 8u) | uint64_t(k.memory));
+                mix(k.viewUsage);
+                return static_cast<size_t>(h);
+            }
+        };
+        TransientMemoryRequirements             QueryBufferRequirements(const Buffer::Descriptor &desc, uint64_t epoch);
+        TransientMemoryRequirements             QueryImageRequirements(const Image::Descriptor &desc, uint64_t epoch);
         bool                                    MakeRoom(uint64_t bytes, uint64_t epoch, RetiredResources &retired);
         Device                                 &device;
         FrameTransientPoolLimits                limits;
@@ -147,6 +195,11 @@ namespace sky::aurora {
         std::vector<Entry>                      entries;
         std::vector<std::unique_ptr<HeapBlock>> heapBlocks;
         FrameTransientPoolStats                 stats;
-        uint64_t                                useTick = 0;
+        uint64_t                                useTick         = 0;
+        uint64_t                                reservedBytes   = 0;
+        uint32_t                                reservedObjects = 0;
+        uint64_t                                reqCacheEpoch   = 0;
+        std::unordered_map<BufferReqKey, TransientMemoryRequirements, BufferReqKeyHash> bufferReqCache;
+        std::unordered_map<ImageReqKey, TransientMemoryRequirements, ImageReqKeyHash>   imageReqCache;
     };
 } // namespace sky::aurora

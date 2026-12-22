@@ -294,6 +294,17 @@ namespace sky::aurora {
     };
     using FrameBindingGroups = std::array<FrameBindingGroupUse, MAX_SHADER_SETS>;
 
+    constexpr uint32_t MAX_PUSH_CONSTANT_BYTES = 128;
+
+    // Inline small draw/dispatch constants; size must be <= 128 bytes and 4-byte aligned.
+    struct FramePushConstants {
+        std::array<uint8_t, MAX_PUSH_CONSTANT_BYTES> data{};
+        uint32_t                                     size = 0;
+        ShaderStageFlags                             stages;
+
+        bool operator==(const FramePushConstants &) const = default;
+    };
+
     struct RasterDraw {
         ShaderPtr                          shader;
         BlendState                         blend;
@@ -304,6 +315,7 @@ namespace sky::aurora {
         std::optional<RasterIndexedDraw>   indexed;
         std::optional<RasterIndirectDraw>  indirect;
         FrameBindingGroups                 groups;
+        FramePushConstants                 pushConstants;
         RasterDepthState                   depth;
         CullingModeFlags                   cullMode = CullModeFlagBits::NONE;
         std::vector<BlendState>            blendStates;
@@ -414,6 +426,7 @@ namespace sky::aurora {
         // Direct dispatch dimensions must be nonzero to define declared write contents.
         std::variant<CmdDispatch, ComputeIndirectDispatch> dispatch = CmdDispatch{};
         FrameBindingGroups                                 groups;
+        FramePushConstants                                 pushConstants;
         bool                                               sideEffect = false;
         std::string                                        profileLabel;
     };
@@ -570,6 +583,9 @@ namespace sky::aurora {
                                                                                        const Image::Descriptor &) noexcept;
     std::variant<FrameError, RasterImageView>              ResolveRasterImageView(const RasterImageView &, const Image::Descriptor &) noexcept;
     bool                                                   IsRasterResourceSupported(const ShaderResource &) noexcept;
+    std::optional<FrameError>                              ValidatePushConstants(const FramePushConstants &,
+                                                                                 const ShaderReflection &,
+                                                                                 ShaderStageFlags allowedStages) noexcept;
     std::optional<FrameError>                              ValidateRasterBindings(const RasterDraw &, const ShaderReflection &) noexcept;
     bool                                                   RasterPipelineLess(const RasterDraw &, const RasterDraw &) noexcept;
     PipelineState                                          RasterPipelineState(const RasterDraw &, uint32_t colorAttachmentCount = 1);

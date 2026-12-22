@@ -1311,3 +1311,79 @@ TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
     msaaRg32.images[2].descriptor.samples = SampleCount::X4;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, msaaRg32))));
 }
+
+TEST(FrameGraphPushConstants, ValidatesSizeAlignmentStagesAndReflectionCoverage)
+{
+    ShaderReflection refl;
+    refl.pushConstants.push_back(PushConstantRange{ShaderStageFlagBit::VS | ShaderStageFlagBit::FS, 0, 64});
+    auto shader = ShaderPtr(new AnalysisShader(refl));
+
+    auto makeRasterGraph = [&](FramePushConstants pc) {
+        FrameGraphData data;
+        data.images.push_back(ColorTarget());
+        FrameRasterPass pass;
+        pass.color      = {1, 0};
+        pass.sideEffect = true;
+        RasterDraw draw;
+        draw.shader        = shader;
+        draw.command       = {3, 1, 0, 0};
+        draw.scissor       = {{0, 0}, {8, 8}};
+        draw.pushConstants = pc;
+        pass.draws.push_back(std::move(draw));
+        data.passes.push_back(std::move(pass));
+        return data;
+    };
+
+    // Valid 64-byte push constants matching VS | FS reflection.
+    FramePushConstants validPc;
+    validPc.size   = 64;
+    validPc.stages = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(validPc)))));
+
+    // Undersized payload (only 32 bytes for a 64-byte reflected range).
+    auto undersized = validPc;
+    undersized.size = 32;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(undersized)))));
+
+    // Oversized payload (> 128 bytes).
+    auto oversized = validPc;
+    oversized.size = 132;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(oversized)))));
+
+    // Unaligned payload (not a multiple of 4 bytes).
+    auto unaligned = validPc;
+    unaligned.size = 66;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(unaligned)))));
+
+    // Compute stage flag is disallowed on raster draws.
+    auto wrongStage   = validPc;
+    wrongStage.stages = ShaderStageFlagBit::CS;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(wrongStage)))));
+
+    // Valid compute push constants.
+    ShaderReflection csRefl;
+    csRefl.threadGroupSize[0] = csRefl.threadGroupSize[1] = csRefl.threadGroupSize[2] = 1;
+    csRefl.pushConstants.push_back(PushConstantRange{ShaderStageFlagBit::CS, 0, 128});
+    FrameGraphData csData;
+    FrameComputePass csPass;
+    csPass.shader               = ShaderPtr(new AnalysisShader(csRefl));
+    csPass.dispatch             = CmdDispatch{1, 1, 1};
+    csPass.sideEffect           = true;
+    csPass.pushConstants.size   = 128;
+    csPass.pushConstants.stages = ShaderStageFlagBit::CS;
+    csData.passes.push_back(csPass);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, csData))));
+
+    // Providing push constants for a shader with no reflected push constants fails.
+    FrameGraphData noPcData;
+    FrameComputePass noPcPass;
+    ShaderReflection emptyCsRefl;
+    emptyCsRefl.threadGroupSize[0] = emptyCsRefl.threadGroupSize[1] = emptyCsRefl.threadGroupSize[2] = 1;
+    noPcPass.shader               = ShaderPtr(new AnalysisShader(emptyCsRefl));
+    noPcPass.dispatch             = CmdDispatch{1, 1, 1};
+    noPcPass.sideEffect           = true;
+    noPcPass.pushConstants.size   = 16;
+    noPcPass.pushConstants.stages = ShaderStageFlagBit::CS;
+    noPcData.passes.push_back(noPcPass);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, noPcData))));
+}

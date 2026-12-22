@@ -110,12 +110,68 @@ namespace sky::aurora {
             std::lock_guard lock(mutex);
             removedEntries.swap(entries);
             removedHeaps.swap(heapBlocks);
+            bufferReqCache.clear();
+            imageReqCache.clear();
+            reqCacheEpoch      = 0;
+            reservedBytes      = 0;
+            reservedObjects    = 0;
             stats              = {};
             stats.aliasingMode = limits.aliasingMode;
             useTick            = 0;
         }
         removedEntries.clear();
         removedHeaps.clear();
+    }
+
+    TransientMemoryRequirements FrameTransientPool::QueryBufferRequirements(const Buffer::Descriptor &desc, uint64_t epoch)
+    {
+        const BufferReqKey key{desc.size, desc.usage.value, desc.memory};
+        {
+            std::lock_guard lock(mutex);
+            if (reqCacheEpoch != epoch) {
+                bufferReqCache.clear();
+                imageReqCache.clear();
+                reqCacheEpoch = epoch;
+            }
+            if (const auto it = bufferReqCache.find(key); it != bufferReqCache.end()) {
+                ++stats.reqCacheHits;
+                return it->second;
+            }
+            ++stats.reqCacheMisses;
+        }
+        const auto req = device.GetTransientBufferMemoryRequirements(desc);
+        {
+            std::lock_guard lock(mutex);
+            if (reqCacheEpoch == epoch)
+                bufferReqCache.emplace(key, req);
+        }
+        return req;
+    }
+
+    TransientMemoryRequirements FrameTransientPool::QueryImageRequirements(const Image::Descriptor &desc, uint64_t epoch)
+    {
+        const ImageReqKey key{desc.imageType, desc.format, desc.extent.width, desc.extent.height, desc.extent.depth,
+                              desc.mipLevels, desc.arrayLayers, desc.samples, desc.usage.value, desc.viewUsage.value, desc.memory};
+        {
+            std::lock_guard lock(mutex);
+            if (reqCacheEpoch != epoch) {
+                bufferReqCache.clear();
+                imageReqCache.clear();
+                reqCacheEpoch = epoch;
+            }
+            if (const auto it = imageReqCache.find(key); it != imageReqCache.end()) {
+                ++stats.reqCacheHits;
+                return it->second;
+            }
+            ++stats.reqCacheMisses;
+        }
+        const auto req = device.GetTransientImageMemoryRequirements(desc);
+        {
+            std::lock_guard lock(mutex);
+            if (reqCacheEpoch == epoch)
+                imageReqCache.emplace(key, req);
+        }
+        return req;
     }
 
     bool FrameTransientPool::MakeRoom(uint64_t bytes, uint64_t epoch, RetiredResources &retired)
@@ -150,7 +206,12 @@ namespace sky::aurora {
             }
         }
 
-        while (entries.size() + heapBlocks.size() >= limits.objects || bytes > limits.bytes - stats.bytes) {
+        const auto overBudget = [&]() {
+            const uint64_t accountedBytes = stats.bytes + reservedBytes;
+            return (entries.size() + heapBlocks.size() + reservedObjects >= limits.objects) ||
+                   (accountedBytes > limits.bytes) || (bytes > limits.bytes - accountedBytes);
+        };
+        while (overBudget()) {
             auto     entryVictim = entries.end();
             auto     blockVictim = heapBlocks.end();
             uint64_t oldestTick  = std::numeric_limits<uint64_t>::max();
@@ -321,7 +382,7 @@ namespace sky::aurora {
             for (auto index : analysis.usedBuffers) {
                 if (bindings.bufferBacking[index] != index || !data.buffers[index].transient)
                     continue;
-                const auto req = device.GetTransientBufferMemoryRequirements(*data.buffers[index].transient);
+                const auto req = QueryBufferRequirements(*data.buffers[index].transient, epoch);
                 if (!req.valid || !req.size)
                     continue;
                 const auto &lt = bufferRootLifetimes[index];
@@ -332,7 +393,7 @@ namespace sky::aurora {
                 if (bindings.imageBacking[index] != index || !data.images[index].transient || bindings.memorylessImages[index])
                     continue;
                 const auto &desc = bindings.effectiveImageDescriptors[index];
-                const auto  req  = device.GetTransientImageMemoryRequirements(desc);
+                const auto  req  = QueryImageRequirements(desc, epoch);
                 if (!req.valid || !req.size)
                     continue;
                 const auto &lt = imageRootLifetimes[index];
@@ -348,10 +409,10 @@ namespace sky::aurora {
         }
 
         // Destroy evicted GPU resources after releasing mutex.
-        RetiredResources retired;
-        std::lock_guard  lock(mutex);
-        const uint64_t   tick   = ++useTick;
-        auto             borrow = [&](std::weak_ptr<const void> &borrower, uint64_t &lastUsedTick) {
+        RetiredResources             retired;
+        std::unique_lock<std::mutex> lock(mutex);
+        const uint64_t               tick   = ++useTick;
+        auto                         borrow = [&](std::weak_ptr<const void> &borrower, uint64_t &lastUsedTick) {
             if (!bindings.transientLease)
                 bindings.transientLease = std::make_shared<const uint8_t>(0);
             borrower     = bindings.transientLease;
@@ -389,7 +450,14 @@ namespace sky::aurora {
                     heapFailed = true;
                     break;
                 }
+                // Reserve budget under lock so GPU heap allocation runs without blocking concurrent pool readers.
+                reservedBytes += spec.size;
+                ++reservedObjects;
+                lock.unlock();
                 TransientMemoryHeapPtr heap(device.CreateTransientHeap(spec.heapClass, spec.size, spec.alignment, spec.memoryTypeBits));
+                lock.lock();
+                reservedBytes -= spec.size;
+                --reservedObjects;
                 if (!heap) {
                     heapFailed = true;
                     break;
@@ -443,7 +511,10 @@ namespace sky::aurora {
                                     blk.placedImages.erase(victim);
                                 }
                             }
-                            ImagePtr placed(device.CreateAliasingImage(*blk.heap, placement.offset, desc));
+                            TransientMemoryHeapPtr heapPin = blk.heap;
+                            lock.unlock();
+                            ImagePtr placed(device.CreateAliasingImage(*heapPin, placement.offset, desc));
+                            lock.lock();
                             if (!placed)
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient aliased image placement failed"};
                             PlacedImageEntry entry;
@@ -483,7 +554,10 @@ namespace sky::aurora {
                                     blk.placedBuffers.erase(victim);
                                 }
                             }
-                            BufferPtr placed(device.CreateAliasingBuffer(*blk.heap, placement.offset, desc));
+                            TransientMemoryHeapPtr heapPin = blk.heap;
+                            lock.unlock();
+                            BufferPtr placed(device.CreateAliasingBuffer(*heapPin, placement.offset, desc));
+                            lock.lock();
                             if (!placed)
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient aliased buffer placement failed"};
                             PlacedBufferEntry entry;
@@ -539,10 +613,17 @@ namespace sky::aurora {
             }
             if (!MakeRoom(desc.size, epoch, retired))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
-            Entry entry;
-            entry.buffer = BufferPtr(device.CreateBuffer(desc));
-            if (!entry.buffer)
+            reservedBytes += desc.size;
+            ++reservedObjects;
+            lock.unlock();
+            BufferPtr createdBuffer(device.CreateBuffer(desc));
+            lock.lock();
+            reservedBytes -= desc.size;
+            --reservedObjects;
+            if (!createdBuffer)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient buffer allocation failed"};
+            Entry entry;
+            entry.buffer           = std::move(createdBuffer);
             entry.bufferDescriptor = desc;
 #if SKY_ENABLE_RESOURCE_NAME
             entry.bufferDescriptor.name = nullptr;
@@ -583,10 +664,17 @@ namespace sky::aurora {
             const uint64_t bytes = bindings.memorylessImages[index] ? 0ull : logicalImageBytes[index];
             if (bytes > limits.bytes || !MakeRoom(bytes, epoch, retired))
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Transient pool budget exhausted"};
-            Entry entry;
-            entry.image = ImagePtr(device.CreateImage(desc));
-            if (!entry.image)
+            reservedBytes += bytes;
+            ++reservedObjects;
+            lock.unlock();
+            ImagePtr createdImage(device.CreateImage(desc));
+            lock.lock();
+            reservedBytes -= bytes;
+            --reservedObjects;
+            if (!createdImage)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient image allocation failed"};
+            Entry entry;
+            entry.image           = std::move(createdImage);
             entry.imageDescriptor = desc;
 #if SKY_ENABLE_RESOURCE_NAME
             entry.imageDescriptor.name = nullptr;

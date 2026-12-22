@@ -122,12 +122,12 @@ namespace sky::aurora {
         return ShaderInterfaceFingerprint(material);
     }
 
-    inline bool IsValidMaterialSampler(const Sampler::Descriptor &value)
+    inline bool IsValidMaterialSampler(const Sampler::Descriptor &value) noexcept
     {
         return value.minFilter < Filter::END && value.magFilter < Filter::END && value.mipmapMode < MipFilter::END &&
-               value.addressModeU < WrapMode::END && value.addressModeV < WrapMode::END &&
-               value.addressModeW < WrapMode::END && std::isfinite(value.minLod) && std::isfinite(value.maxLod) &&
-               std::isfinite(value.maxAnisotropy) && value.minLod >= 0 && value.maxLod >= value.minLod && value.maxAnisotropy >= 1;
+               value.addressModeU < WrapMode::END && value.addressModeV < WrapMode::END && value.addressModeW < WrapMode::END &&
+               std::isfinite(value.minLod) && std::isfinite(value.maxLod) && std::isfinite(value.maxAnisotropy) &&
+               value.minLod >= 0.f && value.maxLod >= value.minLod && value.maxAnisotropy >= 1.f;
     }
 
     inline bool ValidateRenderMaterialParameters(const RenderTechniqueData      &program,

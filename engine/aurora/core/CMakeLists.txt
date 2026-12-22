@@ -38,11 +38,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
 
 file(GLOB TEST_FILES test/*.cpp)
 set(GPU_TEST_FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/BufferResourceTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/BuiltinGeometryTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameGraphCompositionTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderGeometryTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/TextureResourceTest.cpp
 )
 list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 

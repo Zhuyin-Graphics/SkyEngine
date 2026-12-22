@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include <aurora/resource/Mesh.h>
+#include <aurora/resource/AssetTags.h>
 #include <core/math/MathUtil.h>
 #include <core/shapes/Bounds.h>
 #include <core/template/ReferenceObject.h>

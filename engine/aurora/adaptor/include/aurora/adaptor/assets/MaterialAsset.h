@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <aurora/resource/Material.h>
+#include <aurora/resource/AssetTags.h>
 #include <aurora/resource/MaterialSchema.h>
 #include <aurora/shader/ShaderRef.h>
 #include <core/math/Matrix4.h>

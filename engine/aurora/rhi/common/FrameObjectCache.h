@@ -2,6 +2,7 @@
 
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/PipelineState.h>
+#include <common/GraphicsPipelineKey.h>
 
 #include <cstdint>
 #include <functional>
@@ -129,74 +130,25 @@ namespace sky::aurora {
 
     struct FramePipelineKey {
         FramePipelineKey(const RasterDraw &source, const AttachmentFormat &format, uint64_t epoch, uint64_t scope = 0, uint32_t subpass = 0)
-            : format(format), epoch(epoch), scope(scope), subpass(subpass)
+            : shader(source.shader)
         {
-            draw.shader     = source.shader;
-            draw.depth      = source.depth;
-            draw.cullMode   = source.cullMode;
-            draw.attributes = source.attributes;
-            for (const auto &stream : source.vertices)
-                draw.vertices.push_back({{}, stream.stride, stream.rate});
-            uint64_t h = 0xcbf29ce484222325ull;
-            h          = detail::MixHash64(h, epoch);
-            h          = detail::MixHash64(h, scope);
-            h          = detail::MixHash64(h, subpass);
-            h          = detail::MixHash64(h, reinterpret_cast<uintptr_t>(draw.shader.Get()));
-            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
-            draw.blendStates.reserve(clampedColors);
-            for (uint32_t i = 0; i < clampedColors; ++i)
-                draw.blendStates.push_back(ResolveDrawBlendState(source, i));
-            draw.blend = clampedColors ? draw.blendStates[0] : BlendState{};
-            h          = detail::MixHash64(h, clampedColors);
-            h          = detail::MixHash64(h, static_cast<uint64_t>(format.depthStencil));
-            h          = detail::MixHash64(h, static_cast<uint64_t>(format.sampleCount));
-            h          = detail::MixHash64(h, format.viewMask);
-            for (uint32_t i = 0; i < clampedColors; ++i) {
-                h               = detail::MixHash64(h, static_cast<uint64_t>(format.colors[i]));
-                const auto &b   = draw.blendStates[i];
-                h               = detail::MixHash64(h, (uint64_t(b.blendEn) << 0) | (uint64_t(b.srcColor) << 1) |
-                                                           (uint64_t(b.dstColor) << 9) | (uint64_t(b.colorBlendOp) << 17) |
-                                                           (uint64_t(b.srcAlpha) << 25) | (uint64_t(b.dstAlpha) << 33) |
-                                                           (uint64_t(b.alphaBlendOp) << 41) | (uint64_t(b.writeMask) << 49));
-            }
-            h = detail::MixHash64(h, (uint64_t(draw.depth.test) << 0) | (uint64_t(draw.depth.write) << 1) |
-                                         (uint64_t(draw.depth.compare) << 2) | (uint64_t(draw.cullMode.value) << 16));
-            h = detail::MixHash64(h, draw.vertices.size());
-            for (const auto &stream : draw.vertices)
-                h = detail::MixHash64(h, (uint64_t(stream.stride) << 8) | static_cast<uint64_t>(stream.rate));
-            h = detail::MixHash64(h, draw.attributes.size());
-            for (const auto &attr : draw.attributes) {
-                h = detail::MixHash64(h, (uint64_t(attr.location) << 48) | (uint64_t(attr.binding) << 32) |
-                                             (uint64_t(attr.offset) << 8) | static_cast<uint64_t>(attr.format));
-                h = detail::MixHash64(h, (uint64_t(attr.semanticIndex) << 32) ^ std::hash<std::string_view>{}(attr.semantic));
-            }
-            hash = h;
+            valid = GraphicsPipelineKey::TryBuild(source, format, epoch, scope, subpass, key);
         }
-        bool operator==(const FramePipelineKey &other) const
+
+        bool operator==(const FramePipelineKey &other) const noexcept
         {
-            if (hash != other.hash)
-                return false;
-            if (std::tie(epoch, scope, subpass, format.numColors, format.depthStencil, format.sampleCount, format.viewMask) !=
-                std::tie(other.epoch, other.scope, other.subpass, other.format.numColors, other.format.depthStencil, other.format.sampleCount,
-                         other.format.viewMask))
-                return false;
-            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
-            for (uint32_t i = 0; i < clampedColors; ++i)
-                if (format.colors[i] != other.format.colors[i])
-                    return false;
-            return !RasterPipelineLess(draw, other.draw) && !RasterPipelineLess(other.draw, draw);
+            return valid && other.valid && key == other.key;
         }
-        // Only immutable pipeline inputs are retained; graph ranges and per-frame descriptors never enter the cache.
-        RasterDraw       draw;
-        AttachmentFormat format;
-        uint64_t         epoch, scope;
-        uint32_t         subpass;
-        uint64_t         hash = 0;
+
+        // Retains the owning shader so pointer addresses cannot ABA-alias while cached.
+        ShaderPtr           shader;
+        GraphicsPipelineKey key;
+        bool                valid = false;
     };
     struct FramePipelineKeyHash {
-        size_t operator()(const FramePipelineKey &key) const noexcept
+        size_t operator()(const FramePipelineKey &entry) const noexcept
         {
-            return static_cast<size_t>(key.hash);
+            return static_cast<size_t>(entry.key.hash);
         }
     };
     using FramePipelineCache = FrameObjectCache<FramePipelineKey, CounterPtr<GraphicsPipeline>, FramePipelineKeyHash>;
