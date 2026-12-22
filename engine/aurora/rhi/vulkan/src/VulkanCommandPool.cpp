@@ -72,6 +72,8 @@ namespace sky::aurora {
         std::vector<VkBufferMemoryBarrier2> bufs;
         bufs.reserve(info.bufferBarriers.size());
         for (const auto &bb : info.bufferBarriers) {
+            if (!bb.buffer || bb.buffer->GetDevice() != &device)
+                continue;
             VkBufferMemoryBarrier2 b = {};
             b.sType                  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             b.srcStageMask           = srcStage;
@@ -89,6 +91,8 @@ namespace sky::aurora {
         std::vector<VkImageMemoryBarrier2> imgs;
         imgs.reserve(info.imageBarriers.size());
         for (const auto &ib : info.imageBarriers) {
+            if (!ib.image || ib.image->GetDevice() != &device)
+                continue;
             auto                 *img = static_cast<VulkanImage *>(ib.image);
             VkImageMemoryBarrier2 b   = {};
             b.sType                   = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;

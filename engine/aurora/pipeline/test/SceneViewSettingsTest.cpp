@@ -425,15 +425,14 @@ INSTANTIATE_TEST_SUITE_P(ShaderTargets, SceneHighlightUniforms, testing::Values(
 TEST(SceneViewSettingsTest, ScenePolicyRequestsOnlyRegisteredChoices)
 {
     ShaderVariantSchema schema;
-    schema.sources   = {{Name("pipeline"), 0, 34}};
-    schema.totalBits = 34;
-    schema.entries   = {
-        {Name("SHADOWS"), Name("pipeline"), 0, 1, 0}, {Name("IBL"), Name("pipeline"), 1, 1, 0}, {Name("CUSTOM"), Name("pipeline"), 2, 32, 17}};
+    schema.sources   = {{Name("pipeline"), 0, 32}};
+    schema.totalBits = 32;
+    schema.entries   = {{Name("CUSTOM"), Name("pipeline"), 0, 32, 17}};
     for (auto &entry : schema.entries)
         entry.domain = ShaderVariantDomain::PIPELINE;
     ASSERT_TRUE(schema.Validate());
     const auto requests = ScenePipelineRequests(schema);
-    ASSERT_EQ(requests.size(), 4u);
+    ASSERT_EQ(requests.size(), 1u);
     for (const auto &request : requests) {
         ShaderVariantSelection selection;
         std::string            error;
@@ -442,8 +441,6 @@ TEST(SceneViewSettingsTest, ScenePolicyRequestsOnlyRegisteredChoices)
         ASSERT_NE(custom, selection.identity.end());
         EXPECT_EQ(custom->value, 17u);
     }
-    schema.entries.erase(schema.entries.begin(), schema.entries.begin() + 2);
-    EXPECT_EQ(ScenePipelineRequests(schema).size(), 1u);
 }
 
 TEST(SceneViewSettingsTest, ScenePassAdvertisesStageSupport)
@@ -811,7 +808,7 @@ TEST(SceneViewSettingsTest, MediumIsPerOutputAndSampledDepthIsExplicit)
     EXPECT_TRUE(std::holds_alternative<FrameError>(feature->BuildView(context, view)));
 }
 
-TEST(SceneViewSettingsTest, EnvironmentLightingFlagControlsAuthoredIblVariant)
+TEST(SceneViewSettingsTest, EnvironmentLightingFlagDoesNotEmitUnusedIblVariant)
 {
     SceneStageContext      context;
     const auto             feature = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
@@ -825,8 +822,7 @@ TEST(SceneViewSettingsTest, EnvironmentLightingFlagControlsAuthoredIblVariant)
         settings.environmentEnabled = enabled;
         context.frame->extensions   = {SceneViewInput(Name("scene"), {0, 1}, settings, images)};
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->BuildView(context, view)));
-        const auto ibl = std::ranges::find(context.pipelineValues.entries, Name("IBL"), &ShaderVariantEntry::key);
-        EXPECT_EQ(ibl == context.pipelineValues.entries.end() ? 0u : ibl->value, enabled);
+        EXPECT_TRUE(context.pipelineValues.entries.empty());
     }
 }
 

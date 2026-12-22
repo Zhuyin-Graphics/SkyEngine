@@ -315,7 +315,7 @@ float4 FSMain(VSOut i) : SV_Target {
             Interface<ITerrainRenderSink>::Get()->Register(*terrainSource);
 
             vegSource = std::make_shared<VegetationRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::VEGETATION, 1u});
-            VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(vegSource));
+            VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(vegSource));
 
             world      = World::CreateWorld();
             terrainSys = new TerrainSystem();

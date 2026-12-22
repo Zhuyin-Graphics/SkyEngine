@@ -32,9 +32,10 @@ namespace sky::aurora {
 
         // parse "NAME : uint32(WIDTH) = DEF" or "NAME : bool = DEF"
         struct ParsedEntry {
-            std::string name;
-            uint8_t     bitWidth = 1;
-            uint32_t    defaultValue = 0;
+            std::string       name;
+            uint8_t           bitWidth     = 1;
+            uint32_t          defaultValue = 0;
+            ShaderVariantType type         = ShaderVariantType::UINT32;
         };
 
         bool ParseEntry(const std::string &line, ParsedEntry &out)
@@ -58,6 +59,7 @@ namespace sky::aurora {
 
             if (kind == "bool") {
                 out.bitWidth = 1;
+                out.type     = ShaderVariantType::BOOL;
                 return true;
             }
             if (kind.rfind("uint32(", 0) == 0 && kind.back() == ')') {
@@ -67,6 +69,7 @@ namespace sky::aurora {
                 if (result.ec != std::errc{} || result.ptr != width.data() + width.size() || parsed == 0 || parsed > 32)
                     return false;
                 out.bitWidth = static_cast<uint8_t>(parsed);
+                out.type     = ShaderVariantType::UINT32;
                 return true;
             }
             return false;
@@ -151,8 +154,12 @@ namespace sky::aurora {
 
             auto &src = out.sources[static_cast<size_t>(currentSource)];
             const uint16_t relOffset = static_cast<uint16_t>(runningOffset - src.bitOffset);
-            out.entries.push_back({Name(entry.name.c_str()), src.name, relOffset,
-                                   entry.bitWidth, entry.defaultValue});
+            out.entries.push_back({.key          = Name(entry.name.c_str()),
+                                   .source       = src.name,
+                                   .bitOffset    = relOffset,
+                                   .bitWidth     = entry.bitWidth,
+                                   .defaultValue = entry.defaultValue,
+                                   .type         = entry.type});
             runningOffset = static_cast<uint16_t>(runningOffset + entry.bitWidth);
             src.bitWidth  = static_cast<uint8_t>(runningOffset - src.bitOffset);
         }

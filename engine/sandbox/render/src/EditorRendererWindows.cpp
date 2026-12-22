@@ -517,10 +517,9 @@ namespace sky::editor {
             }
         }
         std::vector<SceneExtensionRetirement> retirements;
-        SceneExtensionRetirementQueue::Get()->Drain(retirements);
+        SceneExtensionRetirementQueue::Get()->Drain(SCENE_FEATURE, retirements);
         for (const auto &retirement : retirements)
-            if (retirement.scene == SCENE_FEATURE)
-                pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
+            pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
         auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
         if (!extensionSources->Empty()) {
             std::vector<SceneExtensionSourceView> extensionViews;

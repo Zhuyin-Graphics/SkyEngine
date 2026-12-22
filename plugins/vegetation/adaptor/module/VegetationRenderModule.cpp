@@ -28,7 +28,7 @@ namespace sky::vegetation {
                 return false;
             }
             source = std::move(candidate);
-            VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(source));
+            VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(source));
             return true;
         }
 

@@ -1,7 +1,7 @@
 #pragma once
 
-#include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/rhi/Shader.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/shader/ShaderVariant.h>
 
 #include <cstdint>
@@ -11,12 +11,12 @@
 namespace sky::aurora {
 
     struct ShaderVariantInfo {
-        ShaderVariantKey     key;
-        bool hasPackedKey = false;
+        ShaderVariantKey       key;
+        bool                   hasPackedKey = false;
         ShaderVariantSelection selection;
-        ShaderVariant        values; // Complete normalized V/P/S values.
-        ShaderSpecialization spec;
-        uint64_t             variantHash = 0;
+        ShaderVariant          values; // Complete normalized V/P/S values.
+        ShaderSpecialization   spec;
+        uint64_t               variantHash = 0;
     };
 
     struct ShaderVariantInputs {

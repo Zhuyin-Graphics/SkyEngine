@@ -4,11 +4,11 @@
 
 #pragma once
 
-#include <aurora/pipeline/SceneBloom.h>
-#include <aurora/pipeline/SceneGi.h>
-#include <aurora/pipeline/ScenePostProcess.h>
-#include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/RendererTypes.h>
+#include <aurora/renderer/SceneBloom.h>
+#include <aurora/renderer/SceneGi.h>
+#include <aurora/renderer/ScenePostProcessSettings.h>
+#include <aurora/renderer/SceneTsaa.h>
 #include <framework/asset/AssetRef.h>
 #include <core/math/Matrix4.h>
 #include <core/math/Vector3.h>

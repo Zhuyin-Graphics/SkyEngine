@@ -260,7 +260,7 @@ namespace sky::aurora {
             }
             if (objectBytes > MAX_SNAPSHOT_BYTES || snapshotBytes > MAX_SNAPSHOT_BYTES - objectBytes)
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "TSAA aggregate object and pose snapshot budget exhausted"};
-            if (!version->objects.emplace(ObjectKey{packet.entity.entity.index, packet.entity.entity.generation}, std::move(object)).second)
+            if (!version->objects.emplace(ObjectKey{packet.entity.entity.index, packet.entity.entity.generation, packet.subMesh}, std::move(object)).second)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate TSAA object identity"};
             snapshotBytes += objectBytes;
             version->snapshotBytes += objectBytes;
@@ -318,12 +318,12 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&resolved))
             return *error;
         auto      &draws    = std::get<std::vector<ResolvedRasterDraw>>(resolved);
-        const auto identity = [](RenderEntityRef entity) {
-            return std::tuple{entity.scene.index, entity.scene.generation, entity.entity.index, entity.entity.generation};
+        const auto identity = [](const ResolvedRasterDraw &draw) {
+            return std::tuple{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index, draw.entity.entity.generation, draw.subMesh};
         };
-        std::map<decltype(identity(RenderEntityRef{})), ResolvedRasterDraw *> motionDraws;
+        std::map<decltype(identity(ResolvedRasterDraw{})), ResolvedRasterDraw *> motionDraws;
         for (auto &draw : draws)
-            if (!motionDraws.emplace(identity(draw.entity), &draw).second)
+            if (!motionDraws.emplace(identity(draw), &draw).second)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate TSAA motion draw identity"};
         FrameRasterPass pass;
         pass.color        = session.motion;
@@ -372,7 +372,7 @@ namespace sky::aurora {
         pass.draws.reserve(opaque.size());
 
         for (const auto &source : opaque) {
-            const auto found = motionDraws.find(identity(source.entity));
+            const auto found = motionDraws.find(identity(source));
             if (found == motionDraws.end() || !source.draw.depth.test || !source.draw.depth.write || source.draw.blend.blendEn) {
                 session.unknownMotion = true;
                 continue;
@@ -382,7 +382,7 @@ namespace sky::aurora {
             // Motion metadata must replace every channel, regardless of the material technique's blend state.
             draw.blend = {};
             draw.depth = {.test = true, .write = false, .compare = CompareOp::EQUAL};
-            const ObjectKey key{source.entity.entity.index, source.entity.entity.generation};
+            const ObjectKey key{source.entity.entity.index, source.entity.entity.generation, source.subMesh};
             const auto      now = session.current->objects.find(key);
             if (now == session.current->objects.end())
                 return FrameError{FrameErrorCode::INVALID_STATE, "TSAA draw has no current snapshot"};

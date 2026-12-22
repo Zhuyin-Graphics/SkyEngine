@@ -96,6 +96,8 @@ namespace sky::aurora {
 
     MetalDevice::~MetalDevice()
     {
+        WaitIdle();
+        blitHelper.reset();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         transientPool.reset();

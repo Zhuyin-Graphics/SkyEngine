@@ -28,7 +28,7 @@
 #include "ToneMapPass.h"
 #include "TransparentPass.h"
 #include <algorithm>
-#include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/Device.h>
@@ -1262,9 +1262,14 @@ namespace sky::aurora {
                 const auto        &skinDecl     = shared::GetSkinningBatchReflection().resources.front();
                 constexpr uint32_t kSet3        = shared::SceneBatchBindings::gSceneBatch.set;
 
-                // Fall back to PassResourceBindings when inactive set-3 blocks exist so inactive schema checks stay identical.
+                // Fall back to PassResourceBindings only when truly inactive set-3 declarations exist.
                 for (const auto &decl : refl.declarations) {
-                    if (decl.set == kSet3) {
+                    if (decl.set != kSet3)
+                        continue;
+                    const bool active = std::ranges::any_of(refl.resources, [&](const ShaderResource &res) {
+                        return res.set == decl.set && res.binding == decl.binding && res.name == decl.name;
+                    });
+                    if (!active) {
                         plan.canFastPath = false;
                         break;
                     }
@@ -1882,33 +1887,13 @@ namespace sky::aurora {
                 }
                 return pipelineLayout;
             }
-            ShaderVariant PipelineValues(const SceneViewSettings      &settings,
-                                         const SceneEnvironmentInputs &environment,
-                                         const PreparedViewData       &view,
-                                         bool                          dynamicSky)
+            ShaderVariant PipelineValues(const SceneViewSettings &,
+                                         const SceneEnvironmentInputs &,
+                                         const PreparedViewData &,
+                                         bool)
             {
-                bool shadows = false;
-                if (!view.shadowCasters.empty()) {
-                    shadows = std::ranges::any_of(view.lights, [](const PreparedPointLight &source) {
-                        return source.light.kind == RenderLightKind::DIRECTIONAL && source.light.castShadow;
-                    });
-                }
-                const bool ibl = settings.environmentEnabled &&
-                                 (dynamicSky || (std::ranges::any_of(environment, [](const auto &image) { return image.has_value(); }) &&
-                                                 settings.environmentIntensity > 0));
-                ShaderVariant values;
-                for (const auto &entry : PipelineLayout().schema.entries) {
-                    uint32_t value = entry.defaultValue;
-                    if (entry.key == Name("SHADOWS")) {
-                        value = shadows ? 1u : 0u;
-                    } else if (entry.key == Name("IBL")) {
-                        value = ibl ? 1u : 0u;
-                    }
-                    if (value != entry.defaultValue) {
-                        values.entries.push_back({entry.key, value});
-                    }
-                }
-                return values;
+                (void)PipelineLayout();
+                return {};
             }
             FrameOperationResult BuildLighting(FrameGraphBuildContext &context,
                                                const PreparedViewData &view,
@@ -2090,56 +2075,9 @@ namespace sky::aurora {
         };
     } // namespace
 
-    std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings)
+    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &)
     {
-        if (const auto error = ValidateSceneTsaa(settings.tsaa))
-            return error;
-        if (settings.tsaa.mode != SceneTsaaMode::NONE && !settings.hdr)
-            return RendererError{RendererErrorCode::UNSUPPORTED, "TSAA requires HDR scene rendering"};
-        if (const auto error = ValidateSceneBloom(settings.bloom))
-            return error;
-        if (settings.bloom.enabled && !settings.hdr)
-            return RendererError{RendererErrorCode::UNSUPPORTED, "Bloom requires HDR scene rendering"};
-        if (settings.environmentEnabled > 1)
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene environment lighting flag must be zero or one"};
-        if (settings.referenceMedium > 1)
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene reference medium flag must be zero or one"};
-        if (settings.atmosphereMultipleScattering > 1)
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene atmosphere multiple scattering flag must be zero or one"};
-        if (settings.cloudMultipleScattering > 1)
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene cloud multiple scattering flag must be zero or one"};
-        for (uint32_t channel = 0; channel < 3; ++channel)
-            if (!std::isfinite(settings.groundAlbedo[channel]) || settings.groundAlbedo[channel] < 0.f || settings.groundAlbedo[channel] > 1.f)
-                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene ground albedo must be finite and between zero and one"};
-        const float maximum = settings.exposureMode == RenderExposureMode::EV100 ? 32.f : 16.f;
-        if (settings.hdr > 1 || settings.exposureMode >= RenderExposureMode::END || !std::isfinite(settings.exposure) || settings.exposure < -16.f ||
-            settings.exposure > maximum || (settings.exposureMode == RenderExposureMode::EV100 && !settings.hdr) ||
-            !std::isfinite(settings.lensTransmittance) || settings.lensTransmittance < 0.01f || settings.lensTransmittance > 1.f ||
-            settings.toneMap >= RenderToneMapMode::END || (settings.toneMap != RenderToneMapMode::REINHARD && !settings.hdr))
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene exposure mode, range or HDR state"};
-        return {};
-    }
-    float SceneExposureLog2(const SceneViewSettings &settings)
-    {
-        return settings.exposureMode == RenderExposureMode::EV100
-                   ? std::log2(PHYSICAL_LUMINANCE_SCALE * settings.lensTransmittance / 0.78f) - settings.exposure
-                   : settings.exposure;
-    }
-    std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema)
-    {
-        const std::array           requested{std::array{0u, 0u}, std::array{1u, 0u}, std::array{0u, 1u}, std::array{1u, 1u}};
-        std::vector<ShaderVariant> result;
-        for (const auto &request : requested) {
-            ShaderVariant values;
-            for (size_t i = 0; i < 2; ++i) {
-                const auto *entry = schema.FindEntry(Name(i == 0 ? "SHADOWS" : "IBL"));
-                if (entry && request[i] != entry->defaultValue)
-                    values.entries.push_back({entry->key, request[i], entry->type});
-            }
-            if (std::ranges::none_of(result, [&](const auto &existing) { return existing.entries == values.entries; }))
-                result.push_back(std::move(values));
-        }
-        return result;
+        return {ShaderVariant{}};
     }
     std::shared_ptr<IFrameGraphFeature>
     CreateSceneRenderFeature(Name name, ShaderResources shaders, const SceneEnvironmentQuality &quality)

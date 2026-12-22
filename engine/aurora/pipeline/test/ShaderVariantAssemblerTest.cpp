@@ -4,7 +4,7 @@
 //
 
 #include <algorithm>
-#include <aurora/pipeline/ShaderVariantAssembler.h>
+#include <aurora/shader/ShaderVariantAssembler.h>
 
 #include <gtest/gtest.h>
 

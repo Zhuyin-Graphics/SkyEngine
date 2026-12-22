@@ -521,12 +521,12 @@ namespace sky::aurora {
                 const auto  physical = bindings.imageBacking[img.image.index];
                 if (readOnlyDepthPhysical && physical == *readOnlyDepthPhysical)
                     depthOverride = *readOnlyDepthPhysical;
-                if (img.kind == FrameImageBindingKind::INPUT_ATTACHMENT && inputCtx) {
+                if (img.kind == FrameImageBindingKind::INPUT_ATTACHMENT && inputCtx && imgIdx < 32u) {
                     const bool     isDepthImg = images[img.image.index]->GetDescriptor().format == PixelFormat::D32;
                     const uint64_t mode       = inputCtx->dynamicLocalRead
                                                     ? ((isDepthImg && !inputCtx->depthUsesLocalRead) ? 3ull : 1ull)
                                                     : (inputCtx->HasGeneral(physical) ? 2ull : 0ull);
-                    inputLayoutKey |= (mode << ((imgIdx & 15u) * 2u));
+                    inputLayoutKey |= (mode << (imgIdx * 2u));
                 }
             }
             const auto [entry, inserted] = bindingGroups.try_emplace(BindingGroupKey{use.group.get(), depthOverride, inputLayoutKey});

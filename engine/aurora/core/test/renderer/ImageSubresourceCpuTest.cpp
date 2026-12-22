@@ -363,3 +363,30 @@ TEST(FrameGraphImports, MixedUndefinedLayoutsOnlyRejectContentsOnUndefinedSubres
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
 }
 
+TEST(FrameGraphImports, CompressedPartialImageRegionsEnforceBlockAlignment)
+{
+    FrameGraphImage image;
+    image.image                  = ImagePtr(new Image());
+    image.descriptor.extent      = {8, 8, 1};
+    image.descriptor.mipLevels   = 1;
+    image.descriptor.arrayLayers = 1;
+    image.descriptor.format      = PixelFormat::BC7_UNORM_BLOCK;
+    image.descriptor.usage       = ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::SAMPLED;
+    image.initial                = ImageLayout::GENERAL;
+    image.final                  = ImageLayout::GENERAL;
+    image.initializedRegions     = {{0, 0, {{0, 0}, {8, 4}}}};
+    const auto valid             = ResolveInitializedImageContents(image);
+    ASSERT_TRUE(std::holds_alternative<ResolvedImageContents>(valid));
+    ASSERT_EQ(std::get<ResolvedImageContents>(valid).ranges.size(), 1u);
+    EXPECT_EQ(std::get<ResolvedImageContents>(valid).ranges.front().begin, 0u);
+    EXPECT_EQ(std::get<ResolvedImageContents>(valid).ranges.front().end, 32u);
+
+    auto misalignedOffset                = image;
+    misalignedOffset.initializedRegions  = {{0, 0, {{2, 0}, {4, 4}}}};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(misalignedOffset)));
+
+    auto misalignedExtent                = image;
+    misalignedExtent.initializedRegions  = {{0, 0, {{0, 0}, {6, 4}}}};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(misalignedExtent)));
+}
+

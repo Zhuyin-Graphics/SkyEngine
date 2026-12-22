@@ -1,6 +1,6 @@
 // Target-specific shader usage and offline product verification.
 
-#include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCacheWriter.h>
 #include <aurora/shader/ShaderCompilerSlang.h>

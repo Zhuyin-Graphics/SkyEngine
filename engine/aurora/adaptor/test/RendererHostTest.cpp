@@ -15,6 +15,7 @@
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/UiRenderFeature.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <chrono>
@@ -1403,4 +1404,30 @@ TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAlia
         EXPECT_FALSE(module.Init(args));
         module.Shutdown();
     }
+}
+
+TEST(SceneExtensionRetirementQueueTest, SelectiveDrainPreservesOtherScenes)
+{
+    auto *queue = SceneExtensionRetirementQueue::Get();
+    std::vector<SceneExtensionRetirement> leftover;
+    queue->Drain(leftover);
+
+    const RenderFeatureId runtimeScene{10, 1};
+    const RenderFeatureId editorScene{20, 1};
+    const RenderFeatureId extA{30, 1};
+    const RenderFeatureId extB{40, 2};
+    queue->Request(extA, runtimeScene);
+    queue->Request(extB, editorScene);
+
+    std::vector<SceneExtensionRetirement> runtimeOut;
+    queue->Drain(runtimeScene, runtimeOut);
+    ASSERT_EQ(runtimeOut.size(), 1u);
+    EXPECT_EQ(runtimeOut.front().extension, extA);
+    EXPECT_EQ(runtimeOut.front().scene, runtimeScene);
+
+    std::vector<SceneExtensionRetirement> editorOut;
+    queue->Drain(editorScene, editorOut);
+    ASSERT_EQ(editorOut.size(), 1u);
+    EXPECT_EQ(editorOut.front().extension, extB);
+    EXPECT_EQ(editorOut.front().scene, editorScene);
 }

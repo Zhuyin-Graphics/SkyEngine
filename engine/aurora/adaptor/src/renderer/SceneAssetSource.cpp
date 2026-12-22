@@ -5,10 +5,10 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/assets/SkinResource.h>
-#include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
-#include <aurora/pipeline/ShaderVariantAssembler.h>
+#include <aurora/shader/ShaderVariantAssembler.h>
 #include <aurora/renderer/ISkeletalRigSource.h>
 #include <aurora/rhi/ShaderParameters.h>
 #include <aurora/rhi/VertexSemantic.h>

@@ -9,7 +9,7 @@
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/Sampler.h>
 #include <aurora/rhi/ShaderParameters.h>
-#include <aurora/shader/RgBlockDesc.h>
+#include <aurora/shader/ShaderFieldType.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <core/math/Matrix4.h>

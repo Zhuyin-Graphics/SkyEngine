@@ -1,8 +1,4 @@
-//
-// Created on 2026/11/28.
-//
-
-#include <aurora/pipeline/SceneGi.h>
+#include <aurora/renderer/SceneGi.h>
 
 #include <bit>
 #include <cmath>

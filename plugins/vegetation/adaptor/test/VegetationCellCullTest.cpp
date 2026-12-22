@@ -205,7 +205,7 @@ TEST(VegetationCellManagerTest, CpuInstanceCullSplitsNearInstancedAndFarBillboar
 TEST(VegetationRenderFeatureTest, CoreFactorySeamDrivesSourceAndPayloadRoundTrip)
 {
     auto source = std::make_shared<VegetationRenderSource>(aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::VEGETATION, 1u});
-    VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(source));
+    VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(source));
 
     WorldPtr             world = World::CreateWorld();
     FlatSyntheticSurface surface;

@@ -9,6 +9,7 @@
 #include <aurora/pipeline/SceneGi.h>
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/SceneViewSettings.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <core/file/FileSystem.h>
 #include <core/math/Vector3.h>
@@ -40,24 +41,6 @@ namespace sky::aurora {
         SceneMediumRenderQuality  medium{.resolutionDivisor = 4};
     };
     std::optional<RendererError> ValidateSceneEnvironmentQuality(const SceneEnvironmentQuality &);
-    struct SceneViewSettings {
-        uint32_t           hdr                          = 0;
-        float              exposure                     = 0;
-        float              environmentIntensity         = 1;
-        RenderExposureMode exposureMode                 = RenderExposureMode::RELATIVE_STOPS;
-        uint32_t           referenceMedium              = 0;
-        float              lensTransmittance            = 0.65f;
-        RenderToneMapMode  toneMap                      = RenderToneMapMode::REINHARD;
-        uint32_t           atmosphereMultipleScattering = 1;
-        uint32_t           cloudMultipleScattering      = 1;
-        Vector3            groundAlbedo{};
-        uint32_t           environmentEnabled = 1;
-        SceneGiSettings    gi;
-        SceneTsaaSettings  tsaa;
-        SceneBloomSettings bloom;
-    };
-    std::optional<RendererError> ValidateSceneExposure(const SceneViewSettings &settings);
-    float                        SceneExposureLog2(const SceneViewSettings &settings);
     // Diffuse irradiance, roughness-prefiltered specular, then BRDF integration; all are linear 2D images.
     using SceneEnvironmentInputs = std::array<std::optional<RenderResourceKey>, 3>;
     std::vector<ShaderVariant> ScenePipelineRequests(const ShaderVariantSchema &schema);

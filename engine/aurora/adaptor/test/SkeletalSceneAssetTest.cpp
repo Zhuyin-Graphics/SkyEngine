@@ -5,7 +5,7 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
-#include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/renderer/ISkeletalRigSource.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
@@ -209,10 +209,7 @@ TEST_F(SkeletalSceneAssets, ProductsOnlySelectionRetainsPipelineAndCompleteVerte
     EXPECT_TRUE(mask.Test(VertexSemantic::POSITION));
     EXPECT_TRUE(mask.Test(VertexSemantic::JOINTS));
     for (const auto &technique : geometry.payloads.back()->material->techniques) {
-        ASSERT_EQ(technique.variants.size(), 4u);
-        EXPECT_TRUE(std::ranges::any_of(technique.variants, [](const auto &variant) {
-            return std::ranges::any_of(variant.pipeline.entries, [](const auto &value) { return value.key == Name("SHADOWS") && value.value == 1; });
-        }));
+        ASSERT_EQ(technique.variants.size(), 1u);
         for (const auto &variant : technique.variants)
             EXPECT_EQ(variant.vertexMask, mask.mask);
     }

@@ -324,6 +324,7 @@ namespace {
         {
             ResolvedRasterDraw draw;
             draw.entity                   = view.draws[index].entity;
+            draw.subMesh                  = view.draws[index].subMesh;
             draw.world                    = view.draws[index].world;
             draw.draw.shader              = shader;
             draw.draw.command.vertexCount = index + 3;
@@ -1076,4 +1077,41 @@ TEST_F(SceneTsaaLifecycleTest, DestroyedOrDisabledViewReclaimsPoolStorageWhileAn
     ASSERT_NO_FATAL_FAILURE(Observe(view2Seed));
     EXPECT_EQ(Statistic("historyBytes"), tinyBytes);
     EXPECT_EQ(Statistic("historySlots"), 1u);
+}
+
+TEST_F(SceneTsaaLifecycleTest, MultiSubMeshEntityTracksSubMeshesIndependently)
+{
+    view.draws.resize(2);
+    view.draws[0].entity  = {{0, 1}, {10, 1}};
+    view.draws[0].subMesh = 0;
+    view.draws[0].world   = RenderIdentityMatrix();
+    view.draws[1].entity  = {{0, 1}, {10, 1}};
+    view.draws[1].subMesh = 1;
+    view.draws[1].world   = RenderIdentityMatrix();
+    view.draws[1].world.v[12] = 5.f;
+    Accept(1);
+
+    context.observeMotion = true;
+    const auto shader     = MotionShader(false);
+    ASSERT_TRUE(shader);
+    std::vector<ResolvedRasterDraw> draws;
+    for (uint32_t sub = 0; sub < 2; ++sub) {
+        auto d  = MotionDraw(sub, shader);
+        d.world = view.draws[sub].world;
+        draws.push_back(std::move(d));
+    }
+    context.motionDraws = draws;
+
+    auto       session = Begin(2);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result))
+        << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "");
+    ASSERT_EQ(context.passes.size(), 1u);
+    EXPECT_EQ(context.passes.front().draws.size(), 2u);
+    ASSERT_EQ(context.motionBatches.size(), 2u);
+    EXPECT_FLOAT_EQ(context.motionBatches[0].valid.x, 1.f);
+    EXPECT_FLOAT_EQ(context.motionBatches[1].valid.x, 1.f);
+    EXPECT_FLOAT_EQ(context.motionBatches[0].previousWorld.v[12], 0.f);
+    EXPECT_FLOAT_EQ(context.motionBatches[1].previousWorld.v[12], 5.f);
+    renderer.OnFrameDiscarded(2);
 }

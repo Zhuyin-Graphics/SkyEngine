@@ -10,7 +10,6 @@
 
 namespace sky::aurora {
 
-    class PreparePlanBuilder;
     class FrameResourceTracking;
     struct FrameRenderTarget {
         FrameOutputInfo  output;
@@ -378,14 +377,6 @@ namespace sky::aurora {
         virtual void OnRetired()
         {
         }
-    };
-
-    class IScenePrepareFeature {
-    public:
-        virtual ~IScenePrepareFeature()                                = default;
-        virtual Name GetName() const                                   = 0;
-        virtual void RegisterScenePrepare(PreparePlanBuilder &builder) = 0;
-        virtual void RegisterViewPrepare(PreparePlanBuilder &builder)  = 0;
     };
 
     // Registration/removal is coordinator-owned; unload waits for all plan CPU/GPU borrowers.

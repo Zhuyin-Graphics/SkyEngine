@@ -46,9 +46,13 @@ namespace sky::aurora {
         };
         if (!unique(unique, doc, 0))
             return fail("Duplicate companion member or invalid nested value");
-        for (const char *key : {"sources", "variants", "vertex", "entries", "depends"})
-            if (doc.HasMember(key) && !doc[key].IsArray())
-                return fail(std::string("Companion field must be an array: ") + key);
+        for (const auto &member : doc.GetObject()) {
+            const std::string_view key(member.name.GetString(), member.name.GetStringLength());
+            if (key != "sources" && key != "variants" && key != "vertex" && key != "entries" && key != "depends")
+                return fail("Unknown companion field: " + std::string(key));
+            if (!member.value.IsArray())
+                return fail("Companion field must be an array: " + std::string(key));
+        }
         const auto stringField = [](const rapidjson::Value &object, const char *key) {
             return object.IsObject() && object.HasMember(key) && object[key].IsString() && object[key].GetStringLength() != 0;
         };

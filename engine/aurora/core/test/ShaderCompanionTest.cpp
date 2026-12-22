@@ -4,6 +4,7 @@
 
 #include <aurora/shader/ShaderCompanion.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <aurora/shader/gen/ShaderVariantGen.h>
 
 #include <gtest/gtest.h>
 
@@ -138,7 +139,8 @@ TEST(ShaderCompanionTest, TypedSourceAssociationsAndMalformedJsonAreTransactiona
     const auto fingerprint = companion.fingerprint;
     for (const char *invalid : {R"({"variants":[],"variants":[]})", R"({"sources":[{"name":"x","width":32769}]})",
                                 R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","type":"bool","default":1}]})",
-                                R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","spec":1}]})"}) {
+                                R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","spec":1}]})",
+                                R"({"schema": 2, "options": []})"}) {
         EXPECT_FALSE(ParseShaderCompanion(invalid, companion, &error));
         EXPECT_EQ(companion.fingerprint, fingerprint);
     }
@@ -194,4 +196,25 @@ TEST(ShaderCompanionTest, SourceBoundsAndDuplicateNamesAreRejected)
     schema.sources.pop_back();
     schema.sources[0].bitWidth = 3;
     EXPECT_FALSE(schema.Validate());
+}
+
+TEST(ShaderCompanionTest, VariantGenPreservesBoolEntryType)
+{
+    const char *source = R"(
+// ===== @variant =====
+// @reserved 8
+// @source pipeline
+//   FLAG_A : bool = 0
+//   MODE_B : uint32(2) = 1
+// ===================
+)";
+    ShaderVariantSchema schema;
+    uint16_t            reservedBits = 0;
+    std::string         error;
+    ASSERT_TRUE(ShaderVariantGen::Parse(source, schema, reservedBits, error)) << error;
+    ASSERT_EQ(schema.entries.size(), 2u);
+    EXPECT_EQ(schema.entries[0].key, Name("FLAG_A"));
+    EXPECT_EQ(schema.entries[0].type, ShaderVariantType::BOOL);
+    EXPECT_EQ(schema.entries[1].key, Name("MODE_B"));
+    EXPECT_EQ(schema.entries[1].type, ShaderVariantType::UINT32);
 }

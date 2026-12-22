@@ -411,7 +411,7 @@ namespace sky::aurora {
                 dx12Policy.allowSparseColorSlots           = false;
                 dx12Policy.allowTailResolveMerge           = false;
                 dx12Policy.supportsMemoryless              = false;
-                dx12Policy.elideDeadTransientStores        = true;
+                dx12Policy.elideDeadTransientStores        = false;
                 auto planned = PlanRenderPasses(data, analysis, dx12Policy);
                 if (auto *error = std::get_if<FrameError>(&planned))
                     return std::move(*error);
@@ -425,7 +425,7 @@ namespace sky::aurora {
                 plan->livePasses              = analysis.livePasses;
                 plan->finalImageContents      = analysis.finalImageContents;
                 plan->coordinatorOnly         = false;
-                plan->elidedStoreOps          = rpPlan.elidedStoreOps;
+                plan->elidedStoreOps          = 0;
                 plan->encoder                 = std::make_unique<D3D12FrameEncoder>();
                 encoder                       = plan->encoder.get();
                 encoder->requiresDepthResolve = depthResolve;

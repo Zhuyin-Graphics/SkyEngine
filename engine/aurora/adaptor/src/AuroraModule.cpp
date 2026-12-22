@@ -606,6 +606,10 @@ namespace sky::aurora {
             pending->commands.push_back(ResizeViewport{viewport, extent, ++revision});
             submittedExtent = extent;
         }
+        std::vector<SceneExtensionRetirement> retirements;
+        SceneExtensionRetirementQueue::Get()->Drain(RUNTIME_SCENE_FEATURE_ID, retirements);
+        for (const auto &retirement : retirements)
+            pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
         auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
         if (!extensionSources->Empty()) {
             std::vector<SceneExtensionSourceView> extensionViews;

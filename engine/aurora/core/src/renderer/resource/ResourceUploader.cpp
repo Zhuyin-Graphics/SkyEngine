@@ -259,13 +259,12 @@ namespace sky::aurora {
                             target.final != ImageLayout::GENERAL)
                             return false;
                         if (!i) {
-                            const uint32_t                      texelBytes = backing.descriptor.format == PixelFormat::RGBA16_SFLOAT ? 8 : 4;
-                            const auto                          contents   = ResolveInitializedImageContents(target);
-                            const auto                         *resolved   = std::get_if<ResolvedImageContents>(&contents);
-                            const std::vector<ImageContentSpan> prefix =
-                                (item.first != 0u) ? std::vector<ImageContentSpan>{{.begin = 0, .end = item.first / texelBytes}}
-                                                   : std::vector<ImageContentSpan>{};
-                            if (!resolved || resolved->ranges != prefix)
+                            const auto  contents         = ResolveInitializedImageContents(target);
+                            const auto *resolved         = std::get_if<ResolvedImageContents>(&contents);
+                            const auto  expectedPrefix   = ImportImagePrefix(backing, item.first, target.initial);
+                            const auto  expectedContents = ResolveInitializedImageContents(expectedPrefix);
+                            const auto *expectedResolved = std::get_if<ResolvedImageContents>(&expectedContents);
+                            if (!resolved || !expectedResolved || resolved->ranges != expectedResolved->ranges)
                                 return false;
                         }
                         imageTarget = copy->image;

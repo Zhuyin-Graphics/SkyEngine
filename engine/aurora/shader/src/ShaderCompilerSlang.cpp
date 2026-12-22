@@ -8,7 +8,6 @@
 
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderHash.h>
-#include <aurora/shader/SlangFileSystemAdapter.h>
 #include <core/logger/Logger.h>
 
 #include <slang-com-ptr.h>

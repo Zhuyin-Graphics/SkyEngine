@@ -93,7 +93,7 @@ namespace {
 
 TEST(VegetationRenderAdaptorTest, PushesCellEventsToAdaptor)
 {
-    auto *factory = new FakeFactory();
+    auto factory = std::make_shared<FakeFactory>();
     VegetationRenderFactory::Get()->Register(factory);
     FakeAdaptor *adaptor = factory->GetAdaptor();
 

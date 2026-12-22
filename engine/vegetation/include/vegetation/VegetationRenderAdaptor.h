@@ -102,12 +102,12 @@ namespace sky::vegetation {
             virtual IVegetationRenderAdaptor *CreateAdaptor() = 0;
         };
 
-        void                      Register(Impl *impl);
+        void                      Register(std::shared_ptr<Impl> impl);
         void                      UnRegister();
         IVegetationRenderAdaptor *CreateAdaptor();
 
     private:
-        std::unique_ptr<Impl> factory;
+        std::shared_ptr<Impl> factory;
     };
 
 } // namespace sky::vegetation

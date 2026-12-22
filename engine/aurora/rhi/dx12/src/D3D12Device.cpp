@@ -31,10 +31,13 @@ namespace sky::aurora {
 
     D3D12Device::~D3D12Device()
     {
+        WaitIdle();
+        blitHelper.reset();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         indirectSignatures.Clear();
         transientPool.reset();
+        descriptorAllocator.reset();
         for (auto &q : queues) {
             q.reset();
         }

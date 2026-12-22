@@ -1,8 +1,4 @@
-//
-// Created on 2026/12/06.
-//
-
-#include <aurora/pipeline/SceneTsaa.h>
+#include <aurora/renderer/SceneTsaa.h>
 #include <cmath>
 
 namespace sky::aurora {

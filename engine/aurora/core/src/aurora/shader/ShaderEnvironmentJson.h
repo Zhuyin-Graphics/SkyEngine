@@ -18,14 +18,22 @@ namespace sky::aurora {
             !value["requiredCapabilities"].IsUint64() || !value.HasMember("options") || !value["options"].IsArray()) {
             return false;
         }
+        const uint32_t rawTarget       = value["target"].GetUint();
+        const uint32_t rawPlatform     = value["platform"].GetUint();
+        const uint32_t rawCodeFormat   = value["codeFormat"].GetUint();
+        const uint32_t rawMatrixLayout = value["matrixLayout"].GetUint();
+        if (rawTarget >= static_cast<uint32_t>(ShaderTarget::END) || rawPlatform >= static_cast<uint32_t>(ShaderPlatform::END) ||
+            rawCodeFormat >= static_cast<uint32_t>(ShaderCodeFormat::END) || rawMatrixLayout >= static_cast<uint32_t>(ShaderMatrixLayout::END)) {
+            return false;
+        }
         ShaderTargetEnvironment parsed;
-        parsed.target     = static_cast<ShaderTarget>(value["target"].GetUint());
-        parsed.platform   = static_cast<ShaderPlatform>(value["platform"].GetUint());
-        parsed.codeFormat = static_cast<ShaderCodeFormat>(value["codeFormat"].GetUint());
+        parsed.target     = static_cast<ShaderTarget>(rawTarget);
+        parsed.platform   = static_cast<ShaderPlatform>(rawPlatform);
+        parsed.codeFormat = static_cast<ShaderCodeFormat>(rawCodeFormat);
         parsed.profile.assign(value["profile"].GetString(), value["profile"].GetStringLength());
         parsed.minimumVersion       = value["minimumVersion"].GetUint();
         parsed.requiredCapabilities = value["requiredCapabilities"].GetUint64();
-        parsed.matrixLayout         = static_cast<ShaderMatrixLayout>(value["matrixLayout"].GetUint());
+        parsed.matrixLayout         = static_cast<ShaderMatrixLayout>(rawMatrixLayout);
         if (parsed.platform == ShaderPlatform::UNKNOWN || parsed.codeFormat == ShaderCodeFormat::UNKNOWN || parsed.profile.empty() ||
             parsed.profile.find('\0') != std::string::npos) {
             return false;

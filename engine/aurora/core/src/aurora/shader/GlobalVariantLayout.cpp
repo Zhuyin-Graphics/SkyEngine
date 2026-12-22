@@ -3,7 +3,7 @@
 // pipeline variant layout.
 //
 
-#include <aurora/pipeline/GlobalVariantLayout.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 
 #include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderCacheStore.h>
@@ -25,10 +25,11 @@ namespace sky::aurora {
             return false;
         }
 
-        const uint32_t total = static_cast<uint32_t>(reservedBits) + kVertexSemanticBits + schema.totalBits;
+        // schema.totalBits already fits within reservedBits; count only reserved pipeline + vertex regions.
+        const uint32_t total = static_cast<uint32_t>(reservedBits) + kVertexSemanticBits;
         if (total > ShaderVariantKey::kMaxBits) {
             if (error != nullptr) {
-                *error = "pipeline + vertex + shader variant bits exceed 128";
+                *error = "pipeline + vertex variant bits exceed 128";
             }
             return false;
         }
@@ -80,7 +81,7 @@ namespace sky::aurora {
     {
         bool                found = false;
         ShaderVariantSchema published;
-        for (uint32_t target = 0; target < 3; ++target) {
+        for (uint32_t target = 0; target < static_cast<uint32_t>(ShaderTarget::END); ++target) {
             ShaderCacheIndex index;
             if (!LoadIndex(products, ShaderTargetDirName(target), index))
                 continue;

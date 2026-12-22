@@ -1,4 +1,4 @@
-#include <aurora/pipeline/SceneBloom.h>
+#include <aurora/renderer/SceneBloom.h>
 #include <cmath>
 #include <cstdint>
 

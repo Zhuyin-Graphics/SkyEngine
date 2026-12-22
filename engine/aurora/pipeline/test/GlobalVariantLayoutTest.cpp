@@ -2,8 +2,8 @@
 // GlobalVariantLayout tests: data-driven pipeline variant layout load + validate.
 //
 
-#include <aurora/pipeline/GlobalVariantLayout.h>
-#include <aurora/pipeline/ShaderVariantAssembler.h>
+#include <aurora/shader/GlobalVariantLayout.h>
+#include <aurora/shader/ShaderVariantAssembler.h>
 #include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderCompanion.h>
@@ -85,7 +85,7 @@ TEST(GlobalVariantLayoutTest, PublishedSelectionRetainsAllThreeOwnersWithoutSour
     ShaderCacheIndex decoded;
     ASSERT_TRUE(LoadIndex(products, ShaderTargetDirName(0), decoded));
     const auto         local = SelectVariantDomain(decoded.paths.front().second.schema, false);
-    ShaderVariant      pipeline{{{Name("SHADOWS"), 1}}};
+    ShaderVariant      pipeline{{{Name("SHADOWS"), 1, ShaderVariantType::BOOL}}};
     ShaderVariant      material{{{Name("TEXTURED"), 1}}};
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::COLOR);
@@ -190,4 +190,21 @@ TEST(GlobalVariantLayoutTest, AppendTileLocalReadVariantsMatchesDeviceCapabiliti
     AppendTileLocalReadVariants(dx12Caps, layout, dxPipeline);
     EXPECT_EQ(findVal(dxPipeline, "AURORA_TILE_LOCAL_READ"), 0u);
     EXPECT_EQ(findVal(dxPipeline, "AURORA_TILE_DEPTH_LOCAL_READ"), 0u);
+}
+
+TEST(GlobalVariantLayoutTest, ReservedBudgetDoesNotDoubleCountPipelineKeys)
+{
+    const char *source = R"(
+// ===== @variant =====
+// @reserved 100
+// @source pipeline
+//   KEY_A : uint32(32) = 0
+//   KEY_B : uint32(32) = 0
+// ===================
+)";
+    GlobalVariantLayout layout;
+    std::string         error;
+    EXPECT_TRUE(LoadLayout(source, layout, error)) << error;
+    EXPECT_EQ(layout.reservedBits, 100u);
+    EXPECT_EQ(layout.schema.totalBits, 64u);
 }

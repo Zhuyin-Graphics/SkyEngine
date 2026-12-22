@@ -271,10 +271,15 @@ namespace sky::aurora {
                 result.ranges.push_back({offsets[first], offsets[first + range.levels]});
             }
         }
+        const bool compressedPartial = CompressedSampledFormat(desc.format);
         if (!image.initializedRegions.empty() &&
-            (desc.imageType != ImageType::IMAGE_2D || !ColorFormat(desc.format) || desc.extent.depth != 1 || desc.samples != SampleCount::X1))
+            (desc.imageType != ImageType::IMAGE_2D || (!ColorFormat(desc.format) && !compressedPartial) || desc.extent.depth != 1 ||
+             desc.samples != SampleCount::X1))
             return FrameError{FrameErrorCode::UNSUPPORTED,
-                              "Partial image contents require single-sample RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT 2D images"};
+                              "Partial image contents require single-sample RGBA8/BGRA8/RGBA16_FLOAT/RGBA32_FLOAT/R32_FLOAT/BC5/BC7/ASTC 2D images"};
+        const auto    &partialFmtInfo = GetImageFormatInfo(desc.format);
+        const uint32_t partialBw      = std::max(1u, partialFmtInfo.blockWidth);
+        const uint32_t partialBh      = std::max(1u, partialFmtInfo.blockHeight);
         for (const auto &region : image.initializedRegions) {
             if (region.mip >= desc.mipLevels || region.layer >= desc.arrayLayers)
                 return Invalid("Invalid initialized image region subresource");
@@ -284,6 +289,14 @@ namespace sky::aurora {
                 uint32_t(rect.offset.y) >= height || rect.extent.width > width - uint32_t(rect.offset.x) ||
                 rect.extent.height > height - uint32_t(rect.offset.y))
                 return Invalid("Invalid initialized image rectangle");
+            if (compressedPartial) {
+                const bool badX = (uint32_t(rect.offset.x) % partialBw != 0) ||
+                                  ((rect.extent.width % partialBw != 0) && (uint32_t(rect.offset.x) + rect.extent.width != width));
+                const bool badY = (uint32_t(rect.offset.y) % partialBh != 0) ||
+                                  ((rect.extent.height % partialBh != 0) && (uint32_t(rect.offset.y) + rect.extent.height != height));
+                if (badX || badY)
+                    return Invalid("Compressed partial image contents require block-aligned offset and extent");
+            }
             const bool fullWidth = rect.extent.width == width;
             if (!reserveRanges(fullWidth ? 1u : rect.extent.height))
                 return Invalid("Initial image content range budget exceeded");
