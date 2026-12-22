@@ -195,9 +195,33 @@ endif()
                     dependencies = set((build / "editor-dependencies").read_text().split(";"))
                     self.assertEqual(dependencies, {"SkyUsd.Metadata", "SkyUsd.Exporter"})
                     exporter = set((build / "exporter-dependencies").read_text().split(";"))
-                    self.assertEqual(exporter, {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata"})
+                    self.assertEqual(
+                        exporter,
+                        {"SkyUsd.Metadata", "Content.Metadata", "Aurora.Metadata", "Animation.GraphAssets"},
+                    )
                 else:
                     self.assertFalse((build / "editor-dependencies").exists())
+
+    def test_manifests_declare_every_referenced_dependency(self):
+        manifests = (
+            ROOT / "configs/modules_asset_tool.json",
+            ROOT / "configs/modules_asset_audit.json",
+            ROOT / "configs/modules_editor.json",
+            ROOT / "configs/modules_game.json",
+            ROOT / "engine/templates/game/configs/modules_game.json",
+        )
+        for manifest_path in manifests:
+            with self.subTest(manifest=manifest_path.relative_to(ROOT).as_posix()):
+                entries = json.loads(manifest_path.read_text(encoding="utf-8"))["modules"]
+                declared = {entry["name"] for entry in entries}
+                for entry in entries:
+                    for field in ("dependencies", "optionalDependencies"):
+                        for dep in entry.get(field, []):
+                            self.assertIn(
+                                dep,
+                                declared,
+                                f"{manifest_path.name}: {entry['name']} references undeclared {dep}",
+                            )
 
     def test_usd_is_never_loaded_by_game_or_audit_runtime(self):
         for filename in ("modules_game.json", "modules_asset_audit.json"):

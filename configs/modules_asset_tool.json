@@ -5,6 +5,10 @@
       "dependencies": []
     },
     {
+      "name": "Animation.GraphAssets",
+      "dependencies": []
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": []
     },
@@ -82,12 +86,22 @@
       ]
     },
     {
+      "name": "SoftBody.Assets",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_SOFTBODY"
+    },
+    {
       "name": "SoftBody.Builder",
       "dependencies": [
         "SoftBody.Assets",
         "Aurora.Cook"
       ],
       "buildOption": "SKY_BUILD_SOFTBODY"
+    },
+    {
+      "name": "Particle.Assets",
+      "dependencies": [],
+      "buildOption": "SKY_BUILD_PARTICLE"
     },
     {
       "name": "Particle.World",
