@@ -84,10 +84,46 @@ namespace sky::aurora {
     FrameBindingGroupData FrameBindingGroup::Canonicalize(FrameBindingGroupData data)
     {
         const auto less = [](const auto &left, const auto &right) { return left.binding < right.binding; };
-        std::sort(data.buffers.begin(), data.buffers.end(), less);
-        std::sort(data.images.begin(), data.images.end(), less);
-        std::sort(data.samplers.begin(), data.samplers.end(), less);
+        if (data.buffers.size() > 1)
+            std::sort(data.buffers.begin(), data.buffers.end(), less);
+        if (data.images.size() > 1)
+            std::sort(data.images.begin(), data.images.end(), less);
+        if (data.samplers.size() > 1)
+            std::sort(data.samplers.begin(), data.samplers.end(), less);
         return data;
+    }
+
+    uint64_t FrameBindingGroup::ComputeHash(const FrameBindingGroupData &data) noexcept
+    {
+        uint64_t   h   = 14695981039346656037ull;
+        const auto mix = [&](uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
+        mix(reinterpret_cast<uintptr_t>(data.layoutOwner.Get()));
+        mix(data.set);
+        mix(data.buffers.size());
+        for (const auto &v : data.buffers) {
+            mix(v.binding);
+            mix(v.range.buffer.graph);
+            mix(v.range.buffer.index);
+            mix(v.range.offset);
+            mix(v.range.size);
+            mix(static_cast<uint64_t>(v.kind) | (static_cast<uint64_t>(v.resourceAccess) << 8) | (static_cast<uint64_t>(v.bufferKind) << 16) |
+                (static_cast<uint64_t>(v.elementStride) << 24));
+        }
+        mix(data.images.size());
+        for (const auto &v : data.images) {
+            mix(v.binding);
+            mix(v.image.graph);
+            mix(v.image.index);
+            mix(static_cast<uint64_t>(v.view.type) | (static_cast<uint64_t>(v.view.baseMip) << 8) | (static_cast<uint64_t>(v.view.mipCount) << 16) |
+                (static_cast<uint64_t>(v.view.baseLayer) << 24) | (static_cast<uint64_t>(v.view.layerCount) << 40) |
+                (static_cast<uint64_t>(v.kind) << 56));
+        }
+        mix(data.samplers.size());
+        for (const auto &v : data.samplers) {
+            mix(v.binding);
+            mix(reinterpret_cast<uintptr_t>(v.sampler.Get()));
+        }
+        return h;
     }
 
     std::optional<FrameError> ValidateBindingGroups(const Shader *shader, const FrameBindingGroups &groups) noexcept
@@ -173,6 +209,69 @@ namespace sky::aurora {
                 {value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::INPUT_ATTACHMENT});
         bindings.samplers = std::move(draft.samplers);
         return FreezeGroups(draw.shader, std::move(bindings), draw.groups);
+    }
+
+    std::variant<FrameError, FrameBindingGroupUse> FreezeRasterBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft draft)
+    {
+        if (!shader || set >= MAX_SHADER_SETS)
+            return InvalidBindingGroup("Binding group requires a shader layout owner and valid set");
+        const size_t total = draft.uniforms.size() + draft.storage.size() + draft.images.size() + draft.inputAttachments.size() + draft.samplers.size();
+        if (total > 32)
+            return InvalidBindingGroup("Binding group declaration budget exceeded");
+        uint32_t   occupiedMask = 0;
+        const auto occupy       = [&](uint32_t bindingSet, uint32_t binding) -> bool {
+            if (bindingSet != set || binding >= 32 || (occupiedMask & (1u << binding)) != 0u)
+                return false;
+            occupiedMask |= (1u << binding);
+            return true;
+        };
+        FrameBindingGroupData data;
+        data.layoutOwner = std::move(shader);
+        data.set         = set;
+        data.buffers.reserve(draft.uniforms.size() + draft.storage.size());
+        data.images.reserve(draft.images.size() + draft.inputAttachments.size());
+        data.samplers.reserve(draft.samplers.size());
+        FrameBindingGroupUse use;
+        const auto          &resources = data.layoutOwner->GetReflection().resources;
+        const auto           appendBuf = [&](const std::vector<RasterUniformBinding> &values, FrameBufferBindingKind kind) -> bool {
+            for (const auto &value : values) {
+                if (!occupy(value.set, value.binding))
+                    return false;
+                FrameGroupBufferBinding entry{value.binding, value.range, kind};
+                for (const auto &item : resources) {
+                    if (item.set == set && item.binding == value.binding) {
+                        entry.resourceAccess = item.access;
+                        entry.bufferKind     = item.bufferKind;
+                        entry.elementStride  = item.elementStride;
+                        break;
+                    }
+                }
+                data.buffers.push_back(entry);
+                if (value.dynamicOffset)
+                    use.bufferUses.push_back({value.binding, value.dynamicOffset, FrameAccessMode::READ});
+            }
+            return true;
+        };
+        if (!appendBuf(draft.uniforms, FrameBufferBindingKind::UNIFORM) || !appendBuf(draft.storage, FrameBufferBindingKind::STORAGE))
+            return InvalidBindingGroup("Invalid or duplicate buffer group binding");
+        for (const auto &value : draft.images) {
+            if (!occupy(value.set, value.binding))
+                return InvalidBindingGroup("Invalid or duplicate image group binding");
+            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::SAMPLED});
+        }
+        for (const auto &value : draft.inputAttachments) {
+            if (!occupy(value.set, value.binding))
+                return InvalidBindingGroup("Invalid or duplicate image group binding");
+            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::INPUT_ATTACHMENT});
+        }
+        for (auto &value : draft.samplers) {
+            if (!occupy(value.set, value.binding))
+                return InvalidBindingGroup("Invalid or duplicate sampler group binding");
+            data.samplers.push_back({value.binding, std::move(value.sampler)});
+        }
+        if (!data.buffers.empty() || !data.images.empty() || !data.samplers.empty())
+            use.group = std::make_shared<const FrameBindingGroup>(std::move(data));
+        return use;
     }
 
     FrameOperationResult SetComputeBindings(FrameComputePass &pass, ComputeBindingDraft draft)
@@ -364,5 +463,37 @@ namespace sky::aurora {
                                                     return l.binding < r.binding;
                                                 return std::less<const Sampler *>{}(l.sampler.Get(), r.sampler.Get());
                                             });
+    }
+
+    bool FrameBindingGroupEqual::operator()(const FrameBindingGroup *a, const FrameBindingGroup *b) const noexcept
+    {
+        if (a == b)
+            return true;
+        if (!a || !b || a->GetHash() != b->GetHash())
+            return false;
+        const auto &x = a->GetData();
+        const auto &y = b->GetData();
+        if (x.layoutOwner.Get() != y.layoutOwner.Get() || x.set != y.set || x.buffers.size() != y.buffers.size() ||
+            x.images.size() != y.images.size() || x.samplers.size() != y.samplers.size())
+            return false;
+        for (size_t i = 0; i < x.buffers.size(); ++i) {
+            const auto &l = x.buffers[i], &r = y.buffers[i];
+            if (l.binding != r.binding || l.range.buffer != r.range.buffer || l.range.offset != r.range.offset || l.range.size != r.range.size ||
+                l.kind != r.kind || l.resourceAccess != r.resourceAccess || l.bufferKind != r.bufferKind || l.elementStride != r.elementStride)
+                return false;
+        }
+        for (size_t i = 0; i < x.images.size(); ++i) {
+            const auto &l = x.images[i], &r = y.images[i];
+            if (l.binding != r.binding || l.image != r.image || l.view.type != r.view.type || l.view.baseMip != r.view.baseMip ||
+                l.view.mipCount != r.view.mipCount || l.view.baseLayer != r.view.baseLayer || l.view.layerCount != r.view.layerCount ||
+                l.kind != r.kind)
+                return false;
+        }
+        for (size_t i = 0; i < x.samplers.size(); ++i) {
+            const auto &l = x.samplers[i], &r = y.samplers[i];
+            if (l.binding != r.binding || l.sampler.Get() != r.sampler.Get())
+                return false;
+        }
+        return true;
     }
 } // namespace sky::aurora

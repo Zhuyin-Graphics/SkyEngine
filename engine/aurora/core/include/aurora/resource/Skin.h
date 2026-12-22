@@ -83,6 +83,7 @@ namespace sky::aurora {
         uint32_t              targetBoneCount = 0;
         std::vector<uint16_t> slotToBone;
         std::vector<Matrix4>  inverseBindMatrices;
+        std::vector<Matrix4>  inverseBindNormalMatrices;
     };
 
     using ResolvedSkinBindingPtr = std::shared_ptr<const ResolvedSkinBinding>;
@@ -134,5 +135,12 @@ namespace sky::aurora {
     // Models must use the skeleton revision and order recorded in binding.key.
     SkinStatus BuildSkinningPalette(const ResolvedSkinBinding &binding, std::span<const Matrix4> models, std::vector<Matrix4> &out);
     SkinStatus BuildSkinnedBounds(std::span<const SkinSlotBounds> slots, std::span<const Matrix4> palette, AABB &out);
+    // Single-pass builder emitting interleaved [palette, normal] pairs and skinned bounds without intermediate allocations.
+    SkinStatus BuildSkinningPaletteWithNormalsAndBounds(const ResolvedSkinBinding    &binding,
+                                                        std::span<const SkinSlotBounds> slots,
+                                                        std::span<const Matrix4>      models,
+                                                        std::span<const Matrix4>      modelNormals,
+                                                        std::vector<Matrix4>         &outMatrices,
+                                                        AABB                         &outBounds);
 
 } // namespace sky::aurora

@@ -119,11 +119,6 @@ namespace sky::aurora {
             std::ranges::any_of(resources.inputAttachments, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
             std::ranges::any_of(resources.samplers, [&](const auto &value) { return !value.sampler || (device && value.sampler->GetDevice() != device); }))
             return invalid("Parameter resources contain an invalid range, handle or sampler owner");
-        RasterDraw staged;
-        staged.shader = std::move(shader);
-        auto bound    = SetRasterBindings(staged, std::move(resources));
-        if (const auto *error = std::get_if<FrameError>(&bound))
-            return *error;
-        return std::move(staged.groups[set]);
+        return FreezeRasterBindingGroup(std::move(shader), set, std::move(resources));
     }
 } // namespace sky::aurora

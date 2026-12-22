@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <aurora/rdg/FrozenFrameGraph.h>
+#include <cstring>
 
 namespace sky::aurora {
     class FrameGraphServices;
@@ -59,15 +61,35 @@ namespace sky::aurora {
             ShaderResourceType   type;
         };
         struct CpuUniformValue {
-            uint32_t                set = 0, binding = 0;
-            ShaderResourceType      type              = ShaderResourceType::UNIFORM_BUFFER;
-            const ShaderCpuSchema  *borrowedSchema    = nullptr;
-            uint64_t                schemaFingerprint = 0;
-            ShaderCpuSchema         ownedSchema;
-            std::vector<std::byte>  bytes;
-            const ShaderCpuSchema &Schema() const noexcept
+            static constexpr size_t    kInlineCapacity   = 128;
+            uint32_t                   set               = 0;
+            uint32_t                   binding           = 0;
+            ShaderResourceType         type              = ShaderResourceType::UNIFORM_BUFFER;
+            const ShaderCpuSchema     *borrowedSchema    = nullptr;
+            uint64_t                   schemaFingerprint = 0;
+            ShaderCpuSchema            ownedSchema;
+            uint32_t                   inlineSize        = 0;
+            alignas(16) std::array<std::byte, kInlineCapacity> inlineBytes{};
+            std::vector<std::byte>     heapBytes;
+            const ShaderCpuSchema     &Schema() const noexcept
             {
                 return borrowedSchema ? *borrowedSchema : ownedSchema;
+            }
+            std::span<const std::byte> Bytes() const noexcept
+            {
+                return heapBytes.empty() ? std::span<const std::byte>(inlineBytes.data(), inlineSize) : std::span<const std::byte>(heapBytes);
+            }
+            void AssignBytes(std::span<const std::byte> src)
+            {
+                if (src.size() <= kInlineCapacity) {
+                    heapBytes.clear();
+                    inlineSize = static_cast<uint32_t>(src.size());
+                    if (!src.empty())
+                        std::memcpy(inlineBytes.data(), src.data(), src.size());
+                } else {
+                    inlineSize = 0;
+                    heapBytes.assign(src.begin(), src.end());
+                }
             }
         };
         struct NamedImageValue {

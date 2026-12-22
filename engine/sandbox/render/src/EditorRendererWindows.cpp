@@ -159,7 +159,7 @@ namespace sky::editor {
         }
         sceneResources = std::move(sceneSource);
         sceneBridge    = std::make_unique<RenderSceneBridge>(host.Get()->GetInfo(), sceneResources);
-        sceneBridge->EnableGeometrySnapshots(true);
+        sceneBridge->EnableGeometrySnapshots(viewportPickingEnabled);
         textures = std::make_unique<UiSnapshotProducer>(host.Get()->GetInfo().deviceEpoch);
         if (AssetPreviewProviderRegistry::Get()->GetProvider()) {
             Fail({RendererErrorCode::NOT_READY, "An editor preview host is already registered"});
@@ -193,7 +193,7 @@ namespace sky::editor {
         viewportPicker->Reset();
         sceneResources = std::move(source);
         sceneBridge    = std::make_unique<aurora::RenderSceneBridge>(host.Get()->GetInfo(), sceneResources);
-        sceneBridge->EnableGeometrySnapshots(true);
+        sceneBridge->EnableGeometrySnapshots(viewportPickingEnabled);
         return true;
     }
     void EditorRenderer::Start()
@@ -458,7 +458,9 @@ namespace sky::editor {
                 Fail(*error);
                 return;
             }
-            viewportPicker->Prepare(sceneBridge->GeometrySnapshot(), pickContext);
+            if (viewportPickingEnabled) {
+                viewportPicker->Prepare(sceneBridge->GeometrySnapshot(), pickContext);
+            }
             if (!selectedActors.empty()) {
                 const auto entities = sceneBridge->Entities(selectedActors, true);
                 if (!entities.empty()) {
@@ -602,12 +604,24 @@ namespace sky::editor {
     {
         return sceneBridge ? sceneBridge->LastAppendEvaluatedActorCount() : 0u;
     }
+    void EditorRenderer::SetViewportPickingEnabled(bool enabled)
+    {
+        if (viewportPickingEnabled == enabled) {
+            return;
+        }
+        viewportPickingEnabled = enabled;
+        if (sceneBridge) {
+            sceneBridge->EnableGeometrySnapshots(enabled);
+        }
+    }
     std::string EditorRenderer::GetScenePreparationStatus() const
     {
         if (!sceneWorldBound || !sceneBridge)
             return {};
         if (!sceneIssue.empty())
             return "Scene resource preparation failed: " + sceneIssue;
+        if (!viewportPickingEnabled)
+            return {};
         const auto snapshot = sceneBridge->GeometrySnapshot();
         if (!snapshot)
             return "Preparing scene resources";

@@ -417,7 +417,8 @@ namespace sky::aurora {
         const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
         if (const auto *error = std::get_if<FrameError>(&available))
             return *error;
-        if (const auto found = uniformUploads.find(UniformUploadView{set, binding, type, bytes}); found != uniformUploads.end())
+        const uint64_t uploadHash = UniformUploadView::ComputeHash(set, binding, type, bytes);
+        if (const auto found = uniformUploads.find(UniformUploadView{set, binding, type, bytes, uploadHash}); found != uniformUploads.end())
             return found->second;
         if (bytes.empty())
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform upload is empty"};
@@ -430,15 +431,23 @@ namespace sky::aurora {
         const bool  dynamic = type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
         if (dynamic && slice.offset > UINT32_MAX)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform offset exceeds the dynamic offset range"};
-        auto imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
-        if (const auto *error = std::get_if<FrameError>(&imported))
-            return *error;
+        GraphBufferHandle bufferHandle{};
+        if (slice.buffer.Get() == lastUniformBufferRaw && lastUniformBufferHandle.graph != 0) {
+            bufferHandle = lastUniformBufferHandle;
+        } else {
+            auto imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
+            if (const auto *error = std::get_if<FrameError>(&imported))
+                return *error;
+            bufferHandle            = std::get<GraphBufferHandle>(imported);
+            lastUniformBufferRaw    = slice.buffer.Get();
+            lastUniformBufferHandle = bufferHandle;
+        }
         RasterUniformBinding result{set,
                                     binding,
-                                    {std::get<GraphBufferHandle>(imported), dynamic ? 0 : slice.offset, bytes.size()},
+                                    {bufferHandle, dynamic ? 0 : slice.offset, bytes.size()},
                                     dynamic ? static_cast<uint32_t>(slice.offset) : 0};
         if (uniformUploads.size() < 1024)
-            uniformUploads.emplace(UniformUploadKey{set, binding, type, {bytes.begin(), bytes.end()}}, result);
+            uniformUploads.emplace(UniformUploadKey{set, binding, type, bytes, uploadHash}, result);
         return result;
     }
     bool FrameComposer::ParameterGroupLess::operator()(const ParameterGroupKey &a, const ParameterGroupKey &b) const

@@ -413,6 +413,43 @@ TEST_F(AnimationWorldTest, ContributorsComposeInStageOrderAndNeverDoubleEvaluate
     EXPECT_EQ(queried.revision, desc.revision);
     EXPECT_EQ(secondary->evalCalls.load(), callsAfterTick);
 
+    // Zero-copy InspectPose must match Describe/Query without re-evaluating contributors and reject rig mismatch.
+    bool inspected = false;
+    struct InspectOut {
+        SkeletalPoseState state    = SkeletalPoseState::Pending;
+        uint64_t          revision = 0;
+        size_t            bones    = 0;
+        float             bone1X   = 0.f;
+        bool             *flag     = nullptr;
+    } out{};
+    out.flag = &inspected;
+    host->InspectPose(
+        world.Get(), actor->GetUuid(), desc.skeleton,
+        [](const SkeletalPoseView &view, void *user) {
+            auto &dst    = *static_cast<InspectOut *>(user);
+            *dst.flag    = true;
+            dst.state    = view.state;
+            dst.revision = view.revision;
+            dst.bones    = view.models.size();
+            if (view.models.size() > 1)
+                dst.bone1X = view.models[1][3].x;
+        },
+        &out);
+    EXPECT_TRUE(inspected);
+    EXPECT_EQ(out.state, SkeletalPoseState::Ready);
+    EXPECT_EQ(out.revision, desc.revision);
+    EXPECT_EQ(out.bones, desc.models.size());
+    EXPECT_FLOAT_EQ(out.bone1X, 2.f);
+    EXPECT_EQ(secondary->evalCalls.load(), callsAfterTick);
+
+    auto wrongSkel       = desc.skeleton;
+    wrongSkel.generation = Uuid::Create();
+    SkeletalPoseState mismatchState = SkeletalPoseState::Pending;
+    host->InspectPose(
+        world.Get(), actor->GetUuid(), wrongSkel,
+        [](const SkeletalPoseView &view, void *user) { *static_cast<SkeletalPoseState *>(user) = view.state; }, &mismatchState);
+    EXPECT_EQ(mismatchState, SkeletalPoseState::Error);
+
     ASSERT_TRUE(host->UnregisterPoseContributor(tokPre));
     ASSERT_TRUE(host->UnregisterPoseContributor(tokSec));
 }

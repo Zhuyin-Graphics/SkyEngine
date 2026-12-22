@@ -24,9 +24,19 @@ namespace sky::aurora {
     struct FrameBindingGroupLess {
         bool operator()(const FrameBindingGroup *, const FrameBindingGroup *) const noexcept;
     };
+    struct FrameBindingGroupHash {
+        size_t operator()(const FrameBindingGroup *group) const noexcept
+        {
+            return group ? static_cast<size_t>(group->GetHash()) : 0u;
+        }
+    };
+    struct FrameBindingGroupEqual {
+        bool operator()(const FrameBindingGroup *, const FrameBindingGroup *) const noexcept;
+    };
 
-    FrameOperationResult      SetRasterBindings(RasterDraw &, RasterBindingDraft);
-    FrameOperationResult      SetComputeBindings(FrameComputePass &, ComputeBindingDraft);
+    FrameOperationResult                            SetRasterBindings(RasterDraw &, RasterBindingDraft);
+    std::variant<FrameError, FrameBindingGroupUse>  FreezeRasterBindingGroup(ShaderPtr, uint32_t set, RasterBindingDraft);
+    FrameOperationResult                            SetComputeBindings(FrameComputePass &, ComputeBindingDraft);
     std::optional<FrameError> ValidateBindingGroups(const Shader *, const FrameBindingGroups &) noexcept;
     // Resolved values are compilation-local; validate group shape before using them.
     RasterBindingDraft  ResolveRasterBindings(const RasterDraw &);

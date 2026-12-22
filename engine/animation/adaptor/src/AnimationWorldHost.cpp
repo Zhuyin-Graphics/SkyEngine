@@ -797,6 +797,53 @@ namespace sky::animation {
                 return res;
             }
 
+            void InspectPose(const void                     *worldPtr,
+                             const Uuid                     &actor,
+                             const aurora::SkeletalRigVersion &expectedSkeleton,
+                             void (*visitor)(const aurora::SkeletalPoseView &, void *),
+                             void *user) const override
+            {
+                aurora::SkeletalPoseView view;
+                auto                    *sys = FindSystem(static_cast<const World *>(worldPtr));
+                if (sys == nullptr) {
+                    view.state      = aurora::SkeletalPoseState::Error;
+                    view.diagnostic = "world has no Animation subsystem";
+                    visitor(view, user);
+                    return;
+                }
+                auto *inst = FindInstance(*sys, actor);
+                if (inst == nullptr) {
+                    view.state      = aurora::SkeletalPoseState::Pending;
+                    view.diagnostic = "actor has no Animation instance";
+                    visitor(view, user);
+                    return;
+                }
+                view.instance        = {sys->world, sys->worldEpoch, inst->actorId, inst->generation};
+                view.revision        = inst->poseRevision;
+                view.retainedVersion = inst->retainedVersion;
+                if (inst->bound) {
+                    view.skeleton = {inst->bound->skeletonVersion.asset, inst->bound->skeletonVersion.generation,
+                                     inst->bound->skeletonVersion.revision, inst->bound->skeletonVersion.layout};
+                }
+                if (inst->state == AnimationSourceState::Ready && !inst->frozenModels.empty()) {
+                    if (expectedSkeleton.asset && view.skeleton != expectedSkeleton) {
+                        view.state      = aurora::SkeletalPoseState::Error;
+                        view.diagnostic = "skeleton version mismatch between AnimationComponent and SkeletalMeshComponent";
+                    } else {
+                        view.state        = aurora::SkeletalPoseState::Ready;
+                        view.models       = inst->frozenModels;
+                        view.modelNormals = inst->frozenNormals;
+                    }
+                } else if (inst->state == AnimationSourceState::Error) {
+                    view.state      = aurora::SkeletalPoseState::Error;
+                    view.diagnostic = inst->diagnostic.message;
+                } else {
+                    view.state      = aurora::SkeletalPoseState::Pending;
+                    view.diagnostic = inst->diagnostic.message;
+                }
+                visitor(view, user);
+            }
+
         private:
             AnimationWorldSystemImpl *FindSystem(const World *world) const noexcept
             {
