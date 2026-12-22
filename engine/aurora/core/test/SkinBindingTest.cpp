@@ -254,3 +254,71 @@ TEST(SkinBinding, SlotBoundsContainBlendedVerticesUnderMirroringAndActorTransfor
     EXPECT_EQ(previous.min, bounds.min);
     EXPECT_EQ(previous.max, bounds.max);
 }
+
+TEST(SkinBinding, FusedPaletteWithNormalsAndBoundsMatchesExactReferenceAndRejectsSingular)
+{
+    const auto             data = TwoSlots();
+    const auto             skin = Skin::Create(data);
+    ResolvedSkinBindingPtr binding;
+    ASSERT_TRUE(ResolveSkinBinding(data.input, *skin, Rig(), Key(), binding));
+    ASSERT_EQ(binding->inverseBindNormalMatrices.size(), 2U);
+
+    auto models    = Rig().referenceModels;
+    models[0][0]   = {0.f, 2.f, 0.f, 0.f};
+    models[0][1]   = {-3.f, 0.f, 0.f, 0.f};
+    models[0][2].z = 0.5f;
+    models[0][3]   = {1.5f, -2.f, 4.f, 1.f};
+    models[1][0].x = -1.5f;
+    models[1][1].y = 2.5f;
+    models[1][2].z = 3.f;
+    models[1][3]   = {-3.f, 6.f, 2.f, 1.f};
+
+    const std::vector<SkinSlotBounds> slots{{true, {{-1, -1, -1}, {1, 2, 1}}}, {true, {{-0.5f, -2, -1}, {2, 1, 0.5f}}}};
+
+    std::vector<Matrix4> refPalette;
+    AABB                 refBounds;
+    ASSERT_TRUE(BuildSkinningPalette(*binding, models, refPalette));
+    ASSERT_TRUE(BuildSkinnedBounds(slots, refPalette, refBounds));
+
+    std::vector<Matrix4> fusedMatrices;
+    AABB                 fusedBounds;
+    ASSERT_TRUE(BuildSkinningPaletteWithNormalsAndBounds(*binding, slots, models, {}, fusedMatrices, fusedBounds));
+    ASSERT_EQ(fusedMatrices.size(), 4U);
+    for (size_t i = 0; i < 2; ++i) {
+        const Matrix4 refNormal = refPalette[i].InverseTranspose();
+        for (uint32_t k = 0; k < 16; ++k) {
+            EXPECT_NEAR(fusedMatrices[i * 2].v[k], refPalette[i].v[k], 1e-5f);
+            EXPECT_NEAR(fusedMatrices[i * 2 + 1].v[k], refNormal.v[k], 1e-5f);
+        }
+    }
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        EXPECT_NEAR(fusedBounds.min[axis], refBounds.min[axis], 1e-5f);
+        EXPECT_NEAR(fusedBounds.max[axis], refBounds.max[axis], 1e-5f);
+    }
+
+    // Explicit modelNormals must match both with precomputed inverseBindNormalMatrices and empty fallback.
+    const std::vector<Matrix4> modelNormals{models[0].InverseTranspose(), models[1].InverseTranspose()};
+    std::vector<Matrix4>       withNormals;
+    AABB                       withNormalsBounds;
+    ASSERT_TRUE(BuildSkinningPaletteWithNormalsAndBounds(*binding, slots, models, modelNormals, withNormals, withNormalsBounds));
+    auto manualBinding = *binding;
+    manualBinding.inverseBindNormalMatrices.clear();
+    std::vector<Matrix4> fallbackNormals;
+    AABB                 fallbackBounds;
+    ASSERT_TRUE(BuildSkinningPaletteWithNormalsAndBounds(manualBinding, slots, models, modelNormals, fallbackNormals, fallbackBounds));
+    ASSERT_EQ(withNormals.size(), 4U);
+    ASSERT_EQ(fallbackNormals.size(), 4U);
+    for (size_t i = 0; i < 4; ++i) {
+        for (uint32_t k = 0; k < 16; ++k) {
+            EXPECT_NEAR(withNormals[i].v[k], fallbackNormals[i].v[k], 1e-5f);
+            EXPECT_NEAR(withNormals[i].v[k], fusedMatrices[i].v[k], 1e-5f);
+        }
+    }
+
+    // Singular matrix must fail without overwriting previous outputs.
+    auto singular     = models;
+    singular[1][0][0] = 0.f;
+    EXPECT_FALSE(BuildSkinningPaletteWithNormalsAndBounds(*binding, slots, singular, {}, fusedMatrices, fusedBounds));
+    EXPECT_EQ(fusedMatrices.size(), 4U);
+    EXPECT_EQ(fusedBounds.min, refBounds.min);
+}

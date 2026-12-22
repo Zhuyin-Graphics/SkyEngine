@@ -153,6 +153,8 @@ namespace sky::editor {
         {
             pickContext = context;
         }
+        // Disable CPU viewport picking and geometry snapshot cloning during PIE.
+        void SetViewportPickingEnabled(bool enabled);
         void SetSelection(std::vector<Uuid> actors, ViewportSelectionStyle style)
         {
             selectedActors = std::move(actors);
@@ -247,6 +249,7 @@ namespace sky::editor {
         std::optional<EditorCamera>                        fallbackCamera;
         std::shared_ptr<CpuViewportPicker>                 viewportPicker = std::make_shared<CpuViewportPicker>();
         ViewportPickContext                                pickContext;
+        bool                                               viewportPickingEnabled = true;
         std::function<void(const aurora::RendererEvent &)> rendererEventObserver;
         std::function<void()>                              inputLost;
         std::function<bool(uint32_t)>                      surfaceCloseGuard;

@@ -24,29 +24,143 @@ namespace sky::aurora {
             return std::visit([](const auto &p) { return p.sideEffect; }, pass);
         }
 
-        bool PassesHaveHazard(const FramePassResourceUses &a, const FramePassResourceUses &b) noexcept
+        struct BufferHazardInterval {
+            uint32_t buffer = 0;
+            uint64_t begin  = 0;
+            uint64_t end    = 0;
+        };
+
+        struct ImageHazardRange {
+            uint32_t      image = 0;
+            ImageSubRange range{};
+        };
+
+        struct PassHazardSummary {
+            bool                              sideEffect = false;
+            std::vector<BufferHazardInterval> writeBuffers;
+            std::vector<BufferHazardInterval> readBuffers;
+            std::vector<ImageHazardRange>     writeImages;
+            std::vector<ImageHazardRange>     readImages;
+        };
+
+        void CoalesceBufferIntervals(std::vector<BufferHazardInterval> &intervals)
         {
-            for (const auto &bu : a.buffers) {
-                for (const auto &bv : b.buffers) {
-                    if (bu.range.buffer != bv.range.buffer)
-                        continue;
-                    if (bu.access == FrameAccessMode::READ && bv.access == FrameAccessMode::READ)
-                        continue;
-                    if (RangesOverlap(bu.range.offset, bu.range.offset + bu.range.size, bv.range.offset, bv.range.offset + bv.range.size))
-                        return true;
+            if (intervals.size() <= 1)
+                return;
+            std::sort(intervals.begin(), intervals.end(), [](const BufferHazardInterval &a, const BufferHazardInterval &b) {
+                return a.buffer != b.buffer ? a.buffer < b.buffer : (a.begin != b.begin ? a.begin < b.begin : a.end < b.end);
+            });
+            size_t out = 0;
+            for (const auto &iv : intervals) {
+                if (out > 0 && intervals[out - 1].buffer == iv.buffer && intervals[out - 1].end >= iv.begin) {
+                    intervals[out - 1].end = std::max(intervals[out - 1].end, iv.end);
+                } else {
+                    intervals[out++] = iv;
                 }
             }
-            for (const auto &iu : a.images) {
-                for (const auto &iv : b.images) {
-                    if (iu.image != iv.image)
-                        continue;
-                    if (iu.access == FrameAccessMode::READ && iv.access == FrameAccessMode::READ)
-                        continue;
-                    if (SubrangesOverlap(iu.range, iv.range))
-                        return true;
+            intervals.resize(out);
+        }
+
+        void DeduplicateImageRanges(std::vector<ImageHazardRange> &ranges)
+        {
+            if (ranges.size() <= 1)
+                return;
+            std::sort(ranges.begin(), ranges.end(), [](const ImageHazardRange &a, const ImageHazardRange &b) {
+                return std::tie(a.image, a.range.baseLayer, a.range.layers, a.range.baseLevel, a.range.levels) <
+                       std::tie(b.image, b.range.baseLayer, b.range.layers, b.range.baseLevel, b.range.levels);
+            });
+            ranges.erase(std::unique(ranges.begin(), ranges.end(),
+                                     [](const ImageHazardRange &a, const ImageHazardRange &b) {
+                                         return a.image == b.image && a.range.baseLayer == b.range.baseLayer && a.range.layers == b.range.layers &&
+                                                a.range.baseLevel == b.range.baseLevel && a.range.levels == b.range.levels;
+                                     }),
+                         ranges.end());
+        }
+
+        PassHazardSummary BuildPassHazardSummary(const FrameGraphPass &pass, const FramePassResourceUses &uses)
+        {
+            PassHazardSummary s;
+            s.sideEffect = PassHasSideEffect(pass);
+            for (const auto &bu : uses.buffers) {
+                const BufferHazardInterval iv{bu.range.buffer.index, bu.range.offset, bu.range.offset + bu.range.size};
+                if (bu.access == FrameAccessMode::READ)
+                    s.readBuffers.push_back(iv);
+                else
+                    s.writeBuffers.push_back(iv);
+            }
+            for (const auto &iu : uses.images) {
+                const ImageHazardRange ir{iu.image.index, iu.range};
+                if (iu.access == FrameAccessMode::READ)
+                    s.readImages.push_back(ir);
+                else
+                    s.writeImages.push_back(ir);
+            }
+            CoalesceBufferIntervals(s.writeBuffers);
+            CoalesceBufferIntervals(s.readBuffers);
+            DeduplicateImageRanges(s.writeImages);
+            DeduplicateImageRanges(s.readImages);
+            return s;
+        }
+
+        bool BufferIntervalSetsOverlap(const std::vector<BufferHazardInterval> &a, const std::vector<BufferHazardInterval> &b) noexcept
+        {
+            if (a.empty() || b.empty())
+                return false;
+            size_t i = 0;
+            size_t j = 0;
+            while (i < a.size() && j < b.size()) {
+                if (a[i].buffer < b[j].buffer) {
+                    ++i;
+                } else if (b[j].buffer < a[i].buffer) {
+                    ++j;
+                } else if (a[i].end <= b[j].begin) {
+                    ++i;
+                } else if (b[j].end <= a[i].begin) {
+                    ++j;
+                } else {
+                    return true;
                 }
             }
             return false;
+        }
+
+        bool ImageRangeSetsOverlap(const std::vector<ImageHazardRange> &a, const std::vector<ImageHazardRange> &b) noexcept
+        {
+            if (a.empty() || b.empty())
+                return false;
+            size_t i = 0;
+            size_t j = 0;
+            while (i < a.size() && j < b.size()) {
+                if (a[i].image < b[j].image) {
+                    ++i;
+                } else if (b[j].image < a[i].image) {
+                    ++j;
+                } else {
+                    const uint32_t img  = a[i].image;
+                    size_t         iEnd = i + 1;
+                    while (iEnd < a.size() && a[iEnd].image == img)
+                        ++iEnd;
+                    size_t jEnd = j + 1;
+                    while (jEnd < b.size() && b[jEnd].image == img)
+                        ++jEnd;
+                    for (size_t ia = i; ia < iEnd; ++ia)
+                        for (size_t jb = j; jb < jEnd; ++jb)
+                            if (SubrangesOverlap(a[ia].range, b[jb].range))
+                                return true;
+                    i = iEnd;
+                    j = jEnd;
+                }
+            }
+            return false;
+        }
+
+        bool PassesHaveHazard(const PassHazardSummary &a, const PassHazardSummary &b) noexcept
+        {
+            if (BufferIntervalSetsOverlap(a.writeBuffers, b.readBuffers) || BufferIntervalSetsOverlap(a.writeBuffers, b.writeBuffers) ||
+                BufferIntervalSetsOverlap(b.writeBuffers, a.readBuffers))
+                return true;
+            return ImageRangeSetsOverlap(a.writeImages, b.readImages) || ImageRangeSetsOverlap(a.writeImages, b.writeImages) ||
+                   ImageRangeSetsOverlap(b.writeImages, a.readImages);
         }
 
         uint32_t AttachmentTileBytes(PixelFormat format, SampleCount samples) noexcept
@@ -142,6 +256,11 @@ namespace sky::aurora {
                 if (use.kind == FrameImageUseKind::SAMPLED || use.kind == FrameImageUseKind::STORAGE)
                     sig.sampledImageIndices.push_back(use.image.index);
             }
+            if (sig.sampledImageIndices.size() > 1) {
+                std::sort(sig.sampledImageIndices.begin(), sig.sampledImageIndices.end());
+                sig.sampledImageIndices.erase(std::unique(sig.sampledImageIndices.begin(), sig.sampledImageIndices.end()),
+                                              sig.sampledImageIndices.end());
+            }
             sig.valid = hasRef;
             return sig;
         }
@@ -201,14 +320,17 @@ namespace sky::aurora {
                 }
             };
 
+            std::vector<PassHazardSummary> hazards(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t passIdx = analysis.livePasses[i];
+                hazards[i]             = BuildPassHazardSummary(data.passes[passIdx], analysis.passResourceUses[passIdx]);
+            }
+
             // Side-effect passes act as strict ordering barriers; all other edges follow exact RAW/WAR/WAW hazards.
             for (uint32_t u = 0; u < count; ++u) {
-                const uint32_t passU = analysis.livePasses[u];
-                const bool     seU   = PassHasSideEffect(data.passes[passU]);
+                const bool seU = hazards[u].sideEffect;
                 for (uint32_t v = u + 1; v < count; ++v) {
-                    const uint32_t passV = analysis.livePasses[v];
-                    if (seU || PassHasSideEffect(data.passes[passV]) ||
-                        PassesHaveHazard(analysis.passResourceUses[passU], analysis.passResourceUses[passV])) {
+                    if (seU || hazards[v].sideEffect || PassesHaveHazard(hazards[u], hazards[v])) {
                         addEdge(u, v);
                     }
                 }
@@ -253,13 +375,14 @@ namespace sky::aurora {
         }
 
         // Attempts to append `raster` as a subpass into `group`. Leaves `group` untouched on failure.
-        bool TryAppendSubpass(const FrameGraphData        &data,
-                              const FrameGraphAnalysis    &analysis,
-                              const FrameRasterPass       &raster,
-                              const RasterSignature       &sig,
-                              uint32_t                     logicalPass,
-                              const RenderPassMergePolicy &policy,
-                              PlannedRenderPass           &group)
+        bool TryAppendSubpass(const FrameGraphData             &data,
+                              const std::vector<RasterSignature> &liveSigs,
+                              const std::vector<uint32_t>        &logicalToLive,
+                              const FrameRasterPass              &raster,
+                              const RasterSignature              &sig,
+                              uint32_t                            logicalPass,
+                              const RenderPassMergePolicy        &policy,
+                              PlannedRenderPass                  &group)
         {
             const bool isFirst = group.subpasses.empty();
             if (!isFirst) {
@@ -299,9 +422,11 @@ namespace sky::aurora {
                     return false;
                 };
                 for (const auto &earlier : group.subpasses) {
-                    for (const auto &use : analysis.passResourceUses[earlier.logicalPass].images) {
-                        if ((use.kind == FrameImageUseKind::SAMPLED || use.kind == FrameImageUseKind::STORAGE) &&
-                            attachmentMatches(use.image.index))
+                    const uint32_t earlierLive = logicalToLive[earlier.logicalPass];
+                    if (earlierLive == UINT32_MAX)
+                        continue;
+                    for (const uint32_t sampledImg : liveSigs[earlierLive].sampledImageIndices) {
+                        if (attachmentMatches(sampledImg))
                             return false;
                     }
                 }
@@ -691,10 +816,13 @@ namespace sky::aurora {
             }
         }
 
-        // Precompute raster signatures for live passes.
+        // Precompute raster signatures for live passes once and reuse across both scheduling and merging.
         std::vector<RasterSignature> liveSigs(analysis.livePasses.size());
-        for (size_t i = 0; i < analysis.livePasses.size(); ++i)
-            liveSigs[i] = ExtractRasterSignature(data, analysis, analysis.livePasses[i]);
+        std::vector<uint32_t>        logicalToLive(data.passes.size(), UINT32_MAX);
+        for (size_t i = 0; i < analysis.livePasses.size(); ++i) {
+            logicalToLive[analysis.livePasses[i]] = static_cast<uint32_t>(i);
+            liveSigs[i]                           = ExtractRasterSignature(data, analysis, analysis.livePasses[i]);
+        }
 
         // Stage 1: Dependency-respecting topological clustering.
         plan.scheduledPasses = SchedulePassesForLocality(data, analysis, liveSigs, policy);
@@ -751,13 +879,13 @@ namespace sky::aurora {
                 plan.steps.push_back({false, logical});
                 continue;
             }
-            const auto sig = ExtractRasterSignature(data, analysis, logical);
-            if (!openGroup.subpasses.empty() && TryAppendSubpass(data, analysis, *raster, sig, logical, policy, openGroup)) {
+            const auto &sig = liveSigs[logicalToLive[logical]];
+            if (!openGroup.subpasses.empty() && TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, openGroup)) {
                 slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
                 continue;
             }
             flushOpenGroup();
-            if (!TryAppendSubpass(data, analysis, *raster, sig, logical, policy, openGroup))
+            if (!TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, openGroup))
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Raster pass cannot fit backend render pass attachment constraints"};
             slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
         }

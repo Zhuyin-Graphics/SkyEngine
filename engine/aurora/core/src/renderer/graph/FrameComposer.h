@@ -7,7 +7,9 @@
 #include "graph/FrameGraphBuilder.h"
 #include "graph/PreparedRaster.h"
 #include <algorithm>
+#include <array>
 #include <aurora/renderer/IRenderFeature.h>
+#include <cstring>
 #include <list>
 #include <optional>
 #include <tuple>
@@ -113,28 +115,73 @@ namespace sky::aurora {
             uint32_t                   set = 0, binding = 0;
             ShaderResourceType         type = ShaderResourceType::UNIFORM_BUFFER;
             std::span<const std::byte> bytes;
-            UniformUploadView          View() const
+            uint64_t                   hash = 0;
+            static uint64_t            ComputeHash(uint32_t set, uint32_t binding, ShaderResourceType type, std::span<const std::byte> bytes) noexcept
+            {
+                uint64_t h = 14695981039346656037ull;
+                h          = (h ^ ((uint64_t(set) << 32) | (uint64_t(binding) << 8) | uint64_t(type))) * 1099511628211ull;
+                h          = (h ^ bytes.size()) * 1099511628211ull;
+                const uint8_t *p = reinterpret_cast<const uint8_t *>(bytes.data());
+                size_t         i = 0;
+                for (; i + 8 <= bytes.size(); i += 8) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, p + i, 8);
+                    h = (h ^ word) * 1099511628211ull;
+                }
+                for (; i < bytes.size(); ++i)
+                    h = (h ^ p[i]) * 1099511628211ull;
+                return h;
+            }
+            UniformUploadView View() const noexcept
             {
                 return *this;
             }
         };
         struct UniformUploadKey {
-            uint32_t               set = 0, binding = 0;
-            ShaderResourceType     type = ShaderResourceType::UNIFORM_BUFFER;
-            std::vector<std::byte> bytes;
-            UniformUploadView      View() const
+            static constexpr size_t    kInlineCapacity = 64;
+            uint32_t                   set             = 0;
+            uint32_t                   binding         = 0;
+            ShaderResourceType         type            = ShaderResourceType::UNIFORM_BUFFER;
+            uint64_t                   hash            = 0;
+            uint32_t                   inlineSize      = 0;
+            std::array<std::byte, kInlineCapacity> inlineBytes{};
+            std::vector<std::byte>     heapBytes;
+
+            UniformUploadKey(uint32_t s, uint32_t b, ShaderResourceType t, std::span<const std::byte> src, uint64_t h)
+                : set(s), binding(b), type(t), hash(h)
             {
-                return {set, binding, type, bytes};
+                if (src.size() <= kInlineCapacity) {
+                    inlineSize = static_cast<uint32_t>(src.size());
+                    if (!src.empty())
+                        std::memcpy(inlineBytes.data(), src.data(), src.size());
+                } else {
+                    heapBytes.assign(src.begin(), src.end());
+                }
+            }
+            UniformUploadView View() const noexcept
+            {
+                const std::span<const std::byte> span =
+                    heapBytes.empty() ? std::span<const std::byte>(inlineBytes.data(), inlineSize) : std::span<const std::byte>(heapBytes);
+                return {set, binding, type, span, hash};
             }
         };
-        struct UniformUploadLess {
+        struct UniformUploadHash {
+            using is_transparent = void;
+            template <class T>
+            size_t operator()(const T &v) const noexcept
+            {
+                return static_cast<size_t>(v.View().hash);
+            }
+        };
+        struct UniformUploadEqual {
             using is_transparent = void;
             template <class A, class B>
-            bool operator()(const A &left, const B &right) const
+            bool operator()(const A &left, const B &right) const noexcept
             {
                 const auto a = left.View(), b = right.View();
-                const auto ak = std::tuple{a.set, a.binding, a.type}, bk = std::tuple{b.set, b.binding, b.type};
-                return ak != bk ? ak < bk : std::lexicographical_compare(a.bytes.begin(), a.bytes.end(), b.bytes.begin(), b.bytes.end());
+                if (a.hash != b.hash || a.set != b.set || a.binding != b.binding || a.type != b.type || a.bytes.size() != b.bytes.size())
+                    return false;
+                return a.bytes.empty() || std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) == 0;
             }
         };
         struct Output {
@@ -170,15 +217,27 @@ namespace sky::aurora {
         std::optional<UploadPage>                                             activeUploadPage;
         const PreparedViewData                                               *view      = nullptr;
         const PreparedRasterIndex                                            *rasterIndex = nullptr;
-        struct InternedGroupLess {
-            bool operator()(const std::shared_ptr<const FrameBindingGroup> &a, const std::shared_ptr<const FrameBindingGroup> &b) const noexcept
+        struct InternedGroupHash {
+            size_t operator()(const std::shared_ptr<const FrameBindingGroup> &g) const noexcept
             {
-                return FrameBindingGroupLess{}(a.get(), b.get());
+                return FrameBindingGroupHash{}(g.get());
             }
         };
-        std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess>                   parameterGroups;
-        std::map<std::shared_ptr<const FrameBindingGroup>, std::shared_ptr<const FrameBindingGroup>, InternedGroupLess> internedGroups;
-        std::map<UniformUploadKey, RasterUniformBinding, UniformUploadLess>   uniformUploads;
+        struct InternedGroupEqual {
+            bool operator()(const std::shared_ptr<const FrameBindingGroup> &a, const std::shared_ptr<const FrameBindingGroup> &b) const noexcept
+            {
+                return FrameBindingGroupEqual{}(a.get(), b.get());
+            }
+        };
+        std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess> parameterGroups;
+        std::unordered_map<std::shared_ptr<const FrameBindingGroup>,
+                           std::shared_ptr<const FrameBindingGroup>,
+                           InternedGroupHash,
+                           InternedGroupEqual>
+                                                                                                    internedGroups;
+        std::unordered_map<UniformUploadKey, RasterUniformBinding, UniformUploadHash, UniformUploadEqual> uniformUploads;
+        const Buffer                                                                               *lastUniformBufferRaw = nullptr;
+        GraphBufferHandle                                                                           lastUniformBufferHandle{};
         std::vector<PendingImageStatistics>                                   imageStatistics;
         uint64_t                                                              statisticsBytes  = 0;
         uint32_t                                                              uploadPagesCount = 0;

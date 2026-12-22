@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
     class VulkanShader;
@@ -136,13 +137,27 @@ namespace sky::aurora {
                                                                   std::optional<uint32_t> readOnlyDepthPhysical = {});
         std::optional<FrameError>                    ShaderInputs(const FramePassResourceUses &, VulkanBarriers &);
         void                                         TransferInputs(const FramePassResourceUses &, VulkanBarriers &);
+        struct DescriptorWriteBatch {
+            struct Entry {
+                VkWriteDescriptorSet write{};
+                uint32_t             infoIndex = 0;
+                bool                 isBuffer  = false;
+            };
+            std::vector<Entry>                  entries;
+            std::vector<VkDescriptorBufferInfo> bufferInfos;
+            std::vector<VkDescriptorImageInfo>  imageInfos;
+            std::vector<VkWriteDescriptorSet>   writes;
+
+            void Flush(VulkanDevice &device) noexcept;
+        };
         std::variant<FrameError, VulkanFrameBindings>
         ResolveBindings(VulkanDeviceFrameContext &,
                         const DeviceFrameLease &,
                         VulkanShader &,
                         const FrameBindingGroups &,
                         std::optional<uint32_t>             readOnlyDepthPhysical = {},
-                        const VulkanInputAttachmentContext *inputCtx              = nullptr);
+                        const VulkanInputAttachmentContext *inputCtx              = nullptr,
+                        DescriptorWriteBatch               *writeBatch            = nullptr);
         std::variant<FrameError, RasterImageView> ResolveDeclaredView(const FrameImageBinding &, bool storage = false) const;
         // Views are cached inside VulkanImage and kept alive by FrameResourceBindings through GPU retirement.
         std::variant<FrameError, VkImageView> ImageView(uint32_t, const RasterImageView &, VulkanImageViewKey *outKey = nullptr);
@@ -187,17 +202,23 @@ namespace sky::aurora {
             uint32_t                 depthOverride  = UINT32_MAX;
             uint64_t                 inputLayoutKey = 0;
         };
-        struct BindingGroupKeyLess {
-            bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
+        struct BindingGroupKeyHash {
+            size_t operator()(const BindingGroupKey &k) const noexcept
             {
-                if (a.depthOverride != b.depthOverride)
-                    return a.depthOverride < b.depthOverride;
-                if (a.inputLayoutKey != b.inputLayoutKey)
-                    return a.inputLayoutKey < b.inputLayoutKey;
-                return FrameBindingGroupLess{}(a.group, b.group);
+                uint64_t h = k.group ? k.group->GetHash() : 0ull;
+                h ^= static_cast<uint64_t>(k.depthOverride) * 0x9e3779b97f4a7c15ull;
+                h ^= k.inputLayoutKey + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                return static_cast<size_t>(h);
             }
         };
-        std::map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyLess> bindingGroups;
+        struct BindingGroupKeyEqual {
+            bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
+            {
+                return a.depthOverride == b.depthOverride && a.inputLayoutKey == b.inputLayoutKey &&
+                       FrameBindingGroupEqual{}(a.group, b.group);
+            }
+        };
+        std::unordered_map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyHash, BindingGroupKeyEqual> bindingGroups;
     };
 
     struct VulkanPreparedCompile {

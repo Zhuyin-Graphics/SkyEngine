@@ -476,23 +476,50 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<RendererError>(&resolved)) {
                 issues.push_back(*error);
             } else if (const auto *ready = std::get_if<std::shared_ptr<const SceneSkeletalResources>>(&resolved); ready && *ready) {
-                const auto          &candidate = **ready;
-                std::vector<Matrix4> models;
-                std::vector<Matrix4> modelNormals;
-                Uuid                 poseGeneration = instance.generation;
-                uint64_t             poseRevision   = 1;
-                bool                 valid          = candidate.binding && candidate.geometry && candidate.skeleton.asset == config.skeleton.GetId() &&
-                             candidate.binding->key.mesh == config.mesh.GetId() && candidate.binding->key.skin == config.skin.GetId() &&
-                             candidate.binding->key.skeleton == config.skeleton.GetId() &&
-                             candidate.binding->key.skeletonGeneration == candidate.skeleton.generation &&
-                             candidate.binding->key.skeletonRevision == candidate.skeleton.revision &&
-                             candidate.binding->key.skeletonLayout == candidate.skeleton.layout;
-                if (!valid) {
+                const auto &candidate = **ready;
+                const auto  applyPose = [&](std::span<const Matrix4> models, std::span<const Matrix4> modelNormals, const Uuid &poseGeneration,
+                                            uint64_t poseRevision) -> bool {
+                    const bool needsRebuild = instance.resources != *ready || !instance.skinning ||
+                                              instance.skinning->instanceGeneration != poseGeneration ||
+                                              instance.skinning->poseRevision != poseRevision;
+                    if (!modelNormals.empty() &&
+                        (modelNormals.size() != candidate.binding->targetBoneCount ||
+                         !std::all_of(modelNormals.begin(), modelNormals.end(), ValidNormalMatrix))) {
+                        issues.push_back(
+                            {RendererErrorCode::INVALID_ARGUMENT, "Model normal transforms have invalid bone count or singular/nonfinite values"});
+                        return false;
+                    }
+                    if (needsRebuild) {
+                        auto next                = std::make_shared<RenderSkinningData>();
+                        next->binding            = candidate.binding->key;
+                        next->worldEpoch         = world->GetRuntimeId();
+                        next->instanceGeneration = poseGeneration;
+                        next->poseRevision       = poseRevision;
+                        const auto status        = BuildSkinningPaletteWithNormalsAndBounds(
+                            *candidate.binding, candidate.slotBounds, models, modelNormals, next->matrices, next->bounds);
+                        if (!status) {
+                            issues.push_back({RendererErrorCode::INVALID_ARGUMENT, status.message});
+                            return false;
+                        }
+                        instance.resources = *ready;
+                        instance.skinning  = std::move(next);
+                    }
+                    instance.world = matrix;
+                    retained       = false;
+                    return true;
+                };
+                const bool tupleValid = candidate.binding && candidate.geometry && candidate.skeleton.asset == config.skeleton.GetId() &&
+                                        candidate.binding->key.mesh == config.mesh.GetId() && candidate.binding->key.skin == config.skin.GetId() &&
+                                        candidate.binding->key.skeleton == config.skeleton.GetId() &&
+                                        candidate.binding->key.skeletonGeneration == candidate.skeleton.generation &&
+                                        candidate.binding->key.skeletonRevision == candidate.skeleton.revision &&
+                                        candidate.binding->key.skeletonLayout == candidate.skeleton.layout;
+                if (!tupleValid) {
                     issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "Skeletal source returned an incompatible resource tuple"});
                 } else if (config.pose == SkeletalPoseMode::ReferencePose) {
-                    models = candidate.referenceModels;
+                    applyPose(candidate.referenceModels, {}, instance.generation, 1);
                 } else if (config.pose == SkeletalPoseMode::SameActorAnimation || config.pose == SkeletalPoseMode::FollowActorPose) {
-                    const auto *source = Interface<ISkeletalPoseSource>::Get()->GetApi();
+                    const auto *source      = Interface<ISkeletalPoseSource>::Get()->GetApi();
                     Uuid        poseActorId = actor.GetUuid();
                     if (config.pose == SkeletalPoseMode::FollowActorPose) {
                         if (config.poseTargetActor) {
@@ -505,82 +532,41 @@ namespace sky::aurora {
                     }
                     if (!source) {
                         issues.push_back({RendererErrorCode::UNSUPPORTED, "Animated pose mode requires an animation pose provider"});
-                        valid = false;
                     } else if (!poseActorId) {
                         issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "FollowActorPose has no poseTargetActor or parent actor"});
-                        valid = false;
                     } else {
-                        const auto found   = source->Describe(world.Get(), poseActorId);
-                        auto       pose    = source->Query(found.instance, candidate.skeleton);
-                        const bool current = pose.instance.world == world.Get() && pose.instance.worldEpoch == world->GetRuntimeId() &&
-                                             pose.instance.actor == poseActorId && pose.instance.generation;
-                        posePending = current && pose.state == SkeletalPoseState::Pending;
-                        valid       = current && pose.state == SkeletalPoseState::Ready && pose.skeleton == candidate.skeleton && pose.revision;
-                        if (valid) {
-                            models         = std::move(pose.models);
-                            modelNormals   = std::move(pose.modelNormals);
-                            poseGeneration = pose.instance.generation;
-                            poseRevision   = pose.revision;
-                            if (pose.retainedVersion) {
-                                issues.push_back(
-                                    {RendererErrorCode::INVALID_ARGUMENT, "Animation retains an older complete version: " + pose.diagnostic});
-                            }
-                        } else if (!posePending) {
-                            issues.push_back({RendererErrorCode::INVALID_ARGUMENT,
-                                              "Animation pose is unavailable or incompatible with the render rig: " + pose.diagnostic});
-                        }
+                        struct PoseInspectContext {
+                            World                       *world;
+                            Uuid                         poseActorId;
+                            const SkeletalRigVersion    *skeleton;
+                            bool                        *posePending;
+                            std::vector<RendererError>  *issues;
+                            decltype(applyPose)         *apply;
+                        } ctx{world.Get(), poseActorId, &candidate.skeleton, &posePending, &issues, &applyPose};
+                        source->InspectPose(
+                            world.Get(), poseActorId, candidate.skeleton,
+                            [](const SkeletalPoseView &pose, void *user) {
+                                auto      &c       = *static_cast<PoseInspectContext *>(user);
+                                const bool current = pose.instance.world == c.world && pose.instance.worldEpoch == c.world->GetRuntimeId() &&
+                                                     pose.instance.actor == c.poseActorId && pose.instance.generation;
+                                *c.posePending     = current && pose.state == SkeletalPoseState::Pending;
+                                const bool valid   = current && pose.state == SkeletalPoseState::Ready && pose.skeleton == *c.skeleton && pose.revision;
+                                if (valid) {
+                                    if (pose.retainedVersion) {
+                                        c.issues->push_back({RendererErrorCode::INVALID_ARGUMENT,
+                                                             "Animation retains an older complete version: " + std::string(pose.diagnostic)});
+                                    }
+                                    (*c.apply)(pose.models, pose.modelNormals, pose.instance.generation, pose.revision);
+                                } else if (!*c.posePending) {
+                                    c.issues->push_back({RendererErrorCode::INVALID_ARGUMENT,
+                                                         "Animation pose is unavailable or incompatible with the render rig: " +
+                                                             std::string(pose.diagnostic)});
+                                }
+                            },
+                            &ctx);
                     }
                 } else {
-                    valid = false;
                     issues.push_back({RendererErrorCode::INVALID_ARGUMENT, "Unknown skeletal pose mode"});
-                }
-                if (valid && !modelNormals.empty() &&
-                    (modelNormals.size() != candidate.binding->targetBoneCount ||
-                     !std::all_of(modelNormals.begin(), modelNormals.end(), ValidNormalMatrix))) {
-                    valid = false;
-                    issues.push_back(
-                        {RendererErrorCode::INVALID_ARGUMENT, "Model normal transforms have invalid bone count or singular/nonfinite values"});
-                }
-                if (valid) {
-                    if (instance.resources != *ready || !instance.skinning || instance.skinning->instanceGeneration != poseGeneration ||
-                        instance.skinning->poseRevision != poseRevision) {
-                        auto next                = std::make_shared<RenderSkinningData>();
-                        next->binding            = candidate.binding->key;
-                        next->worldEpoch         = world->GetRuntimeId();
-                        next->instanceGeneration = poseGeneration;
-                        next->poseRevision       = poseRevision;
-                        std::vector<Matrix4> palette;
-                        auto                 status = BuildSkinningPalette(*candidate.binding, models, palette);
-                        if (status) {
-                            status = BuildSkinnedBounds(candidate.slotBounds, palette, next->bounds);
-                        }
-                        if (status) {
-                            next->matrices.reserve(palette.size() * 2);
-                            for (size_t slot = 0; slot < palette.size(); ++slot) {
-                                const auto &value  = palette[slot];
-                                const auto  normal = modelNormals.empty() ? value.InverseTranspose()
-                                                                          : modelNormals[candidate.binding->slotToBone[slot]] *
-                                                                               candidate.binding->inverseBindMatrices[slot].InverseTranspose();
-                                if (!ValidNormalMatrix(normal)) {
-                                    status = {SkinError::InvalidData, "Skin normal transform is singular or overflowed"};
-                                    break;
-                                }
-                                next->matrices.push_back(value);
-                                next->matrices.push_back(normal);
-                            }
-                        }
-                        if (status) {
-                            instance.resources = *ready;
-                            instance.skinning  = std::move(next);
-                        } else {
-                            valid = false;
-                            issues.push_back({RendererErrorCode::INVALID_ARGUMENT, status.message});
-                        }
-                    }
-                    if (valid) {
-                        instance.world = matrix;
-                        retained       = false;
-                    }
                 }
             }
             if (!instance.resources || !instance.skinning) {

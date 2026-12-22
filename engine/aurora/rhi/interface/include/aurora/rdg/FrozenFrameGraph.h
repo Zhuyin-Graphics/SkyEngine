@@ -261,17 +261,23 @@ namespace sky::aurora {
     };
     class FrameBindingGroup final {
     public:
-        explicit FrameBindingGroup(FrameBindingGroupData data) : data(Canonicalize(std::move(data)))
+        explicit FrameBindingGroup(FrameBindingGroupData data) : data(Canonicalize(std::move(data))), hash(ComputeHash(this->data))
         {
         }
         const FrameBindingGroupData &GetData() const noexcept
         {
             return data;
         }
+        uint64_t GetHash() const noexcept
+        {
+            return hash;
+        }
 
     private:
         static FrameBindingGroupData Canonicalize(FrameBindingGroupData);
+        static uint64_t              ComputeHash(const FrameBindingGroupData &) noexcept;
         const FrameBindingGroupData  data;
+        const uint64_t               hash = 0;
     };
     struct FrameBufferBindingUse {
         uint32_t        binding = 0, dynamicOffset = 0;

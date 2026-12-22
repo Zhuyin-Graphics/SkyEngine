@@ -62,7 +62,13 @@ namespace sky::aurora {
         if ((type != ShaderResourceType::UNIFORM_BUFFER && type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) || bytes.size() != cpu.size ||
             !cpu.size)
             return Fail(Invalid("CPU uniform data requires its exact typed schema"));
-        cpuUniforms.push_back({slot.set, slot.binding, type, nullptr, 0, cpu, {bytes.begin(), bytes.end()}});
+        CpuUniformValue entry;
+        entry.set         = slot.set;
+        entry.binding     = slot.binding;
+        entry.type        = type;
+        entry.ownedSchema = cpu;
+        entry.AssignBytes(bytes);
+        cpuUniforms.push_back(std::move(entry));
         return FrameOperationComplete{};
     }
     FrameOperationResult PassResourceBindings::UniformDataStatic(ShaderResourceSlot<ShaderResourceType::UNIFORM_BUFFER> slot,
@@ -76,7 +82,14 @@ namespace sky::aurora {
         if ((type != ShaderResourceType::UNIFORM_BUFFER && type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) || bytes.size() != cpu.size ||
             !cpu.size)
             return Fail(Invalid("CPU uniform data requires its exact typed schema"));
-        cpuUniforms.push_back({slot.set, slot.binding, type, &cpu, fingerprint, {}, {bytes.begin(), bytes.end()}});
+        CpuUniformValue entry;
+        entry.set               = slot.set;
+        entry.binding           = slot.binding;
+        entry.type              = type;
+        entry.borrowedSchema    = &cpu;
+        entry.schemaFingerprint = fingerprint;
+        entry.AssignBytes(bytes);
+        cpuUniforms.push_back(std::move(entry));
         return FrameOperationComplete{};
     }
     FrameOperationResult PassResourceBindings::Data(Name name, const ShaderDataValue &value)
@@ -409,7 +422,7 @@ namespace sky::aurora {
             uint32_t                                 binding = 0;
             ShaderResourceType                       type    = ShaderResourceType::UNIFORM_BUFFER;
             std::shared_ptr<const UniformUploadPlan> plan;
-            const std::vector<std::byte>            *bytes = nullptr;
+            std::span<const std::byte>               bytes;
         };
         std::vector<DirectCpuUniform>                    directCpuUniforms;
         std::array<RasterBindingDraft, MAX_SHADER_SETS>  directDrafts;
@@ -433,12 +446,13 @@ namespace sky::aurora {
                     return Invalid("CPU block has an incompatible binding policy");
                 if ((namedDataSetMask & (1u << value.set)) != 0u) {
                     auto &update = transaction(value.set);
-                    if (!update.WriteBlock(Name(resource->name.c_str()), value.Schema(), value.bytes))
+                    if (!update.WriteBlock(Name(resource->name.c_str()), value.Schema(), value.Bytes()))
                         return Invalid(update.GetError().c_str());
                     continue;
                 }
-                const auto &cpu = value.Schema();
-                if (value.bytes.size() != cpu.size)
+                const auto &cpu   = value.Schema();
+                const auto  bytes = value.Bytes();
+                if (bytes.size() != cpu.size)
                     return Invalid("CPU block schema or byte range is incompatible");
                 if (!claimDirect(value.set, value.binding))
                     return Invalid("Duplicate parameter target or overlapping block and field update");
@@ -447,7 +461,7 @@ namespace sky::aurora {
                     auto plan = shader.GetUniformPlan(value.set, value.binding, cpu, value.schemaFingerprint, planError);
                     if (!plan)
                         return Invalid(planError.empty() ? "CPU block schema is incompatible" : planError.c_str());
-                    directCpuUniforms.push_back({value.set, value.binding, resource->type, std::move(plan), &value.bytes});
+                    directCpuUniforms.push_back({value.set, value.binding, resource->type, std::move(plan), bytes});
                 } else {
                     const auto *block = DeclaredOrActiveBlock(reflection, value.set, value.binding, false);
                     UniformUploadPlan checked;
@@ -653,10 +667,10 @@ namespace sky::aurora {
         for (const auto &u : directCpuUniforms) {
             std::span<const std::byte> payload;
             if (u.plan->wholeCopy) {
-                payload = *u.bytes;
+                payload = u.bytes;
             } else {
                 std::string encodeError;
-                if (!EncodeShaderUniform(*u.plan, *u.bytes, encoded, encodeError))
+                if (!EncodeShaderUniform(*u.plan, u.bytes, encoded, encodeError))
                     return Invalid(encodeError.c_str());
                 payload = encoded;
             }

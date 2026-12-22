@@ -10,16 +10,81 @@
 namespace sky::aurora {
 
     namespace {
-        bool ValidMatrix(const Matrix4 &matrix)
+        float AffineDeterminant3x3(const Matrix4 &m) noexcept
+        {
+            const float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+            const float c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+            const float c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+            return m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+        }
+
+        bool AllFinite(const Matrix4 &matrix) noexcept
         {
             for (const float value : matrix.v) {
                 if (!std::isfinite(value)) {
                     return false;
                 }
             }
-            const float determinant = matrix.Determinant();
-            return std::isfinite(determinant) && determinant != 0.f && matrix[0][3] == 0.f && matrix[1][3] == 0.f && matrix[2][3] == 0.f &&
-                   matrix[3][3] == 1.f;
+            return true;
+        }
+
+        bool ValidMatrix(const Matrix4 &matrix) noexcept
+        {
+            if (matrix[0][3] != 0.f || matrix[1][3] != 0.f || matrix[2][3] != 0.f || matrix[3][3] != 1.f) {
+                return false;
+            }
+            if (!AllFinite(matrix)) {
+                return false;
+            }
+            const float determinant = AffineDeterminant3x3(matrix);
+            return std::isfinite(determinant) && determinant != 0.f;
+        }
+
+        // Exact 4x4 inverse-transpose for affine matrices (bottom row [0, 0, 0, 1]); validates invertibility and finiteness.
+        bool TryAffineInverseTranspose(const Matrix4 &m, Matrix4 &out) noexcept
+        {
+            if (m[0][3] != 0.f || m[1][3] != 0.f || m[2][3] != 0.f || m[3][3] != 1.f || !AllFinite(m)) {
+                return false;
+            }
+            const float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+            const float c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+            const float c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+            const float det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+            if (!std::isfinite(det) || det == 0.f) {
+                return false;
+            }
+            const float invDet = 1.f / det;
+            if (!std::isfinite(invDet) || invDet == 0.f) {
+                return false;
+            }
+            out[0][0] = c00 * invDet;
+            out[0][1] = c01 * invDet;
+            out[0][2] = c02 * invDet;
+            out[1][0] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * invDet;
+            out[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * invDet;
+            out[1][2] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * invDet;
+            out[2][0] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * invDet;
+            out[2][1] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * invDet;
+            out[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * invDet;
+            out[3][0] = 0.f;
+            out[3][1] = 0.f;
+            out[3][2] = 0.f;
+            out[3][3] = 1.f;
+            out[0][3] = -(m[3][0] * out[0][0] + m[3][1] * out[0][1] + m[3][2] * out[0][2]);
+            out[1][3] = -(m[3][0] * out[1][0] + m[3][1] * out[1][1] + m[3][2] * out[1][2]);
+            out[2][3] = -(m[3][0] * out[2][0] + m[3][1] * out[2][1] + m[3][2] * out[2][2]);
+            return AllFinite(out);
+        }
+
+        bool ValidNormalMatrix(const Matrix4 &matrix) noexcept
+        {
+            if (!AllFinite(matrix)) {
+                return false;
+            }
+            const float determinant = (matrix[3][0] == 0.f && matrix[3][1] == 0.f && matrix[3][2] == 0.f && matrix[3][3] == 1.f)
+                                          ? AffineDeterminant3x3(matrix)
+                                          : matrix.Determinant();
+            return std::isfinite(determinant) && determinant != 0.f;
         }
 
         bool ValidName(const std::string &name)
@@ -111,6 +176,7 @@ namespace sky::aurora {
         resolved->targetBoneCount = static_cast<uint32_t>(target.paths.size());
         resolved->slotToBone.reserve(data.binds.size());
         resolved->inverseBindMatrices.reserve(data.binds.size());
+        resolved->inverseBindNormalMatrices.reserve(data.binds.size());
         for (const auto &bind : data.binds) {
             uint32_t index = bind.targetIndex;
             if (data.mode == SkinBindingMode::Named) {
@@ -135,6 +201,11 @@ namespace sky::aurora {
             }
             resolved->slotToBone.push_back(static_cast<uint16_t>(index));
             resolved->inverseBindMatrices.push_back(bind.inverseBind);
+            Matrix4 invBindNormal;
+            if (!TryAffineInverseTranspose(bind.inverseBind, invBindNormal)) {
+                invBindNormal = bind.inverseBind.InverseTranspose();
+            }
+            resolved->inverseBindNormalMatrices.push_back(invBindNormal);
         }
         out = std::move(resolved);
         return {};
@@ -228,6 +299,84 @@ namespace sky::aurora {
             return {SkinError::InvalidData, "Skin has no occupied bounds"};
         }
         out = candidate;
+        return {};
+    }
+
+    SkinStatus BuildSkinningPaletteWithNormalsAndBounds(const ResolvedSkinBinding      &binding,
+                                                        std::span<const SkinSlotBounds> slots,
+                                                        std::span<const Matrix4>        models,
+                                                        std::span<const Matrix4>        modelNormals,
+                                                        std::vector<Matrix4>           &outMatrices,
+                                                        AABB                           &outBounds)
+    {
+        const size_t slotCount = binding.slotToBone.size();
+        if (models.size() != binding.targetBoneCount || slotCount == 0 || slotCount > 256 || slotCount != binding.inverseBindMatrices.size()) {
+            return {SkinError::InvalidData, "palette pose and binding sizes differ"};
+        }
+        if (slots.size() != slotCount) {
+            return {SkinError::InvalidData, "Skin bounds and palette sizes differ"};
+        }
+        const bool hasModelNormals = !modelNormals.empty();
+        if (hasModelNormals && modelNormals.size() != binding.targetBoneCount) {
+            return {SkinError::InvalidData, "Model normal transforms have invalid bone count"};
+        }
+
+        const bool hasCachedInvBindNormals = binding.inverseBindNormalMatrices.size() == slotCount;
+        std::vector<Matrix4> candidate;
+        candidate.reserve(slotCount * 2);
+        AABB boundsCandidate;
+        bool initialized = false;
+
+        for (size_t i = 0; i < slotCount; ++i) {
+            const uint16_t bone = binding.slotToBone[i];
+            if (bone >= models.size() || !ValidMatrix(models[bone])) {
+                return {SkinError::InvalidData, "palette contains a missing, nonfinite or singular joint"};
+            }
+            const Matrix4 palette = models[bone] * binding.inverseBindMatrices[i];
+            Matrix4       normal;
+            if (!hasModelNormals) {
+                if (!TryAffineInverseTranspose(palette, normal)) {
+                    return {SkinError::InvalidData, "palette transform is nonfinite or singular"};
+                }
+            } else {
+                if (!ValidMatrix(palette)) {
+                    return {SkinError::InvalidData, "palette transform is nonfinite or singular"};
+                }
+                Matrix4 invBindNormal;
+                if (hasCachedInvBindNormals) {
+                    invBindNormal = binding.inverseBindNormalMatrices[i];
+                } else if (!TryAffineInverseTranspose(binding.inverseBindMatrices[i], invBindNormal)) {
+                    invBindNormal = binding.inverseBindMatrices[i].InverseTranspose();
+                }
+                normal = modelNormals[bone] * invBindNormal;
+                if (!ValidNormalMatrix(normal)) {
+                    return {SkinError::InvalidData, "Skin normal transform is singular or overflowed"};
+                }
+            }
+
+            if (slots[i].occupied) {
+                const auto box = AABB::Transform(slots[i].bounds, palette);
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    if (!std::isfinite(box.min[axis]) || !std::isfinite(box.max[axis]) || box.min[axis] > box.max[axis] ||
+                        !std::isfinite(slots[i].bounds.min[axis]) || !std::isfinite(slots[i].bounds.max[axis]) ||
+                        slots[i].bounds.min[axis] > slots[i].bounds.max[axis]) {
+                        return {SkinError::InvalidData, "Skin slot bounds are invalid or overflowed"};
+                    }
+                    boundsCandidate.min[axis] = initialized ? std::min(boundsCandidate.min[axis], box.min[axis]) : box.min[axis];
+                    boundsCandidate.max[axis] = initialized ? std::max(boundsCandidate.max[axis], box.max[axis]) : box.max[axis];
+                }
+                initialized = true;
+            }
+
+            candidate.push_back(palette);
+            candidate.push_back(normal);
+        }
+
+        if (!initialized) {
+            return {SkinError::InvalidData, "Skin has no occupied bounds"};
+        }
+        outMatrices = std::move(candidate);
+        outBounds   = boundsCandidate;
         return {};
     }
 } // namespace sky::aurora

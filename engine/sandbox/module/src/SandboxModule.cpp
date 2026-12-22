@@ -831,19 +831,24 @@ namespace sky::editor {
         const uint64_t bridgeEval = renderer.LastSceneBridgeEvaluatedActors();
         const uint32_t draws      = hasLastProfilerSample ? lastProfilerSample.drawCalls : 0u;
         const double   cpuMs      = hasLastProfilerSample ? lastProfilerSample.totalCpuMs : 0.0;
+        const double   applyMs    = hasLastProfilerSample ? lastProfilerSample.applyMs : 0.0;
         const double   prepareMs  = hasLastProfilerSample ? lastProfilerSample.prepareMs : 0.0;
+        const double   buildMs    = hasLastProfilerSample ? lastProfilerSample.buildGraphMs : 0.0;
+        const double   compileMs  = hasLastProfilerSample ? lastProfilerSample.compileMs : 0.0;
         const double   encodeMs   = hasLastProfilerSample ? lastProfilerSample.encodeWaitMs : 0.0;
+        const double   submitMs   = hasLastProfilerSample ? lastProfilerSample.submitMs : 0.0;
+        const uint32_t descSets   = hasLastProfilerSample ? lastProfilerSample.descriptorSetsUsed : 0u;
         const double   gpuMs      = (hasLastProfilerSample && lastProfilerSample.gpuProfileAvailable) ? lastProfilerSample.gpuTotalMs : -1.0;
         const double   intervalMs = hasLastProfilerSample ? lastProfilerSample.frameIntervalMs : 0.0;
 
         LOG_I(TAG,
               "EDITOR_TOUR_FRAME wp=%s wp_idx=%zu frame=%u pos=(%.1f,%.1f,%.1f) activeCells=%zu readyCells=%zu prepCells=%zu failCells=%zu "
               "matCells=%zu totalCells=%zu worldActors=%zu bridgeEval=%llu draws=%u cpuMs=%.3f prepareMs=%.3f encodeMs=%.3f gpuMs=%.3f "
-              "streamMs=%.3f renderTickMs=%.3f intervalMs=%.3f%s%s",
+              "streamMs=%.3f renderTickMs=%.3f intervalMs=%.3f applyMs=%.3f buildMs=%.3f compileMs=%.3f submitMs=%.3f descSets=%u%s%s",
               curr.name.c_str(), cameraTour.waypointIdx, cameraTour.phaseFrame, pos.x, pos.y, pos.z, streamStats.activeCells,
               streamStats.readyCells, streamStats.preparingCells, streamStats.failedCells, streamStats.materializedCells, streamStats.totalCells,
               displayWorld->GetActors().size(), static_cast<unsigned long long>(bridgeEval), draws, cpuMs, prepareMs, encodeMs, gpuMs,
-              cameraTour.lastStreamingMs, cameraTour.lastRendererTickMs, intervalMs,
+              cameraTour.lastStreamingMs, cameraTour.lastRendererTickMs, intervalMs, applyMs, buildMs, compileMs, submitMs, descSets,
               streamStats.firstError.empty() ? "" : " err=", streamStats.firstError.c_str());
         if (cameraTour.phaseFrame % 15u == 0u) {
             std::fflush(stdout);
@@ -1497,6 +1502,7 @@ namespace sky::editor {
                 renderer.SetSelection(viewportController->SelectedActors(), {theme.colors.selectionOutline, theme.colors.selectionOccluded,
                                                                              theme.metrics.selectionWidth, theme.metrics.selectionMarkerRadius});
                 renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                renderer.SetViewportPickingEnabled(viewportController->IsEditing());
                 renderer.SetFallbackCamera(viewportController->camera);
                 if (!viewportController->Error().empty() && viewportController->Error() != viewportError) {
                     viewportError = viewportController->Error();
@@ -1570,6 +1576,7 @@ namespace sky::editor {
                 UpdateCameraTour(displayWorld);
                 if (viewportController) {
                     renderer.SetEditorCamera(viewportController->IsEditing() ? std::optional{viewportController->camera} : std::nullopt);
+                    renderer.SetViewportPickingEnabled(viewportController->IsEditing());
                     renderer.SetFallbackCamera(viewportController->camera);
                 }
             }
