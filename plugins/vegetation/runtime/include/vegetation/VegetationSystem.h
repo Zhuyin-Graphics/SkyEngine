@@ -21,9 +21,11 @@
 namespace sky::vegetation {
 
     struct VegetationCell {
-        int32_t                         cellX = 0;
-        int32_t                         cellY = 0;
+        int32_t                         cellX        = 0;
+        int32_t                         cellY        = 0;
         std::vector<VegetationInstance> instances;
+        AABB                            bounds;
+        float                           densityScale = 1.f;
     };
 
     // Off-thread cell population (deterministic placement).
@@ -96,6 +98,18 @@ namespace sky::vegetation {
         }
         void SetLoadBudget(uint32_t budget) override { loadBudget = budget; }
 
+        void SetWindConfig(const VegetationWindConfig &inWind);
+        const VegetationWindConfig &GetWindConfig() const { return windConfig; }
+
+        void SetRenderConfig(const VegetationRenderConfig &inConfig);
+        const VegetationRenderConfig &GetRenderConfig() const { return renderConfig; }
+
+        void SetInteractors(std::vector<VegetationInteractor> inInteractors);
+        const std::vector<VegetationInteractor> &GetInteractors() const { return interactors; }
+
+        // Synchronizes current world/config/interactor state with the active render adaptor (if registered).
+        void SyncRenderState();
+
         // Returns false (and leaves out invalid) when no surface provider is registered.
         bool SampleSurface(const Vector3 &worldPos, VegetationSurfaceSample &out) const override;
 
@@ -111,18 +125,26 @@ namespace sky::vegetation {
         void NotifyRegionChanged(const AABB &region) override;
 
     private:
-        void OnAttachToWorld(World &world) override {}
+        void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
 
+        void  EnsureRenderAdaptor();
         void  CancelPending();
         void  RebuildInstancesByCell();
         float DensityScaleAt(float distanceSq) const;
 
-        IVegetationSurfaceProvider *surfaceProvider = nullptr;
+        World                                    *attachedWorld   = nullptr;
+        IVegetationSurfaceProvider               *surfaceProvider = nullptr;
         std::unique_ptr<IVegetationRenderAdaptor> renderAdaptor;
-        VegetationPalette           palette;
-        VegetationPlacementConfig   config;
-        bool                        hasPalette = false;
+        VegetationPalette                         palette;
+        VegetationPlacementConfig                 config;
+        bool                                      hasPalette = false;
+
+        VegetationWindConfig              windConfig;
+        VegetationRenderConfig            renderConfig;
+        std::vector<VegetationInteractor> interactors;
+        bool                              renderConfigDirty = true;
+        bool                              interactorsDirty  = true;
 
         std::vector<VegetationInstance> instances;
         std::unordered_map<uint64_t, std::vector<VegetationInstance>> instancesByCell;

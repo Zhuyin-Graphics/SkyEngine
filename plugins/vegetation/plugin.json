@@ -1,8 +1,51 @@
 {
+    "resources": {
+        "owner": "vegetation",
+        "roots": [
+            {
+                "kind": "shader",
+                "path": "assets/shaders",
+                "dependencies": ["aurora"],
+                "exports": [
+                    {
+                        "source": "adaptor/decl/VegetationPass.h",
+                        "include": "vegetation/VegetationPass.h"
+                    },
+                    {
+                        "source": "adaptor/decl/VegetationCullPass.h",
+                        "include": "vegetation/VegetationCullPass.h"
+                    }
+                ],
+                "programs": [
+                    {
+                        "path": "vegetation/VegetationFoliage.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSMain"},
+                            {"stage": "fragment", "name": "FSDepth"}
+                        ],
+                        "variants": [{}]
+                    },
+                    {
+                        "path": "vegetation/VegetationCull.slang",
+                        "entries": [
+                            {"stage": "compute", "name": "CSResetVegetationArgs"},
+                            {"stage": "compute", "name": "CSPopulateAndCullVegetation"}
+                        ],
+                        "variants": [{}]
+                    }
+                ]
+            }
+        ]
+    },
     "targets": [
         {
             "name": "VegetationRender",
-            "dependencies": ["Launcher"]
+            "dependencies": ["Launcher", "SandboxEditor"]
+        },
+        {
+            "name": "Vegetation.AuroraRender",
+            "dependencies": ["Launcher", "SandboxEditor"]
         }
     ]
 }

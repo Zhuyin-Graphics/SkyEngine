@@ -1,0 +1,53 @@
+// Generated from vegetation/VegetationCullPass.h; do not edit.
+// Inputs: 84ae74f36819796e356e72e3bd0242a4a9fff0d1aa886ceab267efd92c3d2a54; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct VegetationCullParams
+{
+    [AuroraField("frustumPlanes")] float4 frustumPlanes[6];
+    [AuroraField("cameraPosHeight")] float4 cameraPosHeight;
+    [AuroraField("cullCounts")] float4 cullCounts;
+    [AuroraField("tierParams")] float4 tierParams;
+};
+[AuroraResource(0, 0, "vegetation/VegetationCullPass.h")]
+[[vk::binding(0, 0)]] ConstantBuffer<VegetationCullParams> gCull
+#if !AURORA_TARGET_MSL
+    : register(b0, space0)
+#endif
+;
+
+[AuroraResource(0, 1, "vegetation/VegetationCullPass.h")]
+[[vk::binding(1, 0)]] StructuredBuffer<float4> gCandidateInstances
+#if !AURORA_TARGET_MSL
+    : register(t1, space0)
+#endif
+;
+
+[AuroraResource(0, 2, "vegetation/VegetationCullPass.h")]
+[[vk::binding(2, 0)]] RWStructuredBuffer<float4> gVisibleNearInstances
+#if !AURORA_TARGET_MSL
+    : register(u2, space0)
+#endif
+;
+
+[AuroraResource(0, 3, "vegetation/VegetationCullPass.h")]
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> gVisibleFarInstances
+#if !AURORA_TARGET_MSL
+    : register(u3, space0)
+#endif
+;
+
+[AuroraResource(0, 4, "vegetation/VegetationCullPass.h")]
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> gIndirectArgs
+#if !AURORA_TARGET_MSL
+    : register(u4, space0)
+#endif
+;

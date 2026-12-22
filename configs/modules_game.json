@@ -76,6 +76,14 @@
       "buildOption": "SKY_BUILD_VEGETATION"
     },
     {
+      "name": "Vegetation.AuroraRender",
+      "dependencies": [
+        "VegetationRender",
+        "Aurora.Render"
+      ],
+      "buildOption": "SKY_BUILD_VEGETATION"
+    },
+    {
       "name": "Animation.World",
       "buildOption": "SKY_BUILD_ANIMATION",
       "dependencies": [
