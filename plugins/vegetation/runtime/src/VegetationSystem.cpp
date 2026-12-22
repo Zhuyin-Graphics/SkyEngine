@@ -29,8 +29,19 @@ namespace sky::vegetation {
 
     bool VegetationCellTask::DoWork()
     {
+        cell.densityScale = densityScale;
+        if (provider != nullptr) {
+            cell.bounds = provider->GetCellBounds(cell.cellX, cell.cellY);
+        }
         if (hasInstances) {
             cell.instances = instances;
+            if (!cell.instances.empty()) {
+                AABB b(cell.instances[0].position, cell.instances[0].position);
+                for (const auto &inst : cell.instances) {
+                    b.Merge(AABB(inst.position, inst.position));
+                }
+                cell.bounds = b;
+            }
             finished.store(true);
             return true;
         }
@@ -39,6 +50,16 @@ namespace sky::vegetation {
             return false;
         }
         GenerateCellInstances(*provider, *config, *palette, cell.cellX, cell.cellY, densityScale, cell.instances);
+        if (!cell.instances.empty()) {
+            float minY = cell.instances[0].position.y;
+            float maxY = minY;
+            for (const auto &inst : cell.instances) {
+                minY = std::min(minY, inst.position.y);
+                maxY = std::max(maxY, inst.position.y);
+            }
+            cell.bounds.min.y = minY;
+            cell.bounds.max.y = maxY;
+        }
         finished.store(true);
         return true;
     }
@@ -54,6 +75,67 @@ namespace sky::vegetation {
             surfaceProvider->RemoveSurfaceListener(this);
         }
         CancelPending();
+        if (renderAdaptor) {
+            renderAdaptor->OnWorldDetached();
+        }
+    }
+
+    void VegetationSystem::SetWindConfig(const VegetationWindConfig &inWind)
+    {
+        windConfig        = inWind;
+        renderConfigDirty = true;
+    }
+
+    void VegetationSystem::SetRenderConfig(const VegetationRenderConfig &inConfig)
+    {
+        renderConfig      = inConfig;
+        renderConfigDirty = true;
+    }
+
+    void VegetationSystem::SetInteractors(std::vector<VegetationInteractor> inInteractors)
+    {
+        if (inInteractors.size() > kMaxVegetationInteractors) {
+            inInteractors.resize(kMaxVegetationInteractors);
+        }
+        interactors      = std::move(inInteractors);
+        interactorsDirty = true;
+    }
+
+    void VegetationSystem::EnsureRenderAdaptor()
+    {
+        if (renderAdaptor) {
+            return;
+        }
+        renderAdaptor.reset(VegetationRenderFactory::Get()->CreateAdaptor());
+        if (!renderAdaptor) {
+            return;
+        }
+        if (attachedWorld != nullptr) {
+            renderAdaptor->OnWorldAttached(attachedWorld->GetRuntimeId());
+        }
+        renderAdaptor->OnRenderConfigChanged(windConfig, renderConfig);
+        renderAdaptor->OnInteractorsUpdated(interactors);
+        renderConfigDirty = false;
+        interactorsDirty  = false;
+        for (const auto &[key, cell] : loadedCells) {
+            renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances, cell.bounds, cell.densityScale});
+        }
+    }
+
+    void VegetationSystem::SyncRenderState()
+    {
+        EnsureRenderAdaptor();
+        if (!renderAdaptor) {
+            return;
+        }
+        if (renderConfigDirty) {
+            renderAdaptor->OnRenderConfigChanged(windConfig, renderConfig);
+            renderConfigDirty = false;
+        }
+        if (interactorsDirty) {
+            renderAdaptor->OnInteractorsUpdated(interactors);
+            interactorsDirty = false;
+        }
     }
 
     void VegetationSystem::SetSurfaceProvider(IVegetationSurfaceProvider *provider)
@@ -109,10 +191,28 @@ namespace sky::vegetation {
         pendingCells.clear();
     }
 
+    void VegetationSystem::OnAttachToWorld(World &world)
+    {
+        attachedWorld = &world;
+        EnsureRenderAdaptor();
+        if (renderAdaptor) {
+            renderAdaptor->OnWorldAttached(world.GetRuntimeId());
+            renderAdaptor->OnRenderConfigChanged(windConfig, renderConfig);
+            renderAdaptor->OnInteractorsUpdated(interactors);
+            renderConfigDirty = false;
+            interactorsDirty  = false;
+        }
+    }
+
     void VegetationSystem::OnDetachFromWorld(World &world)
     {
+        (void)world;
         CancelPending();
         loadedCells.clear();
+        if (renderAdaptor) {
+            renderAdaptor->OnWorldDetached();
+        }
+        attachedWorld = nullptr;
     }
 
     bool VegetationSystem::SampleSurface(const Vector3 &worldPos, VegetationSurfaceSample &out) const
@@ -170,6 +270,7 @@ namespace sky::vegetation {
 
     void VegetationSystem::Update()
     {
+        SyncRenderState();
         if (!streamingEnabled || surfaceProvider == nullptr || !hasPalette) {
             return;
         }
@@ -251,7 +352,7 @@ namespace sky::vegetation {
             const VegetationCell cell = iter->second->GetCell();
             loadedCells.emplace(iter->first, cell);
             if (renderAdaptor) {
-                renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances});
+                renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances, cell.bounds, cell.densityScale});
             }
             iter = pendingCells.erase(iter);
             ++applied;

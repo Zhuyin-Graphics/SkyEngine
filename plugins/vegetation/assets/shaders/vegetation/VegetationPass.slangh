@@ -1,0 +1,42 @@
+// Generated from vegetation/VegetationPass.h; do not edit.
+// Inputs: 8eef5c7f703eacfd85fa11741ae3cf1a4b2d2e4a01ec4bd874849b1c422055dd; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+struct VegetationPassParams
+{
+    [AuroraField("viewProjection")] column_major float4x4 viewProjection;
+    [AuroraField("cameraPosition")] float4 cameraPosition;
+    [AuroraField("windDirStrength")] float4 windDirStrength;
+    [AuroraField("windParams")] float4 windParams;
+    [AuroraField("tierParams")] float4 tierParams;
+    [AuroraField("sunDirection")] float4 sunDirection;
+    [AuroraField("sunColor")] float4 sunColor;
+    [AuroraField("medium")] float4 medium;
+    [AuroraField("mediumColor")] float4 mediumColor;
+    [AuroraField("speciesBaseColor")] float4 speciesBaseColor[4];
+    [AuroraField("speciesTipColor")] float4 speciesTipColor[4];
+    [AuroraField("speciesDims")] float4 speciesDims[4];
+    [AuroraField("interactors")] float4 interactors[16];
+    [AuroraField("interactorStrengths")] float4 interactorStrengths[4];
+};
+[AuroraResource(1, 0, "vegetation/VegetationPass.h")]
+[[vk::binding(0, 1)]] ConstantBuffer<VegetationPassParams> gVegetation
+#if !AURORA_TARGET_MSL
+    : register(b0, space1)
+#endif
+;
+
+[AuroraResource(1, 1, "vegetation/VegetationPass.h")]
+[[vk::binding(1, 1)]] StructuredBuffer<float4> gVisibleInstances
+#if !AURORA_TARGET_MSL
+    : register(t1, space1)
+#endif
+;

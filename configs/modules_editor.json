@@ -334,6 +334,19 @@
       ]
     },
     {
+      "name": "VegetationRender",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": []
+    },
+    {
+      "name": "Vegetation.AuroraRender",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": [
+        "VegetationRender",
+        "Aurora.Render"
+      ]
+    },
+    {
       "name": "Network.World",
       "buildOption": "SKY_BUILD_NETWORK",
       "dependencies": [],
