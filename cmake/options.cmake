@@ -51,7 +51,7 @@ option(SKY_MATH_SIMD   "enable simd math"     OFF)
 # physics). Off by default; enable for deterministic/replay builds.
 option(SKY_DETERMINISTIC_FP "deterministic floating point (no FMA contraction)" OFF)
 option(SKY_USE_CUSTOM_MEMORY "enable custom SkyMemory multithreaded allocator runtime" ON)
-option(SKY_OVERRIDE_GLOBAL_NEW "override global operator new/delete per executable/shared module via SkyMemory" OFF)
+option(SKY_OVERRIDE_GLOBAL_NEW "override global operator new/delete per executable/shared module via SkyMemory" ON)
 if (SKY_USE_CUSTOM_MEMORY)
     add_compile_definitions(SKY_USE_CUSTOM_MEMORY=1)
     if (SKY_OVERRIDE_GLOBAL_NEW)
