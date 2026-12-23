@@ -5,6 +5,9 @@
 #pragma once
 
 #include <cstdint>
+#include <new>
+#include <utility>
+#include <vector>
 
 namespace sky {
 

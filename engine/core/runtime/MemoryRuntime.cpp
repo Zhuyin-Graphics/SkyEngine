@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #if defined(SKY_PLATFORM_WINDOWS)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -34,24 +35,42 @@ namespace sky::detail {
 
     namespace {
         constexpr uint32_t kMaxNameLen        = 64;
-        constexpr uint32_t kMaxDetachHooks    = 32;
+        constexpr uint32_t kMaxDetachHooks    = 128;
         constexpr uint32_t kMaxReclaimHooks   = 64;
+        constexpr uint32_t kHookFree          = 0u;
+        constexpr uint32_t kHookActive        = 1u;
+        constexpr uint32_t kHookDraining      = 2u;
 
         struct NameSlot {
             char name[kMaxNameLen]{};
         };
 
         struct DetachHook {
-            std::atomic<uint32_t> active{0};
+            std::atomic<uint32_t> state{kHookFree};
+            std::atomic<uint32_t> inFlight{0};
             SkyMemThreadDetachFn  fn       = nullptr;
             void                 *userData = nullptr;
         };
 
         struct ReclaimHook {
-            std::atomic<uint32_t> active{0};
+            std::atomic<uint32_t> state{kHookFree};
+            std::atomic<uint32_t> inFlight{0};
             SkyMemReclaimFn       fn       = nullptr;
             void                 *userData = nullptr;
         };
+
+        void WaitHookInFlight(const std::atomic<uint32_t> &inFlight) noexcept
+        {
+            uint32_t spin = 0u;
+            while (inFlight.load(std::memory_order_acquire) != 0u) {
+                if (spin < 32u) {
+                    sky::CpuPause();
+                    ++spin;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        }
 
         // Zero-initialized process-wide state ready before any C++ static constructor runs.
         struct RuntimeState {
@@ -203,12 +222,22 @@ namespace sky::detail {
             }
             // Run registered L2 detach hooks before tearing down thread userData and L1 slab cache.
             for (uint32_t i = 0; i < kMaxDetachHooks; ++i) {
-                if (gRuntime.detachHooks[i].active.load(std::memory_order_acquire) != 0u) {
-                    const auto fn = gRuntime.detachHooks[i].fn;
-                    const auto ud = gRuntime.detachHooks[i].userData;
-                    if (fn != nullptr) {
-                        fn(ud);
-                    }
+                auto &hook = gRuntime.detachHooks[i];
+                if (hook.state.load(std::memory_order_acquire) != kHookActive) {
+                    continue;
+                }
+                SkyMemThreadDetachFn fn = nullptr;
+                void                *ud = nullptr;
+                gRuntime.hookLock.lock();
+                if (hook.state.load(std::memory_order_relaxed) == kHookActive && hook.fn != nullptr) {
+                    fn = hook.fn;
+                    ud = hook.userData;
+                    hook.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                gRuntime.hookLock.unlock();
+                if (fn != nullptr) {
+                    fn(ud);
+                    hook.inFlight.fetch_sub(1u, std::memory_order_release);
                 }
             }
 
@@ -313,7 +342,11 @@ namespace sky::detail {
                 return nullptr;
             }
             std::memset(tls, 0, sizeof(ThreadHeapState));
-            tls->slotId    = gRuntime.nextThreadSlot.fetch_add(1u, std::memory_order_relaxed);
+            uint32_t slotId = 0u;
+            do {
+                slotId = gRuntime.nextThreadSlot.fetch_add(1u, std::memory_order_relaxed);
+            } while (slotId == 0u);
+            tls->slotId    = slotId;
             tls->statShard = AcquireStatShard();
             return tls;
         }
@@ -351,12 +384,22 @@ namespace sky::detail {
         void NotifyReclaimListeners(SkyMemPressureLevel level) noexcept
         {
             for (uint32_t i = 0; i < kMaxReclaimHooks; ++i) {
-                if (gRuntime.reclaimHooks[i].active.load(std::memory_order_acquire) != 0u) {
-                    const auto fn = gRuntime.reclaimHooks[i].fn;
-                    const auto ud = gRuntime.reclaimHooks[i].userData;
-                    if (fn != nullptr) {
-                        fn(level, ud);
-                    }
+                auto &hook = gRuntime.reclaimHooks[i];
+                if (hook.state.load(std::memory_order_acquire) != kHookActive) {
+                    continue;
+                }
+                SkyMemReclaimFn fn = nullptr;
+                void           *ud = nullptr;
+                gRuntime.hookLock.lock();
+                if (hook.state.load(std::memory_order_relaxed) == kHookActive && hook.fn != nullptr) {
+                    fn = hook.fn;
+                    ud = hook.userData;
+                    hook.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                gRuntime.hookLock.unlock();
+                if (fn != nullptr) {
+                    fn(level, ud);
+                    hook.inFlight.fetch_sub(1u, std::memory_order_release);
                 }
             }
         }
@@ -615,10 +658,11 @@ uint32_t SkyMem_RegisterThreadDetachHook(SkyMemThreadDetachFn fn, void *userData
     auto &rt = sky::detail::gRuntime;
     rt.hookLock.lock();
     for (uint32_t i = 0; i < sky::detail::kMaxDetachHooks; ++i) {
-        if (rt.detachHooks[i].active.load(std::memory_order_relaxed) == 0u) {
-            rt.detachHooks[i].fn       = fn;
-            rt.detachHooks[i].userData = userData;
-            rt.detachHooks[i].active.store(1u, std::memory_order_release);
+        auto &hook = rt.detachHooks[i];
+        if (hook.state.load(std::memory_order_relaxed) == sky::detail::kHookFree) {
+            hook.fn       = fn;
+            hook.userData = userData;
+            hook.state.store(sky::detail::kHookActive, std::memory_order_release);
             rt.hookLock.unlock();
             return i + 1u;
         }
@@ -635,9 +679,19 @@ void SkyMem_UnregisterThreadDetachHook(uint32_t hookId)
     auto &rt = sky::detail::gRuntime;
     rt.hookLock.lock();
     auto &hook = rt.detachHooks[hookId - 1u];
-    hook.active.store(0u, std::memory_order_release);
+    if (hook.state.load(std::memory_order_relaxed) != sky::detail::kHookActive) {
+        rt.hookLock.unlock();
+        return;
+    }
+    hook.state.store(sky::detail::kHookDraining, std::memory_order_release);
     hook.fn       = nullptr;
     hook.userData = nullptr;
+    rt.hookLock.unlock();
+
+    sky::detail::WaitHookInFlight(hook.inFlight);
+
+    rt.hookLock.lock();
+    hook.state.store(sky::detail::kHookFree, std::memory_order_release);
     rt.hookLock.unlock();
 }
 
@@ -792,10 +846,11 @@ uint32_t SkyMem_RegisterReclaimListener(SkyMemReclaimFn fn, void *userData)
     auto &rt = sky::detail::gRuntime;
     rt.hookLock.lock();
     for (uint32_t i = 0; i < sky::detail::kMaxReclaimHooks; ++i) {
-        if (rt.reclaimHooks[i].active.load(std::memory_order_relaxed) == 0u) {
-            rt.reclaimHooks[i].fn       = fn;
-            rt.reclaimHooks[i].userData = userData;
-            rt.reclaimHooks[i].active.store(1u, std::memory_order_release);
+        auto &hook = rt.reclaimHooks[i];
+        if (hook.state.load(std::memory_order_relaxed) == sky::detail::kHookFree) {
+            hook.fn       = fn;
+            hook.userData = userData;
+            hook.state.store(sky::detail::kHookActive, std::memory_order_release);
             rt.hookLock.unlock();
             return i + 1u;
         }
@@ -812,9 +867,19 @@ void SkyMem_UnregisterReclaimListener(uint32_t listenerId)
     auto &rt = sky::detail::gRuntime;
     rt.hookLock.lock();
     auto &hook = rt.reclaimHooks[listenerId - 1u];
-    hook.active.store(0u, std::memory_order_release);
+    if (hook.state.load(std::memory_order_relaxed) != sky::detail::kHookActive) {
+        rt.hookLock.unlock();
+        return;
+    }
+    hook.state.store(sky::detail::kHookDraining, std::memory_order_release);
     hook.fn       = nullptr;
     hook.userData = nullptr;
+    rt.hookLock.unlock();
+
+    sky::detail::WaitHookInFlight(hook.inFlight);
+
+    rt.hookLock.lock();
+    hook.state.store(sky::detail::kHookFree, std::memory_order_release);
     rt.hookLock.unlock();
 }
 
