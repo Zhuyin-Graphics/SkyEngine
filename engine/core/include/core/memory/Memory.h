@@ -209,6 +209,27 @@ namespace sky {
 #endif
         }
 
+        static void *AllocChunk(size_t chunkBytes, MemoryTag tag = MemoryTag::Default) noexcept
+        {
+#if SKY_USE_CUSTOM_MEMORY
+            return SkyMem_AllocChunk(chunkBytes, 0, static_cast<uint8_t>(tag));
+#else
+            static_cast<void>(tag);
+            return detail::SystemAlignedAlloc(chunkBytes, chunkBytes);
+#endif
+        }
+
+        static void FreeChunk(void *chunk, size_t chunkBytes, MemoryTag tag = MemoryTag::Default) noexcept
+        {
+#if SKY_USE_CUSTOM_MEMORY
+            SkyMem_FreeChunk(chunk, chunkBytes, 0, static_cast<uint8_t>(tag));
+#else
+            static_cast<void>(chunkBytes);
+            static_cast<void>(tag);
+            detail::SystemAlignedFree(chunk);
+#endif
+        }
+
         template <typename T, typename... Args>
         static T *New(MemoryTag tag, Args &&...args) noexcept
         {

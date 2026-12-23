@@ -327,4 +327,338 @@ namespace sky {
         block.nextFree = nullptr;
         --freeListCount;
     }
+
+    // ---- Parameterized TLSFAllocator / TLSFSubAllocator ----
+
+    TLSFAllocator::TLSFAllocator(const Descriptor &desc) noexcept
+    {
+        Init(desc);
+    }
+
+    uint32_t TLSFAllocator::AllocNode() noexcept
+    {
+        if (!freeNodeStack.empty()) {
+            const uint32_t idx = freeNodeStack.back();
+            freeNodeStack.pop_back();
+            nodes[idx]       = Node{};
+            nodes[idx].inUse = true;
+            return idx;
+        }
+        const uint32_t idx = static_cast<uint32_t>(nodes.size());
+        Node           node;
+        node.inUse = true;
+        nodes.push_back(node);
+        return idx;
+    }
+
+    void TLSFAllocator::FreeNode(uint32_t idx) noexcept
+    {
+        if (idx >= nodes.size()) {
+            return;
+        }
+        nodes[idx].inUse  = false;
+        nodes[idx].isFree = false;
+        freeNodeStack.push_back(idx);
+    }
+
+    bool TLSFAllocator::Init(const Descriptor &desc) noexcept
+    {
+        if (desc.capacity == 0u || desc.minBlockSize < kSliCount || (desc.minBlockSize & (desc.minBlockSize - 1u)) != 0u) {
+            return false;
+        }
+        const uint32_t localFlOffset = BitScanReverse(static_cast<uint64_t>(desc.minBlockSize));
+        const uint32_t maxFl         = BitScanReverse(desc.capacity);
+        const uint32_t localFlCount  = (maxFl >= localFlOffset) ? (maxFl - localFlOffset + 2u) : 2u;
+        if (localFlCount > kMaxFliCount) {
+            return false;
+        }
+
+        capacity     = desc.capacity;
+        minBlockSize = desc.minBlockSize;
+        flOffset     = localFlOffset;
+        flCount      = localFlCount;
+        Reset();
+        return true;
+    }
+
+    void TLSFAllocator::Reset() noexcept
+    {
+        flBitmap        = 0u;
+        usedBytes       = 0u;
+        allocationCount = 0u;
+        for (uint32_t i = 0; i < kMaxFliCount; ++i) {
+            slBitmaps[i] = 0u;
+            for (uint32_t j = 0; j < kSliCount; ++j) {
+                freeLists[i][j] = kInvalidHandle;
+            }
+        }
+        nodes.clear();
+        freeNodeStack.clear();
+
+        if (capacity == 0u) {
+            return;
+        }
+        const uint32_t root = AllocNode();
+        nodes[root].offset  = 0u;
+        nodes[root].size    = capacity;
+        InsertFree(root);
+    }
+
+    void TLSFAllocator::MappingInsert(uint64_t size, uint32_t &fl, uint32_t &sl) const noexcept
+    {
+        if (size < minBlockSize) {
+            fl                  = 0u;
+            const uint64_t step = minBlockSize / kSliCount;
+            sl                  = static_cast<uint32_t>(size / step);
+            if (sl >= kSliCount) {
+                sl = kSliCount - 1u;
+            }
+            return;
+        }
+        const uint32_t msb = BitScanReverse(size);
+        fl                 = (msb - flOffset) + 1u;
+        sl                 = static_cast<uint32_t>((size >> (msb - kSliBits)) ^ kSliCount);
+        if (fl >= flCount) {
+            fl = flCount - 1u;
+            sl = kSliCount - 1u;
+        }
+    }
+
+    void TLSFAllocator::MappingSearch(uint64_t size, uint32_t &fl, uint32_t &sl) const noexcept
+    {
+        if (size >= minBlockSize) {
+            const uint32_t msb   = BitScanReverse(size);
+            const uint64_t round = (1ULL << (msb - kSliBits)) - 1u;
+            if (size <= UINT64_MAX - round) {
+                size += round;
+            }
+        }
+        MappingInsert(size, fl, sl);
+    }
+
+    void TLSFAllocator::InsertFree(uint32_t idx) noexcept
+    {
+        auto    &node = nodes[idx];
+        uint32_t fl   = 0u;
+        uint32_t sl   = 0u;
+        MappingInsert(node.size, fl, sl);
+
+        const uint32_t oldHead = freeLists[fl][sl];
+        node.prevFree          = kInvalidHandle;
+        node.nextFree          = oldHead;
+        node.isFree            = true;
+        if (oldHead != kInvalidHandle) {
+            nodes[oldHead].prevFree = idx;
+        }
+        freeLists[fl][sl] = idx;
+        slBitmaps[fl] |= (1u << sl);
+        flBitmap |= (1ULL << fl);
+    }
+
+    void TLSFAllocator::RemoveFree(uint32_t idx) noexcept
+    {
+        auto    &node = nodes[idx];
+        uint32_t fl   = 0u;
+        uint32_t sl   = 0u;
+        MappingInsert(node.size, fl, sl);
+
+        if (node.nextFree != kInvalidHandle) {
+            nodes[node.nextFree].prevFree = node.prevFree;
+        }
+        if (node.prevFree != kInvalidHandle) {
+            nodes[node.prevFree].nextFree = node.nextFree;
+        } else {
+            freeLists[fl][sl] = node.nextFree;
+            if (node.nextFree == kInvalidHandle) {
+                slBitmaps[fl] &= ~(1u << sl);
+                if (slBitmaps[fl] == 0u) {
+                    flBitmap &= ~(1ULL << fl);
+                }
+            }
+        }
+        node.prevFree = kInvalidHandle;
+        node.nextFree = kInvalidHandle;
+        node.isFree   = false;
+    }
+
+    uint32_t TLSFAllocator::FindSuitableBlock(uint64_t size, uint64_t alignment, uint64_t &outAlignOffset) const noexcept
+    {
+        if (alignment > 1u && size > UINT64_MAX - (alignment - 1u)) {
+            return kInvalidHandle;
+        }
+        const uint64_t searchSize = alignment > 1u ? (size + alignment - 1u) : size;
+        uint32_t       fl         = 0u;
+        uint32_t       sl         = 0u;
+        MappingSearch(searchSize, fl, sl);
+
+        // Search O(1) using first/second level bitmaps for guaranteed-fit bin, with fallback scan on exact bin.
+        uint32_t slMap = slBitmaps[fl] & (~0u << sl);
+        if (slMap == 0u && fl + 1u < 64u) {
+            const uint64_t flMap = flBitmap & (~0ULL << (fl + 1u));
+            if (flMap != 0u) {
+                fl    = BitScan(flMap);
+                slMap = slBitmaps[fl];
+            }
+        }
+        if (slMap != 0u) {
+            sl                 = BitScan(slMap);
+            const uint32_t idx = freeLists[fl][sl];
+            if (idx != kInvalidHandle) {
+                const uint64_t aligned = Align(nodes[idx].offset, alignment);
+                if (aligned >= nodes[idx].offset && aligned <= nodes[idx].offset + nodes[idx].size &&
+                    size <= (nodes[idx].offset + nodes[idx].size) - aligned) {
+                    outAlignOffset = aligned;
+                    return idx;
+                }
+            }
+        }
+
+        // Exact-fit fallback for blocks right below rounded search size (e.g., allocating exact capacity).
+        uint32_t exactFl = 0u;
+        uint32_t exactSl = 0u;
+        MappingInsert(size, exactFl, exactSl);
+        for (uint32_t f = exactFl; f < flCount; ++f) {
+            uint32_t sm = slBitmaps[f] & (f == exactFl ? (~0u << exactSl) : ~0u);
+            while (sm != 0u) {
+                const uint32_t s   = BitScan(sm);
+                uint32_t       cur = freeLists[f][s];
+                while (cur != kInvalidHandle) {
+                    const uint64_t aligned = Align(nodes[cur].offset, alignment);
+                    if (aligned >= nodes[cur].offset && aligned <= nodes[cur].offset + nodes[cur].size &&
+                        size <= (nodes[cur].offset + nodes[cur].size) - aligned) {
+                        outAlignOffset = aligned;
+                        return cur;
+                    }
+                    cur = nodes[cur].nextFree;
+                }
+                sm &= (sm - 1u);
+            }
+        }
+        return kInvalidHandle;
+    }
+
+    TLSFAllocator::Allocation TLSFAllocator::Allocate(uint64_t size, uint64_t alignment) noexcept
+    {
+        if (capacity == 0u || size == 0u) {
+            return {};
+        }
+        if (alignment == 0u) {
+            alignment = 1u;
+        }
+        if ((alignment & (alignment - 1u)) != 0u) {
+            return {};
+        }
+
+        uint64_t       alignOffset = 0u;
+        const uint32_t idx         = FindSuitableBlock(size, alignment, alignOffset);
+        if (idx == kInvalidHandle) {
+            return {};
+        }
+
+        RemoveFree(idx);
+
+        // Split leading alignment padding back into free list.
+        const uint64_t leadPad = alignOffset - nodes[idx].offset;
+        if (leadPad > 0u) {
+            const uint32_t padIdx = AllocNode();
+            nodes[padIdx].offset  = nodes[idx].offset;
+            nodes[padIdx].size    = leadPad;
+            nodes[padIdx].prevPhy = nodes[idx].prevPhy;
+            nodes[padIdx].nextPhy = idx;
+            if (nodes[idx].prevPhy != kInvalidHandle) {
+                nodes[nodes[idx].prevPhy].nextPhy = padIdx;
+            }
+            nodes[idx].prevPhy = padIdx;
+            nodes[idx].offset  = alignOffset;
+            nodes[idx].size -= leadPad;
+            InsertFree(padIdx);
+        }
+
+        // Split trailing remainder back into free list.
+        const uint64_t tailPad = nodes[idx].size - size;
+        if (tailPad > 0u) {
+            const uint32_t remIdx = AllocNode();
+            nodes[remIdx].offset  = nodes[idx].offset + size;
+            nodes[remIdx].size    = tailPad;
+            nodes[remIdx].prevPhy = idx;
+            nodes[remIdx].nextPhy = nodes[idx].nextPhy;
+            if (nodes[idx].nextPhy != kInvalidHandle) {
+                nodes[nodes[idx].nextPhy].prevPhy = remIdx;
+            }
+            nodes[idx].nextPhy = remIdx;
+            nodes[idx].size    = size;
+            InsertFree(remIdx);
+        }
+
+        usedBytes += nodes[idx].size;
+        ++allocationCount;
+        return Allocation{nodes[idx].offset, nodes[idx].size, idx};
+    }
+
+    bool TLSFAllocator::Free(const Allocation &alloc) noexcept
+    {
+        if (!alloc.IsValid() || alloc.handle >= nodes.size()) {
+            return false;
+        }
+        uint32_t idx = alloc.handle;
+        if (!nodes[idx].inUse || nodes[idx].isFree || nodes[idx].offset != alloc.offset || nodes[idx].size != alloc.size) {
+            return false;
+        }
+
+        usedBytes -= nodes[idx].size;
+        --allocationCount;
+
+        // Coalesce with physically previous free block.
+        const uint32_t prev = nodes[idx].prevPhy;
+        if (prev != kInvalidHandle && nodes[prev].isFree) {
+            RemoveFree(prev);
+            nodes[prev].size += nodes[idx].size;
+            nodes[prev].nextPhy = nodes[idx].nextPhy;
+            if (nodes[idx].nextPhy != kInvalidHandle) {
+                nodes[nodes[idx].nextPhy].prevPhy = prev;
+            }
+            FreeNode(idx);
+            idx = prev;
+        }
+
+        // Coalesce with physically next free block.
+        const uint32_t next = nodes[idx].nextPhy;
+        if (next != kInvalidHandle && nodes[next].isFree) {
+            RemoveFree(next);
+            nodes[idx].size += nodes[next].size;
+            nodes[idx].nextPhy = nodes[next].nextPhy;
+            if (nodes[next].nextPhy != kInvalidHandle) {
+                nodes[nodes[next].nextPhy].prevPhy = idx;
+            }
+            FreeNode(next);
+        }
+
+        InsertFree(idx);
+        return true;
+    }
+
+    TLSFAllocator::Stats TLSFAllocator::GetStats() const noexcept
+    {
+        Stats stats;
+        stats.capacity        = capacity;
+        stats.usedBytes       = usedBytes;
+        stats.freeBytes       = capacity >= usedBytes ? (capacity - usedBytes) : 0u;
+        stats.allocationCount = allocationCount;
+
+        if (flBitmap != 0u) {
+            const uint32_t topFl = BitScanReverse(flBitmap);
+            const uint32_t topSl = BitScanReverse(slBitmaps[topFl]);
+            uint32_t       cur   = freeLists[topFl][topSl];
+            while (cur != kInvalidHandle) {
+                if (nodes[cur].size > stats.largestFreeBlock) {
+                    stats.largestFreeBlock = nodes[cur].size;
+                }
+                cur = nodes[cur].nextFree;
+            }
+        }
+        if (stats.freeBytes > 0u) {
+            stats.fragmentationRatio = 1.0f - static_cast<float>(stats.largestFreeBlock) / static_cast<float>(stats.freeBytes);
+        }
+        return stats;
+    }
 }
