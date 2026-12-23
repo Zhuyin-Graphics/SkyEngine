@@ -3,6 +3,7 @@
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <deque>
 #include <string>
+#include <unordered_map>
 
 namespace sky::aurora {
 
@@ -67,6 +68,8 @@ namespace sky::aurora {
         uint64_t                              id     = 0;
         bool                                  sealed = false;
         FrameGraphData                        data;
+        std::unordered_map<const Buffer *, uint32_t> importedBufferIndices;
+        std::unordered_map<const Image *, uint32_t>  importedImageIndices;
         std::weak_ptr<const FrozenFrameGraph> retired;
         std::vector<std::shared_ptr<const void>> retained;
     };

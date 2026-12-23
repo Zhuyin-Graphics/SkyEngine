@@ -105,10 +105,9 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        for (uint32_t i = 0; i < data.buffers.size(); ++i) {
-            const auto &existing = data.buffers[i];
-            if (existing.buffer.Get() != buffer.buffer.Get())
-                continue;
+        if (const auto found = importedBufferIndices.find(buffer.buffer.Get()); found != importedBufferIndices.end()) {
+            const uint32_t i        = found->second;
+            const auto    &existing = data.buffers[i];
             if (existing.size != buffer.size || existing.initial != buffer.initial || existing.final != buffer.final)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             if (existing.initializedRanges.empty() && buffer.initializedRanges.empty()) {
@@ -124,8 +123,10 @@ namespace sky::aurora {
         }
         if (data.buffers.size() >= MAX_GRAPH_BUFFERS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
+        const uint32_t index = static_cast<uint32_t>(data.buffers.size());
+        importedBufferIndices.emplace(buffer.buffer.Get(), index);
         data.buffers.push_back(std::move(buffer));
-        return GraphBufferHandle{id, static_cast<uint32_t>(data.buffers.size() - 1)};
+        return GraphBufferHandle{id, index};
     }
     std::variant<FrameError, GraphImageHandle> FrameGraphBuilder::Import(FrameGraphImage image) noexcept
     {
@@ -141,10 +142,9 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        for (uint32_t i = 0; i < data.images.size(); ++i) {
-            const auto &existing = data.images[i];
-            if (existing.image.Get() != image.image.Get())
-                continue;
+        if (const auto found = importedImageIndices.find(image.image.Get()); found != importedImageIndices.end()) {
+            const uint32_t i        = found->second;
+            const auto    &existing = data.images[i];
             if (!existing.image.HasSameLifetime(image.image) || !IsSameImageStorage(existing.descriptor, image.descriptor) ||
                 existing.initial != image.initial || existing.final != image.final ||
                 std::get<ResolvedImageContents>(ResolveInitializedImageContents(existing)).ranges != std::get<ResolvedImageContents>(contents).ranges)
@@ -156,8 +156,10 @@ namespace sky::aurora {
 #if SKY_ENABLE_RESOURCE_NAME
         image.descriptor.name = InternName(image.descriptor.name);
 #endif
+        const uint32_t index = static_cast<uint32_t>(data.images.size());
+        importedImageIndices.emplace(image.image.Get(), index);
         data.images.push_back(std::move(image));
-        return GraphImageHandle{id, static_cast<uint32_t>(data.images.size() - 1)};
+        return GraphImageHandle{id, index};
     }
     FrameOperationResult FrameGraphBuilder::Copy(BufferCopyPass pass) noexcept
     {
@@ -222,6 +224,8 @@ namespace sky::aurora {
         debugNames.reset();
 #endif
         data   = {};
+        importedBufferIndices.clear();
+        importedImageIndices.clear();
         id     = 0;
         sealed = false;
         return FrameOperationComplete{};

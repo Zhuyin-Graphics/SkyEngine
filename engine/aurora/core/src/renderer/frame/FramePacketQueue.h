@@ -17,6 +17,7 @@ namespace sky::aurora {
         PacketSubmitResult           TrySubmit(std::unique_ptr<FramePacket> &packet);
         std::unique_ptr<FramePacket> TryPop();
         std::unique_ptr<FramePacket> WaitPop();
+        std::unique_ptr<FramePacket> WaitPopOrWake();
         std::unique_ptr<FramePacket> WaitPopFor(std::chrono::milliseconds);
         void                         Wake();
         bool                         IsClosed();

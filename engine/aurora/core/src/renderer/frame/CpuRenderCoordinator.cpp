@@ -121,7 +121,9 @@ namespace sky::aurora {
                     if (failure)
                         Close();
                 }
-                auto packet = runtime ? input->WaitPopFor(std::chrono::milliseconds(1)) : input->WaitPop();
+                auto packet = !runtime                   ? input->WaitPop()
+                              : runtime->HasInFlightWork() ? input->WaitPopFor(std::chrono::milliseconds(1))
+                                                           : input->WaitPopOrWake();
                 if (!packet) {
                     if (input->IsClosed())
                         break;
@@ -294,6 +296,11 @@ namespace sky::aurora {
     {
         if (state)
             state->Close();
+    }
+    void CpuRenderCoordinator::Wake()
+    {
+        if (state)
+            state->input->Wake();
     }
     bool CpuRenderCoordinator::RequestCancelPrepare()
     {

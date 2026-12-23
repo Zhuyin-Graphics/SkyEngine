@@ -57,6 +57,18 @@ namespace sky::aurora {
         return PopLocked();
     }
 
+    std::unique_ptr<FramePacket> FramePacketQueue::WaitPopOrWake()
+    {
+        std::unique_lock lock(mutex);
+        available.wait(lock, [&] { return closed || woken || count != 0 || packets.empty(); });
+        if (woken && !(closed && count != 0) && count == 0) {
+            woken = false;
+            return {};
+        }
+        woken = false;
+        return PopLocked();
+    }
+
     void FramePacketQueue::Close()
     {
         {

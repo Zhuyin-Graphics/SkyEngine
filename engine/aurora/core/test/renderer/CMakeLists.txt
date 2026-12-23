@@ -43,7 +43,7 @@ endif()
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.Renderer.ResourceTest
-        SOURCES ResourceCatalogTest.cpp PreparedSceneTest.cpp RenderMeshGeometryTest.cpp SceneGeometryResolverTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp RenderThreadSystemTest.cpp RenderResourceManagerTest.cpp
+        SOURCES ResourceCatalogTest.cpp PreparedSceneTest.cpp RenderMeshGeometryTest.cpp SceneGeometryResolverTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp RenderThreadSystemTest.cpp RenderResourceManagerTest.cpp FrameOrchestratorTest.cpp
         INCS ../../src/renderer
         LIBS Aurora.Core.Static Aurora.FrameBackend.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ResourceTest>)

@@ -21,6 +21,7 @@ namespace sky::aurora {
         uint32_t Reclaim(uint64_t completedSerial);
         uint32_t FlushAll();
         size_t   PendingCount() const noexcept;
+        uint64_t TotalReclaimed() const noexcept;
 
     private:
         struct Entry {
@@ -31,7 +32,8 @@ namespace sky::aurora {
 
         mutable std::mutex mutex;
         std::vector<Entry> entries;
-        uint64_t           nextOrder = 0;
+        uint64_t           nextOrder      = 0;
+        uint64_t           totalReclaimed = 0;
     };
 
 } // namespace sky::aurora

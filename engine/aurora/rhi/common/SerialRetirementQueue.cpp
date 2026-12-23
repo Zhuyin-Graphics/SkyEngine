@@ -36,6 +36,10 @@ namespace sky::aurora {
         for (auto &entry : ready)
             if (entry.releaser)
                 entry.releaser();
+        if (!ready.empty()) {
+            std::lock_guard lock(mutex);
+            totalReclaimed += ready.size();
+        }
         return static_cast<uint32_t>(ready.size());
     }
 
@@ -52,6 +56,10 @@ namespace sky::aurora {
         for (auto &entry : all)
             if (entry.releaser)
                 entry.releaser();
+        if (!all.empty()) {
+            std::lock_guard lock(mutex);
+            totalReclaimed += all.size();
+        }
         return static_cast<uint32_t>(all.size());
     }
 
@@ -59,6 +67,12 @@ namespace sky::aurora {
     {
         std::lock_guard lock(mutex);
         return entries.size();
+    }
+
+    uint64_t SerialRetirementQueue::TotalReclaimed() const noexcept
+    {
+        std::lock_guard lock(mutex);
+        return totalReclaimed;
     }
 
 } // namespace sky::aurora

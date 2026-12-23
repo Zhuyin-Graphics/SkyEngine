@@ -40,6 +40,10 @@ namespace sky::aurora {
         virtual void SetWakeup(std::function<void()>)
         {
         }
+        virtual bool HasInFlightWork() const
+        {
+            return true;
+        }
         virtual std::optional<RendererError> Initialize()                                                       = 0;
         virtual std::optional<RendererError> Validate(const FramePacket &) const                                = 0;
         virtual std::optional<RendererError> Applied(CpuSceneStore &, FramePacket &, const PacketApplyResult &) = 0;
@@ -65,6 +69,7 @@ namespace sky::aurora {
         size_t              PollEvents(std::span<CpuCoordinatorEvent> destination);
         CpuCoordinatorState GetState() const;
         void                RequestShutdown();
+        void                Wake();
         // Cancels only the current prepare; failure/cancellation requires rebuilding the coordinator's scene state.
         bool RequestCancelPrepare();
         // Request shutdown and release borrowed views before Join; shutdown requests never invalidate active readers.
