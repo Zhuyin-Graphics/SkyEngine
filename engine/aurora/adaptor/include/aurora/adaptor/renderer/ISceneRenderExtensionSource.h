@@ -10,15 +10,12 @@
 
 namespace sky::aurora {
 
-    // Builtin host layouts share extension slots; runtime scene and editor UI never coexist in one host.
+    // Host-reserved slots; external contributors acquire indices dynamically via RenderContributorRegistry.
     namespace BuiltinRenderFeatureIndex {
-        inline constexpr uint32_t RUNTIME_SCENE = 0;
-        inline constexpr uint32_t EDITOR_UI     = 0;
-        inline constexpr uint32_t EDITOR_SCENE  = 1;
-        inline constexpr uint32_t PARTICLE      = 9;
-        inline constexpr uint32_t WEATHER       = 10;
-        inline constexpr uint32_t TERRAIN       = 11;
-        inline constexpr uint32_t VEGETATION    = 12;
+        inline constexpr uint32_t RUNTIME_SCENE             = 0;
+        inline constexpr uint32_t EDITOR_UI                 = 0;
+        inline constexpr uint32_t EDITOR_SCENE              = 1;
+        inline constexpr uint32_t FIRST_DYNAMIC_CONTRIBUTOR = 16;
     } // namespace BuiltinRenderFeatureIndex
 
     class ISceneResourceSource;

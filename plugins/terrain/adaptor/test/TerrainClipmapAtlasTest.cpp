@@ -293,7 +293,7 @@ TEST(TerrainRenderFeatureTest, PayloadRoundTripValidationAndSystemSinkIncrementa
     sys->SetStreamingRadii(128.f, 192.f);
     sys->SetLoadBudget(32u);
 
-    TerrainRenderSource source({aurora::BuiltinRenderFeatureIndex::TERRAIN, 1u});
+    TerrainRenderSource source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
     Interface<ITerrainRenderSink>::Get()->Register(source);
 
     for (int i = 0; i < 16; ++i) {

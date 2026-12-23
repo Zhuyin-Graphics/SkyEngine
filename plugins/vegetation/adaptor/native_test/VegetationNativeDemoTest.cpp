@@ -325,10 +325,10 @@ float4 FSMain(VSOut i) : SV_Target {
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderer>>(created)) << std::get<RendererError>(created).message;
             renderer = std::move(std::get<std::unique_ptr<IRenderer>>(created));
 
-            terrainSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::TERRAIN, 1u});
+            terrainSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
             Interface<ITerrainRenderSink>::Get()->Register(*terrainSource);
 
-            vegSource = std::make_shared<VegetationRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::VEGETATION, 1u});
+            vegSource = std::make_shared<VegetationRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR + 1u, 1u});
             VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(vegSource));
 
             world      = World::CreateWorld();

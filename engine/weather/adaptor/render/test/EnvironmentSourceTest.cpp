@@ -40,7 +40,7 @@ TEST(EnvironmentSource, WorldsFreezeIndependentlyAndErrorsAreAtomic)
     EXPECT_FALSE(registry->Attach(a, duplicate));
     registry->Detach(a, duplicate);
     ASSERT_NE(registry->Find(a), nullptr);
-    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::WEATHER, 1});
+    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     aurora::SceneExtensionSourceView    views[] = {{a, {0, 1}}, {b, {1, 1}}};
     aurora::SceneExtensionSourceContext context;
     context.scene                = {63, 1};
@@ -77,13 +77,13 @@ TEST(EnvironmentSource, WorldsFreezeIndependentlyAndErrorsAreAtomic)
     std::vector<aurora::SceneExtensionRetirement> retired;
     aurora::SceneExtensionRetirementQueue::Get()->Drain(retired);
     ASSERT_EQ(retired.size(), 1u);
-    EXPECT_EQ(retired.front().extension, (aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::WEATHER, 1}));
+    EXPECT_EQ(retired.front().extension, (aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1}));
     registry->Detach(a, first);
 }
 
 TEST(EnvironmentSource, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 {
-    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::WEATHER, 1});
+    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     aurora::SceneExtensionSourceContext context;
     context.scene     = {aurora::BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
     context.hostEpoch = context.renderer.deviceEpoch = 1;

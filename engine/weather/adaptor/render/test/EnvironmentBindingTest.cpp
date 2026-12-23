@@ -120,7 +120,7 @@ namespace {
         std::shared_ptr<SnapshotSession>              session;
         std::shared_ptr<EnvironmentFrameEvaluator>    evaluator = std::make_shared<EnvironmentFrameEvaluator>();
         WeatherLightInputs                            lights{evaluator};
-        EnvironmentRenderSource                       source{{aurora::BuiltinRenderFeatureIndex::WEATHER, 1}, evaluator};
+        EnvironmentRenderSource                       source{{aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1}, evaluator};
         aurora::SceneExtensionSourceContext           context;
         std::vector<aurora::SceneExtensionSourceView> views;
     };
@@ -369,7 +369,7 @@ TEST(EnvironmentBindingWorld, RealWorldTransitionsPauseSeekAndRenderingRetiremen
     ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue(rain)));
     world->StartSimulation();
     world->Tick(0.25f);
-    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::WEATHER, 1});
+    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     aurora::SceneExtensionSourceView    view{world->GetRuntimeId(), {0, 1}};
     aurora::SceneExtensionSourceContext context;
     context.scene                = {63, 1};

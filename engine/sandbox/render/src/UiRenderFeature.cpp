@@ -1,8 +1,4 @@
-//
-// Created on 2026/10/17.
-//
-
-#include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <editor/render/UiRenderFeature.h>
 
 #include <aurora/rdg/FrameBindings.h>
 
@@ -12,13 +8,15 @@
 #include <cstring>
 #include <type_traits>
 
-namespace sky::aurora {
+namespace sky::editor {
+    using namespace aurora;
     namespace {
-        constexpr uint32_t           UI_VERSION   = 2;
-        constexpr uint32_t           MAX_VERTICES = 65536, MAX_INDICES = 196608, MAX_DRAWS = 4096;
+        constexpr uint32_t UI_VERSION   = 2;
+        constexpr uint32_t MAX_VERTICES = 65536, MAX_INDICES = 196608, MAX_DRAWS = 4096;
         static_assert(std::is_trivially_copyable_v<RenderUiVertex> && sizeof(RenderUiVertex) == 52 && offsetof(RenderUiVertex, x) == 0 &&
                       offsetof(RenderUiVertex, y) == 4 && offsetof(RenderUiVertex, u) == 8 && offsetof(RenderUiVertex, v) == 12 &&
                       offsetof(RenderUiVertex, color) == 16 && offsetof(RenderUiVertex, shape) == 32 && offsetof(RenderUiVertex, radius) == 48);
+
         std::optional<RendererError> ValidateSnapshot(const RenderUiSnapshot &snapshot)
         {
             if (!snapshot.output.IsValid() || snapshot.vertices.size() > MAX_VERTICES || snapshot.indices.size() > MAX_INDICES ||
@@ -46,6 +44,7 @@ namespace sky::aurora {
                     return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid UI draw or feedback reference"};
             return {};
         }
+
         template <typename T>
         void Append(std::vector<uint8_t> &bytes, const T &value)
         {
@@ -53,6 +52,7 @@ namespace sky::aurora {
             bytes.resize(offset + sizeof(T));
             std::memcpy(bytes.data() + offset, &value, sizeof(T));
         }
+
         std::variant<RendererError, RenderUiSnapshot> Decode(const FrameExtensionPayload &payload)
         {
             if (payload.outputs.size() != 1 || payload.bytes.size() < 16)
@@ -96,6 +96,7 @@ namespace sky::aurora {
                 return *error;
             return snapshot;
         }
+
         class UiRenderFeature final : public IFrameGraphFeature {
         public:
             UiRenderFeature(Name name, RenderTechniqueData code) : name(name), code(std::move(code))
@@ -178,9 +179,9 @@ namespace sky::aurora {
                     const auto a      = transform(command.clip[0], command.clip[1]), b = transform(command.clip[2], command.clip[3]);
                     const auto pixelY = [](float y) { return (1 - y) * .5f; };
                     const auto minX   = static_cast<int32_t>(std::floor((std::min(a[0], b[0]) + 1) * .5f * output->output.extent.width));
-                    const auto minY = static_cast<int32_t>(std::floor(std::min(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
-                    const auto maxX = static_cast<int32_t>(std::ceil((std::max(a[0], b[0]) + 1) * .5f * output->output.extent.width));
-                    const auto maxY = static_cast<int32_t>(std::ceil(std::max(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
+                    const auto minY   = static_cast<int32_t>(std::floor(std::min(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
+                    const auto maxX   = static_cast<int32_t>(std::ceil((std::max(a[0], b[0]) + 1) * .5f * output->output.extent.width));
+                    const auto maxY   = static_cast<int32_t>(std::ceil(std::max(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
                     if (maxX <= minX || maxY <= minY)
                         continue;
                     RasterDraw draw;
@@ -213,13 +214,14 @@ namespace sky::aurora {
             SamplerPtr          sampler;
         };
     } // namespace
+
     std::variant<RendererError, FrameExtensionPayload> EncodeRenderUiSnapshot(Name feature, const RenderUiSnapshot &snapshot)
     {
         if (auto error = ValidateSnapshot(snapshot))
             return *error;
         FrameExtensionPayload result;
-        result.feature = feature;
-        result.outputs = {snapshot.output};
+        result.feature      = feature;
+        result.outputs      = {snapshot.output};
         const auto vertices = std::as_bytes(std::span(snapshot.vertices));
         const auto indices  = std::as_bytes(std::span(snapshot.indices));
         result.bytes.reserve(16 + vertices.size() + indices.size() + snapshot.draws.size() * 44);
@@ -248,6 +250,7 @@ namespace sky::aurora {
         }
         return result;
     }
+
     std::string_view RenderUiShaderSource()
     {
         return R"(
@@ -256,9 +259,9 @@ namespace sky::aurora {
             [__AttributeUsage(_AttributeTargets.Var)]
             struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
             #endif
-            [AuroraResource(3, 0, "aurora/adaptor/Ui")]
+            [AuroraResource(3, 0, "editor/render/Ui")]
             Texture2D<float4> image : register(t0, space3);
-            [AuroraResource(3, 1, "aurora/adaptor/Ui")]
+            [AuroraResource(3, 1, "editor/render/Ui")]
             SamplerState imageSampler : register(s1, space3);
             struct Varying { float4 position : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; float4 shape : TEXCOORD1; float radius : TEXCOORD2; };
             Varying VSMain(float2 position : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0, float4 shape : TEXCOORD1, float radius : TEXCOORD2) {
@@ -277,6 +280,7 @@ namespace sky::aurora {
             }
         )";
     }
+
     std::variant<RendererError, std::shared_ptr<IFrameGraphFeature>> CreateUiRenderFeature(Name name, RenderTechniqueData code)
     {
         if (name.Empty() || !code.vertex || !code.fragment || code.compute)
@@ -297,4 +301,4 @@ namespace sky::aurora {
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "UI shader requires Texture2D at zero and sampler at one"};
         return std::shared_ptr<IFrameGraphFeature>(std::make_shared<UiRenderFeature>(name, std::move(code)));
     }
-} // namespace sky::aurora
+} // namespace sky::editor

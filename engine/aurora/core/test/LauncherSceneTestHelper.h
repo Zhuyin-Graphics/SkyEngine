@@ -1,25 +1,25 @@
 #pragma once
 
-#include <aurora/adaptor/ILauncherSceneSource.h>
+#include <aurora/adaptor/renderer/ISceneProducer.h>
 #include <functional>
 #include <utility>
 
 namespace sky::aurora::test {
-    class LauncherSceneSession final : public ILauncherSceneSession {
+    class LauncherSceneSession final : public ISceneProducer {
     public:
-        using AppendFunction = std::function<void(FramePacket &, const LauncherSceneContext &)>;
+        using AppendFunction = std::function<void(FramePacket &, const SceneProducerContext &)>;
         using EventFunction  = std::function<void(const RendererEvent &)>;
 
         explicit LauncherSceneSession(AppendFunction append, EventFunction event = {}) : append(std::move(append)), event(std::move(event))
         {
         }
-        std::optional<RendererError> Append(FramePacket &packet, const LauncherSceneContext &context) override
+        std::optional<RendererError> Append(FramePacket &packet, const SceneProducerContext &context) override
         {
             if (append)
                 append(packet, context);
             return {};
         }
-        void OnEvent(const RendererEvent &value) override
+        void OnRendererEvent(const RendererEvent &value) override
         {
             if (event)
                 event(value);

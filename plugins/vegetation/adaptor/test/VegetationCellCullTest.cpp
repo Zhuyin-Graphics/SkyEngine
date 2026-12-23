@@ -204,7 +204,7 @@ TEST(VegetationCellManagerTest, CpuInstanceCullSplitsNearInstancedAndFarBillboar
 
 TEST(VegetationRenderFeatureTest, CoreFactorySeamDrivesSourceAndPayloadRoundTrip)
 {
-    auto source = std::make_shared<VegetationRenderSource>(aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::VEGETATION, 1u});
+    auto source = std::make_shared<VegetationRenderSource>(aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
     VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(source));
 
     WorldPtr             world = World::CreateWorld();

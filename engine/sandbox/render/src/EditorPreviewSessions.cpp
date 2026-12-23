@@ -28,24 +28,6 @@ namespace sky::editor {
                     return false;
             return true;
         }
-        std::optional<AABB> SubjectBounds(const RenderSceneBridge &bridge)
-        {
-            const auto          snapshot = bridge.GeometrySnapshot();
-            std::optional<AABB> result;
-            if (snapshot)
-                for (const auto &instance : snapshot->instances) {
-                    if (!instance.bounds)
-                        return {};
-                    const auto bounds = AABB::Transform(*instance.bounds, instance.world);
-                    if (!ValidBounds(bounds))
-                        return {};
-                    if (result)
-                        result->Merge(bounds);
-                    else
-                        result = bounds;
-                }
-            return result;
-        }
         std::unique_ptr<Actor> CreateGround(const AABB &bounds, const Uuid &meshId, const Uuid &materialId)
         {
             const Vector3 extent = bounds.max - bounds.min;
@@ -160,8 +142,8 @@ namespace sky::editor {
         session->view    = {nextScene++, 1};
         session->texture = texture;
         session->bridge  = std::make_unique<RenderSceneBridge>(info, resources);
+        session->geometry.SetEnabled(session->bridge.get(), true);
         session->bridge->SetWorld(session->input.world.Get());
-        session->bridge->EnableGeometrySnapshots(true);
         const auto handle = session->handle;
         sessions.push_back(std::move(session));
         return handle;
@@ -188,7 +170,7 @@ namespace sky::editor {
         } else if (!session.bridge->GetIssues().empty()) {
             result.diagnostic = session.bridge->GetIssues().front().message;
         }
-        if (const auto snapshot = session.bridge->GeometrySnapshot()) {
+        if (const auto snapshot = session.geometry.Snapshot()) {
             for (const auto &instance : snapshot->instances) {
                 if (instance.bounds)
                     result.bounds.push_back(AABB::Transform(*instance.bounds, instance.world));
@@ -286,7 +268,7 @@ namespace sky::editor {
                 session.submitted     = extent;
             }
             if (session.input.showGround && !session.ground && session.error.empty()) {
-                const auto bounds = session.input.subjectBounds ? session.input.subjectBounds : SubjectBounds(*session.bridge);
+                const auto bounds = session.input.subjectBounds ? session.input.subjectBounds : session.geometry.SubjectBounds();
                 if (bounds) {
                     session.ground = CreateGround(*bounds, session.groundMesh, session.groundMaterial);
                     if (!session.ground)
@@ -355,7 +337,10 @@ namespace sky::editor {
     void EditorPreviewSessions::OnRendererStopped()
     {
         stopped = true;
-        for (const auto &session : sessions) {
+        for (auto &session : sessions) {
+            if (session->bridge) {
+                session->bridge->SetObserver(nullptr);
+            }
             textures.ReleaseView(session->texture);
             retired.push_back(session->handle);
         }

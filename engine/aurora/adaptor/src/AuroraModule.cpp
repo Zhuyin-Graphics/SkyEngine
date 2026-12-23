@@ -3,23 +3,13 @@
 //
 
 #include <aurora/adaptor/AuroraModule.h>
-#include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
-#include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
-
-#include <algorithm>
-#include <array>
-#include <aurora/adaptor/renderer/IRuntimeSceneSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/RendererProvider.h>
-#include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
-#include <charconv>
-#include <cmath>
 #include <core/cmdline/CmdParser.h>
 #include <core/logger/Logger.h>
 #include <core/name/Name.h>
@@ -32,6 +22,10 @@
 #include <framework/window/NativeWindowManager.h>
 #include <framework/world/IGameWorld.h>
 #include <framework/world/World.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -46,10 +40,10 @@ namespace sky::aurora {
     } // namespace
 
     struct AuroraModule::SceneSession {
-        LauncherSceneRegistration              registration;
-        std::shared_ptr<ILauncherSceneSession> session;
-        World                                 *defaultWorld = nullptr;
-        std::shared_ptr<ISceneResourceSource>  resources;
+        SceneProducerRegistration             registration;
+        std::shared_ptr<ISceneProducer>       producer;
+        World                                *defaultWorld = nullptr;
+        std::shared_ptr<ISceneResourceSource> resources;
     };
 
     AuroraModule::AuroraModule() = default;
@@ -63,45 +57,45 @@ namespace sky::aurora {
         Shutdown();
     }
 
-    std::variant<RendererError, LauncherSceneRegistration> AuroraModule::RegisterSceneSession(std::shared_ptr<ILauncherSceneSession> session)
+    std::variant<RendererError, SceneProducerRegistration> AuroraModule::RegisterSceneProducer(std::shared_ptr<ISceneProducer> producer)
     {
         if (std::this_thread::get_id() != sceneThread)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene registration requires the launcher thread"};
-        if (!host.Get() || providerOnly || closed || Interface<ILauncherSceneSource>::Get()->GetApi() != this)
+        if (!host.Get() || providerOnly || closed || Interface<ISceneProducerHost>::Get()->GetApi() != this)
             return RendererError{RendererErrorCode::NOT_READY, "Launcher scene service is unavailable"};
-        if (!session)
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene registration requires a session"};
+        if (!producer)
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene registration requires a producer"};
         if (sceneSession && !sceneSession->defaultWorld)
-            return RendererError{RendererErrorCode::NOT_READY, "A launcher scene session is already registered"};
+            return RendererError{RendererErrorCode::NOT_READY, "A launcher scene producer is already registered"};
         if (sessionGeneration == UINT64_MAX)
             return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene registration generation exhausted"};
-        const LauncherSceneRegistration registration{sceneOwner, ++sessionGeneration};
+        const SceneProducerRegistration registration{sceneOwner, ++sessionGeneration};
         if (sceneSession)
             resetScene = started;
-        sceneSession = std::make_shared<SceneSession>(SceneSession{registration, std::move(session)});
+        sceneSession = std::make_shared<SceneSession>(SceneSession{registration, std::move(producer)});
         return registration;
     }
 
-    std::optional<RendererError> AuroraModule::UnregisterSceneSession(LauncherSceneRegistration registration)
+    std::optional<RendererError> AuroraModule::UnregisterSceneProducer(SceneProducerRegistration registration)
     {
         if (std::this_thread::get_id() != sceneThread)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Scene removal requires the launcher thread"};
         if (!sceneSession || sceneSession->registration != registration)
-            return RendererError{RendererErrorCode::STALE_HANDLE, "Scene registration does not own the active session"};
+            return RendererError{RendererErrorCode::STALE_HANDLE, "Scene registration does not own the active producer"};
         sceneSession.reset();
         resetScene = started;
         return {};
     }
 
     namespace {
-        class DefaultWorldSession final : public ILauncherSceneSession {
+        class DefaultWorldProducer final : public ISceneProducer {
         public:
-            DefaultWorldSession(World *world, RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
+            DefaultWorldProducer(World *world, RendererInfo info, std::shared_ptr<ISceneResourceSource> resources)
                 : world(world), bridge(info, std::move(resources))
             {
                 bridge.SetWorld(this->world.Get());
             }
-            std::optional<RendererError> Append(FramePacket &packet, const LauncherSceneContext &context) override
+            std::optional<RendererError> Append(FramePacket &packet, const SceneProducerContext &context) override
             {
                 if (const auto error = bridge.Append(packet, context.scene, context.output))
                     return error;
@@ -115,7 +109,7 @@ namespace sky::aurora {
                 packet.commands.push_back(UpdateView{context.mainView, *camera, 0});
                 return {};
             }
-            void OnEvent(const RendererEvent &event) override
+            void OnRendererEvent(const RendererEvent &event) override
             {
                 bridge.OnEvent(event);
             }
@@ -142,21 +136,21 @@ namespace sky::aurora {
 
     std::optional<RendererError> AuroraModule::ProcessArgs(const StartArguments &args)
     {
-        mApi              = API::DEFAULT;
-        providerOnly      = false;
-        vulkanConfig      = {};
-        rendererConfig    = {};
+        mApi                                       = API::DEFAULT;
+        providerOnly                               = false;
+        vulkanConfig                               = {};
+        rendererConfig                             = {};
         const auto [defaultPrepare, defaultEncode] = ResolveDefaultRendererWorkers();
         rendererConfig.prepareWorkers              = defaultPrepare;
         rendererConfig.encodeWorkers               = defaultEncode;
-        shaderUsagePath   = {};
-        shaderCacheConfig = {};
+        shaderUsagePath                            = {};
+        shaderCacheConfig                          = {};
         ParseShaderCacheHostArgs(args, shaderCacheConfig);
         struct IntArgSpec {
-            std::string_view              flag;
-            uint32_t RendererInitInfo::*  member;
-            uint32_t                      maxValue;
-            const char                   *rangeText;
+            std::string_view            flag;
+            uint32_t RendererInitInfo::*member;
+            uint32_t                    maxValue;
+            const char                 *rangeText;
         };
         constexpr std::array<IntArgSpec, 5> budgets{{
             {"--aurora-resource-descriptors", &RendererInitInfo::resourceDescriptors, RendererInitInfo::MAX_DESCRIPTOR_COUNT, "[1, 65536]"},
@@ -230,9 +224,9 @@ namespace sky::aurora {
     {
         if (sceneSession && !sceneSession->defaultWorld)
             return {};
-        if (Interface<IRuntimeSceneSource>::Get()->GetApi()) {
+        if (Interface<ISceneProducer>::Get()->GetApi()) {
             if (sceneSession)
-                return UnregisterSceneSession(sceneSession->registration);
+                return UnregisterSceneProducer(sceneSession->registration);
             return {};
         }
         const auto *service = Interface<IGameWorld>::Get()->GetApi();
@@ -240,7 +234,7 @@ namespace sky::aurora {
         if (sceneSession && sceneSession->defaultWorld == world)
             return {};
         if (sceneSession) {
-            if (const auto error = UnregisterSceneSession(sceneSession->registration))
+            if (const auto error = UnregisterSceneProducer(sceneSession->registration))
                 return error;
         }
         if (!world)
@@ -263,7 +257,7 @@ namespace sky::aurora {
             std::move(shaders), [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
         if (!source)
             return RendererError{RendererErrorCode::NOT_READY, "Default World asset source is unavailable"};
-        const auto registered = RegisterSceneSession(std::make_shared<DefaultWorldSession>(world, host.Get()->GetInfo(), source));
+        const auto registered = RegisterSceneProducer(std::make_shared<DefaultWorldProducer>(world, host.Get()->GetInfo(), source));
         if (const auto *error = std::get_if<RendererError>(&registered))
             return *error;
         sceneSession->defaultWorld = world;
@@ -281,9 +275,9 @@ namespace sky::aurora {
             LOG_E(TAG, "%s", error->message.c_str());
             return false;
         }
-        auto *sceneService = Interface<ILauncherSceneSource>::Get();
+        auto *sceneService = Interface<ISceneProducerHost>::Get();
         if (!providerOnly && sceneService->GetApi() != nullptr) {
-            LOG_E(TAG, "Launcher scene source is already registered");
+            LOG_E(TAG, "Launcher scene host is already registered");
             return false;
         }
         if (!shaderUsagePath.empty()) {
@@ -298,9 +292,7 @@ namespace sky::aurora {
             return true;
         }
 #if SKY_DEVELOP
-        if (!ShaderCacheService::Get().GetDefaultLocalCache()) {
-            ownsLocalShaderCache = ConfigureHostDevelopmentShaderCache(shaderCacheConfig);
-        }
+        driver.EnsureDevelopmentShaderCache(shaderCacheConfig);
 #endif
         RendererInitInfo info = rendererConfig;
         info.backend          = mApi;
@@ -346,8 +338,7 @@ namespace sky::aurora {
         }
         desiredSurface      = reinterpret_cast<uintptr_t>(handle);
         desiredSurfaceLease = window ? window->RetainNativeHandle() : nullptr;
-        pending             = std::make_unique<FramePacket>();
-        pending->sequence   = ++sequence;
+        pending             = driver.CreateBootstrapPacket();
         auto root           = bundle;
         if (!root && Platform::Get()->GetImpl())
             root = Platform::Get()->GetBundleFileSystem();
@@ -396,11 +387,12 @@ namespace sky::aurora {
         do {
             count = host.Get()->PollEvents(events);
             for (const auto &event : std::span(events).first(count)) {
+                driver.ObserveEvent(event);
                 scene.OnEvent(event);
                 const auto active = sceneSession;
                 if (active)
-                    active->session->OnEvent(event);
-                else if (auto *source = Interface<IRuntimeSceneSource>::Get()->GetApi())
+                    active->producer->OnRendererEvent(event);
+                else if (auto *source = Interface<ISceneProducer>::Get()->GetApi())
                     source->OnRendererEvent(event);
                 if (shutdownRequested)
                     return;
@@ -510,21 +502,17 @@ namespace sky::aurora {
         PollEvents();
         if (shutdownRequested || !started || host.Get()->GetState() != RendererState::RUNNING)
             return;
-        constexpr double kMaxFloatSeconds = static_cast<double>(std::numeric_limits<float>::max());
-        // Accumulate sanitized delta before backpressure early-returns so elapsed time never drifts.
         if (!retiring) {
-            const double safeDelta = (std::isfinite(delta) && delta > 0.f) ? static_cast<double>(delta) : 0.0;
-            pendingDeltaSeconds =
-                (safeDelta <= kMaxFloatSeconds - pendingDeltaSeconds) ? (pendingDeltaSeconds + safeDelta) : kMaxFloatSeconds;
+            driver.AccumulateDelta(delta);
         }
         if (pending) {
-            const auto result = host.Get()->TrySubmit(pending);
+            const auto result = driver.TrySubmit(*host.Get(), pending);
             if (result.status == PacketSubmitStatus::REJECTED)
                 Fail(result.error);
             if (result.status != PacketSubmitStatus::ACCEPTED)
                 return;
         }
-        if (retiring)
+        if (retiring || !driver.CanBuildPacket())
             return;
         if (!closed) {
             if (const auto error = UpdateDefaultSceneSession()) {
@@ -532,34 +520,25 @@ namespace sky::aurora {
                 return;
             }
         }
-        const double step = std::min(pendingDeltaSeconds, kMaxFloatSeconds - elapsedSeconds);
-        elapsedSeconds += step;
-        const float frameDelta = static_cast<float>(step);
-        pendingDeltaSeconds    = 0.0;
-        pending                = std::make_unique<FramePacket>();
-        pending->sequence      = ++sequence;
-        pending->timeSeconds   = elapsedSeconds;
-        pending->deltaSeconds  = frameDelta;
-        std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
-        if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
-            auto extraction = provider->BeginExtraction(pending->timeSeconds);
-            if (const auto *error = std::get_if<RendererError>(&extraction)) {
-                Fail(*error);
-                return;
-            }
-            lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
+        pending = driver.CreateFramePacket();
+        auto extraction = RenderHostDriver::BeginLightInputExtraction(pending->timeSeconds);
+        if (const auto *error = std::get_if<RendererError>(&extraction)) {
+            Fail(*error);
+            return;
         }
-        const bool sceneReady = !closed && UpdateScene(*pending);
+        auto       lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
+        const bool sceneReady      = !closed && UpdateScene(*pending);
         if (!pending)
             return;
         UpdateOutput(*pending);
         const auto active = sceneSession;
         if (sceneReady && produceScene) {
+            const SceneProducerContext   context{scene.GetSceneId(), view, viewport, extent, host.Get()->GetInfo()};
             std::optional<RendererError> error;
             if (active)
-                error = active->session->Append(*pending, {scene.GetSceneId(), view, viewport, extent});
-            else if (auto *source = Interface<IRuntimeSceneSource>::Get()->GetApi())
-                error = source->Append(*pending, {scene.GetSceneId(), view, viewport, extent, host.Get()->GetInfo()});
+                error = active->producer->Append(*pending, context);
+            else if (auto *source = Interface<ISceneProducer>::Get()->GetApi())
+                error = source->Append(*pending, context);
             if (error) {
                 Fail(*error);
                 return;
@@ -606,23 +585,16 @@ namespace sky::aurora {
             pending->commands.push_back(ResizeViewport{viewport, extent, ++revision});
             submittedExtent = extent;
         }
-        std::vector<SceneExtensionRetirement> retirements;
-        SceneExtensionRetirementQueue::Get()->Drain(RUNTIME_SCENE_FEATURE_ID, retirements);
-        for (const auto &retirement : retirements)
-            pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
-        auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
-        if (!extensionSources->Empty()) {
-            std::vector<SceneExtensionSourceView> extensionViews;
-            if (!closed && outputState == OutputState::LIVE && active && active->defaultWorld)
-                extensionViews.push_back({active->defaultWorld->GetRuntimeId(), viewport, viewDescription.cameraPosition});
-            if (const auto error = extensionSources->Append(*pending, {RUNTIME_SCENE_FEATURE_ID, hostEpoch, host.Get()->GetInfo(),
-                                                                       active ? active->resources : nullptr, extensionViews, shaderResources})) {
-                Fail(*error);
-                return;
-            }
+        std::vector<SceneExtensionSourceView> extensionViews;
+        if (!closed && outputState == OutputState::LIVE && active && active->defaultWorld)
+            extensionViews.push_back({active->defaultWorld->GetRuntimeId(), viewport, viewDescription.cameraPosition});
+        if (const auto error = RenderHostDriver::AppendSceneExtensions(*pending, RUNTIME_SCENE_FEATURE_ID, hostEpoch, host.Get()->GetInfo(),
+                                                                       active ? active->resources : nullptr, extensionViews, shaderResources)) {
+            Fail(*error);
+            return;
         }
         lightExtraction.reset();
-        const auto result = host.Get()->TrySubmit(pending);
+        const auto result = driver.TrySubmit(*host.Get(), pending);
         if (result.status == PacketSubmitStatus::REJECTED)
             Fail(result.error);
     }
@@ -656,7 +628,7 @@ namespace sky::aurora {
 
     void AuroraModule::Shutdown()
     {
-        auto *sceneService = Interface<ILauncherSceneSource>::Get();
+        auto *sceneService = Interface<ISceneProducerHost>::Get();
         if (sceneService->GetApi() == this)
             sceneService->UnRegister();
         sceneSession.reset();
@@ -689,9 +661,8 @@ namespace sky::aurora {
         viewCreated = replaceOutput = false;
         viewRevision                = 0;
         viewDescription             = {};
-        sequence = revision = 0;
-        elapsedSeconds      = 0.0;
-        pendingDeltaSeconds = 0.0;
+        revision                    = 0;
+        driver.Reset();
         if (!shaderUsagePath.empty()) {
             if (!ShaderUsageStore::Flush(shaderUsagePath)) {
                 LOG_E(TAG, "Failed to write shader usage: %s", shaderUsagePath.c_str());
@@ -700,11 +671,7 @@ namespace sky::aurora {
             ShaderUsageStore::Clear();
             shaderUsagePath.clear();
         }
-        if (ownsLocalShaderCache) {
-            LogShaderCacheSummary(TAG, "shutdown");
-            ShaderCacheService::Get().ShutdownLocalCache();
-            ownsLocalShaderCache = false;
-        }
+        driver.ShutdownDevelopmentShaderCache(TAG);
         if (active)
             LOG_I(TAG, "Renderer host stopped");
     }

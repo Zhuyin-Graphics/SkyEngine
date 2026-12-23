@@ -2,7 +2,7 @@
 // Created on 2026/10/17.
 //
 #pragma once
-#include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <editor/render/UiRenderFeature.h>
 #include <map>
 #include <optional>
 #include <ui/IUITextureRegistry.h>

@@ -1,3 +1,4 @@
+#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <gtest/gtest.h>
 
@@ -75,4 +76,26 @@ TEST(SceneRenderExtensionSourceRegistry, AppendPropagatesFirstError)
 
     registry->UnRegister(failing);
     registry->UnRegister(skipped);
+}
+
+TEST(RenderContributorRegistry, AllocatesDistinctDynamicIndicesAndIncrementsGenerationOnReacquire)
+{
+    auto *registry = RenderContributorRegistry::Get();
+    EXPECT_FALSE(registry->AcquireFeatureId("").IsValid());
+
+    const auto a1 = registry->AcquireFeatureId("test.phase4c.contributor.a");
+    const auto b1 = registry->AcquireFeatureId("test.phase4c.contributor.b");
+    ASSERT_TRUE(a1.IsValid());
+    ASSERT_TRUE(b1.IsValid());
+    EXPECT_GE(a1.index, BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR);
+    EXPECT_GE(b1.index, BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR);
+    EXPECT_NE(a1.index, b1.index);
+    EXPECT_EQ(a1.generation, 1u);
+    EXPECT_EQ(b1.generation, 1u);
+    EXPECT_EQ(registry->FindFeatureIndex("test.phase4c.contributor.a"), a1.index);
+    EXPECT_EQ(registry->FindFeatureIndex("test.phase4c.contributor.b"), b1.index);
+
+    const auto a2 = registry->AcquireFeatureId("test.phase4c.contributor.a");
+    EXPECT_EQ(a2.index, a1.index);
+    EXPECT_EQ(a2.generation, a1.generation + 1u);
 }

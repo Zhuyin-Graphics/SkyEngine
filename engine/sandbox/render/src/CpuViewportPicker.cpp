@@ -432,7 +432,7 @@ namespace sky::editor {
             Key                                                  key;
         };
         struct Instance {
-            aurora::SceneGeometryInstance source;
+            SceneGeometryInstance source;
             Matrix4                       inverse;
             std::vector<Part>             parts;
             uint32_t                      leaf     = ViewportPickIndex::NONE;
@@ -446,7 +446,7 @@ namespace sky::editor {
         std::set<uint32_t>                                   unknown;
         std::vector<uint32_t>                                unknownList;
         ViewportPickIndex                                    index{8ull * 1024 * 1024};
-        std::shared_ptr<const aurora::SceneGeometrySnapshot> syncing;
+        std::shared_ptr<const SceneGeometrySnapshot> syncing;
         uint64_t                                             appliedVersion = 0, indexGeneration = 1, syncEpoch = 0;
         size_t                                               syncCursor = 0, removeCursor = 0;
         bool                                                 fullSync = false;
@@ -495,7 +495,7 @@ namespace sky::editor {
         std::shared_ptr<const aurora::RenderResourcePayload> wanted;
         uint64_t                                             wantedRequest = 0, rejectedRequest = 0;
         std::optional<Key>                                   rejected;
-        std::shared_ptr<const aurora::SceneGeometrySnapshot> scene;
+        std::shared_ptr<const SceneGeometrySnapshot> scene;
         ViewportPickContext                                  context;
         ViewportPickStatistics                               stats;
 
@@ -535,7 +535,7 @@ namespace sky::editor {
             return bytes + instancePartBytes + instanceMessageBytes;
         }
         uint64_t instancePartBytes = 0, instanceMessageBytes = 0;
-        void     UpdateInstance(const aurora::SceneGeometryInstance &source)
+        void     UpdateInstance(const SceneGeometryInstance &source)
         {
             const auto partCount = source.resources ? source.resources->parts.size() : 0;
             if (partCount > 256 || (source.resources && source.resources->payloads.size() > 512) || source.message.size() > 4096 ||
@@ -654,7 +654,7 @@ namespace sky::editor {
                     unknown.insert(id);
             }
         }
-        void SyncIndex(const std::shared_ptr<const aurora::SceneGeometrySnapshot> &next)
+        void SyncIndex(const std::shared_ptr<const SceneGeometrySnapshot> &next)
         {
             const auto start = Clock::now();
             if (!next)
@@ -819,7 +819,7 @@ namespace sky::editor {
         impl->stats             = {};
         ++impl->serial;
     }
-    void CpuViewportPicker::Prepare(std::shared_ptr<const aurora::SceneGeometrySnapshot> scene, ViewportPickContext context)
+    void CpuViewportPicker::Prepare(std::shared_ptr<const SceneGeometrySnapshot> scene, ViewportPickContext context)
     {
         if (context.document != impl->context.document) {
             impl->wanted.reset();
@@ -930,9 +930,9 @@ namespace sky::editor {
             if (source.bounds)
                 merge(AABB::Transform(*source.bounds, source.world));
             if (source.resources) {
-                bool supported = source.state == aurora::SceneGeometryState::READY && !source.resources->parts.empty();
+                bool supported = source.state == SceneGeometryState::READY && !source.resources->parts.empty();
                 for (const auto &part : source.resources->parts)
-                    supported &= aurora::SupportsSceneHighlight(*source.resources, part);
+                    supported &= SupportsSceneHighlight(*source.resources, part);
                 result.surface = supported;
                 if (!result.bounds)
                     for (const auto &payload : source.resources->payloads)

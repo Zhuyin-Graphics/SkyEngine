@@ -5,6 +5,7 @@
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <deque>
 #include <editor/core/asset/AssetPreviewProvider.h>
+#include <editor/render/EditorSceneGeometryTracker.h>
 #include <editor/render/UiSnapshotProducer.h>
 
 namespace sky::editor {
@@ -36,6 +37,7 @@ namespace sky::editor {
             AssetPreviewHandle                         handle;
             Uuid                                       groundMesh, groundMaterial;
             aurora::RenderSceneProxy                   scene;
+            EditorSceneGeometryTracker                 geometry;
             std::unique_ptr<aurora::RenderSceneBridge> bridge;
             std::unique_ptr<Actor>                     ground, keyLight, fillLight;
             aurora::ViewportId                         output;

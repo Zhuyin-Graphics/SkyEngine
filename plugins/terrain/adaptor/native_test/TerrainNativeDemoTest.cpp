@@ -535,7 +535,7 @@ float4 FSMain(VSOut i) : SV_Target {
             terrainSys->SetStreamingRadii(120.f, 180.f);
             terrainSys->SetLoadBudget(64u);
 
-            renderSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::TERRAIN, 1u});
+            renderSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
             Interface<ITerrainRenderSink>::Get()->Register(*renderSource);
 
             PumpTerrainStreaming();

@@ -72,7 +72,7 @@ namespace {
 
 TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     const auto           worldA = Uuid::Create(), worldB = Uuid::Create(), textureA = Uuid::Create(), textureB = Uuid::Create();
     EXPECT_FALSE(source.GetCapabilities().SupportsGpuParticles());
@@ -120,7 +120,7 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
 
 TEST(ParticleRender, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 {
-    ParticleRenderSource        source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource        source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     SceneExtensionSourceContext context{{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}, 1, {API::VULKAN, 1}};
     FramePacket                 first;
     EXPECT_TRUE(source.Append(first, context));
@@ -151,7 +151,7 @@ TEST(ParticleRender, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 
 TEST(ParticleRender, OmitsPendingTexturesAndPublishesUntexturedFallbackOnce)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     images->pending             = true;
     const auto world            = Uuid::Create();
@@ -239,7 +239,7 @@ TEST(ParticleRender, EncodesAndValidatesMixedCpuAndGpuPayloads)
 
 TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetReplay)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto           world = Uuid::Create();
     const auto           tex   = Uuid::Create();
     auto                 images = std::make_shared<Images>();
@@ -331,7 +331,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
 
 TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
     source.Submit(Frame(world, Uuid::Create(), 1.f));
@@ -361,7 +361,7 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 
 TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstances)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images     = std::make_shared<Images>();
     const Uuid           world      = Uuid::Create();
     const Uuid           brokenTex  = Uuid::Create();
@@ -431,7 +431,7 @@ TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstance
 
 TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 42});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 42});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
     source.Submit(Frame(world, {}, 1.f));
@@ -446,13 +446,13 @@ TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
     EXPECT_FALSE(source.GetCapabilities().SupportsGpuParticles());
     SceneExtensionRetirementQueue::Get()->Drain(pending);
     ASSERT_EQ(pending.size(), 1u);
-    EXPECT_EQ(pending[0].extension, (RenderFeatureId{BuiltinRenderFeatureIndex::PARTICLE, 42}));
+    EXPECT_EQ(pending[0].extension, (RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 42}));
     EXPECT_EQ(pending[0].scene, (RenderFeatureId{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}));
 }
 
 TEST(ParticleRender, ViewIdentitiesFilterScopedEmittersAndChangeOnSessionReplacement)
 {
-    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto                            world = Uuid::Create();
     std::vector<SceneExtensionSourceView> views{{world, {0, 1}, {}}, {world, {1, 1}, {100, 0, 0}}};
     SceneExtensionSourceContext           context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {.sources = std::make_shared<ShaderFileSystem>()}};
@@ -589,7 +589,7 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
 
 TEST(ParticleRender, PublishedViewLimitRejectsWithoutReplacingValidViews)
 {
-    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto                            world = Uuid::Create();
     std::vector<SceneExtensionSourceView> views;
     for (uint32_t index = 0; index < MAX_PARTICLE_VIEWS_PER_WORLD; ++index)
@@ -686,7 +686,7 @@ TEST(ParticleRender, RejectsMalformedPayloadBoundariesAndDuplicateGpuInstances)
 
 TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplicateReset)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     images->pending             = true;
     const auto world            = Uuid::Create();
@@ -752,7 +752,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
 
 TEST(ParticleRender, ProductsShaderModeWorksWithoutSourcesAndRejectsModeSwitchMidEpoch)
 {
-    ParticleRenderSource        source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource        source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     SceneExtensionSourceContext context{{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}, 1, {API::VULKAN, 1}};
     context.shaders.mode     = ShaderResourceMode::PRODUCTS;
     context.shaders.products = FileSystemPtr(new ShaderFileSystem());

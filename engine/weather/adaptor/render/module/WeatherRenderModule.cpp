@@ -1,6 +1,7 @@
 //
 // Created on 2026/11/10.
 //
+#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
@@ -21,8 +22,10 @@ namespace sky::weather {
         {
             if (source || Interface<aurora::ISceneLightInputProvider>::Get()->GetApi())
                 return false;
-            auto candidate = std::make_unique<EnvironmentRenderSource>(
-                aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::WEATHER, ++generation}, evaluator);
+            const auto featureId = aurora::RenderContributorRegistry::Get()->AcquireFeatureId("aurora.weather");
+            if (!featureId.IsValid())
+                return false;
+            auto candidate = std::make_unique<EnvironmentRenderSource>(featureId, evaluator);
             if (!aurora::SceneRenderExtensionSourceRegistry::Get()->Register(*candidate))
                 return false;
             source = std::move(candidate);
@@ -45,7 +48,6 @@ namespace sky::weather {
         std::shared_ptr<EnvironmentFrameEvaluator> evaluator = std::make_shared<EnvironmentFrameEvaluator>();
         WeatherLightInputs                         lights{evaluator};
         std::unique_ptr<EnvironmentRenderSource>   source;
-        uint32_t                                   generation = 0;
     };
 } // namespace sky::weather
 REGISTER_MODULE_TAGGED(sky::weather::WeatherRenderModule)

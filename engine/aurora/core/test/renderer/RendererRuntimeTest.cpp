@@ -305,7 +305,7 @@ TEST_P(RendererRuntimeTest, B13TransparentFragmentsPreserveOrderAndClipAcrossQue
                    return state && state->state == RenderResourceState::RESIDENT;
                }) == 2;
     }));
-    RenderUiSnapshot snapshot;
+    editor::RenderUiSnapshot snapshot;
     snapshot.output = ui;
     for (uint32_t i = 0; i < 97; ++i) {
         const auto                 base = static_cast<uint32_t>(snapshot.vertices.size());
@@ -316,7 +316,7 @@ TEST_P(RendererRuntimeTest, B13TransparentFragmentsPreserveOrderAndClipAcrossQue
     }
     for (uint32_t i = 0; i < 3; ++i) {
         auto packet  = Packet();
-        auto encoded = EncodeRenderUiSnapshot(Name("ui"), snapshot);
+        auto encoded = editor::EncodeRenderUiSnapshot(Name("ui"), snapshot);
         ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
         packet->extensions.push_back(std::get<FrameExtensionPayload>(std::move(encoded)));
         packet->readbacks = {ui};

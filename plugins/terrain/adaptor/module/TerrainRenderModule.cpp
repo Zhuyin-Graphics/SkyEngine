@@ -2,6 +2,7 @@
 // Created on 2026/12/21.
 //
 
+#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
@@ -22,8 +23,11 @@ namespace sky::terrain {
             if (source || Interface<ITerrainRenderSink>::Get()->GetApi() != nullptr) {
                 return false;
             }
-            auto candidate = std::make_unique<TerrainRenderSource>(
-                aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::TERRAIN, ++generation});
+            const auto featureId = aurora::RenderContributorRegistry::Get()->AcquireFeatureId("aurora.terrain");
+            if (!featureId.IsValid()) {
+                return false;
+            }
+            auto candidate = std::make_unique<TerrainRenderSource>(featureId);
             if (!aurora::SceneRenderExtensionSourceRegistry::Get()->Register(*candidate)) {
                 return false;
             }
@@ -48,7 +52,6 @@ namespace sky::terrain {
 
     private:
         std::unique_ptr<TerrainRenderSource> source;
-        uint32_t                             generation = 0u;
     };
 
 } // namespace sky::terrain

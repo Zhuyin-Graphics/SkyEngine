@@ -22,7 +22,7 @@
 #include <array>
 #include <atomic>
 #include <aurora/adaptor/renderer/RendererHost.h>
-#include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <editor/render/UiRenderFeature.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/TextureToScreenFeature.h>
@@ -1423,26 +1423,26 @@ namespace sky::aurora::test {
         }
         std::shared_ptr<IFrameGraphFeature> Ui()
         {
-            auto code           = CompileHostRaster(renderer->GetInfo(), std::string(RenderUiShaderSource()));
+            auto code           = CompileHostRaster(renderer->GetInfo(), std::string(editor::RenderUiShaderSource()));
             code.blend.blendEn  = true;
             code.blend.srcColor = BlendFactor::SRC_ALPHA;
             code.blend.dstColor = BlendFactor::ONE_MINUS_SRC_ALPHA;
             code.blend.srcAlpha = BlendFactor::ONE;
             code.blend.dstAlpha = BlendFactor::ONE_MINUS_SRC_ALPHA;
-            auto created        = CreateUiRenderFeature(Name("ui"), std::move(code));
+            auto created        = editor::CreateUiRenderFeature(Name("ui"), std::move(code));
             EXPECT_TRUE(std::holds_alternative<std::shared_ptr<IFrameGraphFeature>>(created));
             return std::get<std::shared_ptr<IFrameGraphFeature>>(created);
         }
         FrameExtensionPayload UiSnapshot(ViewportId target, ViewOutputRef source, float alpha = 1)
         {
-            RenderUiSnapshot snapshot;
+            editor::RenderUiSnapshot snapshot;
             snapshot.output   = target;
             snapshot.vertices = {{0, 0, 0, 0}, {1, 0, 1, 0}, {0, 1, 0, 1}, {1, 1, 1, 1}};
             for (auto &vertex : snapshot.vertices)
                 vertex.color[3] = alpha;
             snapshot.indices = {0, 1, 2, 2, 1, 3};
             snapshot.draws   = {{source, 0, 6}};
-            auto encoded     = EncodeRenderUiSnapshot(Name("ui"), snapshot);
+            auto encoded     = editor::EncodeRenderUiSnapshot(Name("ui"), snapshot);
             EXPECT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
             return std::get<FrameExtensionPayload>(std::move(encoded));
         }

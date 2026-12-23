@@ -4,8 +4,9 @@
 
 #pragma once
 
-#include <aurora/adaptor/ILauncherSceneSource.h>
 #include <aurora/adaptor/ShaderCacheHost.h>
+#include <aurora/adaptor/renderer/ISceneProducer.h>
+#include <aurora/adaptor/renderer/RenderHostDriver.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
 #include <aurora/rhi/Core.h>
@@ -25,7 +26,7 @@ namespace sky::aurora {
     class IRendererProvider;
 
     // Reusable launcher host; Aurora.Render owns module lifecycle and runtime metadata.
-    class AuroraModule : public sky::IWindowEvent, public ILauncherSceneSource {
+    class AuroraModule : public sky::IWindowEvent, public ISceneProducerHost {
     public:
         AuroraModule();
         AuroraModule(std::unique_ptr<IRendererProvider>, FileSystemPtr bundle);
@@ -35,8 +36,8 @@ namespace sky::aurora {
         void                                                   Start();
         void                                                   Tick(float delta);
         void                                                   Shutdown();
-        std::variant<RendererError, LauncherSceneRegistration> RegisterSceneSession(std::shared_ptr<ILauncherSceneSession> session) override;
-        std::optional<RendererError>                           UnregisterSceneSession(LauncherSceneRegistration registration) override;
+        std::variant<RendererError, SceneProducerRegistration> RegisterSceneProducer(std::shared_ptr<ISceneProducer> producer) override;
+        std::optional<RendererError>                           UnregisterSceneProducer(SceneProducerRegistration registration) override;
         void                                                   OnWindowResize(const WindowResizeEvent &) override;
         void                                                   OnSurfaceChanged(const NativeWindow *) override;
         void                                                   OnWindowClose(const NativeWindow *) override;
@@ -58,6 +59,7 @@ namespace sky::aurora {
         bool                          resetScene        = false;
         std::thread::id               sceneThread;
         RendererHost                  host;
+        RenderHostDriver              driver;
         RenderSceneProxy              scene;
         std::unique_ptr<FramePacket>  pending;
         NativeWindow                 *window = nullptr;
@@ -74,9 +76,6 @@ namespace sky::aurora {
         OutputState outputState = OutputState::ABSENT;
         Extent2D    extent{1280, 720};
         Extent2D    submittedExtent{1280, 720};
-        uint64_t    sequence            = 0;
-        double      elapsedSeconds      = 0.0;
-        double      pendingDeltaSeconds = 0.0;
         uint64_t    hostEpoch         = 0;
         uint64_t    revision          = 0;
         uint64_t    viewRevision      = 0;
@@ -93,7 +92,6 @@ namespace sky::aurora {
 
         API                   mApi         = API::DEFAULT;
         bool                  providerOnly = false;
-        bool                  ownsLocalShaderCache = false;
         std::string           shaderUsagePath;
         ShaderCacheHostConfig shaderCacheConfig;
 

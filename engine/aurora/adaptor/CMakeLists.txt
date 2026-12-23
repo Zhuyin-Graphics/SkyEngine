@@ -16,7 +16,8 @@ sky_add_library(TARGET Aurora.Assets.Static STATIC
     PUBLIC_INC
         include
     LINK_LIBS
-        Aurora.Core.Static
+        Aurora.ResourceData.Static
+        Aurora.RHI.Data.Static
         Framework
         Core
 )
