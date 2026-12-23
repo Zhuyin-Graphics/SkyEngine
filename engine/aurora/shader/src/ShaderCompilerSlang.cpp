@@ -628,13 +628,6 @@ namespace sky::aurora {
         const char *profile     = SlangTargetProfile(target);
         if (slangTarget == SLANG_TARGET_UNKNOWN || !profile)
             return Fail(error, "Unsupported Slang target");
-        if (target == ShaderTarget::DXIL) {
-            uint64_t        dxcFingerprint = 0;
-            std::lock_guard globalLock(GetSlangGlobalSessionMutex());
-            auto           *globalSession = GetSlangGlobalSession();
-            if (!globalSession || !EnsureDxcLibrariesPinned(globalSession, dxcFingerprint))
-                return Fail(error, "DXIL reflection requires deployed DXC and DXIL libraries");
-        }
         slang::TargetDesc targetDesc{};
         targetDesc.format = slangTarget;
         slang::SessionDesc sessionDesc{};
@@ -652,9 +645,6 @@ namespace sky::aurora {
         slang::IGlobalSession   *localGlobal = worker.Get().EnsureGlobalSession(error);
         if (localGlobal == nullptr) {
             return false;
-        }
-        if (target == ShaderTarget::DXIL && !ConfigureWorkerDxcPath(localGlobal)) {
-            return Fail(error, "Failed to configure pinned DXC path for worker session");
         }
         Slang::ComPtr<slang::ISession> session;
         targetDesc.profile = localGlobal->findProfile(profile);
