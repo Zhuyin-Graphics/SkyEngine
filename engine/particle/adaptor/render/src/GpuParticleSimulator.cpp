@@ -224,15 +224,14 @@ namespace sky::particle {
     void GpuParticleSimulator::CommitReplacedBuffer(PooledBuffer &pb, aurora::BufferPtr newBuf, uint64_t newBytes, uint64_t oldValidBytes)
     {
         // Preserve original migrateSrc if the pool grows twice before SimulateAndBindBatch consumes the copy.
-        if (pb.initialized && pb.buf && oldValidBytes > 0u) {
+        if (pb.committed && pb.buf && oldValidBytes > 0u) {
             pb.migrateSrc   = std::move(pb.buf);
             pb.migrateBytes = std::min(oldValidBytes, pb.bytes);
         }
-        pb.buf           = std::move(newBuf);
-        pb.bytes         = std::max<uint64_t>(newBytes, 16u);
-        pb.initialized   = false;
-        pb.cachedGraphId = 0u;
-        pb.handle        = {};
+        pb.buf       = std::move(newBuf);
+        pb.bytes     = std::max<uint64_t>(newBytes, 16u);
+        pb.committed = false;
+        pb.initRecordedSeq.reset();
     }
 
     aurora::FrameOperationResult GpuParticleSimulator::EnsureShaders(aurora::FrameFeaturePrepareContext &context,
@@ -359,10 +358,8 @@ namespace sky::particle {
             auto created = context.CreatePersistentBuffer(MakeGpuStorageDesc(kSingleIndirectBytes, aurora::BufferUsageFlagBit::INDIRECT));
             if (const auto *e = std::get_if<aurora::FrameError>(&created))
                 return *e;
-            waveDispatchArgsBuf.buf           = std::get<aurora::BufferPtr>(std::move(created));
-            waveDispatchArgsBuf.bytes         = kSingleIndirectBytes;
-            waveDispatchArgsBuf.cachedGraphId = 0u;
-            waveDispatchArgsBuf.handle        = {};
+            waveDispatchArgsBuf.buf   = std::get<aurora::BufferPtr>(std::move(created));
+            waveDispatchArgsBuf.bytes = kSingleIndirectBytes;
         }
 
         const uint32_t baseGroups = (particleAlloc.Capacity() + kWorkgroupSize - 1u) / kWorkgroupSize + slotAlloc.Capacity() + 256u;
@@ -373,11 +370,9 @@ namespace sky::particle {
             auto           created  = context.CreatePersistentBuffer(MakeGpuStorageDesc(newBytes));
             if (const auto *e = std::get_if<aurora::FrameError>(&created))
                 return *e;
-            waveGroupMapBuf.buf           = std::get<aurora::BufferPtr>(std::move(created));
-            waveGroupMapBuf.bytes         = newBytes;
-            waveGroupMapBuf.cachedGraphId = 0u;
-            waveGroupMapBuf.handle        = {};
-            waveGroupMapCap               = newCap;
+            waveGroupMapBuf.buf   = std::get<aurora::BufferPtr>(std::move(created));
+            waveGroupMapBuf.bytes = newBytes;
+            waveGroupMapCap       = newCap;
         }
 
         return aurora::FrameOperationComplete{};
@@ -453,10 +448,8 @@ namespace sky::particle {
             auto created = context.CreatePersistentBuffer(MakeGpuStorageDesc(kSingleIndirectBytes, aurora::BufferUsageFlagBit::INDIRECT));
             if (const auto *e = std::get_if<aurora::FrameError>(&created))
                 return *e;
-            ribbonDispatchArgsBuf.buf           = std::get<aurora::BufferPtr>(std::move(created));
-            ribbonDispatchArgsBuf.bytes         = kSingleIndirectBytes;
-            ribbonDispatchArgsBuf.cachedGraphId = 0u;
-            ribbonDispatchArgsBuf.handle        = {};
+            ribbonDispatchArgsBuf.buf   = std::get<aurora::BufferPtr>(std::move(created));
+            ribbonDispatchArgsBuf.bytes = kSingleIndirectBytes;
         }
 
         const uint32_t minGroups =
@@ -467,11 +460,9 @@ namespace sky::particle {
             auto           created  = context.CreatePersistentBuffer(MakeGpuStorageDesc(newBytes));
             if (const auto *e = std::get_if<aurora::FrameError>(&created))
                 return *e;
-            ribbonGroupMapBuf.buf           = std::get<aurora::BufferPtr>(std::move(created));
-            ribbonGroupMapBuf.bytes         = newBytes;
-            ribbonGroupMapBuf.cachedGraphId = 0u;
-            ribbonGroupMapBuf.handle        = {};
-            ribbonGroupMapCap               = newCap;
+            ribbonGroupMapBuf.buf   = std::get<aurora::BufferPtr>(std::move(created));
+            ribbonGroupMapBuf.bytes = newBytes;
+            ribbonGroupMapCap       = newCap;
         }
 
         return aurora::FrameOperationComplete{};
@@ -563,25 +554,26 @@ namespace sky::particle {
         }
 
         if (rebuiltOp) {
-            opAtlasBuf           = std::move(nextOpBuf);
-            opAtlasBufCap        = nextOpCap;
-            opAtlasUploaded      = 0u;
-            programCachedGraphId = 0u;
+            opAtlasBuf            = std::move(nextOpBuf);
+            opAtlasBufCap         = nextOpCap;
+            opAtlasCommittedBytes = 0u;
+            programAtlasUploadSeq.reset();
         }
         if (rebuiltParam) {
-            paramAtlasBuf        = std::move(nextParamBuf);
-            paramAtlasBufCap     = nextParamCap;
-            paramAtlasUploaded   = 0u;
-            programCachedGraphId = 0u;
+            paramAtlasBuf            = std::move(nextParamBuf);
+            paramAtlasBufCap         = nextParamCap;
+            paramAtlasCommittedBytes = 0u;
+            programAtlasUploadSeq.reset();
         }
         if (rebuiltLut) {
-            lutAtlasBuf          = std::move(nextLutBuf);
-            lutAtlasBufCap       = nextLutCap;
-            lutAtlasUploaded     = 0u;
-            programCachedGraphId = 0u;
+            lutAtlasBuf            = std::move(nextLutBuf);
+            lutAtlasBufCap         = nextLutCap;
+            lutAtlasCommittedBytes = 0u;
+            programAtlasUploadSeq.reset();
         }
         programAtlas.emplace(rec.programHash, entry);
         programAtlasDirty = true;
+        programAtlasUploadSeq.reset();
         return aurora::FrameOperationComplete{};
     }
 
@@ -593,10 +585,14 @@ namespace sky::particle {
                 opAtlasCpu.clear();
                 paramAtlasCpu.clear();
                 lutAtlasCpu.clear();
-                opAtlasUploaded    = 0u;
-                paramAtlasUploaded = 0u;
-                lutAtlasUploaded   = 0u;
-                programAtlasDirty  = false;
+                opAtlasCommittedBytes    = 0u;
+                paramAtlasCommittedBytes = 0u;
+                lutAtlasCommittedBytes   = 0u;
+                pendingOpBytes           = 0u;
+                pendingParamBytes        = 0u;
+                pendingLutBytes          = 0u;
+                programAtlasDirty        = false;
+                programAtlasUploadSeq.reset();
             }
             return;
         }
@@ -646,6 +642,7 @@ namespace sky::particle {
         paramAtlasCpu     = std::move(nextParam);
         lutAtlasCpu       = std::move(nextLut);
         programAtlasDirty = true;
+        programAtlasUploadSeq.reset();
     }
 
     void GpuParticleSimulator::ReleaseRibbonSlot(RibbonSlotAlloc &slot)
@@ -728,16 +725,18 @@ namespace sky::particle {
                 return aurora::FrameError{aurora::FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate GPU particle slot"};
             }
 
-            inst.capacity              = cap;
-            inst.particleBase          = *pBase;
-            inst.particleAlignedCount  = alignedCap;
-            inst.slotId                = *sId;
-            inst.eventSlice            = UINT32_MAX;
-            inst.pingPong              = 0u;
-            inst.lastSimulatedRevision = std::nullopt;
-            inst.lastSimulatedGraphId  = 0u;
-            inst.lastResetGraphId      = 0u;
-            inst.initialized           = false;
+            inst.capacity                   = cap;
+            inst.particleBase               = *pBase;
+            inst.particleAlignedCount       = alignedCap;
+            inst.slotId                     = *sId;
+            inst.eventSlice                 = UINT32_MAX;
+            inst.pingPong                   = 0u;
+            inst.committedPingPong          = 0u;
+            inst.committedInitialized       = false;
+            inst.committedSimulatedRevision = std::nullopt;
+            inst.pendingResetSeq.reset();
+            inst.pendingSimSeq.reset();
+            inst.pendingSimRevision.reset();
         }
 
         if (rec.frameHeader.eventTriggerMask != 0u && inst.eventSlice == UINT32_MAX) {
@@ -879,16 +878,16 @@ namespace sky::particle {
                 return aurora::FrameError{aurora::FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate GPU ribbon pool range"};
             }
 
-            slot.maxPoints     = maxPts;
-            slot.metaBase      = *mBase;
-            slot.metaCount     = metaCnt;
-            slot.pointsBase    = *ptBase;
-            slot.pointsCount   = ptsCnt;
-            slot.segmentsBase  = *sgBase;
-            slot.segmentsCount = segsCnt;
-            slot.drawArgsSlot  = *dSlot;
-            slot.initialized   = false;
-            slot.builtGraphId  = 0u;
+            slot.maxPoints            = maxPts;
+            slot.metaBase             = *mBase;
+            slot.metaCount            = metaCnt;
+            slot.pointsBase           = *ptBase;
+            slot.pointsCount          = ptsCnt;
+            slot.segmentsBase         = *sgBase;
+            slot.segmentsCount        = segsCnt;
+            slot.drawArgsSlot         = *dSlot;
+            slot.committedInitialized = false;
+            slot.builtSeq.reset();
         }
         return aurora::FrameOperationComplete{};
     }
@@ -954,33 +953,25 @@ namespace sky::particle {
         if (!statePoolBuf.buf || !opAtlasBuf)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "GPU particle global pools were not prepared"};
 
-        // Probe current FrameGraph identity cleanly and provide a tiny valid dummy upload range.
-        static constexpr std::array<uint32_t, 4> kZero4{0u, 0u, 0u, 0u};
-        const auto                               upDummy = context.Upload(std::as_bytes(std::span{kZero4}), aurora::BufferUsageFlagBit::STORAGE);
-        if (const auto *e = std::get_if<aurora::FrameError>(&upDummy))
-            return *e;
-        const auto     dummyRange     = std::get<aurora::RasterBufferRange>(upDummy);
-        const uint64_t currentGraphId = dummyRange.buffer.graph;
+        const uint64_t frameSeq = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
 
         std::vector<PooledBuffer *> pendingInitCommit;
-        const auto                  importAndPreparePool = [&](PooledBuffer &pb, const char *copyLabel) -> aurora::FrameOperationResult {
+        const auto importAndPreparePool = [&](PooledBuffer &pb, const char *copyLabel,
+                                              aurora::GraphBufferHandle &outHandle) -> aurora::FrameOperationResult {
             if (!pb.buf)
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "GPU particle pool buffer not prepared"};
-            if (pb.cachedGraphId != currentGraphId) {
-                const auto imp = context.ImportBuffer(pb.buf, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, pb.initialized);
-                if (const auto *e = std::get_if<aurora::FrameError>(&imp))
-                    return *e;
-                pb.handle        = std::get<aurora::GraphBufferHandle>(imp);
-                pb.cachedGraphId = currentGraphId;
-            }
-            if (!pb.initialized) {
+            const auto imp = context.ImportBuffer(pb.buf, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, pb.committed);
+            if (const auto *e = std::get_if<aurora::FrameError>(&imp))
+                return *e;
+            outHandle = std::get<aurora::GraphBufferHandle>(imp);
+            if (!pb.committed && pb.initRecordedSeq != frameSeq) {
                 aurora::FrameComputePass    zeroPass;
                 aurora::ComputeBindingDraft zeroDraft;
                 zeroPass.shader       = zeroBufferShader;
                 zeroPass.profileLabel = "particle.gpu.zero_buffer";
                 zeroPass.sideEffect   = true;
                 zeroPass.dispatch     = aurora::CmdDispatch{1u, 1u, 1u};
-                zeroDraft.buffers.push_back({0, 9, {pb.handle, 0u, pb.bytes}, 0u, aurora::FrameAccessMode::WRITE});
+                zeroDraft.buffers.push_back({0, 9, {outHandle, 0u, pb.bytes}, 0u, aurora::FrameAccessMode::WRITE});
                 if (const auto r = aurora::SetComputeBindings(zeroPass, std::move(zeroDraft)); std::holds_alternative<aurora::FrameError>(r))
                     return r;
                 if (const auto r = context.Compute(std::move(zeroPass)); std::holds_alternative<aurora::FrameError>(r))
@@ -990,7 +981,7 @@ namespace sky::particle {
                     const auto impSrc = context.ImportBuffer(pb.migrateSrc, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, true);
                     if (const auto *e = std::get_if<aurora::FrameError>(&impSrc))
                         return *e;
-                    if (const auto r = context.Copy(aurora::BufferCopyPass{std::get<aurora::GraphBufferHandle>(impSrc), pb.handle, 0u, 0u,
+                    if (const auto r = context.Copy(aurora::BufferCopyPass{std::get<aurora::GraphBufferHandle>(impSrc), outHandle, 0u, 0u,
                                                                            pb.migrateBytes, true, copyLabel});
                         std::holds_alternative<aurora::FrameError>(r))
                         return r;
@@ -1000,29 +991,29 @@ namespace sky::particle {
             return aurora::FrameOperationComplete{};
         };
 
-        const auto importScratch = [&](ScratchBuffer &sb) -> aurora::FrameOperationResult {
+        const auto importScratch = [&](const ScratchBuffer &sb, aurora::GraphBufferHandle &outHandle) -> aurora::FrameOperationResult {
             if (!sb.buf)
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "GPU particle scratch buffer not prepared"};
-            if (sb.cachedGraphId != currentGraphId) {
-                const auto imp = context.ImportBuffer(sb.buf, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, false);
-                if (const auto *e = std::get_if<aurora::FrameError>(&imp))
-                    return *e;
-                sb.handle        = std::get<aurora::GraphBufferHandle>(imp);
-                sb.cachedGraphId = currentGraphId;
-            }
+            const auto imp = context.ImportBuffer(sb.buf, aurora::CopyBufferState::COMMON, aurora::CopyBufferState::COMMON, false);
+            if (const auto *e = std::get_if<aurora::FrameError>(&imp))
+                return *e;
+            outHandle = std::get<aurora::GraphBufferHandle>(imp);
             return aurora::FrameOperationComplete{};
         };
 
-        // 1. Import and initialize/migrate each main pool buffer independently (never clobbering ungrown live pools).
-        if (const auto r = importAndPreparePool(statePoolBuf, "particle.gpu.state_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(freePoolBuf, "particle.gpu.free_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(alivePoolBuf[0], "particle.gpu.alive0_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(alivePoolBuf[1], "particle.gpu.alive1_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(counterPoolBuf, "particle.gpu.counter_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(indirectPoolBuf, "particle.gpu.indirect_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importAndPreparePool(eventPoolBuf, "particle.gpu.event_grow_copy"); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importScratch(waveDispatchArgsBuf); std::holds_alternative<aurora::FrameError>(r)) return r;
-        if (const auto r = importScratch(waveGroupMapBuf); std::holds_alternative<aurora::FrameError>(r)) return r;
+        // 1. Import and initialize/migrate each main pool buffer independently (idempotent across views in the same frame).
+        aurora::GraphBufferHandle hStatePool{}, hFreePool{}, hCounterPool{}, hIndirectPool{}, hEventPool{};
+        aurora::GraphBufferHandle hAlivePool[2]{};
+        aurora::GraphBufferHandle hWaveDispatchArgs{}, hWaveGroupMap{};
+        if (const auto r = importAndPreparePool(statePoolBuf, "particle.gpu.state_grow_copy", hStatePool); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(freePoolBuf, "particle.gpu.free_grow_copy", hFreePool); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(alivePoolBuf[0], "particle.gpu.alive0_grow_copy", hAlivePool[0]); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(alivePoolBuf[1], "particle.gpu.alive1_grow_copy", hAlivePool[1]); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(counterPoolBuf, "particle.gpu.counter_grow_copy", hCounterPool); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(indirectPoolBuf, "particle.gpu.indirect_grow_copy", hIndirectPool); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importAndPreparePool(eventPoolBuf, "particle.gpu.event_grow_copy", hEventPool); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importScratch(waveDispatchArgsBuf, hWaveDispatchArgs); std::holds_alternative<aurora::FrameError>(r)) return r;
+        if (const auto r = importScratch(waveGroupMapBuf, hWaveGroupMap); std::holds_alternative<aurora::FrameError>(r)) return r;
 
         const uint64_t statePoolBytes    = statePoolBuf.bytes;
         const uint64_t indexPoolBytes    = freePoolBuf.bytes;
@@ -1032,29 +1023,29 @@ namespace sky::particle {
         const uint64_t waveGroupMapBytes = waveGroupMapBuf.bytes;
 
         // 2. Import and (only when dirty) upload global persistent program atlas buffers.
-        if (programCachedGraphId != currentGraphId) {
-            const auto impOp = context.ImportBuffer(opAtlasBuf,
-                                                    opAtlasUploaded > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
-                                                    aurora::CopyBufferState::SHADER_READ, opAtlasUploaded > 0u);
-            if (const auto *e = std::get_if<aurora::FrameError>(&impOp)) return *e;
-            const auto impPa = context.ImportBuffer(paramAtlasBuf,
-                                                    paramAtlasUploaded > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
-                                                    aurora::CopyBufferState::SHADER_READ, paramAtlasUploaded > 0u);
-            if (const auto *e = std::get_if<aurora::FrameError>(&impPa)) return *e;
-            const auto impLu = context.ImportBuffer(lutAtlasBuf,
-                                                    lutAtlasUploaded > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
-                                                    aurora::CopyBufferState::SHADER_READ, lutAtlasUploaded > 0u);
-            if (const auto *e = std::get_if<aurora::FrameError>(&impLu)) return *e;
-            hOpAtlas             = std::get<aurora::GraphBufferHandle>(impOp);
-            hParamAtlas          = std::get<aurora::GraphBufferHandle>(impPa);
-            hLutAtlas            = std::get<aurora::GraphBufferHandle>(impLu);
-            programCachedGraphId = currentGraphId;
-        }
-        uint64_t activeOpBytes        = opAtlasUploaded;
-        uint64_t activeParamBytes     = paramAtlasUploaded;
-        uint64_t activeLutBytes       = lutAtlasUploaded;
+        const auto impOp = context.ImportBuffer(opAtlasBuf,
+                                                opAtlasCommittedBytes > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
+                                                aurora::CopyBufferState::SHADER_READ, opAtlasCommittedBytes > 0u);
+        if (const auto *e = std::get_if<aurora::FrameError>(&impOp)) return *e;
+        const auto impPa = context.ImportBuffer(paramAtlasBuf,
+                                                paramAtlasCommittedBytes > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
+                                                aurora::CopyBufferState::SHADER_READ, paramAtlasCommittedBytes > 0u);
+        if (const auto *e = std::get_if<aurora::FrameError>(&impPa)) return *e;
+        const auto impLu = context.ImportBuffer(lutAtlasBuf,
+                                                lutAtlasCommittedBytes > 0u ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON,
+                                                aurora::CopyBufferState::SHADER_READ, lutAtlasCommittedBytes > 0u);
+        if (const auto *e = std::get_if<aurora::FrameError>(&impLu)) return *e;
+        const auto hOpAtlas    = std::get<aurora::GraphBufferHandle>(impOp);
+        const auto hParamAtlas = std::get<aurora::GraphBufferHandle>(impPa);
+        const auto hLutAtlas   = std::get<aurora::GraphBufferHandle>(impLu);
+
+        const bool needProgramUpload =
+            (programAtlasDirty || opAtlasCommittedBytes == 0u || paramAtlasCommittedBytes == 0u || lutAtlasCommittedBytes == 0u);
+        uint64_t activeOpBytes        = (programAtlasUploadSeq == frameSeq) ? pendingOpBytes : opAtlasCommittedBytes;
+        uint64_t activeParamBytes     = (programAtlasUploadSeq == frameSeq) ? pendingParamBytes : paramAtlasCommittedBytes;
+        uint64_t activeLutBytes       = (programAtlasUploadSeq == frameSeq) ? pendingLutBytes : lutAtlasCommittedBytes;
         bool     uploadedProgramAtlas = false;
-        if (programAtlasDirty || opAtlasUploaded == 0u || paramAtlasUploaded == 0u || lutAtlasUploaded == 0u) {
+        if (needProgramUpload && programAtlasUploadSeq != frameSeq) {
             if (const auto r = UploadIntoPersistent(context, hOpAtlas, opAtlasCpu); std::holds_alternative<aurora::FrameError>(r))
                 return r;
             if (const auto r = UploadIntoPersistent(context, hParamAtlas, paramAtlasCpu); std::holds_alternative<aurora::FrameError>(r))
@@ -1098,15 +1089,16 @@ namespace sky::particle {
                 std::memcpy(combinedDynBytes.data() + start, rec.dynamicArenaBytes.data(), rec.dynamicArenaBytes.size());
             }
 
-            const bool wantReset =
-                (!iIt->second.initialized || (rec.resetRequested && iIt->second.lastResetGraphId != currentGraphId));
-            const bool alreadySimmedInGraph = (iIt->second.lastSimulatedGraphId == currentGraphId);
-            const bool alreadySimmedRev     = (rec.worldRevision != 0u && iIt->second.lastSimulatedRevision.has_value() &&
-                                               *iIt->second.lastSimulatedRevision == rec.worldRevision);
-            const bool alreadySimmed        = (iIt->second.initialized && !wantReset && (alreadySimmedInGraph || alreadySimmedRev));
+            const bool isInitialized        = iIt->second.committedInitialized || iIt->second.pendingResetSeq.has_value();
+            const bool alreadyResetInFrame  = (iIt->second.pendingResetSeq == frameSeq);
+            const bool wantReset            = (!isInitialized || (rec.resetRequested && !alreadyResetInFrame));
+            const bool alreadySimmedInFrame = (iIt->second.pendingSimSeq == frameSeq);
+            const bool alreadySimmedRev     = (rec.worldRevision != 0u && iIt->second.committedSimulatedRevision.has_value() &&
+                                               *iIt->second.committedSimulatedRevision == rec.worldRevision);
+            const bool alreadySimmed        = (isInitialized && !wantReset && (alreadySimmedInFrame || alreadySimmedRev));
             if (wantReset || (rec.simulateThisFrame && !alreadySimmed)) {
                 didReset[i] = wantReset;
-                willSim[i]  = rec.simulateThisFrame && !alreadySimmedInGraph;
+                willSim[i]  = rec.simulateThisFrame && !alreadySimmedInFrame;
             }
         }
 
@@ -1162,9 +1154,9 @@ namespace sky::particle {
             draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 1, emittersRange, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 2, waveIdxRange, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 4, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 6, {waveDispatchArgsBuf.handle, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
-            draft.buffers.push_back({0, 7, {waveGroupMapBuf.handle, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::WRITE});
+            draft.buffers.push_back({0, 4, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 6, {hWaveDispatchArgs, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
+            draft.buffers.push_back({0, 7, {hWaveGroupMap, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::WRITE});
             if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
             return context.Compute(std::move(pass));
         };
@@ -1179,20 +1171,20 @@ namespace sky::particle {
             pass.shader       = simulateShader;
             pass.profileLabel = "particle.gpu.simulate_batch";
             pass.sideEffect   = true;
-            pass.dispatch     = aurora::ComputeIndirectDispatch{{waveDispatchArgsBuf.handle, 0u, sizeof(aurora::CmdDispatch)}};
+            pass.dispatch     = aurora::ComputeIndirectDispatch{{hWaveDispatchArgs, 0u, sizeof(aurora::CmdDispatch)}};
             draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 1, emittersRange, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 2, {waveGroupMapBuf.handle, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 3, {statePoolBuf.handle, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 4, {freePoolBuf.handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 5, {alivePoolBuf[0].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 6, {alivePoolBuf[1].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 7, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 2, {hWaveGroupMap, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::READ});
+            draft.buffers.push_back({0, 3, {hStatePool, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 4, {hFreePool, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 5, {hAlivePool[0], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 6, {hAlivePool[1], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 7, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             draft.buffers.push_back({0, 8, {hOpAtlas, 0, activeOpBytes}, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 9, {hParamAtlas, 0, activeParamBytes}, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 10, dynBatchRange, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 11, {hLutAtlas, 0, activeLutBytes}, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 12, {eventPoolBuf.handle, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 12, {hEventPool, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
             return context.Compute(std::move(pass));
         };
@@ -1213,8 +1205,8 @@ namespace sky::particle {
             draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 1, emittersRange, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 2, waveIdxRange, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 4, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 5, {indirectPoolBuf.handle, 0, indirectPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 4, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 5, {hIndirectPool, 0, indirectPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
             return context.Compute(std::move(pass));
         };
@@ -1239,16 +1231,16 @@ namespace sky::particle {
             draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 1, emittersRange, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 2, mapRange, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 3, {statePoolBuf.handle, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 4, {freePoolBuf.handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 5, {alivePoolBuf[0].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 6, {alivePoolBuf[1].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 7, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 3, {hStatePool, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 4, {hFreePool, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 5, {hAlivePool[0], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 6, {hAlivePool[1], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 7, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             draft.buffers.push_back({0, 8, {hOpAtlas, 0, activeOpBytes}, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 9, {hParamAtlas, 0, activeParamBytes}, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 10, dynBatchRange, 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 11, {hLutAtlas, 0, activeLutBytes}, 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 12, {eventPoolBuf.handle, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 12, {hEventPool, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
             return context.Compute(std::move(pass));
         };
@@ -1292,12 +1284,12 @@ namespace sky::particle {
             draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 1, std::get<aurora::RasterBufferRange>(upEm), 0, aurora::FrameAccessMode::READ});
             draft.buffers.push_back({0, 2, std::get<aurora::RasterBufferRange>(upMap), 0, aurora::FrameAccessMode::READ});
-            draft.buffers.push_back({0, 3, {statePoolBuf.handle, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 4, {freePoolBuf.handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 5, {alivePoolBuf[0].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 6, {alivePoolBuf[1].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 7, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-            draft.buffers.push_back({0, 8, {indirectPoolBuf.handle, 0, indirectPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 3, {hStatePool, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 4, {hFreePool, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 5, {hAlivePool[0], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 6, {hAlivePool[1], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 7, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+            draft.buffers.push_back({0, 8, {hIndirectPool, 0, indirectPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
             if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
             if (const auto r = context.Compute(std::move(pass)); std::holds_alternative<aurora::FrameError>(r)) return r;
         }
@@ -1430,7 +1422,7 @@ namespace sky::particle {
                 draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
                 draft.buffers.push_back({0, 1, std::get<aurora::RasterBufferRange>(upEm), 0, aurora::FrameAccessMode::READ});
                 draft.buffers.push_back({0, 2, std::get<aurora::RasterBufferRange>(upWi), 0, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({0, 4, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                draft.buffers.push_back({0, 4, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
                 if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
                 if (const auto r = context.Compute(std::move(pass)); std::holds_alternative<aurora::FrameError>(r)) return r;
             }
@@ -1482,7 +1474,8 @@ namespace sky::particle {
                                         waveDepth[parentRecIt->second] >= waveDepth[idx])
                                         continue;
                                     const auto &parentInst = *instPtrs[parentRecIt->second];
-                                    if ((!parentInst.initialized && !didReset[parentRecIt->second]) || parentInst.eventSlice == UINT32_MAX)
+                                    const bool  parentInit = parentInst.committedInitialized || parentInst.pendingResetSeq.has_value();
+                                    if ((!parentInit && !didReset[parentRecIt->second]) || parentInst.eventSlice == UINT32_MAX)
                                         continue;
                                     GpuBatchSubEmitterLink bl;
                                     bl.rule            = link.header;
@@ -1532,11 +1525,16 @@ namespace sky::particle {
                         if (const auto *e = std::get_if<aurora::FrameError>(&upLinks)) return *e;
                         const auto linksRange = std::get<aurora::RasterBufferRange>(upLinks);
 
-                        aurora::RasterBufferRange cpuEvRange = dummyRange;
+                        aurora::RasterBufferRange cpuEvRange{};
                         if (!cpuEventsBlob.empty()) {
                             const auto upCpuEv = context.Upload(cpuEventsBlob, aurora::BufferUsageFlagBit::STORAGE);
                             if (const auto *e = std::get_if<aurora::FrameError>(&upCpuEv)) return *e;
                             cpuEvRange = std::get<aurora::RasterBufferRange>(upCpuEv);
+                        } else {
+                            static constexpr std::array<uint32_t, 4> kZero4{0u, 0u, 0u, 0u};
+                            const auto upZero = context.Upload(std::as_bytes(std::span{kZero4}), aurora::BufferUsageFlagBit::STORAGE);
+                            if (const auto *e = std::get_if<aurora::FrameError>(&upZero)) return *e;
+                            cpuEvRange = std::get<aurora::RasterBufferRange>(upZero);
                         }
 
                         GpuBatchDispatchParams prepBp{static_cast<uint32_t>(subLinks.size()), 0u, waveGroupMapCap, 0u};
@@ -1553,9 +1551,9 @@ namespace sky::particle {
                             prepPass.dispatch     = aurora::CmdDispatch{1u, 1u, 1u};
                             prepDraft.buffers.push_back({0, 0, prepHb.range, prepHb.dynamicOffset, aurora::FrameAccessMode::READ});
                             prepDraft.buffers.push_back({0, 3, linksRange, 0, aurora::FrameAccessMode::READ});
-                            prepDraft.buffers.push_back({0, 4, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                            prepDraft.buffers.push_back({0, 6, {waveDispatchArgsBuf.handle, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
-                            prepDraft.buffers.push_back({0, 7, {waveGroupMapBuf.handle, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::WRITE});
+                            prepDraft.buffers.push_back({0, 4, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            prepDraft.buffers.push_back({0, 6, {hWaveDispatchArgs, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
+                            prepDraft.buffers.push_back({0, 7, {hWaveGroupMap, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::WRITE});
                             if (const auto r = aurora::SetComputeBindings(prepPass, std::move(prepDraft)); std::holds_alternative<aurora::FrameError>(r))
                                 return r;
                             if (const auto r = context.Compute(std::move(prepPass)); std::holds_alternative<aurora::FrameError>(r))
@@ -1567,20 +1565,20 @@ namespace sky::particle {
                             evPass.shader       = spawnFromEventsShader;
                             evPass.profileLabel = "particle.gpu.spawn_from_events_batch";
                             evPass.sideEffect   = true;
-                            evPass.dispatch     = aurora::ComputeIndirectDispatch{{waveDispatchArgsBuf.handle, 0u, sizeof(aurora::CmdDispatch)}};
+                            evPass.dispatch     = aurora::ComputeIndirectDispatch{{hWaveDispatchArgs, 0u, sizeof(aurora::CmdDispatch)}};
                             evDraft.buffers.push_back({0, 0, prepHb.range, prepHb.dynamicOffset, aurora::FrameAccessMode::READ});
                             evDraft.buffers.push_back({0, 1, emRange, 0, aurora::FrameAccessMode::READ});
-                            evDraft.buffers.push_back({0, 2, {waveGroupMapBuf.handle, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::READ});
-                            evDraft.buffers.push_back({0, 3, {statePoolBuf.handle, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                            evDraft.buffers.push_back({0, 4, {freePoolBuf.handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                            evDraft.buffers.push_back({0, 5, {alivePoolBuf[0].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                            evDraft.buffers.push_back({0, 6, {alivePoolBuf[1].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                            evDraft.buffers.push_back({0, 7, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 2, {hWaveGroupMap, 0, waveGroupMapBytes}, 0, aurora::FrameAccessMode::READ});
+                            evDraft.buffers.push_back({0, 3, {hStatePool, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 4, {hFreePool, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 5, {hAlivePool[0], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 6, {hAlivePool[1], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 7, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
                             evDraft.buffers.push_back({0, 8, {hOpAtlas, 0, activeOpBytes}, 0, aurora::FrameAccessMode::READ});
                             evDraft.buffers.push_back({0, 9, {hParamAtlas, 0, activeParamBytes}, 0, aurora::FrameAccessMode::READ});
                             evDraft.buffers.push_back({0, 10, dynBatchRange, 0, aurora::FrameAccessMode::READ});
                             evDraft.buffers.push_back({0, 11, {hLutAtlas, 0, activeLutBytes}, 0, aurora::FrameAccessMode::READ});
-                            evDraft.buffers.push_back({0, 12, {eventPoolBuf.handle, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                            evDraft.buffers.push_back({0, 12, {hEventPool, 0, eventPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
                             evDraft.buffers.push_back({0, 13, linksRange, 0, aurora::FrameAccessMode::READ});
                             evDraft.buffers.push_back({0, 14, cpuEvRange, 0, aurora::FrameAccessMode::READ});
                             if (const auto r = aurora::SetComputeBindings(evPass, std::move(evDraft)); std::holds_alternative<aurora::FrameError>(r))
@@ -1611,8 +1609,9 @@ namespace sky::particle {
         // 6b. Batched per-mesh-renderer indirect draw argument update (1 dispatch when any GPU mesh renderer needs refresh).
         std::vector<GpuGroupTask>    meshDrawTasks;
         std::vector<MeshSlotAlloc *> builtMeshSlots;
+        aurora::GraphBufferHandle    hMeshIndirectPool{};
         if (meshIndirectPoolBuf.buf) {
-            if (const auto r = importAndPreparePool(meshIndirectPoolBuf, "particle.gpu.mesh_indirect_grow_copy");
+            if (const auto r = importAndPreparePool(meshIndirectPoolBuf, "particle.gpu.mesh_indirect_grow_copy", hMeshIndirectPool);
                 std::holds_alternative<aurora::FrameError>(r))
                 return r;
             for (size_t i = 0u; i < N; ++i) {
@@ -1624,7 +1623,7 @@ namespace sky::particle {
                     auto &mSlot = inst.meshSlots[rIdx];
                     if (mSlot.drawArgsSlot == UINT32_MAX)
                         continue;
-                    if (didSimThisFrame[i] || didReset[i] || mSlot.dirty) {
+                    if (didSimThisFrame[i] || didReset[i] || (mSlot.dirty && mSlot.builtSeq != frameSeq)) {
                         meshDrawTasks.push_back({inst.slotId * kCounterStrideUints, mSlot.drawArgsSlot, mSlot.vertexCount, inst.capacity});
                         builtMeshSlots.push_back(&mSlot);
                     }
@@ -1645,8 +1644,8 @@ namespace sky::particle {
                 pass.sideEffect   = true;
                 pass.dispatch     = aurora::CmdDispatch{(cnt + kWorkgroupSize - 1u) / kWorkgroupSize, 1u, 1u};
                 draft.buffers.push_back({0, 0, hb.range, hb.dynamicOffset, aurora::FrameAccessMode::READ});
-                draft.buffers.push_back({0, 4, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                draft.buffers.push_back({0, 5, {meshIndirectPoolBuf.handle, 0, meshIndirectPoolBuf.bytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                draft.buffers.push_back({0, 4, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                draft.buffers.push_back({0, 5, {hMeshIndirectPool, 0, meshIndirectPoolBuf.bytes}, 0, aurora::FrameAccessMode::READ_WRITE});
                 draft.buffers.push_back({0, 8, std::get<aurora::RasterBufferRange>(upTasks), 0, aurora::FrameAccessMode::READ});
                 if (const auto r = aurora::SetComputeBindings(pass, std::move(draft)); std::holds_alternative<aurora::FrameError>(r)) return r;
                 if (const auto r = context.Compute(std::move(pass)); std::holds_alternative<aurora::FrameError>(r)) return r;
@@ -1666,7 +1665,7 @@ namespace sky::particle {
                 if (r.type != ParticleRendererType::RIBBON || rIdx >= inst.ribbonSlots.size())
                     continue;
                 auto &rSlot = inst.ribbonSlots[rIdx];
-                if (rSlot.drawArgsSlot == UINT32_MAX || rSlot.builtGraphId == currentGraphId)
+                if (rSlot.drawArgsSlot == UINT32_MAX || rSlot.builtSeq == frameSeq)
                     continue;
 
                 GpuRibbonRenderParams ribbonCfg;
@@ -1683,7 +1682,7 @@ namespace sky::particle {
                 rd.counts[0]      = inst.capacity;
                 rd.counts[1]      = rSlot.maxPoints;
                 rd.counts[2]      = (static_cast<ParticleSimSpace>(rec.frameHeader.simSpace) == ParticleSimSpace::LOCAL) ? 1u : 0u;
-                rd.counts[3]      = (didSimThisFrame[i] || didReset[i] || !rSlot.initialized) ? 1u : 0u;
+                rd.counts[3]      = (didSimThisFrame[i] || didReset[i] || !rSlot.committedInitialized) ? 1u : 0u;
                 rd.pool[0]        = inst.particleBase;
                 rd.pool[1]        = inst.particleBase;
                 rd.pool[2]        = inst.slotId * kCounterStrideUints;
@@ -1696,7 +1695,7 @@ namespace sky::particle {
                 const uint32_t rbIdx = static_cast<uint32_t>(ribbonDescs.size());
                 ribbonDescs.push_back(rd);
                 builtRibbonSlots.push_back(&rSlot);
-                if (!rSlot.initialized || didReset[i]) {
+                if (!rSlot.committedInitialized || didReset[i]) {
                     const uint32_t groups = (inst.capacity + kWorkgroupSize - 1u) / kWorkgroupSize;
                     for (uint32_t g = 0u; g < groups; ++g)
                         ribbonClearTasks.push_back({rbIdx, g * kWorkgroupSize, inst.capacity, 0u});
@@ -1704,21 +1703,23 @@ namespace sky::particle {
             }
         }
 
+        aurora::GraphBufferHandle hRibbonMetaPool{}, hRibbonPointsPool{}, hRibbonSegmentsPool{}, hRibbonDrawArgsPool{};
+        aurora::GraphBufferHandle hRibbonDispatchArgs{}, hRibbonGroupMap{};
         if (ribbonMetaPoolBuf.buf != nullptr) {
-            if (const auto r = importAndPreparePool(ribbonMetaPoolBuf, "particle.gpu.ribbon_meta_grow_copy");
+            if (const auto r = importAndPreparePool(ribbonMetaPoolBuf, "particle.gpu.ribbon_meta_grow_copy", hRibbonMetaPool);
                 std::holds_alternative<aurora::FrameError>(r))
                 return r;
-            if (const auto r = importAndPreparePool(ribbonPointsPoolBuf, "particle.gpu.ribbon_pts_grow_copy");
+            if (const auto r = importAndPreparePool(ribbonPointsPoolBuf, "particle.gpu.ribbon_pts_grow_copy", hRibbonPointsPool);
                 std::holds_alternative<aurora::FrameError>(r))
                 return r;
-            if (const auto r = importAndPreparePool(ribbonSegmentsPoolBuf, "particle.gpu.ribbon_seg_grow_copy");
+            if (const auto r = importAndPreparePool(ribbonSegmentsPoolBuf, "particle.gpu.ribbon_seg_grow_copy", hRibbonSegmentsPool);
                 std::holds_alternative<aurora::FrameError>(r))
                 return r;
-            if (const auto r = importAndPreparePool(ribbonDrawArgsPoolBuf, "particle.gpu.ribbon_draw_grow_copy");
+            if (const auto r = importAndPreparePool(ribbonDrawArgsPoolBuf, "particle.gpu.ribbon_draw_grow_copy", hRibbonDrawArgsPool);
                 std::holds_alternative<aurora::FrameError>(r))
                 return r;
-            if (const auto r = importScratch(ribbonDispatchArgsBuf); std::holds_alternative<aurora::FrameError>(r)) return r;
-            if (const auto r = importScratch(ribbonGroupMapBuf); std::holds_alternative<aurora::FrameError>(r)) return r;
+            if (const auto r = importScratch(ribbonDispatchArgsBuf, hRibbonDispatchArgs); std::holds_alternative<aurora::FrameError>(r)) return r;
+            if (const auto r = importScratch(ribbonGroupMapBuf, hRibbonGroupMap); std::holds_alternative<aurora::FrameError>(r)) return r;
 
             const uint64_t ribMetaBytes   = ribbonMetaPoolBuf.bytes;
             const uint64_t ribPtsBytes    = ribbonPointsPoolBuf.bytes;
@@ -1746,9 +1747,9 @@ namespace sky::particle {
                     clrPass.dispatch     = aurora::CmdDispatch{static_cast<uint32_t>(ribbonClearTasks.size()), 1u, 1u};
                     clrDraft.buffers.push_back({0, 0, clrHb.range, clrHb.dynamicOffset, aurora::FrameAccessMode::READ});
                     clrDraft.buffers.push_back({0, 1, ribRange, 0, aurora::FrameAccessMode::READ});
-                    clrDraft.buffers.push_back({0, 6, {ribbonMetaPoolBuf.handle, 0, ribMetaBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    clrDraft.buffers.push_back({0, 7, {ribbonPointsPoolBuf.handle, 0, ribPtsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    clrDraft.buffers.push_back({0, 9, {ribbonDrawArgsPoolBuf.handle, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    clrDraft.buffers.push_back({0, 6, {hRibbonMetaPool, 0, ribMetaBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    clrDraft.buffers.push_back({0, 7, {hRibbonPointsPool, 0, ribPtsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    clrDraft.buffers.push_back({0, 9, {hRibbonDrawArgsPool, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
                     clrDraft.buffers.push_back({0, 12, std::get<aurora::RasterBufferRange>(upClrMap), 0, aurora::FrameAccessMode::READ});
                     if (const auto r = aurora::SetComputeBindings(clrPass, std::move(clrDraft)); std::holds_alternative<aurora::FrameError>(r))
                         return r;
@@ -1770,10 +1771,10 @@ namespace sky::particle {
                     prepPass.dispatch     = aurora::CmdDispatch{1u, 1u, 1u};
                     prepDraft.buffers.push_back({0, 0, ribHb.range, ribHb.dynamicOffset, aurora::FrameAccessMode::READ});
                     prepDraft.buffers.push_back({0, 1, ribRange, 0, aurora::FrameAccessMode::READ});
-                    prepDraft.buffers.push_back({0, 5, {counterPoolBuf.handle, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ});
-                    prepDraft.buffers.push_back({0, 9, {ribbonDrawArgsPoolBuf.handle, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    prepDraft.buffers.push_back({0, 10, {ribbonDispatchArgsBuf.handle, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
-                    prepDraft.buffers.push_back({0, 11, {ribbonGroupMapBuf.handle, 0, ribGrpMapBytes}, 0, aurora::FrameAccessMode::WRITE});
+                    prepDraft.buffers.push_back({0, 5, {hCounterPool, 0, counterPoolBytes}, 0, aurora::FrameAccessMode::READ});
+                    prepDraft.buffers.push_back({0, 9, {hRibbonDrawArgsPool, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    prepDraft.buffers.push_back({0, 10, {hRibbonDispatchArgs, 0, kSingleIndirectBytes}, 0, aurora::FrameAccessMode::WRITE});
+                    prepDraft.buffers.push_back({0, 11, {hRibbonGroupMap, 0, ribGrpMapBytes}, 0, aurora::FrameAccessMode::WRITE});
                     if (const auto r = aurora::SetComputeBindings(prepPass, std::move(prepDraft)); std::holds_alternative<aurora::FrameError>(r))
                         return r;
                     if (const auto r = context.Compute(std::move(prepPass)); std::holds_alternative<aurora::FrameError>(r))
@@ -1785,17 +1786,17 @@ namespace sky::particle {
                     updPass.shader       = updateAndBuildRibbonShader;
                     updPass.profileLabel = "particle.gpu.ribbon_build_batch";
                     updPass.sideEffect   = true;
-                    updPass.dispatch     = aurora::ComputeIndirectDispatch{{ribbonDispatchArgsBuf.handle, 0u, sizeof(aurora::CmdDispatch)}};
+                    updPass.dispatch     = aurora::ComputeIndirectDispatch{{hRibbonDispatchArgs, 0u, sizeof(aurora::CmdDispatch)}};
                     updDraft.buffers.push_back({0, 0, ribHb.range, ribHb.dynamicOffset, aurora::FrameAccessMode::READ});
                     updDraft.buffers.push_back({0, 1, ribRange, 0, aurora::FrameAccessMode::READ});
-                    updDraft.buffers.push_back({0, 2, {statePoolBuf.handle, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ});
-                    updDraft.buffers.push_back({0, 3, {alivePoolBuf[0].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ});
-                    updDraft.buffers.push_back({0, 4, {alivePoolBuf[1].handle, 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ});
-                    updDraft.buffers.push_back({0, 6, {ribbonMetaPoolBuf.handle, 0, ribMetaBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    updDraft.buffers.push_back({0, 7, {ribbonPointsPoolBuf.handle, 0, ribPtsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    updDraft.buffers.push_back({0, 8, {ribbonSegmentsPoolBuf.handle, 0, ribSegsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    updDraft.buffers.push_back({0, 9, {ribbonDrawArgsPoolBuf.handle, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
-                    updDraft.buffers.push_back({0, 12, {ribbonGroupMapBuf.handle, 0, ribGrpMapBytes}, 0, aurora::FrameAccessMode::READ});
+                    updDraft.buffers.push_back({0, 2, {hStatePool, 0, statePoolBytes}, 0, aurora::FrameAccessMode::READ});
+                    updDraft.buffers.push_back({0, 3, {hAlivePool[0], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ});
+                    updDraft.buffers.push_back({0, 4, {hAlivePool[1], 0, indexPoolBytes}, 0, aurora::FrameAccessMode::READ});
+                    updDraft.buffers.push_back({0, 6, {hRibbonMetaPool, 0, ribMetaBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    updDraft.buffers.push_back({0, 7, {hRibbonPointsPool, 0, ribPtsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    updDraft.buffers.push_back({0, 8, {hRibbonSegmentsPool, 0, ribSegsBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    updDraft.buffers.push_back({0, 9, {hRibbonDrawArgsPool, 0, ribDrawBytes}, 0, aurora::FrameAccessMode::READ_WRITE});
+                    updDraft.buffers.push_back({0, 12, {hRibbonGroupMap, 0, ribGrpMapBytes}, 0, aurora::FrameAccessMode::READ});
                     if (const auto r = aurora::SetComputeBindings(updPass, std::move(updDraft)); std::holds_alternative<aurora::FrameError>(r))
                         return r;
                     if (const auto r = context.Compute(std::move(updPass)); std::holds_alternative<aurora::FrameError>(r))
@@ -1812,7 +1813,7 @@ namespace sky::particle {
             if (rec.frameHeader.simSpace >= static_cast<uint32_t>(ParticleSimSpace::END))
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Invalid GPU particle simSpace"};
 
-            const auto     hActiveAlive = (simPingPong[i] == 0u) ? alivePoolBuf[0].handle : alivePoolBuf[1].handle;
+            const auto     hActiveAlive = (simPingPong[i] == 0u) ? hAlivePool[0] : hAlivePool[1];
             const uint64_t stateOff     = static_cast<uint64_t>(inst.particleBase) * sizeof(ParticleState);
             const uint64_t stateSz      = static_cast<uint64_t>(inst.capacity) * sizeof(ParticleState);
             const uint64_t indexOff     = static_cast<uint64_t>(inst.particleBase) * sizeof(uint32_t);
@@ -1824,10 +1825,10 @@ namespace sky::particle {
             binding.worldRevision    = rec.worldRevision;
             binding.elapsedTime      = rec.frameHeader.timing.y;
             binding.capacity         = inst.capacity;
-            binding.stateBuffer      = {statePoolBuf.handle, stateOff, stateSz};
+            binding.stateBuffer      = {hStatePool, stateOff, stateSz};
             binding.aliveIndexBuffer = {hActiveAlive, indexOff, indexSz};
             binding.useIndirection   = true;
-            binding.indirectDraw     = aurora::RasterIndirectDraw{{indirectPoolBuf.handle, indSlotBase + 16u, sizeof(aurora::CmdDrawLinear)}, 1u, 0u};
+            binding.indirectDraw     = aurora::RasterIndirectDraw{{hIndirectPool, indSlotBase + 16u, sizeof(aurora::CmdDrawLinear)}, 1u, 0u};
             binding.emitterToWorld   = rec.frameHeader.emitterToWorld;
             binding.simSpace         = static_cast<ParticleSimSpace>(rec.frameHeader.simSpace);
             binding.subUvColumns     = std::max(1u, rec.frameHeader.subUvCols);
@@ -1838,60 +1839,151 @@ namespace sky::particle {
             for (size_t rIdx = 0u; rIdx < rec.renderers.size(); ++rIdx) {
                 const auto &r = rec.renderers[rIdx];
                 if (r.type == ParticleRendererType::RIBBON && rIdx < inst.ribbonSlots.size() &&
-                    inst.ribbonSlots[rIdx].drawArgsSlot != UINT32_MAX && ribbonSegmentsPoolBuf.handle.graph != 0u) {
+                    inst.ribbonSlots[rIdx].drawArgsSlot != UINT32_MAX && hRibbonSegmentsPool.graph != 0u) {
                     const auto &rs               = inst.ribbonSlots[rIdx];
                     binding.gpuRibbonDraws[rIdx] = ParticleGpuRibbonDraw{
-                        .segments     = {ribbonSegmentsPoolBuf.handle, static_cast<uint64_t>(rs.segmentsBase) * 96u,
+                        .segments     = {hRibbonSegmentsPool, static_cast<uint64_t>(rs.segmentsBase) * 96u,
                                          static_cast<uint64_t>(rs.segmentsCount) * 96u},
                         .indirectDraw = aurora::RasterIndirectDraw{
-                            {ribbonDrawArgsPoolBuf.handle, static_cast<uint64_t>(rs.drawArgsSlot) * kRibbonDrawSlotBytes, sizeof(aurora::CmdDrawLinear)},
+                            {hRibbonDrawArgsPool, static_cast<uint64_t>(rs.drawArgsSlot) * kRibbonDrawSlotBytes, sizeof(aurora::CmdDrawLinear)},
                             1u, 0u},
                     };
                 } else if (r.type == ParticleRendererType::MESH && rIdx < inst.meshSlots.size() &&
-                           inst.meshSlots[rIdx].drawArgsSlot != UINT32_MAX && meshIndirectPoolBuf.handle.graph != 0u) {
+                           inst.meshSlots[rIdx].drawArgsSlot != UINT32_MAX && hMeshIndirectPool.graph != 0u) {
                     const uint64_t meshSlotOff         = static_cast<uint64_t>(inst.meshSlots[rIdx].drawArgsSlot) * kMeshDrawSlotBytes;
                     binding.gpuMeshIndirectDraws[rIdx] = aurora::RasterIndirectDraw{
-                        {meshIndirectPoolBuf.handle, meshSlotOff, sizeof(aurora::CmdDrawLinear)}, 1u, 0u};
+                        {hMeshIndirectPool, meshSlotOff, sizeof(aurora::CmdDrawLinear)}, 1u, 0u};
                 }
             }
         }
 
-        // 9. Commit persistent state only after all GPU passes and bindings succeeded cleanly.
-        for (auto *pb : pendingInitCommit) {
-            pb->initialized  = true;
-            pb->migrateSrc   = nullptr;
-            pb->migrateBytes = 0u;
-        }
+        // 9. Record in-flight frame state; persistent commit happens in OnFrameCommitted and rollback in OnFrameDiscarded.
+        for (auto *pb : pendingInitCommit)
+            pb->initRecordedSeq = frameSeq;
         if (uploadedProgramAtlas) {
-            opAtlasUploaded    = activeOpBytes;
-            paramAtlasUploaded = activeParamBytes;
-            lutAtlasUploaded   = activeLutBytes;
-            programAtlasDirty  = false;
+            pendingOpBytes        = activeOpBytes;
+            pendingParamBytes     = activeParamBytes;
+            pendingLutBytes       = activeLutBytes;
+            programAtlasUploadSeq = frameSeq;
         }
         for (size_t i = 0u; i < N; ++i) {
             auto &inst    = *instPtrs[i];
             inst.pingPong = simPingPong[i];
-            if (didReset[i]) {
-                inst.initialized      = true;
-                inst.lastResetGraphId = currentGraphId;
-                if (!didSimThisFrame[i])
-                    inst.lastSimulatedRevision = std::nullopt;
-            }
+            if (didReset[i])
+                inst.pendingResetSeq = frameSeq;
             if (didSimThisFrame[i]) {
-                inst.lastSimulatedGraphId = currentGraphId;
-                if (records[i].worldRevision != 0u)
-                    inst.lastSimulatedRevision = records[i].worldRevision;
+                inst.pendingSimSeq      = frameSeq;
+                inst.pendingSimRevision = (records[i].worldRevision != 0u) ? std::optional{records[i].worldRevision} : std::nullopt;
             }
         }
         for (auto *mSlot : builtMeshSlots)
-            mSlot->dirty = false;
-        for (auto *rSlot : builtRibbonSlots) {
-            rSlot->initialized  = true;
-            rSlot->builtGraphId = currentGraphId;
-        }
+            mSlot->builtSeq = frameSeq;
+        for (auto *rSlot : builtRibbonSlots)
+            rSlot->builtSeq = frameSeq;
 
         outBindings = std::move(builtBindings);
         return aurora::FrameOperationComplete{};
+    }
+
+    void GpuParticleSimulator::OnFrameCommitted(uint64_t sequence)
+    {
+        auto commitPool = [sequence](PooledBuffer &pb) {
+            if (pb.initRecordedSeq && *pb.initRecordedSeq <= sequence) {
+                pb.committed    = true;
+                pb.migrateSrc   = nullptr;
+                pb.migrateBytes = 0u;
+                pb.initRecordedSeq.reset();
+            }
+        };
+        commitPool(statePoolBuf);
+        commitPool(freePoolBuf);
+        commitPool(alivePoolBuf[0]);
+        commitPool(alivePoolBuf[1]);
+        commitPool(counterPoolBuf);
+        commitPool(indirectPoolBuf);
+        commitPool(eventPoolBuf);
+        commitPool(meshIndirectPoolBuf);
+        commitPool(ribbonMetaPoolBuf);
+        commitPool(ribbonPointsPoolBuf);
+        commitPool(ribbonSegmentsPoolBuf);
+        commitPool(ribbonDrawArgsPoolBuf);
+
+        if (programAtlasUploadSeq && *programAtlasUploadSeq <= sequence) {
+            opAtlasCommittedBytes    = pendingOpBytes;
+            paramAtlasCommittedBytes = pendingParamBytes;
+            lutAtlasCommittedBytes   = pendingLutBytes;
+            programAtlasDirty        = false;
+            programAtlasUploadSeq.reset();
+        }
+        for (auto &[id, inst] : instances) {
+            inst.committedPingPong = inst.pingPong;
+            if (inst.pendingResetSeq && *inst.pendingResetSeq <= sequence) {
+                inst.committedInitialized = true;
+                if (!inst.pendingSimSeq)
+                    inst.committedSimulatedRevision = std::nullopt;
+                inst.pendingResetSeq.reset();
+            }
+            if (inst.pendingSimSeq && *inst.pendingSimSeq <= sequence) {
+                if (inst.pendingSimRevision)
+                    inst.committedSimulatedRevision = inst.pendingSimRevision;
+                inst.pendingSimSeq.reset();
+                inst.pendingSimRevision.reset();
+            }
+            for (auto &mSlot : inst.meshSlots) {
+                if (mSlot.builtSeq && *mSlot.builtSeq <= sequence) {
+                    mSlot.dirty = false;
+                    mSlot.builtSeq.reset();
+                }
+            }
+            for (auto &rSlot : inst.ribbonSlots) {
+                if (rSlot.builtSeq && *rSlot.builtSeq <= sequence) {
+                    rSlot.committedInitialized = true;
+                    rSlot.builtSeq.reset();
+                }
+            }
+        }
+    }
+
+    void GpuParticleSimulator::OnFrameDiscarded(uint64_t sequence)
+    {
+        auto discardPool = [sequence](PooledBuffer &pb) {
+            if (pb.initRecordedSeq && *pb.initRecordedSeq == sequence)
+                pb.initRecordedSeq.reset();
+        };
+        discardPool(statePoolBuf);
+        discardPool(freePoolBuf);
+        discardPool(alivePoolBuf[0]);
+        discardPool(alivePoolBuf[1]);
+        discardPool(counterPoolBuf);
+        discardPool(indirectPoolBuf);
+        discardPool(eventPoolBuf);
+        discardPool(meshIndirectPoolBuf);
+        discardPool(ribbonMetaPoolBuf);
+        discardPool(ribbonPointsPoolBuf);
+        discardPool(ribbonSegmentsPoolBuf);
+        discardPool(ribbonDrawArgsPoolBuf);
+
+        if (programAtlasUploadSeq && *programAtlasUploadSeq == sequence)
+            programAtlasUploadSeq.reset();
+        for (auto &[id, inst] : instances) {
+            if (inst.pendingResetSeq == sequence || inst.pendingSimSeq == sequence) {
+                inst.pingPong = inst.committedPingPong;
+                if (inst.pendingResetSeq == sequence)
+                    inst.pendingResetSeq.reset();
+                if (inst.pendingSimSeq == sequence) {
+                    inst.pendingSimSeq.reset();
+                    inst.pendingSimRevision.reset();
+                }
+            }
+            for (auto &mSlot : inst.meshSlots) {
+                if (mSlot.builtSeq == sequence)
+                    mSlot.builtSeq.reset();
+            }
+            for (auto &rSlot : inst.ribbonSlots) {
+                if (rSlot.builtSeq == sequence)
+                    rSlot.builtSeq.reset();
+            }
+        }
     }
 
     void GpuParticleSimulator::OnRetired()
@@ -1943,20 +2035,20 @@ namespace sky::particle {
         opAtlasCpu.clear();
         paramAtlasCpu.clear();
         lutAtlasCpu.clear();
-        opAtlasBuf           = nullptr;
-        paramAtlasBuf        = nullptr;
-        lutAtlasBuf          = nullptr;
-        opAtlasBufCap        = 0u;
-        paramAtlasBufCap     = 0u;
-        lutAtlasBufCap       = 0u;
-        opAtlasUploaded      = 0u;
-        paramAtlasUploaded   = 0u;
-        lutAtlasUploaded     = 0u;
-        programAtlasDirty    = false;
-        programCachedGraphId = 0u;
-        hOpAtlas             = {};
-        hParamAtlas          = {};
-        hLutAtlas            = {};
+        opAtlasBuf               = nullptr;
+        paramAtlasBuf            = nullptr;
+        lutAtlasBuf              = nullptr;
+        opAtlasBufCap            = 0u;
+        paramAtlasBufCap         = 0u;
+        lutAtlasBufCap           = 0u;
+        opAtlasCommittedBytes    = 0u;
+        paramAtlasCommittedBytes = 0u;
+        lutAtlasCommittedBytes   = 0u;
+        pendingOpBytes           = 0u;
+        pendingParamBytes        = 0u;
+        pendingLutBytes          = 0u;
+        programAtlasDirty        = false;
+        programAtlasUploadSeq.reset();
 
         instances.clear();
         shaderBackend = aurora::API::DEFAULT;

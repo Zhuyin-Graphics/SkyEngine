@@ -12,7 +12,7 @@ namespace sky::particle {
                                              const aurora::ShaderResources      &files,
                                              bool                                needReactive) override;
         aurora::FrameOperationResult EncodeDraw(aurora::FrameGraphBuildContext           &context,
-                                                const aurora::SceneRenderStageContext    &stage,
+                                                const aurora::SceneStageViewContext      &stage,
                                                 const aurora::FrameExtensionPayload      &payload,
                                                 const ParticleRenderDataBinding          &binding,
                                                 const ParticleDecodedRenderer            &renderer,

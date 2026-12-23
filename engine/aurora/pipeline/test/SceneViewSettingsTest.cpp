@@ -3,6 +3,7 @@
 #include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
+#include "SceneGiTracePass.h"
 #include "SceneLightingPass.h"
 #include "SceneSkyProbePass.h"
 #include "SceneTransparentRenderer.h"
@@ -12,6 +13,7 @@
 #include "ShaderSourcesFixture.h"
 #include "TransparentPass.h"
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
@@ -560,8 +562,12 @@ namespace {
         std::vector<std::string>       shaderRequests;
         ShaderVariant                  pipelineValues;
     };
-    class SceneExtensionCapture final : public ISceneRenderExtension {
+    class SceneExtensionCapture final : public ISceneRenderExtension, public ISceneMediumProvider {
     public:
+        const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
+        {
+            return interfaceId == SCENE_MEDIUM_PROVIDER_INTERFACE ? static_cast<const ISceneMediumProvider *>(this) : nullptr;
+        }
         bool RequiresSampledDepth() const override
         {
             return sampled;
@@ -582,11 +588,13 @@ namespace {
         Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
         {
             ++calls;
-            color    = stage.color;
-            depth    = stage.depth;
-            bytes    = payload.bytes;
-            received = stage.medium;
-            lighting = stage.mediumLighting;
+            color = stage.color;
+            depth = stage.depth;
+            bytes = payload.bytes;
+            if (const auto *bb = BlackboardFromStageContext(stage)) {
+                received = bb->medium;
+                lighting = bb->mediumLighting;
+            }
             if (fail)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Stage rejected"};
             FrameRasterPass pass;
@@ -970,32 +978,43 @@ TEST(SceneViewSettingsTest, SceneBloomPreparesShadersOnlyWhenEnabled)
 
 TEST(SceneViewSettingsTest, TransparentAndBloomPassBindingsDoNotCollideWithInvariantSets)
 {
-    std::set<std::pair<uint32_t, uint32_t>> occupied;
-    const ShaderReflection                 *invariantPasses[]{
+    std::set<std::pair<uint32_t, uint32_t>> occupiedSet0;
+    size_t                                  set0SampledImages = 0u;
+    const ShaderReflection                 *set0Schemas[]{
         &shared::GetGlobalBlockReflection(),
-        &shared::GetTransparentPassReflection(),
         &shared::GetSceneLightingPassReflection(),
         &shared::GetSceneEnvironmentPassReflection(),
         &shared::GetSceneGiPassReflection(),
     };
-    for (const auto *schema : invariantPasses) {
+    for (const auto *schema : set0Schemas) {
         for (const auto &res : schema->resources) {
+            EXPECT_EQ(res.set, 0u) << res.name;
             EXPECT_LT(res.binding, 32u) << res.name;
-            EXPECT_TRUE(occupied.emplace(res.set, res.binding).second)
-                << "Duplicate invariant binding (" << res.set << ", " << res.binding << ") for " << res.name;
+            EXPECT_TRUE(occupiedSet0.emplace(res.set, res.binding).second)
+                << "Duplicate Set 0 binding (" << res.set << ", " << res.binding << ") for " << res.name;
+            if (res.type == ShaderResourceType::SAMPLED_IMAGE) {
+                ++set0SampledImages;
+            }
         }
     }
+    // ViewLit Set 0 leaves at least 7 sampled-image slots for Set 1 + Set 2 within Android Vulkan 1.1's 16-texture limit.
+    EXPECT_LE(set0SampledImages, 9u);
 
-    // GlobalBlock owns Set 0 (including gPointClampSampler for D32 depth reads); TransparentPass stays strictly in Set 1.
     const auto &globalResources = shared::GetGlobalBlockReflection().resources;
     EXPECT_TRUE(std::ranges::all_of(globalResources, [](const auto &res) { return res.set == 0u; }));
     EXPECT_TRUE(std::ranges::any_of(globalResources, [](const auto &res) { return res.name == "gPointClampSampler"; }));
 
+    // TransparentPass and SceneGiTracePass each own independent Pass Set 1 spaces starting at binding 0.
     const auto &transparentResources = shared::GetTransparentPassReflection().resources;
-    EXPECT_TRUE(std::ranges::all_of(transparentResources, [](const auto &res) { return res.set == 1u; }));
+    EXPECT_TRUE(std::ranges::all_of(transparentResources, [](const auto &res) { return res.set == 1u && res.binding < 4u; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColor"; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneDepth"; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColorSampler"; }));
+
+    const auto &giTraceResources = shared::GetSceneGiTracePassReflection().resources;
+    EXPECT_TRUE(std::ranges::all_of(giTraceResources, [](const auto &res) { return res.set == 1u && res.binding < 6u; }));
+    EXPECT_TRUE(std::ranges::any_of(giTraceResources, [](const auto &res) { return res.name == "gGiNodes"; }));
+    EXPECT_TRUE(std::ranges::any_of(giTraceResources, [](const auto &res) { return res.name == "gVctSource"; }));
 
     // BloomPass exposes a single linear sampler; RGBA32F passes use sampler-free .Load() entry points.
     const auto &bloomResources = shared::GetBloomPassReflection().resources;

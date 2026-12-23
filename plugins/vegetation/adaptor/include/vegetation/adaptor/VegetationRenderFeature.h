@@ -6,6 +6,8 @@
 
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <vegetation/VegetationRenderAdaptor.h>
 #include <vegetation/adaptor/VegetationCellManager.h>
@@ -22,15 +24,22 @@
 namespace sky::vegetation {
 
     struct VegetationRenderSnapshot {
-        Uuid                                      worldId;
-        uint64_t                                  revision    = 0u;
-        float                                     timeSeconds = 0.f;
-        bool                                      resetAll    = false;
-        VegetationWindConfig                      wind;
-        VegetationRenderConfig                    config;
-        std::vector<VegetationInteractor>         interactors;
-        std::vector<VegetationRenderCell>         addedOrUpdated;
-        std::vector<std::pair<int32_t, int32_t>>  removed;
+        Uuid                                     worldId;
+        uint64_t                                 revision    = 0u;
+        float                                    timeSeconds = 0.f;
+        bool                                     resetAll    = false;
+        VegetationWindConfig                     wind;
+        VegetationRenderConfig                   config;
+        std::vector<VegetationInteractor>        interactors;
+        std::vector<VegetationRenderCell>        addedOrUpdated;
+        std::vector<std::pair<int32_t, int32_t>> removed;
+    };
+
+    constexpr aurora::SceneExtensionTypeId VEGETATION_FRAME_SNAPSHOT_TYPE =
+        aurora::MakeSceneExtensionTypeId("sky::vegetation::VegetationFrameSnapshot");
+
+    struct VegetationFrameSnapshot final : aurora::SceneExtensionSnapshot<VegetationFrameSnapshot, VEGETATION_FRAME_SNAPSHOT_TYPE> {
+        VegetationRenderSnapshot data;
     };
 
     struct VegetationRenderStats {
@@ -50,16 +59,23 @@ namespace sky::vegetation {
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
     EncodeVegetationRenderPayload(const VegetationRenderSnapshot &snapshot, aurora::ViewportId output);
 
+    // Zero-copy typed snapshot encoder used by live runtime render sources.
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
+    EncodeVegetationRenderSnapshot(VegetationRenderSnapshot snapshot, aurora::ViewportId output);
+
     std::variant<aurora::RendererError, VegetationRenderSnapshot>
     DecodeVegetationRenderPayload(const aurora::FrameExtensionPayload &payload);
 
-    // Aurora ISceneRenderExtension owning foliage tier meshes, GPU compute culling + indirect draw path,
-    // CPU fallback path, wind field deformation, bounded character interaction, and foliage-lit pass.
-    class VegetationRenderFeature final : public aurora::ISceneRenderExtension {
+    // Multi-stage vegetation contributor owning tier meshes, GPU/CPU culling, near-tier CSM shadows, and foliage pass.
+    class VegetationRenderFeature final : public aurora::ISceneRenderExtension, public aurora::IRenderStageContributor {
     public:
         explicit VegetationRenderFeature(aurora::ShaderResources resources = {});
         ~VegetationRenderFeature() override;
 
+        aurora::IRenderStageContributor *AsStageContributor() noexcept override
+        {
+            return this;
+        }
         Name GetName() const override
         {
             return Name("vegetation");
@@ -67,6 +83,11 @@ namespace sky::vegetation {
         uint32_t GetOrder() const override
         {
             return 25u; // After TerrainRenderFeature (20u) so foliage composites over terrain depth.
+        }
+        aurora::RenderStageMask GetStageMask() const override
+        {
+            return aurora::StageBit(aurora::RenderStage::PRE_VIEW_COMPUTE) | aurora::StageBit(aurora::RenderStage::SHADOW) |
+                   aurora::StageBit(aurora::RenderStage::OPAQUE);
         }
         bool RequiresDepth() const override
         {
@@ -87,9 +108,17 @@ namespace sky::vegetation {
 
         std::optional<aurora::RendererError> Validate(const aurora::FrameExtensionPayload &payload) const override;
         aurora::FrameOperationResult         Prepare(aurora::FrameFeaturePrepareContext &context) override;
+        aurora::FrameOperationResult         OnPrepare(aurora::FrameFeaturePrepareContext &context) override;
         aurora::FrameOperationResult         Build(aurora::FrameGraphBuildContext        &context,
                                                    const aurora::SceneRenderStageContext &stage,
                                                    const aurora::FrameExtensionPayload   &payload) override;
+        aurora::FrameOperationResult         OnBuildStage(aurora::RenderStage                  stage,
+                                                          aurora::FrameGraphBuildContext      &context,
+                                                          const aurora::SceneStageViewContext &viewStage,
+                                                          const aurora::FrameExtensionPayload &payload) override;
+        void                                 OnFrameCommitted(uint64_t sequence) override;
+        void                                 OnFrameDiscarded(uint64_t sequence) override;
+        void                                 OnDeviceReset() override;
         void                                 OnRetired() override;
 
         VegetationRenderStats GetStats() const noexcept
@@ -106,10 +135,22 @@ namespace sky::vegetation {
             uint64_t                          lastAppliedRevision = 0u;
         };
 
+        struct ViewStageState;
+
         void                         ResetDeviceResources();
         aurora::FrameOperationResult EnsureShaders(aurora::FrameFeaturePrepareContext &context, bool needGpuCull);
         aurora::FrameOperationResult EnsureTierMeshes(aurora::FrameFeaturePrepareContext &context);
         void                         ApplySnapshot(WorldGpuState &world, const VegetationRenderSnapshot &snapshot);
+        std::variant<aurora::FrameError, std::shared_ptr<ViewStageState>>
+        BuildPreViewCompute(aurora::FrameGraphBuildContext      &context,
+                            const aurora::SceneStageViewContext &viewStage,
+                            const aurora::FrameExtensionPayload &payload);
+        aurora::FrameOperationResult BuildShadowStage(aurora::FrameGraphBuildContext      &context,
+                                                      const aurora::SceneStageViewContext &viewStage);
+        aurora::FrameOperationResult BuildOpaqueStage(aurora::FrameGraphBuildContext        &context,
+                                                      const aurora::SceneStageViewContext   &viewStage,
+                                                      const aurora::FrameExtensionPayload   &payload,
+                                                      std::shared_ptr<const ViewStageState>  precomputed);
 
         aurora::ShaderResources files;
         aurora::API             shaderBackend = aurora::API::DEFAULT;
@@ -119,25 +160,21 @@ namespace sky::vegetation {
         aurora::ShaderPtr       cullResetShader;
         aurora::ShaderPtr       cullPopulateShader;
 
-        aurora::BufferPtr           nearVertexBuffer;
-        aurora::BufferPtr           nearIndexBuffer;
-        aurora::BufferPtr           farVertexBuffer;
-        aurora::BufferPtr           farIndexBuffer;
-        uint64_t                    nearVertexBytes     = 0u;
-        uint64_t                    nearIndexBytes      = 0u;
-        uint32_t                    nearIndexCount      = 0u;
-        uint64_t                    farVertexBytes      = 0u;
-        uint64_t                    farIndexBytes       = 0u;
-        uint32_t                    farIndexCount       = 0u;
-        bool                        meshesNeedUpload    = true;
-        bool                        meshesInitialized   = false;
-        uint64_t                    meshImportedGraphId = 0u;
-        aurora::GraphBufferHandle   nearVertexHandle{};
-        aurora::GraphBufferHandle   nearIndexHandle{};
-        aurora::GraphBufferHandle   farVertexHandle{};
-        aurora::GraphBufferHandle   farIndexHandle{};
-        VegetationMeshData          cachedNearMesh;
-        VegetationMeshData          cachedFarMesh;
+        aurora::BufferPtr       nearVertexBuffer;
+        aurora::BufferPtr       nearIndexBuffer;
+        aurora::BufferPtr       farVertexBuffer;
+        aurora::BufferPtr       farIndexBuffer;
+        uint64_t                nearVertexBytes = 0u;
+        uint64_t                nearIndexBytes  = 0u;
+        uint32_t                nearIndexCount  = 0u;
+        uint64_t                farVertexBytes  = 0u;
+        uint64_t                farIndexBytes   = 0u;
+        uint32_t                farIndexCount   = 0u;
+        bool                    meshesDirty     = true;
+        bool                    meshesCommitted = false;
+        std::optional<uint64_t> meshesPendingUploadSeq;
+        VegetationMeshData      cachedNearMesh;
+        VegetationMeshData      cachedFarMesh;
 
         std::unordered_map<Uuid, WorldGpuState> worlds;
         VegetationRenderStats                   stats;

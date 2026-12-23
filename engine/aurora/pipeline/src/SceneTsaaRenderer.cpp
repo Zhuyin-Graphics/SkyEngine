@@ -7,6 +7,7 @@
 #include "InstanceBatch.h"
 #include "MotionBatch.h"
 #include "MotionPass.h"
+#include "PreviousInstanceBatch.h"
 #include "PreviousSkin.h"
 #include "SceneBatch.h"
 #include "SceneMaterialBindings.h"
@@ -411,8 +412,7 @@ namespace sky::aurora {
                         old->skin->instanceGeneration == object.skin->instanceGeneration &&
                         old->skin->matrices.size() == object.skin->matrices.size();
             if (valid && object.instances)
-                valid = old->instances->revision == object.instances->revision &&
-                        old->instances->transforms.size() == object.instances->transforms.size();
+                valid = old->instances->transforms.size() == object.instances->transforms.size();
             auto hoistedIt = std::ranges::find(hoistedSets, draw.shader.Get(), &HoistedPassSets::shader);
             if (hoistedIt == hoistedSets.end()) {
                 FrameBindingGroups groups{};
@@ -451,7 +451,7 @@ namespace sky::aurora {
             }
             PassResourceBindings batch(shared::GetSceneBatchReflection()), previous(shared::GetMotionBatchReflection()),
                 skin(shared::GetSkinningBatchReflection()), oldSkin(shared::GetPreviousSkinReflection()),
-                inst(shared::GetInstanceBatchReflection());
+                inst(shared::GetInstanceBatchReflection()), oldInst(shared::GetPreviousInstanceBatchReflection());
             if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}),
                                       previous.UniformData(shared::MotionBatchBindings::gMotionBatch,
                                                            shared::MotionBatchParams{valid ? old->draw.world : source.world, {valid ? 1.f : 0.f, 0, 0, 0}})}))
@@ -472,13 +472,18 @@ namespace sky::aurora {
                 auto current = uploadInstances(object.instances.get());
                 if (const auto *error = std::get_if<FrameError>(&current))
                     return *error;
-                if (auto error = Failure({inst.Storage(shared::InstanceBatchBindings::gInstanceTransforms, std::get<RasterBufferRange>(current))}))
+                auto previousInst = uploadInstances(valid ? old->instances.get() : object.instances.get());
+                if (const auto *error = std::get_if<FrameError>(&previousInst))
+                    return *error;
+                if (auto error = Failure(
+                        {inst.Storage(shared::InstanceBatchBindings::gInstanceTransforms, std::get<RasterBufferRange>(current)),
+                         oldInst.Storage(shared::PreviousInstanceBatchBindings::gPreviousInstanceTransforms, std::get<RasterBufferRange>(previousInst))}))
                     return *error;
             }
             draw.groups[0] = hoistedIt->set0;
             draw.groups[1] = hoistedIt->set1;
             draw.groups[2] = std::move(set2);
-            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst};
+            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst, &oldInst};
             if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups)}))
                 return *error;
             pass.draws.push_back(std::move(draw));

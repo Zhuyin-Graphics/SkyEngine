@@ -10,6 +10,7 @@
 #include <array>
 #include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
@@ -310,7 +311,8 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         FrameOperationResult
         Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
         {
-            if (!stage.medium || payload.bytes.size() != sizeof(MediumLightingProbeInput))
+            const auto *bb = BlackboardFromStageContext(stage);
+            if (!bb || !bb->medium || payload.bytes.size() != sizeof(MediumLightingProbeInput))
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Medium lighting test probe requires a medium"};
             MediumLightingProbeInput input;
             std::memcpy(&input, payload.bytes.data(), sizeof(input));
@@ -321,20 +323,20 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             params.display.y = input.opticalView.y;
             params.display.w = input.opticalView.z;
             if (input.mode % 16 == 13)
-                params.camera = {stage.medium->volume.cachedLighting ? 1.f : 0.f, float(stage.mediumQuality.resolutionDivisor),
-                                 stage.mediumQuality.opticalDepthTolerance, 1.f};
-            const auto packed = PackSceneMedium(*stage.medium);
+                params.camera = {bb->medium->volume.cachedLighting ? 1.f : 0.f, float(bb->mediumQuality.resolutionDivisor),
+                                 bb->mediumQuality.opticalDepthTolerance, 1.f};
+            const auto packed = PackSceneMedium(*bb->medium);
             std::copy(packed.begin(), packed.end(), params.medium);
             PassResourceBindings bindings(shared::GetSceneSkyProbePassReflection());
             if (auto result = bindings.UniformData(shared::SceneSkyProbePassBindings::gSkyProbe, params); std::holds_alternative<FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::SceneSkyProbePassBindings::gSkyMultipleScattering, stage.mediumLighting.atmosphereIncident);
+            if (auto result = bindings.Image(shared::SceneSkyProbePassBindings::gSkyMultipleScattering, bb->mediumLighting.atmosphereIncident);
                 std::holds_alternative<FrameError>(result))
                 return result;
             for (const auto [slot, image] :
-                 {std::pair{shared::SceneSkyProbePassBindings::gSkyTransmittance, stage.mediumLighting.transmittance},
-                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth},
-                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudScattering, stage.mediumLighting.cloudScattering}}) {
+                 {std::pair{shared::SceneSkyProbePassBindings::gSkyTransmittance, bb->mediumLighting.transmittance},
+                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudOpticalDepth, bb->mediumLighting.cloudOpticalDepth},
+                  std::pair{shared::SceneSkyProbePassBindings::gSkyCloudScattering, bb->mediumLighting.cloudScattering}}) {
                 if (auto result = bindings.Image(slot, image); std::holds_alternative<FrameError>(result))
                     return result;
             }

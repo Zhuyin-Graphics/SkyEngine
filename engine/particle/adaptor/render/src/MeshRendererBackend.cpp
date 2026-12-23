@@ -5,6 +5,7 @@
 #include "ParticleRenderCommon.h"
 
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
@@ -21,10 +22,9 @@ namespace sky::particle {
                 if (!sameDevice) {
                     meshSampler = nullptr;
                     for (auto &p : primitives) {
-                        p.buffer        = nullptr;
-                        p.uploaded      = false;
-                        p.cachedGraphId = 0u;
-                        p.cachedHandle  = {};
+                        p.buffer    = nullptr;
+                        p.committed = false;
+                        p.uploadRecordedSeq.reset();
                     }
                 }
                 for (size_t i = 0u; i < primitives.size(); ++i) {
@@ -46,16 +46,16 @@ namespace sky::particle {
                     if (const auto *err = std::get_if<aurora::FrameError>(&created)) {
                         return *err;
                     }
-                    slot.buffer        = std::get<aurora::BufferPtr>(std::move(created));
-                    slot.uploaded      = false;
-                    slot.cachedGraphId = 0u;
+                    slot.buffer    = std::get<aurora::BufferPtr>(std::move(created));
+                    slot.committed = false;
+                    slot.uploadRecordedSeq.reset();
                 }
                 return aurora::FrameOperationComplete{};
             });
     }
 
     aurora::FrameOperationResult MeshRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                 const aurora::SceneRenderStageContext &stage,
+                                                                 const aurora::SceneStageViewContext   &stage,
                                                                  const aurora::FrameExtensionPayload   &payload,
                                                                  const ParticleRenderDataBinding       &binding,
                                                                  const ParticleDecodedRenderer         &renderer,
@@ -94,8 +94,9 @@ namespace sky::particle {
             (void)ReadGpuParamBlock(renderer.paramBlockBytes, 0u, meshCfg);
 
         aurora::RasterBufferRange meshVertRange;
-        uint32_t                  vertexCount  = 0u;
-        PrimitiveBuffer          *uploadedSlot = nullptr;
+        uint32_t                  vertexCount = 0u;
+        const uint64_t            frameSeq    = context.GetInputs().prepared ? context.GetInputs().prepared->packetSequence : 0u;
+        PrimitiveBuffer          *recordedSlot = nullptr;
         constexpr size_t          kTriBytes    = 6u * sizeof(Vector4);
         constexpr size_t          kVertBytes   = 2u * sizeof(Vector4);
         if (!renderer.meshVertexBytes.empty() && (renderer.meshVertexBytes.size() % kTriBytes) == 0u) {
@@ -115,27 +116,23 @@ namespace sky::particle {
             auto        &slot    = primitives[primIdx];
             if (!slot.buffer || slot.vertexCount == 0u)
                 return aurora::FrameOperationComplete{};
-            const uint64_t graphId = binding.stateBuffer.buffer.graph;
-            if (slot.cachedGraphId != graphId) {
-                const auto initState = slot.uploaded ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON;
-                const auto imp       = context.ImportBuffer(slot.buffer, initState, aurora::CopyBufferState::SHADER_READ, slot.uploaded);
-                if (const auto *err = std::get_if<aurora::FrameError>(&imp))
-                    return *err;
-                slot.cachedHandle  = std::get<aurora::GraphBufferHandle>(imp);
-                slot.cachedGraphId = graphId;
-            }
-            if (!slot.uploaded) {
+            const auto initState = slot.committed ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON;
+            const auto imp       = context.ImportBuffer(slot.buffer, initState, aurora::CopyBufferState::SHADER_READ, slot.committed);
+            if (const auto *err = std::get_if<aurora::FrameError>(&imp))
+                return *err;
+            const auto handle = std::get<aurora::GraphBufferHandle>(imp);
+            if (!slot.committed && slot.uploadRecordedSeq != frameSeq) {
                 const auto up = context.Upload(std::as_bytes(std::span{slot.cpuVertices}), aurora::BufferUsageFlagBit::STORAGE);
                 if (const auto *err = std::get_if<aurora::FrameError>(&up))
                     return *err;
                 const auto &srcRange = std::get<aurora::RasterBufferRange>(up);
                 if (const auto c = context.Copy(
-                        aurora::BufferCopyPass{srcRange.buffer, slot.cachedHandle, srcRange.offset, 0u, srcRange.size, true, "particle.mesh.upload"});
+                        aurora::BufferCopyPass{srcRange.buffer, handle, srcRange.offset, 0u, srcRange.size, true, "particle.mesh.upload"});
                     std::holds_alternative<aurora::FrameError>(c))
                     return c;
-                uploadedSlot = &slot;
+                recordedSlot = &slot;
             }
-            meshVertRange = {slot.cachedHandle, 0u, static_cast<uint64_t>(slot.cpuVertices.size()) * sizeof(Vector4)};
+            meshVertRange = {handle, 0u, static_cast<uint64_t>(slot.cpuVertices.size()) * sizeof(Vector4)};
             vertexCount   = slot.vertexCount;
         }
 
@@ -153,8 +150,10 @@ namespace sky::particle {
         params.cameraUp          = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition    = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto fog           = stage.medium.value_or(aurora::SceneHeightFog{});
-        params.medium            = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
+        const auto *bb             = aurora::BlackboardFromStageContext(stage);
+        const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
+        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
         params.mediumColor       = {fog.color.x, fog.color.y, fog.color.z,
                                     renderer.blend == ParticleBlendMode::ALPHA ? 0.f
                                     : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
@@ -175,16 +174,16 @@ namespace sky::particle {
         if (const auto r = bindings.Sampler(shared::ParticleMeshPassBindings::gMeshSampler, meshSampler);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshTransmittance, stage.mediumLighting.transmittance);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshTransmittance, mediumLighting.transmittance);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, stage.mediumLighting.atmosphereIncident);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, mediumLighting.atmosphereIncident);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudScattering, stage.mediumLighting.cloudScattering);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudScattering, mediumLighting.cloudScattering);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleMeshPassBindings::gParticleStates, binding.stateBuffer);
@@ -201,9 +200,7 @@ namespace sky::particle {
         draw.shader  = meshShader;
         draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
-        draw.depth   = {true, false,
-                        stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
-                                                                                      : aurora::CompareOp::LESS_OR_EQUAL};
+        draw.depth   = {true, false, stage.reverseDepth ? aurora::CompareOp::GREATER_OR_EQUAL : aurora::CompareOp::LESS_OR_EQUAL};
         if (hasGpuMeshIndirect) {
             draw.indirect = *binding.gpuMeshIndirectDraws[renderer.rendererIndex];
         } else {
@@ -225,10 +222,29 @@ namespace sky::particle {
                 return applied;
             reactivePass.draws.push_back(std::move(reactive));
         }
-        if (uploadedSlot)
-            uploadedSlot->uploaded = true;
+        if (recordedSlot)
+            recordedSlot->uploadRecordedSeq = frameSeq;
         colorPass.draws.push_back(std::move(draw));
         return aurora::FrameOperationComplete{};
+    }
+
+    void MeshRendererBackend::OnFrameCommitted(uint64_t sequence)
+    {
+        for (auto &p : primitives) {
+            if (p.uploadRecordedSeq && *p.uploadRecordedSeq <= sequence) {
+                p.committed = true;
+                p.uploadRecordedSeq.reset();
+            }
+        }
+    }
+
+    void MeshRendererBackend::OnFrameDiscarded(uint64_t sequence)
+    {
+        for (auto &p : primitives) {
+            if (p.uploadRecordedSeq && *p.uploadRecordedSeq == sequence) {
+                p.uploadRecordedSeq.reset();
+            }
+        }
     }
 
     void MeshRendererBackend::OnRetired()
@@ -237,10 +253,9 @@ namespace sky::particle {
         reactiveShader = nullptr;
         meshSampler    = nullptr;
         for (auto &p : primitives) {
-            p.buffer        = nullptr;
-            p.uploaded      = false;
-            p.cachedGraphId = 0u;
-            p.cachedHandle  = {};
+            p.buffer    = nullptr;
+            p.committed = false;
+            p.uploadRecordedSeq.reset();
         }
         shaderBackend = aurora::API::DEFAULT;
         shaderEpoch   = 0u;

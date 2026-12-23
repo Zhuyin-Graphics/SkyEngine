@@ -1,6 +1,7 @@
 #include "FrameGraphSession.h"
 
 #include <algorithm>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <memory>
 
 namespace sky::aurora {
@@ -112,8 +113,12 @@ namespace sky::aurora {
             if (std::none_of(frame.inputs.prepared->extensions.begin(), frame.inputs.prepared->extensions.end(),
                              [&](const auto &payload) { return payload.feature == extension->GetName(); }))
                 continue;
-            if (const auto result = extension->Prepare(preparation); std::holds_alternative<FrameError>(result))
+            if (auto *contributor = extension->AsStageContributor()) {
+                if (const auto result = contributor->OnPrepare(preparation); std::holds_alternative<FrameError>(result))
+                    return std::get<FrameError>(result);
+            } else if (const auto result = extension->Prepare(preparation); std::holds_alternative<FrameError>(result)) {
                 return std::get<FrameError>(result);
+            }
             frame.inputs.sceneExtensions.push_back({use.lease->scene->registration.name, extension});
         }
         for (const auto &feature : frame.features) {

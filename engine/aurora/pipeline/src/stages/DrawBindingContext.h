@@ -74,7 +74,6 @@ namespace sky::aurora {
 
         FrameOperationResult BindTransparentDraws(FrameGraphBuildContext              &context,
                                                   const shared::TransparentPassParams &transparentParams,
-                                                  const shared::OpaquePassParams      &opaqueParams,
                                                   std::span<ResolvedRasterDraw>        draws,
                                                   GraphImageHandle                     sceneColor,
                                                   GraphImageHandle                     sceneDepth,

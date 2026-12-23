@@ -19,6 +19,7 @@ sky_add_library(TARGET Terrain.Adaptor STATIC
         Terrain
         Framework
         Aurora.Core.Static
+        Aurora.Pipeline.Static
         Aurora.Adaptor.Static
 )
 

@@ -5,6 +5,7 @@
 #include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/shader/ShaderCacheService.h>
@@ -418,15 +419,18 @@ namespace {
     TerrainNativeTestEnvironment *TerrainNativeTestEnvironment::active = nullptr;
 
     // Minimal test-only upstream sky backdrop (order 5 < terrain order 20) verifying LoadOp::LOAD composition.
-    class AlpineSkyBackdropExtension final : public ISceneRenderExtension {
+    class AlpineSkyBackdropExtension final : public ISceneRenderExtension, public IRenderStageContributor {
     public:
+        IRenderStageContributor     *AsStageContributor() noexcept override { return this; }
         Name                         GetName() const override { return Name("test.terrain.alpine_sky"); }
         uint32_t                     GetOrder() const override { return 5u; }
+        RenderStageMask              GetStageMask() const override { return StageBit(RenderStage::OPAQUE); }
         bool                         RequiresDepth() const override { return false; }
         bool                         SupportsReverseDepth() const override { return true; }
         std::optional<RendererError> Validate(const FrameExtensionPayload &) const override { return {}; }
 
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override { return OnPrepare(context); }
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
             if (shader) {
                 return FrameOperationComplete{};
@@ -469,7 +473,17 @@ float4 FSMain(VSOut i) : SV_Target {
 
         FrameOperationResult Build(FrameGraphBuildContext        &context,
                                    const SceneRenderStageContext &stage,
-                                   const FrameExtensionPayload &) override
+                                   const FrameExtensionPayload   &payload) override
+        {
+            return OnBuildStage(RenderStage::OPAQUE, context,
+                                SceneStageViewContext{.view = stage.view, .color = stage.color, .depth = stage.depth, .extent = stage.extent},
+                                payload);
+        }
+
+        FrameOperationResult OnBuildStage(RenderStage,
+                                          FrameGraphBuildContext      &context,
+                                          const SceneStageViewContext &stage,
+                                          const FrameExtensionPayload &) override
         {
             if (!shader) {
                 return FrameOperationComplete{};

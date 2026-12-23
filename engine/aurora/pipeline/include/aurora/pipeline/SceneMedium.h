@@ -1,14 +1,14 @@
-//
-// Created on 2026/11/10.
-//
 #pragma once
 
 #include <array>
+#include <aurora/pipeline/SceneMediumLayout.h>
+#include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/renderer/RendererTypes.h>
-#include <aurora/shader/SceneMediumLayout.h>
 #include <core/math/Vector2.h>
 #include <core/math/Vector4.h>
 #include <optional>
+#include <variant>
 
 namespace sky::aurora {
     struct SceneVolume {
@@ -32,6 +32,7 @@ namespace sky::aurora {
         Vector3  groundAlbedo{};
         bool     volumetricFog = false;
     };
+
     struct SceneHeightFog {
         Vector3     color{0.5f, 0.5f, 0.5f};
         float       extinction  = 0.f;
@@ -42,6 +43,35 @@ namespace sky::aurora {
         float       directionalExponent      = 4.f;
         float       directionalStartDistance = 100.f;
     };
+
+    // Borrowed handles from the current frame graph, never persistent history.
+    struct SceneMediumLightingResources {
+        GraphImageHandle transmittance;
+        GraphImageHandle cloudOpticalDepth;
+        GraphImageHandle atmosphereIncident;
+        GraphImageHandle cloudScattering;
+    };
+
+    struct SceneMediumRenderQuality {
+        uint32_t resolutionDivisor           = 1;
+        float    continuityRelativeTolerance = 0.02f;
+        float    depthRelativeTolerance      = 0.04f;
+        float    opticalDepthTolerance       = 0.01f;
+    };
+
+    inline constexpr SceneExtensionTypeId SCENE_MEDIUM_PROVIDER_INTERFACE = MakeSceneExtensionTypeId("sky::aurora::ISceneMediumProvider");
+
+    // Pipeline-side medium provider contract queried via ISceneRenderExtension::QueryExtensionInterface without RTTI.
+    class ISceneMediumProvider {
+    public:
+        virtual ~ISceneMediumProvider() = default;
+        virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const = 0;
+    };
+
+    inline const ISceneMediumProvider *AsSceneMediumProvider(const ISceneRenderExtension &extension) noexcept
+    {
+        return static_cast<const ISceneMediumProvider *>(extension.QueryExtensionInterface(SCENE_MEDIUM_PROVIDER_INTERFACE));
+    }
 
     using PackedSceneMedium = std::array<Vector4, SCENE_MEDIUM_VECTOR_COUNT>;
 

@@ -111,7 +111,7 @@ float3 EvaluatePbrLight(uint lightIndex, float4 posRange, float4 dirKind, float4
         attenuation *= saturate((cone - coneFlags.y) / max(coneFlags.x - coneFlags.y, 0.0001));
     }
     float shadow = gSceneLighting.shadowControl.x == float(lightIndex + 1)
-        ? SampleDirectionalShadow(worldPosition, geoNormal, toLight, screenPos, gSceneSurface.surface.x)
+        ? SampleDirectionalShadow(worldPosition, geoNormal, toLight, screenPos, gSceneSurface.surface.x, gOpaquePass.cameraPosition.xyz)
         : 1.0;
     float3 transmission = kind == 1.0 ? MediumSurfaceTransmittance(medium, worldPosition, toLight) : float3(1.0, 1.0, 1.0);
     float lightScale = physical ? coneFlags.w : SURFACE_PI;

@@ -109,11 +109,11 @@ class ShaderHeaderExportTest(unittest.TestCase):
         lighting = next(text for _, name, text in exports if name.endswith('/SceneLightingPass.h'))
         self.assertIn('float4 positions[8];', lighting)
         self.assertIn('[AuroraField("positions")] float4 positions[8];', lighting)
-        self.assertIn('[AuroraResource(1, 2, "aurora/pipeline/SceneLightingPass.h")]', lighting)
+        self.assertIn('[AuroraResource(0, 5, "aurora/pipeline/SceneLightingPass.h")]', lighting)
         self.assertEqual(lighting.count('struct AuroraResourceAttribute'), 1)
         self.assertIn('struct AuroraFieldAttribute { string path; };', lighting)
-        self.assertIn('[[vk::binding(2, 1)]] Texture2DArray<float> gShadowImage', lighting)
-        self.assertIn('#if !AURORA_TARGET_MSL\n    : register(t2, space1)\n#endif\n;', lighting)
+        self.assertIn('[[vk::binding(5, 0)]] Texture2DArray<float> gShadowImage', lighting)
+        self.assertIn('#if !AURORA_TARGET_MSL\n    : register(t5, space0)\n#endif\n;', lighting)
         self.assertNotIn('AURORA_SHADER_PASS', lighting)
         self.assertNotIn('#include', lighting)
 
@@ -125,7 +125,7 @@ class ShaderHeaderExportTest(unittest.TestCase):
             self.assertEqual(error, '')
             found.update({name.rsplit('/', 1)[-1]: text for _, name, text in exports})
         for name in ('SceneEnvironmentPass.h', 'SceneSkyProbePass.h', 'EnvironmentPass.h', 'ParticleSpritePass.h'):
-            self.assertIn('#include <aurora/shader/SceneMediumLayout.slangh>', found[name])
+            self.assertIn('#include <aurora/pipeline/SceneMediumLayout.slangh>', found[name])
             self.assertIn('[SCENE_MEDIUM_VECTOR_COUNT];', found[name])
         self.assertIn('static const uint SCENE_MEDIUM_VECTOR_COUNT = 16;', found['SceneMediumLayout.h'])
 

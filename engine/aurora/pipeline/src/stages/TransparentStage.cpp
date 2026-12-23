@@ -45,10 +45,6 @@ namespace sky::aurora {
             std::holds_alternative<FrameError>(built)) {
             return built;
         }
-        const shared::OpaquePassParams unjitteredOpaque{
-            .viewProjection = blackboard.stableViewProjection,
-            .cameraPosition = blackboard.cameraPosition,
-        };
 
         SamplerPtr colorSampler;
         if (DrawBindingContext::AnyDrawUsesSlot(transparentDraws, shared::TransparentPassBindings::gSceneColorSampler.set,
@@ -81,8 +77,8 @@ namespace sky::aurora {
                 transparentPass.depth = RasterDepthAttachment{.image = activeDepth, .load = LoadOp::LOAD, .readOnly = !runWritesDepth};
             }
             if (const auto bound =
-                    drawBindings.BindTransparentDraws(context, transparentParams, unjitteredOpaque, run, sceneColorSnapshot, activeDepth,
-                                                      colorSampler, lighting, environment, gi, transparentPass.draws);
+                    drawBindings.BindTransparentDraws(context, transparentParams, run, sceneColorSnapshot, activeDepth, colorSampler, lighting,
+                                                      environment, gi, transparentPass.draws);
                 std::holds_alternative<FrameError>(bound)) {
                 return bound;
             }

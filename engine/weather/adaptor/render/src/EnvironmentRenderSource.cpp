@@ -107,7 +107,7 @@ namespace sky::weather {
                 if (auto error = ContinueEnvironmentMotion(frame, previous->frame))
                     return fail(view.world, *error);
             }
-            auto encoded = EncodeEnvironment(frame, view.output);
+            auto encoded = EncodeEnvironmentSnapshot(frame, view.output);
             if (const auto *error = std::get_if<aurora::RendererError>(&encoded))
                 return fail(view.world, {WeatherErrorCode::INVALID_ARGUMENT, error->message});
             if (!evaluated.localized && nextWorldFrames.find(view.world) == nextWorldFrames.end())

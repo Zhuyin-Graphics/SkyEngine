@@ -4,6 +4,7 @@
 #include "ParticleRibbonPass.h"
 
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
@@ -56,7 +57,7 @@ namespace sky::particle {
     }
 
     aurora::FrameOperationResult RibbonRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                   const aurora::SceneRenderStageContext &stage,
+                                                                   const aurora::SceneStageViewContext   &stage,
                                                                    const aurora::FrameExtensionPayload   &payload,
                                                                    const ParticleRenderDataBinding       &binding,
                                                                    const ParticleDecodedRenderer         &renderer,
@@ -258,8 +259,10 @@ namespace sky::particle {
         params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto fog      = stage.medium.value_or(aurora::SceneHeightFog{});
-        params.medium       = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
+        const auto *bb             = aurora::BlackboardFromStageContext(stage);
+        const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
+        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
         params.mediumColor  = {fog.color.x, fog.color.y, fog.color.z,
                                renderer.blend == ParticleBlendMode::ALPHA ? 0.f
                                : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
@@ -277,16 +280,16 @@ namespace sky::particle {
         if (const auto r = bindings.Sampler(shared::ParticleRibbonPassBindings::gRibbonSampler, useRepeatU ? ribbonRepeatUSampler : ribbonSampler);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonTransmittance, stage.mediumLighting.transmittance);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonTransmittance, mediumLighting.transmittance);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, stage.mediumLighting.atmosphereIncident);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, mediumLighting.atmosphereIncident);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, stage.mediumLighting.cloudScattering);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, mediumLighting.cloudScattering);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleRibbonPassBindings::gRibbonSegments, segmentsRange);
@@ -297,9 +300,7 @@ namespace sky::particle {
         draw.shader  = ribbonShader;
         draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
-        draw.depth   = {true, false,
-                        stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
-                                                                                      : aurora::CompareOp::LESS_OR_EQUAL};
+        draw.depth   = {true, false, stage.reverseDepth ? aurora::CompareOp::GREATER_OR_EQUAL : aurora::CompareOp::LESS_OR_EQUAL};
         if (gpuIndirect) {
             draw.indirect = *gpuIndirect;
         } else {

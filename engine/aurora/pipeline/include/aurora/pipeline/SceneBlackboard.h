@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <aurora/pipeline/SceneDecal.h>
 #include <aurora/pipeline/SceneHighlight.h>
+#include <aurora/pipeline/SceneMedium.h>
 #include <aurora/pipeline/SceneOcclusionCuller.h>
 #include <aurora/pipeline/ScenePostProcess.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
@@ -44,6 +46,9 @@ namespace sky::aurora {
         GraphImageHandle             reactiveMask{};
         GraphImageHandle             sceneColorCopy{};
         GraphImageHandle             shadowAtlas{};
+        uint32_t                     shadowResolution = 0;
+        uint32_t                     shadowCascadeCount = 0;
+        std::array<Matrix4, 4>       shadowCascadeProjections{};
         HiZPyramidResult             hiZ{};
 
         std::optional<SceneHeightFog> medium;
@@ -106,9 +111,6 @@ namespace sky::aurora {
                 .reverseDepth           = reverseDepth,
                 .tsaaActive             = tsaaActive,
                 .tbdrSkipDepthPrepass   = tbdrSkipDepthPrepass,
-                .medium                 = medium,
-                .mediumLighting         = mediumLighting,
-                .mediumQuality          = mediumQuality,
                 .blackboard             = this,
             };
         }
@@ -122,6 +124,11 @@ namespace sky::aurora {
     };
 
     inline SceneBlackboard *BlackboardFromStageContext(const SceneStageViewContext &stage) noexcept
+    {
+        return static_cast<SceneBlackboard *>(stage.blackboard);
+    }
+
+    inline SceneBlackboard *BlackboardFromStageContext(const SceneRenderStageContext &stage) noexcept
     {
         return static_cast<SceneBlackboard *>(stage.blackboard);
     }

@@ -4,6 +4,7 @@
 
 #include "SceneGiRenderer.h"
 
+#include "SceneGiTracePass.h"
 #include <algorithm>
 #include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
@@ -21,17 +22,8 @@
 namespace sky::aurora {
     namespace {
         using Slots                = shared::SceneGiPassBindings;
+        using TraceSlots           = shared::SceneGiTracePassBindings;
         constexpr size_t MAX_VIEWS = 8;
-
-        FrameOperationResult BindVctRadiance(PassResourceBindings &bindings, const SceneVctRenderer::RadianceImages &images)
-        {
-            constexpr std::array slots{Slots::gVct0, Slots::gVct1, Slots::gVct2, Slots::gVct3, Slots::gVct4, Slots::gVct5, Slots::gVct6};
-            for (size_t i = 0; i < images.size(); ++i) {
-                if (const auto result = bindings.Image(slots[i], images[i]); std::holds_alternative<FrameError>(result))
-                    return result;
-            }
-            return FrameOperationComplete{};
-        }
 
         FrameOperationResult FillLights(const PreparedViewData &view, shared::SceneGiParams &params)
         {
@@ -80,7 +72,7 @@ namespace sky::aurora {
     bool SceneGiRenderer::Programs::IsReady(SceneGiMethod method) const
     {
         const bool probesReady = bool(integrate);
-        const bool vctReady    = vct.voxelize && vct.relight && vct.filter;
+        const bool vctReady    = vct.voxelize && vct.relight && vct.filter && vct.pack;
         switch (method) {
         case SceneGiMethod::PROBES: return probesReady && trace;
         case SceneGiMethod::VCT: return vctReady;
@@ -156,8 +148,10 @@ namespace sky::aurora {
         }
         if (requirements.vct || requirements.cachedVct) {
             if (const auto result =
-                    prepare("aurora/pipeline/SceneVct.slang",
-                            {{"FSVoxelize", programs.vct.voxelize}, {"FSRelight", programs.vct.relight}, {"FSFilter", programs.vct.filter}});
+                    prepare("aurora/pipeline/SceneVct.slang", {{"FSVoxelize", programs.vct.voxelize},
+                                                               {"FSRelight", programs.vct.relight},
+                                                               {"FSFilter", programs.vct.filter},
+                                                               {"FSPack", programs.vct.pack}});
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -411,17 +405,17 @@ namespace sky::aurora {
             if (std::holds_alternative<FrameError>(result))
                 return result;
         }
-        if (const auto result = resources.Storage(Slots::gGiNodes, {handles[0], 0, buffers[0]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiNodes, {handles[0], 0, buffers[0]->GetDescriptor().size});
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Storage(Slots::gGiTriangles, {handles[1], 0, buffers[1]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiTriangles, {handles[1], 0, buffers[1]->GetDescriptor().size});
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Storage(Slots::gGiInstances, {handles[2], 0, buffers[2]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiInstances, {handles[2], 0, buffers[2]->GetDescriptor().size});
             std::holds_alternative<FrameError>(result))
             return result;
         if (transforms) {
-            const auto result = resources.Storage(Slots::gVctTransforms, {handles[3], 0, buffers[3]->GetDescriptor().size});
+            const auto result = resources.Storage(TraceSlots::gVctTransforms, {handles[3], 0, buffers[3]->GetDescriptor().size});
             if (std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -437,7 +431,8 @@ namespace sky::aurora {
     FrameOperationResult SceneGiRenderer::BuildProbes(FrameGraphBuildContext &context,
                                                       History                &history,
                                                       shared::SceneGiParams  &params,
-                                                      PassResourceBindings   &resources,
+                                                      PassResourceBindings   &traceResources,
+                                                      GraphImageHandle        vctImage,
                                                       GraphImageHandle        fallback,
                                                       bool                    cacheChanged,
                                                       ProbeImages            &images)
@@ -486,13 +481,18 @@ namespace sky::aurora {
         const uint32_t refresh = cachedVct ? (cacheChanged || !initialized ? count : probes.committed.refreshRemaining) : 0;
         params.update          = {initialized ? float(probes.committed.cursor) : 0, float(updates), initialized ? 1.f : 0.f, refresh ? 1.f : 0.f};
         params.trace = {float(settings.raysPerProbe), float(sequence % 1024) * 2.39996323f, float(history.geometry->data->nodes.size() / 3), 0};
-        if (const auto result = resources.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
+        PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
+        if (const auto result = giSet0.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Image(Slots::gGiIrradiance, initialized ? irr[previous].image : fallback);
+        if (const auto result = giSet0.Image(Slots::gGiIrradiance, initialized ? irr[previous].image : fallback);
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Image(Slots::gGiDistance, initialized ? dist[previous].image : fallback);
+        if (const auto result = giSet0.Image(Slots::gGiDistance, initialized ? dist[previous].image : fallback);
             std::holds_alternative<FrameError>(result))
+            return result;
+        if (const auto result = giSet0.Image(Slots::gGiVctVolume, vctImage); std::holds_alternative<FrameError>(result))
+            return result;
+        if (const auto result = giSet0.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
             return result;
         const Extent2D rayExtent{settings.raysPerProbe, updates};
         descriptor.extent = {rayExtent.width, rayExtent.height, 1};
@@ -500,12 +500,12 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&rays))
             return *error;
         const auto raster = [&](const ShaderPtr &program, GraphImageHandle target, Extent2D size, const char *label,
-                                const PassResourceBindings &passResources) -> FrameOperationResult {
+                                const PassResourceBindings &passTrace) -> FrameOperationResult {
             RasterDraw draw;
             draw.shader              = program;
             draw.command.vertexCount = 3;
             draw.scissor.extent      = size;
-            const PassResourceBindings *groups[]{&passResources};
+            const PassResourceBindings *groups[]{&giSet0, &passTrace};
             if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                 return result;
             FrameRasterPass pass;
@@ -515,22 +515,22 @@ namespace sky::aurora {
             return context.Fullscreen(std::move(pass));
         };
         auto rayImage = std::get<GraphImageHandle>(rays);
-        if (const auto result = raster(cachedVct ? programs.cacheVisibility : programs.trace, rayImage, rayExtent, "scene.gi.trace", resources);
+        if (const auto result = raster(cachedVct ? programs.cacheVisibility : programs.trace, rayImage, rayExtent, "scene.gi.trace", traceResources);
             std::holds_alternative<FrameError>(result))
             return result;
         if (cachedVct) {
-            auto traceResources = resources;
-            if (const auto result = traceResources.Image(Slots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
+            auto tracePass = traceResources;
+            if (const auto result = tracePass.Image(TraceSlots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
                 return result;
             const auto traced = context.CreateImage(descriptor);
             if (const auto *error = std::get_if<FrameError>(&traced))
                 return *error;
             rayImage = std::get<GraphImageHandle>(traced);
-            if (const auto result = raster(programs.cacheTrace, rayImage, rayExtent, "scene.gi.cache", traceResources);
+            if (const auto result = raster(programs.cacheTrace, rayImage, rayExtent, "scene.gi.cache", tracePass);
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
-        if (const auto result = resources.Image(Slots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
+        if (const auto result = traceResources.Image(TraceSlots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
             return result;
         images.irradiance = irr[destination].image;
         images.distance   = dist[destination].image;
@@ -539,7 +539,7 @@ namespace sky::aurora {
             draw.shader              = programs.integrate;
             draw.command.vertexCount = 3;
             draw.scissor.extent      = extent;
-            const PassResourceBindings *groups[]{&resources};
+            const PassResourceBindings *groups[]{&giSet0, &traceResources};
             if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                 return result;
             FrameRasterPass pass;
@@ -597,9 +597,9 @@ namespace sky::aurora {
                                  effectiveSettings.maxDistance};
         params.controls       = {effectiveSettings.enabled ? effectiveSettings.strength : 0, effectiveSettings.normalBias,
                                  effectiveSettings.historyWeight, effectiveSettings.enabled ? float(effectiveSettings.debug) : 0};
-        ProbeImages                      probeImages{fallback, fallback};
-        SceneVctRenderer::RadianceImages vctImages;
-        vctImages.fill(fallback);
+        params.vctAtlas       = {1.f, 1.f, 0.f, 0.f};
+        ProbeImages      probeImages{fallback, fallback};
+        GraphImageHandle vctImage = fallback;
         if (effectiveSettings.enabled) {
             const bool cachedVct  = effectiveSettings.method == SceneGiMethod::VCT_PROBES;
             const bool usesVct    = effectiveSettings.method != SceneGiMethod::PROBES;
@@ -623,14 +623,14 @@ namespace sky::aurora {
             params.trace.z   = float(history.geometry->data->nodes.size() / 3);
             if (const auto result = FillLights(view, params); std::holds_alternative<FrameError>(result))
                 return result;
-            PassResourceBindings resources(shared::GetSceneGiPassReflection());
-            if (const auto result = resources.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
-                return result;
+            PassResourceBindings traceResources(shared::GetSceneGiTracePassReflection());
             if (usesProbes || history.vct.NeedsUpdate(effectiveSettings, history.geometry->data, params)) {
-                if (const auto result = UploadGeometry(context, *history.geometry, resources, usesVct); std::holds_alternative<FrameError>(result))
+                if (const auto result = UploadGeometry(context, *history.geometry, traceResources, usesVct);
+                    std::holds_alternative<FrameError>(result))
                     return result;
             }
-            bool cacheChanged = false;
+            bool             cacheChanged = false;
+            GraphImageHandle probeVctImage = fallback;
             if (usesVct) {
                 params.vct         = {cachedVct ? 0.f : 1.f, float(effectiveSettings.vctResolution), 0, 0};
                 params.vctTracing  = {float(effectiveSettings.vctConeCount), std::log2(float(effectiveSettings.vctResolution)), 0, 0};
@@ -640,22 +640,21 @@ namespace sky::aurora {
                 params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(effectiveSettings.vctResolution);
                 cacheChanged       = history.vct.HasContentChanges(effectiveSettings, history.geometry->data, params);
                 if (const auto result =
-                        history.vct.Build(context, effectiveSettings, history.geometry->data, params, resources, programs.vct, vctImages);
+                        history.vct.Build(context, effectiveSettings, history.geometry->data, params, traceResources, programs.vct, vctImage);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (cachedVct) {
-                    if (const auto result = BindVctRadiance(resources, vctImages); std::holds_alternative<FrameError>(result))
-                        return result;
-                    vctImages.fill(fallback);
+                    probeVctImage = vctImage;
+                    vctImage      = fallback;
                 }
             }
             if (usesProbes) {
-                if (const auto result = BuildProbes(context, history, params, resources, fallback, cacheChanged, probeImages);
+                if (const auto result = BuildProbes(context, history, params, traceResources, probeVctImage, fallback, cacheChanged, probeImages);
                     std::holds_alternative<FrameError>(result))
                     return result;
             }
         }
-        if (const auto result = BindVctRadiance(bindings, vctImages); std::holds_alternative<FrameError>(result))
+        if (const auto result = bindings.Image(Slots::gGiVctVolume, vctImage); std::holds_alternative<FrameError>(result))
             return result;
         if (const auto result = bindings.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
             return result;

@@ -4,6 +4,7 @@
 #include "ParticleSpritePass.h"
 
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <cmath>
 #include <particle/ParticleGpuLayout.h>
@@ -25,7 +26,7 @@ namespace sky::particle {
     }
 
     aurora::FrameOperationResult SpriteRendererBackend::EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                                   const aurora::SceneRenderStageContext &stage,
+                                                                   const aurora::SceneStageViewContext   &stage,
                                                                    const aurora::FrameExtensionPayload   &payload,
                                                                    const ParticleRenderDataBinding       &binding,
                                                                    const ParticleDecodedRenderer         &renderer,
@@ -109,8 +110,10 @@ namespace sky::particle {
         params.cameraUp       = {viewInv.v[4], viewInv.v[5], viewInv.v[6], 0.f};
         params.cameraPosition = {viewInv.v[12], viewInv.v[13], viewInv.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
 
-        const auto fog     = stage.medium.value_or(aurora::SceneHeightFog{});
-        params.medium      = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
+        const auto *bb             = aurora::BlackboardFromStageContext(stage);
+        const auto  fog            = (bb && bb->medium) ? *bb->medium : aurora::SceneHeightFog{};
+        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        params.medium              = {fog.extinction, fog.baseHeight, 1.f / fog.scaleHeight, fog.maxDistance};
         params.mediumColor = {fog.color.x, fog.color.y, fog.color.z,
                               renderer.blend == ParticleBlendMode::ALPHA ? 0.f
                               : renderer.blend == ParticleBlendMode::PREMULTIPLIED ? 1.f
@@ -122,7 +125,7 @@ namespace sky::particle {
         params.subUvParams   = {static_cast<float>(std::max(1u, binding.subUvColumns)), static_cast<float>(std::max(1u, binding.subUvRows)),
                                 0.f, 0.f};
         params.facingAxis    = {facing.x, facing.y, facing.z, std::max(0.f, spriteCfg.stretchLimits.z)};
-        params.softParams    = {invFadeDist, stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f,
+        params.softParams    = {invFadeDist, stage.reverseDepth ? 1.f : 0.f,
                                 1.f / static_cast<float>(std::max(1u, stage.extent.width)),
                                 1.f / static_cast<float>(std::max(1u, stage.extent.height))};
         params.projParams    = invProjOk ? Vector4{invProj.v[10], invProj.v[14], invProj.v[11], invProj.v[15]} : Vector4{0.f, 0.f, 0.f, 1.f};
@@ -138,16 +141,16 @@ namespace sky::particle {
         if (const auto r = bindings.Sampler(shared::ParticleSpritePassBindings::gSpriteSampler, spriteSampler);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleTransmittance, stage.mediumLighting.transmittance);
+        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleTransmittance, mediumLighting.transmittance);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleMultipleScattering, stage.mediumLighting.atmosphereIncident);
+        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleMultipleScattering, mediumLighting.atmosphereIncident);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudScattering, stage.mediumLighting.cloudScattering);
+        if (const auto r = bindings.Image(shared::ParticleSpritePassBindings::gParticleCloudScattering, mediumLighting.cloudScattering);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleSpritePassBindings::gParticleStates, binding.stateBuffer);
@@ -167,9 +170,7 @@ namespace sky::particle {
         draw.shader  = spriteShader;
         draw.blend   = ParticleBlendState(renderer.blend);
         draw.scissor = {{0, 0}, stage.extent};
-        draw.depth   = {true, false,
-                        stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? aurora::CompareOp::GREATER_OR_EQUAL
-                                                                                      : aurora::CompareOp::LESS_OR_EQUAL};
+        draw.depth   = {true, false, stage.reverseDepth ? aurora::CompareOp::GREATER_OR_EQUAL : aurora::CompareOp::LESS_OR_EQUAL};
         if (binding.indirectDraw) {
             draw.indirect = *binding.indirectDraw;
         } else {

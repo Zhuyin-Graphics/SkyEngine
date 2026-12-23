@@ -1,4 +1,5 @@
 #include "RendererRuntimeTestSupport.h"
+#include <aurora/pipeline/SceneMedium.h>
 
 TEST_P(RendererRuntimeFeatureTest, ProbeEquivalentWorldGeometryAcrossLocalScales)
 {
@@ -1683,8 +1684,12 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
             ShaderCompilerFactory::Get().Register(previous);
         }
     } compiler;
-    class MediumInput final : public ISceneRenderExtension {
+    class MediumInput final : public ISceneRenderExtension, public ISceneMediumProvider {
     public:
+        const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
+        {
+            return interfaceId == SCENE_MEDIUM_PROVIDER_INTERFACE ? static_cast<const ISceneMediumProvider *>(this) : nullptr;
+        }
         Name GetName() const override
         {
             return Name("test.sky-medium");

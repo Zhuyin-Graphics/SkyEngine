@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <weather/render/EnvironmentRenderFeature.h>
 
 namespace sky::weather {
@@ -18,5 +19,11 @@ namespace sky::weather {
         uint32_t                  hasSource    = 0;
         uint32_t                  weatherClock = 0;
     };
+
+    struct EnvironmentFrameSnapshot final
+        : aurora::SceneExtensionSnapshot<EnvironmentFrameSnapshot, aurora::MakeSceneExtensionTypeId("sky::weather::EnvironmentFrameSnapshot")> {
+        EnvironmentPayload wire;
+    };
+
     std::variant<aurora::RendererError, EnvironmentPayload> DecodeEnvironment(const aurora::FrameExtensionPayload &);
 } // namespace sky::weather

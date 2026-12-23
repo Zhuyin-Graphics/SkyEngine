@@ -11,6 +11,7 @@ sky_add_library(TARGET Particle.Render.Static STATIC
     LINK_LIBS
         Particle
         Aurora.Core.Static
+        Aurora.Pipeline.Static
         Aurora.Adaptor.Static
         Framework
 )

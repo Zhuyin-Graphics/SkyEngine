@@ -1,8 +1,8 @@
 #pragma once
 
 #include <aurora/rdg/FrameBindings.h>
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/renderer/PreparedFrameTypes.h>
-#include <aurora/renderer/SceneMedium.h>
 #include <aurora/rhi/Device.h>
 #include <aurora/rhi/SwapChain.h>
 #include <span>
@@ -306,32 +306,15 @@ namespace sky::aurora {
         }
     };
 
-    // Borrowed handles from the current frame graph, never persistent history.
-    struct SceneMediumLightingResources {
-        GraphImageHandle transmittance;
-        GraphImageHandle cloudOpticalDepth;
-        GraphImageHandle atmosphereIncident;
-        GraphImageHandle cloudScattering;
-    };
-
-    struct SceneMediumRenderQuality {
-        uint32_t resolutionDivisor           = 1;
-        float    continuityRelativeTolerance = 0.02f;
-        float    depthRelativeTolerance      = 0.04f;
-        float    opticalDepthTolerance       = 0.01f;
-    };
-
     // Borrowed for the callback only; scene color/depth are owned by the scene feature.
     enum class SceneTemporalResponse : uint8_t { UNKNOWN, STABLE, REACTIVE, END };
     struct SceneRenderStageContext {
-        const PreparedViewData       &view;
-        GraphImageHandle              color;
-        GraphImageHandle              depth{};
-        Extent2D                      extent{};
-        std::optional<SceneHeightFog> medium;
-        SceneMediumLightingResources  mediumLighting;
-        SceneMediumRenderQuality      mediumQuality;
-        GraphImageHandle              temporalResponse;
+        const PreparedViewData &view;
+        GraphImageHandle        color;
+        GraphImageHandle        depth{};
+        Extent2D                extent{};
+        GraphImageHandle        temporalResponse;
+        void                   *blackboard = nullptr;
     };
 
     class IRenderStageContributor;
@@ -341,6 +324,12 @@ namespace sky::aurora {
         virtual ~ISceneRenderExtension() = default;
         virtual IRenderStageContributor *AsStageContributor() noexcept
         {
+            return nullptr;
+        }
+        // Zero-RTTI capability query for pipeline-level extension interfaces (e.g. ISceneMediumProvider).
+        virtual const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept
+        {
+            (void)interfaceId;
             return nullptr;
         }
         virtual Name     GetName() const = 0;
@@ -363,10 +352,6 @@ namespace sky::aurora {
         virtual SceneTemporalResponse GetTemporalResponse() const
         {
             return SceneTemporalResponse::UNKNOWN;
-        }
-        virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const
-        {
-            return std::optional<SceneHeightFog>{};
         }
         virtual FrameOperationResult Prepare(FrameFeaturePrepareContext &)
         {

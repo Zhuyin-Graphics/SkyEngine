@@ -493,7 +493,6 @@ namespace sky::aurora {
 
     FrameOperationResult DrawBindingContext::BindTransparentDraws(FrameGraphBuildContext              &context,
                                                                   const shared::TransparentPassParams &transparentParams,
-                                                                  const shared::OpaquePassParams      &opaqueParams,
                                                                   std::span<ResolvedRasterDraw>        draws,
                                                                   GraphImageHandle                     sceneColor,
                                                                   GraphImageHandle                     sceneDepth,
@@ -529,21 +528,12 @@ namespace sky::aurora {
             auto hoistedIt = std::ranges::find(hoistedSets, resolvedDraw.draw.shader.Get(), &HoistedPassSets::shader);
             if (hoistedIt == hoistedSets.end()) {
                 PassResourceBindings passBindings(shared::GetTransparentPassReflection());
-                PassResourceBindings opaqueFallback(shared::GetOpaquePassReflection());
                 const auto           slot0 = find(shared::TransparentPassBindings::gTransparentPass);
-                const bool           usesOpaqueSlot0 =
-                    slot0 != reflection.resources.end() && slot0->name == shared::GetOpaquePassReflection().resources.front().name;
                 if (slot0 != reflection.resources.end()) {
-                    if (usesOpaqueSlot0) {
-                        if (const auto result = opaqueFallback.UniformData(shared::OpaquePassBindings::gOpaquePass, opaqueParams, slot0->type);
-                            std::holds_alternative<FrameError>(result))
-                            return result;
-                    } else {
-                        if (const auto result =
-                                passBindings.UniformData(shared::TransparentPassBindings::gTransparentPass, transparentParams, slot0->type);
-                            std::holds_alternative<FrameError>(result))
-                            return result;
-                    }
+                    if (const auto result =
+                            passBindings.UniformData(shared::TransparentPassBindings::gTransparentPass, transparentParams, slot0->type);
+                        std::holds_alternative<FrameError>(result))
+                        return result;
                 }
                 if (sceneColor.graph != 0 && find(shared::TransparentPassBindings::gSceneColor) != reflection.resources.end()) {
                     if (const auto result = passBindings.Image(shared::TransparentPassBindings::gSceneColor, sceneColor);
@@ -560,8 +550,7 @@ namespace sky::aurora {
                         std::holds_alternative<FrameError>(result))
                         return result;
                 }
-                const PassResourceBindings *passGroup = usesOpaqueSlot0 ? &opaqueFallback : &passBindings;
-                const PassResourceBindings *invariantGroups[]{&global, passGroup, &lighting, &environment, &gi};
+                const PassResourceBindings *invariantGroups[]{&global, &passBindings, &lighting, &environment, &gi};
                 FrameBindingGroups          groups{};
                 if (const auto result = PassResourceBindings::ApplySets(context, resolvedDraw.draw.shader, kInvariantSetMask, invariantGroups, groups);
                     const auto *error = std::get_if<FrameError>(&result)) {

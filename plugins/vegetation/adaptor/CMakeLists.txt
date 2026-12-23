@@ -19,6 +19,7 @@ sky_add_library(TARGET Vegetation.Adaptor STATIC
         Vegetation
         Framework
         Aurora.Core.Static
+        Aurora.Pipeline.Static
         Aurora.Adaptor.Static
 )
 

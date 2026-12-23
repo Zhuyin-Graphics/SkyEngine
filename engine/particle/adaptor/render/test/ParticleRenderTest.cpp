@@ -86,15 +86,21 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     ASSERT_EQ(first.extensions.size(), 2u);
     EXPECT_EQ(first.extensions[0].outputs.front(), views[0].output);
     EXPECT_EQ(first.extensions[1].resources.front().product, textureB);
-    const auto bytes = first.extensions[0].bytes;
+    const auto *firstSnap = CastExtensionSnapshot<ParticleFrameSnapshot>(first.extensions[0].snapshot);
+    ASSERT_NE(firstSnap, nullptr);
+    ASSERT_EQ(firstSnap->cpuEntries.size(), 1u);
+    EXPECT_FLOAT_EQ(firstSnap->cpuEntries[0].states[0].position.x, 1.f);
     source.Submit(Frame(worldA, textureA, 20.f));
     images->revision = 2u;
     FramePacket second;
     ASSERT_FALSE(source.Append(second, context));
     ASSERT_EQ(second.extensions.size(), 2u);
     EXPECT_TRUE(second.featureCommands.empty());
-    EXPECT_EQ(first.extensions[0].bytes, bytes);
-    EXPECT_NE(second.extensions[0].bytes, bytes);
+    const auto *secondSnap = CastExtensionSnapshot<ParticleFrameSnapshot>(second.extensions[0].snapshot);
+    ASSERT_NE(secondSnap, nullptr);
+    EXPECT_NE(firstSnap, secondSnap);
+    EXPECT_FLOAT_EQ(firstSnap->cpuEntries[0].states[0].position.x, 1.f);
+    EXPECT_FLOAT_EQ(secondSnap->cpuEntries[0].states[0].position.x, 20.f);
     EXPECT_EQ(first.extensions[0].resources.front().revision, 1u);
     EXPECT_EQ(second.extensions[0].resources.front().revision, 2u);
     EXPECT_EQ(second.releasedResources.size(), 2u);
@@ -291,7 +297,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
     ASSERT_FALSE(source.Append(pkt1, context));
     ASSERT_EQ(pkt1.extensions.size(), 1u);
     {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{pkt1.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader(pkt1.extensions[0]);
         DecodedCpuEmitterRecord     cpu;
         ASSERT_TRUE(reader.NextCpu(cpu));
         ASSERT_EQ(cpu.renderers.size(), 2u);
@@ -311,7 +317,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
     ASSERT_FALSE(source.Append(pkt2, context));
     ASSERT_EQ(pkt2.extensions.size(), 1u);
     {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{pkt2.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader(pkt2.extensions[0]);
         DecodedCpuEmitterRecord     cpu;
         ASSERT_TRUE(reader.NextCpu(cpu));
         DecodedGpuEmitterRecord gpu;
@@ -409,7 +415,7 @@ TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstance
     ASSERT_FALSE(error) << error->message;
     ASSERT_EQ(packet.extensions.size(), 1u);
 
-    ParticleRenderPayloadReader reader(std::as_bytes(std::span{packet.extensions[0].bytes}));
+    ParticleRenderPayloadReader reader(packet.extensions[0]);
     EXPECT_EQ(reader.CpuCount(), 1u);
     EXPECT_EQ(reader.GpuCount(), 1u);
     DecodedCpuEmitterRecord cpuOut;
@@ -466,7 +472,7 @@ TEST(ParticleRender, ViewIdentitiesFilterScopedEmittersAndChangeOnSessionReplace
     ASSERT_FALSE(source.Append(packet, context));
     ASSERT_EQ(packet.extensions.size(), 2u);
     for (size_t i = 0; i < 2; ++i) {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{packet.extensions[i].bytes}));
+        ParticleRenderPayloadReader reader(packet.extensions[i]);
         DecodedCpuEmitterRecord     emitter;
         ASSERT_TRUE(reader.NextCpu(emitter));
         EXPECT_EQ(emitter.stateCount, i + 1u);
@@ -725,7 +731,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
     ASSERT_FALSE(source.Append(readyPkt, context));
     ASSERT_EQ(readyPkt.extensions.size(), 2u);
     {
-        ParticleRenderPayloadReader reader0(std::as_bytes(std::span{readyPkt.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader0(readyPkt.extensions[0]);
         DecodedGpuEmitterRecord     rec0;
         ASSERT_TRUE(reader0.NextGpu(rec0));
         EXPECT_TRUE(rec0.resetRequested);
@@ -734,7 +740,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
         EXPECT_NEAR(rec0.frameHeader.emitterVelocityDt.w, 0.016f, 1e-5f);
     }
     {
-        ParticleRenderPayloadReader reader1(std::as_bytes(std::span{readyPkt.extensions[1].bytes}));
+        ParticleRenderPayloadReader reader1(readyPkt.extensions[1]);
         DecodedGpuEmitterRecord     rec1;
         ASSERT_TRUE(reader1.NextGpu(rec1));
         EXPECT_FALSE(rec1.resetRequested);

@@ -88,6 +88,13 @@ namespace sky::aurora {
         }
         const auto shadowHandle = std::get<GraphImageHandle>(image);
         blackboard.shadowAtlas  = shadowHandle;
+        blackboard.shadowResolution = resolution;
+        blackboard.shadowCascadeCount = shadowPlan ? shadowPlan->cascadeCount : 0u;
+        if (shadowPlan) {
+            for (uint32_t c = 0; c < kCascadeCount; ++c) {
+                blackboard.shadowCascadeProjections[c] = shadowPlan->cascades[c].projection;
+            }
+        }
 
         const auto clearCascade = [&](uint32_t layer) -> FrameOperationResult {
             ClearImagePass clear;

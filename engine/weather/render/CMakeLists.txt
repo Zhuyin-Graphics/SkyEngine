@@ -3,7 +3,7 @@ sky_add_library(TARGET Weather.Render.Static STATIC
     SOURCES ${SRC_FILES}
     PUBLIC_INC include
     PRIVATE_INC decl
-    LINK_LIBS Weather.Interface Aurora.Core.Static)
+    LINK_LIBS Weather.Interface Aurora.Core.Static Aurora.Pipeline.Static)
 
 if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)

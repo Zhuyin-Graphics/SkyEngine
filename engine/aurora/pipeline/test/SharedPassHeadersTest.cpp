@@ -14,8 +14,8 @@
 #include "WaterMaterialBlock.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
+#include "SceneGiTracePass.h"
 #include "SceneLightingPass.h"
-#include "ScenePass.h"
 #include "SceneSkyProbePass.h"
 #include "SceneSurfaceBatch.h"
 #include "SelectionMaskPass.h"
@@ -24,6 +24,7 @@
 #include "ShadowPass.h"
 #include "SharedShaderFixture.h"
 #include "InstanceBatch.h"
+#include "PreviousInstanceBatch.h"
 #include "SkinningBatch.h"
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
@@ -98,11 +99,12 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header = "MaterialBlock.h", .schema = shared::GetMaterialBlockReflection(), .expression = "gMaterial.tint"},
         {.header     = "SceneGiPass.h",
          .schema     = shared::GetSceneGiPassReflection(),
-         .expression = "gSceneGi.originSpacing + gGiIrradiance.Sample(gGiSampler, uv) + gGiDistance.Load(int3(0,0,0)) + "
-                       "gGiNodes[uint(uv.x)] + gGiTriangles[uint(uv.y)] + gGiInstances[uint(uv.x)] + gGiRays.Load(int3(0,0,0)) + "
-                       "gSceneGi.vct + gSceneGi.vctExtent + gVctTransforms[0] + gVctSource.Load(int3(0,0,0)) + "
-                       "gVct0.Sample(gGiSampler,uv) + gVct1.Sample(gGiSampler,uv) + gVct2.Sample(gGiSampler,uv) + "
-                       "gVct3.Sample(gGiSampler,uv) + gVct4.Sample(gGiSampler,uv) + gVct5.Sample(gGiSampler,uv) + gVct6.Sample(gGiSampler,uv)"},
+         .expression = "gSceneGi.originSpacing + gSceneGi.vct + gSceneGi.vctExtent + gSceneGi.vctAtlas + "
+                       "gGiIrradiance.Sample(gGiSampler, uv) + gGiDistance.Load(int3(0,0,0)) + gGiVctVolume.Sample(gGiSampler, uv)"},
+        {.header     = "SceneGiTracePass.h",
+         .schema     = shared::GetSceneGiTracePassReflection(),
+         .expression = "gGiNodes[uint(uv.x)] + gGiTriangles[uint(uv.y)] + gGiInstances[uint(uv.x)] + gGiRays.Load(int3(0,0,0)) + "
+                       "gVctSource.Load(int3(0,0,0)) + gVctTransforms[0]"},
         {.header     = "SceneSkyProbePass.h",
          .schema     = shared::GetSceneSkyProbePassReflection(),
          .expression = "gSkyProbe.camera + gSkyProbe.display + gSkyProbe.medium[uint(uv.x) % 16] + gSkyRadiance.Sample(gSkySampler, uv) + "
@@ -111,9 +113,6 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "OpaquePass.h",
          .schema     = shared::GetOpaquePassReflection(),
          .expression = "mul(gOpaquePass.viewProjection, gOpaquePass.cameraPosition)"},
-        {.header     = "ScenePass.h",
-         .schema     = shared::GetScenePassReflection(),
-         .expression = "mul(gScenePass.viewProjection, gScenePass.cameraPosition)"},
         {.header     = "SceneBatch.h",
          .schema     = shared::GetSceneBatchReflection(),
          .expression = "mul(gSceneBatch.world, mul(gSceneBatch.world, float4(1, 1, 1, 1)))"},
@@ -132,6 +131,9 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header = "SceneSurfaceBatch.h", .schema = shared::GetSceneSurfaceBatchReflection(), .expression = "gSceneSurface.surface"},
         {.header = "SkinningBatch.h", .schema = shared::GetSkinningBatchReflection(), .expression = "gSkinningPalette[uint(uv.x) % 8]"},
         {.header = "InstanceBatch.h", .schema = shared::GetInstanceBatchReflection(), .expression = "gInstanceTransforms[uint(uv.x) % 8]"},
+        {.header     = "PreviousInstanceBatch.h",
+         .schema     = shared::GetPreviousInstanceBatchReflection(),
+         .expression = "gPreviousInstanceTransforms[uint(uv.x) % 8]"},
         {.header     = "ShadowPass.h",
          .schema     = shared::GetShadowPassReflection(),
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
@@ -271,7 +273,7 @@ TEST_P(SharedPassHeaders, LitUsesGiSamplingResourcesWithoutUpdateBuffers)
     const auto files = TestShaderSources();
     ASSERT_TRUE(files);
     ShaderCompilerSlang compiler;
-    const char *sampled[]{"gSceneGi", "gGiIrradiance", "gGiDistance", "gGiSampler", "gVct0", "gVct1", "gVct2", "gVct3", "gVct4", "gVct5", "gVct6"};
+    const char *sampled[]{"gSceneGi", "gGiIrradiance", "gGiDistance", "gGiVctVolume", "gGiSampler"};
     std::string source;
     ASSERT_TRUE(files->ReadFile("aurora/materials/Lit.slang", source));
     for (const bool skinned : {false, true}) {
@@ -353,7 +355,7 @@ TEST_P(SharedPassHeaders, VctProgramsCompileFromPackagedSources)
     ShaderCompilerSlang compiler;
     std::string         source;
     ASSERT_TRUE(files->ReadFile("aurora/pipeline/SceneVct.slang", source));
-    for (const char *entry : {"VSMain", "FSVoxelize", "FSRelight", "FSFilter"}) {
+    for (const char *entry : {"VSMain", "FSVoxelize", "FSRelight", "FSFilter", "FSPack"}) {
         SCOPED_TRACE(entry);
         ShaderCompileDesc desc;
         desc.sourcePath = "aurora/pipeline/SceneVct.slang";
@@ -565,5 +567,49 @@ TEST_P(SharedPassHeaders, SceneCopyProgramCompilesSamplerFreeForEachTarget)
         const bool hasSampler =
             std::ranges::any_of(result.reflection.resources, [](const auto &res) { return res.type == ShaderResourceType::SAMPLER; });
         EXPECT_FALSE(hasSampler) << "SceneCopy must use .Load() without any sampler for RGBA32F compatibility";
+    }
+}
+
+TEST_P(SharedPassHeaders, MaterialShadersRespectAndroidSampledImageBudgetAndPassSets)
+{
+    const auto files = TestShaderSources();
+    ASSERT_TRUE(files);
+    ShaderCompilerSlang compiler;
+    struct MaterialCase {
+        const char *path;
+        const char *fsEntry;
+        const char *expectedSet1PassName;
+        size_t      maxSampledImages;
+    };
+    const MaterialCase cases[]{
+        {"aurora/materials/Lit.slang", "FSMain", "gOpaquePass", 16u},
+        {"aurora/materials/LitPbr.slang", "FSMain", "gOpaquePass", 13u},
+        {"aurora/materials/BuildingFacade.slang", "FSMain", "gOpaquePass", 16u},
+        {"aurora/materials/Transparent.slang", "FSTransparent", "gTransparentPass", 16u},
+        {"aurora/materials/Water.slang", "FSMain", "gTransparentPass", 16u},
+        {"aurora/materials/Unlit.slang", "FSMain", "gOpaquePass", 16u},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.path);
+        std::string source;
+        ASSERT_TRUE(files->ReadFile(c.path, source));
+        ShaderCompileDesc desc;
+        desc.sourcePath = c.path;
+        desc.source     = source;
+        desc.entry      = c.fsEntry;
+        desc.stage      = ShaderStageFlagBit::FS;
+        desc.target     = GetParam();
+        desc.fileSystem = files.get();
+        ShaderCompileResult result;
+        ASSERT_TRUE(compiler.Compile(desc, result)) << result.errorInfo;
+        const size_t sampledCount = static_cast<size_t>(std::ranges::count_if(
+            result.reflection.resources, [](const ShaderResource &res) { return res.type == ShaderResourceType::SAMPLED_IMAGE; }));
+        EXPECT_LE(sampledCount, c.maxSampledImages) << c.path << " exceeds Android Vulkan 1.1 sampled-image budget";
+        EXPECT_LE(sampledCount, 16u);
+        for (const auto &res : result.reflection.resources) {
+            if (res.set == 1u && res.binding == 0u) {
+                EXPECT_EQ(res.name, c.expectedSet1PassName) << c.path;
+            }
+        }
     }
 }

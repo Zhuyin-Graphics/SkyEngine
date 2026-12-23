@@ -1,4 +1,5 @@
 #include <aurora/pipeline/SceneGiCommon.slang>
+#include <aurora/pipeline/SceneGiTracePass.slangh>
 #include <aurora/materials/SurfaceLighting.slang>
 #include <aurora/pipeline/SceneGiTrace.slang>
 
@@ -123,4 +124,9 @@ float4 FSFilter(float4 position : SV_Position) : SV_Target
         sum += gVctSource.Load(int3(VctPixel(cell * 2 + offset, source), 0));
     }
     return sum / 8;
+}
+float4 FSPack(float4 position : SV_Position) : SV_Target
+{
+    int2 origin = int2((int)gSceneGi.vctAtlas.z, (int)gSceneGi.vctAtlas.w);
+    return gVctSource.Load(int3((int2)position.xy - origin, 0));
 }

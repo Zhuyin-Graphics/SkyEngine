@@ -8,6 +8,7 @@
 #endif
 #if INSTANCED
 #include <aurora/materials/Instancing.slangh>
+#include <aurora/pipeline/PreviousInstanceBatch.slangh>
 #endif
 
 struct MotionVertex {
@@ -38,8 +39,12 @@ MotionVertex VSMain(float3 position : POSITION)
 #endif
 #if INSTANCED
     float4x4 instanceTransform = InstanceMatrix(instanceId);
+    uint prevBase = instanceId * 4;
+    float4x4 prevInstanceTransform = transpose(float4x4(
+        gPreviousInstanceTransforms[prevBase], gPreviousInstanceTransforms[prevBase + 1],
+        gPreviousInstanceTransforms[prevBase + 2], gPreviousInstanceTransforms[prevBase + 3]));
     float4 world = mul(gSceneBatch.world, mul(instanceTransform, float4(position, 1)));
-    float4 oldWorld = mul(gMotionBatch.previousWorld, mul(instanceTransform, float4(previous, 1)));
+    float4 oldWorld = mul(gMotionBatch.previousWorld, mul(prevInstanceTransform, float4(previous, 1)));
 #else
     float4 world = mul(gSceneBatch.world, float4(position, 1));
     float4 oldWorld = mul(gMotionBatch.previousWorld, float4(previous, 1));

@@ -40,24 +40,21 @@ namespace sky::aurora {
 
     // Borrowed per-view handles and matrices passed to stage contributors; valid only during OnBuildStage.
     struct SceneStageViewContext {
-        const PreparedViewData       &view;
-        GraphImageHandle              color{};
-        GraphImageHandle              depth{};
-        GraphImageHandle              stableDepth{};
-        GraphImageHandle              temporalResponse{};
-        GraphImageHandle              hiZ{};
-        Extent2D                      extent{};
-        Extent2D                      hiZExtent{};
-        uint32_t                      hiZMipCount            = 0;
-        Matrix4                       jitteredViewProjection = RenderIdentityMatrix();
-        Matrix4                       stableViewProjection   = RenderIdentityMatrix();
-        bool                          reverseDepth           = false;
-        bool                          tsaaActive             = false;
-        bool                          tbdrSkipDepthPrepass   = false;
-        std::optional<SceneHeightFog> medium;
-        SceneMediumLightingResources  mediumLighting{};
-        SceneMediumRenderQuality      mediumQuality{};
-        void                         *blackboard = nullptr;
+        const PreparedViewData &view;
+        GraphImageHandle        color{};
+        GraphImageHandle        depth{};
+        GraphImageHandle        stableDepth{};
+        GraphImageHandle        temporalResponse{};
+        GraphImageHandle        hiZ{};
+        Extent2D                extent{};
+        Extent2D                hiZExtent{};
+        uint32_t                hiZMipCount            = 0;
+        Matrix4                 jitteredViewProjection = RenderIdentityMatrix();
+        Matrix4                 stableViewProjection   = RenderIdentityMatrix();
+        bool                    reverseDepth           = false;
+        bool                    tsaaActive             = false;
+        bool                    tbdrSkipDepthPrepass   = false;
+        void                   *blackboard             = nullptr;
     };
 
     // Multi-stage scene contributor with deterministic stage ordering and complete lifecycle notifications.
@@ -87,10 +84,6 @@ namespace sky::aurora {
             return SceneTemporalResponse::UNKNOWN;
         }
         virtual std::optional<RendererError> Validate(const FrameExtensionPayload &) const = 0;
-        virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const
-        {
-            return std::optional<SceneHeightFog>{};
-        }
         virtual FrameOperationResult OnPrepare(FrameFeaturePrepareContext &)
         {
             return FrameOperationComplete{};

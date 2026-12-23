@@ -1,0 +1,18 @@
+// Generated from aurora/pipeline/PreviousInstanceBatch.h; do not edit.
+// Inputs: 0577255f31f422a91e84cc1811e9b66e9b1932478eba140966774d3b3beeda1c; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+[AuroraResource(3, 6, "aurora/pipeline/PreviousInstanceBatch.h")]
+[[vk::binding(6, 3)]] StructuredBuffer<float4> gPreviousInstanceTransforms
+#if !AURORA_TARGET_MSL
+    : register(t6, space3)
+#endif
+;

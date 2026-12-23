@@ -1,6 +1,6 @@
 #pragma once
 
-#include <aurora/shader/SceneMediumLayout.h>
+#include <aurora/pipeline/SceneMediumLayout.h>
 #include <aurora/shader/SharedShader.h>
 
 #define AURORA_PARTICLE_SPRITE_FIELDS(F, A, T)                                                                                                       \

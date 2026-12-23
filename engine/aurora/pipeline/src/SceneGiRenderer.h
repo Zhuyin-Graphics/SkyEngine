@@ -103,9 +103,10 @@ namespace sky::aurora {
         FrameOperationResult        BuildProbes(FrameGraphBuildContext &,
                                                 History &,
                                                 shared::SceneGiParams &,
-                                                PassResourceBindings &,
-                                                GraphImageHandle fallback,
-                                                bool             cacheChanged,
+                                                PassResourceBindings &traceResources,
+                                                GraphImageHandle      vctImage,
+                                                GraphImageHandle      fallback,
+                                                bool                  cacheChanged,
                                                 ProbeImages &);
         static FrameOperationResult UploadGeometry(FrameGraphBuildContext &, const PreparedGeometry &, PassResourceBindings &, bool transforms);
         Programs                    programs;

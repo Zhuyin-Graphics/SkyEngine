@@ -1,7 +1,4 @@
-//
-// Created on 2026/11/10.
-//
-#include <aurora/renderer/SceneMedium.h>
+#include <aurora/pipeline/SceneMedium.h>
 
 #include <algorithm>
 #include <cmath>
@@ -11,9 +8,9 @@ namespace sky::aurora {
     {
         const auto       &v = f.volume;
         PackedSceneMedium packed{};
-        packed[SCENE_MEDIUM_RAYLEIGH_SLOT]   = {v.rayleigh.x, v.rayleigh.y, v.rayleigh.z, v.rayleighHeight};
-        packed[SCENE_MEDIUM_MIE_SLOT]        = {v.mieScattering, v.mieAbsorption, v.mieHeight, v.mieAnisotropy};
-        packed[SCENE_MEDIUM_ATMOSPHERE_SLOT] = {v.planetRadius, v.atmosphereHeight, static_cast<float>(v.steps), static_cast<float>(v.lightSteps)};
+        packed[SCENE_MEDIUM_RAYLEIGH_SLOT]         = {v.rayleigh.x, v.rayleigh.y, v.rayleigh.z, v.rayleighHeight};
+        packed[SCENE_MEDIUM_MIE_SLOT]              = {v.mieScattering, v.mieAbsorption, v.mieHeight, v.mieAnisotropy};
+        packed[SCENE_MEDIUM_ATMOSPHERE_SLOT]       = {v.planetRadius, v.atmosphereHeight, static_cast<float>(v.steps), static_cast<float>(v.lightSteps)};
         packed[SCENE_MEDIUM_FOG_SCATTERING_SLOT]   = {v.fogAlbedo, v.fogAnisotropy, v.fogNoise, 1.f / v.fogNoiseScale};
         packed[SCENE_MEDIUM_CLOUD_LAYER_SLOT]      = {v.cloudBase, v.cloudThickness, 1.f / v.cloudScale, v.cloudCoverage};
         packed[SCENE_MEDIUM_CLOUD_SCATTERING_SLOT] = {v.cloudExtinction, v.cloudAlbedo, v.cloudAnisotropy, v.cloudEdge};
@@ -30,6 +27,7 @@ namespace sky::aurora {
                                                     v.lightingCacheOrigin.z};
         return packed;
     }
+
     std::optional<RendererError> ValidateSceneHeightFog(const SceneHeightFog &v)
     {
         constexpr float cloudMotionPeriod = SCENE_MEDIUM_CLOUD_MOTION_PERIOD;

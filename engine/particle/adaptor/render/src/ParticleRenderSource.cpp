@@ -439,11 +439,11 @@ namespace sky::particle {
                 }
             }
 
-            auto encoded = EncodeParticleRenderFrame(filteredFrame, view.output, textures, identity, meshes);
+            auto encoded = EncodeParticleRenderSnapshot(std::move(filteredFrame), view.output, textures, identity, meshes);
             if (const auto *error = std::get_if<aurora::RendererError>(&encoded))
                 return *error;
             auto                        payload = std::move(std::get<aurora::FrameExtensionPayload>(encoded));
-            ParticleRenderPayloadReader checkReader(std::as_bytes(std::span{payload.bytes}));
+            ParticleRenderPayloadReader checkReader(payload);
             const uint32_t              cpuCnt = checkReader.CpuCount();
             const uint32_t              gpuCnt = checkReader.GpuCount();
             if (gpuCnt > 0u) {

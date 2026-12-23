@@ -338,10 +338,8 @@ namespace sky::aurora {
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
                         continue;
-                    if (auto *contributor = entry.extension->AsStageContributor()) {
+                    if (entry.extension->AsStageContributor() != nullptr) {
                         trackedContributors.push_back(entry.extension);
-                        if (const auto r = contributor->OnPrepare(context); std::holds_alternative<FrameError>(r))
-                            return r;
                     }
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
                         if (payload.feature != entry.extension->GetName())
@@ -356,7 +354,10 @@ namespace sky::aurora {
                                 return *error;
                             hasSkyGeometry |= settings.environmentEnabled != 0;
                         }
-                        const auto described = entry.extension->DescribeMedium(payload);
+                        const auto *mediumProvider = AsSceneMediumProvider(*entry.extension);
+                        if (!mediumProvider)
+                            continue;
+                        const auto described = mediumProvider->DescribeMedium(payload);
                         if (const auto *error = std::get_if<RendererError>(&described))
                             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
                         const auto &medium   = std::get<std::optional<SceneHeightFog>>(described);
@@ -611,6 +612,10 @@ namespace sky::aurora {
 
                 // Stage 8 (TRANSPARENT) & Stage 9 (TEMPORAL_RESOLVE)
                 if (temporalSession) {
+                    // Reactive transparent contributors (e.g. particles) write color + reactiveMask before TSAA resolve.
+                    if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, activeView, bb, true, ContributorFilter::REACTIVE_ONLY);
+                        std::holds_alternative<FrameError>(r))
+                        return r;
                     if (const auto r = MeasureSceneExtensions(context, activeView, bb); std::holds_alternative<FrameError>(r))
                         return r;
                     const bool runPostTsaaTransparent = !bb.transparentDraws.empty() && bb.viewSettings.tsaa.debug == SceneTsaaDebug::COMPOSITE;
@@ -633,7 +638,7 @@ namespace sky::aurora {
                             std::holds_alternative<FrameError>(r))
                             return r;
                     }
-                    if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, view, bb, true);
+                    if (const auto r = DispatchStageContributors(RenderStage::TRANSPARENT, context, view, bb, true, ContributorFilter::NON_REACTIVE_ONLY);
                         std::holds_alternative<FrameError>(r))
                         return r;
                 } else {
@@ -764,10 +769,13 @@ namespace sky::aurora {
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name)
                         continue;
+                    const auto *mediumProvider = AsSceneMediumProvider(*entry.extension);
+                    if (!mediumProvider)
+                        continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
                         if (!MatchesViewExtension(payload, entry.extension->GetName(), view.view.output))
                             continue;
-                        auto described = entry.extension->DescribeMedium(payload);
+                        auto described = mediumProvider->DescribeMedium(payload);
                         if (const auto *error = std::get_if<RendererError>(&described))
                             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
                         const auto &value = std::get<std::optional<SceneHeightFog>>(described);
@@ -790,11 +798,14 @@ namespace sky::aurora {
                 return FrameOperationComplete{};
             }
 
+            enum class ContributorFilter : uint8_t { ALL, REACTIVE_ONLY, NON_REACTIVE_ONLY, END };
+
             FrameOperationResult DispatchStageContributors(RenderStage             stage,
                                                            FrameGraphBuildContext &context,
                                                            const PreparedViewData &view,
                                                            SceneBlackboard        &bb,
-                                                           bool                    guardSharedAttachments)
+                                                           bool                    guardSharedAttachments,
+                                                           ContributorFilter       filter = ContributorFilter::ALL)
             {
                 SceneExtensionContext guarded(context, bb.color, bb.sceneDepth, bb.reactiveMask);
                 FrameGraphBuildContext &targetCtx = guardSharedAttachments ? static_cast<FrameGraphBuildContext &>(guarded) : context;
@@ -803,6 +814,10 @@ namespace sky::aurora {
                         continue;
                     auto *contributor = entry.extension->AsStageContributor();
                     if (!contributor || !HasStage(contributor->GetStageMask(), stage))
+                        continue;
+                    const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
+                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
                         continue;
                     for (const auto &payload : context.GetInputs().prepared->extensions) {
                         if (!MatchesViewExtension(payload, contributor->GetName(), view.view.output))
@@ -818,10 +833,9 @@ namespace sky::aurora {
                 return FrameOperationComplete{};
             }
 
-            FrameOperationResult BuildLegacySceneExtensions(FrameGraphBuildContext &context, const PreparedViewData &view, const SceneBlackboard &bb)
+            FrameOperationResult BuildLegacySceneExtensions(FrameGraphBuildContext &context, const PreparedViewData &view, SceneBlackboard &bb)
             {
-                const SceneRenderStageContext stage{view, bb.color, bb.sceneDepth, bb.extent, bb.medium, bb.mediumLighting, bb.mediumQuality,
-                                                    bb.reactiveMask};
+                const SceneRenderStageContext stage{view, bb.color, bb.sceneDepth, bb.extent, bb.reactiveMask, &bb};
                 SceneExtensionContext         declarations(context, bb.color, bb.sceneDepth, bb.reactiveMask);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
                     if (entry.scene != name || entry.extension->AsStageContributor() != nullptr)
@@ -843,8 +857,7 @@ namespace sky::aurora {
             {
                 if (!bb.hdr)
                     return FrameOperationComplete{};
-                const SceneRenderStageContext legacyStage{view, bb.color, bb.sceneDepth, bb.extent, bb.medium, bb.mediumLighting, bb.mediumQuality,
-                                                          bb.reactiveMask};
+                const SceneRenderStageContext legacyStage{view, bb.color, bb.sceneDepth, bb.extent, bb.reactiveMask, &bb};
                 const SceneStageViewContext   stageView = bb.MakeStageViewContext(view);
                 SceneExtensionContext         metering(context, bb.color, bb.sceneDepth, bb.reactiveMask, true);
                 for (const auto &entry : context.GetInputs().sceneExtensions) {
