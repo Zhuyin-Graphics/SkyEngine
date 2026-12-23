@@ -122,11 +122,14 @@ namespace sky::aurora {
     }
 
     struct ScenePrepareScheduler::State {
-        explicit State(const ScenePrepareInit &info) : info(info), pool(info.workers)
+        explicit State(const ScenePrepareInit &info)
+            : info(info), ownedPool(info.externalPool ? nullptr : std::make_unique<ThreadPool>(info.workers)),
+              pool(info.externalPool ? info.externalPool : ownedPool.get())
         {
         }
         ScenePrepareInit                 info;
-        ThreadPool                       pool;
+        std::unique_ptr<ThreadPool>      ownedPool;
+        ThreadPool                      *pool = nullptr;
         std::shared_ptr<PrepareJobGroup> active;
     };
 
@@ -135,8 +138,13 @@ namespace sky::aurora {
     }
     PrepareSchedulerCreateResult ScenePrepareScheduler::Create(const ScenePrepareInit &info)
     {
-        if (info.workers == 0)
+        if (info.externalPool) {
+            if (info.externalPool->GetThreadCount() == 0) {
+                return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Borrowed prepare pool must have nonzero workers"}};
+            }
+        } else if (info.workers == 0) {
             return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Prepare workers must be nonzero"}};
+        }
         return {std::unique_ptr<ScenePrepareScheduler>(new ScenePrepareScheduler(std::make_unique<State>(info))), {}};
     }
 
@@ -257,7 +265,7 @@ namespace sky::aurora {
         contexts.clear();
         data->kernel = std::move(kernel);
         const auto budget =
-            std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool.GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
+            std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool->GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
         auto  group = std::shared_ptr<PrepareJobGroup>(new PrepareJobGroup(std::move(data)));
         auto &batch = *group->state;
         uint32_t totalChunks = 0;
@@ -303,7 +311,7 @@ namespace sky::aurora {
                 }
             }
         }
-        auto dispatch = batch.dispatcher.Submit(state->pool, [pin = group->state](DispatchState result) { pin->Finish(result); });
+        auto dispatch = batch.dispatcher.Submit(*state->pool, [pin = group->state](DispatchState result) { pin->Finish(result); });
         if (!dispatch.Accepted()) {
             batch.result.error = "Prepare dispatcher rejected the batch";
             batch.Finish(DispatchState::FAILED);

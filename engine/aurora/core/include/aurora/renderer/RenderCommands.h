@@ -1,12 +1,14 @@
 #pragma once
 
 #include <algorithm>
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/renderer/RenderResourceTypes.h>
 #include <aurora/renderer/RendererTypes.h>
 #include <aurora/resource/Skin.h>
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -244,13 +246,27 @@ namespace sky::aurora {
 
     // Encoded resources use logical IDs/revisions, never RHI pointers.
     struct FrameExtensionPayload {
-        Name                           feature;
-        std::vector<uint8_t>           bytes;
-        std::vector<ViewportId>        outputs;
-        std::vector<RenderResourceKey> resources;
-        bool                           requireSceneGeometry         = false;
-        bool                           conservativeRasterVisibility = false;
+        Name                                           feature;
+        std::vector<uint8_t>                           bytes;
+        std::vector<ViewportId>                        outputs;
+        std::vector<RenderResourceKey>                 resources;
+        bool                                           requireSceneGeometry         = false;
+        bool                                           conservativeRasterVisibility = false;
+        std::shared_ptr<const ISceneExtensionSnapshot> snapshot;
     };
+
+    template <class T>
+    const T *FindExtensionSnapshot(std::span<const FrameExtensionPayload> payloads, Name feature) noexcept
+    {
+        for (const auto &payload : payloads) {
+            if (payload.feature == feature) {
+                if (const auto *typed = CastExtensionSnapshot<T>(payload.snapshot)) {
+                    return typed;
+                }
+            }
+        }
+        return nullptr;
+    }
 
     struct RegisterRenderFeature {
         RenderFeatureId                     id;

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <type_traits>
+#include <unordered_set>
 
 namespace sky::aurora {
     namespace {
@@ -698,21 +699,23 @@ namespace sky::aurora {
         auto frame       = std::shared_ptr<FrozenCpuFrame>(new FrozenCpuFrame());
         frame->sequence  = storage->lastAppliedSequence;
         frame->selection = SelectPrepareInputs();
-        auto skinning    = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>();
-        auto instances   = std::make_shared<std::vector<std::shared_ptr<const RenderInstanceData>>>();
+        auto                                         skinning  = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>();
+        auto                                         instances = std::make_shared<std::vector<std::shared_ptr<const RenderInstanceData>>>();
+        std::unordered_set<const RenderSkinningData *> seenSkinning;
+        std::unordered_set<const RenderInstanceData *> seenInstances;
         for (const auto &[index, scene] : storage->scenes) {
             scene->RebuildOrderedCaches();
             frame->scenes.push_back(scene.get());
             if (const auto *skinPool = scene->registry.TryPool<RenderSkinning>()) {
                 for (const auto &entry : skinPool->DataArray()) {
-                    if (entry.data && std::find(skinning->begin(), skinning->end(), entry.data) == skinning->end()) {
+                    if (entry.data && seenSkinning.insert(entry.data.get()).second) {
                         skinning->push_back(entry.data);
                     }
                 }
             }
             if (const auto *instPool = scene->registry.TryPool<RenderInstances>()) {
                 for (const auto &entry : instPool->DataArray()) {
-                    if (entry.data && std::find(instances->begin(), instances->end(), entry.data) == instances->end()) {
+                    if (entry.data && seenInstances.insert(entry.data.get()).second) {
                         instances->push_back(entry.data);
                     }
                 }

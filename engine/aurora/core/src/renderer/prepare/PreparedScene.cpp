@@ -10,16 +10,32 @@
 #include <cstring>
 #include <map>
 #include <tuple>
+#include <unordered_map>
 
 namespace sky::aurora {
     namespace {
-        using BindingKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, ResourceBindingSlot>;
+        struct BindingKey {
+            uint32_t            sceneIndex      = 0;
+            uint32_t            sceneGeneration = 0;
+            uint32_t            entityIndex     = 0;
+            uint32_t            entityGeneration = 0;
+            ResourceBindingSlot slot            = ResourceBindingSlot::MESH;
+            bool                operator==(const BindingKey &) const = default;
+        };
+        struct BindingKeyHash {
+            size_t operator()(const BindingKey &k) const noexcept
+            {
+                uint64_t h = (uint64_t(k.sceneIndex) << 32) | k.sceneGeneration;
+                h ^= ((uint64_t(k.entityIndex) << 32) | k.entityGeneration) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                h ^= static_cast<uint64_t>(k.slot) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                return static_cast<size_t>(h);
+            }
+        };
         BindingKey Key(RenderEntityRef entity, ResourceBindingSlot slot)
         {
             return {entity.scene.index, entity.scene.generation, entity.entity.index, entity.entity.generation, slot};
         }
-        using Bindings          = std::map<BindingKey, ResolvedResourceBinding>;
-        constexpr uint64_t DRAW = 1, LIGHT = 2, SHADOW_CASTER = 3, GEOMETRY = 4, SCENE_LIGHT = 5;
+        using Bindings = std::unordered_map<BindingKey, ResolvedResourceBinding, BindingKeyHash>;
 
         bool Finite(const AABB &b)
         {
@@ -150,20 +166,23 @@ namespace sky::aurora {
             return std::none_of(outside.begin(), outside.end(), [](bool b) { return b; });
         }
 
-        template <typename T>
-        void Emit(const FrozenPrepareContext &context, uint64_t channel, const T &value)
+        void ExtractViewMeshes(const FrozenPrepareContext                                     &context,
+                               const ViewDesc                                                 &view,
+                               bool                                                            sceneGeometry,
+                               const Matrix4                                                  &rasterClip,
+                               const std::unordered_map<const RenderSkinningData *, uint32_t> &skinning,
+                               const std::unordered_map<const RenderInstanceData *, uint32_t> &instances,
+                               PreparedViewChunkBuckets                                       &viewBuckets)
         {
-            static_assert(std::is_trivially_copyable_v<T>);
-            context.Emit(channel, std::as_bytes(std::span{&value, 1}));
-        }
-
-        void ExtractViewMeshes(const FrozenPrepareContext                           &context,
-                               const ViewDesc                                       &view,
-                               bool                                                  sceneGeometry,
-                               const Matrix4                                        &rasterClip,
-                               const std::map<const RenderSkinningData *, uint32_t> &skinning,
-                               const std::map<const RenderInstanceData *, uint32_t> &instances)
-        {
+            const size_t chunkIndex = context.Chunk() ? context.Chunk()->index : 0u;
+            if (chunkIndex >= viewBuckets.meshChunks.size()) {
+                context.Fail("View mesh chunk index out of range");
+                return;
+            }
+            auto &bucket = viewBuckets.meshChunks[chunkIndex];
+            bucket.draws.clear();
+            bucket.shadowCasters.clear();
+            bucket.sceneGeometry.clear();
             context.Read<PreparedMesh>(view.scene).ForEach([&](RenderEntityId id, const PreparedMesh &data) {
                 if (!data.valid) {
                     context.Fail("View extraction requires published mesh data");
@@ -219,19 +238,31 @@ namespace sky::aurora {
                     draw.instances = found->second;
                 }
                 if (object.castShadow)
-                    Emit(context, SHADOW_CASTER, draw);
+                    bucket.shadowCasters.push_back(draw);
                 if (sceneGeometry) {
                     auto geometry = draw;
                     geometry.lod  = 0;
-                    Emit(context, GEOMETRY, geometry);
+                    bucket.sceneGeometry.push_back(geometry);
                 }
                 if (!object.worldBounds || Visible(*object.worldBounds, rasterClip))
-                    Emit(context, DRAW, draw);
+                    bucket.draws.push_back(draw);
             });
         }
 
-        void ExtractViewLights(const FrozenPrepareContext &context, const ViewDesc &view, const Matrix4 &clip, bool sceneGeometry)
+        void ExtractViewLights(const FrozenPrepareContext &context,
+                               const ViewDesc             &view,
+                               const Matrix4              &clip,
+                               bool                        sceneGeometry,
+                               PreparedViewChunkBuckets   &viewBuckets)
         {
+            const size_t chunkIndex = context.Chunk() ? context.Chunk()->index : 0u;
+            if (chunkIndex >= viewBuckets.lightChunks.size()) {
+                context.Fail("View light chunk index out of range");
+                return;
+            }
+            auto &bucket = viewBuckets.lightChunks[chunkIndex];
+            bucket.lights.clear();
+            bucket.sceneLights.clear();
             context.Read<PreparedLight>(view.scene).ForEach([&](RenderEntityId id, const PreparedLight &data) {
                 if (!data.valid) {
                     context.Fail("View extraction requires published light data");
@@ -242,9 +273,9 @@ namespace sky::aurora {
                     return;
                 const auto &light = object.light;
                 if (sceneGeometry && light.intensity > 0 && (light.kind == RenderLightKind::DIRECTIONAL || object.lightBounds))
-                    Emit(context, SCENE_LIGHT, PreparedPointLight{{view.scene, id}, object.position, light});
+                    bucket.sceneLights.push_back(PreparedPointLight{{view.scene, id}, object.position, light});
                 if ((light.kind == RenderLightKind::DIRECTIONAL && light.intensity > 0) || (object.lightBounds && Visible(*object.lightBounds, clip)))
-                    Emit(context, LIGHT, PreparedPointLight{{view.scene, id}, object.position, light});
+                    bucket.lights.push_back(PreparedPointLight{{view.scene, id}, object.position, light});
             });
         }
 
@@ -275,6 +306,7 @@ namespace sky::aurora {
         if (!resources || !rowsPerChunk || rowsPerChunk > 65536)
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene preparation inputs or chunk size"};
         auto bindings = std::make_shared<Bindings>();
+        bindings->reserve(resources->size());
         for (const auto &binding : *resources) {
             const auto &s = binding.subscriber;
             if (!s.entity.scene.IsValid() || !s.entity.entity.IsValid() ||
@@ -287,6 +319,8 @@ namespace sky::aurora {
         PreparedSceneProgram program;
         program.frame.packetSequence = frame.Sequence();
         program.frame.resources      = std::move(resources);
+        program.buckets              = std::make_shared<PreparedSceneBuckets>();
+        program.buckets->sequence    = frame.Sequence();
         struct Work {
             WorkKind                kind = WorkKind::PREPARE_MESHES;
             SceneId                 scene;
@@ -294,16 +328,19 @@ namespace sky::aurora {
             Matrix4                 clip;
             bool                    sceneGeometry = false;
             Matrix4                 rasterClip;
+            size_t                  viewIndex = 0;
         };
-        std::vector<Work>                              work;
-        std::map<const RenderSkinningData *, uint32_t> skinning;
+        std::vector<Work>                                        work;
+        std::unordered_map<const RenderSkinningData *, uint32_t> skinning;
         if (frame.Skinning()) {
+            skinning.reserve(frame.Skinning()->size());
             for (uint32_t i = 0; i < frame.Skinning()->size(); ++i) {
                 skinning.emplace((*frame.Skinning())[i].get(), i);
             }
         }
-        std::map<const RenderInstanceData *, uint32_t> instances;
+        std::unordered_map<const RenderInstanceData *, uint32_t> instances;
         if (frame.Instances()) {
+            instances.reserve(frame.Instances()->size());
             for (uint32_t i = 0; i < frame.Instances()->size(); ++i) {
                 instances.emplace((*frame.Instances())[i].get(), i);
             }
@@ -365,11 +402,17 @@ namespace sky::aurora {
                     rasterClip.v[column * 4 + 1] *= scale;
                 }
             }
-            const bool   geometry  = std::ranges::find(geometryOutputs, view.desc.output) != geometryOutputs.end();
-            const size_t viewIndex = program.frame.views.size();
+            const bool   geometry   = std::ranges::find(geometryOutputs, view.desc.output) != geometryOutputs.end();
+            const size_t viewIndex  = program.frame.views.size();
+            const size_t sceneRows  = frame.SceneEntityCount(view.desc.scene);
+            const size_t chunkCount = sceneRows == 0 ? 1u : 1u + (sceneRows - 1u) / rowsPerChunk;
             program.frame.views.push_back({view.id, view.desc, input.sceneRevision, {}});
             program.frame.views.back().skinning  = frame.Skinning();
             program.frame.views.back().instances = frame.Instances();
+            PreparedViewChunkBuckets viewBuckets;
+            viewBuckets.meshChunks.resize(chunkCount);
+            viewBuckets.lightChunks.resize(chunkCount);
+            program.buckets->views.push_back(std::move(viewBuckets));
 
             const SystemId meshExtractId = work.size() + 1;
             SystemDesc     meshExtract{meshExtractId, "ExtractViewMeshes"};
@@ -377,10 +420,8 @@ namespace sky::aurora {
             meshExtract.after    = {prod->second.meshes};
             program.work.systems.push_back(std::move(meshExtract));
             program.work.partitions.push_back({meshExtractId, view.desc.scene, rowsPerChunk});
-            const size_t meshRecords = geometry ? 3 : 2;
-            program.work.outputs.push_back({meshExtractId, rowsPerChunk * meshRecords, rowsPerChunk * meshRecords * sizeof(PreparedDrawPacket), 0});
             program.viewSystems.push_back({meshExtractId, viewIndex});
-            work.push_back({WorkKind::EXTRACT_VIEW_MESHES, view.desc.scene, view.desc, clip, geometry, rasterClip});
+            work.push_back({WorkKind::EXTRACT_VIEW_MESHES, view.desc.scene, view.desc, clip, geometry, rasterClip, viewIndex});
 
             const SystemId lightExtractId = work.size() + 1;
             SystemDesc     lightExtract{lightExtractId, "ExtractViewLights"};
@@ -388,20 +429,21 @@ namespace sky::aurora {
             lightExtract.after    = {prod->second.lights};
             program.work.systems.push_back(std::move(lightExtract));
             program.work.partitions.push_back({lightExtractId, view.desc.scene, rowsPerChunk});
-            const size_t lightRecords = geometry ? 2 : 1;
-            program.work.outputs.push_back(
-                {lightExtractId, rowsPerChunk * lightRecords, rowsPerChunk * lightRecords * sizeof(PreparedPointLight), 0});
             program.viewSystems.push_back({lightExtractId, viewIndex});
-            work.push_back({WorkKind::EXTRACT_VIEW_LIGHTS, view.desc.scene, view.desc, clip, geometry, rasterClip});
+            work.push_back({WorkKind::EXTRACT_VIEW_LIGHTS, view.desc.scene, view.desc, clip, geometry, rasterClip, viewIndex});
         }
         program.work.kernel = [work = std::move(work), bindings = std::move(bindings), skinning = std::move(skinning),
-                               instances = std::move(instances)](const FrozenPrepareContext &context) {
+                               instances = std::move(instances), buckets = program.buckets](const FrozenPrepareContext &context) {
             const auto &item = work[context.Id() - 1];
             switch (item.kind) {
             case WorkKind::PREPARE_MESHES: PrepareMeshes(context, item.scene, *bindings); break;
             case WorkKind::PREPARE_LIGHTS: PrepareLights(context, item.scene); break;
-            case WorkKind::EXTRACT_VIEW_MESHES: ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning, instances); break;
-            case WorkKind::EXTRACT_VIEW_LIGHTS: ExtractViewLights(context, *item.view, item.clip, item.sceneGeometry); break;
+            case WorkKind::EXTRACT_VIEW_MESHES:
+                ExtractViewMeshes(context, *item.view, item.sceneGeometry, item.rasterClip, skinning, instances, buckets->views[item.viewIndex]);
+                break;
+            case WorkKind::EXTRACT_VIEW_LIGHTS:
+                ExtractViewLights(context, *item.view, item.clip, item.sceneGeometry, buckets->views[item.viewIndex]);
+                break;
             }
         };
         return program;
@@ -410,33 +452,39 @@ namespace sky::aurora {
     std::variant<RendererError, std::shared_ptr<const PreparedFrame>> CollectPreparedScene(const PreparedSceneProgram &program,
                                                                                            const PrepareResult        &result)
     {
-        if (!result.Succeeded() || (!program.frame.views.empty() && !result.products) ||
+        if (!result.Succeeded() || !program.buckets || program.buckets->sequence != program.frame.packetSequence ||
+            program.buckets->views.size() != program.frame.views.size() ||
             (result.products && result.products->deferred.sourceSequence != program.frame.packetSequence))
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Preparation failed or belongs to a different frame"};
         auto frame = std::make_shared<PreparedFrame>(program.frame);
-        if (result.products) {
-            for (const auto &record : result.products->records) {
-                const auto it = std::lower_bound(program.viewSystems.begin(), program.viewSystems.end(), record.origin.system,
-                                                 [](const auto &entry, SystemId id) { return entry.first < id; });
-                if (it == program.viewSystems.end() || it->first != record.origin.system)
-                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unknown view output producer"};
-                auto      &view  = frame->views[it->second];
-                const auto bytes = result.products->Read(record);
-                if ((record.channel == DRAW || record.channel == SHADOW_CASTER || record.channel == GEOMETRY) &&
-                    bytes.size() == sizeof(PreparedDrawPacket)) {
-                    PreparedDrawPacket draw;
-                    std::memcpy(&draw, bytes.data(), bytes.size());
-                    (record.channel == DRAW ? view.draws : record.channel == SHADOW_CASTER ? view.shadowCasters : view.sceneGeometry).push_back(draw);
-                } else if ((record.channel == LIGHT || record.channel == SCENE_LIGHT) && bytes.size() == sizeof(PreparedPointLight)) {
-                    PreparedPointLight light;
-                    std::memcpy(&light, bytes.data(), bytes.size());
-                    (record.channel == LIGHT ? view.lights : view.sceneLights).push_back(light);
-                } else {
-                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid view output schema"};
-                }
+        for (size_t viewIdx = 0; viewIdx < frame->views.size(); ++viewIdx) {
+            auto       &view   = frame->views[viewIdx];
+            const auto &bucket = program.buckets->views[viewIdx];
+            size_t      drawTotal = 0, shadowTotal = 0, geomTotal = 0, lightTotal = 0, sceneLightTotal = 0;
+            for (const auto &chunk : bucket.meshChunks) {
+                drawTotal += chunk.draws.size();
+                shadowTotal += chunk.shadowCasters.size();
+                geomTotal += chunk.sceneGeometry.size();
             }
-        }
-        for (auto &view : frame->views) {
+            for (const auto &chunk : bucket.lightChunks) {
+                lightTotal += chunk.lights.size();
+                sceneLightTotal += chunk.sceneLights.size();
+            }
+            view.draws.reserve(drawTotal);
+            view.shadowCasters.reserve(shadowTotal);
+            view.sceneGeometry.reserve(geomTotal);
+            view.lights.reserve(lightTotal);
+            view.sceneLights.reserve(sceneLightTotal);
+            // Merge strictly in ascending chunkIndex order for deterministic cross-thread output.
+            for (const auto &chunk : bucket.meshChunks) {
+                view.draws.insert(view.draws.end(), chunk.draws.begin(), chunk.draws.end());
+                view.shadowCasters.insert(view.shadowCasters.end(), chunk.shadowCasters.begin(), chunk.shadowCasters.end());
+                view.sceneGeometry.insert(view.sceneGeometry.end(), chunk.sceneGeometry.begin(), chunk.sceneGeometry.end());
+            }
+            for (const auto &chunk : bucket.lightChunks) {
+                view.lights.insert(view.lights.end(), chunk.lights.begin(), chunk.lights.end());
+                view.sceneLights.insert(view.sceneLights.end(), chunk.sceneLights.begin(), chunk.sceneLights.end());
+            }
             std::sort(view.draws.begin(), view.draws.end(), DrawLess);
             std::sort(view.shadowCasters.begin(), view.shadowCasters.end(), DrawLess);
             std::sort(view.sceneGeometry.begin(), view.sceneGeometry.end(), DrawLess);

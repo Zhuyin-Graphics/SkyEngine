@@ -3,6 +3,10 @@
 #include "prepare/FrozenPrepareExecutor.h"
 #include <core/async/Completion.h>
 
+namespace sky {
+    class ThreadPool;
+}
+
 namespace sky::aurora {
 
     using PrepareKernel = std::function<void(const FrozenPrepareContext &)>;
@@ -14,14 +18,15 @@ namespace sky::aurora {
         size_t   scratchBytes = 0;
     };
     struct ScenePrepareInit {
-        uint32_t workers             = 2;
-        uint32_t maxParallelNodes    = 256;
-        size_t   maxBoundRows        = 1024 * 1024;
-        size_t   maxTaskNodes        = 4096;
-        size_t   maxScratchBytes     = 16 * 1024 * 1024;
-        size_t   maxOutputRecords    = 65536;
-        size_t   maxOutputBytes      = 16 * 1024 * 1024;
-        size_t   maxDeferredCommands = 65536;
+        uint32_t    workers             = 2;
+        uint32_t    maxParallelNodes    = 256;
+        size_t      maxBoundRows        = 1024 * 1024;
+        size_t      maxTaskNodes        = 4096;
+        size_t      maxScratchBytes     = 16 * 1024 * 1024;
+        size_t      maxOutputRecords    = 65536;
+        size_t      maxOutputBytes      = 16 * 1024 * 1024;
+        size_t      maxDeferredCommands = 65536;
+        ThreadPool *externalPool        = nullptr; // Optional borrowed RenderFramePool; must outlive scheduler.
     };
 
     // Completion proves kernel drain; escaped views and continuation captures independently pin frozen storage.

@@ -825,3 +825,46 @@ TEST_F(PreparedSceneTest, InstancedEntityComputesUnionBoundsAndUpdatesIncrementa
     badPacket.commands.emplace_back(SetRenderInstances{{a, {0, 1}}, emptyBatch, 2});
     EXPECT_FALSE(store.Apply(badPacket).Succeeded());
 }
+
+TEST_F(PreparedSceneTest, FreezeDeduplicatesManyInstancedEntitiesInOrderAndZeroCopyChunksMatchSerial)
+{
+    constexpr uint32_t kBatchCount   = 128;
+    constexpr uint32_t kEntityCount  = 512;
+    std::vector<std::shared_ptr<const RenderInstanceData>> batches;
+    batches.reserve(kBatchCount);
+    for (uint32_t i = 0; i < kBatchCount; ++i) {
+        auto batch        = std::make_shared<RenderInstanceData>();
+        batch->revision   = i + 1;
+        Matrix4 m         = RenderIdentityMatrix();
+        m.v[14]           = 0.5f;
+        batch->transforms = {m};
+        batches.push_back(std::move(batch));
+    }
+
+    std::vector<RenderCommand> cmds;
+    cmds.reserve(kEntityCount);
+    for (uint32_t i = 0; i < kEntityCount; ++i) {
+        auto cmd      = Entity({a, {i, 1}}, 0.f, 0.f);
+        cmd.instances = batches[i % kBatchCount];
+        cmds.emplace_back(std::move(cmd));
+    }
+    Apply(std::move(cmds));
+    for (uint32_t i = 0; i < kEntityCount; ++i) {
+        Bind({a, {i, 1}});
+    }
+
+    const auto serial   = Run(1, 32, true, false);
+    const auto parallel = Run(4, 32, false, true);
+    ASSERT_TRUE(serial);
+    ASSERT_TRUE(parallel);
+    ASSERT_EQ(serial->views[0].instances->size(), kBatchCount);
+    for (uint32_t i = 0; i < kBatchCount; ++i) {
+        EXPECT_EQ((*serial->views[0].instances)[i], batches[i]);
+    }
+    ASSERT_EQ(serial->views[0].draws.size(), kEntityCount);
+    ASSERT_EQ(parallel->views[0].draws.size(), kEntityCount);
+    for (uint32_t i = 0; i < kEntityCount; ++i) {
+        EXPECT_EQ(parallel->views[0].draws[i].entity, serial->views[0].draws[i].entity);
+        EXPECT_EQ(parallel->views[0].draws[i].instances, serial->views[0].draws[i].instances);
+    }
+}

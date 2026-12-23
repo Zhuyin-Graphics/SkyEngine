@@ -31,6 +31,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
         Core
         Aurora.ResourceData.Static
         Aurora.RHI.Static
+        Aurora.FrameBackend.Static
         3rdParty::rapidjson
     INSTALL_DIR
         include
