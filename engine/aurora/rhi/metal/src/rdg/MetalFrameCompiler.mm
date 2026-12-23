@@ -16,8 +16,10 @@
 #include <common/RenderPassPlanner.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
 #include <utility>
 
@@ -231,13 +233,13 @@ namespace sky::aurora {
             CachedMetalDirectGroup materialized;
             materialized.table = std::make_shared<MetalDirectBindingTable>();
 
-            std::map<uint32_t, const FrameBindingGroupBuffer *> bufMap;
+            std::map<uint32_t, const FrameGroupBufferBinding *> bufMap;
             for (const auto &b : groupData.buffers)
                 bufMap.emplace(b.binding, &b);
-            std::map<uint32_t, const FrameBindingGroupImage *> imgMap;
+            std::map<uint32_t, const FrameGroupImageBinding *> imgMap;
             for (const auto &img : groupData.images)
                 imgMap.emplace(img.binding, &img);
-            std::map<uint32_t, const FrameBindingGroupSampler *> smpMap;
+            std::map<uint32_t, const FrameGroupSamplerBinding *> smpMap;
             for (const auto &smp : groupData.samplers)
                 smpMap.emplace(smp.binding, &smp);
 

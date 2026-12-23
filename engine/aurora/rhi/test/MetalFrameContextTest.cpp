@@ -850,8 +850,8 @@ kernel void CSMain(constant Params &first [[buffer(0)]], constant Params &second
         const auto                          graph = std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data));
         std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
         ASSERT_TRUE(context);
-        CounterPtr<ComputePipeline> previousPipeline;
-        CounterPtr<ResourceGroup>   previousGroup;
+        CounterPtr<ComputePipeline>                    previousPipeline;
+        std::shared_ptr<const MetalDirectBindingTable> previousTable;
         for (uint32_t round = 0; round < 2; ++round) {
             const auto begun = context->TryBeginSlot();
             ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
@@ -864,18 +864,18 @@ kernel void CSMain(constant Params &first [[buffer(0)]], constant Params &second
             ASSERT_EQ(first.sets.size(), 2u);
             ASSERT_EQ(second.sets.size(), 2u);
             EXPECT_EQ(first.pipeline.Get(), second.pipeline.Get());
-            EXPECT_EQ(first.sets[0].group.Get(), second.sets[0].group.Get());
-            EXPECT_EQ(first.sets[1].group.Get(), second.sets[1].group.Get());
+            EXPECT_EQ(first.sets[0].table.get(), second.sets[0].table.get());
+            EXPECT_EQ(first.sets[1].table.get(), second.sets[1].table.get());
             if (round) {
                 EXPECT_EQ(first.pipeline.Get(), previousPipeline.Get());
-                EXPECT_NE(first.sets[0].group.Get(), previousGroup.Get());
+                EXPECT_NE(first.sets[0].table.get(), previousTable.get());
                 device->GetFrameComputePipelineCache().Clear();
                 previousPipeline.Reset(nullptr);
-                previousGroup.Reset(nullptr);
+                previousTable.reset();
                 EXPECT_EQ(first.pipeline->GetRef(), 2u);
             } else {
                 previousPipeline = first.pipeline;
-                previousGroup    = first.sets[0].group;
+                previousTable    = first.sets[0].table;
             }
             auto dispatched = context->Dispatch(plan);
             ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
