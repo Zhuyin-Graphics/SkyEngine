@@ -313,6 +313,18 @@
                                 "stage": "fragment",
                                 "name": "FSMain"
                             }
+                        ],
+                        "variants": [
+                            {
+                                "SKINNED": 0
+                            },
+                            {
+                                "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            }
                         ]
                     },
                     {

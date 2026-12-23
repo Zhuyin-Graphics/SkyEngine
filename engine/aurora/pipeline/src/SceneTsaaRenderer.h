@@ -66,7 +66,7 @@ namespace sky::aurora {
 
     private:
         using ViewKey   = std::pair<uint32_t, uint32_t>;
-        using ObjectKey = std::tuple<uint32_t, uint32_t, uint32_t>;
+        using ObjectKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
         struct Object {
             PreparedDrawPacket                        draw;
             std::shared_ptr<const RenderSkinningData> skin;

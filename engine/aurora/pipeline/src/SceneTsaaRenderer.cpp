@@ -257,7 +257,11 @@ namespace sky::aurora {
             }
             if (objectBytes > MAX_SNAPSHOT_BYTES || snapshotBytes > MAX_SNAPSHOT_BYTES - objectBytes)
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "TSAA aggregate object and pose snapshot budget exhausted"};
-            if (!version->objects.emplace(ObjectKey{packet.entity.entity.index, packet.entity.entity.generation, packet.subMesh}, std::move(object)).second)
+            if (!version->objects
+                     .emplace(ObjectKey{packet.entity.scene.index, packet.entity.scene.generation, packet.entity.entity.index,
+                                        packet.entity.entity.generation, packet.subMesh},
+                              std::move(object))
+                     .second)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate TSAA object identity"};
             snapshotBytes += objectBytes;
             version->snapshotBytes += objectBytes;
@@ -362,10 +366,17 @@ namespace sky::aurora {
             const Shader        *shader = nullptr;
             FrameBindingGroupUse set0, set1;
         };
-        std::vector<HoistedPassSets> hoistedSets;
-        constexpr uint32_t           kInvariantSetMask = (1u << 0) | (1u << 1);
-        constexpr uint32_t           kPerDrawSetMask   = (1u << 2) | (1u << 3);
-        const PassResourceBindings  *invariantGroups[]{&params, &global};
+        struct HoistedMaterialSet {
+            const Shader        *shader = nullptr;
+            RenderResourceKey    materialResource;
+            FrameBindingGroupUse set2;
+        };
+        std::vector<HoistedPassSets>    hoistedSets;
+        std::vector<HoistedMaterialSet> hoistedMaterials;
+        constexpr uint32_t              kInvariantSetMask = (1u << 0) | (1u << 1);
+        constexpr uint32_t              kMaterialSetMask  = 1u << 2;
+        constexpr uint32_t              kPerDrawSetMask   = 1u << 3;
+        const PassResourceBindings     *invariantGroups[]{&params, &global};
         pass.draws.reserve(opaque.size());
 
         for (const auto &source : opaque) {
@@ -379,7 +390,8 @@ namespace sky::aurora {
             // Motion metadata must replace every channel, regardless of the material technique's blend state.
             draw.blend = {};
             draw.depth = {.test = true, .write = false, .compare = CompareOp::EQUAL};
-            const ObjectKey key{source.entity.entity.index, source.entity.entity.generation, source.subMesh};
+            const ObjectKey key{source.entity.scene.index, source.entity.scene.generation, source.entity.entity.index,
+                                source.entity.entity.generation, source.subMesh};
             const auto      now = session.current->objects.find(key);
             if (now == session.current->objects.end())
                 return FrameError{FrameErrorCode::INVALID_STATE, "TSAA draw has no current snapshot"};
@@ -409,17 +421,40 @@ namespace sky::aurora {
                 hoistedSets.push_back({draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
                 hoistedIt = hoistedSets.end() - 1;
             }
-            auto schema = SceneMaterialSchemaRef(*draw.shader, motion.material, schemaCache);
-            if (const auto *error = std::get_if<FrameError>(&schema))
-                return *error;
+            FrameBindingGroupUse set2{};
+            const bool cacheableMaterial = static_cast<bool>(motion.materialResource.product) && motion.materialResource.revision != 0u;
+            bool       foundMaterial     = false;
+            if (cacheableMaterial) {
+                const auto matIt = std::ranges::find_if(hoistedMaterials, [&](const HoistedMaterialSet &entry) {
+                    return entry.shader == draw.shader.Get() && entry.materialResource == motion.materialResource;
+                });
+                if (matIt != hoistedMaterials.end()) {
+                    set2          = matIt->set2;
+                    foundMaterial = true;
+                }
+            }
+            if (!foundMaterial) {
+                auto schema = SceneMaterialSchemaRef(*draw.shader, motion.material, schemaCache);
+                if (const auto *error = std::get_if<FrameError>(&schema))
+                    return *error;
+                PassResourceBindings material(*std::get<const ShaderReflection *>(schema));
+                if (auto error = Failure({BindSceneMaterial(context, motion.material, material)}))
+                    return *error;
+                const PassResourceBindings *matGroups[]{&material};
+                FrameBindingGroups          groups{};
+                if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kMaterialSetMask, matGroups, groups)}))
+                    return *error;
+                set2 = std::move(groups[2]);
+                if (cacheableMaterial) {
+                    hoistedMaterials.push_back({draw.shader.Get(), motion.materialResource, set2});
+                }
+            }
             PassResourceBindings batch(shared::GetSceneBatchReflection()), previous(shared::GetMotionBatchReflection()),
                 skin(shared::GetSkinningBatchReflection()), oldSkin(shared::GetPreviousSkinReflection()),
-                inst(shared::GetInstanceBatchReflection()), material(*std::get<const ShaderReflection *>(schema));
+                inst(shared::GetInstanceBatchReflection());
             if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}),
                                       previous.UniformData(shared::MotionBatchBindings::gMotionBatch,
                                                            shared::MotionBatchParams{valid ? old->draw.world : source.world, {valid ? 1.f : 0.f, 0, 0, 0}})}))
-                return *error;
-            if (auto error = Failure({BindSceneMaterial(context, motion.material, material)}))
                 return *error;
             if (object.skin) {
                 auto current = uploadSkin(object.skin.get());
@@ -442,7 +477,8 @@ namespace sky::aurora {
             }
             draw.groups[0] = hoistedIt->set0;
             draw.groups[1] = hoistedIt->set1;
-            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst, &material};
+            draw.groups[2] = std::move(set2);
+            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst};
             if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups)}))
                 return *error;
             pass.draws.push_back(std::move(draw));

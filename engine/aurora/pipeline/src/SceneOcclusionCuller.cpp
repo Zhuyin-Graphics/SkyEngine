@@ -248,20 +248,34 @@ namespace sky::aurora {
         }
     }
 
-    FrameOperationResult SceneOcclusionCuller::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    FrameOperationResult SceneOcclusionCuller::PrepareHiZ(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
         const API backend = context.GetRendererInfo().backend;
         auto      hiZ     = hiZShader;
-        auto      cull    = cullShader;
         if (auto r = CompileCompute(context, shaders, backend, "aurora/pipeline/HiZDownsample.slang", hiZ); std::holds_alternative<FrameError>(r)) {
             return r;
         }
+        hiZShader = std::move(hiZ);
+        return FrameOperationComplete{};
+    }
+
+    FrameOperationResult SceneOcclusionCuller::PrepareGpuCull(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    {
+        const API backend = context.GetRendererInfo().backend;
+        auto      cull    = cullShader;
         if (auto r = CompileCompute(context, shaders, backend, "aurora/pipeline/GpuCull.slang", cull); std::holds_alternative<FrameError>(r)) {
             return r;
         }
-        hiZShader  = std::move(hiZ);
         cullShader = std::move(cull);
         return FrameOperationComplete{};
+    }
+
+    FrameOperationResult SceneOcclusionCuller::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    {
+        if (auto r = PrepareHiZ(context, shaders); std::holds_alternative<FrameError>(r)) {
+            return r;
+        }
+        return PrepareGpuCull(context, shaders);
     }
 
     std::variant<FrameError, HiZPyramidResult>

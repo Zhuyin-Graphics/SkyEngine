@@ -4,9 +4,11 @@
 
 #include "SceneDecalRenderer.h"
 
+#include "PipelineMath.h"
 #include "SceneDecalPass.h"
 
 #include <algorithm>
+#include <aurora/pipeline/SceneRenderPipeline.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
@@ -29,62 +31,6 @@ namespace sky::aurora {
             uint32_t pattern   = 0;
         };
         static_assert(sizeof(WireDecal) == 26 * sizeof(uint32_t));
-
-        bool InvertMatrix4(const Matrix4 &m, Matrix4 &out) noexcept
-        {
-            const float *a = m.v;
-            double       inv[16];
-
-            inv[0] = double(a[5]) * a[10] * a[15] - double(a[5]) * a[11] * a[14] - double(a[9]) * a[6] * a[15] +
-                     double(a[9]) * a[7] * a[14] + double(a[13]) * a[6] * a[11] - double(a[13]) * a[7] * a[10];
-            inv[4] = -double(a[4]) * a[10] * a[15] + double(a[4]) * a[11] * a[14] + double(a[8]) * a[6] * a[15] -
-                     double(a[8]) * a[7] * a[14] - double(a[12]) * a[6] * a[11] + double(a[12]) * a[7] * a[10];
-            inv[8] = double(a[4]) * a[9] * a[15] - double(a[4]) * a[11] * a[13] - double(a[8]) * a[5] * a[15] +
-                     double(a[8]) * a[7] * a[13] + double(a[12]) * a[5] * a[11] - double(a[12]) * a[7] * a[9];
-            inv[12] = -double(a[4]) * a[9] * a[14] + double(a[4]) * a[10] * a[13] + double(a[8]) * a[5] * a[14] -
-                      double(a[8]) * a[6] * a[13] - double(a[12]) * a[5] * a[10] + double(a[12]) * a[6] * a[9];
-
-            inv[1] = -double(a[1]) * a[10] * a[15] + double(a[1]) * a[11] * a[14] + double(a[9]) * a[2] * a[15] -
-                     double(a[9]) * a[3] * a[14] - double(a[13]) * a[2] * a[11] + double(a[13]) * a[3] * a[10];
-            inv[5] = double(a[0]) * a[10] * a[15] - double(a[0]) * a[11] * a[14] - double(a[8]) * a[2] * a[15] +
-                     double(a[8]) * a[3] * a[14] + double(a[12]) * a[2] * a[11] - double(a[12]) * a[3] * a[10];
-            inv[9] = -double(a[0]) * a[9] * a[15] + double(a[0]) * a[11] * a[13] + double(a[8]) * a[1] * a[15] -
-                     double(a[8]) * a[3] * a[13] - double(a[12]) * a[1] * a[11] + double(a[12]) * a[3] * a[9];
-            inv[13] = double(a[0]) * a[9] * a[14] - double(a[0]) * a[10] * a[13] - double(a[8]) * a[1] * a[14] +
-                      double(a[8]) * a[2] * a[13] + double(a[12]) * a[1] * a[10] - double(a[12]) * a[2] * a[9];
-
-            inv[2] = double(a[1]) * a[6] * a[15] - double(a[1]) * a[7] * a[14] - double(a[5]) * a[2] * a[15] +
-                     double(a[5]) * a[3] * a[14] + double(a[13]) * a[2] * a[7] - double(a[13]) * a[3] * a[6];
-            inv[6] = -double(a[0]) * a[6] * a[15] + double(a[0]) * a[7] * a[14] + double(a[4]) * a[2] * a[15] -
-                     double(a[4]) * a[3] * a[14] - double(a[12]) * a[2] * a[7] + double(a[12]) * a[3] * a[6];
-            inv[10] = double(a[0]) * a[5] * a[15] - double(a[0]) * a[7] * a[13] - double(a[4]) * a[1] * a[15] +
-                      double(a[4]) * a[3] * a[13] + double(a[12]) * a[1] * a[7] - double(a[12]) * a[3] * a[5];
-            inv[14] = -double(a[0]) * a[5] * a[14] + double(a[0]) * a[6] * a[13] + double(a[4]) * a[1] * a[14] -
-                      double(a[4]) * a[2] * a[13] - double(a[12]) * a[1] * a[6] + double(a[12]) * a[2] * a[5];
-
-            inv[3] = -double(a[1]) * a[6] * a[11] + double(a[1]) * a[7] * a[10] + double(a[5]) * a[2] * a[11] -
-                     double(a[5]) * a[3] * a[10] - double(a[9]) * a[2] * a[7] + double(a[9]) * a[3] * a[6];
-            inv[7] = double(a[0]) * a[6] * a[11] - double(a[0]) * a[7] * a[10] - double(a[4]) * a[2] * a[11] +
-                     double(a[4]) * a[3] * a[10] + double(a[8]) * a[2] * a[7] - double(a[8]) * a[3] * a[6];
-            inv[11] = -double(a[0]) * a[5] * a[11] + double(a[0]) * a[7] * a[9] + double(a[4]) * a[1] * a[11] -
-                      double(a[4]) * a[3] * a[9] - double(a[8]) * a[1] * a[7] + double(a[8]) * a[3] * a[5];
-            inv[15] = double(a[0]) * a[5] * a[10] - double(a[0]) * a[6] * a[9] - double(a[4]) * a[1] * a[10] +
-                      double(a[4]) * a[2] * a[9] + double(a[8]) * a[1] * a[6] - double(a[8]) * a[2] * a[5];
-
-            const double det = double(a[0]) * inv[0] + double(a[1]) * inv[4] + double(a[2]) * inv[8] + double(a[3]) * inv[12];
-            if (!std::isfinite(det) || std::abs(det) <= 1e-12) {
-                return false;
-            }
-            const double invDet = 1.0 / det;
-            for (int i = 0; i < 16; ++i) {
-                const float v = static_cast<float>(inv[i] * invDet);
-                if (!std::isfinite(v)) {
-                    return false;
-                }
-                out.v[i] = v;
-            }
-            return true;
-        }
 
         bool IsValidDecal(const SceneDecalDesc &d) noexcept
         {
@@ -177,6 +123,9 @@ namespace sky::aurora {
 
     bool IsSceneDecalInput(const FrameExtensionPayload &input)
     {
+        if (CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot) != nullptr) {
+            return true;
+        }
         uint32_t magic = 0;
         if (input.bytes.size() >= sizeof(magic)) {
             std::memcpy(&magic, input.bytes.data(), sizeof(magic));
@@ -187,7 +136,18 @@ namespace sky::aurora {
     std::optional<RendererError> ValidateSceneDecalInput(const FrameExtensionPayload &input)
     {
         const auto invalid = [] { return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene decal input"}; };
-        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty() || input.bytes.size() < sizeof(DecalHeader)) {
+        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty()) {
+            return invalid();
+        }
+        if (const auto *snap = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot)) {
+            for (const auto &desc : snap->decals) {
+                if (!IsValidDecal(desc)) {
+                    return invalid();
+                }
+            }
+            return {};
+        }
+        if (input.bytes.size() < sizeof(DecalHeader)) {
             return invalid();
         }
         DecalHeader header;
@@ -234,6 +194,10 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate scene decal inputs"};
             }
             found = true;
+            if (const auto *snap = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot)) {
+                result = snap->decals;
+                continue;
+            }
             DecalHeader header;
             std::memcpy(&header, input.bytes.data(), sizeof(header));
             result.reserve(header.count);
@@ -317,9 +281,13 @@ namespace sky::aurora {
         const bool reverseZ = depthMode == RenderDepthMode::REVERSE;
         for (const size_t idx : order) {
             const auto &decal = decals[idx];
-            Matrix4 worldToDecal;
+            Matrix4     worldToDecal;
             if (!ComputeDecalWorldToLocal(decal.world, worldToDecal)) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Decal transform is not invertible"};
+            }
+            Rect2D tightScissor{};
+            if (!ComputeUnitBoxScreenScissor(viewProjection, decal.world, extent, tightScissor)) {
+                continue;
             }
             shared::SceneDecalParams params{};
             params.inverseViewProjection = invVp;
@@ -340,7 +308,7 @@ namespace sky::aurora {
             RasterDraw draw;
             draw.shader              = decalShader;
             draw.blend               = alphaBlend;
-            draw.scissor             = {.offset = {.x = 0, .y = 0}, .extent = extent};
+            draw.scissor             = tightScissor;
             draw.command.vertexCount = 3;
             const std::array<const PassResourceBindings *, 1> groups{&bindings};
             if (auto applied = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(applied)) {
@@ -349,6 +317,9 @@ namespace sky::aurora {
             pass.draws.push_back(std::move(draw));
         }
 
+        if (pass.draws.empty()) {
+            return FrameOperationComplete{};
+        }
         return context.Raster(std::move(pass));
     }
 

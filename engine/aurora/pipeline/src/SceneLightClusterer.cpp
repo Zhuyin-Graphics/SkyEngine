@@ -10,31 +10,67 @@
 
 namespace sky::aurora {
     namespace {
-        struct PackedLight {
-            Vector4 position;
-            Vector4 direction;
-            Vector4 color;
-            Vector4 cone;
-            bool            isDirectional = false;
-            bool            castShadow    = false;
-            Vector3         worldPos;
-            float           range = 0.f;
-            RenderLightDesc sourceDesc{};
-        };
-
-        Vector3 TransformPoint(const Matrix4 &m, const Vector3 &p)
+        Vector3 TransformPoint(const Matrix4 &m, const Vector3 &p) noexcept
         {
             return {m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z + m.v[12],
                     m.v[1] * p.x + m.v[5] * p.y + m.v[9] * p.z + m.v[13],
                     m.v[2] * p.x + m.v[6] * p.y + m.v[10] * p.z + m.v[14]};
         }
+
+        // Matches SceneShadow frustum orientation so signed forward depth culls lights behind the camera.
+        float ForwardViewZSign(const ViewDesc &viewDesc) noexcept
+        {
+            const auto &P           = viewDesc.projection;
+            const bool  perspective = std::abs(P.v[11]) > 0.5f;
+            if (perspective) {
+                return (P.v[11] > 0.5f) ? 1.f : -1.f;
+            }
+            const bool positiveViewZForward =
+                (viewDesc.depthMode == RenderDepthMode::FORWARD) ? (P.v[10] > 0.f) : (P.v[10] < 0.f);
+            return positiveViewZForward ? 1.f : -1.f;
+        }
     } // namespace
+
+    ClusteredLightGridConfig DeriveClusteredLightGridConfig(const ViewDesc &viewDesc) noexcept
+    {
+        ClusteredLightGridConfig cfg{};
+        const auto              &P = viewDesc.projection;
+        if (std::abs(P.v[11]) > 0.5f) {
+            float nearZ = cfg.zNear;
+            float farZ  = cfg.zFar;
+            if (viewDesc.depthMode == RenderDepthMode::REVERSE) {
+                if (std::abs(P.v[10] + 1.f) > 1e-6f) {
+                    nearZ = P.v[14] / (P.v[10] + 1.f);
+                } else {
+                    nearZ = P.v[14];
+                }
+                if (std::abs(P.v[10]) > 1e-6f) {
+                    farZ = P.v[14] / P.v[10];
+                }
+            } else {
+                if (std::abs(P.v[10]) > 1e-6f) {
+                    nearZ = P.v[14] / P.v[10];
+                }
+                if (std::abs(P.v[10] + 1.f) > 1e-6f) {
+                    farZ = P.v[14] / (P.v[10] + 1.f);
+                }
+            }
+            if (std::isfinite(nearZ) && nearZ > 0.f) {
+                cfg.zNear = std::clamp(nearZ, 0.05f, 100.f);
+            }
+            if (std::isfinite(farZ) && farZ > cfg.zNear) {
+                cfg.zFar = std::clamp(farZ, cfg.zNear + 1.f, 4000.f);
+            }
+        }
+        return cfg;
+    }
 
     bool BuildLightClusters(const PreparedViewData         &view,
                             const ClusteredLightGridConfig &config,
                             ClusteredLightBuffers          &out,
                             shared::SceneLightingParams    &params,
-                            std::string                    &error)
+                            std::string                    &error,
+                            ClusteredLightScratch          *externalScratch)
     {
         if (config.gridX == 0 || config.gridY == 0 || config.gridZ == 0 || !std::isfinite(config.zNear) || !std::isfinite(config.zFar) ||
             config.zNear <= 0.f || config.zFar <= config.zNear) {
@@ -42,10 +78,12 @@ namespace sky::aurora {
             return false;
         }
 
-        std::vector<PackedLight> directional;
-        std::vector<PackedLight> punctual;
-        directional.reserve(4);
-        punctual.reserve(view.lights.size());
+        ClusteredLightScratch  localScratch;
+        ClusteredLightScratch &scratch = externalScratch ? *externalScratch : localScratch;
+        scratch.directional.clear();
+        scratch.punctual.clear();
+        scratch.ordered.clear();
+        scratch.spans.clear();
 
         for (const auto &source : view.lights) {
             const auto &light = source.light;
@@ -73,39 +111,41 @@ namespace sky::aurora {
             const double luminance  = double(light.color.x) * .2126 + double(light.color.y) * .7152 + double(light.color.z) * .0722;
             const double colorScale = physical && luminance > 0 ? 1. / luminance : 1.;
 
-            PackedLight packed;
-            packed.position      = {source.position.x, source.position.y, source.position.z, light.range};
-            packed.direction     = {direction.x, direction.y, direction.z, static_cast<float>(light.kind)};
-            packed.color         = {static_cast<float>(light.color.x * colorScale), static_cast<float>(light.color.y * colorScale),
-                                    static_cast<float>(light.color.z * colorScale), light.intensity};
-            packed.cone          = {std::cos(light.innerConeAngle), std::cos(light.outerConeAngle), physical ? 1.f : 0.f,
-                                    physical ? 1.f / PHYSICAL_LUMINANCE_SCALE : 1.f};
-            packed.isDirectional = light.kind == RenderLightKind::DIRECTIONAL;
-            packed.castShadow    = light.castShadow;
-            packed.worldPos      = source.position;
-            packed.range         = light.range;
-            packed.sourceDesc    = light;
+            ClusteredLightScratch::PackedLight packed;
+            packed.position             = {source.position.x, source.position.y, source.position.z, light.range};
+            packed.direction            = {direction.x, direction.y, direction.z, static_cast<float>(light.kind)};
+            packed.color                = {static_cast<float>(light.color.x * colorScale), static_cast<float>(light.color.y * colorScale),
+                                           static_cast<float>(light.color.z * colorScale), light.intensity};
+            packed.cone                 = {std::cos(light.innerConeAngle), std::cos(light.outerConeAngle), physical ? 1.f : 0.f,
+                                           physical ? 1.f / PHYSICAL_LUMINANCE_SCALE : 1.f};
+            packed.isDirectional        = light.kind == RenderLightKind::DIRECTIONAL;
+            packed.castShadow           = light.castShadow;
+            packed.worldPos             = source.position;
+            packed.range                = light.range;
+            packed.sourceDesc           = light;
             packed.sourceDesc.direction = direction;
             if (packed.isDirectional)
-                directional.push_back(packed);
+                scratch.directional.push_back(packed);
             else
-                punctual.push_back(packed);
+                scratch.punctual.push_back(packed);
         }
 
-        std::vector<PackedLight> ordered;
-        ordered.reserve(directional.size() + punctual.size());
-        ordered.insert(ordered.end(), directional.begin(), directional.end());
-        ordered.insert(ordered.end(), punctual.begin(), punctual.end());
+        scratch.ordered.reserve(scratch.directional.size() + scratch.punctual.size());
+        scratch.ordered.insert(scratch.ordered.end(), scratch.directional.begin(), scratch.directional.end());
+        scratch.ordered.insert(scratch.ordered.end(), scratch.punctual.begin(), scratch.punctual.end());
 
-        out                  = {};
-        out.directionalCount = static_cast<uint32_t>(directional.size());
-        out.totalLights      = static_cast<uint32_t>(ordered.size());
-        out.lights.reserve(std::max<size_t>(1, ordered.size()) * 4);
-        if (ordered.empty()) {
+        out.lights.clear();
+        out.clusters.clear();
+        out.directionalCount = static_cast<uint32_t>(scratch.directional.size());
+        out.totalLights      = static_cast<uint32_t>(scratch.ordered.size());
+        out.shadowLightIndex = 0;
+        out.shadowLight      = {};
+        out.lights.reserve(std::max<size_t>(1, scratch.ordered.size()) * 4);
+        if (scratch.ordered.empty()) {
             out.lights.resize(4, Vector4{0.f, 0.f, 0.f, 0.f});
         } else {
-            for (size_t i = 0; i < ordered.size(); ++i) {
-                const auto &l = ordered[i];
+            for (size_t i = 0; i < scratch.ordered.size(); ++i) {
+                const auto &l = scratch.ordered[i];
                 out.lights.push_back(l.position);
                 out.lights.push_back(l.direction);
                 out.lights.push_back(l.color);
@@ -118,15 +158,15 @@ namespace sky::aurora {
         }
 
         // Fill legacy inline UBO slots for the first min(8, N) lights.
-        const size_t inlineCount = std::min<size_t>(ordered.size(), std::size(params.positions));
+        const size_t inlineCount = std::min<size_t>(scratch.ordered.size(), std::size(params.positions));
         for (size_t i = 0; i < inlineCount; ++i) {
-            params.positions[i]  = ordered[i].position;
-            params.directions[i] = ordered[i].direction;
-            params.colors[i]     = ordered[i].color;
-            params.cones[i]      = ordered[i].cone;
+            params.positions[i]  = scratch.ordered[i].position;
+            params.directions[i] = scratch.ordered[i].direction;
+            params.colors[i]     = scratch.ordered[i].color;
+            params.cones[i]      = scratch.ordered[i].cone;
         }
-        const bool useClustered = ordered.size() > std::size(params.positions);
-        params.lightCount       = {static_cast<float>(ordered.size()), useClustered ? 1.f : 0.f, static_cast<float>(out.directionalCount), 0.f};
+        const bool useClustered = scratch.ordered.size() > std::size(params.positions);
+        params.lightCount       = {static_cast<float>(scratch.ordered.size()), useClustered ? 1.f : 0.f, static_cast<float>(out.directionalCount), 0.f};
 
         const uint32_t clusterCount = config.gridX * config.gridY * config.gridZ;
         const float    logRatio     = std::log(config.zFar / config.zNear);
@@ -138,17 +178,22 @@ namespace sky::aurora {
         params.clusterProjection = {config.zNear, config.zFar, logScale, logBias};
         params.clusterView       = view.view.view;
 
-        std::vector<std::vector<uint32_t>> bins(clusterCount);
-        const Matrix4                      viewProj = view.view.projection * view.view.view;
+        scratch.counts.assign(clusterCount, 0u);
+        const Matrix4 viewProj = view.view.projection * view.view.view;
+        const float   dirSign  = ForwardViewZSign(view.view);
+
+        // Pass 1: compute per-light cluster spans and increment flat cluster counts (zero per-cluster heap allocations).
         for (uint32_t li = out.directionalCount; li < out.totalLights; ++li) {
-            const auto &l = ordered[li];
+            const auto &l = scratch.ordered[li];
             if (l.range <= 0.f)
                 continue;
             const Vector3 vp    = TransformPoint(view.view.view, l.worldPos);
-            const float   depth = std::abs(vp.z);
-            const float   dMin  = std::max(config.zNear, depth - l.range);
-            const float   dMax  = std::min(config.zFar, depth + l.range);
-            if (dMin > config.zFar || dMax < config.zNear)
+            const float   depth = vp.z * dirSign;
+            if (depth + l.range < config.zNear || depth - l.range > config.zFar)
+                continue;
+            const float dMin = std::max(config.zNear, depth - l.range);
+            const float dMax = std::min(config.zFar, depth + l.range);
+            if (dMin > dMax)
                 continue;
 
             const int32_t z0 = std::clamp(static_cast<int32_t>(std::floor(std::log(dMin) * logScale + logBias)), 0,
@@ -156,7 +201,6 @@ namespace sky::aurora {
             const int32_t z1 = std::clamp(static_cast<int32_t>(std::floor(std::log(dMax) * logScale + logBias)), 0,
                                           static_cast<int32_t>(config.gridZ) - 1);
 
-            // Project 8 corners of the light AABB to NDC to compute conservative screen-tile bounds.
             float minNdcX = 1.f, maxNdcX = -1.f, minNdcY = 1.f, maxNdcY = -1.f;
             bool  anyBehindNear = false;
             for (uint32_t corner = 0; corner < 8; ++corner) {
@@ -190,29 +234,54 @@ namespace sky::aurora {
                 y1 = std::clamp(static_cast<int32_t>(std::floor(v1 * config.gridY)), 0, static_cast<int32_t>(config.gridY) - 1);
             }
 
+            scratch.spans.push_back({li, x0, x1, y0, y1, z0, z1});
             for (int32_t cz = z0; cz <= z1; ++cz) {
                 for (int32_t cy = y0; cy <= y1; ++cy) {
                     const uint32_t rowBase = (static_cast<uint32_t>(cz) * config.gridY + static_cast<uint32_t>(cy)) * config.gridX;
                     for (int32_t cx = x0; cx <= x1; ++cx) {
-                        bins[rowBase + static_cast<uint32_t>(cx)].push_back(li);
+                        ++scratch.counts[rowBase + static_cast<uint32_t>(cx)];
                     }
                 }
             }
         }
 
-        // Pack headers + 4-index quads into gLightClusters.
-        size_t totalIndexQuads = 0;
-        for (const auto &bin : bins)
-            totalIndexQuads += (bin.size() + 3u) / 4u;
-        out.clusters.resize(clusterCount + std::max<size_t>(1, totalIndexQuads), Vector4{0.f, 0.f, 0.f, 0.f});
+        // Prefix sum into flat index buffer and pack headers + 4-index quads into gLightClusters.
+        scratch.offsets.resize(clusterCount);
+        scratch.cursors.resize(clusterCount);
+        uint32_t totalEntries    = 0;
+        size_t   totalIndexQuads = 0;
+        for (uint32_t ci = 0; ci < clusterCount; ++ci) {
+            scratch.offsets[ci] = totalEntries;
+            scratch.cursors[ci] = totalEntries;
+            const uint32_t c    = scratch.counts[ci];
+            totalEntries += c;
+            totalIndexQuads += (c + 3u) / 4u;
+        }
+
+        scratch.flatIndices.resize(totalEntries);
+        for (const auto &span : scratch.spans) {
+            for (int32_t cz = span.z0; cz <= span.z1; ++cz) {
+                for (int32_t cy = span.y0; cy <= span.y1; ++cy) {
+                    const uint32_t rowBase = (static_cast<uint32_t>(cz) * config.gridY + static_cast<uint32_t>(cy)) * config.gridX;
+                    for (int32_t cx = span.x0; cx <= span.x1; ++cx) {
+                        const uint32_t ci                = rowBase + static_cast<uint32_t>(cx);
+                        scratch.flatIndices[scratch.cursors[ci]++] = span.lightIndex;
+                    }
+                }
+            }
+        }
+
+        out.clusters.assign(clusterCount + std::max<size_t>(1, totalIndexQuads), Vector4{0.f, 0.f, 0.f, 0.f});
         uint32_t cursor = clusterCount;
         for (uint32_t ci = 0; ci < clusterCount; ++ci) {
-            const auto &bin = bins[ci];
-            out.clusters[ci] = {static_cast<float>(cursor), static_cast<float>(bin.size()), 0.f, 0.f};
-            for (size_t k = 0; k < bin.size(); k += 4) {
+            const uint32_t count = scratch.counts[ci];
+            const uint32_t base  = scratch.offsets[ci];
+            out.clusters[ci]     = {static_cast<float>(cursor), static_cast<float>(count), 0.f, 0.f};
+            for (uint32_t k = 0; k < count; k += 4) {
                 Vector4 quad{0.f, 0.f, 0.f, 0.f};
-                for (size_t lane = 0; lane < 4 && (k + lane) < bin.size(); ++lane)
-                    quad[lane] = static_cast<float>(bin[k + lane]);
+                for (uint32_t lane = 0; lane < 4 && (k + lane) < count; ++lane) {
+                    quad[lane] = static_cast<float>(scratch.flatIndices[base + k + lane]);
+                }
                 out.clusters[cursor++] = quad;
             }
         }

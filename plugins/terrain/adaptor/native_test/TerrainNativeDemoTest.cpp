@@ -432,7 +432,7 @@ namespace {
                 return FrameOperationComplete{};
             }
             auto files = std::make_shared<ShaderFileSystem>();
-            files->AddVirtualFile("test/AlpineSky.slang.json", R"({"schema": 2, "options": []})");
+            files->AddVirtualFile("test/AlpineSky.slang.json", R"({"entries":["VSMain","FSMain"],"sources":[],"variants":[]})");
             files->AddVirtualFile("test/AlpineSky.slang", R"(
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {

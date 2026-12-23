@@ -334,9 +334,15 @@ namespace sky::aurora {
         GraphImageHandle              temporalResponse;
     };
 
+    class IRenderStageContributor;
+
     class ISceneRenderExtension {
     public:
         virtual ~ISceneRenderExtension() = default;
+        virtual IRenderStageContributor *AsStageContributor() noexcept
+        {
+            return nullptr;
+        }
         virtual Name     GetName() const = 0;
         virtual uint32_t GetOrder() const
         {

@@ -37,6 +37,13 @@ namespace sky::aurora {
                                    bool                  hasDraws);
         void                 Reset();
         void                 OnFrameSubmitted(uint64_t sequence);
+        void                 OnFrameDiscarded(uint64_t sequence);
+        void                 OnViewDestroyed(ViewId view);
+        void                 OnSceneDestroyed(SceneId scene);
+        size_t               ActiveHistoryCount() const noexcept
+        {
+            return histories.size();
+        }
 
     private:
         // Immutable host-visible upload sources, shared by exact mesh version.

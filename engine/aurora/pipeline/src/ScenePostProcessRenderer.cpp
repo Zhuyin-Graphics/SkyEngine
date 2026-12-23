@@ -5,9 +5,11 @@
 #include "ScenePostProcessRenderer.h"
 
 #include "GtaoPass.h"
+#include "PipelineMath.h"
 #include "SsrPass.h"
 
 #include <algorithm>
+#include <aurora/pipeline/SceneRenderPipeline.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
@@ -37,58 +39,6 @@ namespace sky::aurora {
         };
         static_assert(sizeof(WirePostProcess) == 14 * sizeof(uint32_t));
 
-        bool InvertMatrix4(const Matrix4 &m, Matrix4 &out) noexcept
-        {
-            const float *a = m.v;
-            double       inv[16];
-            inv[0] = double(a[5]) * a[10] * a[15] - double(a[5]) * a[11] * a[14] - double(a[9]) * a[6] * a[15] +
-                     double(a[9]) * a[7] * a[14] + double(a[13]) * a[6] * a[11] - double(a[13]) * a[7] * a[10];
-            inv[4] = -double(a[4]) * a[10] * a[15] + double(a[4]) * a[11] * a[14] + double(a[8]) * a[6] * a[15] -
-                     double(a[8]) * a[7] * a[14] - double(a[12]) * a[6] * a[11] + double(a[12]) * a[7] * a[10];
-            inv[8] = double(a[4]) * a[9] * a[15] - double(a[4]) * a[11] * a[13] - double(a[8]) * a[5] * a[15] +
-                     double(a[8]) * a[7] * a[13] + double(a[12]) * a[5] * a[11] - double(a[12]) * a[7] * a[9];
-            inv[12] = -double(a[4]) * a[9] * a[14] + double(a[4]) * a[10] * a[13] + double(a[8]) * a[5] * a[14] -
-                      double(a[8]) * a[6] * a[13] - double(a[12]) * a[5] * a[10] + double(a[12]) * a[6] * a[9];
-            inv[1] = -double(a[1]) * a[10] * a[15] + double(a[1]) * a[11] * a[14] + double(a[9]) * a[2] * a[15] -
-                     double(a[9]) * a[3] * a[14] - double(a[13]) * a[2] * a[11] + double(a[13]) * a[3] * a[10];
-            inv[5] = double(a[0]) * a[10] * a[15] - double(a[0]) * a[11] * a[14] - double(a[8]) * a[2] * a[15] +
-                     double(a[8]) * a[3] * a[14] + double(a[12]) * a[2] * a[11] - double(a[12]) * a[3] * a[10];
-            inv[9] = -double(a[0]) * a[9] * a[15] + double(a[0]) * a[11] * a[13] + double(a[8]) * a[1] * a[15] -
-                     double(a[8]) * a[3] * a[13] - double(a[12]) * a[1] * a[11] + double(a[12]) * a[3] * a[9];
-            inv[13] = double(a[0]) * a[9] * a[14] - double(a[0]) * a[10] * a[13] - double(a[8]) * a[1] * a[14] +
-                      double(a[8]) * a[2] * a[13] + double(a[12]) * a[1] * a[10] - double(a[12]) * a[2] * a[9];
-            inv[2] = double(a[1]) * a[6] * a[15] - double(a[1]) * a[7] * a[14] - double(a[5]) * a[2] * a[15] +
-                     double(a[5]) * a[3] * a[14] + double(a[13]) * a[2] * a[7] - double(a[13]) * a[3] * a[6];
-            inv[6] = -double(a[0]) * a[6] * a[15] + double(a[0]) * a[7] * a[14] + double(a[4]) * a[2] * a[15] -
-                     double(a[4]) * a[3] * a[14] - double(a[12]) * a[2] * a[7] + double(a[12]) * a[3] * a[6];
-            inv[10] = double(a[0]) * a[5] * a[15] - double(a[0]) * a[7] * a[13] - double(a[4]) * a[1] * a[15] +
-                      double(a[4]) * a[3] * a[13] + double(a[12]) * a[1] * a[7] - double(a[12]) * a[3] * a[5];
-            inv[14] = -double(a[0]) * a[5] * a[14] + double(a[0]) * a[6] * a[13] + double(a[4]) * a[1] * a[14] -
-                      double(a[4]) * a[2] * a[13] - double(a[12]) * a[1] * a[6] + double(a[12]) * a[2] * a[5];
-            inv[3] = -double(a[1]) * a[6] * a[11] + double(a[1]) * a[7] * a[10] + double(a[5]) * a[2] * a[11] -
-                     double(a[5]) * a[3] * a[10] - double(a[9]) * a[2] * a[7] + double(a[9]) * a[3] * a[6];
-            inv[7] = double(a[0]) * a[6] * a[11] - double(a[0]) * a[7] * a[10] - double(a[4]) * a[2] * a[11] +
-                     double(a[4]) * a[3] * a[10] + double(a[8]) * a[2] * a[7] - double(a[8]) * a[3] * a[6];
-            inv[11] = -double(a[0]) * a[5] * a[11] + double(a[0]) * a[7] * a[9] + double(a[4]) * a[1] * a[11] -
-                      double(a[4]) * a[3] * a[9] - double(a[8]) * a[1] * a[7] + double(a[8]) * a[3] * a[5];
-            inv[15] = double(a[0]) * a[5] * a[10] - double(a[0]) * a[6] * a[9] - double(a[4]) * a[1] * a[10] +
-                      double(a[4]) * a[2] * a[9] + double(a[8]) * a[1] * a[6] - double(a[8]) * a[2] * a[5];
-
-            const double det = double(a[0]) * inv[0] + double(a[1]) * inv[4] + double(a[2]) * inv[8] + double(a[3]) * inv[12];
-            if (!std::isfinite(det) || std::abs(det) <= 1e-12) {
-                return false;
-            }
-            const double invDet = 1.0 / det;
-            for (int i = 0; i < 16; ++i) {
-                const float v = static_cast<float>(inv[i] * invDet);
-                if (!std::isfinite(v)) {
-                    return false;
-                }
-                out.v[i] = v;
-            }
-            return true;
-        }
-
         Vector3 UnprojectCpu(const Matrix4 &invMat, float u, float v, float depth) noexcept
         {
             const float ndcX = u * 2.f - 1.f;
@@ -99,6 +49,11 @@ namespace sky::aurora {
             const float w    = invMat.v[3] * ndcX + invMat.v[7] * ndcY + invMat.v[11] * depth + invMat.v[15];
             const float invW = 1.f / std::max(std::abs(w), 1e-5f);
             return {x * invW, y * invW, z * invW};
+        }
+
+        float GtaoIntegrateArc(float h, float n, float cosN, float sinN) noexcept
+        {
+            return 0.25f * (-std::cos(2.f * h - n) + cosN + 2.f * h * sinN);
         }
 
         FrameOperationResult CompileRaster(FrameFeaturePrepareContext &context,
@@ -123,6 +78,27 @@ namespace sky::aurora {
             }
             out = std::get<ShaderPtr>(created);
             return FrameOperationComplete{};
+        }
+
+        bool DecodeWirePostProcess(const FrameExtensionPayload &input, ScenePostProcessSettings &out) noexcept
+        {
+            if (const auto *snap = CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot)) {
+                out = snap->settings;
+                return true;
+            }
+            if (input.bytes.size() != sizeof(WirePostProcess)) {
+                return false;
+            }
+            WirePostProcess wire;
+            std::memcpy(&wire, input.bytes.data(), sizeof(wire));
+            if (wire.magic != POST_MAGIC || wire.gtaoEnabled > 1u || wire.ssrEnabled > 1u) {
+                return false;
+            }
+            out.gtao = {wire.gtaoEnabled != 0u, wire.gtaoRadius, wire.gtaoIntensity, wire.gtaoFalloff,
+                        wire.gtaoDirections, wire.gtaoSteps, wire.gtaoMaxScreenR};
+            out.ssr  = {wire.ssrEnabled != 0u, wire.ssrMaxDistance, wire.ssrThickness, wire.ssrIntensity,
+                        wire.ssrRoughnessCut, wire.ssrMaxSteps};
+            return true;
         }
     } // namespace
 
@@ -154,6 +130,9 @@ namespace sky::aurora {
 
     bool IsScenePostProcessInput(const FrameExtensionPayload &input)
     {
+        if (CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot) != nullptr) {
+            return true;
+        }
         uint32_t magic = 0;
         if (input.bytes.size() >= sizeof(magic)) {
             std::memcpy(&magic, input.bytes.data(), sizeof(magic));
@@ -164,21 +143,28 @@ namespace sky::aurora {
     std::optional<RendererError> ValidateScenePostProcessInput(const FrameExtensionPayload &input)
     {
         const auto invalid = [] { return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene post-process input"}; };
-        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty() ||
-            input.bytes.size() != sizeof(WirePostProcess)) {
-            return invalid();
-        }
-        WirePostProcess wire;
-        std::memcpy(&wire, input.bytes.data(), sizeof(wire));
-        if (wire.magic != POST_MAGIC || wire.gtaoEnabled > 1u || wire.ssrEnabled > 1u) {
+        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty()) {
             return invalid();
         }
         ScenePostProcessSettings settings;
-        settings.gtao = {wire.gtaoEnabled != 0u, wire.gtaoRadius, wire.gtaoIntensity, wire.gtaoFalloff,
-                         wire.gtaoDirections, wire.gtaoSteps, wire.gtaoMaxScreenR};
-        settings.ssr  = {wire.ssrEnabled != 0u, wire.ssrMaxDistance, wire.ssrThickness, wire.ssrIntensity,
-                         wire.ssrRoughnessCut, wire.ssrMaxSteps};
+        if (!DecodeWirePostProcess(input, settings)) {
+            return invalid();
+        }
         return ValidateScenePostProcessSettings(settings);
+    }
+
+    std::optional<FrameError> ScenePostProcessRenderer::InspectRequirements(const FrameExtensionPayload &input, Requirements &out)
+    {
+        if (const auto error = ValidateScenePostProcessInput(input)) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
+        }
+        ScenePostProcessSettings settings;
+        if (!DecodeWirePostProcess(input, settings)) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid scene post-process input"};
+        }
+        out.gtao |= settings.gtao.enabled;
+        out.ssr |= settings.ssr.enabled;
+        return {};
     }
 
     std::variant<FrameError, ScenePostProcessSettings>
@@ -200,12 +186,7 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate scene post-process inputs"};
             }
             found = true;
-            WirePostProcess wire;
-            std::memcpy(&wire, input.bytes.data(), sizeof(wire));
-            result.gtao = {wire.gtaoEnabled != 0u, wire.gtaoRadius, wire.gtaoIntensity, wire.gtaoFalloff,
-                           wire.gtaoDirections, wire.gtaoSteps, wire.gtaoMaxScreenR};
-            result.ssr  = {wire.ssrEnabled != 0u, wire.ssrMaxDistance, wire.ssrThickness, wire.ssrIntensity,
-                           wire.ssrRoughnessCut, wire.ssrMaxSteps};
+            DecodeWirePostProcess(input, result);
         }
         return result;
     }
@@ -222,8 +203,13 @@ namespace sky::aurora {
             depthBuffer.size() < static_cast<size_t>(extent.width) * extent.height) {
             return 1.f;
         }
+        const auto loadDepth = [&](int32_t x, int32_t y) noexcept {
+            const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, static_cast<int32_t>(extent.width) - 1));
+            const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, static_cast<int32_t>(extent.height) - 1));
+            return depthBuffer[static_cast<size_t>(cy) * extent.width + cx];
+        };
         const float skyDepth = reverseZ ? 0.f : 1.f;
-        const float depth    = depthBuffer[static_cast<size_t>(py) * extent.width + px];
+        const float depth    = loadDepth(static_cast<int32_t>(px), static_cast<int32_t>(py));
         if (std::abs(depth - skyDepth) < 1e-6f) {
             return 1.f;
         }
@@ -237,21 +223,57 @@ namespace sky::aurora {
         }
         viewDir = viewDir * (1.f / vLen);
 
-        const float    radius       = std::max(settings.radius, 0.05f);
-        const float    falloff      = std::max(settings.falloff, 0.1f);
-        const float    projScale    = static_cast<float>(extent.height) * 0.5f / std::max(std::abs(centerPos.z), 0.1f);
-        const float    screenRadius = std::clamp(radius * projScale, 2.f, std::max(settings.maxScreenRadius, 4.f));
-        const uint32_t dirs         = std::clamp(settings.directions, 1u, 8u);
-        const uint32_t steps        = std::clamp(settings.steps, 1u, 8u);
-        constexpr float kPi         = 3.14159265359f;
+        const int32_t ipx = static_cast<int32_t>(px);
+        const int32_t ipy = static_cast<int32_t>(py);
+        const float   dL  = loadDepth(ipx - 1, ipy);
+        const float   dR  = loadDepth(ipx + 1, ipy);
+        const float   dU  = loadDepth(ipx, ipy - 1);
+        const float   dD  = loadDepth(ipx, ipy + 1);
+        const Vector3 dX  = std::abs(dR - depth) < std::abs(depth - dL)
+                                ? (UnprojectCpu(inverseProjection, (static_cast<float>(std::min<int32_t>(ipx + 1, static_cast<int32_t>(extent.width) - 1)) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, dR) - centerPos)
+                                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(std::max<int32_t>(ipx - 1, 0)) + 0.5f) * invW, (static_cast<float>(py) + 0.5f) * invH, dL));
+        const Vector3 dY  = std::abs(dD - depth) < std::abs(depth - dU)
+                                ? (UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(std::min<int32_t>(ipy + 1, static_cast<int32_t>(extent.height) - 1)) + 0.5f) * invH, dD) - centerPos)
+                                : (centerPos - UnprojectCpu(inverseProjection, (static_cast<float>(px) + 0.5f) * invW, (static_cast<float>(std::max<int32_t>(ipy - 1, 0)) + 0.5f) * invH, dU));
+        Vector3       viewNormal = dX.Cross(dY);
+        const float   nLen       = std::sqrt(viewNormal.x * viewNormal.x + viewNormal.y * viewNormal.y + viewNormal.z * viewNormal.z);
+        viewNormal               = (nLen > 1e-6f) ? (viewNormal * (1.f / nLen)) : viewDir;
+        if (viewNormal.Dot(viewDir) < 0.f) {
+            viewNormal = -viewNormal;
+        }
+
+        const float     radius       = std::max(settings.radius, 0.05f);
+        const float     falloff      = std::max(settings.falloff, 0.1f);
+        const float     projScale    = static_cast<float>(extent.height) * 0.5f / std::max(std::abs(centerPos.z), 0.1f);
+        const float     screenRadius = std::clamp(radius * projScale, 2.f, std::max(settings.maxScreenRadius, 4.f));
+        const uint32_t  dirs         = std::clamp(settings.directions, 1u, 8u);
+        const uint32_t  steps        = std::clamp(settings.steps, 1u, 8u);
+        constexpr float kPi          = 3.14159265359f;
+        constexpr float kHalfPi      = 1.57079632679f;
 
         float visSum = 0.f;
         for (uint32_t d = 0; d < dirs; ++d) {
-            const float phi     = (static_cast<float>(d) / static_cast<float>(dirs)) * kPi;
-            const float dx      = std::cos(phi);
-            const float dy      = std::sin(phi);
-            float       maxHPos = -1.f;
-            float       maxHNeg = -1.f;
+            const float   phi      = (static_cast<float>(d) / static_cast<float>(dirs)) * kPi;
+            const float   dx       = std::cos(phi);
+            const float   dy       = std::sin(phi);
+            const Vector3 sliceDir = UnprojectCpu(inverseProjection, (static_cast<float>(px) + dx + 0.5f) * invW,
+                                                  (static_cast<float>(py) + dy + 0.5f) * invH, depth) -
+                                     centerPos;
+            const Vector3 ortho    = sliceDir - viewDir * sliceDir.Dot(viewDir);
+            const float   orthoLen = std::sqrt(ortho.x * ortho.x + ortho.y * ortho.y + ortho.z * ortho.z);
+            const Vector3 T        = orthoLen > 1e-6f ? (ortho * (1.f / orthoLen)) : Vector3{1.f, 0.f, 0.f};
+            const Vector3 sliceN   = T.Cross(viewDir);
+            const float   snLen    = std::sqrt(sliceN.x * sliceN.x + sliceN.y * sliceN.y + sliceN.z * sliceN.z);
+            const Vector3 P        = snLen > 1e-6f ? (sliceN * (1.f / snLen)) : Vector3{0.f, 0.f, 1.f};
+            const Vector3 projN    = viewNormal - P * viewNormal.Dot(P);
+            const float   projNLen = std::sqrt(projN.x * projN.x + projN.y * projN.y + projN.z * projN.z);
+            const float   cosN     = projNLen > 1e-5f ? std::clamp((projN * (1.f / projNLen)).Dot(viewDir), -1.f, 1.f) : 1.f;
+            const float   signN    = projN.Dot(T) >= 0.f ? 1.f : -1.f;
+            const float   n        = signN * std::acos(cosN);
+            const float   sinN     = std::sin(n);
+
+            float maxHPos = -1.f;
+            float maxHNeg = -1.f;
             for (uint32_t s = 1; s <= steps; ++s) {
                 const float stepPx = (static_cast<float>(s) / static_cast<float>(steps)) * screenRadius;
                 for (int side : {-1, 1}) {
@@ -278,11 +300,12 @@ namespace sky::aurora {
                         maxHNeg = std::max(maxHNeg, adjCos);
                 }
             }
-            const float h1 = std::acos(std::clamp(maxHPos, -1.f, 1.f));
-            const float h2 = std::acos(std::clamp(maxHNeg, -1.f, 1.f));
-            const float s1 = std::sin(h1);
-            const float s2 = std::sin(h2);
-            visSum += std::clamp(0.5f * (s1 * s1 + s2 * s2), 0.f, 1.f);
+            const float hPos = std::acos(std::clamp(maxHPos, -1.f, 1.f));
+            const float hNeg = std::acos(std::clamp(maxHNeg, -1.f, 1.f));
+            const float h1   = std::max(-hNeg, n - kHalfPi);
+            const float h2   = std::min(hPos, n + kHalfPi);
+            const float vis  = projNLen * (GtaoIntegrateArc(h1, n, cosN, sinN) + GtaoIntegrateArc(h2, n, cosN, sinN));
+            visSum += std::max(vis, 0.f);
         }
         const float ao = std::clamp(visSum / static_cast<float>(dirs), 0.f, 1.f);
         return std::pow(ao, std::max(settings.intensity, 0.f));
@@ -300,28 +323,48 @@ namespace sky::aurora {
         if (hiZ.mips.empty() || hiZ.baseWidth == 0 || hiZ.baseHeight == 0) {
             return false;
         }
-        const auto project = [&viewProjection](const Vector3 &p, Vector3 &outScreen) -> bool {
-            const float cx = viewProjection.v[0] * p.x + viewProjection.v[4] * p.y + viewProjection.v[8] * p.z + viewProjection.v[12];
-            const float cy = viewProjection.v[1] * p.x + viewProjection.v[5] * p.y + viewProjection.v[9] * p.z + viewProjection.v[13];
-            const float cz = viewProjection.v[2] * p.x + viewProjection.v[6] * p.y + viewProjection.v[10] * p.z + viewProjection.v[14];
-            const float cw = viewProjection.v[3] * p.x + viewProjection.v[7] * p.y + viewProjection.v[11] * p.z + viewProjection.v[15];
-            if (!std::isfinite(cw) || cw <= 1e-5f) {
-                return false;
-            }
-            const float invW = 1.f / cw;
-            outScreen        = {cx * invW * 0.5f + 0.5f, -cy * invW * 0.5f + 0.5f, cz * invW};
-            return true;
-        };
-
-        Vector3 rayStart, rayEnd;
-        if (!project(originWorld, rayStart) || !project(originWorld + reflectDirWorld * std::max(settings.maxDistance, 1.f), rayEnd)) {
+        Matrix4 invVp;
+        if (!InvertMatrix4(viewProjection, invVp)) {
             return false;
         }
-        const Vector3  rayDelta = rayEnd - rayStart;
-        const uint32_t maxSteps = std::clamp(settings.maxSteps, 4u, 64u);
-        const uint32_t maxMip   = static_cast<uint32_t>(hiZ.mips.size() - 1);
-        const float    skyDepth = hiZ.reverseZ ? 0.f : 1.f;
-        const float    tol      = std::max(settings.thickness, 0.01f) * 0.02f + 0.002f;
+        const auto toClip = [&viewProjection](const Vector3 &p) noexcept -> Vector4 {
+            return {viewProjection.v[0] * p.x + viewProjection.v[4] * p.y + viewProjection.v[8] * p.z + viewProjection.v[12],
+                    viewProjection.v[1] * p.x + viewProjection.v[5] * p.y + viewProjection.v[9] * p.z + viewProjection.v[13],
+                    viewProjection.v[2] * p.x + viewProjection.v[6] * p.y + viewProjection.v[10] * p.z + viewProjection.v[14],
+                    viewProjection.v[3] * p.x + viewProjection.v[7] * p.y + viewProjection.v[11] * p.z + viewProjection.v[15]};
+        };
+
+        Vector4 clipStart = toClip(originWorld);
+        Vector4 clipEnd   = toClip(originWorld + reflectDirWorld * std::max(settings.maxDistance, 1.f));
+        if (!std::isfinite(clipStart.w) || clipStart.w <= 1e-5f || !std::isfinite(clipEnd.w)) {
+            return false;
+        }
+        if (!hiZ.reverseZ && clipEnd.z < 0.f) {
+            const float tClip = std::clamp(clipStart.z / std::max(clipStart.z - clipEnd.z, 1e-6f), 0.f, 1.f);
+            clipEnd           = clipStart + (clipEnd - clipStart) * tClip;
+        } else if (hiZ.reverseZ && clipEnd.z > clipEnd.w) {
+            const float d0    = clipStart.w - clipStart.z;
+            const float d1    = clipEnd.w - clipEnd.z;
+            const float tClip = std::clamp(d0 / std::max(d0 - d1, 1e-6f), 0.f, 1.f);
+            clipEnd           = clipStart + (clipEnd - clipStart) * tClip;
+        }
+        if (clipEnd.w <= 1e-3f) {
+            const float denom = std::max(clipStart.w - clipEnd.w, 1e-6f);
+            const float tClip = std::clamp((clipStart.w - 1e-3f) / denom, 0.f, 1.f);
+            clipEnd           = clipStart + (clipEnd - clipStart) * tClip;
+        }
+        const auto toScreen = [](const Vector4 &c) noexcept -> Vector3 {
+            const float invW = 1.f / c.w;
+            return {c.x * invW * 0.5f + 0.5f, -c.y * invW * 0.5f + 0.5f, c.z * invW};
+        };
+
+        const Vector3  rayStart  = toScreen(clipStart);
+        const Vector3  rayEnd    = toScreen(clipEnd);
+        const Vector3  rayDelta  = rayEnd - rayStart;
+        const uint32_t maxSteps  = std::clamp(settings.maxSteps, 4u, 64u);
+        const uint32_t maxMip    = static_cast<uint32_t>(hiZ.mips.size() - 1);
+        const float    skyDepth  = hiZ.reverseZ ? 0.f : 1.f;
+        const float    thickness = std::max(settings.thickness, 0.01f);
 
         float mip = static_cast<float>(std::min<uint32_t>(2u, maxMip));
         float t   = 1.f / static_cast<float>(maxSteps);
@@ -338,11 +381,17 @@ namespace sky::aurora {
             const bool     behind = hiZ.reverseZ ? (p.z < hiZD) : (p.z > hiZD);
             if (behind) {
                 if (mip <= 0.5f) {
-                    if (std::abs(hiZD - p.z) <= tol && std::abs(hiZD - skyDepth) > 1e-5f) {
-                        outHitU = p.x;
-                        outHitV = p.y;
-                        outHitT = t;
-                        return true;
+                    if (std::abs(hiZD - skyDepth) > 1e-5f) {
+                        const Vector3 hitW = UnprojectCpu(invVp, p.x, p.y, hiZD);
+                        const Vector3 rayW = UnprojectCpu(invVp, p.x, p.y, p.z);
+                        const Vector3 diff = hitW - rayW;
+                        const float   dist = std::sqrt(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
+                        if (dist <= thickness) {
+                            outHitU = p.x;
+                            outHitV = p.y;
+                            outHitT = t;
+                            return true;
+                        }
                     }
                     t += 1.f / static_cast<float>(maxSteps);
                 } else {
@@ -369,8 +418,6 @@ namespace sky::aurora {
                 return r;
         }
         if (req.ssr) {
-            if (auto r = occlusionCuller.Prepare(context, shaders); std::holds_alternative<FrameError>(r))
-                return r;
             if (auto r = CompileRaster(context, shaders, backend, "aurora/pipeline/Ssr.slang", "FSSsr", ssrShader);
                 std::holds_alternative<FrameError>(r))
                 return r;
@@ -378,7 +425,195 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
+    FrameOperationResult ScenePostProcessRenderer::EnsureNearestSampler(FrameGraphBuildContext &context)
+    {
+        if (!nearestClampSampler) {
+            Sampler::Descriptor desc;
+            desc.minFilter    = Filter::NEAREST;
+            desc.magFilter    = Filter::NEAREST;
+            desc.mipmapMode   = MipFilter::NEAREST;
+            desc.addressModeU = WrapMode::CLAMP_TO_EDGE;
+            desc.addressModeV = WrapMode::CLAMP_TO_EDGE;
+            desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
+            auto s            = context.CreateSampler(desc);
+            if (const auto *err = std::get_if<FrameError>(&s))
+                return *err;
+            nearestClampSampler = std::get<SamplerPtr>(std::move(s));
+        }
+        return FrameOperationComplete{};
+    }
+
+    std::variant<FrameError, GraphImageHandle> ScenePostProcessRenderer::RenderGtao(FrameGraphBuildContext  &context,
+                                                                                    GraphImageHandle         colorTarget,
+                                                                                    GraphImageHandle         sceneDepth,
+                                                                                    Extent2D                 extent,
+                                                                                    PixelFormat              hdrFormat,
+                                                                                    const Matrix4           &projection,
+                                                                                    RenderDepthMode          depthMode,
+                                                                                    const SceneGtaoSettings &settings)
+    {
+        if (!settings.enabled) {
+            return colorTarget;
+        }
+        if (!gtaoShader || !gtaoCompositeShader) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GTAO shaders were not prepared"};
+        }
+        Matrix4 invProj;
+        if (!InvertMatrix4(projection, invProj)) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GTAO requires an invertible projection matrix"};
+        }
+        Image::Descriptor aoDesc;
+        aoDesc.format = PixelFormat::RGBA16_SFLOAT;
+        aoDesc.extent = {extent.width, extent.height, 1};
+        aoDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+        auto aoImg    = context.CreateImage(aoDesc);
+        if (const auto *err = std::get_if<FrameError>(&aoImg))
+            return *err;
+
+        Image::Descriptor outDesc;
+        outDesc.format = hdrFormat;
+        outDesc.extent = {extent.width, extent.height, 1};
+        outDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+        auto outImg    = context.CreateImage(outDesc);
+        if (const auto *err = std::get_if<FrameError>(&outImg))
+            return *err;
+
+        const bool         reverseZ = depthMode == RenderDepthMode::REVERSE;
+        shared::GtaoParams params{};
+        params.inverseProjection = invProj;
+        params.viewport          = {static_cast<float>(extent.width), static_cast<float>(extent.height),
+                                    1.f / static_cast<float>(std::max(1u, extent.width)),
+                                    1.f / static_cast<float>(std::max(1u, extent.height))};
+        params.params            = {settings.radius, settings.intensity, settings.falloff, reverseZ ? 1.f : 0.f};
+        params.sampling          = {static_cast<float>(settings.directions), static_cast<float>(settings.steps), settings.maxScreenRadius, 0.f};
+
+        {
+            PassResourceBindings bindings(shared::GetGtaoPassReflection());
+            if (auto r = bindings.UniformData(shared::GtaoPassBindings::gGtao, params); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoDepth, sceneDepth); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            FrameRasterPass pass;
+            pass.color        = std::get<GraphImageHandle>(aoImg);
+            pass.load         = LoadOp::CLEAR;
+            pass.profileLabel = "scene.gtao";
+            RasterDraw draw;
+            draw.shader              = gtaoShader;
+            draw.scissor             = {.offset = {0, 0}, .extent = extent};
+            draw.command.vertexCount = 3;
+            const std::array<const PassResourceBindings *, 1> groups{&bindings};
+            if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            pass.draws.push_back(std::move(draw));
+            if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+        }
+        {
+            PassResourceBindings bindings(shared::GetGtaoPassReflection());
+            if (auto r = bindings.UniformData(shared::GtaoPassBindings::gGtao, params); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoColor, colorTarget); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoAo, std::get<GraphImageHandle>(aoImg));
+                std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            FrameRasterPass pass;
+            pass.color        = std::get<GraphImageHandle>(outImg);
+            pass.load         = LoadOp::CLEAR;
+            pass.profileLabel = "scene.gtao.composite";
+            RasterDraw draw;
+            draw.shader              = gtaoCompositeShader;
+            draw.scissor             = {.offset = {0, 0}, .extent = extent};
+            draw.command.vertexCount = 3;
+            const std::array<const PassResourceBindings *, 1> groups{&bindings};
+            if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+            pass.draws.push_back(std::move(draw));
+            if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
+                return std::get<FrameError>(r);
+        }
+        return std::get<GraphImageHandle>(outImg);
+    }
+
+    std::variant<FrameError, GraphImageHandle> ScenePostProcessRenderer::RenderSsr(FrameGraphBuildContext &context,
+                                                                                   GpuOcclusionSystem     &occlusionSystem,
+                                                                                   SceneBlackboard        &blackboard,
+                                                                                   GraphImageHandle        colorTarget,
+                                                                                   GraphImageHandle        sceneDepth,
+                                                                                   Extent2D                extent,
+                                                                                   PixelFormat             hdrFormat,
+                                                                                   const Matrix4          &viewProjection,
+                                                                                   const Vector3          &cameraPosition,
+                                                                                   RenderDepthMode         depthMode,
+                                                                                   const SceneSsrSettings &settings)
+    {
+        if (!settings.enabled) {
+            return colorTarget;
+        }
+        if (!ssrShader) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR shader was not prepared"};
+        }
+        if (auto r = EnsureNearestSampler(context); std::holds_alternative<FrameError>(r)) {
+            return std::get<FrameError>(r);
+        }
+        Matrix4 invVp;
+        if (!InvertMatrix4(viewProjection, invVp)) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR requires an invertible view-projection matrix"};
+        }
+        auto hiZ = occlusionSystem.EnsureHiZPyramid(context, blackboard, sceneDepth, extent, depthMode);
+        if (const auto *err = std::get_if<FrameError>(&hiZ))
+            return *err;
+        const auto &hiZRes = std::get<HiZPyramidResult>(hiZ);
+
+        Image::Descriptor outDesc;
+        outDesc.format = hdrFormat;
+        outDesc.extent = {extent.width, extent.height, 1};
+        outDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+        auto outImg    = context.CreateImage(outDesc);
+        if (const auto *err = std::get_if<FrameError>(&outImg))
+            return *err;
+
+        const bool        reverseZ = depthMode == RenderDepthMode::REVERSE;
+        shared::SsrParams params{};
+        params.viewProjection        = viewProjection;
+        params.inverseViewProjection = invVp;
+        params.cameraPosition        = {cameraPosition.x, cameraPosition.y, cameraPosition.z, reverseZ ? 1.f : 0.f};
+        params.viewport              = {static_cast<float>(extent.width), static_cast<float>(extent.height),
+                                        static_cast<float>(hiZRes.mipCount), static_cast<float>(settings.maxSteps)};
+        params.tuning                = {settings.maxDistance, settings.thickness, settings.intensity, settings.roughnessCutoff};
+
+        PassResourceBindings bindings(shared::GetSsrPassReflection());
+        if (auto r = bindings.UniformData(shared::SsrPassBindings::gSsr, params); std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+        if (auto r = bindings.Image(shared::SsrPassBindings::gSsrColor, colorTarget); std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+        if (auto r = bindings.Image(shared::SsrPassBindings::gSsrHiZ, hiZRes.image,
+                                    RasterImageView{.type = ImageViewType::VIEW_2D, .baseMip = 0, .mipCount = hiZRes.mipCount});
+            std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+        if (auto r = bindings.Sampler(shared::SsrPassBindings::gSsrSampler, nearestClampSampler); std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+
+        FrameRasterPass pass;
+        pass.color        = std::get<GraphImageHandle>(outImg);
+        pass.load         = LoadOp::CLEAR;
+        pass.profileLabel = "scene.ssr";
+        RasterDraw draw;
+        draw.shader              = ssrShader;
+        draw.scissor             = {.offset = {0, 0}, .extent = extent};
+        draw.command.vertexCount = 3;
+        const std::array<const PassResourceBindings *, 1> groups{&bindings};
+        if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+        pass.draws.push_back(std::move(draw));
+        if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
+            return std::get<FrameError>(r);
+        return std::get<GraphImageHandle>(outImg);
+    }
+
     std::variant<FrameError, GraphImageHandle> ScenePostProcessRenderer::Render(FrameGraphBuildContext         &context,
+                                                                                GpuOcclusionSystem             &occlusionSystem,
+                                                                                SceneBlackboard                &blackboard,
                                                                                 GraphImageHandle                colorTarget,
                                                                                 GraphImageHandle                sceneDepth,
                                                                                 Extent2D                        extent,
@@ -392,176 +627,25 @@ namespace sky::aurora {
         if (!settings.AnyEnabled()) {
             return colorTarget;
         }
-        const auto ensureSamplers = [&]() -> FrameOperationResult {
-            if (!nearestClampSampler) {
-                Sampler::Descriptor desc;
-                desc.minFilter    = Filter::NEAREST;
-                desc.magFilter    = Filter::NEAREST;
-                desc.mipmapMode   = MipFilter::NEAREST;
-                desc.addressModeU = WrapMode::CLAMP_TO_EDGE;
-                desc.addressModeV = WrapMode::CLAMP_TO_EDGE;
-                desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
-                auto s            = context.CreateSampler(desc);
-                if (const auto *err = std::get_if<FrameError>(&s))
-                    return *err;
-                nearestClampSampler = std::get<SamplerPtr>(std::move(s));
-            }
-            return FrameOperationComplete{};
-        };
-        if (auto r = ensureSamplers(); std::holds_alternative<FrameError>(r)) {
-            return std::get<FrameError>(r);
-        }
-
-        const bool       reverseZ = depthMode == RenderDepthMode::REVERSE;
-        GraphImageHandle current  = colorTarget;
-
-        // 1. GTAO (Ground-Truth Ambient Occlusion) + Bilateral Composite
+        GraphImageHandle current = colorTarget;
         if (settings.gtao.enabled) {
-            if (!gtaoShader || !gtaoCompositeShader) {
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GTAO shaders were not prepared"};
-            }
-            Matrix4 invProj;
-            if (!InvertMatrix4(projection, invProj)) {
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GTAO requires an invertible projection matrix"};
-            }
-            Image::Descriptor aoDesc;
-            aoDesc.format = PixelFormat::RGBA16_SFLOAT;
-            aoDesc.extent = {extent.width, extent.height, 1};
-            aoDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-            auto aoImg    = context.CreateImage(aoDesc);
-            if (const auto *err = std::get_if<FrameError>(&aoImg))
+            auto gtaoOut = RenderGtao(context, current, sceneDepth, extent, hdrFormat, projection, depthMode, settings.gtao);
+            if (const auto *err = std::get_if<FrameError>(&gtaoOut))
                 return *err;
-
-            Image::Descriptor outDesc;
-            outDesc.format = hdrFormat;
-            outDesc.extent = {extent.width, extent.height, 1};
-            outDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-            auto outImg    = context.CreateImage(outDesc);
-            if (const auto *err = std::get_if<FrameError>(&outImg))
-                return *err;
-
-            shared::GtaoParams params{};
-            params.inverseProjection = invProj;
-            params.viewport          = {static_cast<float>(extent.width), static_cast<float>(extent.height),
-                                        1.f / static_cast<float>(std::max(1u, extent.width)),
-                                        1.f / static_cast<float>(std::max(1u, extent.height))};
-            params.params            = {settings.gtao.radius, settings.gtao.intensity, settings.gtao.falloff, reverseZ ? 1.f : 0.f};
-            params.sampling          = {static_cast<float>(settings.gtao.directions), static_cast<float>(settings.gtao.steps),
-                                        settings.gtao.maxScreenRadius, 0.f};
-
-            {
-                PassResourceBindings bindings(shared::GetGtaoPassReflection());
-                if (auto r = bindings.UniformData(shared::GtaoPassBindings::gGtao, params); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoDepth, sceneDepth); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                FrameRasterPass pass;
-                pass.color        = std::get<GraphImageHandle>(aoImg);
-                pass.load         = LoadOp::CLEAR;
-                pass.profileLabel = "scene.gtao";
-                RasterDraw draw;
-                draw.shader              = gtaoShader;
-                draw.scissor             = {.offset = {0, 0}, .extent = extent};
-                draw.command.vertexCount = 3;
-                const std::array<const PassResourceBindings *, 1> groups{&bindings};
-                if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                pass.draws.push_back(std::move(draw));
-                if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-            }
-            {
-                PassResourceBindings bindings(shared::GetGtaoPassReflection());
-                if (auto r = bindings.UniformData(shared::GtaoPassBindings::gGtao, params); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoColor, current); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                if (auto r = bindings.Image(shared::GtaoPassBindings::gGtaoAo, std::get<GraphImageHandle>(aoImg));
-                    std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                FrameRasterPass pass;
-                pass.color        = std::get<GraphImageHandle>(outImg);
-                pass.load         = LoadOp::CLEAR;
-                pass.profileLabel = "scene.gtao.composite";
-                RasterDraw draw;
-                draw.shader              = gtaoCompositeShader;
-                draw.scissor             = {.offset = {0, 0}, .extent = extent};
-                draw.command.vertexCount = 3;
-                const std::array<const PassResourceBindings *, 1> groups{&bindings};
-                if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-                pass.draws.push_back(std::move(draw));
-                if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
-                    return std::get<FrameError>(r);
-            }
-            current = std::get<GraphImageHandle>(outImg);
+            current = std::get<GraphImageHandle>(gtaoOut);
         }
-
-        // 2. Hi-Z Accelerated Screen-Space Reflections
         if (settings.ssr.enabled) {
-            if (!ssrShader) {
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR shader was not prepared"};
-            }
-            Matrix4 invVp;
-            if (!InvertMatrix4(viewProjection, invVp)) {
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR requires an invertible view-projection matrix"};
-            }
-            auto hiZ = occlusionCuller.BuildHiZPyramid(context, sceneDepth, extent, depthMode);
-            if (const auto *err = std::get_if<FrameError>(&hiZ))
+            auto ssrOut = RenderSsr(context, occlusionSystem, blackboard, current, sceneDepth, extent, hdrFormat, viewProjection, cameraPosition,
+                                    depthMode, settings.ssr);
+            if (const auto *err = std::get_if<FrameError>(&ssrOut))
                 return *err;
-            const auto &hiZRes = std::get<HiZPyramidResult>(hiZ);
-
-            Image::Descriptor outDesc;
-            outDesc.format = hdrFormat;
-            outDesc.extent = {extent.width, extent.height, 1};
-            outDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-            auto outImg    = context.CreateImage(outDesc);
-            if (const auto *err = std::get_if<FrameError>(&outImg))
-                return *err;
-
-            shared::SsrParams params{};
-            params.viewProjection        = viewProjection;
-            params.inverseViewProjection = invVp;
-            params.cameraPosition        = {cameraPosition.x, cameraPosition.y, cameraPosition.z, reverseZ ? 1.f : 0.f};
-            params.viewport              = {static_cast<float>(extent.width), static_cast<float>(extent.height),
-                                            static_cast<float>(hiZRes.mipCount), static_cast<float>(settings.ssr.maxSteps)};
-            params.tuning                = {settings.ssr.maxDistance, settings.ssr.thickness, settings.ssr.intensity, settings.ssr.roughnessCutoff};
-
-            PassResourceBindings bindings(shared::GetSsrPassReflection());
-            if (auto r = bindings.UniformData(shared::SsrPassBindings::gSsr, params); std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-            if (auto r = bindings.Image(shared::SsrPassBindings::gSsrColor, current); std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-            if (auto r = bindings.Image(shared::SsrPassBindings::gSsrHiZ, hiZRes.image,
-                                        RasterImageView{.type = ImageViewType::VIEW_2D, .baseMip = 0, .mipCount = hiZRes.mipCount});
-                std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-            if (auto r = bindings.Sampler(shared::SsrPassBindings::gSsrSampler, nearestClampSampler); std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-
-            FrameRasterPass pass;
-            pass.color        = std::get<GraphImageHandle>(outImg);
-            pass.load         = LoadOp::CLEAR;
-            pass.profileLabel = "scene.ssr";
-            RasterDraw draw;
-            draw.shader              = ssrShader;
-            draw.scissor             = {.offset = {0, 0}, .extent = extent};
-            draw.command.vertexCount = 3;
-            const std::array<const PassResourceBindings *, 1> groups{&bindings};
-            if (auto r = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-            pass.draws.push_back(std::move(draw));
-            if (auto r = context.Fullscreen(std::move(pass)); std::holds_alternative<FrameError>(r))
-                return std::get<FrameError>(r);
-            current = std::get<GraphImageHandle>(outImg);
+            current = std::get<GraphImageHandle>(ssrOut);
         }
-
         return current;
     }
 
     void ScenePostProcessRenderer::Reset()
     {
-        occlusionCuller.Reset();
         gtaoShader.Reset(nullptr);
         gtaoCompositeShader.Reset(nullptr);
         ssrShader.Reset(nullptr);

@@ -626,19 +626,21 @@ namespace sky::aurora {
             PassResourceBindings resources(shared::GetSceneGiPassReflection());
             if (const auto result = resources.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
                 return result;
-            if (usesProbes || history.vct.NeedsUpdate(settings, history.geometry->data, params)) {
+            if (usesProbes || history.vct.NeedsUpdate(effectiveSettings, history.geometry->data, params)) {
                 if (const auto result = UploadGeometry(context, *history.geometry, resources, usesVct); std::holds_alternative<FrameError>(result))
                     return result;
             }
             bool cacheChanged = false;
             if (usesVct) {
-                params.vct         = {cachedVct ? 0.f : 1.f, float(settings.vctResolution), 0, 0};
-                params.vctTracing  = {float(settings.vctConeCount), std::log2(float(settings.vctResolution)), 0, 0};
-                params.vctExtent   = {float(settings.countX - 1) * settings.spacing, float(settings.countY - 1) * settings.spacing,
-                                      float(settings.countZ - 1) * settings.spacing, 0};
-                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(settings.vctResolution);
-                cacheChanged       = history.vct.HasContentChanges(settings, history.geometry->data, params);
-                if (const auto result = history.vct.Build(context, settings, history.geometry->data, params, resources, programs.vct, vctImages);
+                params.vct         = {cachedVct ? 0.f : 1.f, float(effectiveSettings.vctResolution), 0, 0};
+                params.vctTracing  = {float(effectiveSettings.vctConeCount), std::log2(float(effectiveSettings.vctResolution)), 0, 0};
+                params.vctExtent   = {float(effectiveSettings.countX - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countY - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countZ - 1) * effectiveSettings.spacing, 0};
+                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(effectiveSettings.vctResolution);
+                cacheChanged       = history.vct.HasContentChanges(effectiveSettings, history.geometry->data, params);
+                if (const auto result =
+                        history.vct.Build(context, effectiveSettings, history.geometry->data, params, resources, programs.vct, vctImages);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (cachedVct) {
@@ -701,6 +703,28 @@ namespace sky::aurora {
         histories       = std::move(pendingHistories);
         pendingSequence = 0;
     }
+
+    void SceneGiRenderer::OnFrameDiscarded(uint64_t sequence)
+    {
+        if (pendingSequence == sequence) {
+            pendingHistories.clear();
+            pendingSequence = 0;
+        }
+    }
+
+    void SceneGiRenderer::OnViewDestroyed(ViewId view)
+    {
+        const auto key = std::pair{view.index, view.generation};
+        histories.erase(key);
+        pendingHistories.erase(key);
+    }
+
+    void SceneGiRenderer::OnSceneDestroyed(SceneId scene)
+    {
+        std::erase_if(histories, [scene](const auto &entry) { return entry.second.scene == scene; });
+        std::erase_if(pendingHistories, [scene](const auto &entry) { return entry.second.scene == scene; });
+    }
+
     void SceneGiRenderer::Reset()
     {
         histories.clear();

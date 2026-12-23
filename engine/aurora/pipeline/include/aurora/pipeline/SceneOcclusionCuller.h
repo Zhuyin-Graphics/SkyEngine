@@ -69,6 +69,8 @@ namespace sky::aurora {
     class SceneOcclusionCuller {
     public:
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
+        FrameOperationResult PrepareHiZ(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
+        FrameOperationResult PrepareGpuCull(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
 
         std::variant<FrameError, HiZPyramidResult>
         BuildHiZPyramid(FrameGraphBuildContext &context, GraphImageHandle sceneDepth, Extent2D extent, RenderDepthMode depthMode);
@@ -82,6 +84,14 @@ namespace sky::aurora {
                          RenderDepthMode                   depthMode,
                          std::span<const GpuCullCandidate> candidates);
 
+        bool IsHiZReady() const noexcept
+        {
+            return static_cast<bool>(hiZShader);
+        }
+        bool IsGpuCullReady() const noexcept
+        {
+            return static_cast<bool>(cullShader);
+        }
         bool IsReady() const noexcept
         {
             return hiZShader && cullShader;
