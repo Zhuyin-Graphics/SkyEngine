@@ -690,6 +690,8 @@ namespace sky::terrain {
         const auto  hHandle    = hImported.image;
         const auto  sHandle    = sImported.image;
 
+        bool hWritten = false;
+        bool sWritten = false;
         if ((!hImported.initialized || !sImported.initialized) && world.atlasClearedSeq != frameSeq) {
             if (!hImported.initialized) {
                 aurora::ClearImagePass clearH;
@@ -700,6 +702,7 @@ namespace sky::terrain {
                 if (const auto r = context.ClearImage(std::move(clearH)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
+                hWritten = true;
             }
             if (!sImported.initialized) {
                 aurora::ClearImagePass clearS;
@@ -710,6 +713,7 @@ namespace sky::terrain {
                 if (const auto r = context.ClearImage(std::move(clearS)); const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
+                sWritten = true;
             }
             world.atlasClearedSeq = frameSeq;
         }
@@ -754,9 +758,22 @@ namespace sky::terrain {
                     const auto *err = std::get_if<aurora::FrameError>(&r)) {
                     return *err;
                 }
+                hWritten = true;
+                sWritten = true;
                 ++stats.atlasUploads;
             }
             world.uploadsRecordedSeq = frameSeq;
+        }
+        // Export modified persistent atlases so FrameGraph DCE never drops clears/uploads when terrain is offscreen.
+        if (hWritten) {
+            if (const auto r = context.Export(hHandle); const auto *err = std::get_if<aurora::FrameError>(&r)) {
+                return *err;
+            }
+        }
+        if (sWritten) {
+            if (const auto r = context.Export(sHandle); const auto *err = std::get_if<aurora::FrameError>(&r)) {
+                return *err;
+            }
         }
 
         if (world.tileTableDirty && world.tileTablePendingUploadSeq != frameSeq) {
@@ -933,8 +950,10 @@ namespace sky::terrain {
 
         std::vector<GpuTerrainBlockInstance> cascadeVisible;
         for (uint32_t c = 0u; c < cascades; ++c) {
-            const Matrix4             &cascadeVp      = bb->shadowCascadeProjections[c];
-            const TerrainFrustumPlanes cascadeFrustum = ExtractTerrainFrustumPlanes(cascadeVp);
+            const Matrix4       &cascadeVp      = bb->shadowCascadeProjections[c];
+            TerrainFrustumPlanes cascadeFrustum = ExtractTerrainFrustumPlanes(cascadeVp);
+            // Omit near plane so upstream hills outside the camera slice still cast shadows (vertex shader pancakes z >= 0).
+            cascadeFrustum.planes[4]            = Vector4(0.f, 0.f, 0.f, 1.f);
             cascadeVisible.clear();
             world.atlas.CullBlocksCpu(state->candidates, cascadeFrustum, skirtDepth, cascadeVisible, true);
             if (cascadeVisible.empty()) {
@@ -955,14 +974,14 @@ namespace sky::terrain {
                                      static_cast<float>(cachedBlockQuads)};
             params.atlasParams    = {static_cast<float>(world.atlas.GetAtlasWidth()), static_cast<float>(world.atlas.GetAtlasHeight()),
                                      static_cast<float>(world.tileTableCapacity), world.material.enableGeomorph ? 1.f : 0.f};
-            params.morphParams    = {world.material.geomorphStart, world.meta.heightScale, world.meta.heightOffset, 0.f};
+            params.morphParams    = {world.material.geomorphStart, world.meta.heightScale, world.meta.heightOffset, 1.f};
 
             aurora::PassResourceBindings bindings(shared::GetTerrainClipmapPassReflection());
             if (const auto r = bindings.UniformData(shared::TerrainClipmapPassBindings::gTerrain, params);
                 std::holds_alternative<aurora::FrameError>(r)) {
                 return r;
             }
-            if (const auto r = bindings.Image(shared::TerrainClipmapPassBindings::gHeightAtlas, state->heightAtlasHandle, arrayView);
+            if (const auto r = bindings.Image(shared::TerrainClipmapPassBindings::gHeightAtlas, state->heightAtlasHandle, arrayView, true);
                 std::holds_alternative<aurora::FrameError>(r)) {
                 return r;
             }
@@ -1100,7 +1119,7 @@ namespace sky::terrain {
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }
-        if (const auto r = bindings.Image(shared::TerrainClipmapPassBindings::gHeightAtlas, precomputed->heightAtlasHandle, arrayView);
+        if (const auto r = bindings.Image(shared::TerrainClipmapPassBindings::gHeightAtlas, precomputed->heightAtlasHandle, arrayView, true);
             std::holds_alternative<aurora::FrameError>(r)) {
             return r;
         }

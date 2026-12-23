@@ -16,7 +16,7 @@ namespace sky::vegetation {
         factory.reset();
     }
 
-    IVegetationRenderAdaptor *VegetationRenderFactory::CreateAdaptor()
+    std::shared_ptr<IVegetationRenderAdaptor> VegetationRenderFactory::CreateAdaptor()
     {
         return factory ? factory->CreateAdaptor() : nullptr;
     }

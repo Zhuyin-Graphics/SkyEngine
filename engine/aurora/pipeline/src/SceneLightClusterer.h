@@ -73,5 +73,7 @@ namespace sky::aurora {
                             ClusteredLightBuffers          &out,
                             shared::SceneLightingParams    &params,
                             std::string                    &error,
-                            ClusteredLightScratch          *scratch = nullptr);
+                            ClusteredLightScratch          *scratch                  = nullptr,
+                            const Matrix4                  *clipViewProjection       = nullptr,
+                            bool                            hasExternalShadowCasters = false);
 } // namespace sky::aurora

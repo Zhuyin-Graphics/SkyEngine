@@ -107,7 +107,7 @@ TEST(ScenePostProcessTest, HiZSsrFindsIntersectionAgainstOccluderWall)
                 depth[y * 32u + x] = wallDepth;
             }
         }
-        const auto hiZ = BuildHiZPyramidCpu(depth, ext, reverseZ);
+        const auto hiZ = BuildHiZPyramidCpu(depth, ext, reverseZ, HiZReductionMode::NEAREST);
 
         SceneSsrSettings ssr;
         ssr.enabled     = true;
@@ -122,6 +122,19 @@ TEST(ScenePostProcessTest, HiZSsrFindsIntersectionAgainstOccluderWall)
         EXPECT_GT(hitU, 0.5f);
         EXPECT_GT(hitT, 0.f);
         EXPECT_LT(hitT, 1.f);
+
+        // Thin 1-pixel vertical wall surrounded by sky: NEAREST Hi-Z keeps the foreground occluder at coarse mips.
+        std::vector<float> thinDepth(32u * 32u, sky);
+        for (uint32_t y = 0; y < 32; ++y) {
+            thinDepth[y * 32u + 19u] = wallDepth;
+        }
+        const auto nearestThin = BuildHiZPyramidCpu(thinDepth, ext, reverseZ, HiZReductionMode::NEAREST);
+        const auto farthestThin = BuildHiZPyramidCpu(thinDepth, ext, reverseZ, HiZReductionMode::FARTHEST);
+        ASSERT_GE(nearestThin.mips.size(), 3u);
+        // Coarse mip 2 cell containing x=19 must retain wallDepth in NEAREST mode vs sky in FARTHEST mode.
+        const uint32_t cellIdx = (16u / 4u) * nearestThin.extents[2].width + (19u / 4u);
+        EXPECT_FLOAT_EQ(nearestThin.mips[2][cellIdx], wallDepth);
+        EXPECT_FLOAT_EQ(farthestThin.mips[2][cellIdx], sky);
     }
 }
 

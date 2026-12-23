@@ -25,6 +25,11 @@ namespace sky::aurora {
     void VulkanBindlessTable::Shutdown() noexcept
     {
         std::lock_guard lock(writeMutex);
+        ShutdownLocked();
+    }
+
+    void VulkanBindlessTable::ShutdownLocked() noexcept
+    {
         const auto     &fn     = device.GetDeviceFn();
         VkDevice        native = device.GetNativeHandle();
         if (native != VK_NULL_HANDLE) {
@@ -50,7 +55,8 @@ namespace sky::aurora {
     bool VulkanBindlessTable::InitDescriptorHeap(const VulkanDescriptorHeapMetrics &metrics, uint32_t maxResources, uint32_t maxSamplers)
     {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
-        Shutdown();
+        std::lock_guard lock(writeMutex);
+        ShutdownLocked();
         if (!device.IsDescriptorHeapEnabled() || !metrics.IsValid() || maxResources == 0u || maxSamplers == 0u) {
             return false;
         }
@@ -60,11 +66,11 @@ namespace sky::aurora {
             return false;
         }
         CounterPtr<VulkanBuffer> resBuf(new VulkanBuffer(device));
-        if (!resBuf->InitDescriptorHeapBuffer(resourceHeapLayout.totalBytes, "Vulkan.BindlessResourceHeap")) {
+        if (!resBuf->InitDescriptorHeapBuffer(resourceHeapLayout.totalBytes, "Vulkan.BindlessResourceHeap", metrics.resourceHeapAlign)) {
             return false;
         }
         CounterPtr<VulkanBuffer> smpBuf(new VulkanBuffer(device));
-        if (!smpBuf->InitDescriptorHeapBuffer(samplerHeapLayout.totalBytes, "Vulkan.BindlessSamplerHeap")) {
+        if (!smpBuf->InitDescriptorHeapBuffer(samplerHeapLayout.totalBytes, "Vulkan.BindlessSamplerHeap", metrics.samplerHeapAlign)) {
             return false;
         }
         heapMetrics        = metrics;
@@ -73,7 +79,7 @@ namespace sky::aurora {
         resourceHeapMapped = resourceHeapBuffer->Map();
         samplerHeapMapped  = samplerHeapBuffer->Map();
         if (!resourceHeapMapped || !samplerHeapMapped) {
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
         slots.Reset(maxResources, maxSamplers);
@@ -89,7 +95,8 @@ namespace sky::aurora {
 
     bool VulkanBindlessTable::InitDescriptorIndexing(uint32_t maxResources, uint32_t maxSamplers, bool supportUniformBuffers)
     {
-        Shutdown();
+        std::lock_guard lock(writeMutex);
+        ShutdownLocked();
         if (maxResources == 0u || maxSamplers == 0u) {
             return false;
         }
@@ -135,7 +142,7 @@ namespace sky::aurora {
         layoutCI.pBindings    = bindings.data();
 
         if (fn.vkCreateDescriptorSetLayout(native, &layoutCI, nullptr, &indexingLayout) != VK_SUCCESS) {
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -145,7 +152,7 @@ namespace sky::aurora {
         poolCI.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
         poolCI.pPoolSizes    = poolSizes.data();
         if (fn.vkCreateDescriptorPool(native, &poolCI, nullptr, &indexingPool) != VK_SUCCESS) {
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -154,7 +161,7 @@ namespace sky::aurora {
         allocCI.descriptorSetCount = 1u;
         allocCI.pSetLayouts        = &indexingLayout;
         if (fn.vkAllocateDescriptorSets(native, &allocCI, &indexingSet) != VK_SUCCESS) {
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -166,9 +173,6 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> VulkanBindlessTable::RegisterImage(Image *image, BindlessResourceKind kind)
     {
-        if (capability == BindlessCapability::NONE) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
-        }
         if (kind != BindlessResourceKind::SAMPLED_IMAGE && kind != BindlessResourceKind::STORAGE_IMAGE) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image requires SAMPLED_IMAGE or STORAGE_IMAGE kind"};
         }
@@ -182,17 +186,21 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image lacks required SAMPLED or STORAGE usage"};
         }
 
+        std::lock_guard lock(writeMutex);
+        if (capability == BindlessCapability::NONE) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
+        }
         auto allocated = slots.Allocate(kind, vkImage->GetId());
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
-        const auto     &fn = device.GetDeviceFn();
+        const auto &fn = device.GetDeviceFn();
         if (capability == BindlessCapability::INDEX_HEAP) {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
-            const VkImageViewCreateInfo viewCI = vkImage->BuildDefaultViewCreateInfo();
+            // Sampled depth-stencil descriptors require depth-only aspect per Vulkan spec.
+            const VkImageViewCreateInfo viewCI = vkImage->BuildDefaultViewCreateInfo(!storage);
             VkImageDescriptorInfoEXT    imgInfo{VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT};
             imgInfo.pView  = &viewCI;
             imgInfo.layout = storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -217,10 +225,14 @@ namespace sky::aurora {
 #endif
         }
 
-        const VkImageView view = vkImage->GetDefaultView();
-        if (view == VK_NULL_HANDLE) {
+        const VkImageViewCreateInfo viewCI = vkImage->BuildDefaultViewCreateInfo(!storage);
+        const VulkanImageViewKey    viewKey{viewCI.viewType, viewCI.subresourceRange.aspectMask, viewCI.subresourceRange.baseMipLevel,
+                                            viewCI.subresourceRange.levelCount, viewCI.subresourceRange.baseArrayLayer,
+                                            viewCI.subresourceRange.layerCount};
+        VkImageView                 view = VK_NULL_HANDLE;
+        if (vkImage->GetOrCreateView(viewKey, view) != VK_SUCCESS || view == VK_NULL_HANDLE) {
             (void)slots.Free(handle);
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image has no default VkImageView"};
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image failed to resolve VkImageView"};
         }
         VkDescriptorImageInfo imgInfo{};
         imgInfo.imageView   = view;
@@ -240,17 +252,14 @@ namespace sky::aurora {
     std::variant<FrameError, BindlessHandle>
     VulkanBindlessTable::RegisterBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
     {
-        if (capability == BindlessCapability::NONE) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
-        }
         if (kind != BindlessResourceKind::STORAGE_BUFFER && kind != BindlessResourceKind::UNIFORM_BUFFER) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer requires STORAGE_BUFFER or UNIFORM_BUFFER kind"};
         }
         if (!buffer || buffer->GetDevice() != &device) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer belongs to another device or is null"};
         }
-        auto       *vkBuf    = static_cast<VulkanBuffer *>(buffer);
-        const bool  uniform  = kind == BindlessResourceKind::UNIFORM_BUFFER;
+        auto       *vkBuf   = static_cast<VulkanBuffer *>(buffer);
+        const bool  uniform = kind == BindlessResourceKind::UNIFORM_BUFFER;
         if (!vkBuf->GetDescriptor().usage.TestBit(uniform ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE)) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer lacks required UNIFORM or STORAGE usage"};
         }
@@ -260,6 +269,17 @@ namespace sky::aurora {
         const uint64_t resolvedRange = range == 0u ? (vkBuf->GetSize() - offset) : range;
         if (resolvedRange == 0u || resolvedRange > vkBuf->GetSize() - offset) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer range exceeds buffer size"};
+        }
+        const uint64_t align = std::max<uint64_t>(1u, uniform ? device.GetLimits().minUniformBufferOffsetAlignment
+                                                              : device.GetLimits().minStorageBufferOffsetAlignment);
+        const uint64_t maxRange = uniform ? device.GetLimits().maxUniformBufferRange : device.GetLimits().maxStorageBufferRange;
+        if ((offset % align) != 0u || resolvedRange > maxRange) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer offset alignment or range exceeds device limits"};
+        }
+
+        std::lock_guard lock(writeMutex);
+        if (capability == BindlessCapability::NONE) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
         }
         if (capability == BindlessCapability::DESCRIPTOR_INDEXING && uniform && !indexingUniformBuffers) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan descriptor indexing device does not support uniform buffer update-after-bind"};
@@ -271,8 +291,7 @@ namespace sky::aurora {
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
-        const auto     &fn = device.GetDeviceFn();
+        const auto &fn = device.GetDeviceFn();
         if (capability == BindlessCapability::INDEX_HEAP) {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
             const VkDeviceAddress baseAddr = vkBuf->GetDeviceAddress();
@@ -315,22 +334,22 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> VulkanBindlessTable::RegisterSampler(Sampler *sampler)
     {
-        if (capability == BindlessCapability::NONE) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
-        }
         if (!sampler || sampler->GetDevice() != &device) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless sampler belongs to another device or is null"};
         }
         auto *vkSmp = static_cast<VulkanSampler *>(sampler);
 
+        std::lock_guard lock(writeMutex);
+        if (capability == BindlessCapability::NONE) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
+        }
         auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, vkSmp->GetId());
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
-        const auto     &fn = device.GetDeviceFn();
+        const auto &fn = device.GetDeviceFn();
         if (capability == BindlessCapability::INDEX_HEAP) {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
             VkHostAddressRangeEXT dst{};
@@ -368,6 +387,7 @@ namespace sky::aurora {
 
     FrameOperationResult VulkanBindlessTable::Unregister(BindlessHandle handle) noexcept
     {
+        std::lock_guard lock(writeMutex);
         if (capability == BindlessCapability::NONE) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
         }
@@ -397,7 +417,7 @@ namespace sky::aurora {
                         return false;
                     }
                     resBuf = new VulkanBuffer(device);
-                    if (!resBuf->InitDescriptorHeapBuffer(resLayout.totalBytes, "Vulkan.DescriptorHeap.Resources")) {
+                    if (!resBuf->InitDescriptorHeapBuffer(resLayout.totalBytes, "Vulkan.DescriptorHeap.Resources", metrics.resourceHeapAlign)) {
                         return false;
                     }
                 }
@@ -406,7 +426,7 @@ namespace sky::aurora {
                         return false;
                     }
                     smpBuf = new VulkanBuffer(device);
-                    if (!smpBuf->InitDescriptorHeapBuffer(smpLayout.totalBytes, "Vulkan.DescriptorHeap.Samplers")) {
+                    if (!smpBuf->InitDescriptorHeapBuffer(smpLayout.totalBytes, "Vulkan.DescriptorHeap.Samplers", metrics.samplerHeapAlign)) {
                         return false;
                     }
                 }

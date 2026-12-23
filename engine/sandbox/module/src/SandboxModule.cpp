@@ -144,6 +144,7 @@ namespace sky::editor {
             std::optional<uint32_t>                     prepareWorkers;
             std::optional<uint32_t>                     encodeWorkers;
             std::optional<aurora::TransientAliasingMode> aliasingMode;
+            std::optional<aurora::VulkanBindingMode>    vulkanBindingMode;
             std::optional<uint32_t>                     resourceDescriptors;
             std::optional<uint32_t>                     samplerDescriptors;
             std::optional<uint32_t>                     descriptorSets;
@@ -198,7 +199,8 @@ namespace sky::editor {
                     startup.screenshotFrame = frame;
                 }
             }
-            startup.play = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--play"; });
+            startup.play = std::any_of(args.args.begin(), args.args.end(),
+                                       [](const char *arg) { return arg != nullptr && std::string_view(arg) == "--play"; });
             startup.quitAfterScreenshot = result.count("quit-after-screenshot") != 0u;
             const auto readCount        = [&](const char *name, uint32_t minimum, uint32_t &output) {
                 if (result.count(name) == 0u)
@@ -261,6 +263,25 @@ namespace sky::editor {
                     else {
                         startup.valid = false;
                         startup.error = "Invalid --aurora-transient-aliasing option: expected 'object' or 'heap'";
+                    }
+                } else if (arg.substr(0, arg.find('=')) == "--aurora-vulkan-binding-mode") {
+                    if (startup.vulkanBindingMode.has_value() || arg != "--aurora-vulkan-binding-mode" || i + 1 >= args.args.size() ||
+                        !args.args[i + 1]) {
+                        startup.valid = false;
+                        startup.error =
+                            "Invalid --aurora-vulkan-binding-mode option: require one separate value (auto|descriptor-heap|descriptor-set) without duplicates";
+                        break;
+                    }
+                    const std::string_view mode(args.args[++i]);
+                    if (mode == "auto")
+                        startup.vulkanBindingMode = aurora::VulkanBindingMode::AUTO;
+                    else if (mode == "descriptor-heap")
+                        startup.vulkanBindingMode = aurora::VulkanBindingMode::DESCRIPTOR_HEAP;
+                    else if (mode == "descriptor-set")
+                        startup.vulkanBindingMode = aurora::VulkanBindingMode::DESCRIPTOR_SET;
+                    else {
+                        startup.valid = false;
+                        startup.error = "Invalid --aurora-vulkan-binding-mode option: expected 'auto', 'descriptor-heap', or 'descriptor-set'";
                     }
                 } else if (arg == "--aurora-resource-descriptors" || arg == "--aurora-sampler-descriptors" || arg == "--aurora-descriptor-sets") {
                     if (i + 1 >= args.args.size() || !args.args[i + 1]) {
@@ -420,10 +441,14 @@ namespace sky::editor {
         // The separate preview window is not created: the design makes the
         // preview a docked panel by default (floating/tear-out is reserved), and
         // docking is not implemented yet, so no standalone window is opened.
-        const bool renderPass =
-            std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--aurora-vulkan-render-pass"; });
+        const bool renderPass = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) {
+            return arg != nullptr && std::string_view(arg) == "--aurora-vulkan-render-pass";
+        });
         sky::aurora::VulkanConfig vulkanConfig;
         vulkanConfig.dynamicRendering = !renderPass;
+        if (startup.vulkanBindingMode) {
+            vulkanConfig.bindingMode = *startup.vulkanBindingMode;
+        }
         FileSystemPtr shaderBundle;
         if (!hubMode && !project.resourceModules.empty()) {
             std::string error;

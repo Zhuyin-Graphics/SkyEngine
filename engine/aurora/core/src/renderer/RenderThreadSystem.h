@@ -99,7 +99,7 @@ namespace sky::aurora {
     public:
         AsyncCompletionQueue(CoordinatorWakeup &wakeup, size_t maxEntries = 4096);
 
-        bool   Push(std::function<void()> callback);
+        bool   Push(std::function<void()> callback, bool allowOverflow = false);
         size_t Drain(size_t maxItems = SIZE_MAX);
         size_t PendingCount() const noexcept;
         void   Close() noexcept;

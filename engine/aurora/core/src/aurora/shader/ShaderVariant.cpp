@@ -139,11 +139,14 @@ namespace sky::aurora {
         for (const auto &entry : shader.entries) {
             if (auto existing = std::ranges::find(merged.entries, entry.key, &ShaderVariantSchema::Entry::key); existing != merged.entries.end()) {
                 if (entry.domain != ShaderVariantDomain::PIPELINE || entry.bitWidth != existing->bitWidth ||
-                    entry.defaultValue != existing->defaultValue || entry.type != existing->type) {
+                    entry.defaultValue != existing->defaultValue || entry.type != existing->type ||
+                    (!existing->symbol.Empty() && !entry.symbol.Empty() && existing->symbol != entry.symbol)) {
                     merged.totalBits = UINT32_MAX;
                     return merged;
                 }
-                existing->symbol = entry.symbol;
+                if (!entry.symbol.Empty()) {
+                    existing->symbol = entry.symbol;
+                }
             } else {
                 append(entry);
             }

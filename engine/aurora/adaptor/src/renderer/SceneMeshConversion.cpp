@@ -190,7 +190,11 @@ namespace sky::aurora {
             if (rig.state != SkeletalPoseState::Ready) {
                 return InvalidSceneAsset(rig.diagnostic.empty() ? "Skeletal mesh Skeleton failed to resolve" : rig.diagnostic);
             }
-            const auto mesh = std::static_pointer_cast<Asset<Mesh>>(assets.at(id));
+            const auto meshAsset = Load(id);
+            if (!meshAsset || !meshAsset->IsLoaded() || meshAsset->GetType() != AssetTraits<Mesh>::ASSET_TYPE) {
+                return InvalidSceneAsset("Skeletal mesh Mesh asset failed to resolve");
+            }
+            const auto mesh = std::static_pointer_cast<Asset<Mesh>>(meshAsset);
             SkinStatus skinStatus;
             const auto skin = FetchOrCreateSkinByAsset(std::static_pointer_cast<Asset<Skin>>(skinAsset), &skinStatus);
             if (!skin) {

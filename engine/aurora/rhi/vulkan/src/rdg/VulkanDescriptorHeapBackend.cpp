@@ -2,6 +2,7 @@
 
 #include "VulkanDescriptorHeapLayout.h"
 #include <VulkanBuffer.h>
+#include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanImage.h>
 #include <VulkanSampler.h>
@@ -246,10 +247,8 @@ namespace sky::aurora {
                         const auto  &range   = std::get<RasterImageView>(normalized);
                         const auto  *vkImage = resources.images[found->image.index];
                         const VulkanImageViewKey viewKey{range.type == ImageViewType::VIEW_2D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-                                                         VkImageAspectFlags(vkImage->GetDescriptor().format == PixelFormat::D32
-                                                                                ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                                                : VK_IMAGE_ASPECT_COLOR_BIT),
-                                                         range.baseMip, range.mipCount, range.baseLayer, range.layerCount};
+                                                         InferImageAspectFlags(vkImage->GetVkFormat(), true), range.baseMip, range.mipCount,
+                                                         range.baseLayer, range.layerCount};
                         // Descriptor heap writes image descriptors directly from VkImageViewCreateInfo without creating VkImageView objects.
                         viewCIs.push_back(vkImage->BuildViewCreateInfo(viewKey));
                         const bool          coSampledDepth = depthOverride != UINT32_MAX && resources.bindings.imageBacking[found->image.index] == depthOverride;

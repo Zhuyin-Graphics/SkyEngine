@@ -560,7 +560,7 @@ namespace sky::aurora {
         if (!InvertMatrix4(viewProjection, invVp)) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR requires an invertible view-projection matrix"};
         }
-        auto hiZ = occlusionSystem.EnsureHiZPyramid(context, blackboard, sceneDepth, extent, depthMode);
+        auto hiZ = occlusionSystem.EnsureHiZPyramid(context, blackboard, sceneDepth, extent, depthMode, HiZReductionMode::NEAREST);
         if (const auto *err = std::get_if<FrameError>(&hiZ))
             return *err;
         const auto &hiZRes = std::get<HiZPyramidResult>(hiZ);

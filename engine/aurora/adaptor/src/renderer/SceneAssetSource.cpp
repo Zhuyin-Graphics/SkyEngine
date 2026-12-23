@@ -77,12 +77,12 @@ namespace sky::aurora {
                 skinBindings.PruneExpired();
                 lastRigSource = rigSource;
                 lastRigSerial = rigSerial;
+                RecountPayloads();
             }
             const auto manual        = revision.load();
             const auto watched       = watchedSerial.load();
             const auto productSerial = AssetManager::Get()->GetProductChangeSerial();
-            const auto current       = manual + watched + productSerial + rigSerial;
-            if (current == loadedRevision) {
+            if (!rigChanged && manual == lastManualRevision && watched == lastWatchedSerial && productSerial == lastProductSerial) {
                 return;
             }
             std::unordered_set<Uuid> watchedChanged;
@@ -92,51 +92,57 @@ namespace sky::aurora {
             }
             std::vector<Uuid> changed;
             if (manual == lastManualRevision && AssetManager::Get()->ConsumeProductChanges(lastProductSerial, changed)) {
-                std::unordered_set<Uuid> dirty(changed.begin(), changed.end());
-                dirty.insert(watchedChanged.begin(), watchedChanged.end());
-                if (!dirty.empty()) {
-                    bool       anyImageOrMaterial = false;
-                    const Name texType(AssetTraits<Texture>::ASSET_TYPE.data());
-                    const Name matType(AssetTraits<Material>::ASSET_TYPE.data());
-                    const Name matInstType(AssetTraits<MaterialInstance>::ASSET_TYPE.data());
-                    for (const auto &id : dirty) {
-                        if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second) {
-                            const Name type = assetIt->second->GetType();
-                            if (type == texType || type == matType || type == matInstType) {
-                                anyImageOrMaterial = true;
-                                break;
+                std::unordered_set<Uuid> changedAssets(changed.begin(), changed.end());
+                changedAssets.insert(watchedChanged.begin(), watchedChanged.end());
+                if (!changedAssets.empty()) {
+                    // Propagate changed parent Material UUIDs to dependent MaterialInstance entries to fixed point.
+                    bool propagated = true;
+                    while (propagated) {
+                        propagated = false;
+                        for (const auto &[childId, parentId] : materialParents) {
+                            if (changedAssets.contains(parentId) && changedAssets.insert(childId).second) {
+                                propagated = true;
                             }
                         }
                     }
                     for (auto it = imageCache.begin(); it != imageCache.end();) {
-                        if (dirty.contains(std::get<0>(it->first))) {
-                            anyImageOrMaterial = true;
-                            it                 = imageCache.erase(it);
+                        if (changedAssets.contains(std::get<0>(it->first))) {
+                            it = imageCache.erase(it);
                         } else {
                             ++it;
                         }
                     }
+                    // Keep derived material invalidations separate from source asset erasures so unrelated cache entries stay coherent.
+                    std::unordered_set<Uuid> invalidatedMaterials(changedAssets.begin(), changedAssets.end());
                     for (auto it = materialCache.begin(); it != materialCache.end();) {
-                        if (anyImageOrMaterial || dirty.contains(std::get<0>(it->first))) {
-                            anyImageOrMaterial = true;
-                            it                 = materialCache.erase(it);
+                        const auto &matId  = std::get<0>(it->first);
+                        const bool  depHit = std::ranges::any_of(it->second.value->dependencies, [&](const auto &dep) {
+                            return dep && changedAssets.contains(dep->resource.product);
+                        });
+                        if (changedAssets.contains(matId) || depHit) {
+                            invalidatedMaterials.insert(matId);
+                            it = materialCache.erase(it);
                         } else {
                             ++it;
                         }
                     }
+                    // Collect affected geometry tuples separately so untouched materialCache/materialParents/watches stay intact.
+                    std::unordered_set<Uuid> affectedGeometry;
                     for (auto it = skeletalCache.begin(); it != skeletalCache.end();) {
                         const auto &meshId = std::get<0>(it->first);
                         const auto &matId  = std::get<1>(it->first);
                         const auto &skinId = std::get<2>(it->first);
                         const auto &rigId  = std::get<3>(it->first);
-                        if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(skinId) || dirty.contains(rigId) ||
-                            dirty.contains(matId)) {
-                            dirty.insert(meshId);
-                            dirty.insert(skinId);
-                            dirty.insert(rigId);
-                            if (matId) {
-                                dirty.insert(matId);
-                            }
+                        const bool  depHit =
+                            it->second.value && it->second.value->geometry &&
+                            std::ranges::any_of(it->second.value->geometry->payloads, [&](const auto &p) {
+                                return p && invalidatedMaterials.contains(p->resource.product);
+                            });
+                        if (changedAssets.contains(meshId) || changedAssets.contains(skinId) || changedAssets.contains(rigId) ||
+                            invalidatedMaterials.contains(matId) || depHit) {
+                            affectedGeometry.insert(meshId);
+                            affectedGeometry.insert(skinId);
+                            affectedGeometry.insert(rigId);
                             it = skeletalCache.erase(it);
                         } else {
                             ++it;
@@ -145,17 +151,46 @@ namespace sky::aurora {
                     for (auto it = cache.begin(); it != cache.end();) {
                         const auto &meshId = std::get<0>(it->first);
                         const auto &matId  = std::get<1>(it->first);
-                        if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(matId)) {
-                            dirty.insert(meshId);
+                        const bool  depHit =
+                            it->second.value && std::ranges::any_of(it->second.value->payloads, [&](const auto &p) {
+                                return p && invalidatedMaterials.contains(p->resource.product);
+                            });
+                        if (changedAssets.contains(meshId) || affectedGeometry.contains(meshId) || invalidatedMaterials.contains(matId) || depHit) {
+                            affectedGeometry.insert(meshId);
                             it = cache.erase(it);
                         } else {
                             ++it;
                         }
                     }
-                    for (auto it = meshPayloads.begin(); it != meshPayloads.end();) {
-                        it = dirty.contains(std::get<0>(it->first)) ? meshPayloads.erase(it) : std::next(it);
+                    // Second pass guarantees order-independent coherence when multiple entries share an affected mesh UUID.
+                    if (!affectedGeometry.empty()) {
+                        for (auto it = skeletalCache.begin(); it != skeletalCache.end();) {
+                            if (affectedGeometry.contains(std::get<0>(it->first)) || affectedGeometry.contains(std::get<2>(it->first)) ||
+                                affectedGeometry.contains(std::get<3>(it->first))) {
+                                it = skeletalCache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = cache.begin(); it != cache.end();) {
+                            if (affectedGeometry.contains(std::get<0>(it->first))) {
+                                it = cache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
                     }
-                    for (const auto &id : dirty) {
+                    for (auto it = meshPayloads.begin(); it != meshPayloads.end();) {
+                        const auto &meshId = std::get<0>(it->first);
+                        it = (changedAssets.contains(meshId) || affectedGeometry.contains(meshId)) ? meshPayloads.erase(it) : std::next(it);
+                    }
+                    for (const auto &id : changedAssets) {
+                        assets.erase(id);
+                        materialParents.erase(id);
+                        watches.erase(id);
+                        bounds.erase(id);
+                    }
+                    for (const auto &id : affectedGeometry) {
                         assets.erase(id);
                         watches.erase(id);
                         bounds.erase(id);
@@ -163,7 +198,8 @@ namespace sky::aurora {
                     skinBindings.PruneExpired();
                     RecountPayloads();
                 }
-                loadedRevision = manual + watched + lastProductSerial + lastRigSerial;
+                lastWatchedSerial = watched;
+                loadedRevision    = manual + watched + lastProductSerial + lastRigSerial;
                 return;
             }
             cache.clear();
@@ -175,11 +211,13 @@ namespace sky::aurora {
             skinBindings.PruneExpired();
             imageCache.clear();
             assets.clear();
+            materialParents.clear();
             watches.clear();
             bounds.clear();
             cachedBytes        = 0;
             pruneAssets        = false;
             lastManualRevision = manual;
+            lastWatchedSerial  = watched;
             lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
             lastRigSource      = Interface<ISkeletalRigSource>::Get()->GetApi();
             lastRigSerial      = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;
@@ -403,6 +441,7 @@ namespace sky::aurora {
                 if (retained.contains(entry.first) ||
                     (entry.second && !entry.second->IsLoaded() && entry.second->GetStatus() != AssetBase::Status::FAILED))
                     return false;
+                materialParents.erase(entry.first);
                 watches.erase(entry.first);
                 bounds.erase(entry.first);
                 return true;

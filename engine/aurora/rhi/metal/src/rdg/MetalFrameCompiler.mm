@@ -452,7 +452,8 @@ namespace sky::aurora {
                 }
                 GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), unionFormat};
                 auto                         pipeline = pipelines.Acquire(
-                    FramePipelineKey{source, unionFormat, epoch, scopeKey}, [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
+                    FramePipelineKey{source, unionFormat, epoch, scopeKey, 0, false, state.blendStates},
+                    [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                         CounterPtr<GraphicsPipeline> created(device.CreatePipelineState(pipelineDesc));
                         if (!created)
                             return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster pipeline creation failed");
@@ -652,9 +653,9 @@ namespace sky::aurora {
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth view creation failed");
                     step.depthReadOnly = da.isReadOnly;
                     step.depthLoad     = da.isReadOnly ? LoadOp::LOAD : da.load;
-                    const bool elideDepthStore = da.store == StoreOp::DONT_CARE || (da.isReadOnly && device->GetFeature().framebufferFetch);
-                    step.depthStore            = elideDepthStore ? StoreOp::DONT_CARE : (da.isReadOnly ? StoreOp::STORE : da.store);
-                    step.depthClear            = ClearValue(0.f, 0.f, 0.f, 0.f);
+                    // Metal has no STORE_OP_NONE; preserve da.store so downstream reads/exports never see DONT_CARE.
+                    step.depthStore    = da.store;
+                    step.depthClear    = ClearValue(0.f, 0.f, 0.f, 0.f);
                     step.depthClear.depthStencil.depth = da.depthClear;
                     unionFormat.depthStencil           = desc.format;
 
@@ -1116,7 +1117,27 @@ namespace sky::aurora {
                 }
                 id<MTLRenderCommandEncoder> nativeEnc     = (__bridge id<MTLRenderCommandEncoder>)encoder->GetNativeHandle();
                 if (const auto *bindless = device.GetBindlessTable()) {
-                    bindless->EncodeResidency((__bridge void *)nativeEnc, true);
+                    void    *excluded[MAX_COLOR_ATTACHMENTS * 4 + 4]{};
+                    uint32_t excludedCount = 0u;
+                    auto     addExcluded   = [&](Image *img) {
+                        if (!img)
+                            return;
+                        void *handle = static_cast<MetalImage *>(img)->GetNativeHandle();
+                        if (!handle)
+                            return;
+                        if (excludedCount < std::size(excluded))
+                            excluded[excludedCount++] = handle;
+                        id<MTLTexture> tex = (__bridge id<MTLTexture>)handle;
+                        if (id<MTLTexture> parent = [tex parentTexture]; parent != nil && excludedCount < std::size(excluded))
+                            excluded[excludedCount++] = (__bridge void *)parent;
+                    };
+                    for (uint32_t i = 0; i < raster.colorCount; ++i) {
+                        addExcluded(raster.colors[i].image);
+                        addExcluded(raster.resolves.colors[i]);
+                    }
+                    addExcluded(raster.depth);
+                    addExcluded(raster.resolves.depth);
+                    bindless->EncodeResidency((__bridge void *)nativeEnc, true, std::span<void *const>(excluded, excludedCount));
                 }
                 GraphicsPipeline           *boundPipeline = nullptr;
                 bool                        hasScissor    = false;

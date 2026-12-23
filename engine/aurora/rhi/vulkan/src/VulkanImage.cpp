@@ -73,9 +73,9 @@ namespace sky::aurora {
         return viewCI;
     }
 
-    VkImageViewCreateInfo VulkanImage::BuildDefaultViewCreateInfo() const noexcept
+    VkImageViewCreateInfo VulkanImage::BuildDefaultViewCreateInfo(bool depthOnly) const noexcept
     {
-        const VulkanImageViewKey key{InferDefaultViewType(descriptor), InferImageAspectFlags(vkFormat), 0u, descriptor.mipLevels, 0u,
+        const VulkanImageViewKey key{InferDefaultViewType(descriptor), InferImageAspectFlags(vkFormat, depthOnly), 0u, descriptor.mipLevels, 0u,
                                      descriptor.arrayLayers};
         return BuildViewCreateInfo(key);
     }

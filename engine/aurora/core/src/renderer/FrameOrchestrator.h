@@ -21,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace sky::aurora {
@@ -145,7 +146,6 @@ namespace sky::aurora {
         void                         RequestShutdown();
         void                         Join();
         BackendOrchestratorTelemetry GetTelemetry() const noexcept;
-        RenderResourceManager       *GetResourceManager() noexcept;
         RenderThreadSystem          *GetThreadSystem() noexcept;
 
     private:
@@ -160,24 +160,47 @@ namespace sky::aurora {
         struct NativeSurfaceTarget {
             ViewportId    id;
             Extent2D      extent{};
+            uint64_t      nativeWindow = 0;
+            PixelFormat   format       = PixelFormat::RGBA8_UNORM;
             SurfaceHandle surface;
             uint64_t      lastSubmittedSerial = 0;
         };
 
+        struct ReadbackTargetSnapshot {
+            ViewportId  viewport;
+            ImageHandle image;
+            Extent2D    extent{};
+            PixelFormat format = PixelFormat::RGBA8_UNORM;
+        };
+
+        struct PendingRetirement {
+            uint64_t                     sequence = 0;
+            std::optional<CpuRetirement> id;
+            ImageHandle                  image;
+            SurfaceHandle                surface;
+        };
+
+        struct PendingSurfaceResize {
+            uint64_t      sequence = 0;
+            ViewportId    id;
+            SurfaceHandle surface;
+            Extent2D      extent{};
+        };
+
         struct ActivePrepare {
-            uint64_t                         sequence = 0;
-            uint32_t                         parity   = 0;
+            uint64_t                              sequence = 0;
+            uint32_t                              parity   = 0;
             std::shared_ptr<const FrozenCpuFrame> frozen;
-            PreparedSceneProgram             program;
-            std::shared_ptr<PrepareJobGroup> group;
-            std::vector<ViewportId>          requestedReadbacks;
-            std::atomic<bool>                done{false};
+            PreparedSceneProgram                  program;
+            std::shared_ptr<PrepareJobGroup>      group;
+            std::vector<ReadbackTargetSnapshot>   readbackTargets;
+            std::shared_ptr<std::atomic<bool>>    done = std::make_shared<std::atomic<bool>>(false);
         };
 
         struct PreparedWork {
             uint64_t                             sequence = 0;
             std::shared_ptr<const PreparedFrame> prepared;
-            std::vector<ViewportId>              requestedReadbacks;
+            std::vector<ReadbackTargetSnapshot>  readbackTargets;
         };
 
         struct EncodingSlotWork {
@@ -208,6 +231,8 @@ namespace sky::aurora {
         void                         TryComposeAndDispatchEncode();
         void                         TryApplyAndDispatchPrepare();
         void                         ApplyViewportCommands(const FramePacket &packet, const PacketApplyResult &applied);
+        bool                         HasOlderInflightFrames(uint64_t sequence) const noexcept;
+        void                         ProcessPendingRetirements(uint64_t completedSerial);
         void                         PushEvent(RendererEvent event);
         void                         TransitionDeviceLost(uint64_t sequence, const RendererError &error);
         void                         ShutdownCoordinator();
@@ -235,9 +260,12 @@ namespace sky::aurora {
         std::mutex                              eventMutex;
         std::deque<RendererEvent>               eventQueue;
 
-        std::map<uint32_t, OffscreenTarget>     offscreenTargets;
-        std::map<uint32_t, NativeSurfaceTarget> nativeSurfaces;
-        std::unique_ptr<ActivePrepare>          activePrepare;
+        std::map<uint32_t, OffscreenTarget>           offscreenTargets;
+        std::map<uint32_t, NativeSurfaceTarget>       nativeSurfaces;
+        std::vector<PendingRetirement>                pendingRetirements;
+        std::vector<PendingSurfaceResize>             pendingSurfaceResizes;
+        std::unordered_map<uint64_t, CompletedReadback> bufferedReadbacks;
+        std::unique_ptr<ActivePrepare>                activePrepare;
         std::deque<PreparedWork>                readyPrepared;
         std::deque<std::shared_ptr<EncodingSlotWork>> encodingQueue;
         std::deque<InflightGpuFrame>            inflightGpu;

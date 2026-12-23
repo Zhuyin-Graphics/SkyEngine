@@ -19,12 +19,13 @@ namespace sky::aurora {
 
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders, const Requirements &req);
 
-        // Builds or reuses the view's Hi-Z pyramid for `sourceDepth`, publishing it on `blackboard.hiZ`.
+        // Builds or reuses the view's Hi-Z pyramid for `sourceDepth`, caching farthest (occlusion) and nearest (SSR) separately.
         std::variant<FrameError, HiZPyramidResult> EnsureHiZPyramid(FrameGraphBuildContext &context,
                                                                     SceneBlackboard        &blackboard,
                                                                     GraphImageHandle        sourceDepth,
                                                                     Extent2D                extent,
-                                                                    RenderDepthMode         depthMode);
+                                                                    RenderDepthMode         depthMode,
+                                                                    HiZReductionMode        mode = HiZReductionMode::FARTHEST);
 
         std::variant<FrameError, GpuCullPassResult> BuildGpuCullPass(FrameGraphBuildContext           &context,
                                                                      const SceneBlackboard            &blackboard,
@@ -44,9 +45,15 @@ namespace sky::aurora {
         void Reset();
 
     private:
+        struct CachedHiZ {
+            HiZPyramidResult result{};
+            GraphImageHandle depthSource{};
+            uint64_t         graphId = 0;
+        };
+
         SceneOcclusionCuller culler;
-        GraphImageHandle     cachedDepthSource{};
-        uint64_t             cachedGraphId = 0;
+        CachedHiZ            cachedFarthest{};
+        CachedHiZ            cachedNearest{};
     };
 
 } // namespace sky::aurora

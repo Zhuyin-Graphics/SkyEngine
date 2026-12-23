@@ -184,9 +184,9 @@ namespace sky::aurora {
                 rendering         = std::get<VulkanRenderingInheritance>(pass.inheritance).GetInfo();
                 inheritance.pNext = &rendering;
             }
-            const auto &heapBind = descriptors[lease.slot].heapBind;
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
-            VkCommandBufferInheritanceDescriptorHeapInfoEXT heapInheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT};
+            const auto                                      &heapBind = descriptors[lease.slot].heapBind;
+            VkCommandBufferInheritanceDescriptorHeapInfoEXT  heapInheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT};
             if (heapBind.enabled) {
                 heapInheritance.pSamplerHeapBindInfo  = heapBind.samplerHeap.heapRange.address ? &heapBind.samplerHeap : nullptr;
                 heapInheritance.pResourceHeapBindInfo = heapBind.resourceHeap.heapRange.address ? &heapBind.resourceHeap : nullptr;
@@ -200,10 +200,7 @@ namespace sky::aurora {
             const auto begun       = fn.vkBeginCommandBuffer(command, &begin);
             if (begun != VK_SUCCESS)
                 return fail(begun);
-            if (bindingBackend) {
-                // Rebind identical heap addresses on every secondary CB per Vulkan secondary CB state rules.
-                bindingBackend->BeginCommandBuffer(fn, command, heapBind);
-            }
+            // Heaps are inherited via VkCommandBufferInheritanceDescriptorHeapInfoEXT when enabled (mutually exclusive with rebinding inside secondary CB).
             batch.plan->encoder->EncodeFragment(fn, command, pass, task);
             const auto ended = fn.vkEndCommandBuffer(command);
             if (ended != VK_SUCCESS)
@@ -415,7 +412,7 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan resource descriptor heap exceeds maxResourceHeapSize"};
             }
             CounterPtr<VulkanBuffer> buf(new VulkanBuffer(*device));
-            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameResourceHeap")) {
+            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameResourceHeap", metrics.resourceHeapAlign)) {
                 return VulkanFrameError(buf->GetCreateResult(), FrameErrorCode::OUT_OF_MEMORY);
             }
             partition.resourceHeapBuffer                                 = std::move(buf);
@@ -432,7 +429,7 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan sampler descriptor heap exceeds maxSamplerHeapSize"};
             }
             CounterPtr<VulkanBuffer> buf(new VulkanBuffer(*device));
-            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameSamplerHeap")) {
+            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameSamplerHeap", metrics.samplerHeapAlign)) {
                 return VulkanFrameError(buf->GetCreateResult(), FrameErrorCode::OUT_OF_MEMORY);
             }
             partition.samplerHeapBuffer                                 = std::move(buf);
@@ -508,14 +505,15 @@ namespace sky::aurora {
         const auto begun = fn.vkBeginCommandBuffer(native, &begin);
         if (begun != VK_SUCCESS)
             return VulkanFrameError(begun, FrameErrorCode::ENCODE_FAILED);
+        const auto &heapBind = state->descriptors[plan.reservation.identity.lease.slot].heapBind;
         if (state->bindingBackend) {
-            state->bindingBackend->BeginCommandBuffer(fn, native, state->descriptors[plan.reservation.identity.lease.slot].heapBind);
+            state->bindingBackend->BeginCommandBuffer(fn, native, heapBind);
         }
         if (profile) {
             fn.vkCmdResetQueryPool(native, profile->pool, 0, profile->queryCount);
             fn.vkCmdWriteTimestamp(native, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->pool, 0);
         }
-        plan.encoder->Encode(fn, native, *rhi, session.fragments);
+        plan.encoder->Encode(fn, native, *rhi, session.fragments, &heapBind);
         if (profile)
             fn.vkCmdWriteTimestamp(native, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->pool, 1);
         const auto ended = fn.vkEndCommandBuffer(native);

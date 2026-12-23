@@ -247,8 +247,10 @@ namespace sky::aurora::d3d12_rdg {
         const auto rtvIncrement = device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         scope.targetCount       = colors.count;
         for (uint32_t i = 0; i < colors.count; ++i) {
-            const auto &att   = colors.attachments[i];
-            auto       *image = images[att.image.index];
+            const auto &att = colors.attachments[i];
+            if (att.slot >= colors.count)
+                return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 does not support sparse color attachment slots"};
+            auto *image = images[att.image.index];
             if (!image->GetDescriptor().usage.TestBit(ImageUsageFlagBit::RENDER_TARGET))
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             const auto view     = std::get<ResolvedRasterAttachmentView>(ResolveRasterAttachmentView(att.view, image->GetDescriptor()));
@@ -258,11 +260,11 @@ namespace sky::aurora::d3d12_rdg {
                 task.initializeImages.push_back(
                     Transition(image->GetNativeHandle(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, view.subresource));
             imageReady[physical][view.subresource] = true;
-            scope.targets[i]                       = nextTarget;
+            scope.targets[att.slot]                = nextTarget;
             nextTarget.ptr += rtvIncrement;
-            image->CreateRTV(scope.targets[i], {att.view.mip, 1, att.view.layer, 1, AspectFlagBit::COLOR_BIT});
-            scope.loads[i]  = att.load;
-            scope.clears[i] = att.clear;
+            image->CreateRTV(scope.targets[att.slot], {att.view.mip, 1, att.view.layer, 1, AspectFlagBit::COLOR_BIT});
+            scope.loads[att.slot]  = att.load;
+            scope.clears[att.slot] = att.clear;
         }
         scope.viewport = {0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.f, 1.f};
         if (pass.depth) {
@@ -322,13 +324,17 @@ namespace sky::aurora::d3d12_rdg {
             desc.format.sampleCount       = sampleCount;
             state.multiSample.sampleCount = sampleCount;
             desc.format.numColors         = colors.count;
-            for (uint32_t i = 0; i < colors.count; ++i)
-                desc.format.colors[i] = images[colors.attachments[i].image.index]->GetPixelFormat();
+            for (uint32_t i = 0; i < colors.count; ++i) {
+                const uint32_t slot   = colors.attachments[i].slot;
+                desc.format.colors[slot] = images[colors.attachments[i].image.index]->GetPixelFormat();
+                state.blendStates[slot]  = ResolveDrawBlendState(draw, i);
+            }
             desc.format.depthStencil = pass.depth ? PixelFormat::D32 : PixelFormat::UNDEFINED;
             auto &pipeline           = pipelines[&draw];
             if (!pipeline) {
                 auto cached = device.GetFramePipelineCache().Acquire(
-                    FramePipelineKey{draw, desc.format, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
+                    FramePipelineKey{draw, desc.format, lease.context.deviceEpoch, 0, 0, false, state.blendStates},
+                    [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                         CounterPtr<D3D12GraphicsPipeline> created(new D3D12GraphicsPipeline(device));
                         if (!created->Init(desc))
                             return CompileError(created->GetCreateResult());

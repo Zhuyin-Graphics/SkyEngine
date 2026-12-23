@@ -5,6 +5,8 @@
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <span>
+#include <tuple>
+#include <vector>
 
 namespace sky::aurora {
 
@@ -16,7 +18,8 @@ namespace sky::aurora {
                                                DrawBindingContext     &drawBindings,
                                                const ShaderVariant    &pipelineValues,
                                                bool                    enableDepthPrepass,
-                                               bool                    needSampledDepth);
+                                               bool                    needSampledDepth,
+                                               bool                    hasDepthPrepassContributors = false);
 
         FrameOperationResult BuildOpaque(FrameGraphBuildContext     &context,
                                          SceneBlackboard            &blackboard,
@@ -36,6 +39,10 @@ namespace sky::aurora {
                                                const PassResourceBindings         &lighting,
                                                const PassResourceBindings         &environment,
                                                const PassResourceBindings         &gi);
+
+    private:
+        using DrawKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+        std::vector<DrawKey> prepassedDrawKeys;
     };
 
 } // namespace sky::aurora

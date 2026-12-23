@@ -112,11 +112,15 @@ namespace sky::aurora {
         feature.multiDrawIndirect     = true;
         feature.firstInstanceIndirect = true;
 
-        // Directly-indexed ResourceDescriptorHeap needs Shader Model 6.6.
+        // Directly-indexed ResourceDescriptorHeap needs Shader Model 6.6 + Resource Binding Tier 3 (or Tier 2+ for unbounded SRV/CBV/UAV).
         D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {};
         shaderModel.HighestShaderModel              = D3D_SHADER_MODEL_6_6;
-        feature.descriptorHeap = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
-                                 shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts       = {};
+        const bool hasSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
+                             shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+        const bool hasTier = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts))) &&
+                             opts.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+        feature.descriptorHeap = hasSm66 && hasTier;
         if (feature.descriptorHeap && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
             (void)bindlessTable->Init(4096u, 256u);
         }

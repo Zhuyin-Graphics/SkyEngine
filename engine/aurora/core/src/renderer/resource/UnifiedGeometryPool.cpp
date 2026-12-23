@@ -82,7 +82,7 @@ namespace sky::aurora {
                 return *err;
             }
             const BufferHandle handle = std::get<BufferHandle>(created);
-            dedicatedBuffers.push_back(handle);
+            dedicatedBuffers.push_back(DedicatedBuffer{handle, bytes});
             usedBytes += bytes;
             if (outBufferCreates) {
                 *outBufferCreates = 1u;
@@ -164,29 +164,31 @@ namespace sky::aurora {
         return GeometryPoolAllocation{page.buffer, bestPageIdx, offset, aligned, bytes, isIndex};
     }
 
-    void UnifiedGeometryPool::ReleaseDedicatedBuffer(BufferHandle handle) noexcept
+    uint64_t UnifiedGeometryPool::ReleaseDedicatedBuffer(BufferHandle handle) noexcept
     {
-        const auto it = std::find(dedicatedBuffers.begin(), dedicatedBuffers.end(), handle);
-        if (it != dedicatedBuffers.end()) {
-            dedicatedBuffers.erase(it);
+        const auto it = std::find_if(dedicatedBuffers.begin(), dedicatedBuffers.end(),
+                                     [handle](const DedicatedBuffer &entry) { return entry.handle == handle; });
+        if (it == dedicatedBuffers.end()) {
+            return 0u;
         }
+        const uint64_t releasedBytes = it->size;
+        dedicatedBuffers.erase(it);
         if (handle.IsValid()) {
             (void)backend.DestroyBuffer(handle);
         }
+        return releasedBytes;
     }
 
-    void UnifiedGeometryPool::Free(const GeometryPoolAllocation &alloc) noexcept
+    void UnifiedGeometryPool::Free(const GeometryPoolAllocation &alloc)
     {
         if (!alloc.IsValid() || shutdownDone) {
             return;
         }
         if (!alloc.IsPooled()) {
-            if (usedBytes >= alloc.size) {
-                usedBytes -= alloc.size;
-            } else {
-                usedBytes = 0u;
+            const uint64_t freedBytes = ReleaseDedicatedBuffer(alloc.buffer);
+            if (freedBytes > 0u) {
+                usedBytes = usedBytes >= freedBytes ? (usedBytes - freedBytes) : 0u;
             }
-            ReleaseDedicatedBuffer(alloc.buffer);
             return;
         }
 
@@ -195,14 +197,23 @@ namespace sky::aurora {
             return;
         }
         auto &page = pages[alloc.pageIndex];
-        if (!page.buffer.IsValid() || page.buffer != alloc.buffer) {
+        if (!page.buffer.IsValid() || page.buffer != alloc.buffer || alloc.offset >= page.capacity || alloc.size > page.capacity - alloc.offset) {
             return;
         }
 
-        // Insert into sorted free-list and coalesce adjacent left/right neighbors.
+        // Reject duplicate or overlapping frees before coalescing neighbors.
         auto it = std::lower_bound(page.freeBlocks.begin(), page.freeBlocks.end(), alloc.offset,
                                    [](const FreeBlock &blk, uint64_t off) { return blk.offset < off; });
-        it      = page.freeBlocks.insert(it, FreeBlock{alloc.offset, alloc.size});
+        if (it != page.freeBlocks.end() && alloc.offset + alloc.size > it->offset) {
+            return;
+        }
+        if (it != page.freeBlocks.begin()) {
+            auto prev = it - 1;
+            if (prev->offset + prev->size > alloc.offset) {
+                return;
+            }
+        }
+        it = page.freeBlocks.insert(it, FreeBlock{alloc.offset, alloc.size});
 
         if (it + 1 != page.freeBlocks.end() && it->offset + it->size == (it + 1)->offset) {
             it->size += (it + 1)->size;
@@ -284,9 +295,9 @@ namespace sky::aurora {
                 page.buffer = {};
             }
         }
-        for (const auto &handle : dedicatedBuffers) {
-            if (handle.IsValid()) {
-                (void)backend.DestroyBuffer(handle);
+        for (const auto &entry : dedicatedBuffers) {
+            if (entry.handle.IsValid()) {
+                (void)backend.DestroyBuffer(entry.handle);
             }
         }
         vertexPages.clear();
@@ -328,6 +339,11 @@ namespace sky::aurora {
         for (const auto &page : indexPages) {
             if (page.buffer.IsValid()) {
                 total += page.capacity;
+            }
+        }
+        for (const auto &entry : dedicatedBuffers) {
+            if (entry.handle.IsValid()) {
+                total += entry.size;
             }
         }
         return total;

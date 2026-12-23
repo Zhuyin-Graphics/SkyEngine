@@ -278,9 +278,12 @@ namespace sky::aurora {
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image upload subresource or extent is invalid"};
                 const uint32_t mipW = std::max(1u, desc.extent.width >> span.mipLevel);
                 const uint32_t mipH = std::max(1u, desc.extent.height >> span.mipLevel);
-                if (span.imageOffset.x < 0 || span.imageOffset.y < 0 || uint32_t(span.imageOffset.x) >= mipW ||
-                    uint32_t(span.imageOffset.y) >= mipH || span.imageExtent.width > mipW - uint32_t(span.imageOffset.x) ||
-                    span.imageExtent.height > mipH - uint32_t(span.imageOffset.y))
+                const uint32_t mipD = std::max(1u, desc.extent.depth >> span.mipLevel);
+                if (span.imageOffset.x < 0 || span.imageOffset.y < 0 || span.imageOffset.z < 0 || uint32_t(span.imageOffset.x) >= mipW ||
+                    uint32_t(span.imageOffset.y) >= mipH || uint32_t(span.imageOffset.z) >= mipD ||
+                    span.imageExtent.width > mipW - uint32_t(span.imageOffset.x) ||
+                    span.imageExtent.height > mipH - uint32_t(span.imageOffset.y) ||
+                    span.imageExtent.depth > mipD - uint32_t(span.imageOffset.z))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image upload rectangle exceeds mip dimensions"};
                 const auto    &fmt = GetImageFormatInfo(desc.format);
                 const uint32_t bw  = std::max(1u, fmt.blockWidth);
@@ -354,9 +357,12 @@ namespace sky::aurora {
                         return FrameError{FrameErrorCode::STALE_LEASE, "Readback references invalid or stale buffer handle"};
                     if (!req.size || req.offset > slot->payload.desc.size || req.size > slot->payload.desc.size - req.offset)
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Buffer readback range exceeds buffer bounds"};
-                    const size_t copySize = static_cast<size_t>(std::min<uint64_t>(req.size, slot->payload.storage.size() - req.offset));
-                    done.payload.assign(slot->payload.storage.begin() + static_cast<ptrdiff_t>(req.offset),
-                                        slot->payload.storage.begin() + static_cast<ptrdiff_t>(req.offset + copySize));
+                    const size_t resultBytes = static_cast<size_t>(std::min<uint64_t>(req.size, 16ull * 1024ull * 1024ull));
+                    done.payload.assign(resultBytes, 0u);
+                    if (req.offset < slot->payload.storage.size()) {
+                        const size_t copySize = static_cast<size_t>(std::min<uint64_t>(resultBytes, slot->payload.storage.size() - req.offset));
+                        std::memcpy(done.payload.data(), slot->payload.storage.data() + req.offset, copySize);
+                    }
                 } else {
                     const auto *slot = images.Find(req.image, deviceEpoch);
                     if (!slot)

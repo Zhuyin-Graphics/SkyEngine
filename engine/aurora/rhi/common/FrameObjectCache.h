@@ -39,6 +39,12 @@ namespace sky::aurora {
         template <class Factory>
         std::variant<FrameError, Value> Acquire(Key key, Factory &&factory)
         {
+            // Skip cache lookup/insertion for invalid keys (e.g., overflowed pipeline attribute limits).
+            if constexpr (requires(const Key &k) { k.valid; }) {
+                if (!key.valid) {
+                    return factory();
+                }
+            }
             {
                 std::lock_guard lock(mutex);
                 if (const auto found = index.find(&key); found != index.end()) {
@@ -129,15 +135,24 @@ namespace sky::aurora {
     };
 
     struct FramePipelineKey {
-        FramePipelineKey(const RasterDraw &source, const AttachmentFormat &format, uint64_t epoch, uint64_t scope = 0, uint32_t subpass = 0)
+        FramePipelineKey(const RasterDraw           &source,
+                         const AttachmentFormat     &format,
+                         uint64_t                    epoch,
+                         uint64_t                    scope             = 0,
+                         uint32_t                    subpass           = 0,
+                         bool                        useDescriptorHeap = false,
+                         std::span<const BlendState> resolvedBlends    = {})
             : shader(source.shader)
         {
-            valid = GraphicsPipelineKey::TryBuild(source, format, epoch, scope, subpass, key);
+            valid = GraphicsPipelineKey::TryBuild(source, format, epoch, scope, subpass, key, useDescriptorHeap, resolvedBlends);
         }
 
         bool operator==(const FramePipelineKey &other) const noexcept
         {
-            return valid && other.valid && key == other.key;
+            if (valid != other.valid) {
+                return false;
+            }
+            return !valid || key == other.key;
         }
 
         // Retains the owning shader so pointer addresses cannot ABA-alias while cached.
@@ -155,17 +170,19 @@ namespace sky::aurora {
 
     struct FrameComputePipelineKey {
         ShaderPtr shader;
-        uint64_t  epoch = 0;
+        uint64_t  epoch             = 0;
+        bool      useDescriptorHeap = false;
 
         bool operator==(const FrameComputePipelineKey &other) const
         {
-            return shader.Get() == other.shader.Get() && epoch == other.epoch;
+            return shader.Get() == other.shader.Get() && epoch == other.epoch && useDescriptorHeap == other.useDescriptorHeap;
         }
     };
     struct FrameComputePipelineKeyHash {
         size_t operator()(const FrameComputePipelineKey &key) const noexcept
         {
-            return static_cast<size_t>(detail::MixHash64(key.epoch, reinterpret_cast<uintptr_t>(key.shader.Get())));
+            const uint64_t mixed = detail::MixHash64(key.epoch, reinterpret_cast<uintptr_t>(key.shader.Get()));
+            return static_cast<size_t>(detail::MixHash64(mixed, key.useDescriptorHeap ? 1ull : 0ull));
         }
     };
     using FrameComputePipelineCache = FrameObjectCache<FrameComputePipelineKey, CounterPtr<ComputePipeline>, FrameComputePipelineKeyHash>;

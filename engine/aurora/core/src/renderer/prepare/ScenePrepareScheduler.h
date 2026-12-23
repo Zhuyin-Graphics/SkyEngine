@@ -77,7 +77,8 @@ namespace sky::aurora {
                                       std::vector<SystemDesc>          systems,
                                       PrepareKernel                    kernel,
                                       std::vector<ElementWisePrepare>  partitions = {},
-                                      std::vector<PrepareOutputConfig> outputs    = {});
+                                      std::vector<PrepareOutputConfig> outputs    = {},
+                                      std::function<void()>            onFinished = {});
 
     private:
         struct State;

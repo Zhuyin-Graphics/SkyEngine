@@ -35,7 +35,8 @@ namespace sky::aurora {
                                                                          DrawBindingContext     &drawBindings,
                                                                          const ShaderVariant    &pipelineValues,
                                                                          PassResourceBindings   &lightingBindings,
-                                                                         PassResourceBindings   &environmentBindings)
+                                                                         PassResourceBindings   &environmentBindings,
+                                                                         bool                    hasExternalShadowCasters)
     {
         shared::SceneLightingParams params{};
         params.shadowViewProjection0    = RenderIdentityMatrix();
@@ -51,13 +52,14 @@ namespace sky::aurora {
 
         const ClusteredLightGridConfig clusterConfig = DeriveClusteredLightGridConfig(view.view);
         std::string                    clusterError;
-        if (!BuildLightClusters(view, clusterConfig, clusterBuffers, params, clusterError, &clusterScratch)) {
+        if (!BuildLightClusters(view, clusterConfig, clusterBuffers, params, clusterError, &clusterScratch, &blackboard.stableViewProjection,
+                                hasExternalShadowCasters)) {
             return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = std::move(clusterError)};
         }
 
         std::optional<ShadowCascadePlan> shadowPlan;
         if (clusterBuffers.shadowLightIndex != 0) {
-            const auto cascades = BuildDirectionalShadowCascades(view, clusterBuffers.shadowLight);
+            const auto cascades = BuildDirectionalShadowCascades(view, clusterBuffers.shadowLight, hasExternalShadowCasters);
             if (const auto *error = std::get_if<FrameError>(&cascades)) {
                 return *error;
             }

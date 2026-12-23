@@ -66,7 +66,7 @@ namespace sky::vegetation {
 
     VegetationSystem::VegetationSystem()
     {
-        renderAdaptor.reset(VegetationRenderFactory::Get()->CreateAdaptor());
+        renderAdaptor = VegetationRenderFactory::Get()->CreateAdaptor();
     }
 
     VegetationSystem::~VegetationSystem()
@@ -106,7 +106,7 @@ namespace sky::vegetation {
         if (renderAdaptor) {
             return;
         }
-        renderAdaptor.reset(VegetationRenderFactory::Get()->CreateAdaptor());
+        renderAdaptor = VegetationRenderFactory::Get()->CreateAdaptor();
         if (!renderAdaptor) {
             return;
         }

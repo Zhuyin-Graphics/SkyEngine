@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <core/logger/Logger.h>
+#include <core/platform/Platform.h>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -98,12 +99,16 @@ namespace sky::aurora {
     {
         if (outputs.empty())
             return FrameOperationComplete{};
+#if defined(SKY_PLATFORM_ANDROID) || defined(SKY_PLATFORM_OHOS) || defined(SKY_PLATFORM_IOS)
+        return FrameError{FrameErrorCode::UNSUPPORTED, "Dynamic GI is currently unsupported on mobile platforms"};
+#else
         const auto backend = context.GetRendererInfo().backend;
         if (backend != API::VULKAN && backend != API::DX12)
             return FrameError{FrameErrorCode::UNSUPPORTED, "Dynamic GI currently supports PC Vulkan and DX12"};
         if (const auto result = PreparePrograms(context, shaders, requirements); std::holds_alternative<FrameError>(result))
             return result;
         return PrepareGeometry(context, outputs);
+#endif
     }
 
     FrameOperationResult SceneGiRenderer::PreparePrograms(FrameFeaturePrepareContext &context,

@@ -68,7 +68,7 @@ namespace sky::aurora {
     DirectionalShadowConfig SanitizeDirectionalShadowConfig(const RenderLightDesc &light) noexcept;
 
     std::variant<FrameError, ShadowCascadePlan>
-    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light);
+    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light, bool hasExternalShadowCasters = false);
 
     // Light-space SAT test: true iff caster overlaps cascade XY ortho prism and is not strictly downstream of cascade receivers.
     bool CasterIntersectsShadowCascade(const ShadowCascadePlan &plan, uint32_t cascadeIndex, const AABB &worldBounds) noexcept;

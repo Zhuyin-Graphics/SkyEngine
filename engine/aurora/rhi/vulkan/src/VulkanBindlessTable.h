@@ -62,6 +62,8 @@ namespace sky::aurora {
         FrameOperationResult                     Unregister(BindlessHandle handle) noexcept;
 
     private:
+        void ShutdownLocked() noexcept;
+
         VulkanDevice               &device;
         BindlessCapability          capability = BindlessCapability::NONE;
         BindlessSlotTable           slots;

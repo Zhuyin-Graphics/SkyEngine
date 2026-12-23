@@ -146,7 +146,8 @@ namespace sky::vegetation {
                             const aurora::SceneStageViewContext &viewStage,
                             const aurora::FrameExtensionPayload &payload);
         aurora::FrameOperationResult BuildShadowStage(aurora::FrameGraphBuildContext      &context,
-                                                      const aurora::SceneStageViewContext &viewStage);
+                                                      const aurora::SceneStageViewContext &viewStage,
+                                                      const aurora::FrameExtensionPayload &payload);
         aurora::FrameOperationResult BuildOpaqueStage(aurora::FrameGraphBuildContext        &context,
                                                       const aurora::SceneStageViewContext   &viewStage,
                                                       const aurora::FrameExtensionPayload   &payload,
@@ -250,9 +251,9 @@ namespace sky::vegetation {
         explicit AuroraSceneVegetationRenderFactory(std::weak_ptr<VegetationRenderSource> inSource) : source(std::move(inSource)) {}
         ~AuroraSceneVegetationRenderFactory() override = default;
 
-        IVegetationRenderAdaptor *CreateAdaptor() override
+        std::shared_ptr<IVegetationRenderAdaptor> CreateAdaptor() override
         {
-            return new AuroraSceneVegetationAdaptor(source);
+            return std::make_shared<AuroraSceneVegetationAdaptor>(source);
         }
 
     private:

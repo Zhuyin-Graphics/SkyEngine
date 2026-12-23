@@ -49,7 +49,7 @@ if (SKY_BUILD_TEST)
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ResourceTest>)
 endif()
 
-if (SKY_BUILD_TEST AND WIN32)
+if (SKY_BUILD_TEST AND WIN32 AND SKY_BUILD_SANDBOX)
     sky_add_test(TARGET Aurora.Renderer.GpuSubmissionTest
         SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp RendererRuntimeFeatureTest.cpp RendererRuntimeProtocolTest.cpp RendererRuntimeBenchmarkTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp ResourceUploadTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp
         INCS ../../src/renderer

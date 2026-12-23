@@ -261,10 +261,49 @@ TEST(GraphicsPipelineKeyTest, ZeroHeapKeyDistinguishesAllImmutableStatesAndRejec
     EXPECT_FALSE(GraphicsPipelineKey::TryBuild(oversized, fmt, 1, 0, 0, kInvalid));
 
     // FramePipelineKey wraps GraphicsPipelineKey and stays usable with FramePipelineCache.
-    FramePipelineKey fp1(draw, fmt, 1, 7, 0);
-    FramePipelineKey fp2(draw, fmt, 1, 7, 0);
+    FramePipelineKey fp1(draw, fmt, 1, 7, 0, false);
+    FramePipelineKey fp2(draw, fmt, 1, 7, 0, false);
+    FramePipelineKey fpHeap(draw, fmt, 1, 7, 0, true);
     EXPECT_EQ(fp1, fp2);
     EXPECT_EQ(FramePipelineKeyHash{}(fp1), FramePipelineKeyHash{}(fp2));
+    EXPECT_FALSE(fp1 == fpHeap);
+
+    // Invalid FramePipelineKey must be reflexive and bypass FrameObjectCache without corrupting LRU.
+    FramePipelineKey fpInvalid1(oversized, fmt, 1, 0, 0, false);
+    FramePipelineKey fpInvalid2(oversized, fmt, 1, 0, 0, false);
+    EXPECT_FALSE(fpInvalid1.valid);
+    EXPECT_EQ(fpInvalid1, fpInvalid2);
+
+    FrameObjectCache<FramePipelineKey, int, FramePipelineKeyHash> cache(2u);
+    int                                                            builds = 0;
+    auto makeVal = [&builds]() -> std::variant<FrameError, int> { return ++builds; };
+    auto r1      = cache.Acquire(fpInvalid1, makeVal);
+    auto r2      = cache.Acquire(fpInvalid2, makeVal);
+    auto r3      = cache.Acquire(fp1, makeVal);
+    auto r4      = cache.Acquire(fpHeap, makeVal);
+    EXPECT_TRUE(std::holds_alternative<int>(r1));
+    EXPECT_TRUE(std::holds_alternative<int>(r2));
+    EXPECT_TRUE(std::holds_alternative<int>(r3));
+    EXPECT_TRUE(std::holds_alternative<int>(r4));
+    EXPECT_EQ(builds, 4);
+    EXPECT_EQ(cache.GetStats().entries, 2u);
+
+    // Slot-remapped resolvedBlends must distinguish otherwise identical FramePipelineKeys.
+    AttachmentFormat mrtFmt = fmt;
+    mrtFmt.numColors        = 2;
+    mrtFmt.colors[0]        = PixelFormat::RGBA8_UNORM;
+    mrtFmt.colors[1]        = PixelFormat::RGBA8_UNORM;
+    BlendState alphaBlend{};
+    alphaBlend.blendEn = true;
+    BlendState additiveBlend{};
+    additiveBlend.blendEn  = true;
+    additiveBlend.dstColor = BlendFactor::ONE;
+    const std::array<BlendState, 2> orderAB{alphaBlend, additiveBlend};
+    const std::array<BlendState, 2> orderBA{additiveBlend, alphaBlend};
+    FramePipelineKey                fpAB(draw, mrtFmt, 1, 7, 0, false, orderAB);
+    FramePipelineKey                fpBA(draw, mrtFmt, 1, 7, 0, false, orderBA);
+    EXPECT_TRUE(fpAB.valid && fpBA.valid);
+    EXPECT_FALSE(fpAB == fpBA);
 }
 
 TEST(FrameGraphArenaTest, AlignedAllocationsStringsAndO1Reset)

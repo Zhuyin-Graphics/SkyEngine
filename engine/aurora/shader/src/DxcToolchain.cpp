@@ -8,6 +8,7 @@
 #include <slang.h>
 
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -73,7 +74,7 @@ namespace sky::aurora {
             uint64_t              fingerprint = 0;
         };
 
-        PinnedDxcLibraries *gDxcLibraries = nullptr;
+        std::atomic<PinnedDxcLibraries *> gDxcLibraries{nullptr};
     } // namespace
 #endif
 
@@ -83,8 +84,8 @@ namespace sky::aurora {
 #if defined(SKY_PLATFORM_WINDOWS)
         if (!globalSession)
             return false;
-        if (gDxcLibraries) {
-            outFingerprint = gDxcLibraries->fingerprint;
+        if (const auto *existing = gDxcLibraries.load(std::memory_order_acquire)) {
+            outFingerprint = existing->fingerprint;
             return true;
         }
         HMODULE owner = nullptr;
@@ -114,8 +115,9 @@ namespace sky::aurora {
         libraries->directory   = absoluteDirectory;
         libraries->fingerprint = HashMixU64(HashMixU64(HashString("DXC+DXIL"), libraries->compiler.hash), libraries->validator.hash);
         // The global Slang session retains these modules; read handles pin the exact hashed files for the same lifetime.
-        gDxcLibraries  = libraries.release();
-        outFingerprint = gDxcLibraries->fingerprint;
+        PinnedDxcLibraries *pinned = libraries.release();
+        gDxcLibraries.store(pinned, std::memory_order_release);
+        outFingerprint = pinned->fingerprint;
         return true;
 #else
         (void)globalSession;
@@ -126,10 +128,11 @@ namespace sky::aurora {
     bool ConfigureWorkerDxcPath(slang::IGlobalSession *workerGlobalSession)
     {
 #if defined(SKY_PLATFORM_WINDOWS)
-        if (!workerGlobalSession || !gDxcLibraries || gDxcLibraries->directory.empty()) {
+        const auto *libs = gDxcLibraries.load(std::memory_order_acquire);
+        if (!workerGlobalSession || !libs || libs->directory.empty()) {
             return false;
         }
-        workerGlobalSession->setDownstreamCompilerPath(SLANG_PASS_THROUGH_DXC, gDxcLibraries->directory.c_str());
+        workerGlobalSession->setDownstreamCompilerPath(SLANG_PASS_THROUGH_DXC, libs->directory.c_str());
         return true;
 #else
         (void)workerGlobalSession;

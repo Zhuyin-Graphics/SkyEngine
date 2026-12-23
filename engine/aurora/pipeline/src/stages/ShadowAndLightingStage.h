@@ -37,7 +37,8 @@ namespace sky::aurora {
                                                      DrawBindingContext     &drawBindings,
                                                      const ShaderVariant    &pipelineValues,
                                                      PassResourceBindings   &lightingBindings,
-                                                     PassResourceBindings   &environmentBindings);
+                                                     PassResourceBindings   &environmentBindings,
+                                                     bool                    hasExternalShadowCasters = false);
 
         void Reset();
 

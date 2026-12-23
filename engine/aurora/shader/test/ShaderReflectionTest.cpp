@@ -155,8 +155,14 @@ float4 mainFS() : SV_Target
     return gPush.color + float4(float(gPush.flags.x), 0.0, 0.0, 0.0);
 }
 )";
-    ShaderCompilerSlang compiler;
-    for (const ShaderTarget target : {ShaderTarget::SPIRV, ShaderTarget::DXIL, ShaderTarget::MSL}) {
+    ShaderCompilerSlang       compiler;
+    std::vector<ShaderTarget> targets{ShaderTarget::SPIRV, ShaderTarget::MSL};
+#if defined(SKY_PLATFORM_WINDOWS)
+    if (!compiler.GetProducerIdentity(ShaderTarget::DXIL).version.empty()) {
+        targets.push_back(ShaderTarget::DXIL);
+    }
+#endif
+    for (const ShaderTarget target : targets) {
         SCOPED_TRACE(static_cast<uint32_t>(target));
         ShaderCompileDesc desc{};
         desc.source = kPushShader;

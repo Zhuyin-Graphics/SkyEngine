@@ -52,7 +52,8 @@ namespace sky::aurora::detail {
                 return {};
             if (parent->GetUuid() != instance.material)
                 return InvalidSceneAsset("Scene material parent loader returned a different asset identity");
-            instanceMaterial = std::static_pointer_cast<Asset<Material>>(parent)->Data();
+            materialParents[id] = instance.material;
+            instanceMaterial    = std::static_pointer_cast<Asset<Material>>(parent)->Data();
             std::set<std::string> overrides;
             for (const auto &value : instance.valueOverrides) {
                 const auto property = std::ranges::find(instanceMaterial.properties, value.name, &MaterialPropertyData::name);

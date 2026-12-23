@@ -77,6 +77,11 @@ namespace sky::aurora {
                     std::find_if(result.nodes.begin(), result.nodes.end(), [](const auto &node) { return node.state == PrepareNodeState::FAILED; });
                 diagnostic = first != result.nodes.end() ? first->diagnostic : "Prepare dependency did not succeed";
             }
+            auto finishedCallback = std::move(onFinished);
+            // Invoke callback before Publish() so PrepareJobGroup::Wait() guarantees callback completion.
+            if (finishedCallback) {
+                finishedCallback();
+            }
             completion->Publish({terminal, std::move(diagnostic)});
         }
         TaskDispatcher                    dispatcher;
@@ -84,6 +89,7 @@ namespace sky::aurora {
         std::vector<SystemWork>           systems;
         std::shared_ptr<PrepareProducts>  products;
         PrepareKernel                     kernel;
+        std::function<void()>             onFinished;
         PrepareResult                     result;
         bool                              serialFallback = false;
     };
@@ -158,7 +164,8 @@ namespace sky::aurora {
                                                       std::vector<SystemDesc>          systems,
                                                       PrepareKernel                    kernel,
                                                       std::vector<ElementWisePrepare>  partitions,
-                                                      std::vector<PrepareOutputConfig> outputs)
+                                                      std::vector<PrepareOutputConfig> outputs,
+                                                      std::function<void()>            onFinished)
     {
         if (state->active && state->active->Poll() == CompletionState::PENDING) {
             return {{}, RendererError{RendererErrorCode::NOT_READY, "Prepare scheduler already has an active group"}};
@@ -263,7 +270,8 @@ namespace sky::aurora {
             }
         }
         contexts.clear();
-        data->kernel = std::move(kernel);
+        data->kernel     = std::move(kernel);
+        data->onFinished = std::move(onFinished);
         const auto budget =
             std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool->GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
         auto  group = std::shared_ptr<PrepareJobGroup>(new PrepareJobGroup(std::move(data)));
@@ -313,6 +321,7 @@ namespace sky::aurora {
         }
         auto dispatch = batch.dispatcher.Submit(*state->pool, [pin = group->state](DispatchState result) { pin->Finish(result); });
         if (!dispatch.Accepted()) {
+            batch.onFinished   = {};
             batch.result.error = "Prepare dispatcher rejected the batch";
             batch.Finish(DispatchState::FAILED);
             return {{}, RendererError{RendererErrorCode::INTERNAL_ERROR, batch.result.error}};

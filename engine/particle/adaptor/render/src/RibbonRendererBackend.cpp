@@ -286,10 +286,11 @@ namespace sky::particle {
         if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, mediumLighting.atmosphereIncident);
+        if (const auto r =
+                bindings.Image(shared::ParticleRibbonPassBindings::gRibbonMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, mediumLighting.cloudScattering);
+        if (const auto r = bindings.Image(shared::ParticleRibbonPassBindings::gRibbonCloudScattering, mediumLighting.cloudScattering, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleRibbonPassBindings::gRibbonSegments, segmentsRange);

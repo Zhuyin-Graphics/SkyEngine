@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace sky::aurora {
@@ -97,18 +98,21 @@ namespace sky::aurora {
         uint8_t                                           depthFlags          = 0;
         uint8_t                                           vertexBindingCount  = 0;
         uint8_t                                           vertexAttributeCount = 0;
+        uint8_t                                           bindingModelFlags   = 0;
         std::array<uint8_t, MAX_COLORS>                   colorFormats{};
         std::array<PackedBlendState, MAX_COLORS>          blendStates{};
         std::array<PackedVertexBinding, MAX_BINDINGS>     vertexBindings{};
         std::array<PackedVertexAttribute, MAX_ATTRIBUTES> vertexAttributes{};
         uint64_t                                          hash                = 0;
 
-        static bool TryBuild(const RasterDraw       &source,
-                             const AttachmentFormat &format,
-                             uint64_t                epoch,
-                             uint64_t                scope,
-                             uint32_t                subpass,
-                             GraphicsPipelineKey    &out) noexcept
+        static bool TryBuild(const RasterDraw             &source,
+                             const AttachmentFormat       &format,
+                             uint64_t                      epoch,
+                             uint64_t                      scope,
+                             uint32_t                      subpass,
+                             GraphicsPipelineKey          &out,
+                             bool                          useDescriptorHeap = false,
+                             std::span<const BlendState>   resolvedBlends    = {}) noexcept
         {
             if (format.numColors > MAX_COLORS || source.vertices.size() > MAX_BINDINGS || source.attributes.size() > MAX_ATTRIBUTES)
                 return false;
@@ -127,6 +131,7 @@ namespace sky::aurora {
                                                             (static_cast<uint8_t>(source.depth.compare) << 2u));
             out.vertexBindingCount   = static_cast<uint8_t>(source.vertices.size());
             out.vertexAttributeCount = static_cast<uint8_t>(source.attributes.size());
+            out.bindingModelFlags    = useDescriptorHeap ? 1u : 0u;
 
             uint64_t h = detail::kPipelineKeyFnvOffset;
             h          = detail::Fnv1aU64(h, out.epoch);
@@ -136,12 +141,15 @@ namespace sky::aurora {
             h          = detail::Fnv1aU64(h, (uint64_t(out.cullMode) << 32u) | (uint64_t(out.numColors) << 24u) |
                                                 (uint64_t(out.depthStencil) << 16u) | (uint64_t(out.sampleCount) << 8u) |
                                                 uint64_t(out.depthFlags));
+            h          = detail::Fnv1aByte(h, out.bindingModelFlags);
 
             for (uint32_t i = 0; i < out.numColors; ++i) {
                 out.colorFormats[i] = static_cast<uint8_t>(format.colors[i]);
-                out.blendStates[i]  = PackedBlendState::Pack(ResolveDrawBlendState(source, i));
-                h                   = detail::Fnv1aByte(h, out.colorFormats[i]);
-                h                   = detail::Fnv1aU64(h, out.blendStates[i].bits);
+                const BlendState &blend =
+                    i < resolvedBlends.size() ? resolvedBlends[i] : ResolveDrawBlendState(source, i);
+                out.blendStates[i] = PackedBlendState::Pack(blend);
+                h                  = detail::Fnv1aByte(h, out.colorFormats[i]);
+                h                  = detail::Fnv1aU64(h, out.blendStates[i].bits);
             }
 
             h = detail::Fnv1aByte(h, out.vertexBindingCount);
@@ -179,7 +187,8 @@ namespace sky::aurora {
             if (hash != other.hash || epoch != other.epoch || scope != other.scope || shaderId != other.shaderId ||
                 subpass != other.subpass || viewMask != other.viewMask || cullMode != other.cullMode || numColors != other.numColors ||
                 depthStencil != other.depthStencil || sampleCount != other.sampleCount || depthFlags != other.depthFlags ||
-                vertexBindingCount != other.vertexBindingCount || vertexAttributeCount != other.vertexAttributeCount)
+                vertexBindingCount != other.vertexBindingCount || vertexAttributeCount != other.vertexAttributeCount ||
+                bindingModelFlags != other.bindingModelFlags)
                 return false;
             for (uint32_t i = 0; i < numColors; ++i)
                 if (colorFormats[i] != other.colorFormats[i] || blendStates[i] != other.blendStates[i])

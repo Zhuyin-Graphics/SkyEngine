@@ -377,3 +377,170 @@ TEST(FrameOrchestratorTest, CpuRenderCoordinatorIdleSleepsWithoutBusyPolling)
     coordinator.Join();
     EXPECT_EQ(coordinator.GetState(), CpuCoordinatorState::STOPPED);
 }
+
+TEST(FrameOrchestratorTest, InvalidFirstPacketDoesNotStallSubsequentQueuedPacket)
+{
+    MockRenderBackend       backend;
+    BackendOrchestratorInit init;
+    init.inflightFrames     = 2;
+    init.maxInflightEncodes = 2;
+    init.maxPendingPackets  = 4;
+    init.frameWorkers       = 2;
+    init.backgroundWorkers  = 1;
+
+    auto created = BackendFrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+
+    // Packet 1 fails CpuSceneStore::Apply (invalid SceneId{0,0}) followed immediately by valid Packet 2; coordinator must drain Packet 2!
+    const SceneId    scene{0, 1};
+    const ViewportId vp{0, 1};
+    auto             badPacket  = MakeScenePacket(1, {CreateScene{SceneId{0, 0}, {}}});
+    auto             goodPacket = MakeScenePacket(2, {CreateScene{scene, {}},
+                                                      CreateViewport{vp, {ViewportKind::OFFSCREEN, {4, 4}, PixelFormat::RGBA8_UNORM, 0}}});
+    ASSERT_EQ(orch.TrySubmit(badPacket).status, PacketSubmitStatus::ACCEPTED);
+    ASSERT_EQ(orch.TrySubmit(goodPacket).status, PacketSubmitStatus::ACCEPTED);
+
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().submittedFrames == 1u; }));
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().completedFrames == 1u; }));
+
+    orch.RequestShutdown();
+    orch.Join();
+    EXPECT_EQ(orch.GetState(), OrchestratorState::STOPPED);
+}
+
+TEST(FrameOrchestratorTest, OverlappingResizeAndDestroyDeferUntilOlderFramesComplete)
+{
+    MockRenderBackend       backend;
+    std::mutex              gateMutex;
+    std::condition_variable gateCv;
+    bool                    encode1Entered = false;
+    bool                    releaseEncode1 = false;
+
+    BackendOrchestratorInit init;
+    init.inflightFrames     = 2;
+    init.maxInflightEncodes = 2;
+    init.maxPendingPackets  = 4;
+    init.frameWorkers       = 2;
+    init.backgroundWorkers  = 1;
+    init.onEncodeTask       = [&](uint64_t seq, uint32_t) {
+        if (seq == 1u) {
+            std::unique_lock lock(gateMutex);
+            encode1Entered = true;
+            gateCv.notify_all();
+            gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return releaseEncode1; });
+        }
+    };
+
+    auto created = BackendFrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+
+    const SceneId    scene{0, 1};
+    const ViewportId vp{0, 1};
+    const ViewId     view{0, 1};
+    ViewDesc         vd;
+    vd.scene  = scene;
+    vd.output = vp;
+
+    // Frame 1 creates 4x4 offscreen viewport + readback, paused inside Encode(1).
+    auto p1 = MakeScenePacket(
+        1,
+        {CreateScene{scene, {}}, CreateViewport{vp, {ViewportKind::OFFSCREEN, {4, 4}, PixelFormat::RGBA8_UNORM, 0}}, CreateView{view, vd}},
+        {vp});
+    ASSERT_EQ(orch.TrySubmit(p1).status, PacketSubmitStatus::ACCEPTED);
+    {
+        std::unique_lock lock(gateMutex);
+        ASSERT_TRUE(gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return encode1Entered; }));
+    }
+
+    // While Frame 1 is still encoding, Frame 2 resizes viewport to 8x8 and requests readback.
+    auto p2 = MakeScenePacket(2, {ResizeViewport{vp, {8, 8}, 1}}, {vp});
+    ASSERT_EQ(orch.TrySubmit(p2).status, PacketSubmitStatus::ACCEPTED);
+    // Give Coordinator a moment to apply Frame 2 while Frame 1 is still in encodingQueue.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    // Old 4x4 image must NOT have been retired yet because Frame 1 has not completed!
+    EXPECT_EQ(orch.GetTelemetry().retiredCount, 0u);
+
+    {
+        std::lock_guard lock(gateMutex);
+        releaseEncode1 = true;
+    }
+    gateCv.notify_all();
+
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().submittedFrames == 2u; }));
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().completedFrames == 2u; }));
+
+    bool got4x4 = false;
+    bool got8x8 = false;
+    for (const auto &ev : DrainEvents(orch)) {
+        if (const auto *rb = std::get_if<ViewportReadback>(&ev)) {
+            if (rb->sequence == 1u && rb->extent.width == 4u && rb->extent.height == 4u) {
+                got4x4 = true;
+            }
+            if (rb->sequence == 2u && rb->extent.width == 8u && rb->extent.height == 8u) {
+                got8x8 = true;
+            }
+        }
+    }
+    EXPECT_TRUE(got4x4);
+    EXPECT_TRUE(got8x8);
+    EXPECT_GE(orch.GetTelemetry().retiredCount, 1u);
+
+    orch.RequestShutdown();
+    orch.Join();
+    EXPECT_EQ(backend.GetLiveResourceCounts().images, 0u);
+}
+
+TEST(FrameOrchestratorTest, SamePacketCreateDestroyAndZeroExtentResizeCleanlyManageTargets)
+{
+    MockRenderBackend       backend;
+    BackendOrchestratorInit init;
+    init.inflightFrames     = 2;
+    init.maxInflightEncodes = 2;
+    init.maxPendingPackets  = 4;
+    init.frameWorkers       = 2;
+    init.backgroundWorkers  = 1;
+
+    auto created = BackendFrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+
+    const uint32_t   baselineImages = backend.GetLiveResourceCounts().images;
+    const SceneId    scene{0, 1};
+    const ViewportId vpTransient{0, 1};
+    const ViewportId vpZero{1, 1};
+    // Packet 1 creates and destroys vpTransient in the same packet (must not leak GPU image) and creates vpZero at {0,0}.
+    auto p1 = MakeScenePacket(1, {
+                                     CreateScene{scene, {}},
+                                     CreateViewport{vpTransient, {ViewportKind::OFFSCREEN, {8, 8}, PixelFormat::RGBA8_UNORM, 0}},
+                                     DestroyViewport{vpTransient},
+                                     CreateViewport{vpZero, {ViewportKind::OFFSCREEN, {0, 0}, PixelFormat::RGBA8_UNORM, 0}},
+                                 });
+    ASSERT_EQ(orch.TrySubmit(p1).status, PacketSubmitStatus::ACCEPTED);
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().submittedFrames == 1u; }));
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().completedFrames == 1u; }));
+    // Only baseline fallback images should remain after vpTransient is retired and vpZero has {0,0} extent.
+    EXPECT_EQ(backend.GetLiveResourceCounts().images, baselineImages);
+
+    // Packet 2 resizes vpZero to {4,4} and requests readback; must allocate target and produce readback!
+    auto p2 = MakeScenePacket(2, {ResizeViewport{vpZero, {4, 4}, 1}}, {vpZero});
+    ASSERT_EQ(orch.TrySubmit(p2).status, PacketSubmitStatus::ACCEPTED);
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().submittedFrames == 2u; }));
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetTelemetry().completedFrames == 2u; }));
+    bool gotReadback = false;
+    for (const auto &ev : DrainEvents(orch)) {
+        if (const auto *rb = std::get_if<ViewportReadback>(&ev); rb && rb->viewport == vpZero && rb->extent.width == 4u) {
+            gotReadback = true;
+        }
+    }
+    EXPECT_TRUE(gotReadback);
+
+    orch.RequestShutdown();
+    orch.Join();
+    EXPECT_EQ(backend.GetLiveResourceCounts().images, 0u);
+}

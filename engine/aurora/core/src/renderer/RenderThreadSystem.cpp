@@ -59,14 +59,14 @@ namespace sky::aurora {
     {
     }
 
-    bool AsyncCompletionQueue::Push(std::function<void()> callback)
+    bool AsyncCompletionQueue::Push(std::function<void()> callback, bool allowOverflow)
     {
         if (!callback) {
             return false;
         }
         {
             std::lock_guard lock(mutex);
-            if (closed || queue.size() >= maxEntries) {
+            if (closed || (!allowOverflow && queue.size() >= maxEntries)) {
                 return false;
             }
             queue.push_back(std::move(callback));
@@ -258,7 +258,7 @@ namespace sky::aurora {
             auto &bgCtx = static_cast<BackgroundWorkerContext &>(ctx);
             payload->work(bgCtx);
             if (payload->onComplete && !payload->owner->shuttingDown.load(std::memory_order_acquire)) {
-                payload->owner->asyncCompletions.Push(std::move(payload->onComplete));
+                (void)payload->owner->asyncCompletions.Push(std::move(payload->onComplete), true);
             }
             payload->inFlight->fetch_sub(1u, std::memory_order_acq_rel);
             delete payload;

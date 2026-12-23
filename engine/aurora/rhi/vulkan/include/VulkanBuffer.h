@@ -19,7 +19,7 @@ namespace sky::aurora {
 
         bool     Init(const Descriptor &desc);
         bool     InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc);
-        bool     InitDescriptorHeapBuffer(uint64_t size, const char *debugName = nullptr);
+        bool     InitDescriptorHeapBuffer(uint64_t size, const char *debugName = nullptr, uint64_t minAlignment = 0);
         VkResult GetCreateResult() const noexcept
         {
             return createResult;

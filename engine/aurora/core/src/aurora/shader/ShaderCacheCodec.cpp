@@ -241,9 +241,19 @@ namespace sky::aurora {
         }
         bool ReadKey(Reader &r, ShaderCacheKey &v)
         {
-            return r.U64(v.sourceHash) && r.U64(v.variantHash) && r.U64(v.layoutFp) && r.U64(v.schemaFp) && r.U64(v.toolchainFp) &&
-                   r.U64(v.entryHash) && r.U32(v.target) && r.U32(v.stage) && r.Str(v.sourcePath) && r.Str(v.sourceEntry) &&
-                   ReadList(r, v.variants, ReadVariant) && ReadEnvironment(r, v.environment) && ReadProducer(r, v.producer);
+            ShaderTarget       target = ShaderTarget::SPIRV;
+            ShaderStageFlagBit stage  = ShaderStageFlagBit::VS;
+            if (!r.U64(v.sourceHash) || !r.U64(v.variantHash) || !r.U64(v.layoutFp) || !r.U64(v.schemaFp) || !r.U64(v.toolchainFp) ||
+                !r.U64(v.entryHash) || !r.Enum(target) || !ReadStage(r, stage) || !r.Str(v.sourcePath) || !r.Str(v.sourceEntry) ||
+                !ReadList(r, v.variants, ReadVariant) || !ReadEnvironment(r, v.environment) || !ReadProducer(r, v.producer)) {
+                return false;
+            }
+            if (target != v.environment.target) {
+                return false;
+            }
+            v.target = static_cast<uint32_t>(target);
+            v.stage  = static_cast<uint32_t>(stage);
+            return true;
         }
         void WriteSchema(Writer &w, const ShaderVariantSchema &v)
         {

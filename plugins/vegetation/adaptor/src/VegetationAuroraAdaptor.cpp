@@ -187,13 +187,13 @@ namespace sky::vegetation {
         defaultBindings[speciesIndex] = binding;
     }
 
-    IVegetationRenderAdaptor *AuroraVegetationRenderFactory::CreateAdaptor()
+    std::shared_ptr<IVegetationRenderAdaptor> AuroraVegetationRenderFactory::CreateAdaptor()
     {
-        auto *adaptor = new AuroraVegetationRenderAdaptor();
+        auto adaptor = std::make_shared<AuroraVegetationRenderAdaptor>();
         for (const auto &[speciesIndex, binding] : defaultBindings) {
             adaptor->RegisterSpeciesBinding(speciesIndex, binding);
         }
-        lastCreated = adaptor;
+        lastCreated = adaptor.get();
         return adaptor;
     }
 

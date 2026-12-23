@@ -46,7 +46,8 @@ namespace {
                 return false;
             }
         }
-        const auto    temp = path.string() + ".tmp";
+        std::filesystem::path temp = path;
+        temp += ".tmp";
         std::ofstream ofs(temp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             return false;

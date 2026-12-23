@@ -43,7 +43,7 @@ namespace sky::aurora {
         std::variant<FrameError, GeometryPoolAllocation> AllocateVertices(uint64_t bytes, uint32_t *outBufferCreates = nullptr);
         std::variant<FrameError, GeometryPoolAllocation> AllocateIndices(uint64_t bytes, uint32_t *outBufferCreates = nullptr);
 
-        void     Free(const GeometryPoolAllocation &alloc) noexcept;
+        void     Free(const GeometryPoolAllocation &alloc);
         void     ScheduleFree(const GeometryPoolAllocation &alloc, SerialRetirementQueue &retirementQueue, uint64_t retireAfterSerial);
         uint32_t TrimEmptyPages() noexcept;
         void     Shutdown() noexcept;
@@ -75,15 +75,20 @@ namespace sky::aurora {
             std::vector<FreeBlock> freeBlocks;
         };
 
+        struct DedicatedBuffer {
+            BufferHandle handle;
+            uint64_t     size = 0;
+        };
+
         std::variant<FrameError, GeometryPoolAllocation> AllocateFrom(bool isIndex, uint64_t bytes, uint32_t *outBufferCreates);
         std::variant<FrameError, BufferHandle>           CreatePageBuffer(bool isIndex, uint64_t size, const char *debugName);
-        void                                             ReleaseDedicatedBuffer(BufferHandle handle) noexcept;
+        uint64_t                                         ReleaseDedicatedBuffer(BufferHandle handle) noexcept;
 
         IRenderBackend                    &backend;
         UnifiedGeometryPoolConfig          config;
         std::vector<Page>                  vertexPages;
         std::vector<Page>                  indexPages;
-        std::vector<BufferHandle>          dedicatedBuffers;
+        std::vector<DedicatedBuffer>       dedicatedBuffers;
         uint64_t                           usedBytes    = 0;
         bool                               shutdownDone = false;
         std::shared_ptr<std::atomic<bool>> aliveToken   = std::make_shared<std::atomic<bool>>(true);

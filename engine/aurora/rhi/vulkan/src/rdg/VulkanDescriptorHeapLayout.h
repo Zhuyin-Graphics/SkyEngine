@@ -125,7 +125,7 @@ namespace sky::aurora {
         out.descriptorStride = stride;
         out.capacity         = descriptorCapacity;
         out.usableBytes      = usable;
-        out.reservedOffset   = usable;
+        out.reservedOffset   = minReserved > 0u ? usable : 0u;
         out.reservedSize     = minReserved;
         out.totalBytes       = total;
         return true;

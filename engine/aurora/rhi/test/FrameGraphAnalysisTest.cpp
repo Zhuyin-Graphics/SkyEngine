@@ -262,6 +262,41 @@ TEST(FrameFormatFeatures, Float32FilteringRequiresAnActiveOverlappingStageSample
     const auto otherAnalysis                = AnalyzeFrameGraph(FrozenFrameGraph(1, otherFormat));
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(otherAnalysis));
     EXPECT_FALSE(ValidateFrameFormatFeatures(otherFormat, std::get<FrameGraphAnalysis>(otherAnalysis), noFilter));
+
+    // Mixed stage with a 32-bit float image and a filterable RGBA8_UNORM image alongside a LINEAR sampler
+    // must reject by default, and pass only when the 32f image is explicitly marked unfilteredLoad (.Load()-only).
+    auto mixed                        = SamplingFormatGraph(false, ShaderStageFlagBit::FS, Sampler::Descriptor{}, ShaderStageFlagBit::FS);
+    mixed.images[1].descriptor.format = PixelFormat::R32_SFLOAT;
+    auto filterableImg                = mixed.images[1];
+    filterableImg.descriptor.format   = PixelFormat::RGBA8_UNORM;
+    mixed.images.push_back(filterableImg);
+    FrameRasterPass initFilterable;
+    initFilterable.color = {1, 2};
+    mixed.passes.insert(mixed.passes.begin() + 1, initFilterable);
+    auto            &mixedPass = std::get<FrameRasterPass>(mixed.passes[2]);
+    ShaderReflection mixedRefl = mixedPass.draws[0].shader->GetReflection();
+    mixedRefl.resources[0].texture.components = 1u;
+    ShaderResource splatTex{"gSplatAtlas", ShaderResourceType::SAMPLED_IMAGE, 0, 2, 1};
+    splatTex.texture          = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4u};
+    splatTex.access           = ShaderResourceAccess::READ_ONLY;
+    splatTex.stages           = ShaderStageFlagBit::FS;
+    mixedRefl.resources.push_back(splatTex);
+    mixedRefl.declarations    = mixedRefl.resources;
+    mixedPass.draws[0].shader = ShaderPtr(new AnalysisShader(std::move(mixedRefl)));
+    auto mixedGroup           = mixedPass.draws[0].groups[0].group->GetData();
+    mixedGroup.layoutOwner    = mixedPass.draws[0].shader;
+    mixedGroup.images.push_back({2, {1, 2}, {}, FrameImageBindingKind::SAMPLED, false});
+    mixedPass.draws[0].groups[0].group = std::make_shared<FrameBindingGroup>(mixedGroup);
+    const auto mixedRejectedAnalysis   = AnalyzeFrameGraph(FrozenFrameGraph(1, mixed));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(mixedRejectedAnalysis));
+    const auto mixedRejected = ValidateFrameFormatFeatures(mixed, std::get<FrameGraphAnalysis>(mixedRejectedAnalysis), noFilter);
+    ASSERT_TRUE(mixedRejected);
+    EXPECT_EQ(mixedRejected->code, FrameErrorCode::UNSUPPORTED);
+    mixedGroup.images[0].unfilteredLoad = true;
+    mixedPass.draws[0].groups[0].group  = std::make_shared<FrameBindingGroup>(std::move(mixedGroup));
+    const auto mixedAnalysis            = AnalyzeFrameGraph(FrozenFrameGraph(1, mixed));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(mixedAnalysis));
+    EXPECT_FALSE(ValidateFrameFormatFeatures(mixed, std::get<FrameGraphAnalysis>(mixedAnalysis), noFilter));
 }
 
 TEST(FrameResourceUses, Float32ImagesPreserveSixteenByteCopyRangesAndRejectMsaa)

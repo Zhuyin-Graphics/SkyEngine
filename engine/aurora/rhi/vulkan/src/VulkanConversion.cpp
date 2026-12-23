@@ -254,6 +254,7 @@ namespace sky::aurora {
         case ShaderResourceType::UNIFORM_BUFFER_DYNAMIC: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         case ShaderResourceType::STORAGE_BUFFER_DYNAMIC: return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         case ShaderResourceType::INPUT_ATTACHMENT: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        case ShaderResourceType::END: break;
         }
         return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     }

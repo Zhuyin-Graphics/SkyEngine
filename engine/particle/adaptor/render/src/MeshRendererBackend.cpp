@@ -180,10 +180,11 @@ namespace sky::particle {
         if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, mediumLighting.atmosphereIncident);
+        if (const auto r =
+                bindings.Image(shared::ParticleMeshPassBindings::gMeshMultipleScattering, mediumLighting.atmosphereIncident, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
-        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudScattering, mediumLighting.cloudScattering);
+        if (const auto r = bindings.Image(shared::ParticleMeshPassBindings::gMeshCloudScattering, mediumLighting.cloudScattering, {}, true);
             std::holds_alternative<aurora::FrameError>(r))
             return r;
         if (const auto r = bindings.Storage(shared::ParticleMeshPassBindings::gParticleStates, binding.stateBuffer);

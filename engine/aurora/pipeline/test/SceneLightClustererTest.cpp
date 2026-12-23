@@ -3,10 +3,12 @@
 //
 
 #include "SceneLightClusterer.h"
+#include "SceneShadow.h"
 
 #include <aurora/pipeline/SceneGi.h>
 #include <cmath>
 #include <core/math/MathUtil.h>
+#include <cstring>
 #include <gtest/gtest.h>
 
 namespace sky::aurora {
@@ -91,5 +93,64 @@ namespace sky::aurora {
         // Moving by > 1 voxel advances origin cleanly by spacing.
         const Vector3 originC = ComputeClipmapGiOrigin({104.5f, 12.1f, -250.3f}, settings);
         EXPECT_FLOAT_EQ(originC.x, originA.x + settings.spacing);
+    }
+
+    TEST(SceneLightClustererTest, RotatedClipViewProjectionMatchesShaderClusterIndexAndExternalShadowCasters)
+    {
+        auto view = MakeClusterTestView();
+        PreparedPointLight sun;
+        sun.light.kind       = RenderLightKind::DIRECTIONAL;
+        sun.light.direction  = {0.2f, -0.9f, -0.3f};
+        sun.light.color      = {1.f, 1.f, 1.f};
+        sun.light.intensity  = 3.f;
+        sun.light.castShadow = true;
+        view.lights.push_back(sun);
+
+        // Place a small point light in the upper-right quadrant (x > 0, y > 0, z = -20).
+        PreparedPointLight lamp;
+        lamp.light.kind      = RenderLightKind::POINT;
+        lamp.light.color     = {1.f, 0.5f, 0.2f};
+        lamp.light.intensity = 4.f;
+        lamp.light.range     = 1.f;
+        lamp.position        = {5.f, 4.f, -20.f};
+        view.lights.push_back(lamp);
+
+        // Apply sceneToLogical Y-flip + 90-degree mobile swapchain rotation (logicalToClip).
+        Matrix4 sceneToLogical = Matrix4::Identity();
+        sceneToLogical.v[5]    = -1.f;
+        Matrix4 rot90          = Matrix4::Identity();
+        rot90.v[0]             = 0.f;
+        rot90.v[1]             = 1.f;
+        rot90.v[4]             = -1.f;
+        rot90.v[5]             = 0.f;
+        const Matrix4 clipVp   = rot90 * sceneToLogical * view.view.projection * view.view.view;
+
+        ClusteredLightBuffers       buffers;
+        shared::SceneLightingParams params{};
+        ClusteredLightGridConfig    config{};
+        std::string                 error;
+        ASSERT_TRUE(BuildLightClusters(view, config, buffers, params, error, nullptr, &clipVp, true)) << error;
+        // External shadow caster flag selects directional shadow light even when view.shadowCasters is empty.
+        EXPECT_EQ(buffers.shadowLightIndex, 1u);
+
+        // Contributor-only CSM cascade fitting must produce valid non-identity directional projections and splits.
+        const auto csm = BuildDirectionalShadowCascades(view, buffers.shadowLight, true);
+        ASSERT_TRUE(std::holds_alternative<ShadowCascadePlan>(csm));
+        const auto &plan = std::get<ShadowCascadePlan>(csm);
+        EXPECT_GT(plan.splits.x, 0.f);
+        EXPECT_GT(plan.splits.y, plan.splits.x);
+        const Matrix4 identity = RenderIdentityMatrix();
+        EXPECT_NE(std::memcmp(plan.cascades[0].projection.v, identity.v, sizeof(identity.v)), 0);
+
+        // Compute the exact cluster cell that LitPbr.slang / LitShading.slang reads for lamp.position.
+        const Vector4 clipPos = clipVp * Vector4{lamp.position.x, lamp.position.y, lamp.position.z, 1.f};
+        const float   u       = std::clamp((clipPos.x / clipPos.w) * 0.5f + 0.5f, 0.f, 1.f);
+        const float   v       = std::clamp((clipPos.y / clipPos.w) * 0.5f + 0.5f, 0.f, 1.f);
+        const uint32_t cx     = std::min<uint32_t>(static_cast<uint32_t>(u * config.gridX), config.gridX - 1u);
+        const uint32_t cy     = std::min<uint32_t>(static_cast<uint32_t>(v * config.gridY), config.gridY - 1u);
+        const float    zf     = std::floor(std::log(20.f) * params.clusterProjection.z + params.clusterProjection.w);
+        const uint32_t cz     = static_cast<uint32_t>(std::clamp(zf, 0.f, static_cast<float>(config.gridZ - 1u)));
+        const uint32_t idx    = (cz * config.gridY + cy) * config.gridX + cx;
+        EXPECT_GE(static_cast<uint32_t>(buffers.clusters[idx].y), 1u);
     }
 } // namespace sky::aurora

@@ -123,10 +123,11 @@ namespace sky::aurora {
         return true;
     }
 
-    bool VulkanBuffer::InitDescriptorHeapBuffer(uint64_t size, const char *debugName)
+    bool VulkanBuffer::InitDescriptorHeapBuffer(uint64_t size, const char *debugName, uint64_t minAlignment)
     {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
         if (size == 0 || !device.IsDescriptorHeapEnabled() || !device.GetDeviceFn().vkGetBufferDeviceAddress) {
+            createResult = VK_ERROR_INITIALIZATION_FAILED;
             return false;
         }
         descriptor        = {};
@@ -142,7 +143,11 @@ namespace sky::aurora {
         allocCI.usage         = VMA_MEMORY_USAGE_CPU_TO_GPU;
         allocCI.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-        const VkResult res = createResult = vmaCreateBuffer(device.GetAllocator(), &bufferCI, &allocCI, &buffer, &allocation, nullptr);
+        const VkResult res = createResult =
+            minAlignment > 1u
+                ? vmaCreateBufferWithAlignment(device.GetAllocator(), &bufferCI, &allocCI, static_cast<VkDeviceSize>(minAlignment), &buffer,
+                                               &allocation, nullptr)
+                : vmaCreateBuffer(device.GetAllocator(), &bufferCI, &allocCI, &buffer, &allocation, nullptr);
         if (res != VK_SUCCESS) {
             LOG_E(TAG, "vmaCreateBuffer for descriptor heap failed: %d", res);
             return false;
@@ -152,6 +157,7 @@ namespace sky::aurora {
         deviceAddress   = device.GetDeviceFn().vkGetBufferDeviceAddress(device.GetNativeHandle(), &addrInfo);
         if (deviceAddress == 0) {
             LOG_E(TAG, "vkGetBufferDeviceAddress returned 0 for descriptor heap buffer");
+            createResult = VK_ERROR_INITIALIZATION_FAILED;
             return false;
         }
     #if SKY_ENABLE_RESOURCE_NAME
@@ -168,10 +174,16 @@ namespace sky::aurora {
     #else
         (void)debugName;
     #endif
-        return Map() != nullptr;
+        if (Map() == nullptr) {
+            createResult = mapResult != VK_SUCCESS ? mapResult : VK_ERROR_MEMORY_MAP_FAILED;
+            return false;
+        }
+        return true;
 #else
         (void)size;
         (void)debugName;
+        (void)minAlignment;
+        createResult = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
 #endif
     }

@@ -181,11 +181,11 @@ namespace sky::aurora {
         if (!result.renderPass2 && !queryRendering)
             return "AuroraVulkan requires render-pass2 or dynamic rendering";
 
-        const bool wantDescriptorHeap = config.bindingMode != VulkanBindingMode::DESCRIPTOR_SET;
-        bool       queryHeap          = false;
+        bool queryHeap = false;
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
-        const bool hasHeapExt = has(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
-        const bool hasBda     = core12 || has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+        const bool wantDescriptorHeap = config.bindingMode != VulkanBindingMode::DESCRIPTOR_SET;
+        const bool hasHeapExt         = has(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
+        const bool hasBda             = core12 || has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     #ifdef VK_KHR_MAINTENANCE_5_EXTENSION_NAME
         const bool hasMaint5 = core14 || has(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     #else

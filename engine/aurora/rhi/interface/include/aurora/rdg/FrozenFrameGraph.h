@@ -224,6 +224,7 @@ namespace sky::aurora {
         uint32_t         set = 0, binding = 0;
         GraphImageHandle image;
         RasterImageView  view;
+        bool             unfilteredLoad = false;
     };
     struct RasterSamplerBinding {
         uint32_t   set = 0, binding = 0;
@@ -246,7 +247,8 @@ namespace sky::aurora {
         uint32_t              binding = 0;
         GraphImageHandle      image;
         RasterImageView       view;
-        FrameImageBindingKind kind = FrameImageBindingKind::REFLECTED;
+        FrameImageBindingKind kind           = FrameImageBindingKind::REFLECTED;
+        bool                  unfilteredLoad = false;
     };
     struct FrameGroupSamplerBinding {
         uint32_t   binding = 0;
@@ -414,8 +416,9 @@ namespace sky::aurora {
         uint32_t              set = 0, binding = 0;
         GraphImageHandle      image;
         RasterImageView       view;
-        FrameAccessMode       access = FrameAccessMode::READ;
-        FrameImageBindingKind kind   = FrameImageBindingKind::REFLECTED;
+        FrameAccessMode       access         = FrameAccessMode::READ;
+        FrameImageBindingKind kind           = FrameImageBindingKind::REFLECTED;
+        bool                  unfilteredLoad = false;
     };
     struct ComputeIndirectDispatch {
         RasterBufferRange arguments;

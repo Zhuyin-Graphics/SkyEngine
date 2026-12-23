@@ -346,7 +346,10 @@ namespace sky::aurora {
                             continue;
                         bool hasSkyGeometry = false;
                         for (const auto &view : context.GetInputs().prepared->views) {
-                            if (view.draws.empty() || std::ranges::find(payload.outputs, view.view.output) == payload.outputs.end())
+                            if (std::ranges::find(payload.outputs, view.view.output) == payload.outputs.end())
+                                continue;
+                            const bool hasViewExtensions = HasSceneExtensionsInInputs(context.GetInputs(), view.view.output, false);
+                            if (view.draws.empty() && !hasViewExtensions)
                                 continue;
                             SceneViewSettings      settings;
                             SceneEnvironmentInputs images;
@@ -398,7 +401,8 @@ namespace sky::aurora {
                 bb.extent               = target->output.extent;
                 bb.color                = target->color;
                 bb.reverseDepth         = view.view.depthMode == RenderDepthMode::REVERSE;
-                bb.tbdrSkipDepthPrepass = context.GetDeviceCapability().supportsTileLocalRead;
+                // Skip desktop depth prepass only on TBDR hardware with memoryless transient attachments.
+                bb.tbdrSkipDepthPrepass = context.GetDeviceCapability().supportsMemoryless;
                 bb.sceneToLogical       = RenderIdentityMatrix();
                 bb.sceneToLogical.v[5]  = -1.f;
                 bb.stableProjection     = view.view.projection;
@@ -535,10 +539,14 @@ namespace sky::aurora {
                     return DrawBindingContext::ShaderDeclaresSlot(*draw.draw.shader, shared::SceneLightingPassBindings::gSceneLighting.set,
                                                                   shared::SceneLightingPassBindings::gSceneLighting.binding);
                 };
-                const bool hasLitDraws = std::ranges::any_of(bb.opaqueDraws, isLitDraw) || std::ranges::any_of(bb.transparentDraws, isLitDraw);
+                const bool hasShadowContributors       = HasStageContributor(context, view.view.output, RenderStage::SHADOW);
+                const bool hasOpaqueContributors       = HasStageContributor(context, view.view.output, RenderStage::OPAQUE);
+                const bool hasDepthPrepassContributors = HasStageContributor(context, view.view.output, RenderStage::DEPTH_PREPASS);
+                const bool hasLitDraws = std::ranges::any_of(bb.opaqueDraws, isLitDraw) || std::ranges::any_of(bb.transparentDraws, isLitDraw) ||
+                                         hasShadowContributors || hasOpaqueContributors;
                 if (hasLitDraws) {
                     if (const auto r = shadowLightingStage.BuildLightingAndShadows(context, view, bb, drawBindings, pipelineValues, lighting,
-                                                                                   environment);
+                                                                                   environment, hasShadowContributors);
                         std::holds_alternative<FrameError>(r))
                         return r;
                 }
@@ -554,7 +562,7 @@ namespace sky::aurora {
 
                 // Stage 3: DEPTH_PREPASS (optional desktop; skipped automatically on mobile TBDR)
                 if (const auto r = opaqueStage.BuildDepthPrepass(context, bb, drawBindings, pipelineValues, config.enableDepthPrepass,
-                                                                 needSampledDepth);
+                                                                 needSampledDepth, hasDepthPrepassContributors);
                     std::holds_alternative<FrameError>(r))
                     return r;
                 if (!bb.tbdrSkipDepthPrepass && config.enableDepthPrepass) {
@@ -619,7 +627,10 @@ namespace sky::aurora {
                     if (const auto r = MeasureSceneExtensions(context, activeView, bb); std::holds_alternative<FrameError>(r))
                         return r;
                     const bool runPostTsaaTransparent = !bb.transparentDraws.empty() && bb.viewSettings.tsaa.debug == SceneTsaaDebug::COMPOSITE;
-                    if (const auto r = tsaaStage.Resolve(context, *temporalSession, bb, runPostTsaaTransparent);
+                    const bool detachDisplayOutput =
+                        runPostTsaaTransparent || HasStageContributor(context, view.view.output, RenderStage::TEMPORAL_RESOLVE) ||
+                        HasStageContributor(context, view.view.output, RenderStage::TRANSPARENT, ContributorFilter::NON_REACTIVE_ONLY);
+                    if (const auto r = tsaaStage.Resolve(context, *temporalSession, bb, detachDisplayOutput);
                         std::holds_alternative<FrameError>(r))
                         return r;
                     if (const auto r = DispatchStageContributors(RenderStage::TEMPORAL_RESOLVE, context, activeView, bb, true);
@@ -751,14 +762,43 @@ namespace sky::aurora {
                 }
             }
 
-            bool HasSceneExtensions(const FrameGraphBuildContext &context, ViewportId output, bool requireDepth, bool requireSampling = false) const
+            bool HasSceneExtensionsInInputs(const FrameBuildInputs &inputs, ViewportId output, bool requireDepth, bool requireSampling = false) const
             {
-                for (const auto &entry : context.GetInputs().sceneExtensions) {
+                for (const auto &entry : inputs.sceneExtensions) {
                     if (entry.scene != name || (requireDepth && !entry.extension->RequiresDepth() && !entry.extension->RequiresSampledDepth()) ||
                         (requireSampling && !entry.extension->RequiresSampledDepth()))
                         continue;
-                    for (const auto &payload : context.GetInputs().prepared->extensions)
+                    for (const auto &payload : inputs.prepared->extensions)
                         if (MatchesViewExtension(payload, entry.extension->GetName(), output))
+                            return true;
+                }
+                return false;
+            }
+
+            bool HasSceneExtensions(const FrameGraphBuildContext &context, ViewportId output, bool requireDepth, bool requireSampling = false) const
+            {
+                return HasSceneExtensionsInInputs(context.GetInputs(), output, requireDepth, requireSampling);
+            }
+
+            enum class ContributorFilter : uint8_t { ALL, REACTIVE_ONLY, NON_REACTIVE_ONLY, END };
+
+            bool HasStageContributor(const FrameGraphBuildContext &context,
+                                     ViewportId                    output,
+                                     RenderStage                   stage,
+                                     ContributorFilter             filter = ContributorFilter::ALL) const
+            {
+                for (const auto &entry : context.GetInputs().sceneExtensions) {
+                    if (entry.scene != name)
+                        continue;
+                    auto *contributor = entry.extension->AsStageContributor();
+                    if (!contributor || !HasStage(contributor->GetStageMask(), stage))
+                        continue;
+                    const bool isReactive = contributor->GetTemporalResponse() == SceneTemporalResponse::REACTIVE;
+                    if ((filter == ContributorFilter::REACTIVE_ONLY && !isReactive) ||
+                        (filter == ContributorFilter::NON_REACTIVE_ONLY && isReactive))
+                        continue;
+                    for (const auto &payload : context.GetInputs().prepared->extensions)
+                        if (MatchesViewExtension(payload, contributor->GetName(), output))
                             return true;
                 }
                 return false;
@@ -797,8 +837,6 @@ namespace sky::aurora {
                 }
                 return FrameOperationComplete{};
             }
-
-            enum class ContributorFilter : uint8_t { ALL, REACTIVE_ONLY, NON_REACTIVE_ONLY, END };
 
             FrameOperationResult DispatchStageContributors(RenderStage             stage,
                                                            FrameGraphBuildContext &context,

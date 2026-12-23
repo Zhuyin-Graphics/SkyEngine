@@ -70,7 +70,9 @@ namespace sky::aurora {
                             ClusteredLightBuffers          &out,
                             shared::SceneLightingParams    &params,
                             std::string                    &error,
-                            ClusteredLightScratch          *externalScratch)
+                            ClusteredLightScratch          *externalScratch,
+                            const Matrix4                  *clipViewProjection,
+                            bool                            hasExternalShadowCasters)
     {
         if (config.gridX == 0 || config.gridY == 0 || config.gridZ == 0 || !std::isfinite(config.zNear) || !std::isfinite(config.zFar) ||
             config.zNear <= 0.f || config.zFar <= config.zNear) {
@@ -150,7 +152,8 @@ namespace sky::aurora {
                 out.lights.push_back(l.direction);
                 out.lights.push_back(l.color);
                 out.lights.push_back(l.cone);
-                if (out.shadowLightIndex == 0 && l.isDirectional && l.castShadow && !view.shadowCasters.empty()) {
+                if (out.shadowLightIndex == 0 && l.isDirectional && l.castShadow &&
+                    (!view.shadowCasters.empty() || hasExternalShadowCasters)) {
                     out.shadowLightIndex = static_cast<uint32_t>(i + 1);
                     out.shadowLight      = l.sourceDesc;
                 }
@@ -179,7 +182,7 @@ namespace sky::aurora {
         params.clusterView       = view.view.view;
 
         scratch.counts.assign(clusterCount, 0u);
-        const Matrix4 viewProj = view.view.projection * view.view.view;
+        const Matrix4 viewProj = clipViewProjection ? *clipViewProjection : (view.view.projection * view.view.view);
         const float   dirSign  = ForwardViewZSign(view.view);
 
         // Pass 1: compute per-light cluster spans and increment flat cluster counts (zero per-cluster heap allocations).

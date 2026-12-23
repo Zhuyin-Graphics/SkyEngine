@@ -9,6 +9,7 @@
 namespace sky::aurora {
     class VulkanDevice;
     class VulkanDeviceFrameContext;
+    struct VulkanFrameHeapBindState;
 
     struct VulkanRenderPassInheritance {
         VkRenderPass  renderPass  = VK_NULL_HANDLE;
@@ -64,7 +65,11 @@ namespace sky::aurora {
     public:
         virtual ~VulkanFrameEncoder() = default;
         // Custom callbacks run on the coordinator and may fail while encoding.
-        virtual void Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &, std::span<const VkCommandBuffer>) noexcept = 0;
+        virtual void Encode(const VulkanDeviceFunctions &,
+                            VkCommandBuffer,
+                            CommandBuffer &,
+                            std::span<const VkCommandBuffer>,
+                            const VulkanFrameHeapBindState * = nullptr) noexcept = 0;
         virtual void
         EncodeFragment(const VulkanDeviceFunctions &, VkCommandBuffer, const VulkanRasterPassPlan &, const VulkanEncodeTask &) const noexcept = 0;
         std::optional<FrameError> encodeError;

@@ -45,6 +45,11 @@ namespace sky::aurora {
         {
             return FrameError{FrameErrorCode::INVALID_STATE, "Coordinator resource mutation forbidden during active Prepare read scope"};
         }
+
+        bool WouldExceedBudget(uint64_t current, uint64_t add, uint64_t limit) noexcept
+        {
+            return add > limit || current > limit - add;
+        }
     } // namespace
 
     RenderResourceManager::RenderResourceManager(IRenderBackend &backend, RenderThreadSystem &threads, SerialRetirementQueue &retirementQueue,
@@ -282,9 +287,9 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Texture load revision regressed"};
             }
             slot->assetKey = assetKey;
-            slot->revision = revision;
             if (!slot->gpuImage.IsValid()) {
-                slot->state = ResidencyState::LOADING_CPU;
+                slot->revision = revision;
+                slot->state    = ResidencyState::LOADING_CPU;
             }
         }
 
@@ -315,7 +320,7 @@ namespace sky::aurora {
             return MakeDeviceLostError();
         }
         auto *slot = textures.Find(handle);
-        if (!slot || !decodeFn || newRevision <= slot->revision) {
+        if (!slot || slot->revision == 0u || !decodeFn || newRevision <= slot->revision) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Texture hot-reload requires existing handle and newer revision"};
         }
 
@@ -361,9 +366,9 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Mesh load revision regressed"};
             }
             slot->assetKey = assetKey;
-            slot->revision = revision;
             if (!slot->vertexBuffer.IsValid()) {
-                slot->state = ResidencyState::LOADING_CPU;
+                slot->revision = revision;
+                slot->state    = ResidencyState::LOADING_CPU;
             }
         }
 
@@ -394,7 +399,7 @@ namespace sky::aurora {
             return MakeDeviceLostError();
         }
         auto *slot = meshes.Find(handle);
-        if (!slot || !decodeFn || newRevision <= slot->revision) {
+        if (!slot || slot->revision == 0u || !decodeFn || newRevision <= slot->revision) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Mesh hot-reload requires existing handle and newer revision"};
         }
 
@@ -429,6 +434,9 @@ namespace sky::aurora {
         }
         if (!handle.IsValid() || revision == 0) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid material template registration"};
+        }
+        if (materialTemplates.Find(handle) != nullptr) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material template handle already registered"};
         }
         MaterialTemplateSlot slot;
         slot.assetKey          = assetKey;
@@ -501,6 +509,9 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material instance handle conflict"};
             }
         } else {
+            if (slot->state == ResidencyState::EVICTING) {
+                return FrameError{FrameErrorCode::INVALID_STATE, "Material instance is being destroyed"};
+            }
             if (revision < slot->revision) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material instance revision regressed"};
             }
@@ -647,20 +658,31 @@ namespace sky::aurora {
 
     void RenderResourceManager::AddTextureRef(TextureResHandle handle)
     {
-        if (auto *slot = textures.Find(handle)) {
-            if (slot->refCount == 0u) {
-                LruRemoveTexture(handle.index, *slot);
-            }
-            ++slot->refCount;
+        if (IsPrepareReadActive() || !handle.IsValid()) {
+            return;
         }
+        auto *slot = textures.Find(handle);
+        if (!slot) {
+            slot = textures.InsertAt(handle, TextureResourceSlot{});
+            if (!slot) {
+                return;
+            }
+        }
+        if (slot->refCount == 0u) {
+            LruRemoveTexture(handle.index, *slot);
+        }
+        ++slot->refCount;
     }
 
     void RenderResourceManager::ReleaseTextureRef(TextureResHandle handle)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = textures.Find(handle)) {
             if (slot->refCount > 0u) {
                 --slot->refCount;
-                if (slot->refCount == 0u && slot->gpuImage.IsValid()) {
+                if (slot->refCount == 0u && slot->pendingUploadCount == 0u && slot->gpuImage.IsValid()) {
                     LruPushTexture(handle.index, *slot);
                 }
             }
@@ -669,16 +691,27 @@ namespace sky::aurora {
 
     void RenderResourceManager::AddMeshRef(MeshResHandle handle)
     {
-        if (auto *slot = meshes.Find(handle)) {
-            if (slot->refCount == 0u) {
-                LruRemoveMesh(handle.index, *slot);
-            }
-            ++slot->refCount;
+        if (IsPrepareReadActive() || !handle.IsValid()) {
+            return;
         }
+        auto *slot = meshes.Find(handle);
+        if (!slot) {
+            slot = meshes.InsertAt(handle, MeshResourceSlot{});
+            if (!slot) {
+                return;
+            }
+        }
+        if (slot->refCount == 0u) {
+            LruRemoveMesh(handle.index, *slot);
+        }
+        ++slot->refCount;
     }
 
     void RenderResourceManager::ReleaseMeshRef(MeshResHandle handle)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = meshes.Find(handle)) {
             if (slot->refCount > 0u) {
                 --slot->refCount;
@@ -691,6 +724,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinTexture(TextureResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = textures.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -698,6 +734,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinMesh(MeshResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = meshes.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -705,6 +744,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinMaterialTemplate(MaterialTemplateResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = materialTemplates.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -712,6 +754,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinMaterialInstance(MaterialInstanceResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = materialInstances.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -719,6 +764,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinPersistentBuffer(BufferResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = buffers.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -726,6 +774,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::PinPersistentImage(ImageResHandle handle, uint64_t serial)
     {
+        if (IsPrepareReadActive()) {
+            return;
+        }
         if (auto *slot = images.Find(handle)) {
             slot->pinnedUntilSerial = std::max(slot->pinnedUntilSerial, serial);
         }
@@ -742,10 +793,12 @@ namespace sky::aurora {
         }
         LruRemoveTexture(handle.index, *slot);
         if (slot->gpuImage.IsValid()) {
-            const uint64_t retireSerial = std::max(retireAfterSerial, slot->pinnedUntilSerial);
+            const uint64_t retireSerial = std::max({retireAfterSerial, slot->pinnedUntilSerial, slot->pendingUploadSerial});
             ScheduleDestroyImage(slot->gpuImage, slot->bindless, retireSerial);
             if (telemetry.gpuTextureBytes >= slot->gpuBytes) {
                 telemetry.gpuTextureBytes -= slot->gpuBytes;
+            } else {
+                telemetry.gpuTextureBytes = 0;
             }
             if ((slot->state == ResidencyState::RESIDENT || slot->state == ResidencyState::PARTIAL_RESIDENT) && telemetry.residentTextures > 0) {
                 --telemetry.residentTextures;
@@ -765,7 +818,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unknown mesh handle"};
         }
         LruRemoveMesh(handle.index, *slot);
-        const uint64_t retireSerial = std::max(retireAfterSerial, slot->pinnedUntilSerial);
+        const uint64_t retireSerial = std::max({retireAfterSerial, slot->pinnedUntilSerial, slot->pendingUploadSerial});
         if (slot->vertexAlloc.IsValid()) {
             geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, retireSerial);
         }
@@ -774,6 +827,8 @@ namespace sky::aurora {
         }
         if (telemetry.gpuGeometryBytes >= slot->gpuBytes) {
             telemetry.gpuGeometryBytes -= slot->gpuBytes;
+        } else {
+            telemetry.gpuGeometryBytes = 0;
         }
         if (slot->state == ResidencyState::RESIDENT && telemetry.residentMeshes > 0) {
             --telemetry.residentMeshes;
@@ -811,11 +866,22 @@ namespace sky::aurora {
             return MakePrepareScopeError();
         }
         auto *slot = materialInstances.Find(handle);
-        if (!slot) {
+        if (!slot || slot->state == ResidencyState::EVICTING) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unknown material instance handle"};
         }
         if (slot->state == ResidencyState::RESIDENT && telemetry.residentInstances > 0) {
             --telemetry.residentInstances;
+        }
+        if (slot->pinnedUntilSerial > 0u) {
+            slot->state = ResidencyState::EVICTING;
+            auto token  = aliveToken;
+            retirementQueue.Enqueue(slot->pinnedUntilSerial, [this, token, handle]() {
+                if (!token->load(std::memory_order_acquire)) {
+                    return;
+                }
+                materialInstances.Erase(handle, false);
+            });
+            return FrameOperationComplete{};
         }
         materialInstances.Erase(handle, false);
         return FrameOperationComplete{};
@@ -853,7 +919,7 @@ namespace sky::aurora {
             }
             return;
         }
-        if (telemetry.cpuDecodeBytes + cpuBytes > budget.maxCpuDecodeBytes) {
+        if (WouldExceedBudget(telemetry.cpuDecodeBytes, cpuBytes, budget.maxCpuDecodeBytes)) {
             slot->lastError = "CPU decode memory budget exceeded";
             if (!slot->gpuImage.IsValid()) {
                 slot->state = ResidencyState::FAILED;
@@ -872,6 +938,8 @@ namespace sky::aurora {
                       }
                       return a.arrayLayer < b.arrayLayer;
                   });
+        LruRemoveTexture(handle.index, *slot);
+        ++slot->pendingUploadCount;
         PendingTextureUpload pending;
         pending.handle      = handle;
         pending.revision    = revision;
@@ -909,7 +977,7 @@ namespace sky::aurora {
             }
             return;
         }
-        if (telemetry.cpuDecodeBytes + cpuBytes > budget.maxCpuDecodeBytes) {
+        if (WouldExceedBudget(telemetry.cpuDecodeBytes, cpuBytes, budget.maxCpuDecodeBytes)) {
             slot->lastError = "CPU decode memory budget exceeded";
             if (!slot->vertexBuffer.IsValid()) {
                 slot->state = ResidencyState::FAILED;
@@ -934,7 +1002,7 @@ namespace sky::aurora {
                                                          std::variant<FrameError, MaterialParamBlob> result)
     {
         auto *slot = materialInstances.Find(handle);
-        if (!slot || revision < slot->revision) {
+        if (!slot || slot->state == ResidencyState::EVICTING || revision < slot->revision) {
             return;
         }
         if (const auto *error = std::get_if<FrameError>(&result)) {
@@ -955,18 +1023,60 @@ namespace sky::aurora {
         }
     }
 
-    void RenderResourceManager::AdvanceCompletedUploads(uint64_t completedSerial)
+    void RenderResourceManager::AdvanceCompletedUploads(uint64_t currentSubmitSerial, uint64_t completedSerial)
     {
         while (!inflightUploads.empty() && inflightUploads.front().serial <= completedSerial) {
-            const auto ticket = inflightUploads.front();
+            auto ticket = std::move(inflightUploads.front());
             inflightUploads.pop_front();
             if (telemetry.inflightUploadBytes >= ticket.bytes) {
                 telemetry.inflightUploadBytes -= ticket.bytes;
             } else {
                 telemetry.inflightUploadBytes = 0;
             }
+            if (ticket.isStagedIntermediate) {
+                continue;
+            }
             if (ticket.isTexture) {
-                if (auto *slot = textures.Find(ticket.textureHandle)) {
+                auto *slot = textures.Find(ticket.textureHandle);
+                if (ticket.isHotReloadSwap) {
+                    const bool staleSwap = !slot || (ticket.requireNewerRevision ? (ticket.revision <= slot->revision) : (ticket.revision < slot->revision));
+                    if (staleSwap) {
+                        if (ticket.stagedImage.IsValid()) {
+                            ScheduleDestroyImage(ticket.stagedImage, {}, completedSerial);
+                        }
+                        continue;
+                    }
+                    const bool     wasSampleable = (slot->state == ResidencyState::RESIDENT || slot->state == ResidencyState::PARTIAL_RESIDENT);
+                    const uint64_t retireSerial =
+                        std::max({currentSubmitSerial, ticket.submitSerial, slot->pinnedUntilSerial, slot->pendingUploadSerial, completedSerial});
+                    if (slot->gpuImage.IsValid() && slot->gpuImage != ticket.stagedImage) {
+                        ScheduleDestroyImage(slot->gpuImage, slot->bindless, retireSerial);
+                        telemetry.gpuTextureBytes = telemetry.gpuTextureBytes >= slot->gpuBytes ? (telemetry.gpuTextureBytes - slot->gpuBytes) : 0u;
+                        slot->bindless = {};
+                    }
+                    slot->gpuImage         = ticket.stagedImage;
+                    slot->desc             = ticket.stagedImageDesc;
+                    slot->registerBindless = ticket.stagedRegisterBindless;
+                    slot->gpuBytes         = ticket.stagedImageBytes;
+                    slot->revision         = ticket.revision;
+                    slot->bindingVersion += 1;
+                    slot->residentTopMip   = ticket.topMip;
+                    slot->state            = ResidencyState::RESIDENT;
+                    telemetry.gpuTextureBytes += ticket.stagedImageBytes;
+                    ++telemetry.hotReloadCount;
+                    if (slot->registerBindless && backend.GetCapabilities().bindless != BindlessCapability::NONE) {
+                        auto reg = backend.RegisterBindlessImage(slot->gpuImage, BindlessResourceKind::SAMPLED_IMAGE);
+                        if (const auto *bh = std::get_if<BindlessHandle>(&reg)) {
+                            slot->bindless = *bh;
+                        }
+                    }
+                    if (!wasSampleable) {
+                        ++telemetry.residentTextures;
+                    }
+                    if (slot->refCount == 0u && slot->pendingUploadCount == 0u && slot->gpuImage.IsValid()) {
+                        LruPushTexture(ticket.textureHandle.index, *slot);
+                    }
+                } else if (slot && ticket.revision == slot->revision) {
                     const bool wasSampleable = (slot->state == ResidencyState::RESIDENT || slot->state == ResidencyState::PARTIAL_RESIDENT);
                     slot->residentTopMip     = std::min(slot->residentTopMip, ticket.topMip);
                     if (ticket.isFullCompletion) {
@@ -977,12 +1087,66 @@ namespace sky::aurora {
                     if (!wasSampleable) {
                         ++telemetry.residentTextures;
                     }
-                    if (slot->refCount == 0u && slot->gpuImage.IsValid()) {
+                    if (slot->refCount == 0u && slot->pendingUploadCount == 0u && slot->gpuImage.IsValid()) {
                         LruPushTexture(ticket.textureHandle.index, *slot);
                     }
                 }
             } else {
-                if (auto *slot = meshes.Find(ticket.meshHandle)) {
+                auto *slot = meshes.Find(ticket.meshHandle);
+                if (ticket.isHotReloadSwap) {
+                    const bool staleSwap = !slot || !ticket.stagedMesh ||
+                                           (ticket.requireNewerRevision ? (ticket.revision <= slot->revision) : (ticket.revision < slot->revision));
+                    if (staleSwap) {
+                        if (ticket.stagedMesh) {
+                            if (ticket.stagedMesh->vertexAlloc.IsValid()) {
+                                geometryPool.ScheduleFree(ticket.stagedMesh->vertexAlloc, retirementQueue, completedSerial);
+                            }
+                            if (ticket.stagedMesh->indexAlloc.IsValid()) {
+                                geometryPool.ScheduleFree(ticket.stagedMesh->indexAlloc, retirementQueue, completedSerial);
+                            }
+                        }
+                        continue;
+                    }
+                    const bool     wasResident = (slot->state == ResidencyState::RESIDENT);
+                    const uint64_t retireSerial =
+                        std::max({currentSubmitSerial, ticket.submitSerial, slot->pinnedUntilSerial, slot->pendingUploadSerial, completedSerial});
+                    if (slot->vertexAlloc.IsValid()) {
+                        geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, retireSerial);
+                    }
+                    if (slot->indexAlloc.IsValid()) {
+                        geometryPool.ScheduleFree(slot->indexAlloc, retirementQueue, retireSerial);
+                    }
+                    telemetry.gpuGeometryBytes = telemetry.gpuGeometryBytes >= slot->gpuBytes ? (telemetry.gpuGeometryBytes - slot->gpuBytes) : 0u;
+                    auto &staged               = *ticket.stagedMesh;
+                    slot->vertexSemanticMask   = staged.vertexSemanticMask;
+                    slot->bounds               = staged.bounds;
+                    slot->lods                 = std::move(staged.lods);
+                    slot->vertexBuffer         = staged.vertexAlloc.buffer;
+                    slot->vertexBufferOffset   = staged.vertexAlloc.offset;
+                    slot->vertexBufferSize     = staged.vertexAlloc.dataSize;
+                    slot->vertexPoolPage       = staged.vertexAlloc.pageIndex;
+                    slot->indexBuffer          = staged.indexAlloc.buffer;
+                    slot->indexBufferOffset    = staged.indexAlloc.offset;
+                    slot->indexBufferSize      = staged.indexAlloc.dataSize;
+                    slot->indexPoolPage        = staged.indexAlloc.pageIndex;
+                    slot->vertexAlloc          = staged.vertexAlloc;
+                    slot->indexAlloc           = staged.indexAlloc;
+                    slot->gpuBytes             = staged.gpuBytes;
+                    slot->retainCpuGeometry    = staged.retainCpuGeometry;
+                    slot->cpuVertices          = std::move(staged.cpuVertices);
+                    slot->cpuIndices           = std::move(staged.cpuIndices);
+                    slot->revision             = ticket.revision;
+                    slot->bindingVersion += 1;
+                    slot->state                = ResidencyState::RESIDENT;
+                    telemetry.gpuGeometryBytes += staged.gpuBytes;
+                    ++telemetry.hotReloadCount;
+                    if (!wasResident) {
+                        ++telemetry.residentMeshes;
+                    }
+                    if (slot->refCount == 0u && slot->vertexBuffer.IsValid()) {
+                        LruPushMesh(ticket.meshHandle.index, *slot);
+                    }
+                } else if (slot && ticket.revision == slot->revision) {
                     const bool wasResident = (slot->state == ResidencyState::RESIDENT);
                     slot->state            = ResidencyState::RESIDENT;
                     if (!wasResident) {
@@ -1002,18 +1166,29 @@ namespace sky::aurora {
         uint64_t bytesThisFrame   = 0;
         uint32_t createsThisFrame = 0;
 
+        auto popPendingTexture = [&](TextureResourceSlot *slot, TextureResHandle handle) {
+            if (slot && slot->pendingUploadCount > 0u) {
+                --slot->pendingUploadCount;
+                if (slot->pendingUploadCount == 0u && slot->refCount == 0u && slot->gpuImage.IsValid() &&
+                    (slot->state == ResidencyState::RESIDENT || slot->state == ResidencyState::PARTIAL_RESIDENT)) {
+                    LruPushTexture(handle.index, *slot);
+                }
+            }
+            pendingTextureUploads.pop_front();
+        };
+
         // 1. Admit texture uploads within frame & inflight budgets (supporting partial tail-mip streaming).
         while (!pendingTextureUploads.empty()) {
             auto &pending = pendingTextureUploads.front();
             auto *slot    = textures.Find(pending.handle);
-            if (!slot) {
-                if (pending.stagedImage.IsValid()) {
-                    ScheduleDestroyImage(pending.stagedImage, {}, currentSubmitSerial);
+            const bool stale = !slot || (pending.stagedOwnedBySlot && slot->gpuImage != pending.stagedImage) ||
+                               (pending.isHotReload ? (pending.revision <= slot->revision) : (pending.revision < slot->revision));
+            if (stale) {
+                if (!pending.stagedOwnedBySlot && pending.stagedImage.IsValid()) {
+                    ScheduleDestroyImage(pending.stagedImage, {}, std::max(currentSubmitSerial, pending.lastUploadSerial));
                 }
-                if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                    telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                }
-                pendingTextureUploads.pop_front();
+                telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
+                popPendingTexture(slot, pending.handle);
                 continue;
             }
             if (!pending.stagedImage.IsValid() && createsThisFrame >= budget.maxCreatesPerFrame) {
@@ -1028,13 +1203,11 @@ namespace sky::aurora {
             const size_t totalMips    = pending.decoded.mips.size();
 
             for (size_t i = pending.nextMipCursor; i < totalMips; ++i) {
-                const uint64_t mipBytes = pending.decoded.mips[i].bytes.size();
-                const bool     exceedsFrame = (bytesThisFrame + batchBytes + mipBytes > budget.maxUploadBytesPerFrame);
-                const bool     exceedsInflight = (telemetry.inflightUploadBytes + batchBytes + mipBytes > budget.maxInflightUploadBytes);
-                if ((exceedsFrame || exceedsInflight) && (admittedMips > 0 || bytesThisFrame > 0 || telemetry.inflightUploadBytes > 0)) {
-                    break;
-                }
-                if (exceedsInflight && admittedMips == 0) {
+                const uint64_t mipBytes        = pending.decoded.mips[i].bytes.size();
+                const bool     exceedsFrame    = WouldExceedBudget(bytesThisFrame + batchBytes, mipBytes, budget.maxUploadBytesPerFrame);
+                const bool     exceedsInflight = WouldExceedBudget(telemetry.inflightUploadBytes + batchBytes, mipBytes, budget.maxInflightUploadBytes);
+                const bool     allowOversized  = (admittedMips == 0u && bytesThisFrame == 0u && telemetry.inflightUploadBytes == 0u);
+                if ((exceedsFrame || exceedsInflight) && !allowOversized) {
                     break;
                 }
                 batchBytes += mipBytes;
@@ -1056,10 +1229,8 @@ namespace sky::aurora {
                     if (!slot->gpuImage.IsValid()) {
                         slot->state = ResidencyState::FAILED;
                     }
-                    if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                        telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                    }
-                    pendingTextureUploads.pop_front();
+                    telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
+                    popPendingTexture(slot, pending.handle);
                     continue;
                 }
                 pending.stagedImage = std::get<ImageHandle>(created);
@@ -1085,79 +1256,81 @@ namespace sky::aurora {
                     OnDeviceLost();
                     return *error;
                 }
-                ScheduleDestroyImage(pending.stagedImage, {}, currentSubmitSerial);
+                if (!pending.stagedOwnedBySlot && pending.stagedImage.IsValid()) {
+                    ScheduleDestroyImage(pending.stagedImage, {}, std::max(currentSubmitSerial, pending.lastUploadSerial));
+                }
                 if (!slot->gpuImage.IsValid()) {
                     slot->state = ResidencyState::FAILED;
                 }
-                if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                    telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                }
-                pendingTextureUploads.pop_front();
+                telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
+                popPendingTexture(slot, pending.handle);
                 continue;
             }
 
             const uint64_t uploadSerial = std::get<uint64_t>(submitted);
             bytesThisFrame += batchBytes;
             telemetry.inflightUploadBytes += batchBytes;
-            if (telemetry.cpuDecodeBytes >= batchBytes) {
-                telemetry.cpuDecodeBytes -= batchBytes;
-            } else {
-                telemetry.cpuDecodeBytes = 0;
-            }
-            if (pending.cpuBytes >= batchBytes) {
-                pending.cpuBytes -= batchBytes;
-            } else {
-                pending.cpuBytes = 0;
-            }
+            telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= batchBytes ? (telemetry.cpuDecodeBytes - batchBytes) : 0u;
+            pending.cpuBytes         = pending.cpuBytes >= batchBytes ? (pending.cpuBytes - batchBytes) : 0u;
             pending.stagedGpuBytes += batchBytes;
+            pending.lastUploadSerial = uploadSerial;
+            pending.minUploadedMip   = std::min(pending.minUploadedMip, batchTopMip);
             pending.nextMipCursor += static_cast<uint32_t>(admittedMips);
             const bool fullDone = (pending.nextMipCursor >= totalMips);
 
-            if (fullDone || (!pending.isHotReload && !slot->gpuImage.IsValid())) {
-                const bool swappedExisting = slot->gpuImage.IsValid() && slot->gpuImage != pending.stagedImage;
-                if (swappedExisting) {
-                    const uint64_t retireSerial = std::max(currentSubmitSerial, slot->pinnedUntilSerial);
-                    ScheduleDestroyImage(slot->gpuImage, slot->bindless, retireSerial);
-                    if (telemetry.gpuTextureBytes >= slot->gpuBytes) {
-                        telemetry.gpuTextureBytes -= slot->gpuBytes;
-                    }
-                    slot->bindless = {};
-                }
+            const bool deferHotReloadSwap = slot->gpuImage.IsValid() && slot->gpuImage != pending.stagedImage;
+            if (!deferHotReloadSwap) {
                 if (slot->gpuImage != pending.stagedImage) {
                     slot->gpuImage         = pending.stagedImage;
                     slot->desc             = pending.decoded.desc;
                     slot->registerBindless = pending.decoded.registerBindless;
                     slot->gpuBytes         = pending.stagedGpuBytes;
+                    if (pending.revision > slot->revision) {
+                        slot->revision = pending.revision;
+                    }
+                    if (pending.isHotReload) {
+                        slot->bindingVersion += 1;
+                        ++telemetry.hotReloadCount;
+                    }
                     telemetry.gpuTextureBytes += pending.stagedGpuBytes;
+                    pending.stagedOwnedBySlot = true;
                     if (slot->registerBindless && backend.GetCapabilities().bindless != BindlessCapability::NONE) {
                         auto reg = backend.RegisterBindlessImage(slot->gpuImage, BindlessResourceKind::SAMPLED_IMAGE);
                         if (const auto *bh = std::get_if<BindlessHandle>(&reg)) {
                             slot->bindless = *bh;
                         }
                     }
-                    if (swappedExisting) {
-                        slot->revision = pending.revision;
-                        slot->bindingVersion += 1;
-                        ++telemetry.hotReloadCount;
-                    }
                 } else {
                     slot->gpuBytes += batchBytes;
                     telemetry.gpuTextureBytes += batchBytes;
                 }
+                slot->pendingUploadSerial = std::max(slot->pendingUploadSerial, uploadSerial);
             }
-            slot->pendingUploadSerial = uploadSerial;
 
             InflightUploadTicket ticket;
             ticket.serial           = uploadSerial;
+            ticket.submitSerial     = currentSubmitSerial;
             ticket.bytes            = batchBytes;
+            ticket.revision         = pending.revision;
             ticket.isTexture        = true;
             ticket.isFullCompletion = fullDone;
-            ticket.topMip           = batchTopMip;
+            ticket.topMip           = deferHotReloadSwap ? pending.minUploadedMip : batchTopMip;
             ticket.textureHandle    = pending.handle;
-            inflightUploads.push_back(ticket);
+            if (deferHotReloadSwap && fullDone) {
+                // Publish replacement image only after GPU upload completes; old image retires after pinSerial.
+                ticket.isHotReloadSwap        = true;
+                ticket.requireNewerRevision   = pending.isHotReload;
+                ticket.stagedImage            = pending.stagedImage;
+                ticket.stagedImageDesc        = pending.decoded.desc;
+                ticket.stagedImageBytes       = pending.stagedGpuBytes;
+                ticket.stagedRegisterBindless = pending.decoded.registerBindless;
+            } else if (deferHotReloadSwap) {
+                ticket.isStagedIntermediate = true;
+            }
+            inflightUploads.push_back(std::move(ticket));
 
             if (fullDone) {
-                pendingTextureUploads.pop_front();
+                popPendingTexture(slot, pending.handle);
             } else {
                 break; // Yield remaining higher mips to subsequent frame budgets.
             }
@@ -1165,12 +1338,11 @@ namespace sky::aurora {
 
         // 2. Admit mesh uploads within frame & inflight budgets.
         while (!pendingMeshUploads.empty()) {
-            auto &pending = pendingMeshUploads.front();
-            auto *slot    = meshes.Find(pending.handle);
-            if (!slot) {
-                if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                    telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                }
+            auto      &pending = pendingMeshUploads.front();
+            auto      *slot    = meshes.Find(pending.handle);
+            const bool stale   = !slot || (pending.isHotReload ? (pending.revision <= slot->revision) : (pending.revision < slot->revision));
+            if (stale) {
+                telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
                 pendingMeshUploads.pop_front();
                 continue;
             }
@@ -1178,9 +1350,10 @@ namespace sky::aurora {
                 break;
             }
             const uint64_t meshBytes       = pending.cpuBytes;
-            const bool     exceedsFrame    = (bytesThisFrame + meshBytes > budget.maxUploadBytesPerFrame);
-            const bool     exceedsInflight = (telemetry.inflightUploadBytes + meshBytes > budget.maxInflightUploadBytes);
-            if ((exceedsFrame && bytesThisFrame > 0) || exceedsInflight) {
+            const bool     exceedsFrame    = WouldExceedBudget(bytesThisFrame, meshBytes, budget.maxUploadBytesPerFrame);
+            const bool     exceedsInflight = WouldExceedBudget(telemetry.inflightUploadBytes, meshBytes, budget.maxInflightUploadBytes);
+            const bool     allowOversized  = (bytesThisFrame == 0u && telemetry.inflightUploadBytes == 0u);
+            if ((exceedsFrame || exceedsInflight) && !allowOversized) {
                 break;
             }
 
@@ -1195,9 +1368,7 @@ namespace sky::aurora {
                 if (!slot->vertexBuffer.IsValid()) {
                     slot->state = ResidencyState::FAILED;
                 }
-                if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                    telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                }
+                telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
                 pendingMeshUploads.pop_front();
                 continue;
             }
@@ -1216,9 +1387,7 @@ namespace sky::aurora {
                     if (!slot->vertexBuffer.IsValid()) {
                         slot->state = ResidencyState::FAILED;
                     }
-                    if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                        telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                    }
+                    telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
                     pendingMeshUploads.pop_front();
                     continue;
                 }
@@ -1256,62 +1425,71 @@ namespace sky::aurora {
                 if (!slot->vertexBuffer.IsValid()) {
                     slot->state = ResidencyState::FAILED;
                 }
-                if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                    telemetry.cpuDecodeBytes -= pending.cpuBytes;
-                }
+                telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
                 pendingMeshUploads.pop_front();
                 continue;
             }
 
-            const uint64_t uploadSerial    = std::get<uint64_t>(submitted);
-            const bool     swappedExisting = slot->vertexAlloc.IsValid();
-            if (swappedExisting) {
-                const uint64_t retireSerial = std::max(currentSubmitSerial, slot->pinnedUntilSerial);
-                geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, retireSerial);
-                if (slot->indexAlloc.IsValid()) {
-                    geometryPool.ScheduleFree(slot->indexAlloc, retirementQueue, retireSerial);
-                }
-                if (telemetry.gpuGeometryBytes >= slot->gpuBytes) {
-                    telemetry.gpuGeometryBytes -= slot->gpuBytes;
-                }
-                slot->revision = pending.revision;
-                slot->bindingVersion += 1;
-                ++telemetry.hotReloadCount;
-            }
-            slot->vertexSemanticMask  = pending.decoded.vertexSemanticMask;
-            slot->bounds              = pending.decoded.bounds;
-            slot->lods                = std::move(pending.decoded.lods);
-            slot->vertexBuffer        = newVbAlloc.buffer;
-            slot->vertexBufferOffset  = newVbAlloc.offset;
-            slot->vertexBufferSize    = newVbAlloc.dataSize;
-            slot->vertexPoolPage      = newVbAlloc.pageIndex;
-            slot->indexBuffer         = newIbAlloc.buffer;
-            slot->indexBufferOffset   = newIbAlloc.offset;
-            slot->indexBufferSize     = newIbAlloc.dataSize;
-            slot->indexPoolPage       = newIbAlloc.pageIndex;
-            slot->vertexAlloc         = newVbAlloc;
-            slot->indexAlloc          = newIbAlloc;
-            slot->gpuBytes            = meshBytes;
-            slot->retainCpuGeometry   = pending.decoded.retainCpuGeometry;
-            slot->cpuVertices         = std::move(keptVb);
-            slot->cpuIndices          = std::move(keptIb);
-            slot->pendingUploadSerial = uploadSerial;
-            telemetry.gpuGeometryBytes += meshBytes;
-            bytesThisFrame += meshBytes;
-            telemetry.inflightUploadBytes += meshBytes;
-            if (telemetry.cpuDecodeBytes >= pending.cpuBytes) {
-                telemetry.cpuDecodeBytes -= pending.cpuBytes;
-            } else {
-                telemetry.cpuDecodeBytes = 0;
-            }
+            const uint64_t uploadSerial       = std::get<uint64_t>(submitted);
+            const uint64_t allocatedGpuBytes  = newVbAlloc.size + newIbAlloc.size;
+            const bool     deferHotReloadSwap = slot->vertexAlloc.IsValid();
 
             InflightUploadTicket ticket;
             ticket.serial           = uploadSerial;
+            ticket.submitSerial     = currentSubmitSerial;
             ticket.bytes            = meshBytes;
+            ticket.revision         = pending.revision;
             ticket.isTexture        = false;
             ticket.isFullCompletion = true;
             ticket.meshHandle       = pending.handle;
-            inflightUploads.push_back(ticket);
+
+            if (deferHotReloadSwap) {
+                auto staged                = std::make_shared<StagedMeshSwapData>();
+                staged->vertexSemanticMask = pending.decoded.vertexSemanticMask;
+                staged->bounds             = pending.decoded.bounds;
+                staged->lods               = std::move(pending.decoded.lods);
+                staged->vertexAlloc        = newVbAlloc;
+                staged->indexAlloc         = newIbAlloc;
+                staged->gpuBytes           = allocatedGpuBytes;
+                staged->retainCpuGeometry  = pending.decoded.retainCpuGeometry;
+                staged->cpuVertices        = std::move(keptVb);
+                staged->cpuIndices         = std::move(keptIb);
+                ticket.isHotReloadSwap     = true;
+                ticket.requireNewerRevision = pending.isHotReload;
+                ticket.stagedMesh          = std::move(staged);
+            } else {
+                slot->vertexSemanticMask  = pending.decoded.vertexSemanticMask;
+                slot->bounds              = pending.decoded.bounds;
+                slot->lods                = std::move(pending.decoded.lods);
+                slot->vertexBuffer        = newVbAlloc.buffer;
+                slot->vertexBufferOffset  = newVbAlloc.offset;
+                slot->vertexBufferSize    = newVbAlloc.dataSize;
+                slot->vertexPoolPage      = newVbAlloc.pageIndex;
+                slot->indexBuffer         = newIbAlloc.buffer;
+                slot->indexBufferOffset   = newIbAlloc.offset;
+                slot->indexBufferSize     = newIbAlloc.dataSize;
+                slot->indexPoolPage       = newIbAlloc.pageIndex;
+                slot->vertexAlloc         = newVbAlloc;
+                slot->indexAlloc          = newIbAlloc;
+                slot->gpuBytes            = allocatedGpuBytes;
+                slot->retainCpuGeometry   = pending.decoded.retainCpuGeometry;
+                slot->cpuVertices         = std::move(keptVb);
+                slot->cpuIndices          = std::move(keptIb);
+                if (pending.revision > slot->revision) {
+                    slot->revision = pending.revision;
+                }
+                if (pending.isHotReload) {
+                    slot->bindingVersion += 1;
+                    ++telemetry.hotReloadCount;
+                }
+                slot->pendingUploadSerial = std::max(slot->pendingUploadSerial, uploadSerial);
+                telemetry.gpuGeometryBytes += allocatedGpuBytes;
+            }
+            bytesThisFrame += meshBytes;
+            telemetry.inflightUploadBytes += meshBytes;
+            telemetry.cpuDecodeBytes = telemetry.cpuDecodeBytes >= pending.cpuBytes ? (telemetry.cpuDecodeBytes - pending.cpuBytes) : 0u;
+
+            inflightUploads.push_back(std::move(ticket));
             pendingMeshUploads.pop_front();
         }
         return FrameOperationComplete{};
@@ -1327,8 +1505,9 @@ namespace sky::aurora {
             if (!slot) {
                 break;
             }
-            const uint32_t next = slot->lruNext;
-            if (slot->refCount == 0u && completedSerial >= slot->pinnedUntilSerial &&
+            const uint32_t next       = slot->lruNext;
+            const uint64_t safeSerial = std::max(slot->pinnedUntilSerial, slot->pendingUploadSerial);
+            if (slot->refCount == 0u && slot->pendingUploadCount == 0u && completedSerial >= safeSerial &&
                 (slot->state == ResidencyState::RESIDENT || slot->state == ResidencyState::PARTIAL_RESIDENT)) {
                 slot->state = ResidencyState::EVICTING;
                 LruRemoveTexture(cursor, *slot);
@@ -1359,8 +1538,9 @@ namespace sky::aurora {
             if (!slot) {
                 break;
             }
-            const uint32_t next = slot->lruNext;
-            if (slot->refCount == 0u && completedSerial >= slot->pinnedUntilSerial && slot->state == ResidencyState::RESIDENT) {
+            const uint32_t next       = slot->lruNext;
+            const uint64_t safeSerial = std::max(slot->pinnedUntilSerial, slot->pendingUploadSerial);
+            if (slot->refCount == 0u && completedSerial >= safeSerial && slot->state == ResidencyState::RESIDENT) {
                 slot->state = ResidencyState::EVICTING;
                 LruRemoveMesh(cursor, *slot);
                 if (slot->vertexAlloc.IsValid()) {
@@ -1406,13 +1586,14 @@ namespace sky::aurora {
             return MakeDeviceLostError();
         }
         threads.AsyncCompletions().Drain();
-        AdvanceCompletedUploads(completedSerial);
+        AdvanceCompletedUploads(currentSubmitSerial, completedSerial);
         const auto uploaded = ProcessPendingUploads(currentSubmitSerial);
         if (const auto *error = std::get_if<FrameError>(&uploaded)) {
             return *error;
         }
         EvictOverBudget(completedSerial);
         (void)retirementQueue.Reclaim(completedSerial);
+        (void)geometryPool.TrimEmptyPages();
         return FrameOperationComplete{};
     }
 
@@ -1423,7 +1604,9 @@ namespace sky::aurora {
 
     void RenderResourceManager::EndPrepareReadScope() noexcept
     {
-        prepareReadDepth.fetch_sub(1u, std::memory_order_acq_rel);
+        uint32_t current = prepareReadDepth.load(std::memory_order_acquire);
+        while (current > 0u && !prepareReadDepth.compare_exchange_weak(current, current - 1u, std::memory_order_acq_rel)) {
+        }
     }
 
     bool RenderResourceManager::IsPrepareReadActive() const noexcept
@@ -1543,14 +1726,13 @@ namespace sky::aurora {
         threads.AsyncCompletions().Drain();
 
         for (auto &pending : pendingTextureUploads) {
-            if (pending.stagedImage.IsValid()) {
-                bool ownedBySlot = false;
-                if (const auto *slot = textures.Find(pending.handle)) {
-                    ownedBySlot = (slot->gpuImage == pending.stagedImage);
-                }
-                if (!ownedBySlot) {
-                    (void)backend.DestroyImage(pending.stagedImage);
-                }
+            if (!pending.stagedOwnedBySlot && pending.stagedImage.IsValid()) {
+                (void)backend.DestroyImage(pending.stagedImage);
+            }
+        }
+        for (auto &ticket : inflightUploads) {
+            if (ticket.isTexture && ticket.isHotReloadSwap && ticket.stagedImage.IsValid()) {
+                (void)backend.DestroyImage(ticket.stagedImage);
             }
         }
         pendingTextureUploads.clear();

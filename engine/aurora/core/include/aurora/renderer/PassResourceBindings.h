@@ -23,7 +23,7 @@ namespace sky::aurora {
             return UniformDataStatic(slot, T::Schema(), kFingerprint, std::as_bytes(std::span{&value, 1}), type);
         }
         FrameOperationResult Data(Name name, const ShaderDataValue &value);
-        FrameOperationResult Image(Name name, GraphImageHandle image, RasterImageView view = {});
+        FrameOperationResult Image(Name name, GraphImageHandle image, RasterImageView view = {}, bool unfilteredLoad = false);
         // Unified pixel-local attachment fetch: binds as INPUT_ATTACHMENT or SAMPLED_IMAGE matching active shader reflection.
         FrameOperationResult Fetch(Name name, GraphImageHandle image, RasterAttachmentView view = {});
         FrameOperationResult Sampler(Name name, SamplerPtr sampler);
@@ -31,7 +31,10 @@ namespace sky::aurora {
                                      RasterBufferRange                                      range,
                                      ShaderResourceType                                     type          = ShaderResourceType::UNIFORM_BUFFER,
                                      uint32_t                                               dynamicOffset = 0);
-        FrameOperationResult Image(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot, GraphImageHandle image, RasterImageView view = {});
+        FrameOperationResult Image(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot,
+                                   GraphImageHandle                                      image,
+                                   RasterImageView                                       view           = {},
+                                   bool                                                  unfilteredLoad = false);
         FrameOperationResult Fetch(ShaderResourceSlot<ShaderResourceType::INPUT_ATTACHMENT> slot,
                                    GraphImageHandle                                         image,
                                    RasterAttachmentView                                     view = {});
@@ -96,6 +99,7 @@ namespace sky::aurora {
             Name             name;
             GraphImageHandle image;
             RasterImageView  view;
+            bool             unfilteredLoad = false;
         };
         struct NamedFetchValue {
             Name                 name;

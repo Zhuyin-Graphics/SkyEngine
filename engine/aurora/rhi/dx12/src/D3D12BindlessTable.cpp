@@ -22,6 +22,11 @@ namespace sky::aurora {
     void D3D12BindlessTable::Shutdown() noexcept
     {
         std::lock_guard lock(writeMutex);
+        ShutdownLocked();
+    }
+
+    void D3D12BindlessTable::ShutdownLocked() noexcept
+    {
         resourceHeap.Reset();
         samplerHeap.Reset();
         slots.Clear();
@@ -32,7 +37,8 @@ namespace sky::aurora {
 
     bool D3D12BindlessTable::Init(uint32_t maxResources, uint32_t maxSamplers)
     {
-        Shutdown();
+        std::lock_guard lock(writeMutex);
+        ShutdownLocked();
         auto *native = device.GetNativeHandle();
         if (!native || maxResources == 0u || maxSamplers == 0u ||
             maxSamplers > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
@@ -46,7 +52,7 @@ namespace sky::aurora {
         resDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(native->CreateDescriptorHeap(&resDesc, IID_PPV_ARGS(resourceHeap.GetAddressOf())))) {
             LOG_E(TAG, "Failed to create DX12 bindless resource heap");
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -56,7 +62,7 @@ namespace sky::aurora {
         smpDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(native->CreateDescriptorHeap(&smpDesc, IID_PPV_ARGS(samplerHeap.GetAddressOf())))) {
             LOG_E(TAG, "Failed to create DX12 bindless sampler heap");
-            Shutdown();
+            ShutdownLocked();
             return false;
         }
 
@@ -83,9 +89,6 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> D3D12BindlessTable::RegisterImage(Image *image, BindlessResourceKind kind)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
-        }
         if (kind != BindlessResourceKind::SAMPLED_IMAGE && kind != BindlessResourceKind::STORAGE_IMAGE) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image requires SAMPLED_IMAGE or STORAGE_IMAGE kind"};
         }
@@ -103,15 +106,21 @@ namespace sky::aurora {
             if (!desc.usage.TestBit(ImageUsageFlagBit::SAMPLED)) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 bindless sampled image lacks SAMPLED usage"};
             }
+            if (desc.format == PixelFormat::D24_S8 || desc.format == PixelFormat::D32_S8) {
+                return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless SRV does not support combined depth-stencil formats"};
+            }
         }
 
+        std::lock_guard lock(writeMutex);
+        if (!initialized || !resourceHeap) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
+        }
         auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(d3dImg->GetNativeHandle()));
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
         if (storage) {
             d3dImg->CreateUAV(ResourceCpuHandle(handle.index));
         } else {
@@ -123,16 +132,13 @@ namespace sky::aurora {
     std::variant<FrameError, BindlessHandle>
     D3D12BindlessTable::RegisterBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
-        }
         if (kind != BindlessResourceKind::STORAGE_BUFFER && kind != BindlessResourceKind::UNIFORM_BUFFER) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer requires STORAGE_BUFFER or UNIFORM_BUFFER kind"};
         }
         if (!buffer || buffer->GetDevice() != &device) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer belongs to another device or is null"};
         }
-        auto      *d3dBuf = static_cast<D3D12Buffer *>(buffer);
+        auto      *d3dBuf  = static_cast<D3D12Buffer *>(buffer);
         const bool uniform = kind == BindlessResourceKind::UNIFORM_BUFFER;
         if (offset >= d3dBuf->GetSize()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer offset exceeds buffer size"};
@@ -160,13 +166,16 @@ namespace sky::aurora {
             }
         }
 
+        std::lock_guard lock(writeMutex);
+        if (!initialized || !resourceHeap) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
+        }
         auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(d3dBuf->GetNativeHandle()));
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
         if (uniform) {
             d3dBuf->CreateCBV(ResourceCpuHandle(handle.index), offset, resolvedRange);
         } else {
@@ -184,27 +193,28 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> D3D12BindlessTable::RegisterSampler(Sampler *sampler)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
-        }
         if (!sampler || sampler->GetDevice() != &device) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless sampler belongs to another device or is null"};
         }
         auto *d3dSmp = static_cast<D3D12Sampler *>(sampler);
 
+        std::lock_guard lock(writeMutex);
+        if (!initialized || !samplerHeap) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
+        }
         auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, reinterpret_cast<uint64_t>(d3dSmp));
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
         const auto handle = std::get<BindlessHandle>(allocated);
 
-        std::lock_guard lock(writeMutex);
         device.GetNativeHandle()->CreateSampler(&d3dSmp->GetNativeDesc(), SamplerCpuHandle(handle.index));
         return handle;
     }
 
     FrameOperationResult D3D12BindlessTable::Unregister(BindlessHandle handle) noexcept
     {
+        std::lock_guard lock(writeMutex);
         if (!initialized) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table is not initialized"};
         }

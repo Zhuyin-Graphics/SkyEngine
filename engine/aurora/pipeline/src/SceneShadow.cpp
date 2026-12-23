@@ -193,7 +193,7 @@ namespace sky::aurora {
     }
 
     std::variant<FrameError, ShadowCascadePlan>
-    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light)
+    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light, bool hasExternalShadowCasters)
     {
         const DirectionalShadowConfig cfg = SanitizeDirectionalShadowConfig(light);
         const CameraFrustumInfo       cam = ExtractCameraFrustum(view.view);
@@ -239,7 +239,7 @@ namespace sky::aurora {
         plan.slopeBiasScale     = cfg.slopeBiasScale;
         plan.normalBiasTexels   = cfg.normalBiasTexels;
 
-        if (!anyBounds) {
+        if (!anyBounds && !hasExternalShadowCasters) {
             plan.maxShadowDistance = cfg.maxDistance;
             return plan;
         }
@@ -248,9 +248,10 @@ namespace sky::aurora {
         float       farD  = std::min(cam.farPlane, cfg.maxDistance);
         // For small scenes whose entire extent is much closer than shadowDistance, quantize farD to a stable
         // power-of-two ceiling so small rooms retain high texel density without per-frame radius jitter.
+        // External shadow contributors (terrain/vegetation) have unbounded world extent, so skip tightening.
         const float sceneExtent = std::max(maxReceiverViewZ, maxSceneDistFromCam * 0.75f);
         bool        tightened   = false;
-        if (sceneExtent > 0.f && sceneExtent < farD * 0.5f) {
+        if (!hasExternalShadowCasters && sceneExtent > 0.f && sceneExtent < farD * 0.5f) {
             const float tightenedFar = NextPowerOfTwo(sceneExtent + 2.f);
             if (tightenedFar < farD) {
                 farD      = tightenedFar;

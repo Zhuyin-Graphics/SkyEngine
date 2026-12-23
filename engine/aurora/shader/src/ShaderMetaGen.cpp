@@ -205,7 +205,11 @@ namespace sky::aurora {
             for (size_t i = 0; i < members.size(); ++i) {
                 const auto &member  = members[i];
                 const auto &desc    = fieldDescs[i];
-                const auto  aligned = AlignUp(cursor, desc.alignment);
+                if (member.offset % desc.alignment != 0) {
+                    return Fail(error, "Uniform struct '" + block.structName + "' member '" + member.name +
+                                           "' offset is not aligned to portable C++ alignment");
+                }
+                const auto aligned = AlignUp(cursor, desc.alignment);
                 if (member.offset < aligned) {
                     return Fail(error, "Uniform struct '" + block.structName + "' member '" + member.name +
                                            "' offset conflicts with portable C++ alignment");

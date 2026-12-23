@@ -98,6 +98,12 @@ namespace sky::aurora {
         woken = false;
         return PopLocked();
     }
+    bool FramePacketQueue::Empty() const
+    {
+        std::lock_guard lock(mutex);
+        return count == 0;
+    }
+
     bool FramePacketQueue::IsClosed()
     {
         std::lock_guard lock(mutex);

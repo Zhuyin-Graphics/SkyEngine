@@ -133,8 +133,8 @@ namespace sky::aurora {
             return false;
         }
 
-        const bool enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        const bool                                      enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
         VulkanShaderHeapMappingPlan                     heapMappingPlan;
         VkShaderDescriptorSetAndBindingMappingInfoEXT   heapMappingInfo{VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
         VkPipelineCreateFlags2CreateInfo                heapFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
@@ -149,6 +149,8 @@ namespace sky::aurora {
             heapFlags2.flags             = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
             layoutHandle                 = VK_NULL_HANDLE;
         } else
+#else
+        (void)useDescriptorHeap;
 #endif
         {
             layoutHandle = vkShader->GetPipelineLayout();
@@ -370,8 +372,8 @@ namespace sky::aurora {
             return false;
         }
 
-        const bool enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        const bool                                    enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
         VulkanShaderHeapMappingPlan                   heapMappingPlan;
         VkShaderDescriptorSetAndBindingMappingInfoEXT heapMappingInfo{VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
         VkPipelineCreateFlags2CreateInfo              heapFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
@@ -386,6 +388,8 @@ namespace sky::aurora {
             heapFlags2.flags             = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
             layoutHandle                 = VK_NULL_HANDLE;
         } else
+#else
+        (void)useDescriptorHeap;
 #endif
         {
             layoutHandle = vkShader->GetPipelineLayout();

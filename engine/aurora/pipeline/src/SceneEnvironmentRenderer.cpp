@@ -421,7 +421,7 @@ namespace sky::aurora {
     {
         const auto create = [&](uint32_t width, uint32_t height, uint32_t levels = 1) {
             Image::Descriptor desc;
-            desc.format    = PixelFormat::RGBA32_SFLOAT;
+            desc.format    = PixelFormat::RGBA16_SFLOAT;
             desc.extent    = {width, height, 1};
             desc.mipLevels = levels;
             desc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
@@ -451,10 +451,10 @@ namespace sky::aurora {
             result = bindings.Image(Slots::gSkyCloudOpticalDepth, lighting.cloudOpticalDepth);
             if (std::holds_alternative<FrameError>(result))
                 return result;
-            result = bindings.Image(Slots::gSkyMultipleScattering, lighting.atmosphereIncident);
+            result = bindings.Image(Slots::gSkyMultipleScattering, lighting.atmosphereIncident, {}, true);
             if (std::holds_alternative<FrameError>(result))
                 return result;
-            result = bindings.Image(Slots::gSkyCloudScattering, lighting.cloudScattering);
+            result = bindings.Image(Slots::gSkyCloudScattering, lighting.cloudScattering, {}, true);
             if (std::holds_alternative<FrameError>(result))
                 return result;
             if (input) {
@@ -510,7 +510,7 @@ namespace sky::aurora {
         }
         if (!images[2]) {
             Image::Descriptor descriptor;
-            descriptor.format = PixelFormat::RGBA32_SFLOAT;
+            descriptor.format = PixelFormat::RGBA16_SFLOAT;
             descriptor.extent = {quality.brdfExtent.width, quality.brdfExtent.height, 1};
             descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
             const auto brdf   = AcquireCachedImage(context, Program::BRDF, {float(quality.brdfSamples)}, descriptor);

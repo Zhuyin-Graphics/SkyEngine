@@ -89,7 +89,7 @@ namespace sky::aurora {
         return ToneMap(context, blackboard);
     }
 
-    FrameOperationResult PostProcessStage::ToneMap(FrameGraphBuildContext &context, const SceneBlackboard &blackboard)
+    FrameOperationResult PostProcessStage::ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard)
     {
         if (!toneMapShader) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
@@ -133,7 +133,11 @@ namespace sky::aurora {
         pass.color        = blackboard.target.color;
         pass.profileLabel = "scene.tonemap";
         pass.draws.push_back(std::move(draw));
-        return context.Fullscreen(std::move(pass));
+        const auto res = context.Fullscreen(std::move(pass));
+        if (!std::holds_alternative<FrameError>(res)) {
+            blackboard.color = blackboard.target.color;
+        }
+        return res;
     }
 
     void PostProcessStage::Reset()

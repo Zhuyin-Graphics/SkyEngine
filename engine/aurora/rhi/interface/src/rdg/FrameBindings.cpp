@@ -62,7 +62,7 @@ namespace sky::aurora {
             for (auto &binding : draft.images) {
                 if (!occupy(binding.set, binding.binding) || binding.kind >= FrameImageBindingKind::END || binding.access >= FrameAccessMode::END)
                     return InvalidBindingGroup("Invalid or duplicate image group binding");
-                data[binding.set].images.push_back({binding.binding, binding.image, binding.view, binding.kind});
+                data[binding.set].images.push_back({binding.binding, binding.image, binding.view, binding.kind, binding.unfilteredLoad});
                 if (binding.access != FrameAccessMode::READ)
                     groups[binding.set].imageUses.push_back({binding.binding, binding.access});
             }
@@ -116,7 +116,7 @@ namespace sky::aurora {
             mix(v.image.index);
             mix(static_cast<uint64_t>(v.view.type) | (static_cast<uint64_t>(v.view.baseMip) << 8) | (static_cast<uint64_t>(v.view.mipCount) << 16) |
                 (static_cast<uint64_t>(v.view.baseLayer) << 24) | (static_cast<uint64_t>(v.view.layerCount) << 40) |
-                (static_cast<uint64_t>(v.kind) << 56));
+                (static_cast<uint64_t>(v.kind) << 56) | (static_cast<uint64_t>(v.unfilteredLoad ? 1u : 0u) << 63));
         }
         mix(data.samplers.size());
         for (const auto &v : data.samplers) {
@@ -203,10 +203,11 @@ namespace sky::aurora {
         append(draft.uniforms, FrameBufferBindingKind::UNIFORM);
         append(draft.storage, FrameBufferBindingKind::STORAGE);
         for (const auto &value : draft.images)
-            bindings.images.push_back({value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::SAMPLED});
-        for (const auto &value : draft.inputAttachments)
             bindings.images.push_back(
-                {value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::INPUT_ATTACHMENT});
+                {value.set, value.binding, value.image, value.view, FrameAccessMode::READ, FrameImageBindingKind::SAMPLED, value.unfilteredLoad});
+        for (const auto &value : draft.inputAttachments)
+            bindings.images.push_back({value.set, value.binding, value.image, value.view, FrameAccessMode::READ,
+                                       FrameImageBindingKind::INPUT_ATTACHMENT, value.unfilteredLoad});
         bindings.samplers = std::move(draft.samplers);
         return FreezeGroups(draw.shader, std::move(bindings), draw.groups);
     }
@@ -257,12 +258,12 @@ namespace sky::aurora {
         for (const auto &value : draft.images) {
             if (!occupy(value.set, value.binding))
                 return InvalidBindingGroup("Invalid or duplicate image group binding");
-            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::SAMPLED});
+            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::SAMPLED, value.unfilteredLoad});
         }
         for (const auto &value : draft.inputAttachments) {
             if (!occupy(value.set, value.binding))
                 return InvalidBindingGroup("Invalid or duplicate image group binding");
-            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::INPUT_ATTACHMENT});
+            data.images.push_back({value.binding, value.image, value.view, FrameImageBindingKind::INPUT_ATTACHMENT, value.unfilteredLoad});
         }
         for (auto &value : draft.samplers) {
             if (!occupy(value.set, value.binding))
@@ -295,8 +296,8 @@ namespace sky::aurora {
             }
             for (const auto &binding : data.images) {
                 const auto *useOverride = FindBinding(use.imageUses, binding.binding);
-                result.images.push_back(
-                    {set, binding.binding, binding.image, binding.view, useOverride ? useOverride->access : FrameAccessMode::READ, binding.kind});
+                result.images.push_back({set, binding.binding, binding.image, binding.view,
+                                         useOverride ? useOverride->access : FrameAccessMode::READ, binding.kind, binding.unfilteredLoad});
             }
             for (const auto &binding : data.samplers)
                 result.samplers.push_back({set, binding.binding, binding.sampler});
@@ -319,9 +320,9 @@ namespace sky::aurora {
         }
         for (const auto &binding : bindings.images) {
             if (binding.kind == FrameImageBindingKind::INPUT_ATTACHMENT)
-                result.inputAttachments.push_back({binding.set, binding.binding, binding.image, binding.view});
+                result.inputAttachments.push_back({binding.set, binding.binding, binding.image, binding.view, binding.unfilteredLoad});
             else
-                result.images.push_back({binding.set, binding.binding, binding.image, binding.view});
+                result.images.push_back({binding.set, binding.binding, binding.image, binding.view, binding.unfilteredLoad});
         }
         result.samplers = bindings.samplers;
         return result;
@@ -351,6 +352,8 @@ namespace sky::aurora {
                 const auto *bound = FindBinding(group.images, image.binding);
                 if (!bound || bound->image.index >= data.images.size())
                     return InvalidBindingGroup("Missing or out-of-range sampled image binding");
+                if (bound->unfilteredLoad)
+                    continue;
                 const auto format = data.images[bound->image.index].descriptor.format;
                 if ((format != PixelFormat::RGBA32_SFLOAT && format != PixelFormat::RG32_SFLOAT && format != PixelFormat::R32_SFLOAT &&
                      format != PixelFormat::D32) ||
@@ -451,7 +454,7 @@ namespace sky::aurora {
             return false;
         const auto imageKey = [](const FrameGroupImageBinding &v) {
             return std::tie(v.binding, v.image.graph, v.image.index, v.view.type, v.view.baseMip, v.view.mipCount, v.view.baseLayer,
-                            v.view.layerCount, v.kind);
+                            v.view.layerCount, v.kind, v.unfilteredLoad);
         };
         if (compare(x.images, y.images, imageKey))
             return true;
@@ -486,7 +489,7 @@ namespace sky::aurora {
             const auto &l = x.images[i], &r = y.images[i];
             if (l.binding != r.binding || l.image != r.image || l.view.type != r.view.type || l.view.baseMip != r.view.baseMip ||
                 l.view.mipCount != r.view.mipCount || l.view.baseLayer != r.view.baseLayer || l.view.layerCount != r.view.layerCount ||
-                l.kind != r.kind)
+                l.kind != r.kind || l.unfilteredLoad != r.unfilteredLoad)
                 return false;
         }
         for (size_t i = 0; i < x.samplers.size(); ++i) {

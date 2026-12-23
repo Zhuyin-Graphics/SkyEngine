@@ -75,9 +75,10 @@ namespace sky::aurora {
         BindlessHandle   bindless;
         uint64_t         gpuBytes          = 0;
         uint32_t         refCount          = 0;
-        uint64_t         pinnedUntilSerial = 0;
+        uint64_t         pinnedUntilSerial   = 0;
         uint64_t         pendingUploadSerial = 0;
-        bool             registerBindless  = false;
+        uint32_t         pendingUploadCount  = 0;
+        bool             registerBindless    = false;
         std::string      lastError;
         uint32_t         lruPrev = UINT32_MAX;
         uint32_t         lruNext = UINT32_MAX;
@@ -252,14 +253,16 @@ namespace sky::aurora {
 
         struct PendingTextureUpload {
             TextureResHandle   handle;
-            uint64_t           revision        = 0;
-            bool               isHotReload     = false;
+            uint64_t           revision          = 0;
+            bool               isHotReload       = false;
             DecodedTextureData decoded;
-            uint64_t           cpuBytes        = 0;
-            uint64_t           stagedGpuBytes  = 0;
+            uint64_t           cpuBytes          = 0;
+            uint64_t           stagedGpuBytes    = 0;
             ImageHandle        stagedImage;
-            uint32_t           uploadedMipMask = 0;
-            uint32_t           nextMipCursor   = 0;
+            bool               stagedOwnedBySlot = false;
+            uint64_t           lastUploadSerial  = 0;
+            uint32_t           minUploadedMip    = UINT32_MAX;
+            uint32_t           nextMipCursor     = 0;
         };
 
         struct PendingMeshUpload {
@@ -270,14 +273,36 @@ namespace sky::aurora {
             uint64_t        cpuBytes    = 0;
         };
 
+        struct StagedMeshSwapData {
+            uint32_t                                    vertexSemanticMask = 0;
+            AABB                                        bounds;
+            std::vector<MeshLodRange>                   lods;
+            GeometryPoolAllocation                      vertexAlloc{};
+            GeometryPoolAllocation                      indexAlloc{};
+            uint64_t                                    gpuBytes          = 0;
+            bool                                        retainCpuGeometry = false;
+            std::shared_ptr<const std::vector<uint8_t>> cpuVertices;
+            std::shared_ptr<const std::vector<uint8_t>> cpuIndices;
+        };
+
         struct InflightUploadTicket {
-            uint64_t serial          = 0;
-            uint64_t bytes           = 0;
-            bool     isTexture       = false;
-            bool     isFullCompletion = true;
-            uint32_t topMip          = 0;
-            TextureResHandle textureHandle;
-            MeshResHandle    meshHandle;
+            uint64_t                            serial           = 0;
+            uint64_t                            submitSerial     = 0;
+            uint64_t                            bytes            = 0;
+            uint64_t                            revision         = 0;
+            bool                                isTexture              = false;
+            bool                                isFullCompletion       = true;
+            bool                                isHotReloadSwap        = false;
+            bool                                isStagedIntermediate   = false;
+            bool                                requireNewerRevision   = false;
+            uint32_t                            topMip           = 0;
+            TextureResHandle                    textureHandle;
+            MeshResHandle                       meshHandle;
+            ImageHandle                         stagedImage;
+            BackendImageDesc                    stagedImageDesc;
+            uint64_t                            stagedImageBytes = 0;
+            bool                                stagedRegisterBindless = false;
+            std::shared_ptr<StagedMeshSwapData> stagedMesh;
         };
 
         RenderResourceManager(IRenderBackend &backend, RenderThreadSystem &threads, SerialRetirementQueue &retirementQueue,
@@ -292,7 +317,7 @@ namespace sky::aurora {
         void OnMeshDecoded(MeshResHandle handle, uint64_t revision, bool isHotReload, std::variant<FrameError, DecodedMeshData> result);
         void OnMaterialInstancePacked(MaterialInstanceResHandle handle, uint64_t revision, std::variant<FrameError, MaterialParamBlob> result);
 
-        void                 AdvanceCompletedUploads(uint64_t completedSerial);
+        void                 AdvanceCompletedUploads(uint64_t currentSubmitSerial, uint64_t completedSerial);
         FrameOperationResult ProcessPendingUploads(uint64_t currentSubmitSerial);
         void                 EvictOverBudget(uint64_t completedSerial);
 

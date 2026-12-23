@@ -220,3 +220,49 @@ TEST(MockRenderBackendTest, BindlessHandleKindAndSeparateResourceSamplerCapaciti
     EXPECT_EQ(hSmp2.index, 0u);
     EXPECT_EQ(hSmp2.generation, hSmp.generation + 1u);
 }
+
+TEST(MockRenderBackendTest, ReadbackRejectsOutOfBoundsBufferOffsetAnd3DImageDepth)
+{
+    MockRenderBackend backend;
+
+    // 32 MiB buffer exceeds the 16 MiB shadow storage cap; readback beyond shadow cap must not unsigned-underflow.
+    BackendBufferDesc bdesc;
+    bdesc.size  = 32ull * 1024ull * 1024ull;
+    bdesc.usage = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
+    const auto buf = std::get<BufferHandle>(backend.CreateBuffer(bdesc));
+
+    FrameGraphData emptyData;
+    auto           frozen = std::make_shared<FrozenFrameGraph>(99, std::move(emptyData));
+
+    ReadbackRequest highOffsetReq;
+    highOffsetReq.requestId = 9001u;
+    highOffsetReq.kind      = ReadbackKind::BUFFER;
+    highOffsetReq.buffer    = buf;
+    highOffsetReq.offset    = 20ull * 1024ull * 1024ull;
+    highOffsetReq.size      = 16u;
+
+    const auto serial = std::get<uint64_t>(backend.ExecuteFrame(frozen, std::span<const ReadbackRequest>(&highOffsetReq, 1)));
+    backend.CompleteUpTo(serial);
+    const auto completed = backend.ConsumeCompletedReadbacks();
+    ASSERT_EQ(completed.size(), 1u);
+    EXPECT_EQ(completed[0].requestId, 9001u);
+    EXPECT_TRUE(completed[0].succeeded);
+    EXPECT_EQ(completed[0].payload.size(), 16u);
+
+    // 3D image upload with z + depth > mip depth must fail bounds validation.
+    BackendImageDesc idesc;
+    idesc.imageType = ImageType::IMAGE_3D;
+    idesc.format    = PixelFormat::RGBA8_UNORM;
+    idesc.extent    = {4u, 4u, 2u};
+    idesc.usage     = ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
+    const auto img  = std::get<ImageHandle>(backend.CreateImage(idesc));
+
+    StreamingUploadBatch bad3d;
+    bad3d.images.push_back({img, 0, 0, {0, 0, 1}, {4, 4, 2}, 16, std::vector<uint8_t>(4u * 4u * 2u * 4u, 0u)});
+    const auto uploadRes = backend.SubmitUploadBatch(bad3d);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(uploadRes));
+    EXPECT_EQ(std::get<FrameError>(uploadRes).code, FrameErrorCode::INVALID_ARGUMENT);
+
+    (void)backend.DestroyBuffer(buf);
+    (void)backend.DestroyImage(img);
+}

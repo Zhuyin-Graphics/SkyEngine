@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -54,10 +55,13 @@ namespace sky::aurora {
         std::variant<FrameError, BindlessHandle> RegisterSampler(Sampler *sampler);
         FrameOperationResult                     Unregister(BindlessHandle handle) noexcept;
 
-        // Declares GPU residency for all live bindless resources and heaps on render/compute encoders.
-        void EncodeResidency(void *nativeEncoder, bool isRenderEncoder) const noexcept;
+        // Declares GPU residency for live bindless resources and heaps, excluding active render attachments.
+        void EncodeResidency(void                     *nativeEncoder,
+                             bool                      isRenderEncoder,
+                             std::span<void *const>    excludedResources = {}) const noexcept;
 
     private:
+        void ShutdownLocked() noexcept;
         struct ResidentSlot {
             void *resource = nullptr; // Retained id<MTLResource>
             void *heap     = nullptr; // Borrowed id<MTLHeap> owned by resource

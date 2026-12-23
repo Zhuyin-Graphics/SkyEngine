@@ -227,13 +227,20 @@ namespace sky::aurora {
         const void *block  = AccumulatePushConstant(pushConstantBlock, shader->GetPushConstantSize(), offset, size, data, length);
 
         id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)renderEncoder;
+        const uint32_t vsSlot           = shader->GetPushConstantSlot(0);
+        const uint32_t fsSlot           = shader->GetPushConstantSlot(1);
+        const bool     hasStageSlots    = vsSlot != UINT32_MAX || fsSlot != UINT32_MAX;
         if (stages & ShaderStageFlagBit::VS) {
-            const uint32_t vsSlot = shader->GetPushConstantSlot(0);
-            [enc setVertexBytes:block length:length atIndex:(vsSlot != UINT32_MAX ? vsSlot : shader->GetPushConstantSlot())];
+            const uint32_t slot = hasStageSlots ? vsSlot : shader->GetPushConstantSlot();
+            if (slot != UINT32_MAX) {
+                [enc setVertexBytes:block length:length atIndex:slot];
+            }
         }
         if (stages & ShaderStageFlagBit::FS) {
-            const uint32_t fsSlot = shader->GetPushConstantSlot(1);
-            [enc setFragmentBytes:block length:length atIndex:(fsSlot != UINT32_MAX ? fsSlot : shader->GetPushConstantSlot())];
+            const uint32_t slot = hasStageSlots ? fsSlot : shader->GetPushConstantSlot();
+            if (slot != UINT32_MAX) {
+                [enc setFragmentBytes:block length:length atIndex:slot];
+            }
         }
     }
 

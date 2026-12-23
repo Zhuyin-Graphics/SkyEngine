@@ -64,15 +64,16 @@ namespace sky::aurora {
             {
             }
 
-            void Encode(const VulkanDeviceFunctions     &fn,
-                        VkCommandBuffer                  command,
-                        CommandBuffer                   &rhi,
-                        std::span<const VkCommandBuffer> fragments) noexcept override
+            void Encode(const VulkanDeviceFunctions    &fn,
+                        VkCommandBuffer                 command,
+                        CommandBuffer                  &rhi,
+                        std::span<const VkCommandBuffer> fragments,
+                        const VulkanFrameHeapBindState *heapBind = nullptr) noexcept override
             {
                 const auto querySlotOf = [this](uint32_t logicalPass) { return QuerySlot(logicalPass); };
                 for (const auto &step : steps) {
-                    if (EncodeVulkanCommonStep<decltype(step), RenderPassClearStep>(fn, command, rhi, *bindingBackend, profilePool, querySlotOf, step,
-                                                                                    encodeError)) {
+                    if (EncodeVulkanCommonStep<decltype(step), RenderPassClearStep>(fn, command, rhi, *bindingBackend, heapBind, profilePool,
+                                                                                    querySlotOf, step, encodeError)) {
                         if (encodeError)
                             return;
                         continue;

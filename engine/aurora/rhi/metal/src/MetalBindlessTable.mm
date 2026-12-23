@@ -9,7 +9,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <unordered_set>
+#include <algorithm>
+#include <cstring>
+#include <vector>
 
 static const char *TAG = "AuroraMetalBindless";
 
@@ -27,6 +29,11 @@ namespace sky::aurora {
     void MetalBindlessTable::Shutdown() noexcept
     {
         std::lock_guard lock(writeMutex);
+        ShutdownLocked();
+    }
+
+    void MetalBindlessTable::ShutdownLocked() noexcept
+    {
         @autoreleasepool {
             for (auto &entry : residentSlots) {
                 if (entry.resource != nullptr) {
@@ -52,7 +59,8 @@ namespace sky::aurora {
 
     bool MetalBindlessTable::Init(uint32_t maxResources, uint32_t maxSamplers)
     {
-        Shutdown();
+        std::lock_guard lock(writeMutex);
+        ShutdownLocked();
         if (maxResources == 0u || maxSamplers == 0u) {
             return false;
         }
@@ -85,9 +93,6 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> MetalBindlessTable::RegisterImage(Image *image, BindlessResourceKind kind)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
-        }
         if (kind != BindlessResourceKind::SAMPLED_IMAGE && kind != BindlessResourceKind::STORAGE_IMAGE) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image requires SAMPLED_IMAGE or STORAGE_IMAGE kind"};
         }
@@ -105,16 +110,19 @@ namespace sky::aurora {
             if (tex == nil) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Metal bindless image has no native MTLTexture"};
             }
+            std::lock_guard lock(writeMutex);
+            if (!initialized || resourceTableBuffer == nullptr) {
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
+            }
             auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(mtlImg->GetNativeHandle()));
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }
             const auto handle = std::get<BindlessHandle>(allocated);
 
-            std::lock_guard lock(writeMutex);
-            auto           *table  = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
-            table[handle.index]    = tex.gpuResourceID._impl;
-            auto &resSlot          = residentSlots[handle.index];
+            auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
+            table[handle.index] = tex.gpuResourceID._impl;
+            auto &resSlot       = residentSlots[handle.index];
             if (resSlot.resource != nullptr) {
                 (void)(__bridge_transfer id<MTLResource>)resSlot.resource;
             }
@@ -131,9 +139,6 @@ namespace sky::aurora {
     std::variant<FrameError, BindlessHandle>
     MetalBindlessTable::RegisterBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
-        }
         if (kind != BindlessResourceKind::STORAGE_BUFFER && kind != BindlessResourceKind::UNIFORM_BUFFER) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer requires STORAGE_BUFFER or UNIFORM_BUFFER kind"};
         }
@@ -158,16 +163,19 @@ namespace sky::aurora {
             if (buf == nil) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Metal bindless buffer has no native MTLBuffer"};
             }
+            std::lock_guard lock(writeMutex);
+            if (!initialized || resourceTableBuffer == nullptr) {
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
+            }
             auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(mtlBuf->GetNativeHandle()));
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }
             const auto handle = std::get<BindlessHandle>(allocated);
 
-            std::lock_guard lock(writeMutex);
-            auto           *table = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
-            table[handle.index]   = buf.gpuAddress + offset;
-            auto &resSlot         = residentSlots[handle.index];
+            auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
+            table[handle.index] = buf.gpuAddress + offset;
+            auto &resSlot       = residentSlots[handle.index];
             if (resSlot.resource != nullptr) {
                 (void)(__bridge_transfer id<MTLResource>)resSlot.resource;
             }
@@ -183,9 +191,6 @@ namespace sky::aurora {
 
     std::variant<FrameError, BindlessHandle> MetalBindlessTable::RegisterSampler(Sampler *sampler)
     {
-        if (!initialized) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
-        }
         if (!sampler || sampler->GetDevice() != &device) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless sampler belongs to another device or is null"};
         }
@@ -195,15 +200,18 @@ namespace sky::aurora {
             if (smp == nil) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Metal bindless sampler has no native MTLSamplerState"};
             }
+            std::lock_guard lock(writeMutex);
+            if (!initialized || samplerTableBuffer == nullptr) {
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires macOS 13+ / iOS 16+"};
+            }
             auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, reinterpret_cast<uint64_t>(mtlSmp->GetNativeHandle()));
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }
             const auto handle = std::get<BindlessHandle>(allocated);
 
-            std::lock_guard lock(writeMutex);
-            auto           *table = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)samplerTableBuffer contents]);
-            table[handle.index]   = smp.gpuResourceID._impl;
+            auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)samplerTableBuffer contents]);
+            table[handle.index] = smp.gpuResourceID._impl;
             return handle;
         }
         return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table unavailable"};
@@ -211,6 +219,7 @@ namespace sky::aurora {
 
     FrameOperationResult MetalBindlessTable::Unregister(BindlessHandle handle) noexcept
     {
+        std::lock_guard lock(writeMutex);
         if (!initialized) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table is not initialized"};
         }
@@ -218,14 +227,17 @@ namespace sky::aurora {
         if (std::holds_alternative<FrameError>(freed)) {
             return freed;
         }
-        std::lock_guard lock(writeMutex);
         if (handle.kind == BindlessResourceKind::SAMPLER) {
-            auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)samplerTableBuffer contents]);
-            table[handle.index] = 0ull;
+            if (samplerTableBuffer != nullptr) {
+                auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)samplerTableBuffer contents]);
+                table[handle.index] = 0ull;
+            }
         } else if (handle.index < residentSlots.size()) {
-            auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
-            table[handle.index] = 0ull;
-            auto &resSlot       = residentSlots[handle.index];
+            if (resourceTableBuffer != nullptr) {
+                auto *table         = static_cast<uint64_t *>([(__bridge id<MTLBuffer>)resourceTableBuffer contents]);
+                table[handle.index] = 0ull;
+            }
+            auto &resSlot = residentSlots[handle.index];
             if (resSlot.resource != nullptr) {
                 (void)(__bridge_transfer id<MTLResource>)resSlot.resource;
                 resSlot.resource = nullptr;
@@ -236,25 +248,54 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    void MetalBindlessTable::EncodeResidency(void *nativeEncoder, bool isRenderEncoder) const noexcept
+    void MetalBindlessTable::EncodeResidency(void                   *nativeEncoder,
+                                             bool                    isRenderEncoder,
+                                             std::span<void *const>  excludedResources) const noexcept
     {
-        if (!initialized || nativeEncoder == nullptr || slots.LiveResourceCount() == 0u) {
+        if (nativeEncoder == nullptr) {
             return;
         }
         std::lock_guard lock(writeMutex);
-        std::unordered_set<void *> seenHeaps;
+        if (!initialized || slots.LiveResourceCount() == 0u) {
+            return;
+        }
+        auto isExcluded = [&](void *res) -> bool {
+            for (void *ex : excludedResources) {
+                if (ex == res) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        // Small inline deduplication for resident MTLHeaps; writable heap resources still require useResource:usage:.
+        void    *seenHeaps[32]{};
+        uint32_t seenHeapCount = 0u;
+        auto     recordHeap    = [&](void *heap) -> bool {
+            for (uint32_t i = 0; i < seenHeapCount; ++i) {
+                if (seenHeaps[i] == heap) {
+                    return false;
+                }
+            }
+            if (seenHeapCount < 32u) {
+                seenHeaps[seenHeapCount++] = heap;
+            }
+            return true;
+        };
+
         if (isRenderEncoder) {
             id<MTLRenderCommandEncoder> enc    = (__bridge id<MTLRenderCommandEncoder>)nativeEncoder;
             const MTLRenderStages       stages = MTLRenderStageVertex | MTLRenderStageFragment;
             for (const auto &entry : residentSlots) {
-                if (!entry.alive || entry.resource == nullptr) {
+                if (!entry.alive || entry.resource == nullptr || isExcluded(entry.resource)) {
                     continue;
                 }
                 if (entry.heap != nullptr) {
-                    if (seenHeaps.insert(entry.heap).second) {
+                    if (recordHeap(entry.heap)) {
                         [enc useHeap:(__bridge id<MTLHeap>)entry.heap stages:stages];
                     }
-                    continue;
+                    if (!entry.writable) {
+                        continue;
+                    }
                 }
                 const MTLResourceUsage usage = entry.writable ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
                 [enc useResource:(__bridge id<MTLResource>)entry.resource usage:usage stages:stages];
@@ -262,14 +303,16 @@ namespace sky::aurora {
         } else {
             id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)nativeEncoder;
             for (const auto &entry : residentSlots) {
-                if (!entry.alive || entry.resource == nullptr) {
+                if (!entry.alive || entry.resource == nullptr || isExcluded(entry.resource)) {
                     continue;
                 }
                 if (entry.heap != nullptr) {
-                    if (seenHeaps.insert(entry.heap).second) {
+                    if (recordHeap(entry.heap)) {
                         [enc useHeap:(__bridge id<MTLHeap>)entry.heap];
                     }
-                    continue;
+                    if (!entry.writable) {
+                        continue;
+                    }
                 }
                 const MTLResourceUsage usage = entry.writable ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
                 [enc useResource:(__bridge id<MTLResource>)entry.resource usage:usage];

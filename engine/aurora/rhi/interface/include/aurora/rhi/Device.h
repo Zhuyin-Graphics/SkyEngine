@@ -82,11 +82,7 @@ namespace sky::aurora {
         bool anisotropyEnable = false;
         bool isUMA            = false;
 
-        // Clip-space Y axis of the backend's NDC:
-        //   true  -> +Y points down (Vulkan; NDC origin top-left)
-        //   false -> +Y points up   (D3D12 / Metal; NDC origin bottom-left)
-        // Projection builders authored for a +Y-up convention must flip Y when
-        // this is true. The backend fills it in UpdateDeviceCaps().
+        // Clip-space Y axis of the backend's FrameGraph NDC (unified to +Y up across Vulkan/DX12/Metal).
         bool     clipSpaceYDown                    = false;
         bool     supportsTransientHeapAliasing     = false;
         bool     supportsMemoryless                = false;

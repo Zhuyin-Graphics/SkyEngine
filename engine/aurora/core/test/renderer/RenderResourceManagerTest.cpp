@@ -388,14 +388,22 @@ TEST(RenderResourceManagerTest, AtomicHotReloadRetiresOldBySerialAndPreservesPri
     EXPECT_EQ(slot->gpuImage, oldImage);
     EXPECT_EQ(slot->bindingVersion, oldBindingVersion);
 
-    // Pin oldImage until serial + 10, then perform successful atomic hot-reload rev 3.
-    const uint64_t pinSerial = serial + 10;
+    // Pin oldImage until pinSerial, then perform successful atomic hot-reload rev 3.
+    const uint64_t pinSerial = std::max(serial, backend.GetLastSubmittedSerial()) + 10;
     mgr.PinTexture(tex, pinSerial);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureHotReload(
         tex, 3,
         [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(4u, 4u, 0x99u, 1u, true); })));
     threads.BackgroundPool().WaitIdle();
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1, pinSerial - 1)));
+    // Submit hot-reload upload; while GPU transfer is still in-flight, oldImage remains active!
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1, backend.PollCompletedSerial())));
+    EXPECT_EQ(slot->gpuImage, oldImage);
+    const uint64_t uploadSerial = backend.GetLastSubmittedSerial();
+    ASSERT_LT(uploadSerial, pinSerial);
+
+    // Completing uploadSerial (< pinSerial) atomically swaps to the new image while keeping oldImage pinned in retirement queue!
+    backend.CompleteUpTo(uploadSerial);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 2, uploadSerial)));
 
     EXPECT_NE(slot->gpuImage, oldImage);
     EXPECT_EQ(slot->revision, 3u);
@@ -409,7 +417,6 @@ TEST(RenderResourceManagerTest, AtomicHotReloadRetiresOldBySerialAndPreservesPri
     EXPECT_TRUE(std::holds_alternative<std::vector<uint8_t>>(backend.ReadMockImage(oldImage)));
 
     // Completing pinSerial deterministically retires oldImage and its bindless slot.
-    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(pinSerial + 1, pinSerial)));
     EXPECT_EQ(retire.PendingCount(), 0u);
     EXPECT_TRUE(std::holds_alternative<FrameError>(backend.ReadMockImage(oldImage)));
@@ -702,19 +709,23 @@ TEST(RenderResourceManagerTest, RenderResourceManagerPoolsStaticMeshesWithHotRel
     EXPECT_EQ(bigSlot->vertexPoolPage, UINT32_MAX);
     EXPECT_EQ(bigSlot->indexPoolPage, 0u);
 
-    // Hot-reload mesh 0 while pinned -> allocates new sub-range and retires old sub-range only after pinSerial.
+    // Hot-reload mesh 0 while pinned -> swaps only after GPU upload completes, and retires old sub-range only after pinSerial.
     const uint64_t oldOffset = firstSlot->vertexBufferOffset;
-    const uint64_t pinSerial = serial + 10u;
+    const uint64_t pinSerial = std::max(serial, backend.GetLastSubmittedSerial()) + 10u;
     mgr.PinMesh(meshes[0], pinSerial);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMeshHotReload(
         meshes[0], 2u,
         [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedMeshData> { return MakeTestMesh(192u, 96u, 0xEEu, false); })));
     threads.BackgroundPool().WaitIdle();
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1u, pinSerial - 1u)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1u, backend.PollCompletedSerial())));
+    EXPECT_EQ(firstSlot->vertexBufferOffset, oldOffset);
+    const uint64_t meshUploadSerial = backend.GetLastSubmittedSerial();
+    ASSERT_LT(meshUploadSerial, pinSerial);
+    backend.CompleteUpTo(meshUploadSerial);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 2u, meshUploadSerial)));
     EXPECT_NE(firstSlot->vertexBufferOffset, oldOffset);
     EXPECT_GE(retire.PendingCount(), 1u);
 
-    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(pinSerial + 1u, pinSerial)));
     EXPECT_EQ(retire.PendingCount(), 0u);
     const auto updatedPageBytes = std::get<std::vector<uint8_t>>(backend.ReadMockBuffer(firstSlot->vertexBuffer));
@@ -739,4 +750,207 @@ TEST(RenderResourceManagerTest, RenderResourceManagerPoolsStaticMeshesWithHotRel
     EXPECT_EQ(counts.images, 0u);
     EXPECT_EQ(counts.buffers, 0u);
     EXPECT_EQ(counts.bindless, 0u);
+}
+
+TEST(RenderResourceManagerTest, UnifiedGeometryPoolDedicatedCapacityAndDoubleFreeProtection)
+{
+    MockRenderBackend         backend;
+    UnifiedGeometryPoolConfig cfg;
+    cfg.vertexPageBytes = 1024u;
+    cfg.indexPageBytes  = 512u;
+    UnifiedGeometryPool pool(backend, cfg);
+
+    const auto pooled = std::get<GeometryPoolAllocation>(pool.AllocateVertices(128u));
+    const auto huge   = std::get<GeometryPoolAllocation>(pool.AllocateVertices(2048u));
+    EXPECT_LE(pool.UsedBytes(), pool.CapacityBytes());
+    EXPECT_EQ(pool.CapacityBytes(), 1024u + 2048u);
+
+    // Duplicate Free on both pooled and dedicated allocations must be safely ignored.
+    pool.Free(pooled);
+    pool.Free(pooled);
+    EXPECT_EQ(pool.UsedBytes(), 2048u);
+    EXPECT_EQ(pool.FreeBlockCount(false, 0u), 1u);
+
+    pool.Free(huge);
+    pool.Free(huge);
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+    EXPECT_EQ(pool.DedicatedBufferCount(), 0u);
+    EXPECT_EQ(pool.TrimEmptyPages(), 1u);
+    EXPECT_EQ(backend.GetLiveResourceCounts().buffers, 0u);
+}
+
+TEST(RenderResourceManagerTest, ProtectsMidStreamDestroyOversizedItemAndDuplicateTemplate)
+{
+    MockRenderBackend backend;
+    auto              threadsVar = RenderThreadSystem::Create({.frameWorkers = 2, .backgroundWorkers = 1});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadsVar));
+    auto                 &threads = *std::get<std::unique_ptr<RenderThreadSystem>>(threadsVar);
+    SerialRetirementQueue retire;
+
+    RenderResourceBudgetConfig budget;
+    budget.maxUploadBytesPerFrame = 128u;
+    budget.maxInflightUploadBytes = 128u;
+    auto mgrVar                   = RenderResourceManager::Create(backend, threads, retire, budget);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrVar));
+    auto &mgr = *std::get<std::unique_ptr<RenderResourceManager>>(mgrVar);
+
+    RenderResourceHandlePool pool;
+    // 1. Mid-stream destroy of a multi-mip texture must not double-destroy or leak stagedImage.
+    const auto tex = pool.AllocateTexture();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureLoad(
+        tex, Uuid::CreateWithSeed(701), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(16u, 16u, 0x33u, 3u, false); })));
+    threads.BackgroundPool().WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(1u, backend.PollCompletedSerial())));
+    ASSERT_GT(mgr.PendingUploadCount(), 0u);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.DestroyTexture(tex, 1u)));
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(2u, backend.PollCompletedSerial())));
+    EXPECT_EQ(mgr.PendingUploadCount(), 0u);
+
+    // 2. Single oversized texture larger than maxInflightUploadBytes (128B) must still make progress when inflight == 0.
+    const auto bigTex = pool.AllocateTexture();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureLoad(
+        bigTex, Uuid::CreateWithSeed(702), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(8u, 8u, 0x55u, 1u, false); })));
+    uint64_t serial = 2u;
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    ASSERT_NE(mgr.FindTextureReadOnly(bigTex), nullptr);
+    EXPECT_EQ(mgr.FindTextureReadOnly(bigTex)->state, ResidencyState::RESIDENT);
+
+    // 3. Duplicate RegisterMaterialTemplate on an already-registered handle must be rejected without leaking shaders.
+    const auto tmpl = pool.AllocateMaterialTemplate();
+    const auto sh0  = CreateMockShader(backend);
+    const auto sh1  = CreateMockShader(backend);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RegisterMaterialTemplate(tmpl, Uuid::CreateWithSeed(703), 1u, sh0, {})));
+    const auto dup = mgr.RegisterMaterialTemplate(tmpl, Uuid::CreateWithSeed(704), 2u, sh1, {});
+    EXPECT_TRUE(std::holds_alternative<FrameError>(dup));
+    (void)backend.DestroyShader(sh1);
+
+    mgr.Shutdown();
+    const auto counts = backend.GetLiveResourceCounts();
+    EXPECT_EQ(counts.images, 0u);
+    EXPECT_EQ(counts.buffers, 0u);
+    EXPECT_EQ(counts.shaders, 0u);
+}
+
+TEST(RenderResourceManagerTest, ProtectsMidStreamEvictionInterveningHotReloadAndEvictingMaterial)
+{
+    MockRenderBackend backend;
+    auto              threadsVar = RenderThreadSystem::Create({.frameWorkers = 2, .backgroundWorkers = 1});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadsVar));
+    auto                 &threads = *std::get<std::unique_ptr<RenderThreadSystem>>(threadsVar);
+    SerialRetirementQueue retire;
+
+    RenderResourceBudgetConfig budget;
+    budget.maxGpuTextureBytes     = 200u;
+    budget.maxUploadBytesPerFrame = 128u;
+    budget.maxInflightUploadBytes = 256u;
+    auto mgrVar                   = RenderResourceManager::Create(backend, threads, retire, budget);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrVar));
+    auto &mgr = *std::get<std::unique_ptr<RenderResourceManager>>(mgrVar);
+
+    RenderResourceHandlePool pool;
+    // 1. Mid-stream PARTIAL_RESIDENT texture with pending mip 0 must NOT be evicted by EvictOverBudget while streaming.
+    const auto streamTex = pool.AllocateTexture();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureLoad(
+        streamTex, Uuid::CreateWithSeed(801), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(16u, 16u, 0x41u, 3u, false); })));
+    threads.BackgroundPool().WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(1u, backend.PollCompletedSerial())));
+    ASSERT_GT(mgr.PendingUploadCount(), 0u);
+    const ImageHandle streamImg = mgr.FindTextureReadOnly(streamTex)->gpuImage;
+    ASSERT_TRUE(streamImg.IsValid());
+    // Complete mip 2/1 upload while over-budget with mip 0 still pending; must NOT evict streamImg mid-stream!
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(2u, backend.PollCompletedSerial())));
+    ASSERT_NE(mgr.FindTextureReadOnly(streamTex), nullptr);
+    EXPECT_EQ(mgr.FindTextureReadOnly(streamTex)->gpuImage, streamImg);
+    EXPECT_EQ(mgr.GetTelemetry().evictedCount, 0u);
+    // Keep referenced while completing remaining mip so it stays RESIDENT without post-completion eviction.
+    mgr.AddTextureRef(streamTex);
+    uint64_t serial = 3u;
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    ASSERT_NE(mgr.FindTextureReadOnly(streamTex), nullptr);
+    EXPECT_EQ(mgr.FindTextureReadOnly(streamTex)->state, ResidencyState::RESIDENT);
+    mgr.ReleaseTextureRef(streamTex);
+
+    // 2. Evicted texture (no GPU handle) hot-reloaded to rev=2 must update revision and reach RESIDENT (not strand).
+    const auto texA = pool.AllocateTexture();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureLoad(
+        texA, Uuid::CreateWithSeed(802), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(8u, 8u, 0x11u, 1u, false); })));
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    // texA is unreferenced and > 200B budget (256B), so EvictOverBudget evicts it!
+    ASSERT_NE(mgr.FindTextureReadOnly(texA), nullptr);
+    EXPECT_EQ(mgr.FindTextureReadOnly(texA)->state, ResidencyState::UNLOADED);
+    mgr.AddTextureRef(texA);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureHotReload(
+        texA, 2u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(8u, 8u, 0x22u, 1u, false); })));
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    ASSERT_NE(mgr.FindTextureReadOnly(texA), nullptr);
+    EXPECT_EQ(mgr.FindTextureReadOnly(texA)->state, ResidencyState::RESIDENT);
+    EXPECT_EQ(mgr.FindTextureReadOnly(texA)->revision, 2u);
+
+    // 3. Hot-reload swap must retire old GPU image at currentSubmitSerial (keeping it alive while intervening frame is in flight).
+    const ImageHandle oldImg = mgr.FindTextureReadOnly(texA)->gpuImage;
+    ASSERT_TRUE(oldImg.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestTextureHotReload(
+        texA, 3u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedTextureData> { return MakeTestTexture(8u, 8u, 0x33u, 1u, false); })));
+    threads.BackgroundPool().WaitIdle();
+    const uint64_t beforeSubmit = backend.GetLastSubmittedSerial();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(beforeSubmit, backend.PollCompletedSerial())));
+    const uint64_t uploadSerial = backend.GetLastSubmittedSerial();
+    ASSERT_GT(uploadSerial, beforeSubmit);
+    // Simulate intervening frame submitted at currentSubmitSerial = uploadSerial + 1 while uploadSerial completes.
+    backend.CompleteUpTo(uploadSerial);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(uploadSerial + 1u, uploadSerial)));
+    // New image is swapped in, and oldImg MUST still be alive until completedSerial reaches uploadSerial + 1!
+    EXPECT_NE(mgr.FindTextureReadOnly(texA)->gpuImage, oldImg);
+    EXPECT_TRUE(std::holds_alternative<std::vector<uint8_t>>(backend.ReadMockImage(oldImg)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(uploadSerial + 2u, uploadSerial + 1u)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(backend.ReadMockImage(oldImg)));
+
+    // 4. DestroyMaterialInstance on pinned EVICTING instance ignores late pack completion and rejects new packs.
+    const auto tmpl = pool.AllocateMaterialTemplate();
+    const auto inst = pool.AllocateMaterialInstance();
+    const auto sh   = CreateMockShader(backend);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RegisterMaterialTemplate(tmpl, Uuid::CreateWithSeed(803), 1u, sh, {})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMaterialInstancePack(
+        inst, Uuid::CreateWithSeed(804), 1u, tmpl,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, MaterialParamBlob> {
+            MaterialParamBlob blob;
+            blob.uniformBytes = {1, 2, 3, 4};
+            return blob;
+        })));
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    ASSERT_EQ(mgr.GetTelemetry().residentInstances, 1u);
+    mgr.PinMaterialInstance(inst, serial + 10u);
+    // Queue a rev=2 pack, then destroy before draining completion.
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMaterialInstancePack(
+        inst, Uuid::CreateWithSeed(804), 2u, tmpl,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, MaterialParamBlob> {
+            MaterialParamBlob blob;
+            blob.uniformBytes = {5, 6, 7, 8};
+            return blob;
+        })));
+    threads.BackgroundPool().WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.DestroyMaterialInstance(inst)));
+    EXPECT_EQ(mgr.GetTelemetry().residentInstances, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(mgr.RequestMaterialInstancePack(
+        inst, Uuid::CreateWithSeed(804), 3u, tmpl,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, MaterialParamBlob> { return MaterialParamBlob{}; })));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1u, serial)));
+    EXPECT_EQ(mgr.GetTelemetry().residentInstances, 0u);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 11u, serial + 10u)));
+    EXPECT_EQ(mgr.FindMaterialInstanceReadOnly(inst), nullptr);
+    EXPECT_EQ(mgr.GetTelemetry().residentInstances, 0u);
+
+    mgr.Shutdown();
+    const auto counts = backend.GetLiveResourceCounts();
+    EXPECT_EQ(counts.images, 0u);
+    EXPECT_EQ(counts.buffers, 0u);
+    EXPECT_EQ(counts.shaders, 0u);
 }

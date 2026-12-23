@@ -203,6 +203,8 @@ namespace sky::aurora {
             fp = HashMixU64(fp, entry.bitOffset);
             fp = HashMixU64(fp, entry.bitWidth);
             fp = HashMixU64(fp, entry.defaultValue);
+            fp = HashMixU64(fp, static_cast<uint32_t>(entry.type));
+            fp = HashMixU64(fp, HashString(entry.symbol.GetStr()));
         }
         fingerprint = fp;
         return true;

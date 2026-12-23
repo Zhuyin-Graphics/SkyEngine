@@ -58,6 +58,7 @@ namespace sky::aurora {
         FrameOperationResult                     Unregister(BindlessHandle handle) noexcept;
 
     private:
+        void                        ShutdownLocked() noexcept;
         D3D12_CPU_DESCRIPTOR_HANDLE ResourceCpuHandle(uint32_t index) const noexcept;
         D3D12_CPU_DESCRIPTOR_HANDLE SamplerCpuHandle(uint32_t index) const noexcept;
 

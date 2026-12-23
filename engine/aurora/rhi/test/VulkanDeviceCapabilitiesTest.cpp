@@ -112,7 +112,7 @@ namespace {
             }
         }
     }
-    void VKAPI_CALL QueryProperties(VkPhysicalDevice, VkPhysicalDeviceProperties2 *value)
+    [[maybe_unused]] void VKAPI_CALL QueryProperties(VkPhysicalDevice, VkPhysicalDeviceProperties2 *value)
     {
         ++properties->calls;
         for (auto *entry = static_cast<VkBaseOutStructure *>(value->pNext); entry; entry = entry->pNext) {
@@ -603,6 +603,18 @@ TEST_F(VulkanDeviceCapabilityTest, DescriptorHeapLayoutAndStandardSpirvMappingPl
     EXPECT_EQ(resLayout.reservedOffset, resLayout.usableBytes);
     EXPECT_EQ(resLayout.reservedSize, caps.minResourceHeapReservedRange);
     EXPECT_EQ(resLayout.totalBytes, resLayout.usableBytes + caps.minResourceHeapReservedRange);
+
+    // Zero reserved range must produce reservedOffset == 0 per VK_EXT_descriptor_heap VUID.
+    auto zeroReservedCaps                        = caps;
+    zeroReservedCaps.minResourceHeapReservedRange = 0;
+    zeroReservedCaps.minSamplerHeapReservedRange  = 0;
+    const auto zeroReservedMetrics               = VulkanDescriptorHeapMetrics::FromCapabilities(zeroReservedCaps);
+    ASSERT_TRUE(zeroReservedMetrics.IsValid());
+    VulkanHeapBufferLayout zeroResLayout;
+    ASSERT_TRUE(ComputeVulkanHeapBufferLayout(zeroReservedMetrics, 100u, false, zeroResLayout));
+    EXPECT_EQ(zeroResLayout.reservedSize, 0u);
+    EXPECT_EQ(zeroResLayout.reservedOffset, 0u);
+    EXPECT_EQ(zeroResLayout.totalBytes, zeroResLayout.usableBytes);
 
     // Exceeding maxResourceHeapSize is cleanly rejected.
     VulkanHeapBufferLayout tooBig;

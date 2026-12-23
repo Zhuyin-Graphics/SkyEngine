@@ -837,11 +837,11 @@ namespace sky::aurora {
                     const uint64_t scopeKey =
                         subpass ? subpass->cacheIdentity : (dynamicScope && dynamicScope->localRead.enabled ? dynamicScope->scopeIdentity : 0);
                     const uint32_t subpassKey = subpass ? subpass->subpass : 0;
-                    auto           cached     = device.GetFramePipelineCache().Acquire(
-                        FramePipelineKey{draw, descriptor.format, lease.context.deviceEpoch, scopeKey, subpassKey},
+                    const bool useHeap = bindingBackend.UsesDescriptorHeap();
+                    auto       cached  = device.GetFramePipelineCache().Acquire(
+                        FramePipelineKey{draw, descriptor.format, lease.context.deviceEpoch, scopeKey, subpassKey, useHeap, state.blendStates},
                         [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                             CounterPtr<VulkanGraphicsPipeline> created(new VulkanGraphicsPipeline(device));
-                            const bool                         useHeap = bindingBackend.UsesDescriptorHeap();
                             const bool                         ok      =
                                 subpass ? created->Init(descriptor, *subpass, useHeap)
                                         : created->Init(descriptor, dynamicScope ? &dynamicScope->localRead : nullptr, useHeap);
@@ -935,10 +935,11 @@ namespace sky::aurora {
             step.indirectOffset   = arguments.offset;
         }
         step.layout   = shader->GetPipelineLayout();
-        auto pipeline = device.GetFrameComputePipelineCache().Acquire(
-            FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
+        const bool useHeap  = bindingBackend.UsesDescriptorHeap();
+        auto       pipeline = device.GetFrameComputePipelineCache().Acquire(
+            FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch, useHeap}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                 CounterPtr<VulkanComputePipeline> created(new VulkanComputePipeline(device));
-                if (!created->Init(ComputePipeline::Descriptor{shader}, bindingBackend.UsesDescriptorHeap())) {
+                if (!created->Init(ComputePipeline::Descriptor{shader}, useHeap)) {
                     if (created->GetCreateResult() != VK_SUCCESS)
                         return VulkanFrameError(created->GetCreateResult(), FrameErrorCode::COMPILE_FAILED);
                     return FrameError{FrameErrorCode::COMPILE_FAILED, "Compute pipeline creation failed"};
@@ -1076,6 +1077,16 @@ namespace sky::aurora {
             }
         }
     }
+    void RebindVulkanDescriptorHeaps(const VulkanDeviceFunctions    &fn,
+                                     VkCommandBuffer                 command,
+                                     const IVulkanBindingBackend    &bindingBackend,
+                                     const VulkanFrameHeapBindState *heapBind) noexcept
+    {
+        if (heapBind && heapBind->enabled) {
+            bindingBackend.BeginCommandBuffer(fn, command, *heapBind);
+        }
+    }
+
     std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
     PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept
     {
@@ -1087,15 +1098,15 @@ namespace sky::aurora {
             return FrameNoWork{};
         const auto &data = graph.GetData();
 
-        const auto           &caps         = device.GetCapability();
-        const bool            hasLocalRead = caps.supportsTileLocalRead;
+        const auto           &caps                = device.GetCapability();
+        const bool            hasDynamicLocalRead = caps.supportsDynamicRenderingLocalRead;
         RenderPassMergePolicy policy{};
-        policy.allowPassClustering             = dynamicRendering ? hasLocalRead : true;
-        policy.allowSubpassMerge               = dynamicRendering ? hasLocalRead : true;
-        policy.allowInputAttachments           = hasLocalRead;
+        policy.allowPassClustering             = dynamicRendering ? hasDynamicLocalRead : true;
+        policy.allowSubpassMerge               = dynamicRendering ? hasDynamicLocalRead : true;
+        policy.allowInputAttachments           = caps.supportsTileLocalRead;
         policy.allowDepthInputAttachment       = caps.supportsDepthTileLocalRead;
-        policy.allowIndependentOutputRemapping = !caps.tileLocalReadRequiresAlignedSlots;
-        policy.allowSparseColorSlots           = dynamicRendering ? hasLocalRead : true;
+        policy.allowIndependentOutputRemapping = dynamicRendering ? hasDynamicLocalRead : !caps.tileLocalReadRequiresAlignedSlots;
+        policy.allowSparseColorSlots           = dynamicRendering ? hasDynamicLocalRead : true;
         policy.allowTailResolveMerge           = !dynamicRendering;
         policy.supportsMemoryless              = caps.supportsMemoryless;
         policy.elideDeadTransientStores        = true;

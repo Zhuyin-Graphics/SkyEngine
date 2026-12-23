@@ -193,6 +193,7 @@ namespace sky::aurora::detail {
         ShaderResources                                                                                shaders;
         std::function<AssetPtr(const Uuid &)>                                                          loader;
         std::map<Uuid, AssetPtr>                                                                       assets;
+        std::map<Uuid, Uuid>                                                                           materialParents;
         std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool, bool>, CacheEntry<SceneMeshResources>>    cache;
         std::map<std::tuple<Uuid, Uuid, Uuid, Uuid, API, uint64_t>, CacheEntry<SceneSkeletalResources>> skeletalCache;
         std::map<std::tuple<Uuid, API, uint64_t, uint16_t, bool>, CacheEntry<SceneMaterialResources>>  materialCache;
@@ -206,6 +207,7 @@ namespace sky::aurora::detail {
         std::mutex                                                                                     watchMutex;
         std::unordered_set<Uuid>                                                                       watchedDirty;
         uint64_t                                                                                       lastManualRevision = 1;
+        uint64_t                                                                                       lastWatchedSerial  = 0;
         uint64_t                                                                                       lastProductSerial  = AssetManager::Get()->GetProductChangeSerial();
         const ISkeletalRigSource                                                                      *lastRigSource      = Interface<ISkeletalRigSource>::Get()->GetApi();
         uint64_t                                                                                       lastRigSerial      = lastRigSource ? lastRigSource->GetChangeSerial() : 0u;

@@ -100,7 +100,12 @@ int main(int argc, char **argv)
     GlobalVariantLayout        pipelineLayout;
     std::string                layoutError;
     const ShaderVariantSchema *pipelineSchema = nullptr;
-    if (pipelineLayout.Load(source, "aurora/config/pipeline_variants.json", &layoutError)) {
+    std::string                pipelineConfigContent;
+    if (source.ReadFile("aurora/config/pipeline_variants.json", pipelineConfigContent)) {
+        if (!pipelineLayout.Load(source, "aurora/config/pipeline_variants.json", &layoutError)) {
+            std::cerr << "failed to load pipeline_variants.json: " << layoutError << "\n";
+            return 1;
+        }
         pipelineSchema = &pipelineLayout.schema;
     }
 

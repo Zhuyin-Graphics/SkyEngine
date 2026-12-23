@@ -287,15 +287,21 @@ namespace sky::aurora {
     std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
     PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept;
 
+    void RebindVulkanDescriptorHeaps(const VulkanDeviceFunctions    &fn,
+                                     VkCommandBuffer                 command,
+                                     const IVulkanBindingBackend    &bindingBackend,
+                                     const VulkanFrameHeapBindState *heapBind) noexcept;
+
     template <class StepVariant, class ClearStep>
-    bool EncodeVulkanCommonStep(const VulkanDeviceFunctions &fn,
-                                VkCommandBuffer              command,
-                                CommandBuffer               &rhi,
-                                const IVulkanBindingBackend &bindingBackend,
-                                VkQueryPool                  profilePool,
-                                const auto                  &querySlotOf,
-                                const StepVariant           &step,
-                                std::optional<FrameError>   &encodeError) noexcept
+    bool EncodeVulkanCommonStep(const VulkanDeviceFunctions    &fn,
+                                VkCommandBuffer                 command,
+                                CommandBuffer                  &rhi,
+                                const IVulkanBindingBackend    &bindingBackend,
+                                const VulkanFrameHeapBindState *heapBind,
+                                VkQueryPool                     profilePool,
+                                const auto                     &querySlotOf,
+                                const StepVariant              &step,
+                                std::optional<FrameError>      &encodeError) noexcept
     {
         if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
             copy->Encode(fn, command, profilePool, querySlotOf(copy->profilePass));
@@ -309,6 +315,9 @@ namespace sky::aurora {
             if (auto result = custom->Encode(fn, command, rhi, profilePool, querySlotOf(custom->profilePass));
                 auto *error = std::get_if<FrameError>(&result)) {
                 encodeError = std::move(*error);
+            } else {
+                // Custom passes may bind legacy descriptor sets, invalidating primary CB descriptor heap bindings.
+                RebindVulkanDescriptorHeaps(fn, command, bindingBackend, heapBind);
             }
             return true;
         }

@@ -29,10 +29,13 @@ namespace sky::aurora {
         uint32_t occlusionCulled = 0;
     };
 
+    enum class HiZReductionMode : uint8_t { FARTHEST = 0, NEAREST, END };
+
     struct HiZPyramidCpu {
         uint32_t                        baseWidth  = 0;
         uint32_t                        baseHeight = 0;
         bool                            reverseZ   = false;
+        HiZReductionMode                mode       = HiZReductionMode::FARTHEST;
         std::vector<Extent2D>           extents;
         std::vector<std::vector<float>> mips;
     };
@@ -41,6 +44,7 @@ namespace sky::aurora {
         GraphImageHandle image;
         Extent2D         extent{0, 0};
         uint32_t         mipCount = 0;
+        HiZReductionMode mode     = HiZReductionMode::FARTHEST;
     };
 
     struct GpuCullPassResult {
@@ -55,8 +59,11 @@ namespace sky::aurora {
     uint32_t ComputeHiZMipCount(Extent2D extent) noexcept;
     Extent2D ComputeHiZMipExtent(Extent2D baseExtent, uint32_t mip) noexcept;
 
-    // Conservative CPU reference Hi-Z pyramid builder (min for reverse-Z, max for standard-Z).
-    HiZPyramidCpu BuildHiZPyramidCpu(std::span<const float> depthBuffer, Extent2D extent, bool reverseZ);
+    // CPU reference Hi-Z pyramid builder (FARTHEST for occlusion culling, NEAREST for SSR ray marching).
+    HiZPyramidCpu BuildHiZPyramidCpu(std::span<const float> depthBuffer,
+                                     Extent2D               extent,
+                                     bool                   reverseZ,
+                                     HiZReductionMode       mode = HiZReductionMode::FARTHEST);
 
     // Deterministic CPU reference matching GpuCull.slang (frustum + optional Hi-Z occlusion culling).
     void EvaluateGpuCullCpu(std::span<const GpuCullCandidate> candidates,
@@ -73,7 +80,11 @@ namespace sky::aurora {
         FrameOperationResult PrepareGpuCull(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
 
         std::variant<FrameError, HiZPyramidResult>
-        BuildHiZPyramid(FrameGraphBuildContext &context, GraphImageHandle sceneDepth, Extent2D extent, RenderDepthMode depthMode);
+        BuildHiZPyramid(FrameGraphBuildContext &context,
+                        GraphImageHandle        sceneDepth,
+                        Extent2D                extent,
+                        RenderDepthMode         depthMode,
+                        HiZReductionMode        mode = HiZReductionMode::FARTHEST);
 
         std::variant<FrameError, GpuCullPassResult>
         BuildGpuCullPass(FrameGraphBuildContext           &context,

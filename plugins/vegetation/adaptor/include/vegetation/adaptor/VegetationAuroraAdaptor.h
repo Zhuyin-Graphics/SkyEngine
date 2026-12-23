@@ -94,7 +94,7 @@ namespace sky::vegetation {
 
         void RegisterSpeciesBinding(uint32_t speciesIndex, const VegetationSpeciesRenderBinding &binding);
 
-        IVegetationRenderAdaptor *CreateAdaptor() override;
+        std::shared_ptr<IVegetationRenderAdaptor> CreateAdaptor() override;
 
         AuroraVegetationRenderAdaptor *GetLastCreated() const
         {

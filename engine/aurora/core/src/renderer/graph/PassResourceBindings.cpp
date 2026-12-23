@@ -102,13 +102,13 @@ namespace sky::aurora {
         data.emplace_back(name, value);
         return FrameOperationComplete{};
     }
-    FrameOperationResult PassResourceBindings::Image(Name name, GraphImageHandle image, RasterImageView view)
+    FrameOperationResult PassResourceBindings::Image(Name name, GraphImageHandle image, RasterImageView view, bool unfilteredLoad)
     {
         if (failure)
             return *failure;
         if (name.Empty() || !image.graph || image.index == UINT32_MAX)
             return Fail(Invalid("Named image requires an exact graph image"));
-        namedImages.push_back({name, image, view});
+        namedImages.push_back({name, image, view, unfilteredLoad});
         return FrameOperationComplete{};
     }
     FrameOperationResult PassResourceBindings::Fetch(Name name, GraphImageHandle image, RasterAttachmentView view)
@@ -173,14 +173,16 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    FrameOperationResult
-    PassResourceBindings::Image(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot, GraphImageHandle image, RasterImageView view)
+    FrameOperationResult PassResourceBindings::Image(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot,
+                                                     GraphImageHandle                                      image,
+                                                     RasterImageView                                       view,
+                                                     bool                                                  unfilteredLoad)
     {
         if (const auto error = Check(slot.set, slot.binding, ShaderResourceType::SAMPLED_IMAGE))
             return Fail(*error);
         if (!image.graph || image.index == UINT32_MAX)
             return Fail(Invalid("Sampled binding requires a graph image"));
-        images.push_back({slot.set, slot.binding, image, view});
+        images.push_back({slot.set, slot.binding, image, view, unfilteredLoad});
         return FrameOperationComplete{};
     }
 
@@ -191,7 +193,7 @@ namespace sky::aurora {
             return Fail(*error);
         if (!image.graph || image.index == UINT32_MAX)
             return Fail(Invalid("Attachment fetch requires a graph image"));
-        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}});
+        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}, true});
         return FrameOperationComplete{};
     }
 
@@ -202,7 +204,7 @@ namespace sky::aurora {
             return Fail(*error);
         if (!image.graph || image.index == UINT32_MAX)
             return Fail(Invalid("Attachment fetch requires a graph image"));
-        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}});
+        fetches.push_back({slot.set, slot.binding, image, {ImageViewType::VIEW_2D, view.mip, 1, view.layer, 1}, true});
         return FrameOperationComplete{};
     }
 
@@ -582,7 +584,7 @@ namespace sky::aurora {
                 if ((namedDataSetMask & (1u << entry->set)) != 0u) {
                     auto &update = transaction(entry->set);
                     if (!update.WriteResource(value.name, ShaderResourceType::SAMPLED_IMAGE,
-                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, value.view})))
+                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, value.view, value.unfilteredLoad})))
                         return Invalid(update.GetError().c_str());
                     continue;
                 }
@@ -591,7 +593,7 @@ namespace sky::aurora {
                 if (!claimDirect(entry->set, entry->binding))
                     return Invalid("Duplicate parameter target or overlapping block and field update");
                 if (entry->active)
-                    directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, value.view});
+                    directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, value.view, value.unfilteredLoad});
             }
             for (const auto &value : group->namedFetches) {
                 const auto *entry = resolve(*group, value.name);
@@ -605,7 +607,7 @@ namespace sky::aurora {
                 if ((namedDataSetMask & (1u << entry->set)) != 0u) {
                     auto &update = transaction(entry->set);
                     if (!update.WriteResource(value.name, entry->resourceType,
-                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, imgView})))
+                                              add(RasterImageBinding{entry->set, entry->binding, resolvedImg, imgView, true})))
                         return Invalid(update.GetError().c_str());
                     continue;
                 }
@@ -613,9 +615,9 @@ namespace sky::aurora {
                     return Invalid("Duplicate parameter target or overlapping block and field update");
                 if (entry->active) {
                     if (entry->resourceType == ShaderResourceType::INPUT_ATTACHMENT)
-                        directDrafts[entry->set].inputAttachments.push_back({entry->set, entry->binding, resolvedImg, imgView});
+                        directDrafts[entry->set].inputAttachments.push_back({entry->set, entry->binding, resolvedImg, imgView, true});
                     else
-                        directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, imgView});
+                        directDrafts[entry->set].images.push_back({entry->set, entry->binding, resolvedImg, imgView, true});
                 }
             }
             for (const auto &value : group->namedSamplers) {

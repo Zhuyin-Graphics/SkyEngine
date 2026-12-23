@@ -173,9 +173,11 @@ namespace {
                 active->pipelineFailure != VK_SUCCESS && (!active->failPipelineAttempt || active->pipelineAttempts == active->failPipelineAttempt);
             for (uint32_t i = 0; i < count; ++i) {
                 const void *pNext = infos[i].pNext;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
                 if (pNext && static_cast<const VkBaseInStructure *>(pNext)->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
                     pNext = static_cast<const VkBaseInStructure *>(pNext)->pNext;
                 }
+#endif
                 if (infos[i].renderPass) {
                     ++active->renderPassPipelines;
                     active->pipelineSubpasses.push_back(infos[i].subpass);
@@ -332,11 +334,18 @@ namespace {
                 active->maxConcurrent = std::max(active->maxConcurrent, ++active->concurrent);
                 EXPECT_NE(info->pInheritanceInfo, nullptr);
                 const auto &inheritance = *info->pInheritanceInfo;
+                const void *inhNext     = inheritance.pNext;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+                if (inhNext && static_cast<const VkBaseInStructure *>(inhNext)->sType ==
+                                   VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT) {
+                    inhNext = static_cast<const VkBaseInStructure *>(inhNext)->pNext;
+                }
+#endif
                 if (inheritance.renderPass) {
                     EXPECT_NE(inheritance.framebuffer, VK_NULL_HANDLE);
-                    EXPECT_EQ(inheritance.pNext, nullptr);
+                    EXPECT_EQ(inhNext, nullptr);
                 } else {
-                    const auto *rendering = static_cast<const VkCommandBufferInheritanceRenderingInfo *>(inheritance.pNext);
+                    const auto *rendering = static_cast<const VkCommandBufferInheritanceRenderingInfo *>(inhNext);
                     EXPECT_NE(rendering, nullptr);
                     if (rendering) {
                         EXPECT_EQ(rendering->sType, VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);

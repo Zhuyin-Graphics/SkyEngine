@@ -11,18 +11,43 @@ namespace sky::aurora {
                                                                  DrawBindingContext     &drawBindings,
                                                                  const ShaderVariant    &pipelineValues,
                                                                  bool                    enableDepthPrepass,
-                                                                 bool                    needSampledDepth)
+                                                                 bool                    needSampledDepth,
+                                                                 bool                    hasDepthPrepassContributors)
     {
-        if (!enableDepthPrepass || blackboard.tbdrSkipDepthPrepass || blackboard.opaqueDraws.empty()) {
+        prepassedDrawKeys.clear();
+        if (!enableDepthPrepass || blackboard.tbdrSkipDepthPrepass || (blackboard.opaqueDraws.empty() && !hasDepthPrepassContributors)) {
             return FrameOperationComplete{};
         }
-        auto shadowResolved =
-            context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent}, PreparedDrawList::VISIBLE, &pipelineValues);
-        if (const auto *error = std::get_if<FrameError>(&shadowResolved)) {
-            return *error;
+        std::vector<ResolvedRasterDraw> depthDraws;
+        if (!blackboard.opaqueDraws.empty()) {
+            auto shadowResolved = context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent},
+                                                       PreparedDrawList::VISIBLE, &pipelineValues);
+            if (const auto *error = std::get_if<FrameError>(&shadowResolved)) {
+                return *error;
+            }
+            std::map<DrawKey, const ResolvedRasterDraw *> opaqueByKey;
+            for (const auto &opaque : blackboard.opaqueDraws) {
+                if (!opaque.draw.depth.write) {
+                    continue;
+                }
+                opaqueByKey.emplace(DrawKey{opaque.entity.scene.index, opaque.entity.scene.generation, opaque.entity.entity.index,
+                                            opaque.entity.entity.generation, opaque.subMesh},
+                                    &opaque);
+            }
+            for (auto &candidate : std::get<std::vector<ResolvedRasterDraw>>(shadowResolved)) {
+                const DrawKey key{candidate.entity.scene.index, candidate.entity.scene.generation, candidate.entity.entity.index,
+                                  candidate.entity.entity.generation, candidate.subMesh};
+                const auto    found = opaqueByKey.find(key);
+                if (found == opaqueByKey.end()) {
+                    continue;
+                }
+                // Match opaque cull/depth state so prepass never punches transparent holes or self-rejects in BuildOpaque.
+                candidate.draw.cullMode = found->second->draw.cullMode;
+                candidate.draw.depth    = found->second->draw.depth;
+                depthDraws.push_back(std::move(candidate));
+            }
         }
-        auto &depthDraws = std::get<std::vector<ResolvedRasterDraw>>(shadowResolved);
-        if (depthDraws.empty()) {
+        if (depthDraws.empty() && !hasDepthPrepassContributors) {
             return FrameOperationComplete{};
         }
 
@@ -42,11 +67,19 @@ namespace sky::aurora {
         FrameRasterPass prepass;
         prepass.depth        = RasterDepthAttachment{.image = blackboard.sceneDepth, .clear = blackboard.reverseDepth ? 0.f : 1.f};
         prepass.profileLabel = "scene.depth.prepass";
-        if (const auto bound = drawBindings.BindShadowDraws(context, depthDraws, blackboard.jitteredViewProjection, false, prepass.draws);
-            std::holds_alternative<FrameError>(bound)) {
-            return bound;
+        if (!depthDraws.empty()) {
+            if (const auto bound = drawBindings.BindShadowDraws(context, depthDraws, blackboard.jitteredViewProjection, false, prepass.draws);
+                std::holds_alternative<FrameError>(bound)) {
+                return bound;
+            }
+            prepassedDrawKeys.reserve(depthDraws.size());
+            for (const auto &d : depthDraws) {
+                prepassedDrawKeys.push_back(
+                    DrawKey{d.entity.scene.index, d.entity.scene.generation, d.entity.entity.index, d.entity.entity.generation, d.subMesh});
+            }
+            std::ranges::sort(prepassedDrawKeys);
+            DrawBindingContext::OrientDepthForReverseZ(prepass.draws, blackboard.reverseDepth);
         }
-        DrawBindingContext::OrientDepthForReverseZ(prepass.draws, blackboard.reverseDepth);
         return context.Raster(std::move(prepass));
     }
 
@@ -76,6 +109,27 @@ namespace sky::aurora {
 
         const bool anyDrawDepth = std::ranges::any_of(pass.draws, [](const auto &draw) { return draw.depth.test || draw.depth.write; });
         if (blackboard.sceneDepth.graph != 0) {
+            // Prepass already wrote exact depth values; avoid strict < / > self-rejection and skip redundant depth writes.
+            const bool canMatchPrepassed = !prepassedDrawKeys.empty() && pass.draws.size() == blackboard.opaqueDraws.size();
+            for (size_t i = 0; i < pass.draws.size(); ++i) {
+                auto &draw = pass.draws[i];
+                if (!draw.depth.test) {
+                    continue;
+                }
+                if (draw.depth.compare == CompareOp::LESS) {
+                    draw.depth.compare = CompareOp::LESS_OR_EQUAL;
+                } else if (draw.depth.compare == CompareOp::GREATER) {
+                    draw.depth.compare = CompareOp::GREATER_OR_EQUAL;
+                }
+                if (canMatchPrepassed) {
+                    const auto &src = blackboard.opaqueDraws[i];
+                    const DrawKey key{src.entity.scene.index, src.entity.scene.generation, src.entity.entity.index, src.entity.entity.generation,
+                                      src.subMesh};
+                    if (std::ranges::binary_search(prepassedDrawKeys, key)) {
+                        draw.depth.write = false;
+                    }
+                }
+            }
             pass.depth = RasterDepthAttachment{.image = blackboard.sceneDepth, .load = LoadOp::LOAD, .store = StoreOp::STORE};
         } else if (needDepth || anyDrawDepth) {
             Image::Descriptor depth;
