@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/backend/IRenderBackend.h>
+#include <common/BindlessSlotTable.h>
 
 #include <cstdint>
 #include <functional>
@@ -197,14 +198,6 @@ namespace sky::aurora {
             BackendSurfaceDesc desc;
         };
 
-        struct MockBindlessEntry {
-            BindlessResourceKind kind    = BindlessResourceKind::END;
-            uint32_t             resIdx  = UINT32_MAX;
-            uint32_t             resGen  = 0;
-            uint32_t             slotGen = 1;
-            bool                 alive   = false;
-        };
-
         FrameError MakeDeviceLostError() const;
         void       PromoteCompletedReadbacksLocked(uint64_t serial);
 
@@ -220,9 +213,7 @@ namespace sky::aurora {
         SlotTable<SamplerHandleTag, MockSampler>      samplers;
         SlotTable<ShaderHandleTag, MockShader>        shaders;
         SlotTable<SurfaceHandleTag, MockSurface>      surfaces;
-        std::vector<MockBindlessEntry>                bindlessSlots;
-        std::vector<uint32_t>                         bindlessFreeList;
-        uint32_t                                      aliveBindless = 0;
+        BindlessSlotTable                             bindless;
         std::vector<MockSubmittedFrame>               submittedFrames;
         std::vector<CompletedReadback>                pendingReadbacks;
         std::vector<CompletedReadback>                readyReadbacks;

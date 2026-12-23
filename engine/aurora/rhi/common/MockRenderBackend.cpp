@@ -48,7 +48,11 @@ namespace sky::aurora {
         }
     } // namespace
 
-    MockRenderBackend::MockRenderBackend(MockRenderBackendConfig cfg) : config(std::move(cfg)) {}
+    MockRenderBackend::MockRenderBackend(MockRenderBackendConfig cfg)
+        : config(std::move(cfg))
+        , bindless(config.capabilities.maxBindlessResources, config.capabilities.maxBindlessSamplers)
+    {
+    }
 
     API MockRenderBackend::GetAPI() const noexcept
     {
@@ -214,23 +218,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image requires SAMPLED_IMAGE or STORAGE_IMAGE kind"};
         if (!images.Find(image, deviceEpoch))
             return FrameError{FrameErrorCode::STALE_LEASE, "Invalid, stale, or foreign-epoch image handle"};
-        uint32_t idx = 0;
-        if (!bindlessFreeList.empty()) {
-            idx = bindlessFreeList.back();
-            bindlessFreeList.pop_back();
-        } else {
-            if (bindlessSlots.size() >= config.capabilities.maxBindlessResources)
-                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Bindless resource table exhausted"};
-            idx = static_cast<uint32_t>(bindlessSlots.size());
-            bindlessSlots.emplace_back();
-        }
-        auto &entry  = bindlessSlots[idx];
-        entry.kind   = kind;
-        entry.resIdx = image.index;
-        entry.resGen = image.generation;
-        entry.alive  = true;
-        ++aliveBindless;
-        return BindlessHandle{idx, entry.slotGen};
+        return bindless.Allocate(kind, (static_cast<uint64_t>(image.generation) << 32) | image.index);
     }
 
     std::variant<FrameError, BindlessHandle> MockRenderBackend::RegisterBindlessBuffer(BufferHandle buffer, BindlessResourceKind kind) noexcept
@@ -242,23 +230,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer requires STORAGE_BUFFER or UNIFORM_BUFFER kind"};
         if (!buffers.Find(buffer, deviceEpoch))
             return FrameError{FrameErrorCode::STALE_LEASE, "Invalid, stale, or foreign-epoch buffer handle"};
-        uint32_t idx = 0;
-        if (!bindlessFreeList.empty()) {
-            idx = bindlessFreeList.back();
-            bindlessFreeList.pop_back();
-        } else {
-            if (bindlessSlots.size() >= config.capabilities.maxBindlessResources)
-                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Bindless resource table exhausted"};
-            idx = static_cast<uint32_t>(bindlessSlots.size());
-            bindlessSlots.emplace_back();
-        }
-        auto &entry  = bindlessSlots[idx];
-        entry.kind   = kind;
-        entry.resIdx = buffer.index;
-        entry.resGen = buffer.generation;
-        entry.alive  = true;
-        ++aliveBindless;
-        return BindlessHandle{idx, entry.slotGen};
+        return bindless.Allocate(kind, (static_cast<uint64_t>(buffer.generation) << 32) | buffer.index);
     }
 
     std::variant<FrameError, BindlessHandle> MockRenderBackend::RegisterBindlessSampler(SamplerHandle sampler) noexcept
@@ -268,38 +240,13 @@ namespace sky::aurora {
             return MakeDeviceLostError();
         if (!samplers.Find(sampler, deviceEpoch))
             return FrameError{FrameErrorCode::STALE_LEASE, "Invalid, stale, or foreign-epoch sampler handle"};
-        uint32_t idx = 0;
-        if (!bindlessFreeList.empty()) {
-            idx = bindlessFreeList.back();
-            bindlessFreeList.pop_back();
-        } else {
-            if (bindlessSlots.size() >= config.capabilities.maxBindlessResources)
-                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Bindless resource table exhausted"};
-            idx = static_cast<uint32_t>(bindlessSlots.size());
-            bindlessSlots.emplace_back();
-        }
-        auto &entry  = bindlessSlots[idx];
-        entry.kind   = BindlessResourceKind::SAMPLER;
-        entry.resIdx = sampler.index;
-        entry.resGen = sampler.generation;
-        entry.alive  = true;
-        ++aliveBindless;
-        return BindlessHandle{idx, entry.slotGen};
+        return bindless.Allocate(BindlessResourceKind::SAMPLER, (static_cast<uint64_t>(sampler.generation) << 32) | sampler.index);
     }
 
     FrameOperationResult MockRenderBackend::UnregisterBindless(BindlessHandle handle) noexcept
     {
         std::lock_guard lock(mutex);
-        if (!handle.IsValid() || handle.index >= bindlessSlots.size())
-            return FrameError{FrameErrorCode::STALE_LEASE, "Invalid bindless handle"};
-        auto &entry = bindlessSlots[handle.index];
-        if (!entry.alive || entry.slotGen != handle.generation)
-            return FrameError{FrameErrorCode::STALE_LEASE, "Stale bindless handle"};
-        entry.alive   = false;
-        entry.slotGen = entry.slotGen == UINT32_MAX ? 1u : entry.slotGen + 1u;
-        bindlessFreeList.push_back(handle.index);
-        --aliveBindless;
-        return FrameOperationComplete{};
+        return bindless.Free(handle);
     }
 
     std::variant<FrameError, uint64_t> MockRenderBackend::SubmitUploadBatch(const StreamingUploadBatch &batch) noexcept
@@ -527,9 +474,7 @@ namespace sky::aurora {
         samplers.Clear();
         shaders.Clear();
         surfaces.Clear();
-        bindlessSlots.clear();
-        bindlessFreeList.clear();
-        aliveBindless = 0;
+        bindless.Clear();
         pendingReadbacks.clear();
         readyReadbacks.clear();
     }
@@ -549,7 +494,7 @@ namespace sky::aurora {
     MockLiveResourceCounts MockRenderBackend::GetLiveResourceCounts() const noexcept
     {
         std::lock_guard lock(mutex);
-        return {buffers.aliveCount, images.aliveCount, samplers.aliveCount, shaders.aliveCount, surfaces.aliveCount, aliveBindless};
+        return {buffers.aliveCount, images.aliveCount, samplers.aliveCount, shaders.aliveCount, surfaces.aliveCount, bindless.LiveTotalCount()};
     }
 
     std::vector<MockSubmittedFrame> MockRenderBackend::GetSubmittedFrames() const

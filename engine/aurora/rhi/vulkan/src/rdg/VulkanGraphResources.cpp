@@ -841,9 +841,10 @@ namespace sky::aurora {
                         FramePipelineKey{draw, descriptor.format, lease.context.deviceEpoch, scopeKey, subpassKey},
                         [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                             CounterPtr<VulkanGraphicsPipeline> created(new VulkanGraphicsPipeline(device));
-                            const bool                         ok =
-                                subpass ? created->Init(descriptor, *subpass)
-                                        : created->Init(descriptor, dynamicScope ? &dynamicScope->localRead : nullptr);
+                            const bool                         useHeap = bindingBackend.UsesDescriptorHeap();
+                            const bool                         ok      =
+                                subpass ? created->Init(descriptor, *subpass, useHeap)
+                                        : created->Init(descriptor, dynamicScope ? &dynamicScope->localRead : nullptr, useHeap);
                             if (!ok) {
                                 if (created->GetCreateResult() != VK_SUCCESS)
                                     return VulkanFrameError(created->GetCreateResult(), FrameErrorCode::COMPILE_FAILED);
@@ -896,6 +897,8 @@ namespace sky::aurora {
                 return *error;
             auto resolved             = std::get<VulkanFrameBindings>(std::move(bindings));
             native.sets               = std::move(resolved.sets);
+            native.heapPush           = resolved.heapPush;
+            native.hasHeapPush        = resolved.hasHeapPush;
             native.pushConstants      = draw.pushConstants;
             native.pushConstantStages = shader->GetPushConstantStages();
             native.pushConstantSize   = shader->GetPushConstantSize();
@@ -935,7 +938,7 @@ namespace sky::aurora {
         auto pipeline = device.GetFrameComputePipelineCache().Acquire(
             FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                 CounterPtr<VulkanComputePipeline> created(new VulkanComputePipeline(device));
-                if (!created->Init(ComputePipeline::Descriptor{shader})) {
+                if (!created->Init(ComputePipeline::Descriptor{shader}, bindingBackend.UsesDescriptorHeap())) {
                     if (created->GetCreateResult() != VK_SUCCESS)
                         return VulkanFrameError(created->GetCreateResult(), FrameErrorCode::COMPILE_FAILED);
                     return FrameError{FrameErrorCode::COMPILE_FAILED, "Compute pipeline creation failed"};
@@ -951,6 +954,8 @@ namespace sky::aurora {
             return *error;
         auto resolved           = std::get<VulkanFrameBindings>(std::move(bindings));
         step.sets               = std::move(resolved.sets);
+        step.heapPush           = resolved.heapPush;
+        step.hasHeapPush        = resolved.hasHeapPush;
         step.pushConstants      = pass.pushConstants;
         step.pushConstantStages = shader->GetPushConstantStages();
         step.pushConstantSize   = shader->GetPushConstantSize();

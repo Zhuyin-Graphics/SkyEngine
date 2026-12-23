@@ -49,7 +49,7 @@ namespace sky::aurora {
 
     RenderResourceManager::RenderResourceManager(IRenderBackend &backend, RenderThreadSystem &threads, SerialRetirementQueue &retirementQueue,
                                                  const RenderResourceBudgetConfig &budget)
-        : backend(backend), threads(threads), retirementQueue(retirementQueue), budget(budget)
+        : backend(backend), threads(threads), retirementQueue(retirementQueue), budget(budget), geometryPool(backend, budget.geometryPool)
     {
     }
 
@@ -766,11 +766,11 @@ namespace sky::aurora {
         }
         LruRemoveMesh(handle.index, *slot);
         const uint64_t retireSerial = std::max(retireAfterSerial, slot->pinnedUntilSerial);
-        if (slot->vertexBuffer.IsValid()) {
-            ScheduleDestroyBuffer(slot->vertexBuffer, {}, retireSerial);
+        if (slot->vertexAlloc.IsValid()) {
+            geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, retireSerial);
         }
-        if (slot->indexBuffer.IsValid()) {
-            ScheduleDestroyBuffer(slot->indexBuffer, {}, retireSerial);
+        if (slot->indexAlloc.IsValid()) {
+            geometryPool.ScheduleFree(slot->indexAlloc, retirementQueue, retireSerial);
         }
         if (telemetry.gpuGeometryBytes >= slot->gpuBytes) {
             telemetry.gpuGeometryBytes -= slot->gpuBytes;
@@ -1174,24 +1174,19 @@ namespace sky::aurora {
                 pendingMeshUploads.pop_front();
                 continue;
             }
-            const uint32_t neededCreates = pending.decoded.indexBytes.empty() ? 1u : 2u;
-            if (createsThisFrame + neededCreates > budget.maxCreatesPerFrame) {
+            if (createsThisFrame >= budget.maxCreatesPerFrame) {
                 break;
             }
-            const uint64_t meshBytes = pending.cpuBytes;
-            const bool     exceedsFrame = (bytesThisFrame + meshBytes > budget.maxUploadBytesPerFrame);
+            const uint64_t meshBytes       = pending.cpuBytes;
+            const bool     exceedsFrame    = (bytesThisFrame + meshBytes > budget.maxUploadBytesPerFrame);
             const bool     exceedsInflight = (telemetry.inflightUploadBytes + meshBytes > budget.maxInflightUploadBytes);
             if ((exceedsFrame && bytesThisFrame > 0) || exceedsInflight) {
                 break;
             }
 
-            BackendBufferDesc vbDesc;
-            vbDesc.size      = pending.decoded.vertexBytes.size();
-            vbDesc.usage     = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::TRANSFER_DST;
-            vbDesc.memory    = MemoryType::GPU_ONLY;
-            vbDesc.debugName = "Mesh.VB";
-            auto vbCreated   = backend.CreateBuffer(vbDesc);
-            if (const auto *error = std::get_if<FrameError>(&vbCreated)) {
+            uint32_t vbCreates = 0u;
+            auto     vbRes     = geometryPool.AllocateVertices(pending.decoded.vertexBytes.size(), &vbCreates);
+            if (const auto *error = std::get_if<FrameError>(&vbRes)) {
                 slot->lastError = error->message;
                 if (error->code == FrameErrorCode::DEVICE_LOST) {
                     OnDeviceLost();
@@ -1206,17 +1201,13 @@ namespace sky::aurora {
                 pendingMeshUploads.pop_front();
                 continue;
             }
-            BufferHandle newVb = std::get<BufferHandle>(vbCreated);
-            BufferHandle newIb;
+            GeometryPoolAllocation newVbAlloc = std::get<GeometryPoolAllocation>(vbRes);
+            GeometryPoolAllocation newIbAlloc{};
+            uint32_t               ibCreates = 0u;
             if (!pending.decoded.indexBytes.empty()) {
-                BackendBufferDesc ibDesc;
-                ibDesc.size      = pending.decoded.indexBytes.size();
-                ibDesc.usage     = BufferUsageFlagBit::INDEX | BufferUsageFlagBit::TRANSFER_DST;
-                ibDesc.memory    = MemoryType::GPU_ONLY;
-                ibDesc.debugName = "Mesh.IB";
-                auto ibCreated   = backend.CreateBuffer(ibDesc);
-                if (const auto *error = std::get_if<FrameError>(&ibCreated)) {
-                    (void)backend.DestroyBuffer(newVb);
+                auto ibRes = geometryPool.AllocateIndices(pending.decoded.indexBytes.size(), &ibCreates);
+                if (const auto *error = std::get_if<FrameError>(&ibRes)) {
+                    geometryPool.Free(newVbAlloc);
                     slot->lastError = error->message;
                     if (error->code == FrameErrorCode::DEVICE_LOST) {
                         OnDeviceLost();
@@ -1231,9 +1222,9 @@ namespace sky::aurora {
                     pendingMeshUploads.pop_front();
                     continue;
                 }
-                newIb = std::get<BufferHandle>(ibCreated);
+                newIbAlloc = std::get<GeometryPoolAllocation>(ibRes);
             }
-            createsThisFrame += neededCreates;
+            createsThisFrame += vbCreates + ibCreates;
 
             std::shared_ptr<const std::vector<uint8_t>> keptVb;
             std::shared_ptr<const std::vector<uint8_t>> keptIb;
@@ -1246,16 +1237,16 @@ namespace sky::aurora {
 
             StreamingUploadBatch batch;
             batch.queue = QueueClass::TRANSFER;
-            batch.buffers.push_back(BufferUploadSpan{newVb, 0, std::move(pending.decoded.vertexBytes)});
-            if (newIb.IsValid()) {
-                batch.buffers.push_back(BufferUploadSpan{newIb, 0, std::move(pending.decoded.indexBytes)});
+            batch.buffers.push_back(BufferUploadSpan{newVbAlloc.buffer, newVbAlloc.offset, std::move(pending.decoded.vertexBytes)});
+            if (newIbAlloc.IsValid()) {
+                batch.buffers.push_back(BufferUploadSpan{newIbAlloc.buffer, newIbAlloc.offset, std::move(pending.decoded.indexBytes)});
             }
 
             auto submitted = backend.SubmitUploadBatch(batch);
             if (const auto *error = std::get_if<FrameError>(&submitted)) {
-                (void)backend.DestroyBuffer(newVb);
-                if (newIb.IsValid()) {
-                    (void)backend.DestroyBuffer(newIb);
+                geometryPool.Free(newVbAlloc);
+                if (newIbAlloc.IsValid()) {
+                    geometryPool.Free(newIbAlloc);
                 }
                 slot->lastError = error->message;
                 if (error->code == FrameErrorCode::DEVICE_LOST) {
@@ -1273,12 +1264,12 @@ namespace sky::aurora {
             }
 
             const uint64_t uploadSerial    = std::get<uint64_t>(submitted);
-            const bool     swappedExisting = slot->vertexBuffer.IsValid();
+            const bool     swappedExisting = slot->vertexAlloc.IsValid();
             if (swappedExisting) {
                 const uint64_t retireSerial = std::max(currentSubmitSerial, slot->pinnedUntilSerial);
-                ScheduleDestroyBuffer(slot->vertexBuffer, {}, retireSerial);
-                if (slot->indexBuffer.IsValid()) {
-                    ScheduleDestroyBuffer(slot->indexBuffer, {}, retireSerial);
+                geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, retireSerial);
+                if (slot->indexAlloc.IsValid()) {
+                    geometryPool.ScheduleFree(slot->indexAlloc, retirementQueue, retireSerial);
                 }
                 if (telemetry.gpuGeometryBytes >= slot->gpuBytes) {
                     telemetry.gpuGeometryBytes -= slot->gpuBytes;
@@ -1290,8 +1281,16 @@ namespace sky::aurora {
             slot->vertexSemanticMask  = pending.decoded.vertexSemanticMask;
             slot->bounds              = pending.decoded.bounds;
             slot->lods                = std::move(pending.decoded.lods);
-            slot->vertexBuffer        = newVb;
-            slot->indexBuffer         = newIb;
+            slot->vertexBuffer        = newVbAlloc.buffer;
+            slot->vertexBufferOffset  = newVbAlloc.offset;
+            slot->vertexBufferSize    = newVbAlloc.dataSize;
+            slot->vertexPoolPage      = newVbAlloc.pageIndex;
+            slot->indexBuffer         = newIbAlloc.buffer;
+            slot->indexBufferOffset   = newIbAlloc.offset;
+            slot->indexBufferSize     = newIbAlloc.dataSize;
+            slot->indexPoolPage       = newIbAlloc.pageIndex;
+            slot->vertexAlloc         = newVbAlloc;
+            slot->indexAlloc          = newIbAlloc;
             slot->gpuBytes            = meshBytes;
             slot->retainCpuGeometry   = pending.decoded.retainCpuGeometry;
             slot->cpuVertices         = std::move(keptVb);
@@ -1364,12 +1363,22 @@ namespace sky::aurora {
             if (slot->refCount == 0u && completedSerial >= slot->pinnedUntilSerial && slot->state == ResidencyState::RESIDENT) {
                 slot->state = ResidencyState::EVICTING;
                 LruRemoveMesh(cursor, *slot);
-                ScheduleDestroyBuffer(slot->vertexBuffer, {}, completedSerial);
-                if (slot->indexBuffer.IsValid()) {
-                    ScheduleDestroyBuffer(slot->indexBuffer, {}, completedSerial);
+                if (slot->vertexAlloc.IsValid()) {
+                    geometryPool.ScheduleFree(slot->vertexAlloc, retirementQueue, completedSerial);
                 }
-                slot->vertexBuffer = {};
-                slot->indexBuffer  = {};
+                if (slot->indexAlloc.IsValid()) {
+                    geometryPool.ScheduleFree(slot->indexAlloc, retirementQueue, completedSerial);
+                }
+                slot->vertexBuffer       = {};
+                slot->vertexBufferOffset = 0u;
+                slot->vertexBufferSize   = 0u;
+                slot->vertexPoolPage     = UINT32_MAX;
+                slot->indexBuffer        = {};
+                slot->indexBufferOffset  = 0u;
+                slot->indexBufferSize    = 0u;
+                slot->indexPoolPage      = UINT32_MAX;
+                slot->vertexAlloc        = {};
+                slot->indexAlloc         = {};
                 slot->cpuVertices.reset();
                 slot->cpuIndices.reset();
                 if (telemetry.gpuGeometryBytes >= slot->gpuBytes) {
@@ -1499,7 +1508,13 @@ namespace sky::aurora {
 
     RenderResourceTelemetry RenderResourceManager::GetTelemetry() const noexcept
     {
-        return telemetry;
+        RenderResourceTelemetry result   = telemetry;
+        result.geometryVertexPages       = geometryPool.VertexPageCount();
+        result.geometryIndexPages        = geometryPool.IndexPageCount();
+        result.geometryDedicatedBuffers  = geometryPool.DedicatedBufferCount();
+        result.geometryPoolCapacityBytes = geometryPool.CapacityBytes();
+        result.geometryPoolUsedBytes     = geometryPool.UsedBytes();
+        return result;
     }
 
     bool RenderResourceManager::IsDeviceLost() const noexcept
@@ -1550,14 +1565,7 @@ namespace sky::aurora {
                 (void)backend.DestroyImage(slot.gpuImage);
             }
         });
-        meshes.ForEachAlive([this](MeshResHandle, MeshResourceSlot &slot) {
-            if (slot.vertexBuffer.IsValid()) {
-                (void)backend.DestroyBuffer(slot.vertexBuffer);
-            }
-            if (slot.indexBuffer.IsValid()) {
-                (void)backend.DestroyBuffer(slot.indexBuffer);
-            }
-        });
+        geometryPool.Shutdown();
         materialTemplates.ForEachAlive([this](MaterialTemplateResHandle, MaterialTemplateSlot &slot) {
             if (slot.ownsShaders) {
                 if (slot.placeholderShader.IsValid()) {

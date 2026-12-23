@@ -1300,6 +1300,10 @@ TEST_P(RendererRuntimeFeatureTest, DefaultDescriptorCapacityRejectsOversizedFram
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "DX12 uses a shared resource descriptor heap rather than Vulkan descriptor set limits";
+    Stop();
+    events.clear();
+    info.vulkan.bindingMode = VulkanBindingMode::DESCRIPTOR_SET;
+    Create();
     auto packet = Scene();
     AddStaticBatches(*packet, 300);
     Submit(std::move(packet));

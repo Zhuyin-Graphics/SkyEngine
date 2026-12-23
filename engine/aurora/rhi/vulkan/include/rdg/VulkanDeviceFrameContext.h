@@ -15,6 +15,13 @@ namespace sky::aurora {
     class Shader;
     class VulkanFrameCompiler;
 
+    struct VulkanDescriptorHeapSlice {
+        uint32_t resourceBase   = 0;
+        uint32_t samplerBase    = 0;
+        uint8_t *resourceMapped = nullptr;
+        uint8_t *samplerMapped  = nullptr;
+    };
+
     class VulkanDeviceFrameContext final : public BackendFrameContext {
     public:
         explicit VulkanDeviceFrameContext(VulkanDevice *device);
@@ -27,6 +34,8 @@ namespace sky::aurora {
 
         AURORA_VULKAN_FRAME_API std::variant<FrameError, VkDescriptorSet>
                                 AllocateDescriptorSet(const DeviceFrameLease &, const Shader &, uint32_t set);
+        std::variant<FrameError, VulkanDescriptorHeapSlice>
+                                AllocateDescriptorHeapSlice(const DeviceFrameLease &, uint32_t resourceCount, uint32_t samplerCount);
         uint32_t                GetParallelWorkerCount() const noexcept;
         uint32_t                GetMaxRecordings() const noexcept;
 

@@ -33,8 +33,9 @@ namespace sky::aurora {
     }
 
     struct BindlessHandle {
-        uint32_t index      = UINT32_MAX;
-        uint32_t generation = 0;
+        uint32_t             index      = UINT32_MAX;
+        uint32_t             generation = 0;
+        BindlessResourceKind kind       = BindlessResourceKind::END;
 
         constexpr bool IsValid() const noexcept
         {

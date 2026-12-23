@@ -19,6 +19,7 @@ namespace sky::aurora {
 
         bool     Init(const Descriptor &desc);
         bool     InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc);
+        bool     InitDescriptorHeapBuffer(uint64_t size, const char *debugName = nullptr);
         VkResult GetCreateResult() const noexcept
         {
             return createResult;
@@ -27,6 +28,11 @@ namespace sky::aurora {
         VkBuffer GetNativeHandle() const
         {
             return buffer;
+        }
+
+        VkDeviceAddress GetDeviceAddress() const noexcept
+        {
+            return deviceAddress;
         }
 
         uint64_t GetId() const
@@ -56,8 +62,9 @@ namespace sky::aurora {
         VkResult      mapResult    = VK_SUCCESS;
         VulkanDevice &device;
         Descriptor    descriptor;
-        VkBuffer               buffer     = VK_NULL_HANDLE;
-        VmaAllocation          allocation = VK_NULL_HANDLE;
+        VkBuffer               buffer        = VK_NULL_HANDLE;
+        VkDeviceAddress        deviceAddress = 0;
+        VmaAllocation          allocation    = VK_NULL_HANDLE;
         TransientMemoryHeapPtr owningHeap;
         uint8_t               *mappedPtr  = nullptr;
         uint64_t               mId        = 0;

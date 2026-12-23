@@ -237,3 +237,12 @@ Editor-only rendering facilities (`UiRenderFeature` and CPU picking/highlight `E
 - **THEN** every bridge entity and overlay entity receives a unique dense `RenderEntityId` with zero collisions and zero `STALE_HANDLE` skips in `CpuSceneStore`
 - **AND** `RenderSceneBridge` runs with zero geometry-snapshot allocation when no `ISceneBridgeObserver` is attached, while `EditorSceneGeometryTracker` maintains incremental picking snapshots and static-opaque highlight filtering inside `EditorRender`.
 
+### Requirement: UnifiedGeometryPool Large-Page Static Mesh Sub-Allocation
+
+`Aurora.Core.Static` SHALL provide `UnifiedGeometryPool`, a coalescing free-list sub-allocator over large GPU vertex and index buffer pages (`VERTEX|STORAGE|TRANSFER_DST` and `INDEX|STORAGE|TRANSFER_DST`), integrated into `RenderResourceManager`. Static meshes fitting within configured page sizes SHALL sub-allocate aligned ranges (`vertexAlignment = 16`, `indexAlignment = 4`) from shared GPU buffer pages and upload directly to their sub-allocated offsets, while oversized meshes exceeding page size SHALL transparently fall back to dedicated `BufferHandle` allocations. Freed sub-allocations from hot-reload, LRU eviction, or mesh destruction SHALL be deferred through `SerialRetirementQueue` until `completedSerial >= retireAfterSerial` before coalescing back into the page free-list, preventing in-flight GPU draws from racing with reused byte ranges. `MeshResourceSlot` SHALL expose exact `(vertexBuffer, vertexBufferOffset, vertexBufferSize)` and `(indexBuffer, indexBufferOffset, indexBufferSize)`, and `RenderResourceTelemetry` SHALL report page counts, pool capacity bytes, and pool used bytes with zero GPU buffer leaks on `Shutdown()`.
+
+#### Scenario: Multiple static meshes share large vertex/index pages with deferred serial retirement and coalesced reuse
+
+- **WHEN** `RenderResourceManager` loads dozens of static meshes, hot-reloads an active mesh while GPU work is pinned, evicts unreferenced meshes under geometry budget pressure, loads an oversized mesh larger than `vertexPageBytes`, and shuts down
+- **THEN** normal meshes share pooled vertex/index page `BufferHandle`s at disjoint aligned offsets with bit-exact uploaded bytes, hot-reloaded old byte ranges remain unallocated until `completedSerial >= retireAfterSerial`, evicted ranges coalesce for subsequent allocations, the oversized mesh uses a dedicated overflow buffer cleanly, and `Shutdown()` releases every GPU buffer with zero leaks
+

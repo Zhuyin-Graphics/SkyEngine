@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VulkanDescriptorHeapLayout.h"
 #include "VulkanFrameCompiler.h"
 #include <VulkanBuffer.h>
 #include <VulkanImage.h>
@@ -47,6 +48,8 @@ namespace sky::aurora {
     };
     struct VulkanFrameBindings {
         std::vector<VulkanDescriptorSet> sets;
+        VulkanHeapPushHeader             heapPush{};
+        bool                             hasHeapPush = false;
     };
     struct VulkanDraw {
         CounterPtr<VulkanGraphicsPipeline> pipeline;
@@ -64,6 +67,8 @@ namespace sky::aurora {
         uint32_t                           indirectStride    = 0;
         VkPipelineLayout                   layout             = VK_NULL_HANDLE;
         std::vector<VulkanDescriptorSet>   sets;
+        VulkanHeapPushHeader               heapPush{};
+        bool                               hasHeapPush        = false;
         FramePushConstants                 pushConstants;
         VkShaderStageFlags                 pushConstantStages = 0;
         uint32_t                           pushConstantSize   = 0;
@@ -73,6 +78,8 @@ namespace sky::aurora {
         CounterPtr<VulkanComputePipeline> pipeline;
         VkPipelineLayout                  layout = VK_NULL_HANDLE;
         std::vector<VulkanDescriptorSet>  sets;
+        VulkanHeapPushHeader              heapPush{};
+        bool                              hasHeapPush = false;
         FramePushConstants                pushConstants;
         VkShaderStageFlags                pushConstantStages = 0;
         uint32_t                          pushConstantSize   = 0;
@@ -197,6 +204,38 @@ namespace sky::aurora {
         FrameResourceBindings       bindings;
         std::vector<VulkanBuffer *> buffers;
         std::vector<VulkanImage *>  images;
+
+        struct HeapSetCacheKey {
+            const FrameBindingGroup *group         = nullptr;
+            const VulkanShader      *shader        = nullptr;
+            uint32_t                 physicalSet   = 0;
+            uint32_t                 depthOverride = UINT32_MAX;
+            std::vector<uint32_t>    dynamicOffsets;
+        };
+        struct HeapSetCacheHash {
+            size_t operator()(const HeapSetCacheKey &k) const noexcept
+            {
+                uint64_t h = k.group ? k.group->GetHash() : 0ull;
+                h ^= reinterpret_cast<uintptr_t>(k.shader) * 0x9e3779b97f4a7c15ull;
+                h ^= (static_cast<uint64_t>(k.physicalSet) << 32) | k.depthOverride;
+                for (uint32_t off : k.dynamicOffsets) {
+                    h ^= static_cast<uint64_t>(off) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+                }
+                return static_cast<size_t>(h);
+            }
+        };
+        struct HeapSetCacheEqual {
+            bool operator()(const HeapSetCacheKey &a, const HeapSetCacheKey &b) const noexcept
+            {
+                return a.shader == b.shader && a.physicalSet == b.physicalSet && a.depthOverride == b.depthOverride &&
+                       a.dynamicOffsets == b.dynamicOffsets && FrameBindingGroupEqual{}(a.group, b.group);
+            }
+        };
+        struct HeapSetCacheEntry {
+            uint32_t resourceBase = 0;
+            uint32_t samplerBase  = 0;
+        };
+        std::unordered_map<HeapSetCacheKey, HeapSetCacheEntry, HeapSetCacheHash, HeapSetCacheEqual> heapSetCache;
 
     private:
         uint64_t                              epoch;

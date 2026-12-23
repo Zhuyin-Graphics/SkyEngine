@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <aurora/backend/BindlessTypes.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/CommandBuffer.h>
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace sky::aurora {
@@ -94,7 +96,10 @@ namespace sky::aurora {
         bool     supportsDepthTileLocalRead        = false;
         bool     tileLocalReadRequiresAlignedSlots = false;
         // Zero means unbounded (desktop IMR); Apple/mobile TBDR GPUs report per-pixel on-chip tile color budget.
-        uint32_t maxTileColorBytesPerPixel         = 0;
+        uint32_t           maxTileColorBytesPerPixel = 0;
+        BindlessCapability bindlessCapability        = BindlessCapability::NONE;
+        uint32_t           maxBindlessResources      = 0;
+        uint32_t           maxBindlessSamplers       = 0;
     };
 
     class Device {
@@ -166,6 +171,24 @@ namespace sky::aurora {
         virtual TransientAliasingMode GetTransientAliasingMode() const
         {
             return TransientAliasingMode::OBJECT;
+        }
+
+        // Unified generational bindless registration across Vulkan/DX12/Metal.
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *, BindlessResourceKind)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless images are unsupported on this device"};
+        }
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *, BindlessResourceKind, uint64_t = 0, uint64_t = 0)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless buffers are unsupported on this device"};
+        }
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless samplers are unsupported on this device"};
+        }
+        virtual FrameOperationResult UnregisterBindless(BindlessHandle)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless unregistration is unsupported on this device"};
         }
 
         // queue

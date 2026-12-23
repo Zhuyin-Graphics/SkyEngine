@@ -17,6 +17,7 @@
 #include <MetalSync.h>
 #include <core/logger/Logger.h>
 
+#include "MetalBindlessTable.h"
 #include "MetalBlitHelper.h"
 #include <common/FrameTransientPool.h>
 #include <rdg/MetalDeviceFrameContext.h>
@@ -90,17 +91,21 @@ namespace sky::aurora {
         }
     }
 
-    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst)
+    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst), bindlessTable(std::make_unique<MetalBindlessTable>(*this))
     {
     }
 
     MetalDevice::~MetalDevice()
     {
         WaitIdle();
+        if (bindlessTable) {
+            bindlessTable->Shutdown();
+        }
         blitHelper.reset();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         transientPool.reset();
+        bindlessTable.reset();
         for (auto &q : queues) {
             q.reset();
         }
@@ -180,10 +185,14 @@ namespace sky::aurora {
             feature.firstInstanceIndirect = true;
             // Metal loops the requested count through indirect encoders.
             feature.multiDrawIndirect = true;
-            // tier2 bindless argument-buffer heap needs shader-side argument
-            // buffer emission, which the slang MSL path does not produce yet
             feature.descriptorHeap     = false;
             feature.descriptorIndexing = false;
+            if (bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+                (void)bindlessTable->Init(4096u, 256u);
+            }
+            capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+            capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+            capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
         }
     }
 
@@ -244,6 +253,31 @@ namespace sky::aurora {
     Sampler *MetalDevice::CreateSampler(const Sampler::Descriptor &desc)
     {
         return CreateAndInit<MetalSampler>(*this, desc);
+    }
+
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
+    {
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    MetalDevice::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    FrameOperationResult MetalDevice::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
     }
 
     ResourceGroup *MetalDevice::CreateResourceGroup(const ResourceGroup::Descriptor &desc)

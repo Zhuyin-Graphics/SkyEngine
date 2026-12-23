@@ -1,6 +1,8 @@
 
 #include <rdg/VulkanDeviceFrameContext.h>
 
+#include "VulkanBindingBackend.h"
+#include "VulkanDescriptorHeapLayout.h"
 #include "VulkanDeviceCapabilities.h"
 #include "VulkanFrameCompiler.h"
 #include "VulkanFramebufferCache.h"
@@ -115,6 +117,11 @@ namespace sky::aurora {
             VkDescriptorPool             pool      = VK_NULL_HANDLE;
             uint32_t                     resources = 0, samplers = 0, sets = 0;
             std::vector<VkDescriptorSet> allocated;
+            CounterPtr<VulkanBuffer>     resourceHeapBuffer;
+            CounterPtr<VulkanBuffer>     samplerHeapBuffer;
+            uint8_t                     *resourceHeapMapped = nullptr;
+            uint8_t                     *samplerHeapMapped  = nullptr;
+            VulkanFrameHeapBindState     heapBind{};
         };
         struct CompileCheckpoint {
             uint32_t resources = 0, samplers = 0, sets = 0;
@@ -126,6 +133,7 @@ namespace sky::aurora {
         uint64_t                                                                   timestampMask   = 0;
         double                                                                     timestampPeriod = 0;
         CompileCheckpoint                                                          checkpoint;
+        std::shared_ptr<const IVulkanBindingBackend>                               bindingBackend;
         std::vector<std::vector<WorkerPartition<VulkanCommandPool, VkCommandBuffer>>> partitions;
         std::unique_ptr<ThreadPool>                                                pool;
         std::unique_ptr<EncodingSession>                                           session;
@@ -176,12 +184,26 @@ namespace sky::aurora {
                 rendering         = std::get<VulkanRenderingInheritance>(pass.inheritance).GetInfo();
                 inheritance.pNext = &rendering;
             }
+            const auto &heapBind = descriptors[lease.slot].heapBind;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+            VkCommandBufferInheritanceDescriptorHeapInfoEXT heapInheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT};
+            if (heapBind.enabled) {
+                heapInheritance.pSamplerHeapBindInfo  = heapBind.samplerHeap.heapRange.address ? &heapBind.samplerHeap : nullptr;
+                heapInheritance.pResourceHeapBindInfo = heapBind.resourceHeap.heapRange.address ? &heapBind.resourceHeap : nullptr;
+                heapInheritance.pNext                 = inheritance.pNext;
+                inheritance.pNext                     = &heapInheritance;
+            }
+#endif
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags            = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
             begin.pInheritanceInfo = &inheritance;
             const auto begun       = fn.vkBeginCommandBuffer(command, &begin);
             if (begun != VK_SUCCESS)
                 return fail(begun);
+            if (bindingBackend) {
+                // Rebind identical heap addresses on every secondary CB per Vulkan secondary CB state rules.
+                bindingBackend->BeginCommandBuffer(fn, command, heapBind);
+            }
             batch.plan->encoder->EncodeFragment(fn, command, pass, task);
             const auto ended = fn.vkEndCommandBuffer(command);
             if (ended != VK_SUCCESS)
@@ -240,7 +262,9 @@ namespace sky::aurora {
             if (!fn.vkCmdBeginRendering || !fn.vkCmdEndRendering)
                 return false;
         }
-        compiler = std::make_unique<VulkanGraphCompiler>(*device, device->IsDynamicRenderingEnabled());
+        state->bindingBackend =
+            device->IsDescriptorHeapEnabled() ? CreateVulkanDescriptorHeapBackend(*device) : CreateVulkanDescriptorSetBackend();
+        compiler = std::make_unique<VulkanGraphCompiler>(*device, device->IsDynamicRenderingEnabled(), state->bindingBackend);
         state->maxRecordings = info.maxRecordingsPerSlot;
         if (info.parallelNum > 1) {
             if (!fn.vkCmdExecuteCommands)
@@ -369,6 +393,71 @@ namespace sky::aurora {
         return result;
     }
 
+    std::variant<FrameError, VulkanDescriptorHeapSlice>
+    VulkanDeviceFrameContext::AllocateDescriptorHeapSlice(const DeviceFrameLease &lease, uint32_t resourceCount, uint32_t samplerCount)
+    {
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        auto valid = ValidateCompileLease(lease);
+        if (auto *error = std::get_if<FrameError>(&valid))
+            return std::move(*error);
+        if (!device->IsDescriptorHeapEnabled())
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan VK_EXT_descriptor_heap is not enabled"};
+        auto       &partition = state->descriptors[lease.slot];
+        const auto &limits    = state->limits;
+        if (resourceCount > limits.resourceDescriptors - partition.resources || samplerCount > limits.samplerDescriptors - partition.samplers) {
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan descriptor heap per-frame budget exhausted"};
+        }
+        const auto &metrics = device->GetDescriptorHeapMetrics();
+        if (resourceCount > 0u && !partition.resourceHeapBuffer) {
+            VulkanHeapBufferLayout layout;
+            const uint32_t         cap = std::max<uint32_t>(limits.resourceDescriptors, 1u);
+            if (!ComputeVulkanHeapBufferLayout(metrics, cap, false, layout)) {
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan resource descriptor heap exceeds maxResourceHeapSize"};
+            }
+            CounterPtr<VulkanBuffer> buf(new VulkanBuffer(*device));
+            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameResourceHeap")) {
+                return VulkanFrameError(buf->GetCreateResult(), FrameErrorCode::OUT_OF_MEMORY);
+            }
+            partition.resourceHeapBuffer                                 = std::move(buf);
+            partition.resourceHeapMapped                                 = partition.resourceHeapBuffer->Map();
+            partition.heapBind.resourceHeap.heapRange                    = {partition.resourceHeapBuffer->GetDeviceAddress(), layout.totalBytes};
+            partition.heapBind.resourceHeap.reservedRangeOffset          = layout.reservedOffset;
+            partition.heapBind.resourceHeap.reservedRangeSize            = layout.reservedSize;
+            partition.heapBind.enabled                                   = true;
+        }
+        if (samplerCount > 0u && !partition.samplerHeapBuffer) {
+            VulkanHeapBufferLayout layout;
+            const uint32_t         cap = std::max<uint32_t>(limits.samplerDescriptors, 1u);
+            if (!ComputeVulkanHeapBufferLayout(metrics, cap, true, layout)) {
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan sampler descriptor heap exceeds maxSamplerHeapSize"};
+            }
+            CounterPtr<VulkanBuffer> buf(new VulkanBuffer(*device));
+            if (!buf->InitDescriptorHeapBuffer(layout.totalBytes, "Vulkan.FrameSamplerHeap")) {
+                return VulkanFrameError(buf->GetCreateResult(), FrameErrorCode::OUT_OF_MEMORY);
+            }
+            partition.samplerHeapBuffer                                 = std::move(buf);
+            partition.samplerHeapMapped                                 = partition.samplerHeapBuffer->Map();
+            partition.heapBind.samplerHeap.heapRange                    = {partition.samplerHeapBuffer->GetDeviceAddress(), layout.totalBytes};
+            partition.heapBind.samplerHeap.reservedRangeOffset          = layout.reservedOffset;
+            partition.heapBind.samplerHeap.reservedRangeSize            = layout.reservedSize;
+            partition.heapBind.enabled                                  = true;
+        }
+        VulkanDescriptorHeapSlice slice;
+        slice.resourceBase   = partition.resources;
+        slice.samplerBase    = partition.samplers;
+        slice.resourceMapped = partition.resourceHeapMapped;
+        slice.samplerMapped  = partition.samplerHeapMapped;
+        partition.resources += resourceCount;
+        partition.samplers += samplerCount;
+        return slice;
+#else
+        (void)lease;
+        (void)resourceCount;
+        (void)samplerCount;
+        return FrameError{FrameErrorCode::UNSUPPORTED, "VK_EXT_descriptor_heap unavailable at compile time"};
+#endif
+    }
+
     void VulkanDeviceFrameContext::BeginCompileTransaction(const DeviceFrameLease &lease) noexcept
     {
         const auto &partition = state->descriptors[lease.slot];
@@ -419,6 +508,9 @@ namespace sky::aurora {
         const auto begun = fn.vkBeginCommandBuffer(native, &begin);
         if (begun != VK_SUCCESS)
             return VulkanFrameError(begun, FrameErrorCode::ENCODE_FAILED);
+        if (state->bindingBackend) {
+            state->bindingBackend->BeginCommandBuffer(fn, native, state->descriptors[plan.reservation.identity.lease.slot].heapBind);
+        }
         if (profile) {
             fn.vkCmdResetQueryPool(native, profile->pool, 0, profile->queryCount);
             fn.vkCmdWriteTimestamp(native, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->pool, 0);

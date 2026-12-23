@@ -59,6 +59,27 @@ namespace sky::aurora {
         owningHeap = {};
     }
 
+    VkImageViewCreateInfo VulkanImage::BuildViewCreateInfo(const VulkanImageViewKey &key) const noexcept
+    {
+        VkImageViewCreateInfo viewCI{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        viewCI.image                           = image;
+        viewCI.viewType                        = key.viewType;
+        viewCI.format                          = vkFormat;
+        viewCI.subresourceRange.aspectMask     = key.aspectMask;
+        viewCI.subresourceRange.baseMipLevel   = key.baseMip;
+        viewCI.subresourceRange.levelCount     = key.mipCount;
+        viewCI.subresourceRange.baseArrayLayer = key.baseLayer;
+        viewCI.subresourceRange.layerCount     = key.layerCount;
+        return viewCI;
+    }
+
+    VkImageViewCreateInfo VulkanImage::BuildDefaultViewCreateInfo() const noexcept
+    {
+        const VulkanImageViewKey key{InferDefaultViewType(descriptor), InferImageAspectFlags(vkFormat), 0u, descriptor.mipLevels, 0u,
+                                     descriptor.arrayLayers};
+        return BuildViewCreateInfo(key);
+    }
+
     VkResult VulkanImage::GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView)
     {
         if (defaultView != VK_NULL_HANDLE && key == defaultViewKey) {
@@ -72,18 +93,9 @@ namespace sky::aurora {
                 return VK_SUCCESS;
             }
         }
-        VkImageViewCreateInfo viewCI           = {};
-        viewCI.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewCI.image                           = image;
-        viewCI.viewType                        = key.viewType;
-        viewCI.format                          = vkFormat;
-        viewCI.subresourceRange.aspectMask     = key.aspectMask;
-        viewCI.subresourceRange.baseMipLevel   = key.baseMip;
-        viewCI.subresourceRange.levelCount     = key.mipCount;
-        viewCI.subresourceRange.baseArrayLayer = key.baseLayer;
-        viewCI.subresourceRange.layerCount     = key.layerCount;
-        VkImageView created                    = VK_NULL_HANDLE;
-        const auto  status                     = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &created);
+        const VkImageViewCreateInfo viewCI = BuildViewCreateInfo(key);
+        VkImageView                 created = VK_NULL_HANDLE;
+        const auto                  status  = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &created);
         if (status != VK_SUCCESS)
             return status;
         cachedViews.emplace_back(key, created);

@@ -28,6 +28,7 @@
 
 namespace sky::aurora {
     class FrameTransientPool;
+    class D3D12BindlessTable;
 
     using Microsoft::WRL::ComPtr;
 
@@ -76,6 +77,11 @@ namespace sky::aurora {
         Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
         bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
         TransientAliasingMode       GetTransientAliasingMode() const override;
+
+        std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
+        FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
 
         D3D12Queue  *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
@@ -149,6 +155,7 @@ namespace sky::aurora {
         ComPtr<D3D12MA::Allocator> allocator;
 
         std::unique_ptr<D3D12DescriptorAllocator> descriptorAllocator;
+        std::unique_ptr<D3D12BindlessTable>       bindlessTable;
         std::unique_ptr<D3D12BlitHelper>          blitHelper;
 
         std::array<std::unique_ptr<D3D12Queue>, 3> queues; // by QueueType

@@ -41,6 +41,11 @@ namespace {
             fn.vkDestroyFramebuffer      = DestroyFramebuffer;
             fn.vkDestroyRenderPass       = DestroyRenderPass;
             fn.vkUpdateDescriptorSets    = UpdateDescriptors;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+            if (fn.vkWriteResourceDescriptorsEXT) {
+                fn.vkWriteResourceDescriptorsEXT = WriteResourceDescriptors;
+            }
+#endif
         }
         ~NativeProbe()
         {
@@ -128,6 +133,16 @@ namespace {
                 active->descriptorWrites += writes[i].descriptorCount;
             active->saved.vkUpdateDescriptorSets(device, writeCount, writes, copyCount, copies);
         }
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        static VkResult VKAPI_PTR WriteResourceDescriptors(VkDevice                           device,
+                                                           uint32_t                           resourceCount,
+                                                           const VkResourceDescriptorInfoEXT *resources,
+                                                           const VkHostAddressRangeEXT       *descriptors)
+        {
+            active->descriptorWrites += resourceCount;
+            return active->saved.vkWriteResourceDescriptorsEXT(device, resourceCount, resources, descriptors);
+        }
+#endif
         static VkResult VKAPI_PTR CreateRenderPass(VkDevice                       device,
                                                    const VkRenderPassCreateInfo2 *info,
                                                    const VkAllocationCallbacks   *allocator,
@@ -157,13 +172,17 @@ namespace {
             const bool fail =
                 active->pipelineFailure != VK_SUCCESS && (!active->failPipelineAttempt || active->pipelineAttempts == active->failPipelineAttempt);
             for (uint32_t i = 0; i < count; ++i) {
+                const void *pNext = infos[i].pNext;
+                if (pNext && static_cast<const VkBaseInStructure *>(pNext)->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+                    pNext = static_cast<const VkBaseInStructure *>(pNext)->pNext;
+                }
                 if (infos[i].renderPass) {
                     ++active->renderPassPipelines;
                     active->pipelineSubpasses.push_back(infos[i].subpass);
-                    EXPECT_EQ(infos[i].pNext, nullptr);
+                    EXPECT_EQ(pNext, nullptr);
                 } else {
                     ++active->dynamicPipelines;
-                    CheckRenderingInfo(infos[i].pNext);
+                    CheckRenderingInfo(pNext);
                 }
                 if (fail)
                     output[i] = VK_NULL_HANDLE;
@@ -816,7 +835,8 @@ TEST_P(VulkanFrameCompilerComputeFixture, BindingGroupsReuseDescriptorsWhileDyna
         ASSERT_TRUE(readback);
         NativeProbe probe(*device);
         Execute(graph);
-        EXPECT_EQ(probe.descriptorWrites, changedRange ? 5u : 3u);
+        const uint32_t expectedWrites = device->IsDescriptorHeapEnabled() ? ((dynamic || changedRange) ? 5u : 3u) : (changedRange ? 5u : 3u);
+        EXPECT_EQ(probe.descriptorWrites, expectedWrites);
         const auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
         ASSERT_TRUE(values);
         for (uint32_t i = 0; i < 4; ++i)

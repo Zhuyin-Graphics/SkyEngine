@@ -1,5 +1,6 @@
 #include "resource/PagedSlotMap.h"
 #include "resource/RenderResourceManager.h"
+#include "resource/UnifiedGeometryPool.h"
 
 #include <common/MockRenderBackend.h>
 #include <gtest/gtest.h>
@@ -557,5 +558,185 @@ TEST(RenderResourceManagerTest, PersistentResourcesAndDeviceLostCleanupLeakZeroH
     EXPECT_EQ(counts.images, 0u);
     EXPECT_EQ(counts.buffers, 0u);
     EXPECT_EQ(counts.shaders, 0u);
+    EXPECT_EQ(counts.bindless, 0u);
+}
+
+TEST(RenderResourceManagerTest, UnifiedGeometryPoolSubAllocationCoalescingOverflowAndSerialRetirement)
+{
+    MockRenderBackend         backend;
+    SerialRetirementQueue     retire;
+    UnifiedGeometryPoolConfig cfg;
+    cfg.vertexPageBytes = 4096u;
+    cfg.indexPageBytes  = 2048u;
+    cfg.vertexAlignment = 16u;
+    cfg.indexAlignment  = 4u;
+
+    UnifiedGeometryPool pool(backend, cfg);
+
+    uint32_t   created = 0u;
+    const auto v0      = std::get<GeometryPoolAllocation>(pool.AllocateVertices(250u, &created));
+    EXPECT_EQ(created, 1u);
+    const auto v1      = std::get<GeometryPoolAllocation>(pool.AllocateVertices(512u, &created));
+    EXPECT_EQ(created, 0u);
+    const auto v2      = std::get<GeometryPoolAllocation>(pool.AllocateVertices(256u, &created));
+    EXPECT_EQ(created, 0u);
+    EXPECT_EQ(pool.VertexPageCount(), 1u);
+    EXPECT_TRUE(v0.IsPooled() && v1.IsPooled() && v2.IsPooled());
+    EXPECT_EQ(v0.buffer, v1.buffer);
+    EXPECT_EQ(v1.buffer, v2.buffer);
+    EXPECT_EQ(v0.offset % 16u, 0u);
+    EXPECT_EQ(v0.size, 256u);
+    EXPECT_EQ(v1.offset, 256u);
+    EXPECT_EQ(v2.offset, 768u);
+
+    // Freeing v0 and v2 leaves 2 non-adjacent free blocks; freeing middle v1 coalesces all back to 1 block.
+    pool.Free(v0);
+    pool.Free(v2);
+    EXPECT_EQ(pool.FreeBlockCount(false, 0u), 2u);
+    pool.Free(v1);
+    EXPECT_EQ(pool.FreeBlockCount(false, 0u), 1u);
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+
+    // Oversized mesh exceeds page size and uses a dedicated overflow buffer.
+    const auto huge = std::get<GeometryPoolAllocation>(pool.AllocateVertices(6144u, &created));
+    EXPECT_FALSE(huge.IsPooled());
+    EXPECT_EQ(pool.DedicatedBufferCount(), 1u);
+
+    // Deferred serial retirement keeps sub-range busy until GPU serial completes.
+    const auto i0 = std::get<GeometryPoolAllocation>(pool.AllocateIndices(128u));
+    const auto i1 = std::get<GeometryPoolAllocation>(pool.AllocateIndices(128u));
+    EXPECT_EQ(pool.IndexPageCount(), 1u);
+    EXPECT_EQ(i0.buffer, i1.buffer);
+    pool.ScheduleFree(i0, retire, 10u);
+    pool.ScheduleFree(huge, retire, 10u);
+    EXPECT_EQ(retire.Reclaim(9u), 0u);
+    EXPECT_EQ(pool.DedicatedBufferCount(), 1u);
+    EXPECT_EQ(retire.Reclaim(10u), 2u);
+    EXPECT_EQ(pool.DedicatedBufferCount(), 0u);
+
+    // Freeing remaining index block lets TrimEmptyPages reclaim both empty pages.
+    pool.Free(i1);
+    EXPECT_EQ(pool.TrimEmptyPages(), 2u);
+    EXPECT_EQ(pool.VertexPageCount(), 0u);
+    EXPECT_EQ(pool.IndexPageCount(), 0u);
+    EXPECT_EQ(backend.GetLiveResourceCounts().buffers, 0u);
+
+    // Pending retirements during Shutdown must never crash or leak.
+    const auto vPending = std::get<GeometryPoolAllocation>(pool.AllocateVertices(128u));
+    pool.ScheduleFree(vPending, retire, 99u);
+    pool.Shutdown();
+    EXPECT_EQ(backend.GetLiveResourceCounts().buffers, 0u);
+    EXPECT_EQ(retire.FlushAll(), 1u);
+}
+
+TEST(RenderResourceManagerTest, RenderResourceManagerPoolsStaticMeshesWithHotReloadAndLruCoalescing)
+{
+    MockRenderBackend backend;
+    auto              threadsVar = RenderThreadSystem::Create({.frameWorkers = 2, .backgroundWorkers = 2});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadsVar));
+    auto                 &threads = *std::get<std::unique_ptr<RenderThreadSystem>>(threadsVar);
+    SerialRetirementQueue retire;
+
+    RenderResourceBudgetConfig budget;
+    budget.maxGpuGeometryBytes          = 16u * 1024u;
+    budget.geometryPool.vertexPageBytes = 4096u;
+    budget.geometryPool.indexPageBytes  = 2048u;
+    budget.geometryPool.vertexAlignment = 16u;
+    budget.geometryPool.indexAlignment  = 4u;
+
+    auto mgrVar = RenderResourceManager::Create(backend, threads, retire, budget);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrVar));
+    auto &mgr = *std::get<std::unique_ptr<RenderResourceManager>>(mgrVar);
+
+    RenderResourceHandlePool   pool;
+    std::vector<MeshResHandle> meshes;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const auto h = pool.AllocateMesh();
+        meshes.push_back(h);
+        mgr.AddMeshRef(h);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMeshLoad(
+            h, Uuid::CreateWithSeed(1000u + i), 1u,
+            [i](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedMeshData> {
+                return MakeTestMesh(192u, 96u, static_cast<uint8_t>(0x30u + i), false);
+            })));
+    }
+    // Also load 1 oversized mesh (> 4096B vertex page) to verify dedicated overflow fallback.
+    const auto bigMesh = pool.AllocateMesh();
+    mgr.AddMeshRef(bigMesh);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMeshLoad(
+        bigMesh, Uuid::CreateWithSeed(2000u), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedMeshData> { return MakeTestMesh(6144u, 256u, 0xAAu, false); })));
+
+    uint64_t serial = 1;
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+
+    const auto telemetry = mgr.GetTelemetry();
+    EXPECT_EQ(telemetry.residentMeshes, 17u);
+    EXPECT_EQ(telemetry.geometryVertexPages, 1u);
+    EXPECT_EQ(telemetry.geometryIndexPages, 1u);
+    EXPECT_EQ(telemetry.geometryDedicatedBuffers, 1u);
+
+    // All 16 small meshes share 1 vertex page and 1 index page with bit-exact uploaded bytes at disjoint offsets.
+    const auto *firstSlot = mgr.FindMeshReadOnly(meshes[0]);
+    ASSERT_NE(firstSlot, nullptr);
+    const auto pageVertexBytes = std::get<std::vector<uint8_t>>(backend.ReadMockBuffer(firstSlot->vertexBuffer));
+    const auto pageIndexBytes  = std::get<std::vector<uint8_t>>(backend.ReadMockBuffer(firstSlot->indexBuffer));
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const auto *slot = mgr.FindMeshReadOnly(meshes[i]);
+        ASSERT_NE(slot, nullptr);
+        EXPECT_EQ(slot->vertexBuffer, firstSlot->vertexBuffer);
+        EXPECT_EQ(slot->indexBuffer, firstSlot->indexBuffer);
+        EXPECT_EQ(slot->vertexPoolPage, 0u);
+        EXPECT_EQ(slot->indexPoolPage, 0u);
+        EXPECT_EQ(slot->vertexBufferSize, 192u);
+        EXPECT_EQ(slot->indexBufferSize, 96u);
+        const uint8_t expectedFill = static_cast<uint8_t>(0x30u + i);
+        EXPECT_EQ(pageVertexBytes[slot->vertexBufferOffset], expectedFill);
+        EXPECT_EQ(pageVertexBytes[slot->vertexBufferOffset + 191u], expectedFill);
+        EXPECT_EQ(pageIndexBytes[slot->indexBufferOffset], expectedFill);
+        EXPECT_EQ(pageIndexBytes[slot->indexBufferOffset + 95u], expectedFill);
+    }
+
+    const auto *bigSlot = mgr.FindMeshReadOnly(bigMesh);
+    ASSERT_NE(bigSlot, nullptr);
+    EXPECT_EQ(bigSlot->vertexPoolPage, UINT32_MAX);
+    EXPECT_EQ(bigSlot->indexPoolPage, 0u);
+
+    // Hot-reload mesh 0 while pinned -> allocates new sub-range and retires old sub-range only after pinSerial.
+    const uint64_t oldOffset = firstSlot->vertexBufferOffset;
+    const uint64_t pinSerial = serial + 10u;
+    mgr.PinMesh(meshes[0], pinSerial);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMeshHotReload(
+        meshes[0], 2u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedMeshData> { return MakeTestMesh(192u, 96u, 0xEEu, false); })));
+    threads.BackgroundPool().WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(serial + 1u, pinSerial - 1u)));
+    EXPECT_NE(firstSlot->vertexBufferOffset, oldOffset);
+    EXPECT_GE(retire.PendingCount(), 1u);
+
+    backend.CompleteUpTo(backend.GetLastSubmittedSerial());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.BeginFrameBoundary(pinSerial + 1u, pinSerial)));
+    EXPECT_EQ(retire.PendingCount(), 0u);
+    const auto updatedPageBytes = std::get<std::vector<uint8_t>>(backend.ReadMockBuffer(firstSlot->vertexBuffer));
+    EXPECT_EQ(updatedPageBytes[firstSlot->vertexBufferOffset], 0xEEu);
+
+    // Release refs on all meshes and verify LRU evicts & frees sub-ranges under tight budget (total > 16 KiB after adding extra meshes).
+    for (const auto h : meshes) {
+        mgr.ReleaseMeshRef(h);
+    }
+    mgr.ReleaseMeshRef(bigMesh);
+    const auto extraMesh = pool.AllocateMesh();
+    mgr.AddMeshRef(extraMesh);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMeshLoad(
+        extraMesh, Uuid::CreateWithSeed(3000u), 1u,
+        [](BackgroundWorkerContext &) -> std::variant<FrameError, DecodedMeshData> { return MakeTestMesh(10240u, 256u, 0x77u, false); })));
+    DrainAllBackgroundWork(threads, mgr, backend, serial);
+    EXPECT_GE(mgr.GetTelemetry().evictedCount, 1u);
+    EXPECT_LE(mgr.GetTelemetry().gpuGeometryBytes, budget.maxGpuGeometryBytes);
+
+    mgr.Shutdown();
+    const auto counts = backend.GetLiveResourceCounts();
+    EXPECT_EQ(counts.images, 0u);
+    EXPECT_EQ(counts.buffers, 0u);
     EXPECT_EQ(counts.bindless, 0u);
 }

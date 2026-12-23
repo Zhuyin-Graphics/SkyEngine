@@ -305,6 +305,61 @@ TEST_F(AuroraModuleLifecycleTest, InvalidDescriptorCapacityArgumentsFailBeforePr
     }
 }
 
+TEST_F(AuroraModuleLifecycleTest, VulkanBindingModeArgumentsReachProviderAndRejectInvalidValues)
+{
+    // Default binding mode is AUTO.
+    {
+        auto         provider = std::make_unique<HostProvider>();
+        const auto  *source   = provider.get();
+        AuroraModule module(std::move(provider), {});
+        ASSERT_TRUE(module.Init({}));
+        EXPECT_EQ(source->configuration.vulkan.bindingMode, VulkanBindingMode::AUTO);
+        module.Shutdown();
+    }
+
+    const std::array<std::pair<const char *, VulkanBindingMode>, 3> validModes{{
+        {"auto", VulkanBindingMode::AUTO},
+        {"descriptor-heap", VulkanBindingMode::DESCRIPTOR_HEAP},
+        {"descriptor-set", VulkanBindingMode::DESCRIPTOR_SET},
+    }};
+    for (const auto &[text, expected] : validModes) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = {"BindingModeTest", "--aurora-vulkan-binding-mode", text};
+        ASSERT_TRUE(module.Init(arguments)) << text;
+        EXPECT_EQ(source->configuration.vulkan.bindingMode, expected);
+        module.Shutdown();
+    }
+
+    for (const auto *badVal : {"", "legacy", "DESCRIPTOR_HEAP", "heap"}) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = {"BindingModeTest", "--aurora-vulkan-binding-mode", badVal};
+        EXPECT_FALSE(module.Init(arguments)) << badVal;
+        EXPECT_EQ(source->trace.creates, 0u);
+    }
+
+    // Missing value, duplicate flag, and '=' syntax are rejected before provider creation.
+    const std::array<std::vector<const char *>, 3> malformed{{
+        {"BindingModeTest", "--aurora-vulkan-binding-mode"},
+        {"BindingModeTest", "--aurora-vulkan-binding-mode", "auto", "--aurora-vulkan-binding-mode", "descriptor-set"},
+        {"BindingModeTest", "--aurora-vulkan-binding-mode=descriptor-set"},
+    }};
+    for (const auto &args : malformed) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = args;
+        EXPECT_FALSE(module.Init(arguments));
+        EXPECT_EQ(source->trace.creates, 0u);
+    }
+}
+
 TEST_F(AuroraModuleLifecycleTest, RendererHostPreservesExternalSkeletonSourceThroughShutdown)
 {
     Interface<ISkeletalRigSource>::Get()->Register(skeleton);

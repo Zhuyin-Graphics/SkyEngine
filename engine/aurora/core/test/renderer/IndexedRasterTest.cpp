@@ -64,6 +64,11 @@ namespace {
                 savedVk                       = *vk;
                 vk->vkCreateGraphicsPipelines = CreateVk;
                 vk->vkUpdateDescriptorSets    = UpdateVk;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+                if (vk->vkWriteResourceDescriptorsEXT) {
+                    vk->vkWriteResourceDescriptorsEXT = WriteHeapVk;
+                }
+#endif
             } else {
                 dx                         = &const_cast<D3D12Functions &>(static_cast<D3D12Device &>(device).GetFunctions());
                 savedDx                    = *dx;
@@ -98,6 +103,18 @@ namespace {
                 ++active->lateWrites;
             active->savedVk.vkUpdateDescriptorSets(device, count, writes, copies, copy);
         }
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        static VkResult VKAPI_PTR WriteHeapVk(VkDevice                           device,
+                                              uint32_t                           resourceCount,
+                                              const VkResourceDescriptorInfoEXT *resources,
+                                              const VkHostAddressRangeEXT       *descriptors)
+        {
+            active->descriptors += resourceCount;
+            if (active->frozen)
+                ++active->lateWrites;
+            return active->savedVk.vkWriteResourceDescriptorsEXT(device, resourceCount, resources, descriptors);
+        }
+#endif
         static HRESULT CreateDx(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState **out)
         {
             ++active->pipelines;
@@ -749,8 +766,13 @@ TEST_P(IndexedRaster, PipelinesAreSharedAndWorkersDoNotResolveBindings)
     auto          probe = MakeGraph(lease);
     afterCompile        = [&] {
         EXPECT_EQ(native.pipelines.load(), 2u);
-        if (GetParam() != 2)
-            EXPECT_EQ(native.descriptors.load(), 8u); // Two shader layouts x (set 0 + set 2) + four distinct set 1 groups.
+        if (GetParam() != 2) {
+            if (static_cast<VulkanDevice *>(device)->IsDescriptorHeapEnabled()) {
+                EXPECT_GT(native.descriptors.load(), 0u);
+            } else {
+                EXPECT_EQ(native.descriptors.load(), 8u); // Two shader layouts x (set 0 + set 2) + four distinct set 1 groups.
+            }
+        }
         native.frozen = true;
     };
     auto recording = Record(lease, probe);

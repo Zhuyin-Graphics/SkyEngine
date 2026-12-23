@@ -14,6 +14,7 @@ namespace sky::aurora {
 
     class MetalInstance;
     class MetalBlitHelper;
+    class MetalBindlessTable;
     class FrameTransientPool;
 
     struct MetalThreadContext : ThreadContext {
@@ -62,6 +63,15 @@ namespace sky::aurora {
         Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
         bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
         TransientAliasingMode       GetTransientAliasingMode() const override;
+
+        std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
+        FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
+        const MetalBindlessTable                *GetBindlessTable() const noexcept
+        {
+            return bindlessTable.get();
+        }
 
         Queue       *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
@@ -112,6 +122,7 @@ namespace sky::aurora {
 
         std::array<std::unique_ptr<MetalQueue>, 3> queues; // by QueueType
         std::unique_ptr<MetalBlitHelper>           blitHelper;
+        std::unique_ptr<MetalBindlessTable>        bindlessTable;
         std::unique_ptr<FrameTransientPool>        transientPool;
         FramePipelineCache                         pipelineCache;
         FrameComputePipelineCache                  computePipelineCache;

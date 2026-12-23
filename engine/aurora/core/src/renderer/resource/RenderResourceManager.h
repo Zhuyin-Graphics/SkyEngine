@@ -2,6 +2,7 @@
 
 #include "RenderThreadSystem.h"
 #include "resource/PagedSlotMap.h"
+#include "resource/UnifiedGeometryPool.h"
 #include <aurora/backend/IRenderBackend.h>
 #include <aurora/renderer/RenderResourceHandles.h>
 #include <common/SerialRetirementQueue.h>
@@ -92,7 +93,15 @@ namespace sky::aurora {
         std::vector<MeshLodRange>                 lods;
         ResidencyState                            state = ResidencyState::UNLOADED;
         BufferHandle                              vertexBuffer;
+        uint64_t                                  vertexBufferOffset  = 0;
+        uint64_t                                  vertexBufferSize    = 0;
+        uint32_t                                  vertexPoolPage      = UINT32_MAX;
         BufferHandle                              indexBuffer;
+        uint64_t                                  indexBufferOffset   = 0;
+        uint64_t                                  indexBufferSize     = 0;
+        uint32_t                                  indexPoolPage       = UINT32_MAX;
+        GeometryPoolAllocation                    vertexAlloc{};
+        GeometryPoolAllocation                    indexAlloc{};
         uint64_t                                  gpuBytes            = 0;
         uint32_t                                  refCount            = 0;
         uint64_t                                  pinnedUntilSerial   = 0;
@@ -296,6 +305,7 @@ namespace sky::aurora {
         RenderThreadSystem        &threads;
         SerialRetirementQueue     &retirementQueue;
         RenderResourceBudgetConfig budget;
+        UnifiedGeometryPool        geometryPool;
 
         std::array<ImageHandle, static_cast<size_t>(FallbackTextureKind::END)> fallbacks{};
 

@@ -4,6 +4,7 @@
 
 #include <D3D12Device.h>
 
+#include "D3D12BindlessTable.h"
 #include <D3D12BlitHelper.h>
 #include <D3D12CommandPool.h>
 #include <D3D12Conversion.h>
@@ -25,18 +26,22 @@ static const wchar_t *TAGW = L"AuroraDX12";
 
 namespace sky::aurora {
 
-    D3D12Device::D3D12Device(D3D12Instance &inst) : instance(inst)
+    D3D12Device::D3D12Device(D3D12Instance &inst) : instance(inst), bindlessTable(std::make_unique<D3D12BindlessTable>(*this))
     {
     }
 
     D3D12Device::~D3D12Device()
     {
         WaitIdle();
+        if (bindlessTable) {
+            bindlessTable->Shutdown();
+        }
         blitHelper.reset();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         indirectSignatures.Clear();
         transientPool.reset();
+        bindlessTable.reset();
         descriptorAllocator.reset();
         for (auto &q : queues) {
             q.reset();
@@ -112,6 +117,12 @@ namespace sky::aurora {
         shaderModel.HighestShaderModel              = D3D_SHADER_MODEL_6_6;
         feature.descriptorHeap = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
                                  shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+        if (feature.descriptorHeap && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+            (void)bindlessTable->Init(4096u, 256u);
+        }
+        capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+        capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+        capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
     }
 
     std::string D3D12Device::GetDeviceInfo() const
@@ -238,6 +249,31 @@ namespace sky::aurora {
     DirectFrameContext *D3D12Device::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info, [this](uint32_t slot) { descriptorAllocator->BeginFrame(slot); });
+    }
+
+    std::variant<FrameError, BindlessHandle> D3D12Device::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
+    {
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    D3D12Device::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> D3D12Device::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    FrameOperationResult D3D12Device::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
     }
 
     Fence *D3D12Device::CreateFence(const Fence::Descriptor &desc)

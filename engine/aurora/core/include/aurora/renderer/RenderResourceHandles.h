@@ -76,28 +76,43 @@ namespace sky::aurora {
         uint64_t                              contentHash = 0;
     };
 
+    struct UnifiedGeometryPoolConfig {
+        bool     enabled            = true;
+        uint64_t vertexPageBytes    = 16ull * 1024 * 1024;
+        uint64_t indexPageBytes     = 8ull * 1024 * 1024;
+        uint32_t vertexAlignment    = 16u;
+        uint32_t indexAlignment     = 4u;
+        bool     enableStorageUsage = true;
+    };
+
     struct RenderResourceBudgetConfig {
-        uint64_t maxCpuDecodeBytes      = 128ull * 1024 * 1024;
-        uint64_t maxUploadBytesPerFrame = 16ull * 1024 * 1024;
-        uint64_t maxInflightUploadBytes = 64ull * 1024 * 1024;
-        uint64_t maxGpuTextureBytes     = 512ull * 1024 * 1024;
-        uint64_t maxGpuGeometryBytes    = 256ull * 1024 * 1024;
-        uint32_t maxCreatesPerFrame     = 64;
+        uint64_t                  maxCpuDecodeBytes      = 128ull * 1024 * 1024;
+        uint64_t                  maxUploadBytesPerFrame = 16ull * 1024 * 1024;
+        uint64_t                  maxInflightUploadBytes = 64ull * 1024 * 1024;
+        uint64_t                  maxGpuTextureBytes     = 512ull * 1024 * 1024;
+        uint64_t                  maxGpuGeometryBytes    = 256ull * 1024 * 1024;
+        uint32_t                  maxCreatesPerFrame     = 64;
+        UnifiedGeometryPoolConfig geometryPool;
     };
 
     struct RenderResourceTelemetry {
-        uint64_t cpuDecodeBytes      = 0;
-        uint64_t inflightUploadBytes = 0;
-        uint64_t gpuTextureBytes     = 0;
-        uint64_t gpuGeometryBytes    = 0;
-        uint32_t residentTextures    = 0;
-        uint32_t residentMeshes      = 0;
-        uint32_t residentTemplates   = 0;
-        uint32_t residentInstances   = 0;
-        uint32_t persistentBuffers   = 0;
-        uint32_t persistentImages    = 0;
-        uint64_t evictedCount        = 0;
-        uint64_t hotReloadCount      = 0;
+        uint64_t cpuDecodeBytes            = 0;
+        uint64_t inflightUploadBytes       = 0;
+        uint64_t gpuTextureBytes           = 0;
+        uint64_t gpuGeometryBytes          = 0;
+        uint32_t residentTextures          = 0;
+        uint32_t residentMeshes            = 0;
+        uint32_t residentTemplates         = 0;
+        uint32_t residentInstances         = 0;
+        uint32_t persistentBuffers         = 0;
+        uint32_t persistentImages          = 0;
+        uint32_t geometryVertexPages       = 0;
+        uint32_t geometryIndexPages        = 0;
+        uint32_t geometryDedicatedBuffers  = 0;
+        uint64_t geometryPoolCapacityBytes = 0;
+        uint64_t geometryPoolUsedBytes     = 0;
+        uint64_t evictedCount              = 0;
+        uint64_t hotReloadCount            = 0;
     };
 
     // Thread-safe host-side handle allocator; retired slots never wrap past UINT32_MAX generation.

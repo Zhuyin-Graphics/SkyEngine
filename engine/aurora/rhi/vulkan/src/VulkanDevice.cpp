@@ -5,7 +5,9 @@
 #include <VulkanDevice.h>
 #include <common/FrameTransientPool.h>
 
+#include "VulkanBindlessTable.h"
 #include "VulkanDeviceCapabilities.h"
+#include "rdg/VulkanDescriptorHeapLayout.h"
 #include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <VulkanCommandPool.h>
@@ -27,10 +29,23 @@ static const char *PORTABILITY_SUBSET_EXTENSION = "VK_KHR_portability_subset";
 namespace sky::aurora {
 
     VulkanDevice::VulkanDevice(VulkanInstance &inst)
-        : renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
+        : descriptorHeapCaps(std::make_unique<VulkanDescriptorHeapCapabilities>()),
+          descriptorHeapMetrics(std::make_unique<VulkanDescriptorHeapMetrics>()),
+          bindlessTable(std::make_unique<VulkanBindlessTable>(*this)),
+          renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
           framebufferCache(std::make_unique<VulkanFramebufferCache>(*this)),
           instance(inst)
     {
+    }
+
+    const VulkanDescriptorHeapCapabilities &VulkanDevice::GetDescriptorHeapCapabilities() const noexcept
+    {
+        return *descriptorHeapCaps;
+    }
+
+    const VulkanDescriptorHeapMetrics &VulkanDevice::GetDescriptorHeapMetrics() const noexcept
+    {
+        return *descriptorHeapMetrics;
     }
 
     void VulkanDevice::InvalidateImageFramebuffers(uint64_t imageId) noexcept
@@ -42,11 +57,14 @@ namespace sky::aurora {
     VulkanDevice::~VulkanDevice()
     {
         WaitIdle();
+        if (bindlessTable)
+            bindlessTable->Shutdown();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         if (framebufferCache)
             framebufferCache->Clear();
         transientPool.reset();
+        bindlessTable.reset();
         framebufferCache.reset();
         renderPassCache.reset();
         for (auto &q : queues) {
@@ -85,6 +103,30 @@ namespace sky::aurora {
 
         if (!CreateAllocator()) {
             return false;
+        }
+
+        if (descriptorHeapEnabled) {
+            constexpr uint32_t kDefaultBindlessResources = 4096u;
+            constexpr uint32_t kDefaultBindlessSamplers  = 256u;
+            if (!bindlessTable->InitDescriptorHeap(*descriptorHeapMetrics, kDefaultBindlessResources, kDefaultBindlessSamplers)) {
+                LOG_W(TAG, "failed to initialize VK_EXT_descriptor_heap bindless table");
+            }
+        } else if (descriptorIndexingEnabled) {
+            VkPhysicalDeviceDescriptorIndexingProperties indexingProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+            VkPhysicalDeviceProperties2                  props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexingProps};
+            instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
+            const uint32_t minResLimit = std::min({indexingProps.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                                   indexingProps.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                                                   indexingProps.maxPerStageDescriptorUpdateAfterBindStorageBuffers});
+            const uint32_t maxRes = std::min<uint32_t>(4096u, minResLimit);
+            const uint32_t maxSmp = std::min<uint32_t>(256u, indexingProps.maxPerStageDescriptorUpdateAfterBindSamplers);
+            const bool     supportUniforms =
+                descriptorIndexingUniforms && indexingProps.maxPerStageDescriptorUpdateAfterBindUniformBuffers >= maxRes;
+            if (maxRes > 0u && maxSmp > 0u) {
+                if (!bindlessTable->InitDescriptorIndexing(maxRes, maxSmp, supportUniforms)) {
+                    LOG_W(TAG, "failed to initialize Vulkan descriptor indexing bindless table");
+                }
+            }
         }
 
         cachedFormatPropsFn      = instFn.vkGetPhysicalDeviceFormatProperties;
@@ -140,13 +182,16 @@ namespace sky::aurora {
             }
         }
 
-        // tier2 bindless descriptor heap (VK_EXT_descriptor_heap) is not
-        // implemented on Vulkan yet; keep the feature off explicitly so callers
-        // can gate on GetFeature() instead of getting a silent nullptr.
-        feature.descriptorHeap = false;
+        feature.descriptorHeap        = descriptorHeapEnabled;
+        feature.descriptorIndexing    = descriptorIndexingEnabled;
+        capability.bindlessCapability = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+        capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+        capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
 
         LOG_I(TAG, "sampler anisotropy: %s", capability.anisotropyEnable ? "enabled" : "disabled");
-        LOG_I(TAG, "isUMA: %s", capability.isUMA ? "yes" : "no");
+        LOG_I(TAG, "isUMA: %s, descriptorHeap: %s, bindless: %u (res=%u smp=%u)", capability.isUMA ? "yes" : "no",
+              descriptorHeapEnabled ? "yes" : "no", static_cast<unsigned>(capability.bindlessCapability), capability.maxBindlessResources,
+              capability.maxBindlessSamplers);
     }
 
     std::string VulkanDevice::GetDeviceInfo() const
@@ -176,19 +221,54 @@ namespace sky::aurora {
         for (const auto &extension : supportedExtensions) {
             LOG_I(TAG, "device extension: %s (spec %u)", extension.extensionName, extension.specVersion);
         }
+        VulkanConfig effectiveConfig = instance.GetConfig();
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        // VK_EXT_descriptor_heap requires validation layers >= 1.4.348; AUTO falls back on older validation SDKs.
+        constexpr uint32_t kMinDescriptorHeapValidationSpec = VK_MAKE_API_VERSION(0, 1, 4, 348);
+        if (effectiveConfig.bindingMode == VulkanBindingMode::AUTO && instance.HasValidationLayer() &&
+            instance.GetValidationLayerSpecVersion() < kMinDescriptorHeapValidationSpec) {
+            LOG_W(TAG, "VK_LAYER_KHRONOS_validation spec %u.%u.%u predates VK_EXT_descriptor_heap (1.4.348); AUTO mode using DescriptorSet",
+                  VK_API_VERSION_MAJOR(instance.GetValidationLayerSpecVersion()), VK_API_VERSION_MINOR(instance.GetValidationLayerSpecVersion()),
+                  VK_API_VERSION_PATCH(instance.GetValidationLayerSpecVersion()));
+            effectiveConfig.bindingMode = VulkanBindingMode::DESCRIPTOR_SET;
+        }
+#endif
         VulkanDeviceNegotiation negotiated;
         if (const auto *error = NegotiateVulkanDevice(instFn.vkGetPhysicalDeviceFeatures2, gpu, gpuProperties.properties.apiVersion,
-                                                      supportedExtensions, negotiated, instance.GetConfig())) {
+                                                      supportedExtensions, negotiated, effectiveConfig,
+                                                      instFn.vkGetPhysicalDeviceProperties2)) {
             LOG_E(TAG, "%s", error);
             return false;
         }
-        gpuFeatures               = negotiated.enabledCore;
-        dynamicRenderingSupported = negotiated.dynamicRenderingSupported;
-        dynamicRenderingEnabled   = negotiated.dynamicRendering;
-        dynamicRenderingLocalRead = negotiated.dynamicRenderingLocalRead;
-        renderPass2               = negotiated.renderPass2;
-        storeOpNone               = negotiated.storeOpNone;
-        enabledExtensions         = negotiated.extensions;
+        gpuFeatures                = negotiated.enabledCore;
+        dynamicRenderingSupported  = negotiated.dynamicRenderingSupported;
+        dynamicRenderingEnabled    = negotiated.dynamicRendering;
+        dynamicRenderingLocalRead  = negotiated.dynamicRenderingLocalRead;
+        bufferDeviceAddressEnabled = negotiated.bufferDeviceAddressEnabled;
+        descriptorHeapSupported    = negotiated.descriptorHeap.supported;
+        descriptorHeapEnabled      = negotiated.descriptorHeap.enabled;
+        *descriptorHeapCaps        = negotiated.descriptorHeap;
+        *descriptorHeapMetrics     = VulkanDescriptorHeapMetrics::FromCapabilities(negotiated.descriptorHeap);
+        renderPass2                = negotiated.renderPass2;
+        storeOpNone                = negotiated.storeOpNone;
+        enabledExtensions          = negotiated.extensions;
+
+        VkPhysicalDeviceDescriptorIndexingFeatures descriptorIndexingFeature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+        descriptorIndexingEnabled  = false;
+        descriptorIndexingUniforms = false;
+        if (!descriptorHeapEnabled &&
+            NegotiateVulkanDescriptorIndexing(instFn.vkGetPhysicalDeviceFeatures2, gpu, gpuProperties.properties.apiVersion, supportedExtensions,
+                                              descriptorIndexingFeature, enabledExtensions)) {
+            // Query optional uniform-buffer update-after-bind separately so we never enable an unsupported bit.
+            VkPhysicalDeviceDescriptorIndexingFeatures probe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+            VkPhysicalDeviceFeatures2                  probe2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &probe};
+            instFn.vkGetPhysicalDeviceFeatures2(gpu, &probe2);
+            if (probe.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE) {
+                descriptorIndexingFeature.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
+                descriptorIndexingUniforms                                              = true;
+            }
+            descriptorIndexingEnabled = true;
+        }
 
         // enumerate queue families
         uint32_t queueFamilyCount = 0;
@@ -278,15 +358,10 @@ namespace sky::aurora {
         LOG_I(TAG, "enabled rendering paths: dynamic=%u render-pass2=%u", dynamicRenderingEnabled, renderPass2);
 
         if (swapchainMaintenance) {
-#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-            if (dynamicRenderingLocalRead)
-                negotiated.localRead.pNext = &maintenance;
-            else
-#endif
-            if (dynamicRenderingEnabled)
-                negotiated.rendering.pNext = &maintenance;
-            else
-                negotiated.synchronization.pNext = &maintenance;
+            AppendVulkanDeviceFeature(negotiated, &maintenance);
+        }
+        if (descriptorIndexingEnabled) {
+            AppendVulkanDeviceFeature(negotiated, &descriptorIndexingFeature);
         }
 
         VkDeviceCreateInfo createInfo      = {};
@@ -306,10 +381,19 @@ namespace sky::aurora {
 
         // Load device-level function pointers
         LoadDeviceFunctions(instFn.vkGetDeviceProcAddr, device, deviceFn, gpuProperties.properties.apiVersion, dynamicRenderingEnabled,
-                            renderPass2, dynamicRenderingLocalRead);
+                            renderPass2, dynamicRenderingLocalRead, bufferDeviceAddressEnabled, descriptorHeapEnabled);
         if (!HasVulkanRequiredFunctions(deviceFn, false, renderPass2)) {
             LOG_E(TAG, "enabled Vulkan features have missing device commands");
             return false;
+        }
+        if (descriptorHeapEnabled && !HasVulkanDescriptorHeapFunctions(deviceFn)) {
+            if (instance.GetConfig().bindingMode == VulkanBindingMode::DESCRIPTOR_HEAP) {
+                LOG_E(TAG, "requested VK_EXT_descriptor_heap entry points are unavailable");
+                return false;
+            }
+            LOG_W(TAG, "VK_EXT_descriptor_heap entry points unavailable; falling back to descriptor sets");
+            descriptorHeapEnabled       = false;
+            descriptorHeapCaps->enabled = false;
         }
 
         if (dynamicRenderingEnabled && (!deviceFn.vkCmdBeginRendering || !deviceFn.vkCmdEndRendering)) {
@@ -360,6 +444,9 @@ namespace sky::aurora {
         allocatorCI.instance               = instance.GetNativeHandle();
         allocatorCI.pVulkanFunctions       = &vulkanFunctions;
         allocatorCI.vulkanApiVersion       = gpuProperties.properties.apiVersion;
+        if (bufferDeviceAddressEnabled) {
+            allocatorCI.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+        }
 #if SKY_PLATFORM_ANDROID
         // Android's VMA build supports API versions through 1.3.
         allocatorCI.vulkanApiVersion = std::min(allocatorCI.vulkanApiVersion, VK_API_VERSION_1_3);
@@ -624,8 +711,32 @@ namespace sky::aurora {
 
     DescriptorHeap *VulkanDevice::CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc)
     {
-        (void)desc;
-        return nullptr; // TODO: VK_EXT_descriptor_heap (aurora-resource-group tier2)
+        return CreateVulkanDescriptorHeapObject(*this, desc);
+    }
+
+    std::variant<FrameError, BindlessHandle> VulkanDevice::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
+    {
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    VulkanDevice::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> VulkanDevice::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
+    }
+
+    FrameOperationResult VulkanDevice::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
     }
 
     SwapChain *VulkanDevice::CreateSwapChain(const SwapChain::Descriptor &desc)

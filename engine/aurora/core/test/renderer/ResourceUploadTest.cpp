@@ -2238,6 +2238,9 @@ TEST_P(VulkanSampledViews, ViewsShareWithinPlanAndRetireAfterFailureDrainOrCompl
             graph    = Freeze(builder);
         }
         SampledViewProbe views(*static_cast<VulkanDevice *>(device));
+        if (static_cast<VulkanDevice *>(device)->IsDescriptorHeapEnabled()) {
+            GTEST_SKIP() << "VK_EXT_descriptor_heap writes sampled image descriptors directly without VkImageView creation";
+        }
         views.failAt = 2;
         auto failed  = context->Compile(lease, graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(failed));

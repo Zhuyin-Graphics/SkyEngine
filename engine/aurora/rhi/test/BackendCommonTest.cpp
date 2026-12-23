@@ -1,5 +1,6 @@
 #include <aurora/rdg/GraphIntervalSet.h>
 #include <aurora/rhi/Device.h>
+#include <common/BindlessSlotTable.h>
 #include <common/FrameGraphArena.h>
 #include <common/FrameObjectCache.h>
 #include <common/FrameTransientPool.h>
@@ -449,4 +450,54 @@ TEST(FrameTransientPoolCacheTest, CachesRequirementsAcrossFramesAndAllocatesWith
     device.pauseCv.notify_all();
     worker.join();
     EXPECT_TRUE(acquireDone.load());
+}
+
+TEST(BindlessSlotTableTest, DisjointResourceSamplerSpacesGenerationalReuseAndCapacity)
+{
+    BindlessSlotTable emptyTable(0u, 0u);
+    const auto        unsupported = emptyTable.Allocate(BindlessResourceKind::SAMPLED_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(unsupported));
+    EXPECT_EQ(std::get<FrameError>(unsupported).code, FrameErrorCode::UNSUPPORTED);
+
+    BindlessSlotTable table(2u, 1u);
+    const auto        badKind = table.Allocate(BindlessResourceKind::END);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(badKind));
+    EXPECT_EQ(std::get<FrameError>(badKind).code, FrameErrorCode::INVALID_ARGUMENT);
+
+    const auto r0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLED_IMAGE, 101u));
+    const auto r1 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::STORAGE_BUFFER, 102u));
+    const auto s0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLER, 201u));
+    EXPECT_EQ(r0.index, 0u);
+    EXPECT_EQ(r0.generation, 1u);
+    EXPECT_EQ(r0.kind, BindlessResourceKind::SAMPLED_IMAGE);
+    EXPECT_EQ(r1.index, 1u);
+    EXPECT_EQ(s0.index, 0u);
+    EXPECT_EQ(s0.kind, BindlessResourceKind::SAMPLER);
+    EXPECT_EQ(table.LiveResourceCount(), 2u);
+    EXPECT_EQ(table.LiveSamplerCount(), 1u);
+    EXPECT_EQ(table.LiveTotalCount(), 3u);
+
+    // Exhausted resource and sampler spaces return OUT_OF_MEMORY independently.
+    const auto rOom = table.Allocate(BindlessResourceKind::STORAGE_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(rOom));
+    EXPECT_EQ(std::get<FrameError>(rOom).code, FrameErrorCode::OUT_OF_MEMORY);
+    const auto sOom = table.Allocate(BindlessResourceKind::SAMPLER);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(sOom));
+    EXPECT_EQ(std::get<FrameError>(sOom).code, FrameErrorCode::OUT_OF_MEMORY);
+
+    // Wrong kind or wrong generation is rejected without freeing the slot.
+    auto wrongKind = r0;
+    wrongKind.kind = BindlessResourceKind::STORAGE_BUFFER;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(table.Free(wrongKind)));
+
+    uint64_t ownerTag = 0;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(table.Free(r0, &ownerTag)));
+    EXPECT_EQ(ownerTag, 101u);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(table.Free(r0)));
+
+    // Reusing freed slot bumps generation.
+    const auto r0Reused = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::UNIFORM_BUFFER, 103u));
+    EXPECT_EQ(r0Reused.index, r0.index);
+    EXPECT_EQ(r0Reused.generation, r0.generation + 1u);
+    EXPECT_EQ(r0Reused.kind, BindlessResourceKind::UNIFORM_BUFFER);
 }

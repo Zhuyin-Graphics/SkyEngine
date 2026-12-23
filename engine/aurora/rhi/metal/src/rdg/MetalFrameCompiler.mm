@@ -1,5 +1,6 @@
 #include "MetalFrameCompiler.h"
 
+#include "MetalBindlessTable.h"
 #include "MetalFormat.h"
 #include "MetalLimits.h"
 #include "MetalMSLSlots.h"
@@ -1114,6 +1115,9 @@ namespace sky::aurora {
                     break;
                 }
                 id<MTLRenderCommandEncoder> nativeEnc     = (__bridge id<MTLRenderCommandEncoder>)encoder->GetNativeHandle();
+                if (const auto *bindless = device.GetBindlessTable()) {
+                    bindless->EncodeResidency((__bridge void *)nativeEnc, true);
+                }
                 GraphicsPipeline           *boundPipeline = nullptr;
                 bool                        hasScissor    = false;
                 Rect2D                      boundScissor{};
@@ -1209,6 +1213,9 @@ namespace sky::aurora {
             } else if (const auto *compute = std::get_if<MetalComputeStep>(&step)) {
                 auto                         encoder   = std::make_unique<MetalComputeEncoder>(device, command);
                 id<MTLComputeCommandEncoder> nativeEnc = (__bridge id<MTLComputeCommandEncoder>)encoder->GetNativeHandle();
+                if (const auto *bindless = device.GetBindlessTable()) {
+                    bindless->EncodeResidency((__bridge void *)nativeEnc, false);
+                }
                 encoder->BindPipeline(compute->pipeline.Get());
                 for (const auto &set : compute->sets) {
                     const auto &table = *set.table;

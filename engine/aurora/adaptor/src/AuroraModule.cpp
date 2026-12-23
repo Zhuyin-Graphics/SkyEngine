@@ -160,12 +160,31 @@ namespace sky::aurora {
             {"--aurora-encode-workers", &RendererInitInfo::encodeWorkers, 64u, "[1, 64]"},
         }};
         std::array<bool, budgets.size()> seen{};
-        bool                             seenAliasing = false;
+        bool                             seenAliasing    = false;
+        bool                             seenBindingMode = false;
         for (size_t i = 1; i < args.args.size(); ++i) {
             if (!args.args[i])
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer argument is null"};
             const std::string_view argument(args.args[i]);
             const auto             name = argument.substr(0, argument.find('='));
+            if (name == "--aurora-vulkan-binding-mode") {
+                if (seenBindingMode || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
+                    return RendererError{
+                        RendererErrorCode::INVALID_ARGUMENT,
+                        "--aurora-vulkan-binding-mode requires one separate argument (auto|descriptor-heap|descriptor-set) without duplicates"};
+                seenBindingMode = true;
+                const std::string_view mode(args.args[++i]);
+                if (mode == "auto")
+                    vulkanConfig.bindingMode = VulkanBindingMode::AUTO;
+                else if (mode == "descriptor-heap")
+                    vulkanConfig.bindingMode = VulkanBindingMode::DESCRIPTOR_HEAP;
+                else if (mode == "descriptor-set")
+                    vulkanConfig.bindingMode = VulkanBindingMode::DESCRIPTOR_SET;
+                else
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT,
+                                         "--aurora-vulkan-binding-mode must be 'auto', 'descriptor-heap', or 'descriptor-set'"};
+                continue;
+            }
             if (name == "--aurora-transient-aliasing") {
                 if (seenAliasing || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT,

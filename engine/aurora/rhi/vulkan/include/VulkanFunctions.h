@@ -143,6 +143,16 @@ namespace sky::aurora {
         PFN_vkCreateBuffer                 vkCreateBuffer                 = nullptr;
         PFN_vkDestroyBuffer                vkDestroyBuffer                = nullptr;
         PFN_vkGetBufferMemoryRequirements  vkGetBufferMemoryRequirements  = nullptr;
+        PFN_vkGetBufferDeviceAddress       vkGetBufferDeviceAddress       = nullptr;
+
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        // VK_EXT_descriptor_heap
+        PFN_vkWriteResourceDescriptorsEXT vkWriteResourceDescriptorsEXT = nullptr;
+        PFN_vkWriteSamplerDescriptorsEXT  vkWriteSamplerDescriptorsEXT  = nullptr;
+        PFN_vkCmdBindResourceHeapEXT      vkCmdBindResourceHeapEXT      = nullptr;
+        PFN_vkCmdBindSamplerHeapEXT       vkCmdBindSamplerHeapEXT       = nullptr;
+        PFN_vkCmdPushDataEXT              vkCmdPushDataEXT              = nullptr;
+#endif
 
         // queue
         PFN_vkQueueSubmit     vkQueueSubmit     = nullptr;
@@ -223,6 +233,8 @@ namespace sky::aurora {
                              uint32_t                apiVersion,
                              bool                    dynamicRendering,
                              bool                    renderPass2,
-                             bool                    dynamicRenderingLocalRead = false);
+                             bool                    dynamicRenderingLocalRead = false,
+                             bool                    bufferDeviceAddress       = false,
+                             bool                    descriptorHeap            = false);
 
 } // namespace sky::aurora

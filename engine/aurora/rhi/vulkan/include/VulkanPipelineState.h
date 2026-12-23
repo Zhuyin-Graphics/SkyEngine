@@ -37,10 +37,10 @@ namespace sky::aurora {
         const Device *GetDevice() const noexcept override;
 
         // Dynamic rendering path (Vulkan 1.3+ / VK_KHR_dynamic_rendering + optional local read)
-        bool Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead = nullptr);
+        bool Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead = nullptr, bool useDescriptorHeap = false);
 
         // Legacy render pass path
-        bool Init(const Descriptor &desc, const SubpassInfo &subpassInfo);
+        bool Init(const Descriptor &desc, const SubpassInfo &subpassInfo, bool useDescriptorHeap = false);
 
         VkPipeline GetNativeHandle() const
         {
@@ -56,7 +56,7 @@ namespace sky::aurora {
         }
 
     private:
-        bool BuildPipeline(const Descriptor &desc, const void *pNext, const SubpassInfo *subpassInfo);
+        bool BuildPipeline(const Descriptor &desc, const void *pNext, const SubpassInfo *subpassInfo, bool useDescriptorHeap);
 
         VulkanDevice    &device;
         VkPipeline       pipeline     = VK_NULL_HANDLE;
@@ -71,7 +71,7 @@ namespace sky::aurora {
 
         const Device *GetDevice() const noexcept override;
 
-        bool Init(const Descriptor &desc);
+        bool Init(const Descriptor &desc, bool useDescriptorHeap = false);
 
         VkResult GetCreateResult() const noexcept
         {

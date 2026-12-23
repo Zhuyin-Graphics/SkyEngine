@@ -161,3 +161,62 @@ TEST(MockRenderBackendTest, DeviceLostFailsClosedAndCancelsPendingReadbacks)
     ASSERT_TRUE(std::holds_alternative<FrameError>(frameAfterLoss));
     EXPECT_EQ(std::get<FrameError>(frameAfterLoss).code, FrameErrorCode::DEVICE_LOST);
 }
+
+TEST(MockRenderBackendTest, BindlessHandleKindAndSeparateResourceSamplerCapacities)
+{
+    MockRenderBackendConfig cfg;
+    cfg.capabilities.maxBindlessResources = 2u;
+    cfg.capabilities.maxBindlessSamplers  = 1u;
+    MockRenderBackend backend(cfg);
+
+    BackendBufferDesc bdesc{};
+    bdesc.size  = 64u;
+    bdesc.usage = BufferUsageFlagBit::STORAGE;
+    const auto bufRes = backend.CreateBuffer(bdesc);
+    ASSERT_TRUE(std::holds_alternative<BufferHandle>(bufRes));
+    const auto buf = std::get<BufferHandle>(bufRes);
+
+    BackendImageDesc idesc{};
+    idesc.format      = PixelFormat::RGBA8_UNORM;
+    idesc.extent      = {4u, 4u, 1u};
+    idesc.mipLevels   = 1u;
+    idesc.arrayLayers = 1u;
+    idesc.usage       = ImageUsageFlagBit::SAMPLED;
+    const auto imgRes = backend.CreateImage(idesc);
+    ASSERT_TRUE(std::holds_alternative<ImageHandle>(imgRes));
+    const auto img = std::get<ImageHandle>(imgRes);
+
+    BackendSamplerDesc sdesc{};
+    const auto         smpRes = backend.CreateSampler(sdesc);
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(smpRes));
+    const auto smp = std::get<SamplerHandle>(smpRes);
+
+    const auto hBufRes = backend.RegisterBindlessBuffer(buf, BindlessResourceKind::STORAGE_BUFFER);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(hBufRes));
+    const auto hBuf = std::get<BindlessHandle>(hBufRes);
+    const auto hImgRes = backend.RegisterBindlessImage(img, BindlessResourceKind::SAMPLED_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(hImgRes));
+    const auto hImg = std::get<BindlessHandle>(hImgRes);
+    EXPECT_EQ(hBuf.kind, BindlessResourceKind::STORAGE_BUFFER);
+    EXPECT_EQ(hImg.kind, BindlessResourceKind::SAMPLED_IMAGE);
+
+    // Resource table full, but sampler table still has 1 independent slot.
+    const auto resFull = backend.RegisterBindlessBuffer(buf, BindlessResourceKind::STORAGE_BUFFER);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(resFull));
+    EXPECT_EQ(std::get<FrameError>(resFull).code, FrameErrorCode::OUT_OF_MEMORY);
+
+    const auto hSmp = std::get<BindlessHandle>(backend.RegisterBindlessSampler(smp));
+    EXPECT_EQ(hSmp.index, 0u);
+    EXPECT_EQ(hSmp.kind, BindlessResourceKind::SAMPLER);
+    const auto smpFull = backend.RegisterBindlessSampler(smp);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(smpFull));
+    EXPECT_EQ(std::get<FrameError>(smpFull).code, FrameErrorCode::OUT_OF_MEMORY);
+
+    auto tampered = hSmp;
+    tampered.kind = BindlessResourceKind::SAMPLED_IMAGE;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(backend.UnregisterBindless(tampered)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(backend.UnregisterBindless(hSmp)));
+    const auto hSmp2 = std::get<BindlessHandle>(backend.RegisterBindlessSampler(smp));
+    EXPECT_EQ(hSmp2.index, 0u);
+    EXPECT_EQ(hSmp2.generation, hSmp.generation + 1u);
+}

@@ -51,7 +51,10 @@ namespace sky::aurora {
         bufferCI.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferCI.size               = desc.size;
         bufferCI.usage              = FromBufferUsageFlags(desc.usage);
-        bufferCI.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+        if (device.IsBufferDeviceAddressEnabled()) {
+            bufferCI.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        }
+        bufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         VmaAllocationCreateInfo allocCI = {};
         allocCI.usage                   = FromMemoryType(desc.memory);
@@ -60,6 +63,11 @@ namespace sky::aurora {
         if (res != VK_SUCCESS) {
             LOG_E(TAG, "vmaCreateBuffer failed: %d", res);
             return false;
+        }
+        if (device.IsBufferDeviceAddressEnabled() && device.GetDeviceFn().vkGetBufferDeviceAddress) {
+            VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            addrInfo.buffer = buffer;
+            deviceAddress   = device.GetDeviceFn().vkGetBufferDeviceAddress(device.GetNativeHandle(), &addrInfo);
         }
 
 #if SKY_ENABLE_RESOURCE_NAME
@@ -94,17 +102,78 @@ namespace sky::aurora {
         bufferCI.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferCI.size               = desc.size;
         bufferCI.usage              = FromBufferUsageFlags(desc.usage);
-        bufferCI.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+        if (device.IsBufferDeviceAddressEnabled()) {
+            bufferCI.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        }
+        bufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         const VkResult res = createResult = vmaCreateAliasingBuffer2(device.GetAllocator(), heapAllocation, offset, &bufferCI, &buffer);
         if (res != VK_SUCCESS) {
             LOG_E(TAG, "vmaCreateAliasingBuffer2 failed: %d", res);
             return false;
         }
+        if (device.IsBufferDeviceAddressEnabled() && device.GetDeviceFn().vkGetBufferDeviceAddress) {
+            VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            addrInfo.buffer = buffer;
+            deviceAddress   = device.GetDeviceFn().vkGetBufferDeviceAddress(device.GetNativeHandle(), &addrInfo);
+        }
 
         owningHeap = &heap;
         allocation = VK_NULL_HANDLE;
         return true;
+    }
+
+    bool VulkanBuffer::InitDescriptorHeapBuffer(uint64_t size, const char *debugName)
+    {
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        if (size == 0 || !device.IsDescriptorHeapEnabled() || !device.GetDeviceFn().vkGetBufferDeviceAddress) {
+            return false;
+        }
+        descriptor        = {};
+        descriptor.size   = size;
+        descriptor.memory = MemoryType::CPU_TO_GPU;
+
+        VkBufferCreateInfo bufferCI{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bufferCI.size        = size;
+        bufferCI.usage       = VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocCI{};
+        allocCI.usage         = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        allocCI.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        const VkResult res = createResult = vmaCreateBuffer(device.GetAllocator(), &bufferCI, &allocCI, &buffer, &allocation, nullptr);
+        if (res != VK_SUCCESS) {
+            LOG_E(TAG, "vmaCreateBuffer for descriptor heap failed: %d", res);
+            return false;
+        }
+        VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        addrInfo.buffer = buffer;
+        deviceAddress   = device.GetDeviceFn().vkGetBufferDeviceAddress(device.GetNativeHandle(), &addrInfo);
+        if (deviceAddress == 0) {
+            LOG_E(TAG, "vkGetBufferDeviceAddress returned 0 for descriptor heap buffer");
+            return false;
+        }
+    #if SKY_ENABLE_RESOURCE_NAME
+        if (debugName != nullptr) {
+            const auto &instanceFn = device.GetVulkanInstance().GetInstanceFn();
+            if (instanceFn.vkSetDebugUtilsObjectNameEXT != nullptr) {
+                VkDebugUtilsObjectNameInfoEXT nameInfo{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
+                nameInfo.objectType   = VK_OBJECT_TYPE_BUFFER;
+                nameInfo.objectHandle = reinterpret_cast<uint64_t>(buffer);
+                nameInfo.pObjectName  = debugName;
+                instanceFn.vkSetDebugUtilsObjectNameEXT(device.GetNativeHandle(), &nameInfo);
+            }
+        }
+    #else
+        (void)debugName;
+    #endif
+        return Map() != nullptr;
+#else
+        (void)size;
+        (void)debugName;
+        return false;
+#endif
     }
 
     bool VulkanBuffer::IsHostCoherent() const noexcept
