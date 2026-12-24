@@ -44,6 +44,8 @@ namespace sky::terrain::water {
         TerrainWaterBridge &operator=(const TerrainWaterBridge &) = delete;
 
         bool Setup(World &world, const ITerrainSystem *terrain);
+        bool Setup(std::shared_ptr<sky::water::IWaterSession> session, const ITerrainSystem *terrain);
+        // Caller must keep session alive until Teardown() or bridge destruction.
         bool Setup(sky::water::IWaterSession &session, const ITerrainSystem *terrain);
         void Teardown();
 
@@ -52,6 +54,7 @@ namespace sky::terrain::water {
     private:
         std::shared_ptr<TerrainWaterBedProvider> provider;
         Uuid                                     boundWorld;
+        std::weak_ptr<sky::water::IWaterSession> boundSessionWeak;
         sky::water::IWaterSession               *boundSession = nullptr;
     };
 } // namespace sky::terrain::water

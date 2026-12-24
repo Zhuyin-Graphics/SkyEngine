@@ -868,7 +868,7 @@ TEST(WaterNative, RendersMultiBodyOpticalWaterAndAllDebugViewsOnGpu)
     sunLight.color     = {1.f, 0.95f, 0.86f};
     sunLight.intensity = 3.2f;
 
-    const std::array<std::pair<WaterDebugView, const char *>, 12> passes = {{
+    const std::array<std::pair<WaterDebugView, const char *>, 13> passes = {{
         {WaterDebugView::NONE, "water_native_beauty.ppm"},
         {WaterDebugView::WATER_DEPTH, "water_native_depth.ppm"},
         {WaterDebugView::SURFACE_NORMAL, nullptr},
@@ -881,6 +881,7 @@ TEST(WaterNative, RendersMultiBodyOpticalWaterAndAllDebugViewsOnGpu)
         {WaterDebugView::WAVE_ENERGY, nullptr},
         {WaterDebugView::WAVE_PARTICLES, nullptr},
         {WaterDebugView::FFT_CASCADES, nullptr},
+        {WaterDebugView::ANOMALY_PATCHES, nullptr},
     }};
 
     std::vector<uint64_t> checksums;
@@ -1055,7 +1056,7 @@ TEST(WaterNative, RendersAllDiagnosticDebugViewsOnGpu)
         ASSERT_FALSE(ec) << ec.message();
     }
 
-    constexpr std::array<WaterDebugView, 12> allModes = {{
+    constexpr std::array<WaterDebugView, 13> allModes = {{
         WaterDebugView::NONE,
         WaterDebugView::WATER_DEPTH,
         WaterDebugView::SURFACE_NORMAL,
@@ -1068,6 +1069,7 @@ TEST(WaterNative, RendersAllDiagnosticDebugViewsOnGpu)
         WaterDebugView::WAVE_ENERGY,
         WaterDebugView::WAVE_PARTICLES,
         WaterDebugView::FFT_CASCADES,
+        WaterDebugView::ANOMALY_PATCHES,
     }};
 
     auto islandMesh = HostMesh(info);

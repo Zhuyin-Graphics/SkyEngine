@@ -1,5 +1,5 @@
 // Generated from water/WaterDepthPass.h; do not edit.
-// Inputs: 3e9ce9192c1399120a115f29fceb1903ce1ed40fa0bfdbc9e4733760aefe2dea; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
+// Inputs: 7317d42a814840c5be14f47ad2c7fbc2149858fa919abd4f90b0046e949b52b4; exporter: ee42e0a2c193b06c9b0503fea4a45b1fe22818f0143090d748b907c5ae7d1a91
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -36,6 +36,15 @@ struct WaterDepthParams
     [AuroraField("waveParams")] float4 waveParams[4];
     [AuroraField("impulseOrigins")] float4 impulseOrigins[4];
     [AuroraField("impulseParams")] float4 impulseParams[4];
+    [AuroraField("anomalyMeta")] float4 anomalyMeta;
+    [AuroraField("whirlpoolGeom")] float4 whirlpoolGeom[4];
+    [AuroraField("whirlpoolSeamAndSpeed")] float4 whirlpoolSeamAndSpeed[4];
+    [AuroraField("whirlpoolSpiralAndFlags")] float4 whirlpoolSpiralAndFlags[4];
+    [AuroraField("whirlpoolFoamAndSeed")] float4 whirlpoolFoamAndSeed[4];
+    [AuroraField("breakingPosAndDir")] float4 breakingPosAndDir[8];
+    [AuroraField("breakingShape")] float4 breakingShape[8];
+    [AuroraField("breakingTiming")] float4 breakingTiming[8];
+    [AuroraField("breakingFoamAndSpray")] float4 breakingFoamAndSpray[8];
 };
 [AuroraResource(1, 0, "water/WaterDepthPass.h")]
 [[vk::binding(0, 1)]] ConstantBuffer<WaterDepthParams> gWaterDepthParams

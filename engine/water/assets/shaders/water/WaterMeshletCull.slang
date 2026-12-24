@@ -94,6 +94,54 @@ void CSMain(uint3 dispatchId : SV_DispatchThreadID)
     float cMinZ = mMinZ - xzPad;
     float cMaxZ = mMaxZ + xzPad;
 
+    // Cull ocean meshlets whose 4 XZ corners all lie strictly inside any active POLAR_FUNNEL seam.
+    uint holeCount = min((uint)(gWaterMeshletParams.anomalyHoleCounts.x + 0.5), 4u);
+    for (uint h = 0u; h < holeCount; ++h) {
+        float4 hole = gWaterMeshletParams.whirlpoolHoles[h];
+        if (hole.w <= 0.5)
+            continue;
+        float innerR = hole.z - xzPad;
+        if (innerR <= 0.0)
+            continue;
+        float innerRSq = innerR * innerR;
+        float dx0 = mMinX - hole.x;
+        float dx1 = mMaxX - hole.x;
+        float dz0 = mMinZ - hole.y;
+        float dz1 = mMaxZ - hole.y;
+        if ((dx0 * dx0 + dz0 * dz0) < innerRSq &&
+            (dx1 * dx1 + dz0 * dz0) < innerRSq &&
+            (dx0 * dx0 + dz1 * dz1) < innerRSq &&
+            (dx1 * dx1 + dz1 * dz1) < innerRSq) {
+            return;
+        }
+    }
+
+    // Cull ocean meshlets whose 4 XZ corners all lie strictly inside any drawn PLUNGING_RIBBON OBB hole.
+    uint bwHoleCount = min((uint)(gWaterMeshletParams.anomalyHoleCounts.y + 0.5), 8u);
+    for (uint bh = 0u; bh < bwHoleCount; ++bh) {
+        float4 ext = gWaterMeshletParams.breakingHolesExtents[bh];
+        if (ext.z <= 0.5)
+            continue;
+        float innerL = ext.x - xzPad;
+        float innerW = ext.y - xzPad;
+        if (innerL <= 0.0 || innerW <= 0.0)
+            continue;
+        float4 pd     = gWaterMeshletParams.breakingHolesPosDir[bh];
+        float  dLenSq = dot(pd.zw, pd.zw);
+        float2 dir    = dLenSq > 1e-8 ? pd.zw * rsqrt(dLenSq) : float2(1.0, 0.0);
+        float2 right  = float2(-dir.y, dir.x);
+        float2 c0     = float2(mMinX, mMinZ) - pd.xy;
+        float2 c1     = float2(mMaxX, mMinZ) - pd.xy;
+        float2 c2     = float2(mMinX, mMaxZ) - pd.xy;
+        float2 c3     = float2(mMaxX, mMaxZ) - pd.xy;
+        if (abs(dot(c0, right)) < innerL && abs(dot(c0, dir)) < innerW &&
+            abs(dot(c1, right)) < innerL && abs(dot(c1, dir)) < innerW &&
+            abs(dot(c2, right)) < innerL && abs(dot(c2, dir)) < innerW &&
+            abs(dot(c3, right)) < innerL && abs(dot(c3, dir)) < innerW) {
+            return;
+        }
+    }
+
     // 6-plane frustum culling.
     for (uint i = 0u; i < 6u; ++i) {
         float4 p  = gWaterMeshletParams.frustumPlanes[i];
@@ -140,7 +188,7 @@ void CSMain(uint3 dispatchId : SV_DispatchThreadID)
         if (canTest) {
             float2 rectTexels = (uvMax - uvMin) * float2(hizW, hizH);
             float  maxSpan    = max(rectTexels.x, rectTexels.y);
-            if (maxSpan <= (float)(2u << (uint)maxMip)) {
+            if (maxSpan <= (float)(1u << (uint)maxMip)) {
                 int mip  = clamp((int)ceil(log2(max(maxSpan, 1.0))), 0, maxMip);
                 int mipW = max((int)hizW >> mip, 1);
                 int mipH = max((int)hizH >> mip, 1);
@@ -148,14 +196,15 @@ void CSMain(uint3 dispatchId : SV_DispatchThreadID)
                 int y0   = clamp((int)floor(uvMin.y * (float)mipH), 0, mipH - 1);
                 int x1   = clamp((int)floor(uvMax.x * (float)mipW), 0, mipW - 1);
                 int y1   = clamp((int)floor(uvMax.y * (float)mipH), 0, mipH - 1);
-
-                float d00  = gHiZDepth.Load(int3(x0, y0, mip));
-                float d10  = gHiZDepth.Load(int3(x1, y0, mip));
-                float d01  = gHiZDepth.Load(int3(x0, y1, mip));
-                float d11  = gHiZDepth.Load(int3(x1, y1, mip));
-                float occZ = isRev ? min(min(d00, d10), min(d01, d11)) : max(max(d00, d10), max(d01, d11));
-                if (isRev ? (nearZ < occZ - 1e-4) : (nearZ > occZ + 1e-4))
-                    return;
+                if (x1 - x0 <= 1 && y1 - y0 <= 1) {
+                    float d00  = gHiZDepth.Load(int3(x0, y0, mip));
+                    float d10  = gHiZDepth.Load(int3(x1, y0, mip));
+                    float d01  = gHiZDepth.Load(int3(x0, y1, mip));
+                    float d11  = gHiZDepth.Load(int3(x1, y1, mip));
+                    float occZ = isRev ? min(min(d00, d10), min(d01, d11)) : max(max(d00, d10), max(d01, d11));
+                    if (isRev ? (nearZ < occZ - 1e-4) : (nearZ > occZ + 1e-4))
+                        return;
+                }
             }
         }
     }

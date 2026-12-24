@@ -399,6 +399,12 @@ namespace sky::water {
         const Vector3   offset = ActorWorldOffset(GetActor());
         params.boundsMin += offset;
         params.boundsMax += offset;
+        const Vector2 offsetXZ{offset.x, offset.z};
+        params.procedural.whirlpool.centerXZ += offsetXZ;
+        for (auto &wp : params.whirlpools)
+            wp.centerXZ += offsetXZ;
+        for (auto &bw : params.breakingWaves)
+            bw.centerXZ += offsetXZ;
         std::unique_ptr<IWaterWaveSimulator> sim;
         if (data.enableWaveParticles) {
             auto comp = std::make_unique<CompositeWaveSimulator>();

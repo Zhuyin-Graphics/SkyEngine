@@ -250,16 +250,22 @@ namespace sky::water {
                                                         const Vector3            &wind) noexcept
     {
         OceanFftResolvedParams out;
-        if (!fft.enabled || ValidateOceanFftSettings(fft))
+        if (!fft.enabled || ValidateOceanFftSettings(fft) || !detail::FiniteVec3(wind))
+            return out;
+        if (gerstner.waveCount > WaterStateLimits::MAX_GERSTNER_WAVES)
             return out;
 
-        const uint32_t pWaveCount = std::min(gerstner.waveCount, WaterStateLimits::MAX_GERSTNER_WAVES);
+        const uint32_t pWaveCount = gerstner.waveCount;
         float          ampSqSum   = 0.f;
         float          steepSum   = 0.f;
         float          speedSum   = 0.f;
         uint32_t       activeW    = 0u;
         for (uint32_t i = 0u; i < pWaveCount; ++i) {
             const auto &w = gerstner.waves[i];
+            if (!std::isfinite(w.amplitude) || !std::isfinite(w.steepness) || !std::isfinite(w.speedScale) ||
+                !std::isfinite(w.directionRadians) || w.amplitude < 0.f) {
+                return out;
+            }
             if (w.amplitude > 1e-5f) {
                 ampSqSum += w.amplitude * w.amplitude;
                 steepSum += w.steepness;
@@ -268,11 +274,13 @@ namespace sky::water {
             }
         }
         const float windSpeedRaw = std::hypot(wind.x, wind.z);
-        const float gerstnerRms  = std::sqrt(0.5f * ampSqSum);
-        float       targetRms    = gerstnerRms;
+        if (!std::isfinite(windSpeedRaw) || !std::isfinite(ampSqSum) || !std::isfinite(steepSum) || !std::isfinite(speedSum))
+            return out;
+        const float gerstnerRms = std::sqrt(0.5f * ampSqSum);
+        float       targetRms   = gerstnerRms;
         if (activeW == 0u && windSpeedRaw > 0.25f)
             targetRms = std::clamp(0.035f * windSpeedRaw, 0.05f, 1.5f);
-        if (targetRms <= 1e-4f)
+        if (!std::isfinite(targetRms) || targetRms <= 1e-4f)
             return out;
 
         float windDirX = 1.f;

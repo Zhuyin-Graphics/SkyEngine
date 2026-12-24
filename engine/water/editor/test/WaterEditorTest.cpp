@@ -19,7 +19,7 @@ using namespace sky::editor;
 using namespace sky::water;
 
 namespace {
-    constexpr std::array<const char *, 13> kCheckableActionIds = {{
+    constexpr std::array<const char *, 14> kCheckableActionIds = {{
         "water.debug.auto",
         "water.debug.none",
         "water.debug.depth",
@@ -33,6 +33,7 @@ namespace {
         "water.debug.energy",
         "water.debug.particles",
         "water.debug.fft",
+        "water.debug.anomalies",
     }};
 
     class WaterEditorTest : public testing::Test {

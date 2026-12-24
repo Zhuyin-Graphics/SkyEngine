@@ -19,6 +19,7 @@ endif ()
 if (SKY_BUILD_TEST AND (APPLE OR WIN32))
     sky_add_test(TARGET Water.NativeTest
         SOURCES native_test/WaterNativeTest.cpp
+                native_test/WaterAnomalyNativeTest.cpp
         INCS ${PROJECT_SOURCE_DIR}/engine/aurora/core/test
              ${PROJECT_SOURCE_DIR}/engine/aurora/core/test/renderer
              ${PROJECT_SOURCE_DIR}/engine/aurora/pipeline/shaders

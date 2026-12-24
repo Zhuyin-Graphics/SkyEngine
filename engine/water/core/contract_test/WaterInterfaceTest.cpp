@@ -354,9 +354,10 @@ TEST(WaterInterface, CoreContractsAndEnumEndValidationAreEnforced)
     EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::WAVE_ENERGY), 9u);
     EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::WAVE_PARTICLES), 10u);
     EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::FFT_CASCADES), 11u);
-    EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::END), 12u);
+    EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::ANOMALY_PATCHES), 12u);
+    EXPECT_EQ(static_cast<uint32_t>(WaterDebugView::END), 13u);
 
-    const std::array<WaterDebugView, 12> validDebugViews = {{
+    const std::array<WaterDebugView, 13> validDebugViews = {{
         WaterDebugView::NONE,
         WaterDebugView::WATER_DEPTH,
         WaterDebugView::SURFACE_NORMAL,
@@ -369,6 +370,7 @@ TEST(WaterInterface, CoreContractsAndEnumEndValidationAreEnforced)
         WaterDebugView::WAVE_ENERGY,
         WaterDebugView::WAVE_PARTICLES,
         WaterDebugView::FFT_CASCADES,
+        WaterDebugView::ANOMALY_PATCHES,
     }};
     for (const auto view : validDebugViews) {
         WaterShadingSettings shading;

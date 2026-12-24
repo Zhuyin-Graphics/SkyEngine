@@ -5,10 +5,52 @@
 #include <water/wave/CompositeWaveSimulator.h>
 
 #include <algorithm>
+#include <cmath>
 #include <water/WaterSync.h>
 #include <water/wave/GerstnerWaveSimulator.h>
 
 namespace sky::water {
+    namespace {
+        template <typename SampleFn>
+        WaterStatus SampleCompositeImpl(const std::vector<std::shared_ptr<const IWaterWaveField>> &fields,
+                                        const Vector2                                           &positionXZ,
+                                        WaterWaveSample                                         &out,
+                                        SampleFn                                               &&fn)
+        {
+            if (!std::isfinite(positionXZ.x) || !std::isfinite(positionXZ.y))
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Composite wave sample position must be finite"};
+
+            Vector3 displacement{};
+            Vector3 normalAccum{0.f, 1.f, 0.f};
+            Vector3 velocity{};
+            float   foam = 0.f;
+
+            for (const auto &f : fields) {
+                if (!f)
+                    continue;
+                WaterWaveSample sub;
+                if (const auto error = fn(*f, positionXZ, sub))
+                    return error;
+                displacement += sub.displacement;
+                normalAccum += Vector3{sub.normal.x, sub.normal.y - 1.f, sub.normal.z};
+                velocity += sub.orbitalVelocity;
+                foam += sub.crestFoam;
+            }
+
+            const float normSq = normalAccum.Dot(normalAccum);
+            if (!std::isfinite(normSq) || normSq <= 1e-8f) {
+                normalAccum = {0.f, 1.f, 0.f};
+            } else {
+                normalAccum.Normalize();
+            }
+            out.displacement    = displacement;
+            out.normal          = normalAccum;
+            out.orbitalVelocity = velocity;
+            out.crestFoam       = std::clamp(foam, 0.f, 1.f);
+            return {};
+        }
+    } // namespace
+
     CompositeWaveField::CompositeWaveField(std::vector<std::shared_ptr<const IWaterWaveField>> list)
         : fields(std::move(list))
     {
@@ -26,83 +68,33 @@ namespace sky::water {
 
     WaterStatus CompositeWaveField::SampleWave(const Vector2 &positionXZ, WaterWaveSample &out) const
     {
-        if (!std::isfinite(positionXZ.x) || !std::isfinite(positionXZ.y))
-            return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Composite wave sample position must be finite"};
-
-        Vector3 displacement{};
-        Vector3 normalAccum{0.f, 0.f, 0.f};
-        Vector3 velocity{};
-        float   foam = 0.f;
-
-        for (const auto &f : fields) {
-            if (!f)
-                continue;
-            WaterWaveSample sub;
-            if (const auto error = f->SampleWave(positionXZ, sub))
-                return error;
-            displacement += sub.displacement;
-            normalAccum += Vector3{sub.normal.x, sub.normal.y, sub.normal.z};
-            velocity += sub.orbitalVelocity;
-            foam += sub.crestFoam;
-        }
-
-        if (normalAccum.Dot(normalAccum) <= 1e-8f) {
-            normalAccum = {0.f, 1.f, 0.f};
-        } else {
-            normalAccum.Normalize();
-        }
-        out.displacement    = displacement;
-        out.normal          = normalAccum;
-        out.orbitalVelocity = velocity;
-        out.crestFoam       = std::clamp(foam, 0.f, 1.f);
-        return {};
+        return SampleCompositeImpl(fields, positionXZ, out,
+                                   [](const IWaterWaveField &field, const Vector2 &pos, WaterWaveSample &sub) {
+                                       return field.SampleWave(pos, sub);
+                                   });
     }
 
     WaterStatus CompositeWaveField::SampleNonGerstnerWave(const Vector2 &positionXZ, WaterWaveSample &out) const
     {
-        if (!std::isfinite(positionXZ.x) || !std::isfinite(positionXZ.y))
-            return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Composite wave sample position must be finite"};
-
-        Vector3 displacement{};
-        Vector3 normalAccum{0.f, 0.f, 0.f};
-        Vector3 velocity{};
-        float   foam = 0.f;
-
-        for (const auto &f : fields) {
-            if (!f)
-                continue;
-            WaterWaveSample sub;
-            if (const auto error = f->SampleNonGerstnerWave(positionXZ, sub))
-                return error;
-            displacement += sub.displacement;
-            normalAccum += Vector3{sub.normal.x, sub.normal.y, sub.normal.z};
-            velocity += sub.orbitalVelocity;
-            foam += sub.crestFoam;
-        }
-
-        if (normalAccum.Dot(normalAccum) <= 1e-8f) {
-            normalAccum = {0.f, 1.f, 0.f};
-        } else {
-            normalAccum.Normalize();
-        }
-        out.displacement    = displacement;
-        out.normal          = normalAccum;
-        out.orbitalVelocity = velocity;
-        out.crestFoam       = std::clamp(foam, 0.f, 1.f);
-        return {};
+        return SampleCompositeImpl(fields, positionXZ, out,
+                                   [](const IWaterWaveField &field, const Vector2 &pos, WaterWaveSample &sub) {
+                                       return field.SampleNonGerstnerWave(pos, sub);
+                                   });
     }
 
     void CompositeWaveField::ExportGpuImpulses(std::span<Vector4> originsAndRadii,
                                                std::span<Vector4> ampsAndDirs,
                                                uint32_t          &outCount) const
     {
-        outCount = 0;
+        outCount              = 0;
+        const size_t capacity = std::min(originsAndRadii.size(), ampsAndDirs.size());
         for (const auto &f : fields) {
-            if (!f || outCount >= originsAndRadii.size())
+            if (!f || outCount >= capacity)
                 continue;
             uint32_t written = 0;
-            f->ExportGpuImpulses(originsAndRadii.subspan(outCount), ampsAndDirs.subspan(outCount), written);
-            outCount += written;
+            f->ExportGpuImpulses(originsAndRadii.subspan(outCount, capacity - outCount),
+                                 ampsAndDirs.subspan(outCount, capacity - outCount), written);
+            outCount += std::min<uint32_t>(written, static_cast<uint32_t>(capacity - outCount));
         }
     }
 

@@ -6,7 +6,7 @@ sky_add_library(TARGET Water.RenderAdaptor.Static STATIC
 sky_add_module(TARGET Water.Render
     SOURCES module/WaterRenderModule.cpp
     LINK_LIBS Water.RenderAdaptor.Static)
-sky_add_dependency(TARGET Water.Render DEPENDENCIES Launcher SandboxEditor)
+sky_add_dependency(TARGET Water.Render DEPENDENCIES Launcher SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)

@@ -43,12 +43,35 @@ using namespace sky;
 
 TEST(JoltWaterTest, DynamicCrateFloatsDampsVelocityAndEmitsWakeDisturbances)
 {
+    WorldPtr world(World::CreateWorld());
+    bool     registeredBackend = false;
+    bool     registeredWater   = false;
+    bool     registeredBridge  = false;
+    struct CleanupGuard {
+        WorldPtr &worldRef;
+        bool     &backend;
+        bool     &water;
+        bool     &bridge;
+        ~CleanupGuard()
+        {
+            worldRef = nullptr;
+            if (bridge)
+                phy::UnregisterJoltWaterBridge();
+            if (water)
+                water::UnregisterWaterWorld();
+            if (backend)
+                phy::PhysicsBackendRegistry::Get().Unregister();
+        }
+    } guard{world, registeredBackend, registeredWater, registeredBridge};
+
     ASSERT_TRUE(phy::PhysicsBackendRegistry::Get().Register(std::make_unique<phy::JoltBackend>()));
+    registeredBackend = true;
     std::string error;
     ASSERT_TRUE(water::RegisterWaterWorld(error)) << error;
+    registeredWater = true;
     ASSERT_TRUE(phy::RegisterJoltWaterBridge());
+    registeredBridge = true;
 
-    WorldPtr world(World::CreateWorld());
     WorldDesc desc;
     desc.subSystems.push_back({Name("Water"), {}, true});
     ASSERT_TRUE(world->Build(desc)) << world->GetLastError();
@@ -121,11 +144,6 @@ TEST(JoltWaterTest, DynamicCrateFloatsDampsVelocityAndEmitsWakeDisturbances)
     EXPECT_LT(finalLin.x, 2.5f);
     EXPECT_GT(buoy->GetWakeEmitterState().emittedCount, 0u);
     EXPECT_TRUE(sawWakeWave);
-
-    world = nullptr;
-    phy::UnregisterJoltWaterBridge();
-    water::UnregisterWaterWorld();
-    phy::PhysicsBackendRegistry::Get().Unregister();
 }
 
 #ifdef JOLT_WATER_TEST_SHOWCASE

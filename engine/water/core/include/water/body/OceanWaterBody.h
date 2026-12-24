@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <array>
+#include <optional>
+#include <vector>
 #include <water/body/IWaterBody.h>
+#include <water/body/OceanAnomaly.h>
 #include <water/wave/WaterFftSpectrum.h>
 
 namespace sky::water {
@@ -60,9 +64,11 @@ namespace sky::water {
         float                   bedElevation = -50.f;
         Vector3                 boundsMin{-1000.f, -100.f, -1000.f};
         Vector3                 boundsMax{1000.f, 100.f, 1000.f};
-        OceanFftSettings        fft;
-        WaveletSettings         wavelet;
-        OceanProceduralSettings procedural;
+        OceanFftSettings                      fft;
+        WaveletSettings                       wavelet;
+        OceanProceduralSettings               procedural;
+        std::vector<OceanWhirlpoolFeature>    whirlpools;
+        std::vector<OceanBreakingWaveFeature> breakingWaves;
     };
 
     WaterStatus ValidateOceanBodyParams(const OceanBodyParams &value);
@@ -98,7 +104,8 @@ namespace sky::water {
         std::unique_ptr<IWaterWaveSimulator> simulator;
         std::unique_ptr<IWaterGeometry>      geometry;
         WaterShadingSettings                 shading;
-        std::shared_ptr<void>                fftCache;
-        double                               latestPhaseSeconds = 0.0;
+        std::shared_ptr<void>                                                              fftCache;
+        double                                                                             latestPhaseSeconds = 0.0;
+        std::array<std::optional<uint64_t>, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES>    lastImpactCycles{};
     };
 } // namespace sky::water

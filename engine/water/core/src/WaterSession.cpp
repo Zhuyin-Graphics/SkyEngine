@@ -97,6 +97,15 @@ namespace sky::water {
             Publish();
     }
 
+    void WaterSession::ClearBedHeightProviderIfMatch(const std::shared_ptr<const IWaterBedHeightProvider> &expected)
+    {
+        if (!expected || bedHeightProvider != expected)
+            return;
+        bedHeightProvider.reset();
+        if (ready && !stopped)
+            Publish();
+    }
+
     WaterResult<uint64_t> WaterSession::Enqueue(const WaterCommand &command)
     {
         if (!ready || stopped)
@@ -248,6 +257,7 @@ namespace sky::water {
         next->sync              = state.sync;
         next->simulationSeconds = state.simulationSeconds;
         next->wavePhaseSeconds  = ComputeWavePhaseSeconds(state);
+        next->timeScale         = state.timeScale;
         next->paused            = state.paused;
         next->stopped           = stopped;
         next->bedHeightProvider = bedHeightProvider;
@@ -368,31 +378,36 @@ namespace sky::water {
         if (const auto error = ValidateWaterSessionSyncState(value))
             return error;
 
-        auto findBody = [&](const Uuid &id) -> IWaterBody * {
+        auto findBodySlot = [&](const Uuid &id) -> std::unique_ptr<IWaterBody> * {
             if (!bodies.empty()) {
                 for (auto &entry : bodies) {
                     if (entry.body && (entry.id == id || entry.body->GetId() == id))
-                        return entry.body.get();
+                        return &entry.body;
                 }
                 return nullptr;
             }
             if (defaultBody && defaultBody->GetId() == id)
-                return defaultBody.get();
+                return &defaultBody;
             return nullptr;
         };
 
-        // Pre-validate every matched body before mutating live state so failed imports remain transactional.
-        std::vector<std::pair<IWaterBody *, const WaterBodySyncState *>> matched;
+        // Pre-validate and stage clones so failed imports leave live bodies, state, and snapshot unchanged.
+        std::vector<std::pair<std::unique_ptr<IWaterBody> *, const WaterBodySyncState *>> matched;
         matched.reserve(value.bodies.size());
         for (const auto &bodySync : value.bodies) {
             if (!bodySync.capability.syncable)
                 continue;
-            IWaterBody *body = findBody(bodySync.bodyId);
-            if (!body)
+            auto *slot = findBodySlot(bodySync.bodyId);
+            if (!slot)
                 continue;
-            if (const auto error = body->CanApplySyncState(bodySync))
+            const bool duplicate = std::any_of(matched.begin(), matched.end(), [slot](const auto &pair) {
+                return pair.first == slot;
+            });
+            if (duplicate)
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Duplicate target body matched in WaterSessionSyncState"};
+            if (const auto error = (*slot)->CanApplySyncState(bodySync))
                 return error;
-            matched.emplace_back(body, &bodySync);
+            matched.emplace_back(slot, &bodySync);
         }
 
         // Preserve default ocean reconstruction when syncing between default-ocean sessions with mismatched generated UUIDs.
@@ -400,8 +415,22 @@ namespace sky::water {
             value.bodies[0].bodyType == WaterBodyType::OCEAN && value.bodies[0].capability.syncable) {
             if (const auto error = defaultBody->CanApplySyncState(value.bodies[0]))
                 return error;
-            matched.emplace_back(defaultBody.get(), &value.bodies[0]);
+            matched.emplace_back(&defaultBody, &value.bodies[0]);
         }
+
+        std::vector<std::pair<std::unique_ptr<IWaterBody> *, std::unique_ptr<IWaterBody>>> staged;
+        staged.reserve(matched.size());
+        for (const auto &[slot, bodySync] : matched) {
+            auto cloned = (*slot)->Clone();
+            if (!cloned)
+                return WaterError{WaterErrorCode::INCOMPATIBLE, "Water body clone failed during sync import"};
+            if (const auto error = cloned->ApplySyncState(*bodySync, value.clock.wavePhaseSeconds))
+                return error;
+            staged.emplace_back(slot, std::move(cloned));
+        }
+
+        for (auto &[slot, nextBody] : staged)
+            *slot = std::move(nextBody);
 
         state.simulationSeconds       = value.clock.simulationSeconds;
         state.timeScale               = value.clock.timeScale;
@@ -419,11 +448,7 @@ namespace sky::water {
         state.syncAnchorSeconds       = value.clock.simulationSeconds;
         externalWind                  = value.externalWind;
         ++stamp.clockRevision;
-
-        for (auto &[body, bodySync] : matched) {
-            if (const auto error = body->ApplySyncState(*bodySync, value.clock.wavePhaseSeconds))
-                return error;
-        }
+        pending.clear();
         Publish();
         return {};
     }

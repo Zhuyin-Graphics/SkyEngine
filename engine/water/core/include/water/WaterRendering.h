@@ -15,6 +15,7 @@
 #include <optional>
 #include <string_view>
 #include <water/WaterCommon.h>
+#include <water/body/OceanAnomaly.h>
 #include <water/geometry/IWaterGeometry.h>
 #include <water/wave/GerstnerWaveSimulator.h>
 #include <water/wave/WaterFftSpectrum.h>
@@ -33,6 +34,7 @@ namespace sky::water {
         WAVE_ENERGY,
         WAVE_PARTICLES,
         FFT_CASCADES,
+        ANOMALY_PATCHES,
         END
     };
 
@@ -143,8 +145,12 @@ namespace sky::water {
         Vector4                                                       whirlpoolMotionAndBreaking{};
         Vector4                                                       proceduralMisc{};
         Vector4                                                       lakeRippleOrWaterfall{};
-        bool                                                          syncable           = true;
-        bool                                                          hasTimeIntegration = false;
+        std::array<OceanWhirlpoolFeature, WaterStateLimits::MAX_OCEAN_WHIRLPOOLS>         whirlpools{};
+        uint32_t                                                                          whirlpoolCount = 0;
+        std::array<OceanBreakingWaveFeature, WaterStateLimits::MAX_OCEAN_BREAKING_WAVES>  breakingWaves{};
+        uint32_t                                                                          breakingWaveCount = 0;
+        bool                                                                              syncable           = true;
+        bool                                                                              hasTimeIntegration = false;
     };
 
     struct WaterRenderFrame {

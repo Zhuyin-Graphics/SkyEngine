@@ -7,10 +7,12 @@
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <chrono>
 #include <content/assets/ContentReflection.h>
+#include <cstddef>
 #include <core/file/FileSystem.h>
 #include <core/math/Transform.h>
 #include <cstring>
@@ -138,13 +140,13 @@ namespace {
         }
     };
 
-    bool SaveTextureAsset(const Uuid &id, const std::string &bundleName)
+    bool SaveTextureAsset(const Uuid &id, const std::string &bundleName, uint8_t fill = 127u)
     {
         auto asset = std::static_pointer_cast<Asset<aurora::Texture>>(
             AssetManager::Get()->CreateBuildAsset(id, Name(AssetTraits<aurora::Texture>::ASSET_TYPE.data())));
         if (!asset)
             return false;
-        const std::vector<uint8_t> pixels(16u, 127u);
+        const std::vector<uint8_t> pixels(16u, fill);
         auto                      &data = asset->Data();
         data.format                     = aurora::PixelFormat::RGBA8_UNORM;
         data.type                       = aurora::ImageAssetType::TEXTURE_2D;
@@ -228,6 +230,45 @@ namespace {
         asset->AddBulk(vBytes.data(), vBytes.size());
         asset->AddBulk(iBytes.data(), iBytes.size());
         return static_cast<bool>(AssetManager::Get()->SaveAsset(asset, bundleName));
+    }
+    struct SourceWireHeaderView {
+        uint32_t             version           = 0;
+        uint32_t             enabled           = 0;
+        uint32_t             drawCount         = 0;
+        uint32_t             hasSource         = 0;
+        uint32_t             synchronizedClock = 0;
+        WaterShadingSettings compositeShading;
+        Vector3              wind{};
+        double               wavePhaseSeconds = 0.0;
+        WaterStamp           source;
+    };
+
+    struct SourceWireDrawRecordView {
+        WaterRenderBodyDraw draw;
+        uint32_t            flowResourceIndex = 0;
+        uint32_t            vertexCount       = 0;
+        uint32_t            indexCount        = 0;
+        uint64_t            customMeshKey     = 0;
+    };
+
+    WaterRenderFeature *ExtractRegisteredFeature(const aurora::FramePacket &packet)
+    {
+        for (const auto &cmd : packet.featureCommands) {
+            if (const auto *reg = std::get_if<aurora::RegisterSceneExtension>(&cmd)) {
+                return static_cast<WaterRenderFeature *>(reg->extension.get());
+            }
+        }
+        return nullptr;
+    }
+
+    bool ReadFirstDrawMeshInfo(const aurora::FrameExtensionPayload &payload, uint32_t &outIndexCount, uint64_t &outMeshKey)
+    {
+        constexpr size_t kRecordOffset = sizeof(SourceWireHeaderView);
+        if (payload.bytes.size() < kRecordOffset + sizeof(SourceWireDrawRecordView))
+            return false;
+        std::memcpy(&outIndexCount, payload.bytes.data() + kRecordOffset + offsetof(SourceWireDrawRecordView, indexCount), sizeof(uint32_t));
+        std::memcpy(&outMeshKey, payload.bytes.data() + kRecordOffset + offsetof(SourceWireDrawRecordView, customMeshKey), sizeof(uint64_t));
+        return true;
     }
 } // namespace
 
@@ -578,6 +619,185 @@ TEST(WaterRenderSource, ResolvesConvertSceneImageFallbackAndCustomMeshesU16U32An
     aurora::SceneExtensionRetirementQueue::Get()->Drain(retired);
     world.Reset(nullptr);
     UnregisterWaterWorld();
+}
+
+TEST(WaterRenderSource, ReloadsReplacedFlowMapAndCustomMeshAssets)
+{
+    TempBundleScope bundle;
+    std::string     error;
+    ASSERT_TRUE(RegisterWaterWorld(error)) << error;
+    struct WorldGuard {
+        WorldPtr &world;
+        ~WorldGuard()
+        {
+            std::vector<aurora::SceneExtensionRetirement> retired;
+            aurora::SceneExtensionRetirementQueue::Get()->Drain(retired);
+            world.Reset(nullptr);
+            UnregisterWaterWorld();
+        }
+    };
+
+    WorldPtr   world(World::CreateWorld());
+    WorldGuard guard{world};
+    WorldDesc  desc;
+    desc.subSystems.push_back({Name("Water"), {}, true});
+    ASSERT_TRUE(world->Build(desc)) << world->GetLastError();
+
+    const Uuid flowId = Uuid::Create();
+    const Uuid meshId = Uuid::Create();
+    ASSERT_TRUE(SaveTextureAsset(flowId, bundle.bundleName, 127u));
+    ASSERT_TRUE(SaveMeshAssetU16PosOnly(meshId, bundle.bundleName));
+    const auto oldTex  = AssetManager::Get()->LoadAsset(flowId);
+    const auto oldMesh = AssetManager::Get()->LoadAsset(meshId);
+    ASSERT_NE(oldTex, nullptr);
+    ASSERT_NE(oldMesh, nullptr);
+    oldTex->BlockUntilLoaded();
+    oldMesh->BlockUntilLoaded();
+    ASSERT_TRUE(oldTex->IsLoaded());
+    ASSERT_TRUE(oldMesh->IsLoaded());
+
+    const auto riverActor = world->CreateActor("ReloadRiver");
+    auto      *river      = riverActor->AddComponent<RiverWaterComponent>();
+    RiverWaterComponentData riverData;
+    riverData.params.flowMapAsset    = flowId;
+    riverData.params.customMeshAsset = meshId;
+    ASSERT_TRUE(river->SetSettings(riverData));
+    ASSERT_TRUE(river->TryAttachToWorld(error)) << error;
+
+    world->StartSimulation();
+    world->Tick(0.05f);
+
+    WaterRenderSource                source({aurora::BuiltinRenderFeatureIndex::WATER, 1});
+    aurora::SceneExtensionSourceView views[] = {{world->GetRuntimeId(), {0, 1}}};
+    aurora::SceneExtensionSourceContext ctx;
+    ctx.scene                = {aurora::BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
+    ctx.hostEpoch            = 1u;
+    ctx.renderer.deviceEpoch = 1u;
+    ctx.resources            = nullptr;
+    ctx.shaders.sources      = std::make_shared<aurora::ShaderFileSystem>();
+    ctx.views                = views;
+
+    aurora::FramePacket packet1;
+    ASSERT_FALSE(source.Append(packet1, ctx).has_value());
+    WaterRenderFeature *feature = ExtractRegisteredFeature(packet1);
+    ASSERT_NE(feature, nullptr);
+    ASSERT_EQ(packet1.commands.size(), 1u);
+    const auto *ready1 = std::get_if<aurora::ResourceCpuReady>(&packet1.commands.front());
+    ASSERT_NE(ready1, nullptr);
+    ASSERT_FALSE(ready1->payload.bytes.empty());
+    EXPECT_EQ(ready1->payload.bytes.front(), 127u);
+
+    uint32_t idxCount1 = 0u;
+    uint64_t meshKey1  = 0u;
+    ASSERT_TRUE(ReadFirstDrawMeshInfo(packet1.extensions.front(), idxCount1, meshKey1));
+    EXPECT_NE(meshKey1, 0u);
+    EXPECT_TRUE(feature->HasCustomMesh(meshKey1));
+
+    // Replace both assets in the bundle under the same UUIDs so AssetManager serves fresh instances.
+    ASSERT_TRUE(SaveTextureAsset(flowId, bundle.bundleName, 200u));
+    ASSERT_TRUE(SaveMeshAssetU32Full(meshId, bundle.bundleName));
+    const auto newTex  = AssetManager::Get()->LoadAsset(flowId);
+    const auto newMesh = AssetManager::Get()->LoadAsset(meshId);
+    ASSERT_NE(newTex, nullptr);
+    ASSERT_NE(newMesh, nullptr);
+    newTex->BlockUntilLoaded();
+    newMesh->BlockUntilLoaded();
+    ASSERT_TRUE(newTex->IsLoaded());
+    ASSERT_TRUE(newMesh->IsLoaded());
+    ASSERT_NE(newTex->GetInstanceId(), oldTex->GetInstanceId());
+    ASSERT_NE(newMesh->GetInstanceId(), oldMesh->GetInstanceId());
+
+    aurora::FramePacket packet2;
+    ASSERT_FALSE(source.Append(packet2, ctx).has_value());
+
+    bool sawUpdatedFlow = false;
+    for (const auto &cmd : packet2.commands) {
+        if (const auto *ready = std::get_if<aurora::ResourceCpuReady>(&cmd);
+            ready && ready->payload.resource.product == flowId && !ready->payload.bytes.empty()) {
+            EXPECT_EQ(ready->payload.bytes.front(), 200u);
+            sawUpdatedFlow = ready->payload.bytes.front() == 200u;
+        }
+    }
+    EXPECT_TRUE(sawUpdatedFlow);
+
+    uint32_t idxCount2 = 0u;
+    uint64_t meshKey2  = 0u;
+    ASSERT_TRUE(ReadFirstDrawMeshInfo(packet2.extensions.front(), idxCount2, meshKey2));
+    EXPECT_NE(meshKey2, meshKey1);
+    EXPECT_TRUE(feature->HasCustomMesh(meshKey2));
+
+    source.RequestRetire();
+}
+
+TEST(WaterRenderSource, PrunesUnusedCustomMeshesFromRenderFeature)
+{
+    TempBundleScope bundle;
+    std::string     error;
+    ASSERT_TRUE(RegisterWaterWorld(error)) << error;
+    struct WorldGuard {
+        WorldPtr &world;
+        ~WorldGuard()
+        {
+            std::vector<aurora::SceneExtensionRetirement> retired;
+            aurora::SceneExtensionRetirementQueue::Get()->Drain(retired);
+            world.Reset(nullptr);
+            UnregisterWaterWorld();
+        }
+    };
+
+    WorldPtr   world(World::CreateWorld());
+    WorldGuard guard{world};
+    WorldDesc  desc;
+    desc.subSystems.push_back({Name("Water"), {}, true});
+    ASSERT_TRUE(world->Build(desc)) << world->GetLastError();
+
+    const Uuid meshId = Uuid::Create();
+    ASSERT_TRUE(SaveMeshAssetU16PosOnly(meshId, bundle.bundleName));
+    const auto meshHold = AssetManager::Get()->LoadAsset(meshId);
+    ASSERT_NE(meshHold, nullptr);
+    meshHold->BlockUntilLoaded();
+    ASSERT_TRUE(meshHold->IsLoaded());
+
+    const auto riverActor = world->CreateActor("PruneRiver");
+    auto      *river      = riverActor->AddComponent<RiverWaterComponent>();
+    RiverWaterComponentData riverData;
+    riverData.params.customMeshAsset = meshId;
+    ASSERT_TRUE(river->SetSettings(riverData));
+    ASSERT_TRUE(river->TryAttachToWorld(error)) << error;
+
+    world->StartSimulation();
+    world->Tick(0.05f);
+
+    WaterRenderSource                source({aurora::BuiltinRenderFeatureIndex::WATER, 1});
+    aurora::SceneExtensionSourceView views[] = {{world->GetRuntimeId(), {0, 1}}};
+    aurora::SceneExtensionSourceContext ctx;
+    ctx.scene                = {aurora::BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
+    ctx.hostEpoch            = 1u;
+    ctx.renderer.deviceEpoch = 1u;
+    ctx.resources            = nullptr;
+    ctx.shaders.sources      = std::make_shared<aurora::ShaderFileSystem>();
+    ctx.views                = views;
+
+    aurora::FramePacket packet1;
+    ASSERT_FALSE(source.Append(packet1, ctx).has_value());
+    WaterRenderFeature *feature = ExtractRegisteredFeature(packet1);
+    ASSERT_NE(feature, nullptr);
+    uint32_t idxCount1 = 0u;
+    uint64_t oldKey    = 0u;
+    ASSERT_TRUE(ReadFirstDrawMeshInfo(packet1.extensions.front(), idxCount1, oldKey));
+    ASSERT_NE(oldKey, 0u);
+    EXPECT_TRUE(feature->HasCustomMesh(oldKey));
+
+    // Stop referencing custom mesh; next Append must prune oldKey from WaterRenderFeature.
+    riverData.params.customMeshAsset = {};
+    ASSERT_TRUE(river->SetSettings(riverData));
+    world->Tick(0.05f);
+
+    aurora::FramePacket packet2;
+    ASSERT_FALSE(source.Append(packet2, ctx).has_value());
+    EXPECT_FALSE(feature->HasCustomMesh(oldKey));
+
+    source.RequestRetire();
 }
 
 int main(int argc, char **argv)

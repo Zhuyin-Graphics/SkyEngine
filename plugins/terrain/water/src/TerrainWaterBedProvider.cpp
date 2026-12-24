@@ -42,46 +42,100 @@ namespace sky::terrain::water {
 
     bool TerrainWaterBridge::Setup(World &world, const ITerrainSystem *terrain)
     {
-        Teardown();
         if (!terrain)
             return false;
         auto *waterProvider = Interface<sky::water::IWaterWorldProvider>::Get()->GetApi();
         if (!waterProvider)
             return false;
-        auto next = std::make_shared<TerrainWaterBedProvider>(terrain);
+        auto       next    = std::make_shared<TerrainWaterBedProvider>(terrain);
         const Uuid worldId = world.GetRuntimeId();
         if (waterProvider->SetBedHeightProvider(worldId, next))
             return false;
+
+        auto prev = std::move(provider);
+        if (prev)
+            prev->Detach();
+        if (boundWorld && boundWorld != worldId)
+            (void)waterProvider->ClearBedHeightProviderIfMatch(boundWorld, prev);
+        if (const auto lockedSession = boundSessionWeak.lock())
+            lockedSession->ClearBedHeightProviderIfMatch(prev);
+        if (boundSession)
+            boundSession->ClearBedHeightProviderIfMatch(prev);
+
         provider   = std::move(next);
         boundWorld = worldId;
+        boundSessionWeak.reset();
+        boundSession = nullptr;
+        return true;
+    }
+
+    bool TerrainWaterBridge::Setup(std::shared_ptr<sky::water::IWaterSession> session, const ITerrainSystem *terrain)
+    {
+        if (!session || !terrain)
+            return false;
+        auto next = std::make_shared<TerrainWaterBedProvider>(terrain);
+        session->SetBedHeightProvider(next);
+
+        auto prev = std::move(provider);
+        if (prev)
+            prev->Detach();
+        if (boundWorld) {
+            if (auto *waterProvider = Interface<sky::water::IWaterWorldProvider>::Get()->GetApi())
+                (void)waterProvider->ClearBedHeightProviderIfMatch(boundWorld, prev);
+        }
+        if (const auto lockedSession = boundSessionWeak.lock(); lockedSession && lockedSession != session)
+            lockedSession->ClearBedHeightProviderIfMatch(prev);
+        if (boundSession && boundSession != session.get())
+            boundSession->ClearBedHeightProviderIfMatch(prev);
+
+        provider         = std::move(next);
+        boundWorld       = Uuid{};
+        boundSessionWeak = std::move(session);
+        boundSession     = nullptr;
         return true;
     }
 
     bool TerrainWaterBridge::Setup(sky::water::IWaterSession &session, const ITerrainSystem *terrain)
     {
-        Teardown();
         if (!terrain)
             return false;
         auto next = std::make_shared<TerrainWaterBedProvider>(terrain);
         session.SetBedHeightProvider(next);
-        provider     = std::move(next);
+
+        auto prev = std::move(provider);
+        if (prev)
+            prev->Detach();
+        if (boundWorld) {
+            if (auto *waterProvider = Interface<sky::water::IWaterWorldProvider>::Get()->GetApi())
+                (void)waterProvider->ClearBedHeightProviderIfMatch(boundWorld, prev);
+        }
+        if (const auto lockedSession = boundSessionWeak.lock(); lockedSession && lockedSession.get() != &session)
+            lockedSession->ClearBedHeightProviderIfMatch(prev);
+        if (boundSession && boundSession != &session)
+            boundSession->ClearBedHeightProviderIfMatch(prev);
+
+        provider   = std::move(next);
+        boundWorld = Uuid{};
+        boundSessionWeak.reset();
         boundSession = &session;
         return true;
     }
 
     void TerrainWaterBridge::Teardown()
     {
-        if (provider) {
-            provider->Detach();
-            provider.reset();
-        }
+        auto prev = std::move(provider);
+        if (prev)
+            prev->Detach();
         if (boundWorld) {
             if (auto *waterProvider = Interface<sky::water::IWaterWorldProvider>::Get()->GetApi())
-                (void)waterProvider->SetBedHeightProvider(boundWorld, nullptr);
+                (void)waterProvider->ClearBedHeightProviderIfMatch(boundWorld, prev);
             boundWorld = Uuid{};
         }
+        if (const auto lockedSession = boundSessionWeak.lock())
+            lockedSession->ClearBedHeightProviderIfMatch(prev);
+        boundSessionWeak.reset();
         if (boundSession) {
-            boundSession->SetBedHeightProvider(nullptr);
+            boundSession->ClearBedHeightProviderIfMatch(prev);
             boundSession = nullptr;
         }
     }

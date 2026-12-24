@@ -30,7 +30,16 @@
     A(T, FLOAT4, waveDirections, 4)                                                                                                                \
     A(T, FLOAT4, waveParams, 4)                                                                                                                    \
     A(T, FLOAT4, impulseOrigins, 4)                                                                                                                \
-    A(T, FLOAT4, impulseParams, 4)
+    A(T, FLOAT4, impulseParams, 4)                                                                                                                 \
+    F(T, FLOAT4, anomalyMeta)                                                                                                                      \
+    A(T, FLOAT4, whirlpoolGeom, 4)                                                                                                                 \
+    A(T, FLOAT4, whirlpoolSeamAndSpeed, 4)                                                                                                         \
+    A(T, FLOAT4, whirlpoolSpiralAndFlags, 4)                                                                                                       \
+    A(T, FLOAT4, whirlpoolFoamAndSeed, 4)                                                                                                          \
+    A(T, FLOAT4, breakingPosAndDir, 8)                                                                                                             \
+    A(T, FLOAT4, breakingShape, 8)                                                                                                                 \
+    A(T, FLOAT4, breakingTiming, 8)                                                                                                                \
+    A(T, FLOAT4, breakingFoamAndSpray, 8)
 
 #define WATER_DEPTH_RESOURCES(R)                                                                                                                   \
     R(UNIFORM, WaterDepthParams, gWaterDepthParams, 1, 0, WATER_DEPTH_FIELDS)                                                                      \

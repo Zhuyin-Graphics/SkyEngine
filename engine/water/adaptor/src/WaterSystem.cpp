@@ -73,6 +73,22 @@ namespace sky::water {
             return {};
         }
 
+        WaterStatus ClearBedHeightProviderIfMatch(const Uuid &world,
+                                                  const std::shared_ptr<const IWaterBedHeightProvider> &expected) override
+        {
+            if (!active)
+                return WaterError{WaterErrorCode::NOT_READY, "Water World service is unavailable"};
+            if (!world)
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Water bed height binding requires a valid World identity"};
+            if (!expected)
+                return {};
+            if (const auto bedIt = bedProviders.find(world); bedIt != bedProviders.end() && bedIt->second == expected)
+                bedProviders.erase(bedIt);
+            if (const auto found = entries.find(world); found != entries.end() && found->second.session)
+                found->second.session->ClearBedHeightProviderIfMatch(expected);
+            return {};
+        }
+
         bool                                                                     active = false;
         std::unordered_map<Uuid, Entry>                                          entries;
         std::unordered_map<Uuid, std::shared_ptr<const IWaterBedHeightProvider>> bedProviders;
@@ -334,6 +350,8 @@ namespace sky::water {
     {
         DetachPhysicsBridge();
         RemoveSession(identity, session);
+        session.reset();
+        running = false;
     }
 
     void WaterSystem::StartSimulation()
@@ -380,7 +398,7 @@ namespace sky::water {
             return;
 
         const auto snapshot = session->AcquireSnapshot();
-        if (!snapshot || snapshot->stopped || snapshot->bodies.empty())
+        if (!snapshot || snapshot->stopped || snapshot->paused || snapshot->bodies.empty())
             return;
 
         std::vector<WaterSurfaceDrifterComponent *> active;
@@ -407,7 +425,9 @@ namespace sky::water {
         if (EvaluateSurfaceDrifters(*snapshot, inputs, outputs))
             return;
 
-        const float dt = std::max(0.f, time);
+        const float dt = std::max(0.f, time * static_cast<float>(std::max(0.0, snapshot->timeScale)));
+        if (dt <= 0.f)
+            return;
         for (size_t i = 0; i < active.size(); ++i) {
             const auto &state = outputs[i];
             if (!state.onWater)

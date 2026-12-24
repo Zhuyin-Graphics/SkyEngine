@@ -25,6 +25,7 @@ namespace sky::water {
         case WaterDebugView::WAVE_ENERGY: return "Wave Energy";
         case WaterDebugView::WAVE_PARTICLES: return "Wave Particles";
         case WaterDebugView::FFT_CASCADES: return "FFT Cascades";
+        case WaterDebugView::ANOMALY_PATCHES: return "Anomaly Patches";
         default: return "Unknown";
         }
     }
@@ -60,6 +61,8 @@ namespace sky::water {
             return WaterDebugView::WAVE_PARTICLES;
         if (key == "fft" || key == "fft_cascades")
             return WaterDebugView::FFT_CASCADES;
+        if (key == "anomaly_patches" || key == "anomalies" || key == "anomaly")
+            return WaterDebugView::ANOMALY_PATCHES;
         return std::nullopt;
     }
 
@@ -137,6 +140,15 @@ namespace sky::water {
             !detail::FiniteVec4(value.whirlpoolMotionAndBreaking) || !detail::FiniteVec4(value.proceduralMisc) ||
             !detail::FiniteVec4(value.lakeRippleOrWaterfall)) {
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Non-finite procedural draw parameters"};
+        }
+        if (value.whirlpoolCount > WaterStateLimits::MAX_OCEAN_WHIRLPOOLS ||
+            value.breakingWaveCount > WaterStateLimits::MAX_OCEAN_BREAKING_WAVES) {
+            return WaterError{WaterErrorCode::CAPACITY, "Ocean anomaly count in draw exceeds limit"};
+        }
+        if (const auto error = ValidateOceanAnomalies(
+                std::span<const OceanWhirlpoolFeature>(value.whirlpools.data(), value.whirlpoolCount),
+                std::span<const OceanBreakingWaveFeature>(value.breakingWaves.data(), value.breakingWaveCount))) {
+            return error;
         }
         return ValidateWaterShading(value.shading);
     }

@@ -232,10 +232,9 @@ namespace sky::water {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Water shader context changed within the host session"};
 
         struct ResolvedWorld {
-            WaterRenderFrame                               frame;
-            std::vector<WaterEncodedDrawExtras>            extras;
-            std::vector<std::shared_ptr<const WaterMeshPatch>> retainedMeshes;
-            std::vector<aurora::RenderResourceKey>         resources;
+            WaterRenderFrame                       frame;
+            std::vector<WaterEncodedDrawExtras>    extras;
+            std::vector<aurora::RenderResourceKey> resources;
         };
 
         const auto                                 candidate = newSession ? std::make_shared<WaterRenderFeature>(context.shaders) : feature;
@@ -281,23 +280,6 @@ namespace sky::water {
                 return result;
             }
             usedFallbackImages.insert(flowId);
-            if (const auto cached = fallbackImageCache.find(flowId);
-                cached != fallbackImageCache.end() && cached->second.asset && cached->second.payload) {
-                const auto &base = cached->second.asset;
-                if (base->GetStatus() == AssetBase::Status::FAILED) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                "Water flow map asset load failed"};
-                }
-                if (base->IsLoaded()) {
-                    const auto texAsset = std::static_pointer_cast<Asset<aurora::Texture>>(base);
-                    if (cached->second.revision == texAsset->GetRevision() &&
-                        cached->second.instanceId == texAsset->GetInstanceId() &&
-                        cached->second.payload->resource.deviceEpoch == context.renderer.deviceEpoch) {
-                        return cached->second.payload;
-                    }
-                }
-            }
-
             const auto asset = AssetManager::Get()->LoadAsset(flowId);
             if (!asset) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
@@ -317,10 +299,10 @@ namespace sky::water {
 
             const auto texAsset = std::static_pointer_cast<Asset<aurora::Texture>>(asset);
             const auto cached   = fallbackImageCache.find(flowId);
-            if (cached != fallbackImageCache.end() && cached->second.revision == texAsset->GetRevision() &&
+            if (cached != fallbackImageCache.end() && cached->second.asset == asset &&
+                cached->second.revision == texAsset->GetRevision() &&
                 cached->second.instanceId == texAsset->GetInstanceId() && cached->second.payload &&
                 cached->second.payload->resource.deviceEpoch == context.renderer.deviceEpoch) {
-                cached->second.asset = asset;
                 return cached->second.payload;
             }
 
@@ -335,8 +317,11 @@ namespace sky::water {
                                             "Water flow map conversion produced an invalid image version"};
             }
             auto shared = std::make_shared<const aurora::RenderResourcePayload>(std::move(payload));
-            if (fallbackImageCache.size() >= MAX_WATER_IMAGE_CACHE_ENTRIES)
-                fallbackImageCache.clear();
+            if (fallbackImageCache.size() >= MAX_WATER_IMAGE_CACHE_ENTRIES && !fallbackImageCache.contains(flowId)) {
+                std::erase_if(fallbackImageCache, [&](const auto &entry) { return !usedFallbackImages.contains(entry.first); });
+                if (fallbackImageCache.size() >= MAX_WATER_IMAGE_CACHE_ENTRIES && !fallbackImageCache.empty())
+                    fallbackImageCache.erase(fallbackImageCache.begin());
+            }
             fallbackImageCache[flowId] = {texAsset->GetRevision(), texAsset->GetInstanceId(), asset, shared};
             return shared;
         };
@@ -344,22 +329,6 @@ namespace sky::water {
         const auto resolveCustomMesh = [&](const Uuid &meshId)
             -> std::variant<std::monostate, aurora::RendererError, std::pair<uint64_t, std::shared_ptr<const WaterMeshPatch>>> {
             usedMeshes.insert(meshId);
-            if (const auto cached = meshCache.find(meshId);
-                cached != meshCache.end() && cached->second.asset && cached->second.patch) {
-                const auto &base = cached->second.asset;
-                if (base->GetStatus() == AssetBase::Status::FAILED) {
-                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
-                                                "Water custom mesh asset load failed"};
-                }
-                if (base->IsLoaded()) {
-                    const auto meshAsset = std::static_pointer_cast<Asset<aurora::Mesh>>(base);
-                    if (cached->second.revision == meshAsset->GetRevision() &&
-                        cached->second.instanceId == meshAsset->GetInstanceId()) {
-                        return std::pair{cached->second.meshKey, cached->second.patch};
-                    }
-                }
-            }
-
             const auto asset = AssetManager::Get()->LoadAsset(meshId);
             if (!asset) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT,
@@ -379,9 +348,9 @@ namespace sky::water {
 
             const auto meshAsset = std::static_pointer_cast<Asset<aurora::Mesh>>(asset);
             const auto cached    = meshCache.find(meshId);
-            if (cached != meshCache.end() && cached->second.revision == meshAsset->GetRevision() &&
+            if (cached != meshCache.end() && cached->second.asset == asset &&
+                cached->second.revision == meshAsset->GetRevision() &&
                 cached->second.instanceId == meshAsset->GetInstanceId() && cached->second.patch) {
-                cached->second.asset = asset;
                 return std::pair{cached->second.meshKey, cached->second.patch};
             }
 
@@ -397,8 +366,11 @@ namespace sky::water {
             meshKey = Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&instId), sizeof(instId)), meshKey);
             if (meshKey == 0u)
                 meshKey = 1u;
-            if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES)
-                meshCache.clear();
+            if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES && !meshCache.contains(meshId)) {
+                std::erase_if(meshCache, [&](const auto &entry) { return !usedMeshes.contains(entry.first); });
+                if (meshCache.size() >= MAX_WATER_MESH_CACHE_ENTRIES && !meshCache.empty())
+                    meshCache.erase(meshCache.begin());
+            }
             meshCache[meshId] = {rev, instId, meshKey, asset, patch};
             return std::pair{meshKey, patch};
         };
@@ -501,6 +473,13 @@ namespace sky::water {
 
         std::erase_if(meshCache, [&](const auto &entry) { return !usedMeshes.contains(entry.first); });
         std::erase_if(fallbackImageCache, [&](const auto &entry) { return !usedFallbackImages.contains(entry.first); });
+        std::vector<uint64_t> activeMeshKeys;
+        activeMeshKeys.reserve(meshCache.size());
+        for (const auto &[meshId, entry] : meshCache) {
+            (void)meshId;
+            activeMeshKeys.push_back(entry.meshKey);
+        }
+        candidate->PruneCustomMeshes(activeMeshKeys);
         publishedResources = std::move(nextPublished);
         if (newSession) {
             feature = candidate;
@@ -522,5 +501,6 @@ namespace sky::water {
         publishedResources.clear();
         meshCache.clear();
         fallbackImageCache.clear();
+        issues.clear();
     }
 } // namespace sky::water

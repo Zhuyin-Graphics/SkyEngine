@@ -99,6 +99,10 @@ namespace sky::water {
 
         for (uint32_t i = 0; i < frame.drawCount; ++i) {
             records[i].draw = frame.draws[i];
+            for (uint32_t wi = records[i].draw.whirlpoolCount; wi < WaterStateLimits::MAX_OCEAN_WHIRLPOOLS; ++wi)
+                records[i].draw.whirlpools[wi] = {};
+            for (uint32_t bi = records[i].draw.breakingWaveCount; bi < WaterStateLimits::MAX_OCEAN_BREAKING_WAVES; ++bi)
+                records[i].draw.breakingWaves[bi] = {};
             if (!extras.empty()) {
                 records[i].flowResourceIndex = extras[i].flowResourceIndex;
                 records[i].customMeshKey     = extras[i].customMeshKey;
@@ -227,12 +231,39 @@ namespace sky::water {
             if (!ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, fft) + offsetof(OceanFftSettings, enabled)) ||
                 !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, followCamera)) ||
                 !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, doubleSided)) ||
+                !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, syncable)) ||
+                !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, hasTimeIntegration)) ||
                 !ValidateShadingBools(payload, baseDraw + offsetof(WaterRenderBodyDraw, shading))) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid draw bool representation in water payload"};
             }
 
             WireDrawRecord rec;
             std::memcpy(&rec, payload.bytes.data() + drawOffset, sizeof(rec));
+            if (rec.draw.whirlpoolCount > WaterStateLimits::MAX_OCEAN_WHIRLPOOLS ||
+                rec.draw.breakingWaveCount > WaterStateLimits::MAX_OCEAN_BREAKING_WAVES) {
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid ocean anomaly count in water payload"};
+            }
+            for (uint32_t wi = 0; wi < WaterStateLimits::MAX_OCEAN_WHIRLPOOLS; ++wi) {
+                const size_t wpOff = baseDraw + offsetof(WaterRenderBodyDraw, whirlpools) + wi * sizeof(OceanWhirlpoolFeature);
+                if (!ValidBoolByte(payload, wpOff + offsetof(OceanWhirlpoolFeature, enabled)))
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid whirlpool bool in water payload"};
+                if (static_cast<uint32_t>(rec.draw.whirlpools[wi].mode) >= static_cast<uint32_t>(WhirlpoolMode::END))
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid whirlpool mode in water payload"};
+            }
+            for (uint32_t wi = rec.draw.whirlpoolCount; wi < WaterStateLimits::MAX_OCEAN_WHIRLPOOLS; ++wi)
+                rec.draw.whirlpools[wi] = {};
+            for (uint32_t bi = 0; bi < WaterStateLimits::MAX_OCEAN_BREAKING_WAVES; ++bi) {
+                const size_t bwOff = baseDraw + offsetof(WaterRenderBodyDraw, breakingWaves) + bi * sizeof(OceanBreakingWaveFeature);
+                if (!ValidBoolByte(payload, bwOff + offsetof(OceanBreakingWaveFeature, enabled)) ||
+                    !ValidBoolByte(payload, bwOff + offsetof(OceanBreakingWaveFeature, autoLoop)) ||
+                    !ValidBoolByte(payload, bwOff + offsetof(OceanBreakingWaveFeature, emitImpactRipple))) {
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid breaking wave bool in water payload"};
+                }
+                if (static_cast<uint32_t>(rec.draw.breakingWaves[bi].mode) >= static_cast<uint32_t>(BreakingWaveMode::END))
+                    return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid breaking wave mode in water payload"};
+            }
+            for (uint32_t bi = rec.draw.breakingWaveCount; bi < WaterStateLimits::MAX_OCEAN_BREAKING_WAVES; ++bi)
+                rec.draw.breakingWaves[bi] = {};
             if (rec.flowResourceIndex != std::numeric_limits<uint32_t>::max() &&
                 rec.flowResourceIndex >= payload.resources.size()) {
                 return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid water flow resource index"};
@@ -302,8 +333,11 @@ namespace sky::water {
         }
         WireHeader header;
         std::memcpy(&header, payload.bytes.data(), sizeof(header));
-        if (header.version != WaterPayload::VERSION || header.enabled > 1u || header.drawCount == 0 ||
-            header.drawCount > WaterStateLimits::MAX_RENDER_WATER_BODIES) {
+        if (header.version != WaterPayload::VERSION || header.enabled > 1u || header.hasSource > 1u ||
+            header.synchronizedClock > 1u || header.drawCount == 0 ||
+            header.drawCount > WaterStateLimits::MAX_RENDER_WATER_BODIES ||
+            (!header.hasSource &&
+             (header.source.world || header.source.generation || header.source.revision || header.source.tick || header.source.clockRevision))) {
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid water payload header"};
         }
         const uint64_t drawTableBytes = static_cast<uint64_t>(header.drawCount) * sizeof(WireDrawRecord);
@@ -315,20 +349,31 @@ namespace sky::water {
         summary.enabled   = header.enabled != 0u;
         summary.drawCount = header.drawCount;
         for (uint32_t i = 0; i < header.drawCount; ++i) {
+            const size_t drawOffset = sizeof(WireHeader) + static_cast<size_t>(i) * sizeof(WireDrawRecord);
+            const size_t baseDraw   = drawOffset + offsetof(WireDrawRecord, draw);
+            if (!ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, followCamera)) ||
+                !ValidBoolByte(payload, baseDraw + offsetof(WaterRenderBodyDraw, geometry) + offsetof(WaterGeometryRenderDesc, doubleSided))) {
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid geometry bool in water payload"};
+            }
             WireDrawRecord rec;
-            const size_t   drawOffset = sizeof(WireHeader) + static_cast<size_t>(i) * sizeof(WireDrawRecord);
             std::memcpy(&rec, payload.bytes.data() + drawOffset, sizeof(rec));
+            const auto &g = rec.draw.geometry;
+            if (static_cast<uint32_t>(g.type) >= static_cast<uint32_t>(WaterGeometryType::END) ||
+                !std::isfinite(g.centerOffset.x) || !std::isfinite(g.centerOffset.y) || !std::isfinite(g.centerOffset.z) ||
+                !std::isfinite(g.extentX) || !std::isfinite(g.extentZ) || !std::isfinite(g.elevation)) {
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid geometry descriptor in water payload"};
+            }
             summary.entries[i] = WaterPayloadGeometryEntry{
                 .customMeshKey       = rec.customMeshKey,
                 .hasInlineCustomMesh = rec.vertexCount > 0u,
-                .type                = rec.draw.geometry.type,
-                .subdivX             = rec.draw.geometry.subdivX,
-                .subdivZ             = rec.draw.geometry.subdivZ,
-                .followCamera        = rec.draw.geometry.followCamera,
-                .centerOffset        = rec.draw.geometry.centerOffset,
-                .extentX             = rec.draw.geometry.extentX,
-                .extentZ             = rec.draw.geometry.extentZ,
-                .elevation           = rec.draw.geometry.elevation,
+                .type                = g.type,
+                .subdivX             = g.subdivX,
+                .subdivZ             = g.subdivZ,
+                .followCamera        = g.followCamera,
+                .centerOffset        = g.centerOffset,
+                .extentX             = g.extentX,
+                .extentZ             = g.extentZ,
+                .elevation           = g.elevation,
             };
         }
         return summary;

@@ -4,9 +4,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <core/math/MathUtil.h>
 #include <core/math/Transform.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <thread>
+#include <water/WaterIntegration.h>
+#include <water/WaterPhysics.h>
 #include <water/WaterSession.h>
 #include <water/WaterSync.h>
 #include <water/body/LakeWaterBody.h>
@@ -18,6 +22,7 @@
 #include <water/geometry/SimpleMeshGeometry.h>
 #include <water/wave/CompositeWaveSimulator.h>
 #include <water/wave/GerstnerWaveSimulator.h>
+#include <water/wave/WaterFftSpectrum.h>
 #include <water/wave/WaveParticleSimulator.h>
 
 using namespace sky;
@@ -793,6 +798,718 @@ TEST(Water, BedHeightProviderPropagatesToPublishedSnapshots)
     session.SetBedHeightProvider(nullptr);
     ASSERT_FALSE(session.AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
     EXPECT_GT(sample.waterDepth, 10.f);
+}
+
+TEST(Water, ValidateWaterSessionSyncStateHardening)
+{
+    auto makeGerstnerLeaf = []() {
+        WaterWaveSimulatorSyncState leaf;
+        leaf.kind       = WaterWaveSimulatorKind::GERSTNER;
+        leaf.capability = {true, false};
+        leaf.gerstner   = GerstnerWaveConfig{};
+        return leaf;
+    };
+
+    auto makeValidBody = [&](const Uuid &id) {
+        WaterBodySyncState b;
+        b.bodyId     = id;
+        b.bodyType   = WaterBodyType::LAKE;
+        b.capability = {true, false};
+        b.wave       = makeGerstnerLeaf();
+        return b;
+    };
+
+    auto makeBaseSession = [&]() {
+        WaterSessionSyncState s;
+        s.capability = {true, false};
+        return s;
+    };
+
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+
+    // Duplicate bodyId across value.bodies must be rejected.
+    {
+        auto       s   = makeBaseSession();
+        const Uuid dup = Uuid::Create();
+        s.bodies       = {makeValidBody(dup), makeValidBody(dup)};
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+
+    // Non-syncable node carrying NaN gerstner payload must be rejected.
+    {
+        auto s = makeBaseSession();
+        s.capability.syncable = false;
+        auto b = makeValidBody(Uuid::Create());
+        b.capability.syncable          = false;
+        b.wave->capability.syncable    = false;
+        b.wave->gerstner->waves[0].amplitude = nanVal;
+        s.bodies.push_back(std::move(b));
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+
+    // Non-syncable node carrying NaN waveParticles payload must be rejected.
+    {
+        auto s = makeBaseSession();
+        s.capability.syncable = false;
+        auto b = makeValidBody(Uuid::Create());
+        b.capability.syncable = false;
+        WaterWaveSimulatorSyncState wp;
+        wp.kind       = WaterWaveSimulatorKind::WAVE_PARTICLE;
+        wp.capability = {false, false};
+        WaveParticleSyncState state;
+        WaveParticleSyncRecord rec;
+        rec.particleId = 1u;
+        rec.amplitude  = nanVal;
+        state.particles.push_back(rec);
+        state.nextParticleId = 2u;
+        wp.waveParticles     = std::move(state);
+        b.wave               = std::move(wp);
+        s.bodies.push_back(std::move(b));
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+
+    // Non-syncable non-COMPOSITE node with non-empty children must be rejected.
+    {
+        auto s = makeBaseSession();
+        s.capability.syncable = false;
+        auto b = makeValidBody(Uuid::Create());
+        b.capability.syncable       = false;
+        b.wave->capability.syncable = false;
+        b.wave->children.push_back(makeGerstnerLeaf());
+        s.bodies.push_back(std::move(b));
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+
+    // Composite fan-out > 8 must be rejected.
+    {
+        auto s = makeBaseSession();
+        auto b = makeValidBody(Uuid::Create());
+        WaterWaveSimulatorSyncState root;
+        root.kind       = WaterWaveSimulatorKind::COMPOSITE;
+        root.capability = {true, false};
+        for (uint32_t i = 0; i < 9u; ++i)
+            root.children.push_back(makeGerstnerLeaf());
+        b.wave = std::move(root);
+        s.bodies.push_back(std::move(b));
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+
+    // Composite total node count == 64 (depth 2, fan-out <= 8) passes; 65 fails.
+    {
+        auto buildTree = [&](uint32_t lastGroupLeaves) {
+            WaterWaveSimulatorSyncState root;
+            root.kind       = WaterWaveSimulatorKind::COMPOSITE;
+            root.capability = {true, false};
+            for (uint32_t g = 0; g < 8u; ++g) {
+                WaterWaveSimulatorSyncState group;
+                group.kind       = WaterWaveSimulatorKind::COMPOSITE;
+                group.capability = {true, false};
+                const uint32_t leaves = g < 7u ? 7u : lastGroupLeaves;
+                for (uint32_t i = 0; i < leaves; ++i)
+                    group.children.push_back(makeGerstnerLeaf());
+                root.children.push_back(std::move(group));
+            }
+            return root;
+        };
+
+        auto okSession = makeBaseSession();
+        auto okBody    = makeValidBody(Uuid::Create());
+        okBody.wave    = buildTree(6u); // 1 + 8 + 49 + 6 = 64
+        okSession.bodies.push_back(std::move(okBody));
+        EXPECT_FALSE(ValidateWaterSessionSyncState(okSession).has_value());
+
+        auto overSession = makeBaseSession();
+        auto overBody    = makeValidBody(Uuid::Create());
+        overBody.wave    = buildTree(7u); // 1 + 8 + 49 + 7 = 65
+        overSession.bodies.push_back(std::move(overBody));
+        EXPECT_TRUE(ValidateWaterSessionSyncState(overSession).has_value());
+    }
+
+    // externalWind component magnitude > MAX_SPEED must be rejected.
+    const float tooFast = WaterStateLimits::MAX_SPEED + 1.f;
+    for (const Vector3 &badWind : {Vector3{tooFast, 0.f, 0.f}, Vector3{0.f, -tooFast, 0.f}, Vector3{0.f, 0.f, tooFast}}) {
+        auto s         = makeBaseSession();
+        s.externalWind = badWind;
+        EXPECT_TRUE(ValidateWaterSessionSyncState(s).has_value());
+    }
+    {
+        auto s         = makeBaseSession();
+        s.externalWind = Vector3{WaterStateLimits::MAX_SPEED, -WaterStateLimits::MAX_SPEED, 0.f};
+        EXPECT_FALSE(ValidateWaterSessionSyncState(s).has_value());
+    }
+}
+
+TEST(Water, ApplySyncStateRollsBackTransactionallyWhenLaterBodyFails)
+{
+    class ProbeSurface final : public IWaterBodySurface {
+    public:
+        ProbeSurface(Uuid inId, float inElev) : id(inId), elevation(inElev) {}
+        Uuid          GetId() const override { return id; }
+        WaterBodyType GetType() const override { return WaterBodyType::LAKE; }
+        int32_t       GetPriority() const override { return 1; }
+        bool          IsEnabled() const override { return true; }
+        bool          ContainsXZ(const Vector3 &pos) const override
+        {
+            return std::abs(pos.x) <= 10.f && std::abs(pos.z) <= 10.f;
+        }
+        WaterStatus SampleSurface(const Vector3 &, const WaterGlobalState &, WaterSurfaceSample &out) const override
+        {
+            out.surfaceHeight   = elevation;
+            out.waterDepth      = 5.f;
+            out.normal          = {0.f, 1.f, 0.f};
+            out.bodyType        = WaterBodyType::LAKE;
+            out.insideWaterBody = true;
+            return {};
+        }
+        WaterRenderBodyDraw BuildRenderDraw(const WaterGlobalState &) const override { return {}; }
+
+        Uuid  id;
+        float elevation = 0.f;
+    };
+
+    class ProbeBody final : public IWaterBody {
+    public:
+        ProbeBody(Uuid inId, float inElev, bool inFailApply, std::shared_ptr<std::atomic<uint32_t>> inApplyCalls)
+            : id(inId), elevation(inElev), failApply(inFailApply), applyCalls(std::move(inApplyCalls))
+        {
+        }
+        Uuid          GetId() const override { return id; }
+        WaterBodyType GetType() const override { return WaterBodyType::LAKE; }
+        int32_t       GetPriority() const override { return 1; }
+        bool          IsEnabled() const override { return true; }
+        WaterStatus   ExportSyncState(WaterBodySyncState &out) const override
+        {
+            out.bodyId     = id;
+            out.bodyType   = WaterBodyType::LAKE;
+            out.capability = {true, false};
+            WaterWaveSimulatorSyncState wave;
+            wave.kind       = WaterWaveSimulatorKind::GERSTNER;
+            wave.capability = {true, false};
+            wave.gerstner   = GerstnerWaveConfig{};
+            out.wave        = std::move(wave);
+            return {};
+        }
+        WaterStatus CanApplySyncState(const WaterBodySyncState &) const override { return {}; }
+        WaterStatus ApplySyncState(const WaterBodySyncState &, double) override
+        {
+            applyCalls->fetch_add(1u);
+            if (failApply)
+                return WaterError{WaterErrorCode::INCOMPATIBLE, "Injected ApplySyncState failure"};
+            elevation = 9.f;
+            return {};
+        }
+        WaterStatus Validate() const override { return {}; }
+        void        Step(double, double) override {}
+        WaterStatus ApplyDisturbance(const WaveDisturbance &) override { return {}; }
+        std::shared_ptr<const IWaterBodySurface> CaptureSurface() const override
+        {
+            return std::make_shared<ProbeSurface>(id, elevation);
+        }
+        const IWaterWaveSimulator  *GetWaveSimulator() const override { return &sim; }
+        const IWaterGeometry       *GetGeometry() const override { return nullptr; }
+        const WaterShadingSettings &GetShading() const override { return shading; }
+        std::unique_ptr<IWaterBody> Clone() const override
+        {
+            return std::make_unique<ProbeBody>(id, elevation, failApply, applyCalls);
+        }
+
+        Uuid                                   id;
+        float                                  elevation = 1.f;
+        bool                                   failApply = false;
+        std::shared_ptr<std::atomic<uint32_t>> applyCalls;
+        GerstnerWaveSimulator                  sim;
+        WaterShadingSettings                   shading;
+    };
+
+    WaterConfig cfg;
+    cfg.stepSeconds        = 0.1;
+    cfg.enableDefaultOcean = false;
+    cfg.initial.wind       = {1.f, 0.f, 0.f};
+
+    WaterSession session;
+    ASSERT_FALSE(session.Init(cfg, Uuid::Create(), 1));
+
+    const Uuid id0 = Uuid::Create();
+    const Uuid id1 = Uuid::Create();
+    const auto calls0 = std::make_shared<std::atomic<uint32_t>>(0u);
+    const auto calls1 = std::make_shared<std::atomic<uint32_t>>(0u);
+
+    std::array<SyncedWaterBodyInput, 2> bodies = {{
+        {id0, 1u, std::make_unique<ProbeBody>(id0, 1.f, false, calls0)},
+        {id1, 1u, std::make_unique<ProbeBody>(id1, 2.f, true, calls1)},
+    }};
+    session.SyncBodies(bodies);
+    session.SetExternalWind(Vector3{1.f, 0.f, 0.f});
+    ASSERT_FALSE(session.Advance(0.2).has_value());
+
+    const auto beforeSnap = session.AcquireSnapshot();
+    ASSERT_NE(beforeSnap, nullptr);
+
+    WaterWaveSimulatorSyncState gerstnerSync;
+    gerstnerSync.kind       = WaterWaveSimulatorKind::GERSTNER;
+    gerstnerSync.capability = {true, false};
+    gerstnerSync.gerstner   = GerstnerWaveConfig{};
+
+    WaterSessionSyncState incoming;
+    incoming.clock.wavePhaseSeconds  = 42.0;
+    incoming.clock.simulationSeconds = 50.0;
+    incoming.clock.timeScale         = 1.0;
+    incoming.clock.clockRevision     = 77u;
+    incoming.source.wind             = {4.f, 0.f, 0.f};
+    incoming.target.wind             = {4.f, 0.f, 0.f};
+    incoming.externalWind            = Vector3{9.f, 0.f, -3.f};
+    incoming.capability              = {true, false};
+    incoming.bodies.push_back({id0, WaterBodyType::LAKE, {true, false}, gerstnerSync, std::nullopt, std::nullopt});
+    incoming.bodies.push_back({id1, WaterBodyType::LAKE, {true, false}, gerstnerSync, std::nullopt, std::nullopt});
+    ASSERT_FALSE(ValidateWaterSessionSyncState(incoming).has_value());
+
+    EXPECT_TRUE(session.ApplySyncState(incoming).has_value());
+    EXPECT_EQ(calls0->load(), 1u);
+    EXPECT_EQ(calls1->load(), 1u);
+
+    const auto afterSnap = session.AcquireSnapshot();
+    ASSERT_NE(afterSnap, nullptr);
+    EXPECT_DOUBLE_EQ(afterSnap->wavePhaseSeconds, beforeSnap->wavePhaseSeconds);
+    EXPECT_DOUBLE_EQ(afterSnap->simulationSeconds, beforeSnap->simulationSeconds);
+    EXPECT_EQ(afterSnap->stamp.clockRevision, beforeSnap->stamp.clockRevision);
+    EXPECT_FLOAT_EQ(afterSnap->state.wind.x, beforeSnap->state.wind.x);
+
+    // Next Advance must also see body 0 rolled back to its original elevation of 1.f.
+    ASSERT_FALSE(session.Advance(0.1).has_value());
+    WaterSurfaceSample sample;
+    ASSERT_FALSE(session.AcquireSnapshot()->SampleSurface({0.f, 0.f, 0.f}, sample));
+    EXPECT_FLOAT_EQ(sample.surfaceHeight, 1.f);
+}
+
+TEST(Water, ApplySyncStateClearsStaleQueuedCommands)
+{
+    const Uuid  worldId = Uuid::Create();
+    WaterConfig cfg;
+    cfg.stepSeconds = 0.1;
+    cfg.maxSteps    = 16;
+    cfg.timeScale   = 1.0;
+    cfg.paused      = false;
+
+    WaterSession server;
+    WaterSession client;
+    ASSERT_FALSE(server.Init(cfg, worldId, 1));
+    ASSERT_FALSE(client.Init(cfg, worldId, 2));
+    ASSERT_FALSE(server.Advance(0.3).has_value());
+
+    WaterSessionSyncState serverSync;
+    ASSERT_FALSE(server.ExportSyncState(serverSync).has_value());
+    ASSERT_FALSE(serverSync.clock.paused);
+    ASSERT_DOUBLE_EQ(serverSync.clock.timeScale, 1.0);
+
+    WaterCommand stalePause;
+    stalePause.type = WaterCommandType::PAUSE;
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(client.Enqueue(stalePause)));
+
+    WaterCommand staleScale;
+    staleScale.type  = WaterCommandType::SET_TIME_SCALE;
+    staleScale.value = 5.0;
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(client.Enqueue(staleScale)));
+    EXPECT_EQ(client.GetDiagnostics().pendingCommands, 2u);
+
+    ASSERT_FALSE(client.ApplySyncState(serverSync).has_value());
+    EXPECT_EQ(client.GetDiagnostics().pendingCommands, 0u);
+
+    const double baseSimSeconds = client.AcquireSnapshot()->simulationSeconds;
+    ASSERT_FALSE(client.Advance(0.2).has_value());
+    EXPECT_FALSE(client.AcquireSnapshot()->paused);
+    EXPECT_NEAR(client.AcquireSnapshot()->simulationSeconds, baseSimSeconds + 0.2, 1e-6);
+}
+
+TEST(Water, EvaluateSurfaceDriftersGuardsInvertedNormalZeroLengthBlend)
+{
+    class InvertedCeilingSurface final : public IWaterBodySurface {
+    public:
+        Uuid          GetId() const override { return id; }
+        WaterBodyType GetType() const override { return WaterBodyType::OCEAN; }
+        int32_t       GetPriority() const override { return 0; }
+        bool          IsEnabled() const override { return true; }
+        bool          ContainsXZ(const Vector3 &pos) const override
+        {
+            return std::abs(pos.x) <= 100.f && std::abs(pos.z) <= 100.f;
+        }
+        WaterStatus SampleSurface(const Vector3 &pos, const WaterGlobalState &, WaterSurfaceSample &out) const override
+        {
+            out.surfaceHeight   = 2.5f;
+            out.waterDepth      = 0.4f;
+            out.normal          = pos.x > 5.f ? Vector3{0.f, -1.f, 1e-9f} : Vector3{0.f, -1.f, 0.f};
+            out.velocity        = {3.f, 0.f, -1.f};
+            out.foamFactor      = 0.6f;
+            out.bodyType        = WaterBodyType::OCEAN;
+            out.insideWaterBody = true;
+            return {};
+        }
+        WaterRenderBodyDraw BuildRenderDraw(const WaterGlobalState &) const override { return {}; }
+        Uuid id = Uuid::Create();
+    };
+
+    WaterSnapshot snapshot;
+    snapshot.bodies = {std::make_shared<InvertedCeilingSurface>()};
+
+    const std::array<SurfaceDrifterInput, 2> inputs = {{
+        {{1.f, 2.4f, -2.f}, 1.f, 0.5f},
+        {{8.f, 2.4f, 4.f}, 0.5f, 0.5f},
+    }};
+    std::array<SurfaceDrifterState, 2> outputs{};
+
+    ASSERT_FALSE(EvaluateSurfaceDrifters(snapshot, inputs, outputs).has_value());
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        EXPECT_TRUE(outputs[i].onWater) << i;
+        EXPECT_TRUE(std::isfinite(outputs[i].surfaceNormal.x)) << i;
+        EXPECT_TRUE(std::isfinite(outputs[i].surfaceNormal.y)) << i;
+        EXPECT_TRUE(std::isfinite(outputs[i].surfaceNormal.z)) << i;
+        EXPECT_NEAR(outputs[i].surfaceNormal.Length(), 1.f, 1e-4f) << i;
+        EXPECT_FLOAT_EQ(outputs[i].surfaceNormal.y, 1.f) << i;
+        EXPECT_FLOAT_EQ(outputs[i].snappedPosition.y, 2.5f) << i;
+    }
+    EXPECT_FLOAT_EQ(outputs[0].advectionVelocity.x, 3.f);
+    EXPECT_FLOAT_EQ(outputs[0].advectionVelocity.z, -1.f);
+    EXPECT_FLOAT_EQ(outputs[1].advectionVelocity.x, 1.5f);
+    EXPECT_FLOAT_EQ(outputs[1].advectionVelocity.z, -0.5f);
+}
+
+TEST(Water, EvaluateBuoyancyDetailedRejectsInvalidRotationPreservesSentinelsAndClampsDrag)
+{
+    GerstnerWaveConfig zeroGerstner;
+    zeroGerstner.waveCount = 0u;
+    OceanBodyParams oceanParams;
+    oceanParams.seaLevel                     = 0.f;
+    oceanParams.fft.enabled                  = false;
+    oceanParams.procedural.shoreline.enabled = false;
+    OceanWaterBody ocean(Uuid::Create(), oceanParams, std::make_unique<GerstnerWaveSimulator>(zeroGerstner),
+                         std::make_unique<InfiniteOceanGeometry>());
+
+    WaterSnapshot snapshot;
+    snapshot.bodies = {ocean.CaptureSurface()};
+
+    const std::array<BuoyancyPontoon, 2> pontoons = {{
+        {{0.f, 0.f, 1.f}, 0.5f, 1.f},
+        {{0.f, 0.f, -1.f}, 0.5f, 1.f},
+    }};
+    const BuoyancyPontoonForce sentinelPf{{99.f, 88.f, 77.f}, {11.f, 22.f, 33.f}, 0.42f, true};
+
+    auto expectSentinelUnchanged = [&](const std::array<BuoyancyPontoonForce, 2> &pf) {
+        for (const auto &entry : pf) {
+            EXPECT_FLOAT_EQ(entry.worldPosition.x, sentinelPf.worldPosition.x);
+            EXPECT_FLOAT_EQ(entry.worldPosition.y, sentinelPf.worldPosition.y);
+            EXPECT_FLOAT_EQ(entry.worldPosition.z, sentinelPf.worldPosition.z);
+            EXPECT_FLOAT_EQ(entry.force.x, sentinelPf.force.x);
+            EXPECT_FLOAT_EQ(entry.force.y, sentinelPf.force.y);
+            EXPECT_FLOAT_EQ(entry.force.z, sentinelPf.force.z);
+            EXPECT_FLOAT_EQ(entry.submergedRatio, sentinelPf.submergedRatio);
+            EXPECT_EQ(entry.submerged, sentinelPf.submerged);
+        }
+    };
+
+    // Invalid body.rotation: zero and NaN quaternions must return INVALID_ARGUMENT without touching outPontoonForces.
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    for (const Quaternion &badRot : {Quaternion(0.f, 0.f, 0.f, 0.f), Quaternion(1.f, nanVal, 0.f, 0.f)}) {
+        WaterRigidBodyState body;
+        body.position = {0.f, -1.f, 0.f};
+        body.rotation = badRot;
+        BuoyancyForceResult out{};
+        std::array<BuoyancyPontoonForce, 2> pf = {{sentinelPf, sentinelPf}};
+        const auto err = EvaluateBuoyancyDetailed(snapshot, body, BuoyancySettings{}, pontoons, out, pf);
+        EXPECT_TRUE(err.has_value());
+        if (err.has_value())
+            EXPECT_EQ(err->code, WaterErrorCode::INVALID_ARGUMENT);
+        expectSentinelUnchanged(pf);
+    }
+
+    // Pontoon 1 failing inside EvaluateWaterSubmersion must leave pontoon 0's sentinel untouched.
+    {
+        WaterRigidBodyState body;
+        body.position = {2.5e38f, -1.f, 0.f};
+        body.rotation = Quaternion(1.f, 0.f, 0.f, 0.f);
+        const std::array<BuoyancyPontoon, 2> overflowPontoons = {{
+            {{-2.5e38f, 0.f, 0.f}, 0.5f, 1.f},
+            {{2.5e38f, 0.f, 0.f}, 0.5f, 1.f},
+        }};
+        BuoyancyForceResult out{};
+        std::array<BuoyancyPontoonForce, 2> pf = {{sentinelPf, sentinelPf}};
+        const auto err = EvaluateBuoyancyDetailed(snapshot, body, BuoyancySettings{}, overflowPontoons, out, pf);
+        EXPECT_TRUE(err.has_value());
+        if (err.has_value())
+            EXPECT_EQ(err->code, WaterErrorCode::INVALID_ARGUMENT);
+        expectSentinelUnchanged(pf);
+    }
+
+    // Extreme finite drag with maxAcceleration = 0 must clamp to zero without Inf * 0 = NaN.
+    {
+        WaterRigidBodyState body;
+        body.position       = {0.f, -1.f, 0.f};
+        body.rotation       = Quaternion(1.f, 0.f, 0.f, 0.f);
+        body.linearVelocity = {1e36f, 0.f, 0.f};
+        body.mass           = 1e8f;
+        BuoyancySettings settings;
+        settings.linearDrag      = 1000.f;
+        settings.maxAcceleration = 0.f;
+
+        BuoyancyForceResult out{};
+        std::array<BuoyancyPontoonForce, 2> pf{};
+        ASSERT_FALSE(EvaluateBuoyancyDetailed(snapshot, body, settings, pontoons, out, pf).has_value());
+        EXPECT_FLOAT_EQ(out.netForce.x, 0.f);
+        EXPECT_FLOAT_EQ(out.netForce.y, 0.f);
+        EXPECT_FLOAT_EQ(out.netForce.z, 0.f);
+        EXPECT_FLOAT_EQ(out.netTorque.x, 0.f);
+        EXPECT_FLOAT_EQ(out.netTorque.y, 0.f);
+        EXPECT_FLOAT_EQ(out.netTorque.z, 0.f);
+        for (const auto &entry : pf) {
+            EXPECT_TRUE(std::isfinite(entry.force.x) && std::isfinite(entry.force.y) && std::isfinite(entry.force.z));
+            EXPECT_FLOAT_EQ(entry.force.x, 0.f);
+            EXPECT_FLOAT_EQ(entry.force.y, 0.f);
+            EXPECT_FLOAT_EQ(entry.force.z, 0.f);
+        }
+    }
+}
+
+TEST(Water, WaveParticleSimulatorEvictsExpiredBeforeLiveAndDeterministically)
+{
+    WaveDisturbance baseDist;
+    baseDist.amplitude       = 0.8f;
+    baseDist.radius          = 4.f;
+    baseDist.dispersionSpeed = 0.f;
+    baseDist.lifetimeSeconds = 10.f;
+
+    // Expired particle is pruned before evicting a live particle.
+    {
+        WaveParticleSimulator sim(WaveParticleSimulatorConfig{.maxParticles = 2u});
+        auto liveA = baseDist;
+        liveA.originXZ              = {0.f, 0.f};
+        liveA.spawnWavePhaseSeconds = 0.5;
+        liveA.lifetimeSeconds       = 10.f;
+
+        auto expB = baseDist;
+        expB.originXZ              = {50.f, 0.f};
+        expB.spawnWavePhaseSeconds = 0.6;
+        expB.lifetimeSeconds       = 0.1f;
+
+        ASSERT_FALSE(sim.ApplyDisturbance(liveA).has_value());
+        ASSERT_FALSE(sim.ApplyDisturbance(expB).has_value());
+        sim.Step(0.1, 0.8);
+
+        auto newC = baseDist;
+        newC.originXZ              = {100.f, 0.f};
+        newC.spawnWavePhaseSeconds = 0.8;
+        ASSERT_FALSE(sim.ApplyDisturbance(newC).has_value());
+        EXPECT_EQ(sim.GetActiveParticleCount(), 2u);
+
+        const auto field = sim.CaptureField();
+        WaterWaveSample sA, sB, sC;
+        ASSERT_FALSE(field->SampleWave({0.f, 0.f}, sA));
+        ASSERT_FALSE(field->SampleWave({50.f, 0.f}, sB));
+        ASSERT_FALSE(field->SampleWave({100.f, 0.f}, sC));
+        EXPECT_GT(sA.displacement.y, 0.1f);
+        EXPECT_FLOAT_EQ(sB.displacement.y, 0.f);
+        EXPECT_GT(sC.displacement.y, 0.1f);
+    }
+
+    // Deterministic eviction by oldest (spawnWavePhaseSeconds, particleId) regardless of insertion order.
+    {
+        auto pNew = baseDist;
+        pNew.originXZ              = {0.f, 0.f};
+        pNew.spawnWavePhaseSeconds = 2.0;
+
+        auto pOld = baseDist;
+        pOld.originXZ              = {50.f, 0.f};
+        pOld.spawnWavePhaseSeconds = 1.0;
+
+        auto pThird = baseDist;
+        pThird.originXZ              = {100.f, 0.f};
+        pThird.spawnWavePhaseSeconds = 3.0;
+
+        WaveParticleSimulator simNewFirst(WaveParticleSimulatorConfig{.maxParticles = 2u});
+        ASSERT_FALSE(simNewFirst.ApplyDisturbance(pNew).has_value());
+        ASSERT_FALSE(simNewFirst.ApplyDisturbance(pOld).has_value());
+        ASSERT_FALSE(simNewFirst.ApplyDisturbance(pThird).has_value());
+        simNewFirst.Step(0.1, 3.1);
+
+        WaveParticleSimulator simOldFirst(WaveParticleSimulatorConfig{.maxParticles = 2u});
+        ASSERT_FALSE(simOldFirst.ApplyDisturbance(pOld).has_value());
+        ASSERT_FALSE(simOldFirst.ApplyDisturbance(pNew).has_value());
+        ASSERT_FALSE(simOldFirst.ApplyDisturbance(pThird).has_value());
+        simOldFirst.Step(0.1, 3.1);
+
+        for (const auto *sim : {&simNewFirst, &simOldFirst}) {
+            const auto field = sim->CaptureField();
+            WaterWaveSample sNew, sOld, sThird;
+            ASSERT_FALSE(field->SampleWave({0.f, 0.f}, sNew));
+            ASSERT_FALSE(field->SampleWave({50.f, 0.f}, sOld));
+            ASSERT_FALSE(field->SampleWave({100.f, 0.f}, sThird));
+            EXPECT_GT(sNew.displacement.y, 0.1f);
+            EXPECT_FLOAT_EQ(sOld.displacement.y, 0.f);
+            EXPECT_GT(sThird.displacement.y, 0.1f);
+        }
+
+        // Tie-break on equal spawnWavePhaseSeconds evicts lower particleId.
+        WaveParticleSimulator tieSim(WaveParticleSimulatorConfig{.maxParticles = 2u});
+        auto pTie1 = baseDist;
+        pTie1.originXZ              = {0.f, 0.f};
+        pTie1.spawnWavePhaseSeconds = 1.0;
+        auto pTie2 = baseDist;
+        pTie2.originXZ              = {50.f, 0.f};
+        pTie2.spawnWavePhaseSeconds = 1.0;
+        ASSERT_FALSE(tieSim.ApplyDisturbance(pTie1).has_value());
+        ASSERT_FALSE(tieSim.ApplyDisturbance(pTie2).has_value());
+        ASSERT_FALSE(tieSim.ApplyDisturbance(pThird).has_value());
+        tieSim.Step(0.1, 3.1);
+        const auto tieField = tieSim.CaptureField();
+        WaterWaveSample sTie1, sTie2, sTie3;
+        ASSERT_FALSE(tieField->SampleWave({0.f, 0.f}, sTie1));
+        ASSERT_FALSE(tieField->SampleWave({50.f, 0.f}, sTie2));
+        ASSERT_FALSE(tieField->SampleWave({100.f, 0.f}, sTie3));
+        EXPECT_FLOAT_EQ(sTie1.displacement.y, 0.f);
+        EXPECT_GT(sTie2.displacement.y, 0.1f);
+        EXPECT_GT(sTie3.displacement.y, 0.1f);
+    }
+}
+
+TEST(Water, WaveParticleSimulatorRejectsZeroCapacity)
+{
+    WaveDisturbance baseDist;
+    baseDist.amplitude       = 0.8f;
+    baseDist.radius          = 4.f;
+    baseDist.dispersionSpeed = 0.f;
+    baseDist.lifetimeSeconds = 10.f;
+
+    WaveParticleSimulator zeroSim(WaveParticleSimulatorConfig{.maxParticles = 0u});
+    const auto            err = zeroSim.ApplyDisturbance(baseDist);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->code, WaterErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(zeroSim.GetActiveParticleCount(), 0u);
+}
+
+TEST(Water, CompositeWaveSimulatorPreservesSlopeWithFlatLayerAndCapsExport)
+{
+    GerstnerWaveConfig activeCfg;
+    activeCfg.waveCount = 1u;
+    activeCfg.waves[0]  = {20.f, 0.5f, 0.4f, 1.f, 0.f, 1.f};
+
+    GerstnerWaveConfig flatCfg;
+    flatCfg.waveCount = 0u;
+
+    CompositeWaveSimulator composite;
+    composite.AddSimulator(std::make_unique<GerstnerWaveSimulator>(activeCfg));
+    composite.AddSimulator(std::make_unique<GerstnerWaveSimulator>(flatCfg));
+    auto wpSim = std::make_unique<WaveParticleSimulator>();
+    for (uint32_t i = 0; i < 4u; ++i) {
+        WaveDisturbance d;
+        d.originXZ        = {1000.f + static_cast<float>(i) * 20.f, 0.f};
+        d.amplitude       = 0.3f;
+        d.radius          = 3.f;
+        d.lifetimeSeconds = 5.f;
+        ASSERT_FALSE(wpSim->ApplyDisturbance(d).has_value());
+    }
+    composite.AddSimulator(std::move(wpSim));
+    composite.Step(0.1, 1.25);
+
+    GerstnerWaveSimulator solo(activeCfg);
+    solo.Step(0.1, 1.25);
+
+    WaterWaveSample compSample, soloSample;
+    ASSERT_FALSE(composite.CaptureField()->SampleWave({3.f, 2.f}, compSample));
+    ASSERT_FALSE(solo.CaptureField()->SampleWave({3.f, 2.f}, soloSample));
+    EXPECT_NEAR(compSample.displacement.y, soloSample.displacement.y, 1e-4f);
+    EXPECT_NEAR(compSample.normal.x, soloSample.normal.x, 1e-4f);
+    EXPECT_NEAR(compSample.normal.y, soloSample.normal.y, 1e-4f);
+    EXPECT_NEAR(compSample.normal.z, soloSample.normal.z, 1e-4f);
+
+    std::array<Vector4, 4> origins{};
+    std::array<Vector4, 2> amps{};
+    uint32_t               outCount = 99u;
+    composite.CaptureField()->ExportGpuImpulses(origins, amps, outCount);
+    EXPECT_EQ(outCount, 2u);
+}
+
+TEST(Water, InfiniteOceanGeometryOctreeNearCameraLeavesRetainVerticalBounds)
+{
+    InfiniteOceanMeshSettings settings;
+    settings.worldExtent       = 2048.f;
+    settings.lodLevels         = 12u;
+    settings.patchSubdivisions = 32u;
+    settings.lodSplitRatio     = 2.0f;
+    settings.followCameraXZ    = true;
+
+    OceanScreenSpaceLod ssLod;
+    ssLod.projScaleY       = 600.f;
+    ssLod.targetEdgePixels = 6.0f;
+    ssLod.effectiveSubdiv  = 32u;
+    ssLod.minNodeSize      = 0.25f;
+    ssLod.maxSplitRatio    = 3.5f;
+    ssLod.maxActiveLeaves  = 256u;
+
+    const Vector3 cameraPos{0.f, 3.f, 0.f};
+    const Vector3 lookTarget{0.f, 6.f, 40.f};
+    Vector3       f = lookTarget - cameraPos;
+    f.Normalize();
+    Vector3 r = f.Cross(Vector3{0.f, 1.f, 0.f});
+    r.Normalize();
+    const Vector3 u = r.Cross(f);
+    Matrix4       v = Matrix4::Identity();
+    v.v[0] = r.x; v.v[1] = u.x; v.v[2]  = -f.x;
+    v.v[4] = r.y; v.v[5] = u.y; v.v[6]  = -f.y;
+    v.v[8] = r.z; v.v[9] = u.z; v.v[10] = -f.z;
+    v.v[12] = -r.Dot(cameraPos); v.v[13] = -u.Dot(cameraPos); v.v[14] = f.Dot(cameraPos);
+    const Matrix4 viewProj = MakePerspectiveReverseZFinite(0.9f, 16.f / 9.f, 0.2f, 2000.f) * v;
+
+    const Vector3 boundsMin{-1024.f, 0.f, -1024.f};
+    const Vector3 boundsMax{1024.f, 0.f, 1024.f};
+    const auto    nodes = InfiniteOceanGeometry(settings).BuildOctreeNodes(cameraPos, boundsMin, boundsMax, &viewProj, 32.f, &ssLod);
+    ASSERT_FALSE(nodes.empty());
+
+    bool foundSmallLeaf = false;
+    for (const auto &n : nodes) {
+        if (n.size <= 1.f)
+            foundSmallLeaf = true;
+        EXPECT_GE(n.boundsMaxY - 0.f, 20.f) << "nodeSize=" << n.size;
+    }
+    EXPECT_TRUE(foundSmallLeaf);
+}
+
+TEST(Water, ResolveOceanFftNanWindAndWaterfallDropCurve)
+{
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const auto  resolved = ResolveOceanFftRuntimeParams(OceanFftSettings{}, GerstnerWaveConfig{}, Vector3{nanVal, 0.f, 0.f});
+    EXPECT_FALSE(resolved.active);
+    EXPECT_TRUE(std::isfinite(resolved.fetchMeters));
+    EXPECT_TRUE(std::isfinite(resolved.effectiveWind));
+    EXPECT_TRUE(std::isfinite(resolved.speedScale));
+    EXPECT_TRUE(std::isfinite(resolved.foamScale));
+    for (size_t i = 0; i < 3u; ++i) {
+        EXPECT_TRUE(std::isfinite(resolved.cascadeLengths[i]));
+        EXPECT_TRUE(std::isfinite(resolved.kMin[i]));
+        EXPECT_TRUE(std::isfinite(resolved.kMax[i]));
+        EXPECT_TRUE(std::isfinite(resolved.ampScales[i]));
+        EXPECT_TRUE(std::isfinite(resolved.lambdas[i]));
+        EXPECT_TRUE(std::isfinite(resolved.foamBiases[i]));
+        EXPECT_TRUE(std::isfinite(resolved.dirAligns[i]));
+        EXPECT_TRUE(std::isfinite(resolved.windCX[i]));
+        EXPECT_TRUE(std::isfinite(resolved.windCZ[i]));
+    }
+
+    WaterfallBodyParams wfParams;
+    wfParams.topElevation = 20.f;
+    wfParams.dropHeight   = 12.f;
+    wfParams.boundsMin    = {-4.f, 0.f, -5.f};
+    wfParams.boundsMax    = {4.f, 20.f, 5.f};
+    wfParams.modelMatrix  = Matrix4::Identity();
+    WaterfallWaterBody waterfall(Uuid::Create(), wfParams, std::make_unique<WaveParticleSimulator>(),
+                                 std::make_unique<SimpleMeshGeometry>());
+    waterfall.Step(0.1, 1.0);
+    const auto surface = waterfall.CaptureSurface();
+
+    for (const auto &[zPos, t] : {std::pair<float, float>{-2.5f, 0.25f},
+                                  std::pair<float, float>{0.f, 0.5f},
+                                  std::pair<float, float>{2.5f, 0.75f}}) {
+        WaterSurfaceSample sample;
+        ASSERT_FALSE(surface->SampleSurface({0.f, 10.f, zPos}, WaterGlobalState{}, sample));
+        const float expectedHeight = wfParams.topElevation - wfParams.dropHeight * t;
+        EXPECT_NEAR(sample.surfaceHeight, expectedHeight, 1e-3f) << "t=" << t;
+    }
 }
 
 int main(int argc, char **argv)

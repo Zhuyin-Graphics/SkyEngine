@@ -12,6 +12,6 @@ sky_add_dependency(TARGET Water.Editor DEPENDENCIES SandboxEditor)
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Water.EditorTest
-        SOURCES test/main.cpp test/WaterEditorTest.cpp
+        SOURCES test/main.cpp test/WaterEditorTest.cpp test/WaterAnomalyEditorTest.cpp
         LIBS Water.Editor.Static Water.RenderAdaptor.Static Water.Adaptor.Static Water.Assets.Static Content.Assets.Static 3rdParty::googletest)
 endif ()

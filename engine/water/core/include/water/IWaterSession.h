@@ -30,6 +30,10 @@ namespace sky::water {
         {
             (void)provider;
         }
+        virtual void                                 ClearBedHeightProviderIfMatch(const std::shared_ptr<const IWaterBedHeightProvider> &expected)
+        {
+            (void)expected;
+        }
     };
 
     class IWaterWorldProvider {
@@ -45,6 +49,12 @@ namespace sky::water {
         {
             (void)world;
             (void)provider;
+            return WaterError{WaterErrorCode::NOT_READY, "Bed height provider binding is unsupported"};
+        }
+        virtual WaterStatus ClearBedHeightProviderIfMatch(const Uuid &world, const std::shared_ptr<const IWaterBedHeightProvider> &expected)
+        {
+            (void)world;
+            (void)expected;
             return WaterError{WaterErrorCode::NOT_READY, "Bed height provider binding is unsupported"};
         }
     };

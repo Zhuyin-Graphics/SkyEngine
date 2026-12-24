@@ -75,8 +75,12 @@ namespace sky::water {
             dst.onWater = sample.insideWaterBody && in.position.y <= sample.surfaceHeight + 2.f;
             if (dst.onWater) {
                 dst.snappedPosition   = {in.position.x, sample.surfaceHeight, in.position.z};
-                Vector3 blended       = Vector3{0.f, 1.f, 0.f} * (1.f - in.normalBlend) + sample.normal * in.normalBlend;
-                blended.Normalize();
+                Vector3     blended   = Vector3{0.f, 1.f, 0.f} * (1.f - in.normalBlend) + sample.normal * in.normalBlend;
+                const float lenSq     = blended.Dot(blended);
+                if (!std::isfinite(lenSq) || lenSq <= 1e-8f)
+                    blended = {0.f, 1.f, 0.f};
+                else
+                    blended.Normalize();
                 dst.surfaceNormal     = blended;
                 dst.advectionVelocity = sample.velocity * in.driftScale;
                 dst.foamWeight        = sample.foamFactor;

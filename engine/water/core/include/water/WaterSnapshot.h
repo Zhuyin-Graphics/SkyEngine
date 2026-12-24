@@ -22,6 +22,7 @@ namespace sky::water {
         std::shared_ptr<const IWaterBedHeightProvider>        bedHeightProvider;
         double                                           simulationSeconds = 0.0;
         double                                           wavePhaseSeconds  = 0.0;
+        double                                           timeScale         = 1.0;
         bool                                             paused            = false;
         bool                                             stopped           = false;
 

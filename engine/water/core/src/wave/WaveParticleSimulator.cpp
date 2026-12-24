@@ -228,9 +228,21 @@ namespace sky::water {
         rec.dispersionSpeed       = impulse.dispersionSpeed;
         rec.lifetimeSeconds       = impulse.lifetimeSeconds;
         rec.spawnWavePhaseSeconds = impulse.spawnWavePhaseSeconds.value_or(currentPhaseSeconds);
-        if (particles.size() >= config.maxParticles) {
-            std::shift_left(particles.begin(), particles.end(), 1);
-            particles.back() = rec;
+        if (config.maxParticles == 0)
+            return WaterError{WaterErrorCode::INVALID_ARGUMENT, "WaveParticle maxParticles must be positive"};
+        PruneExpired();
+        const auto olderRecord = [](const WaveParticleRecord &a, const WaveParticleRecord &b) {
+            if (a.spawnWavePhaseSeconds != b.spawnWavePhaseSeconds)
+                return a.spawnWavePhaseSeconds < b.spawnWavePhaseSeconds;
+            return a.particleId < b.particleId;
+        };
+        while (particles.size() > config.maxParticles) {
+            const auto oldest = std::min_element(particles.begin(), particles.end(), olderRecord);
+            particles.erase(oldest);
+        }
+        if (particles.size() == config.maxParticles) {
+            const auto oldest = std::min_element(particles.begin(), particles.end(), olderRecord);
+            *oldest           = rec;
         } else {
             particles.push_back(rec);
         }

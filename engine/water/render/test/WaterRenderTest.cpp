@@ -565,7 +565,7 @@ TEST(WaterRender, CustomMeshResolvedFlowMapAllDebugViewsAndRetireWorkCleanly)
     stage.extent           = {64, 64};
     stage.temporalResponse = {1, 2};
 
-    const std::array<WaterDebugView, 12> modes = {{
+    const std::array<WaterDebugView, 13> modes = {{
         WaterDebugView::NONE,
         WaterDebugView::WATER_DEPTH,
         WaterDebugView::SURFACE_NORMAL,
@@ -578,6 +578,7 @@ TEST(WaterRender, CustomMeshResolvedFlowMapAllDebugViewsAndRetireWorkCleanly)
         WaterDebugView::WAVE_ENERGY,
         WaterDebugView::WAVE_PARTICLES,
         WaterDebugView::FFT_CASCADES,
+        WaterDebugView::ANOMALY_PATCHES,
     }};
 
     aurora::Image::Descriptor sampledColorDesc;

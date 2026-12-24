@@ -37,6 +37,7 @@ namespace sky::water {
         WaterStatus ExportSyncState(WaterSessionSyncState &out) const override;
         WaterStatus ApplySyncState(const WaterSessionSyncState &value) override;
         void        SetBedHeightProvider(std::shared_ptr<const IWaterBedHeightProvider> provider) override;
+        void        ClearBedHeightProviderIfMatch(const std::shared_ptr<const IWaterBedHeightProvider> &expected) override;
 
         WaterResult<uint64_t>                Enqueue(const WaterCommand &) override;
         std::shared_ptr<const WaterSnapshot> AcquireSnapshot() const override;

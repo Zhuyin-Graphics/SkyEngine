@@ -4,13 +4,14 @@
 #endif
 #include <aurora/TileLocalRead.slangh>
 #include <water/WaterSurfacePass.slangh>
+#include "WaterOceanCommon.slangh"
 
 // Dual-mode pixel-local water G-buffer inputs (SubpassInput on Apple Silicon/Vulkan TBDR, Texture2D elsewhere).
 [AuroraResource(1, 2, "water/WaterSurfacePass.h")] [[vk::binding(2, 1)]] AURORA_TILE_INPUT_ATTR(2) AURORA_TILE_INPUT_TYPE(float4) gWaterClipDepth;
 [AuroraResource(1, 3, "water/WaterSurfacePass.h")] [[vk::binding(3, 1)]] AURORA_TILE_INPUT_ATTR(0) AURORA_TILE_INPUT_TYPE(float4) gWaterSurfaceData;
 [AuroraResource(1, 4, "water/WaterSurfacePass.h")] [[vk::binding(4, 1)]] AURORA_TILE_INPUT_ATTR(1) AURORA_TILE_INPUT_TYPE(float4) gWaterBodyAux;
 
-static const float WATER_PI = 3.14159265359;
+static const float WATER_SURFACE_UNUSED_GUARD = 0.0;
 
 struct VSOut {
     float4 position : SV_Position;
@@ -37,11 +38,12 @@ VSOut VSMain(uint id : SV_VertexID)
     if (gWaterSurface.depthPolicy.z > 0.5) {
         static const float kRefDepth = 0.5;
         float4 worldPt4 = mul(gWaterSurface.inverseViewProjection, float4(clip.x, clip.y, kRefDepth, 1.0));
-        float3 worldPt  = worldPt4.xyz / worldPt4.w;
+        float3 worldPt  = abs(worldPt4.w) > 1e-6 ? (worldPt4.xyz / worldPt4.w) : gWaterSurface.camera.xyz;
         float  projA    = gWaterSurface.depthPolicy.y;
         float  projB    = gWaterSurface.depthPolicy.w;
-        float  refViewZ = projB / (kRefDepth - projA);
-        result.rayDir   = (worldPt - gWaterSurface.camera.xyz) / refViewZ;
+        float  denom    = kRefDepth - projA;
+        float  refViewZ = abs(denom) > 1e-6 ? (projB / denom) : 1.0;
+        result.rayDir   = abs(refViewZ) > 1e-6 ? ((worldPt - gWaterSurface.camera.xyz) / refViewZ) : float3(0.0, 0.0, 1.0);
     }
     return result;
 }
@@ -50,7 +52,7 @@ float3 UnprojectWaterWorld(float2 pixelPos, float depth)
 {
     float2 clip  = (pixelPos * gWaterSurface.display.xy * 2.0 - 1.0) * float2(1.0, gWaterSurface.display.z);
     float4 world = mul(gWaterSurface.inverseViewProjection, float4(clip, depth, 1.0));
-    return world.xyz / world.w;
+    return abs(world.w) > 1e-6 ? (world.xyz / world.w) : gWaterSurface.camera.xyz;
 }
 
 bool IsBackgroundDepth(float d, bool reverseDepth)
@@ -113,10 +115,12 @@ SurfaceOut FSMain(VSOut input)
 
     float  thickness = surfData.x;
     float  foamMask  = surfData.y;
-    float  nx        = surfData.z;
-    float  nz        = surfData.w - 2.0;
-    float  ny        = sqrt(saturate(1.0 - nx * nx - nz * nz));
-    float3 normal    = normalize(float3(nx, ny, nz));
+    float3 normal    = OctDecodeNormal(float2(surfData.z, surfData.w - 2.0));
+
+    // Decode 16-bucket bodyAux.r unconditionally before the single-body fast path.
+    uint packedAux  = (uint)floor(bodyAux.r * 16.0);
+    bool isThinWall = (packedAux & 8u) != 0u;
+    uint bodyIdx    = min(packedAux & 7u, 7u);
 
     // Scalar-uniform fast path on single-body views allows Apple M4 driver promotion to constant registers.
     float4 bScat, bShalAbs, bSssClar, bReflRefr, bFoamRough;
@@ -127,7 +131,6 @@ SurfaceOut FSMain(VSOut input)
         bReflRefr  = gWaterSurface.bodyReflectionRefraction[0];
         bFoamRough = gWaterSurface.bodyFoamAndRoughness[0];
     } else {
-        uint bodyIdx = min((uint)floor(bodyAux.r * 8.0), 7u);
         bScat        = gWaterSurface.bodyScattering[bodyIdx];
         bShalAbs     = gWaterSurface.bodyShallowAndAbsorb[bodyIdx];
         bSssClar     = gWaterSurface.bodySubsurfaceAndClarity[bodyIdx];
@@ -184,7 +187,7 @@ SurfaceOut FSMain(VSOut input)
     float3 toCamera      = gWaterSurface.camera.xyz - waterWorld;
     float  camDist       = length(toCamera);
     float3 viewDir       = camDist > 1e-4 ? toCamera / camDist : float3(0.0, 1.0, 0.0);
-    bool   underwaterView = (gWaterSurface.camera.y < waterWorld.y - 0.08) && (dot(normal, viewDir) < 0.0);
+    bool   underwaterView = !isThinWall && (gWaterSurface.camera.y < waterWorld.y - 0.08) && (dot(normal, viewDir) < 0.0);
     float3 viewNormal    = underwaterView ? -normal : normal;
     float  fftRough      = bodyAux.b * 0.42;
     roughness            = saturate(sqrt(roughness * roughness + fftRough * fftRough));
@@ -196,11 +199,11 @@ SurfaceOut FSMain(VSOut input)
         float f2    = omNdotV * omNdotV;
         fresnelTerm = f2 * f2 * omNdotV;
     } else {
-        fresnelTerm = pow(omNdotV, fresnelPow);
+        fresnelTerm = SafePow(omNdotV, fresnelPow);
     }
     float fresnel = lerp(minRefl, 1.0, fresnelTerm);
 
-    float3 sunDir     = normalize(gWaterSurface.sunDirectionAndIntensity.xyz);
+    float3 sunDir     = SafeNormalize3(gWaterSurface.sunDirectionAndIntensity.xyz, float3(0.0, 1.0, 0.0));
     float3 sunLight   = gWaterSurface.sunColorAndHasSceneColor.rgb * gWaterSurface.sunDirectionAndIntensity.w;
     float3 skyHorizon = gWaterSurface.skyHorizonAndTime.rgb;
     float3 skyZenith  = gWaterSurface.skyZenithAndAmbient.rgb;
@@ -217,14 +220,72 @@ SurfaceOut FSMain(VSOut input)
         float  snell        = smoothstep(0.62, 0.72, saturate(dot(viewNormal, viewDir)));
         float3 tirTint      = lerp(deepCol, shallowCol, 0.18) * (0.45 + 0.55 * ambient);
         float3 skyUp        = lerp(skyHorizon, skyZenith, saturate(viewDir.y * -0.8 + 0.5));
-        float  sunDisc      = pow(saturate(dot(-viewDir, sunDir)), 48.0);
+        float  sunDisc      = SafePow(saturate(dot(-viewDir, sunDir)), 48.0);
         float3 snellSky     = skyUp * exp(-max(thickness, 0.0) * absorbScale * 0.12) + sunLight * sunDisc * 1.4;
         float3 underwater   = lerp(tirTint, snellSky, snell);
         outTarget.color     = float4(underwater, 1.0);
         return outTarget;
     }
 
-    if (hasSceneColor) {
+    float cavityAo = 1.0;
+    if (isThinWall) {
+        // Seamless blend between base ocean optics and thin-wall emerald-olive upper-lip SSS across thickness [0.8, 6.0].
+        float  baseAbsorb      = 1.0;
+        float3 baseScatterTint = deepCol;
+        float3 baseBody        = deepCol;
+        float3 baseTrans       = 0.0;
+        if (hasSeabed || !hasSceneColor) {
+            baseAbsorb      = 1.0 - exp(-thickness * absorbScale);
+            baseScatterTint = lerp(shallowCol, deepCol, saturate(baseAbsorb * 1.12));
+            baseBody        = hasSceneColor ? baseScatterTint : (baseScatterTint + shallowCol * ((1.0 - baseAbsorb) * sssWeight * 0.25));
+        }
+        float  thinMask        = 1.0 - smoothstep(0.8, 6.0, thickness);
+        float  effAbsorb       = max(absorbScale, 0.25);
+        float3 absorbCoeff     = float3(2.4, 0.85, 0.50) * effAbsorb;
+        float3 thinTransmit    = exp(-thickness * absorbCoeff);
+        float  rawCavityAo     = lerp(0.18, 1.0, smoothstep(-0.75, 0.45, normal.y));
+        cavityAo               = lerp(1.0, rawCavityAo, thinMask);
+        float3 thinScatterTint = lerp(deepCol, lerp(deepCol, shallowCol, 0.18), saturate((1.0 - (1.0 - exp(-thickness * effAbsorb))) * 0.35)) * rawCavityAo;
+        scatterTint            = lerp(baseScatterTint, thinScatterTint, thinMask);
+        absorb                 = lerp(baseAbsorb, 1.0 - exp(-thickness * effAbsorb), thinMask);
+        transmit               = thinTransmit * thinMask;
+
+        if (hasSceneColor && hasSeabed) {
+            float3 baseCoeff   = float3(0.68, 0.24, 0.14) * absorbScale;
+            float  seabedBlend = 1.0 - smoothstep(22.0, 36.0, thickness);
+            baseTrans          = exp(-thickness * baseCoeff) * seabedBlend;
+            float2 baseUv      = screenUv;
+            if (refractDist > 0.001) {
+                float2 candUv = clamp(screenUv + normal.xz * (refractDist * 0.045 * saturate(thickness / clarityDist)), 0.002, 0.998);
+                float  candD  = gSceneDepth.SampleLevel(gDepthSampler, candUv, 0);
+                if (!IsBackgroundDepth(candD, reverseDepth) && (reverseDepth ? (candD <= waterDepth) : (candD >= waterDepth)))
+                    baseUv = candUv;
+            }
+            float3 baseBg = gSceneColor.SampleLevel(gSceneColorSampler, baseUv, 0).rgb;
+            baseBody      = baseBg * baseTrans + baseScatterTint * (1.0 - baseTrans);
+            transmit      = lerp(baseTrans, thinTransmit, thinMask);
+        }
+
+        float3 thinBody = thinScatterTint;
+        if (hasSceneColor) {
+            float2 refractUv = screenUv;
+            if (refractDist > 0.001) {
+                float2 candUv = clamp(screenUv + normal.xz * (refractDist * 0.03), 0.002, 0.998);
+                float  candD  = gSceneDepth.SampleLevel(gDepthSampler, candUv, 0);
+                if (IsBackgroundDepth(candD, reverseDepth) || (reverseDepth ? (candD <= waterDepth) : (candD >= waterDepth)))
+                    refractUv = candUv;
+            }
+            float3 refrBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb;
+            thinBody      = refrBg * float3(0.10, 0.36, 0.30) * (0.28 * thinTransmit) + thinScatterTint * (1.0 - thinTransmit * 0.28);
+        }
+        waterBody = lerp(baseBody, thinBody, thinMask);
+
+        float  backLit       = SafePow(saturate(dot(viewDir, -sunDir)), 2.2);
+        float3 oliveSssColor = lerp(sssColor, float3(0.14, 0.46, 0.28), 0.55);
+        float3 thinSss       = sunLight * oliveSssColor * (backLit * sssWeight * thinMask * 0.95);
+        waterBody += thinSss * max(thinTransmit, float3(0.16, 0.30, 0.22) * thinMask);
+        edgeFade = 1.0;
+    } else if (hasSceneColor) {
         if (hasSeabed) {
             float3 absorbCoeff = float3(0.68, 0.24, 0.14) * absorbScale;
             float  seabedBlend = 1.0 - smoothstep(22.0, 36.0, thickness);
@@ -243,7 +304,7 @@ SurfaceOut FSMain(VSOut input)
             }
             float3 refractedBg = gSceneColor.SampleLevel(gSceneColorSampler, refractUv, 0).rgb;
 
-            if (camDist < 95.0 && thickness > 0.03 && thickness < clarityDist * 2.0 && foamMask < 0.85) {
+            if (!isThinWall && camDist < 95.0 && thickness > 0.03 && thickness < clarityDist * 2.0 && foamMask < 0.85) {
                 float3 scenePos = waterWorld - viewDir * thickness;
                 float  cFade    = smoothstep(0.03, 0.32, thickness) * (1.0 - smoothstep(clarityDist * 0.65, clarityDist * 1.85, thickness)) *
                                   exp(-thickness * 0.18) * (1.0 - smoothstep(60.0, 95.0, camDist)) * (1.0 - foamMask);
@@ -252,7 +313,7 @@ SurfaceOut FSMain(VSOut input)
                                  float2(t * 0.036, t * 0.052);
                 float c1      = gDetailTex.SampleLevel(gDetailSampler, cUv1, 0).a;
                 float c2      = gDetailTex.SampleLevel(gDetailSampler, cUv2, 0).a;
-                float caustic = pow(min(c1, c2), 1.35) * 1.65;
+                float caustic = SafePow(min(c1, c2), 1.35) * 1.65;
                 refractedBg += sunLight * shallowCol * (caustic * cFade * 0.38 * max(sunDir.y, 0.15));
             }
             waterBody = refractedBg * transmit + scatterTint * (1.0 - transmit);
@@ -264,15 +325,24 @@ SurfaceOut FSMain(VSOut input)
         waterBody   = scatterTint + shallowCol * ((1.0 - absorb) * sssWeight * 0.25);
     }
 
+    if (thickness > 26.0) {
+        float abyssT = smoothstep(26.0, 44.0, thickness);
+        scatterTint  = lerp(scatterTint, deepCol * 0.28, abyssT);
+        waterBody    = lerp(waterBody, deepCol * 0.28, abyssT);
+    }
+
     float  slopeSteep = saturate((1.0 - saturate(normal.y)) * 2.4);
-    float3 sssDir     = normalize(-sunDir + normal * 0.52);
+    float3 sssDir     = SafeNormalize3(-sunDir + normal * 0.52, -sunDir);
     float  sssRaw     = saturate(dot(viewDir, sssDir));
     float  sssDot     = sssRaw * sssRaw * sssRaw;
-    float3 sss        = sssDot * sssWeight * sssColor * sunLight *
+    float  sssThinW = isThinWall ? (1.0 - smoothstep(0.8, 6.0, thickness)) : 0.0;
+    float3 sssTint  = lerp(sssColor, lerp(sssColor, float3(0.14, 0.46, 0.28), 0.55), sssThinW);
+    float  sssScale = lerp(1.0, 0.35, sssThinW);
+    float3 sss        = sssDot * sssWeight * sssScale * sssTint * sunLight *
                         (0.35 + 0.65 * saturate(1.0 - thickness * 0.05) + slopeSteep * 0.55);
-    waterBody += sss * (1.0 - transmit * 0.35) + scatterTint * (ambient * 0.18);
+    waterBody += sss * (1.0 - transmit * 0.35) + scatterTint * (ambient * 0.18 * cavityAo);
 
-    float3 reflDir = normalize(reflect(-viewDir, normal));
+    float3 reflDir = SafeNormalize3(reflect(-viewDir, normal), float3(0.0, 1.0, 0.0));
     float  skyGrad = sqrt(saturate(reflDir.y));
     float3 reflCol = lerp(skyHorizon * 1.05, skyZenith, skyGrad);
     float  sunRefl = saturate(dot(reflDir, sunDir));
@@ -301,7 +371,7 @@ SurfaceOut FSMain(VSOut input)
             float2 startUv = screenUv;
             float2 endUv   = ndcEnd.xy * float2(0.5, gWaterSurface.display.z * 0.5) + 0.5;
             float  denomE  = ndcEnd.z - projA;
-            if (abs(denomE) > 1e-7) {
+            if (ndcEnd.z >= 0.0 && ndcEnd.z <= 1.0 && abs(denomE) > 1e-7) {
                 float startInvZ = 1.0 / max(abs(waterViewZ), 0.05);
                 float endInvZ   = 1.0 / max(abs(projB / denomE), 0.05);
                 float jitter    = frac(52.9829189 * frac(dot(input.position.xy, float2(0.06711056, 0.00583715))));
@@ -310,21 +380,26 @@ SurfaceOut FSMain(VSOut input)
                     float2 sampleUv = lerp(startUv, endUv, marchT);
                     if (any(sampleUv < 0.004) || any(sampleUv > 0.996))
                         break;
-                    float  rayZ = 1.0 / lerp(startInvZ, endInvZ, marchT);
-                    float4 s    = gSceneColor.SampleLevel(gSceneColorSampler, sampleUv, 0);
-                    if (s.a < 55000.0 && rayZ >= s.a - 0.25 && rayZ <= s.a + max(1.6, rayZ * 0.14)) {
-                        float2 edge2    = min(sampleUv, 1.0 - sampleUv);
-                        float  edgeFade = saturate(min(edge2.x, edge2.y) * 8.0);
-                        float  elevFade = 1.0 - smoothstep(0.09, 0.18, max(reflDir.y, 0.0));
-                        reflCol         = lerp(reflCol, s.rgb, saturate(ssrWeight) * edgeFade * elevFade);
-                        break;
+                    float  rayZ   = 1.0 / lerp(startInvZ, endInvZ, marchT);
+                    float  sDepth = gSceneDepth.SampleLevel(gDepthSampler, sampleUv, 0);
+                    float  denomS = sDepth - projA;
+                    if (!IsBackgroundDepth(sDepth, reverseDepth) && abs(denomS) > 1e-7) {
+                        float sceneZ = abs(projB / denomS);
+                        if (sceneZ < 55000.0 && rayZ >= sceneZ - 0.25 && rayZ <= sceneZ + max(1.6, rayZ * 0.14)) {
+                            float3 sRgb     = gSceneColor.SampleLevel(gDepthSampler, sampleUv, 0).rgb;
+                            float2 edge2    = min(sampleUv, 1.0 - sampleUv);
+                            float  edgeFade = saturate(min(edge2.x, edge2.y) * 8.0);
+                            float  elevFade = 1.0 - smoothstep(0.09, 0.18, max(reflDir.y, 0.0));
+                            reflCol         = lerp(reflCol, sRgb, saturate(ssrWeight) * edgeFade * elevFade);
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    float3 halfVec   = normalize(viewDir + sunDir);
+    float3 halfVec   = SafeNormalize3(viewDir + sunDir, viewDir);
     float  ndoth     = saturate(dot(normal, halfVec));
     float  ndotl     = saturate(dot(normal, sunDir));
     float  tightSpec = DistributionGgx(ndoth, clamp(roughness * 0.60, 0.018, 0.45)) * 0.42;
@@ -332,7 +407,7 @@ SurfaceOut FSMain(VSOut input)
     float  specFoamDamp = 1.0 - smoothstep(0.22, 0.78, foamMask) * 0.90;
     float3 spec         = sunLight * (tightSpec + broadSpec) * ndotl * specFoamDamp;
 
-    float3 color = lerp(waterBody, reflCol, fresnel) + spec;
+    float3 color = lerp(waterBody, reflCol * cavityAo, fresnel) + spec;
 
     float3 foamCoreLit = foamTint * (skyHorizon * 0.40 + sunLight * (0.34 + 0.56 * ndotl)) * 0.90;
     float3 foamLit     = lerp(scatterTint * 0.35 + foamCoreLit * 0.65, foamCoreLit, smoothstep(0.15, 0.62, foamMask));

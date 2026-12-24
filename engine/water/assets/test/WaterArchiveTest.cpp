@@ -174,7 +174,7 @@ TEST(WaterAssets, MetadataRegistersSeparatedTypes)
     checkEnumRange("WaterBodyType", static_cast<uint64_t>(WaterBodyType::END), 4u);
     checkEnumRange("WaterWaveSimulatorKind", static_cast<uint64_t>(WaterWaveSimulatorKind::END), 3u);
     checkEnumRange("WaterGeometryType", static_cast<uint64_t>(WaterGeometryType::END), 3u);
-    checkEnumRange("WaterDebugView", static_cast<uint64_t>(WaterDebugView::END), 12u);
+    checkEnumRange("WaterDebugView", static_cast<uint64_t>(WaterDebugView::END), 13u);
     checkEnumRange("SwimmingPhase", static_cast<uint64_t>(SwimmingPhase::END), 4u);
 
     auto checkAssetTag = [&](std::string_view typeName, std::string_view memberName, std::string_view expectedAsset) {

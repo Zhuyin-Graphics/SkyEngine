@@ -525,7 +525,7 @@ namespace sky::water {
         tree.reserve(maxActiveLeaves * 2u);
 
         auto initNodeVertical = [&](OctNode &n, float nodeSize) {
-            const float halfBand = std::min(pad, std::max(nodeSize * 0.5f, 0.5f));
+            const float halfBand = pad;
             const float loMinY   = std::max(waveMinY, elevation - halfBand);
             const float loMaxY   = std::min(waveMaxY, elevation);
             const float hiMinY   = std::max(waveMinY, elevation);

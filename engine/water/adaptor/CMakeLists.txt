@@ -12,7 +12,7 @@ target_link_libraries(Water.Adaptor.Static
 sky_add_module(TARGET Water.World
     SOURCES module/WaterWorldModule.cpp
     LINK_LIBS Water.Adaptor.Static)
-sky_add_dependency(TARGET Water.World DEPENDENCIES Launcher SandboxEditor)
+sky_add_dependency(TARGET Water.World DEPENDENCIES Launcher SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     file(GLOB TEST_FILES test/*.cpp)

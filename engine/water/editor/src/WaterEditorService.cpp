@@ -17,7 +17,7 @@ namespace sky::water {
             std::optional<WaterDebugView>  view;
         };
 
-        constexpr std::array<DebugActionSpec, 13> kDebugActions = {{
+        constexpr std::array<DebugActionSpec, 14> kDebugActions = {{
             {"water.debug.auto", "Use Component Setting", 0, std::nullopt},
             {"water.debug.none", "Shaded (Force None)", 1, WaterDebugView::NONE},
             {"water.debug.depth", "Water Depth", 2, WaterDebugView::WATER_DEPTH},
@@ -31,7 +31,9 @@ namespace sky::water {
             {"water.debug.energy", "Wave Energy", 10, WaterDebugView::WAVE_ENERGY},
             {"water.debug.particles", "Wave Particles", 11, WaterDebugView::WAVE_PARTICLES},
             {"water.debug.fft", "FFT Cascades", 12, WaterDebugView::FFT_CASCADES},
+            {"water.debug.anomalies", "Anomaly Patches", 13, WaterDebugView::ANOMALY_PATCHES},
         }};
+        static_assert(kDebugActions.size() == static_cast<size_t>(WaterDebugView::END) + 1u);
 
         constexpr const char *CYCLE_ACTION = "water.debug.cycle";
         constexpr const char *SUBMENU_NAME = "Water Debug";

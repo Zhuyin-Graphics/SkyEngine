@@ -16,6 +16,7 @@ sky_add_library(TARGET Water.Interface STATIC
         src/geometry/InfiniteOceanGeometry.cpp
         src/geometry/SimpleMeshGeometry.cpp
         src/geometry/CustomMeshGeometry.cpp
+        src/body/OceanAnomaly.cpp
         src/body/OceanWaterBody.cpp
         src/body/RiverWaterBody.cpp
         src/body/LakeWaterBody.cpp

@@ -27,8 +27,14 @@ namespace sky::water {
         static constexpr uint32_t MAX_GERSTNER_WAVES      = 4;
         static constexpr uint32_t MAX_WAVE_PARTICLES      = 64;
         static constexpr uint32_t MAX_GPU_WAVE_IMPULSES   = 4;
-        static constexpr uint32_t MAX_WATER_BODIES        = 64;
-        static constexpr uint32_t MAX_RENDER_WATER_BODIES = 8;
+        static constexpr uint32_t MAX_WATER_BODIES         = 64;
+        static constexpr uint32_t MAX_RENDER_WATER_BODIES  = 8;
+        static constexpr uint32_t MAX_OCEAN_WHIRLPOOLS     = 4;
+        static constexpr uint32_t MAX_OCEAN_BREAKING_WAVES = 8;
+        static constexpr uint32_t MAX_BODY_COMPOSITE_DEPTH = 4u;
+        static constexpr uint32_t MAX_SYNC_COMPOSITE_DEPTH = 8u;
+        static constexpr uint32_t MAX_COMPOSITE_CHILDREN   = 8u;
+        static constexpr uint32_t MAX_COMPOSITE_NODES      = 64u;
     };
 
     enum class WaterErrorCode : uint32_t {
@@ -99,6 +105,7 @@ namespace sky::water {
         float         foamFactor      = 0.f;
         WaterBodyType bodyType        = WaterBodyType::OCEAN;
         bool          insideWaterBody = false;
+        bool          lipBounded      = false;
     };
 
     WaterStatus ValidateWaterGlobalState(const WaterGlobalState &value);

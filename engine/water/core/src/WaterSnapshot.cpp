@@ -51,7 +51,8 @@ namespace sky::water {
                     out.waterDepth      = 0.f;
                     out.insideWaterBody = false;
                 } else {
-                    out.waterDepth = out.surfaceHeight - bedHeight;
+                    const float seabedDepth = out.surfaceHeight - bedHeight;
+                    out.waterDepth          = out.lipBounded ? std::min(out.waterDepth, seabedDepth) : seabedDepth;
                 }
             }
         }

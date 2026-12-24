@@ -23,7 +23,7 @@ namespace sky::water {
         constexpr uint32_t BODY_MAGIC       = 0x5754424F;
         constexpr uint32_t CHECKPOINT_MAGIC = 0x5754434D;
         constexpr uint32_t SYNC_MAGIC       = 0x57545359;
-        constexpr uint32_t VERSION          = 4;
+        constexpr uint32_t VERSION          = 5;
 
         void SaveVec2(BinaryOutputArchive &ar, const Vector2 &v)
         {
@@ -165,6 +165,139 @@ namespace sky::water {
             return ok && ar.IsValid() && !ValidateOceanFftSettings(f);
         }
 
+        void SaveWhirlpoolFeature(BinaryOutputArchive &ar, const OceanWhirlpoolFeature &w)
+        {
+            SaveBool(ar, w.enabled);
+            ar.SaveValue(static_cast<uint32_t>(w.mode));
+            SaveVec2(ar, w.centerXZ);
+            ar.SaveValue(w.outerRadius);
+            ar.SaveValue(w.coreRadius);
+            ar.SaveValue(w.seamRadiusRatio);
+            ar.SaveValue(w.tangentialSpeed);
+            ar.SaveValue(w.inflowSpeed);
+            ar.SaveValue(w.drawdownDepth);
+            ar.SaveValue(w.spiralArms);
+            ar.SaveValue(w.spiralTwist);
+            ar.SaveValue(w.spiralWaveAmp);
+            ar.SaveValue(w.foamIntensity);
+            ar.SaveValue(w.throatMist);
+            ar.SaveValue(w.seed);
+        }
+
+        bool LoadWhirlpoolFeature(BinaryInputArchive &ar, OceanWhirlpoolFeature &w)
+        {
+            bool     ok      = LoadBool(ar, w.enabled);
+            uint32_t rawMode = 0;
+            ar.LoadValue(rawMode);
+            if (!ok || !ar.IsValid() || rawMode >= static_cast<uint32_t>(WhirlpoolMode::END))
+                return false;
+            w.mode = static_cast<WhirlpoolMode>(rawMode);
+            LoadVec2(ar, w.centerXZ);
+            ar.LoadValue(w.outerRadius);
+            ar.LoadValue(w.coreRadius);
+            ar.LoadValue(w.seamRadiusRatio);
+            ar.LoadValue(w.tangentialSpeed);
+            ar.LoadValue(w.inflowSpeed);
+            ar.LoadValue(w.drawdownDepth);
+            ar.LoadValue(w.spiralArms);
+            ar.LoadValue(w.spiralTwist);
+            ar.LoadValue(w.spiralWaveAmp);
+            ar.LoadValue(w.foamIntensity);
+            ar.LoadValue(w.throatMist);
+            ar.LoadValue(w.seed);
+            return ar.IsValid() && !ValidateOceanWhirlpoolFeature(w);
+        }
+
+        void SaveBreakingWaveFeature(BinaryOutputArchive &ar, const OceanBreakingWaveFeature &b)
+        {
+            SaveBool(ar, b.enabled);
+            ar.SaveValue(static_cast<uint32_t>(b.mode));
+            SaveVec2(ar, b.centerXZ);
+            SaveVec2(ar, b.directionXZ);
+            ar.SaveValue(b.crestLength);
+            ar.SaveValue(b.wavelength);
+            ar.SaveValue(b.waveHeight);
+            ar.SaveValue(b.curlStrength);
+            ar.SaveValue(b.barrelThickness);
+            ar.SaveValue(b.phase);
+            ar.SaveValue(b.cycleDuration);
+            ar.SaveValue(b.phaseOffset);
+            SaveBool(ar, b.autoLoop);
+            ar.SaveValue(b.foamIntensity);
+            ar.SaveValue(b.sprayIntensity);
+            ar.SaveValue(b.trailLength);
+            SaveBool(ar, b.emitImpactRipple);
+        }
+
+        bool LoadBreakingWaveFeature(BinaryInputArchive &ar, OceanBreakingWaveFeature &b)
+        {
+            bool     ok      = LoadBool(ar, b.enabled);
+            uint32_t rawMode = 0;
+            ar.LoadValue(rawMode);
+            if (!ok || !ar.IsValid() || rawMode >= static_cast<uint32_t>(BreakingWaveMode::END))
+                return false;
+            b.mode = static_cast<BreakingWaveMode>(rawMode);
+            LoadVec2(ar, b.centerXZ);
+            LoadVec2(ar, b.directionXZ);
+            ar.LoadValue(b.crestLength);
+            ar.LoadValue(b.wavelength);
+            ar.LoadValue(b.waveHeight);
+            ar.LoadValue(b.curlStrength);
+            ar.LoadValue(b.barrelThickness);
+            ar.LoadValue(b.phase);
+            ar.LoadValue(b.cycleDuration);
+            ar.LoadValue(b.phaseOffset);
+            ok = ok && LoadBool(ar, b.autoLoop);
+            ar.LoadValue(b.foamIntensity);
+            ar.LoadValue(b.sprayIntensity);
+            ar.LoadValue(b.trailLength);
+            ok = ok && LoadBool(ar, b.emitImpactRipple);
+            return ok && ar.IsValid() && !ValidateOceanBreakingWaveFeature(b);
+        }
+
+        void SaveAnomalyLists(BinaryOutputArchive &ar,
+                              std::span<const OceanWhirlpoolFeature> whirlpools,
+                              std::span<const OceanBreakingWaveFeature> breakingWaves)
+        {
+            ar.SaveValue(static_cast<uint32_t>(whirlpools.size()));
+            for (const auto &w : whirlpools)
+                SaveWhirlpoolFeature(ar, w);
+            ar.SaveValue(static_cast<uint32_t>(breakingWaves.size()));
+            for (const auto &b : breakingWaves)
+                SaveBreakingWaveFeature(ar, b);
+        }
+
+        bool LoadAnomalyLists(BinaryInputArchive &ar,
+                              std::vector<OceanWhirlpoolFeature> &whirlpools,
+                              std::vector<OceanBreakingWaveFeature> &breakingWaves)
+        {
+            uint32_t wpCount = 0;
+            ar.LoadValue(wpCount);
+            if (!ar.IsValid() || wpCount > WaterStateLimits::MAX_OCEAN_WHIRLPOOLS)
+                return false;
+            whirlpools.clear();
+            whirlpools.reserve(wpCount);
+            for (uint32_t i = 0; i < wpCount; ++i) {
+                OceanWhirlpoolFeature w;
+                if (!LoadWhirlpoolFeature(ar, w))
+                    return false;
+                whirlpools.push_back(w);
+            }
+            uint32_t bwCount = 0;
+            ar.LoadValue(bwCount);
+            if (!ar.IsValid() || bwCount > WaterStateLimits::MAX_OCEAN_BREAKING_WAVES)
+                return false;
+            breakingWaves.clear();
+            breakingWaves.reserve(bwCount);
+            for (uint32_t i = 0; i < bwCount; ++i) {
+                OceanBreakingWaveFeature b;
+                if (!LoadBreakingWaveFeature(ar, b))
+                    return false;
+                breakingWaves.push_back(b);
+            }
+            return ar.IsValid() && !ValidateOceanAnomalies(whirlpools, breakingWaves);
+        }
+
         void SaveOceanParams(BinaryOutputArchive &ar, const OceanBodyParams &o)
         {
             SaveBool(ar, o.enabled);
@@ -197,6 +330,7 @@ namespace sky::water {
             ar.SaveValue(o.procedural.whirlpool.coreRadius);
             ar.SaveValue(o.procedural.whirlpool.tangentialSpeed);
             ar.SaveValue(o.procedural.whirlpool.drawdownDepth);
+            SaveAnomalyLists(ar, o.whirlpools, o.breakingWaves);
         }
 
         bool LoadOceanParams(BinaryInputArchive &ar, OceanBodyParams &o)
@@ -231,6 +365,7 @@ namespace sky::water {
             ar.LoadValue(o.procedural.whirlpool.coreRadius);
             ar.LoadValue(o.procedural.whirlpool.tangentialSpeed);
             ar.LoadValue(o.procedural.whirlpool.drawdownDepth);
+            ok = ok && LoadAnomalyLists(ar, o.whirlpools, o.breakingWaves);
             return ok && ar.IsValid();
         }
 
@@ -287,42 +422,54 @@ namespace sky::water {
             return !ValidateWaterShading(s).has_value();
         }
 
-        bool SaveWaveSimulator(BinaryOutputArchive &ar, const IWaterWaveSimulator &sim)
+        bool SaveWaveSimulator(BinaryOutputArchive &ar,
+                               const IWaterWaveSimulator &sim,
+                               uint32_t                   depth,
+                               uint32_t                  &remainingNodes)
         {
+            if (depth > WaterStateLimits::MAX_BODY_COMPOSITE_DEPTH || remainingNodes == 0u)
+                return false;
+            --remainingNodes;
             ar.SaveValue(static_cast<uint32_t>(sim.GetKind()));
             switch (sim.GetKind()) {
             case WaterWaveSimulatorKind::GERSTNER: {
                 const auto &g = static_cast<const GerstnerWaveSimulator &>(sim);
                 SaveGerstnerConfig(ar, g.GetConfig());
-                return true;
+                return ar.IsValid();
             }
             case WaterWaveSimulatorKind::WAVE_PARTICLE: {
                 const auto &wp = static_cast<const WaveParticleSimulator &>(sim);
                 ar.SaveValue(wp.GetConfig().maxParticles);
                 ar.SaveValue(wp.GetConfig().globalDamping);
                 ar.SaveValue(wp.GetConfig().foamTransferScale);
-                return true;
+                return ar.IsValid();
             }
             case WaterWaveSimulatorKind::COMPOSITE: {
-                const auto    &comp  = static_cast<const CompositeWaveSimulator &>(sim);
-                const auto    &items = comp.GetSimulators();
+                const auto &comp  = static_cast<const CompositeWaveSimulator &>(sim);
+                const auto &items = comp.GetSimulators();
+                if (items.size() > WaterStateLimits::MAX_COMPOSITE_CHILDREN)
+                    return false;
                 const uint32_t count = static_cast<uint32_t>(items.size());
                 ar.SaveValue(count);
                 for (const auto &child : items) {
-                    if (!child || !SaveWaveSimulator(ar, *child))
+                    if (!child || !SaveWaveSimulator(ar, *child, depth + 1u, remainingNodes))
                         return false;
                 }
-                return true;
+                return ar.IsValid();
             }
             default:
                 return false;
             }
         }
 
-        bool LoadWaveSimulator(BinaryInputArchive &ar, std::unique_ptr<IWaterWaveSimulator> &out, uint32_t depth = 0)
+        bool LoadWaveSimulator(BinaryInputArchive                 &ar,
+                               std::unique_ptr<IWaterWaveSimulator> &out,
+                               uint32_t                            depth,
+                               uint32_t                           &remainingNodes)
         {
-            if (depth > 4u)
+            if (depth > WaterStateLimits::MAX_BODY_COMPOSITE_DEPTH || remainingNodes == 0u)
                 return false;
+            --remainingNodes;
             uint32_t rawKind = 0;
             ar.LoadValue(rawKind);
             if (!ar.IsValid() || rawKind >= static_cast<uint32_t>(WaterWaveSimulatorKind::END))
@@ -349,12 +496,12 @@ namespace sky::water {
             case WaterWaveSimulatorKind::COMPOSITE: {
                 uint32_t count = 0;
                 ar.LoadValue(count);
-                if (!ar.IsValid() || count > 8u)
+                if (!ar.IsValid() || count > WaterStateLimits::MAX_COMPOSITE_CHILDREN)
                     return false;
                 auto comp = std::make_unique<CompositeWaveSimulator>();
                 for (uint32_t i = 0; i < count; ++i) {
                     std::unique_ptr<IWaterWaveSimulator> child;
-                    if (!LoadWaveSimulator(ar, child, depth + 1u))
+                    if (!LoadWaveSimulator(ar, child, depth + 1u, remainingNodes))
                         return false;
                     comp->AddSimulator(std::move(child));
                 }
@@ -565,11 +712,16 @@ namespace sky::water {
             break;
         }
         default:
+            archive.Invalidate();
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Unsupported WaterBodyType"};
         }
 
-        if (!SaveWaveSimulator(archive, *value.GetWaveSimulator()) || !SaveGeometry(archive, *value.GetGeometry()))
+        uint32_t remainingNodes = WaterStateLimits::MAX_COMPOSITE_NODES;
+        if (!SaveWaveSimulator(archive, *value.GetWaveSimulator(), 0u, remainingNodes) ||
+            !SaveGeometry(archive, *value.GetGeometry())) {
+            archive.Invalidate();
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Failed to serialize water simulator or geometry"};
+        }
         SaveShading(archive, value.GetShading());
         return WriteResult(archive);
     }
@@ -649,7 +801,9 @@ namespace sky::water {
         std::unique_ptr<IWaterWaveSimulator> sim;
         std::unique_ptr<IWaterGeometry>      geom;
         WaterShadingSettings                 shading;
-        if (!paramsOk || !LoadWaveSimulator(archive, sim) || !LoadGeometry(archive, geom) || !LoadShading(archive, shading))
+        uint32_t                             remainingNodes = WaterStateLimits::MAX_COMPOSITE_NODES;
+        if (!paramsOk || !LoadWaveSimulator(archive, sim, 0u, remainingNodes) || !LoadGeometry(archive, geom) ||
+            !LoadShading(archive, shading))
             return Invalid(archive);
 
         std::unique_ptr<IWaterBody> created;
@@ -749,9 +903,17 @@ namespace sky::water {
             return LoadBool(ar, cap.syncable) && LoadBool(ar, cap.hasTimeIntegration);
         }
 
-        bool SaveSimulatorSyncState(BinaryOutputArchive &ar, const WaterWaveSimulatorSyncState &s, uint32_t depth = 0)
+        bool SaveSimulatorSyncState(BinaryOutputArchive               &ar,
+                                    const WaterWaveSimulatorSyncState &s,
+                                    uint32_t                           depth,
+                                    uint32_t                          &remainingNodes)
         {
-            if (depth > 8u)
+            if (depth > WaterStateLimits::MAX_SYNC_COMPOSITE_DEPTH || remainingNodes == 0u)
+                return false;
+            --remainingNodes;
+            if (s.kind != WaterWaveSimulatorKind::COMPOSITE && !s.children.empty())
+                return false;
+            if (s.children.size() > WaterStateLimits::MAX_COMPOSITE_CHILDREN)
                 return false;
             ar.SaveValue(static_cast<uint32_t>(s.kind));
             SaveSyncCapability(ar, s.capability);
@@ -779,16 +941,20 @@ namespace sky::water {
             }
             ar.SaveValue(static_cast<uint32_t>(s.children.size()));
             for (const auto &child : s.children) {
-                if (!SaveSimulatorSyncState(ar, child, depth + 1u))
+                if (!SaveSimulatorSyncState(ar, child, depth + 1u, remainingNodes))
                     return false;
             }
-            return true;
+            return ar.IsValid();
         }
 
-        bool LoadSimulatorSyncState(BinaryInputArchive &ar, WaterWaveSimulatorSyncState &s, uint32_t depth = 0)
+        bool LoadSimulatorSyncState(BinaryInputArchive          &ar,
+                                    WaterWaveSimulatorSyncState &s,
+                                    uint32_t                     depth,
+                                    uint32_t                    &remainingNodes)
         {
-            if (depth > 8u)
+            if (depth > WaterStateLimits::MAX_SYNC_COMPOSITE_DEPTH || remainingNodes == 0u)
                 return false;
+            --remainingNodes;
             uint32_t rawKind = 0;
             ar.LoadValue(rawKind);
             if (!ar.IsValid() || rawKind >= static_cast<uint32_t>(WaterWaveSimulatorKind::END))
@@ -802,7 +968,7 @@ namespace sky::water {
                 return false;
             if (hasGerstner) {
                 GerstnerWaveConfig cfg;
-                if (!LoadGerstnerConfig(ar, cfg))
+                if (!LoadGerstnerConfig(ar, cfg) || ValidateGerstnerWaveConfig(cfg))
                     return false;
                 s.gerstner = cfg;
             }
@@ -835,16 +1001,20 @@ namespace sky::water {
                         return false;
                     wp.particles.push_back(rec);
                 }
+                if (ValidateWaveParticleSyncState(wp))
+                    return false;
                 s.waveParticles = std::move(wp);
             }
 
             uint32_t childCount = 0;
             ar.LoadValue(childCount);
-            if (!ar.IsValid() || childCount > 8u)
+            if (!ar.IsValid() || childCount > WaterStateLimits::MAX_COMPOSITE_CHILDREN)
+                return false;
+            if (s.kind != WaterWaveSimulatorKind::COMPOSITE && childCount != 0u)
                 return false;
             s.children.resize(childCount);
             for (uint32_t i = 0; i < childCount; ++i) {
-                if (!LoadSimulatorSyncState(ar, s.children[i], depth + 1u))
+                if (!LoadSimulatorSyncState(ar, s.children[i], depth + 1u, remainingNodes))
                     return false;
             }
             return ar.IsValid();
@@ -877,11 +1047,19 @@ namespace sky::water {
             archive.SaveValue(static_cast<uint32_t>(body.bodyType));
             SaveSyncCapability(archive, body.capability);
             SaveBool(archive, body.wave.has_value());
-            if (body.wave.has_value() && !SaveSimulatorSyncState(archive, *body.wave))
-                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Failed to serialize water simulator sync state"};
+            if (body.wave.has_value()) {
+                uint32_t remainingNodes = WaterStateLimits::MAX_COMPOSITE_NODES;
+                if (!SaveSimulatorSyncState(archive, *body.wave, 0u, remainingNodes)) {
+                    archive.Invalidate();
+                    return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Failed to serialize water simulator sync state"};
+                }
+            }
             SaveBool(archive, body.oceanFft.has_value());
             if (body.oceanFft.has_value())
                 SaveOceanFftSettings(archive, *body.oceanFft);
+            SaveBool(archive, body.oceanAnomalies.has_value());
+            if (body.oceanAnomalies.has_value())
+                SaveAnomalyLists(archive, body.oceanAnomalies->whirlpools, body.oceanAnomalies->breakingWaves);
         }
         return WriteResult(archive);
     }
@@ -929,7 +1107,8 @@ namespace sky::water {
                 return Invalid(archive);
             if (hasWave) {
                 WaterWaveSimulatorSyncState wave;
-                if (!LoadSimulatorSyncState(archive, wave))
+                uint32_t                    remainingNodes = WaterStateLimits::MAX_COMPOSITE_NODES;
+                if (!LoadSimulatorSyncState(archive, wave, 0u, remainingNodes))
                     return Invalid(archive);
                 body.wave = std::move(wave);
             }
@@ -941,6 +1120,15 @@ namespace sky::water {
                 if (!LoadOceanFftSettings(archive, fft))
                     return Invalid(archive);
                 body.oceanFft = fft;
+            }
+            bool hasAnomalies = false;
+            if (!LoadBool(archive, hasAnomalies))
+                return Invalid(archive);
+            if (hasAnomalies) {
+                OceanAnomalySyncState anomalies;
+                if (!LoadAnomalyLists(archive, anomalies.whirlpools, anomalies.breakingWaves))
+                    return Invalid(archive);
+                body.oceanAnomalies = std::move(anomalies);
             }
         }
         if (!archive.IsValid() || ValidateWaterSessionSyncState(value))

@@ -47,6 +47,7 @@ namespace sky::water {
 
         void RegisterCustomMesh(uint64_t key, std::shared_ptr<const WaterMeshPatch> patch);
         bool HasCustomMesh(uint64_t key) const;
+        void PruneCustomMeshes(std::span<const uint64_t> activeKeys);
 
         Name GetName() const override
         {
@@ -118,9 +119,6 @@ namespace sky::water {
             MESHLET_INIT,
             MESHLET_CULL,
             SCENE_COPY,
-            DEPTH,
-            SURFACE,
-            REACTIVE,
             END
         };
         struct PersistentColor1x1 {
@@ -153,7 +151,10 @@ namespace sky::water {
         };
         struct OceanOctreeCacheKey {
             bool                  valid         = false;
+            uint64_t              viewKey       = 0;
             uint32_t              bodyIdx       = 0;
+            float                 centerOffsetX = 0.f;
+            float                 centerOffsetZ = 0.f;
             float                 elevation     = 0.f;
             float                 extentX       = 0.f;
             float                 extentZ       = 0.f;
@@ -168,16 +169,26 @@ namespace sky::water {
 
             bool Matches(const OceanOctreeCacheKey &o) const noexcept
             {
-                return valid && o.valid && bodyIdx == o.bodyIdx && elevation == o.elevation && extentX == o.extentX &&
-                       extentZ == o.extentZ && lodLevels == o.lodLevels && meshletSubdiv == o.meshletSubdiv &&
-                       lodSplitRatio == o.lodSplitRatio && followCamera == o.followCamera && cullVertPad == o.cullVertPad &&
-                       projScaleY == o.projScaleY && cameraPos.x == o.cameraPos.x && cameraPos.y == o.cameraPos.y &&
-                       cameraPos.z == o.cameraPos.z && viewProj == o.viewProj;
+                return valid && o.valid && viewKey == o.viewKey && bodyIdx == o.bodyIdx &&
+                       centerOffsetX == o.centerOffsetX && centerOffsetZ == o.centerOffsetZ && elevation == o.elevation &&
+                       extentX == o.extentX && extentZ == o.extentZ && lodLevels == o.lodLevels &&
+                       meshletSubdiv == o.meshletSubdiv && lodSplitRatio == o.lodSplitRatio &&
+                       followCamera == o.followCamera && cullVertPad == o.cullVertPad && projScaleY == o.projScaleY &&
+                       cameraPos.x == o.cameraPos.x && cameraPos.y == o.cameraPos.y && cameraPos.z == o.cameraPos.z &&
+                       viewProj == o.viewProj;
             }
+        };
+        struct OceanOctreeCacheEntry {
+            OceanOctreeCacheKey             key{};
+            std::vector<WaterPatchInstance> seeds;
+            uint64_t                        seedHash = 0;
         };
         aurora::ShaderResources                                                 files;
         std::array<aurora::ShaderPtr, static_cast<uint32_t>(Program::END)>      shaders;
-        std::array<aurora::RasterVertexAttribute, 4>                            depthAttributes;
+        std::array<aurora::ShaderPtr, 2>                                        depthShaders;
+        std::array<std::array<aurora::RasterVertexAttribute, 4>, 2>             depthAttributesByVariant;
+        std::array<aurora::ShaderPtr, 4>                                        surfaceShaders;
+        std::array<aurora::ShaderPtr, 2>                                        reactiveShaders;
         aurora::SamplerPtr                                                      flowSampler;
         aurora::SamplerPtr                                                      sceneColorSampler;
         aurora::SamplerPtr                                                      depthSampler;
@@ -185,9 +196,6 @@ namespace sky::water {
         uint64_t                                                                epoch                      = 0;
         bool                                                                    persistentBuffersSupported = true;
         bool                                                                    detailImageSupported       = true;
-        bool                                                                    surfaceTileLocalRead       = false;
-        bool                                                                    depthDebugVariant          = false;
-        bool                                                                    surfaceDebugVariant        = false;
         aurora::FramePersistentImage                                            detailImage;
         uint64_t                                                                detailImageUploadedGraph   = 0;
         aurora::FramePersistentImage                                            fftH0Image;
@@ -197,15 +205,15 @@ namespace sky::water {
         PersistentColor1x1                                                      fftFallback;
         PersistentColor1x1                                                      sceneFallback;
         PersistentBufferSlot                                                    identityInstanceGpu;
-        PersistentBufferSlot                                                    oceanSeedGpu;
+        std::unordered_map<uint64_t, PersistentBufferSlot>                      oceanSeedGpuCache;
         std::unordered_map<uint64_t, PersistentBufferSlot>                      staticInstanceCache;
-        OceanOctreeCacheKey                                                     oceanOctreeKey{};
-        std::vector<WaterPatchInstance>                                         cachedOceanSeeds;
-        uint64_t                                                                cachedOceanSeedHash        = 0;
+        std::unordered_map<uint64_t, OceanOctreeCacheEntry>                     oceanOctreeCache;
         std::vector<WaterPatchInstance>                                         seedDataScratch;
         mutable std::mutex                                                      customMeshMutex;
         std::unordered_map<uint64_t, std::shared_ptr<const WaterMeshPatch>>     registeredCustomMeshes;
         std::unordered_map<uint32_t, PersistentMeshGpu>                         unitGridCache;
         std::unordered_map<uint64_t, PersistentMeshGpu>                         customMeshGpuCache;
+        std::array<PersistentMeshGpu, 4>                                        polarFunnelGpu;
+        std::array<PersistentMeshGpu, 4>                                        plungingRibbonGpu;
     };
 } // namespace sky::water

@@ -528,6 +528,99 @@ TEST_F(WaterWorld, SurfaceDrifterSnapsAndAdvectsWithCurrent)
     EXPECT_NEAR(pos.y, 4.25f, 0.1f);
 }
 
+TEST_F(WaterWorld, WorldResetStopsSimulationUntilStartSimulationCalledAgain)
+{
+    auto world = Create();
+    world->StartSimulation();
+    world->Tick(0.1f);
+
+    const auto beforeReset = Resolve(*world);
+    ASSERT_NE(beforeReset, nullptr);
+    ASSERT_GT(beforeReset->AcquireSnapshot()->simulationSeconds, 0.0);
+
+    world->Reset();
+    // Tick without calling StartSimulation() again: simulation must remain stopped/idle.
+    world->Tick(0.1f);
+    world->Tick(0.1f);
+
+    const auto res = Interface<IWaterWorldProvider>::Get()->GetApi()->Resolve(world->GetRuntimeId());
+    if (const auto *session = std::get_if<std::shared_ptr<IWaterSession>>(&res); session && *session) {
+        const auto snap = (*session)->AcquireSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_DOUBLE_EQ(snap->simulationSeconds, 0.0);
+        EXPECT_EQ(snap->stamp.tick, 0u);
+    }
+}
+
+TEST_F(WaterWorld, SurfaceDrifterRespectsPausedSessionAndTimeScale)
+{
+    auto world = Create();
+
+    const auto riverActor = world->CreateActor("ScaledDriftRiver");
+    auto      *river      = riverActor->AddComponent<RiverWaterComponent>();
+    RiverWaterComponentData riverData;
+    riverData.params.surfaceElevation = 4.f;
+    riverData.params.flowVelocity     = {4.f, 0.f};
+    riverData.params.boundsMin        = {-50.f, -5.f, -50.f};
+    riverData.params.boundsMax        = {50.f, 5.f, 50.f};
+    ASSERT_TRUE(river->SetSettings(riverData));
+    std::string err;
+    ASSERT_TRUE(river->TryAttachToWorld(err)) << err;
+
+    const auto leafActor = world->CreateActor("ScaledLeaf");
+    auto      *leafXform = leafActor->GetComponent<TransformComponent>();
+    ASSERT_NE(leafXform, nullptr);
+    leafXform->SetWorldTranslation({0.f, 0.f, 0.f});
+    auto *drifter = leafActor->AddComponent<WaterSurfaceDrifterComponent>();
+    WaterSurfaceDrifterComponentData drifterData;
+    drifterData.enabled        = true;
+    drifterData.driftScale     = 1.f;
+    drifterData.normalBlend    = 1.f;
+    drifterData.verticalOffset = 0.25f;
+    ASSERT_TRUE(drifter->SetSettings(drifterData));
+    ASSERT_TRUE(drifter->TryAttachToWorld(err)) << err;
+
+    world->StartSimulation();
+    world->Tick(0.05f);
+    const auto session = Resolve(*world);
+    ASSERT_NE(session, nullptr);
+
+    // Paused session must stop drifter advection.
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue({WaterCommandType::PAUSE})));
+    world->Tick(0.05f);
+    ASSERT_TRUE(session->AcquireSnapshot()->paused);
+    const auto posPaused = leafXform->GetWorldTransform().translation;
+    world->Tick(0.2f);
+    world->Tick(0.2f);
+    const auto posAfterPausedTicks = leafXform->GetWorldTransform().translation;
+    EXPECT_NEAR(posAfterPausedTicks.x, posPaused.x, 1e-4f);
+    EXPECT_NEAR(posAfterPausedTicks.z, posPaused.z, 1e-4f);
+
+    // Resume with timeScale = 0.25: raw 0.4 s -> scaled 0.1 s -> dx = 0.4 m.
+    WaterCommand setSlow;
+    setSlow.type  = WaterCommandType::SET_TIME_SCALE;
+    setSlow.value = 0.25;
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue({WaterCommandType::RESUME})));
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue(setSlow)));
+    world->Tick(0.05f);
+    const auto posScale025Start = leafXform->GetWorldTransform().translation;
+    world->Tick(0.2f);
+    world->Tick(0.2f);
+    const auto posScale025End = leafXform->GetWorldTransform().translation;
+    EXPECT_NEAR(posScale025End.x - posScale025Start.x, 0.4f, 0.05f);
+
+    // timeScale = 2.0: raw 0.1 s -> scaled 0.2 s -> dx = 0.8 m.
+    WaterCommand setFast;
+    setFast.type  = WaterCommandType::SET_TIME_SCALE;
+    setFast.value = 2.0;
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(session->Enqueue(setFast)));
+    world->Tick(0.05f);
+    const auto posScale2Start = leafXform->GetWorldTransform().translation;
+    world->Tick(0.1f);
+    const auto posScale2End = leafXform->GetWorldTransform().translation;
+    EXPECT_NEAR(posScale2End.x - posScale2Start.x, 0.8f, 0.05f);
+}
+
 TEST_F(WaterWorld, BuoyancyComponentPhysicsStepBridgeAndBedProviderLifecycle)
 {
     class FakePhysicsWorld final : public phy::IPhysicsWorld {

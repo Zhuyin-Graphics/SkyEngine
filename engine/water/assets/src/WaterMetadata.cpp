@@ -31,6 +31,7 @@ namespace sky::water {
         constexpr auto label     = static_cast<uint32_t>(CommonPropertyKey::LABEL);
         constexpr auto min       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
         constexpr auto max       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
+        constexpr auto persistDefault = static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT);
 
         context->Register<WaterBodyType>("WaterBodyType")
             .EnumRange(WaterBodyType::OCEAN, WaterBodyType::END)
@@ -64,7 +65,25 @@ namespace sky::water {
             .Enum(WaterDebugView::WAVE_VELOCITY, "Wave Velocity")
             .Enum(WaterDebugView::WAVE_ENERGY, "Wave Energy")
             .Enum(WaterDebugView::WAVE_PARTICLES, "Wave Particles")
-            .Enum(WaterDebugView::FFT_CASCADES, "FFT Cascades");
+            .Enum(WaterDebugView::FFT_CASCADES, "FFT Cascades")
+            .Enum(WaterDebugView::ANOMALY_PATCHES, "Anomaly Patches");
+
+        context->Register<BreakingWaveMode>("BreakingWaveMode")
+            .EnumRange(BreakingWaveMode::SPILLING, BreakingWaveMode::END)
+            .Enum(BreakingWaveMode::SPILLING, "Spilling")
+            .Enum(BreakingWaveMode::PLUNGING_RIBBON, "Plunging Ribbon");
+
+        context->Register<WhirlpoolMode>("WhirlpoolMode")
+            .EnumRange(WhirlpoolMode::HEIGHTFIELD, WhirlpoolMode::END)
+            .Enum(WhirlpoolMode::HEIGHTFIELD, "Heightfield")
+            .Enum(WhirlpoolMode::POLAR_FUNNEL, "Polar Funnel");
+
+        context->Register<WaterAnomalyEmitterKind>("WaterAnomalyEmitterKind")
+            .EnumRange(WaterAnomalyEmitterKind::BREAKING_LIP, WaterAnomalyEmitterKind::END)
+            .Enum(WaterAnomalyEmitterKind::BREAKING_LIP, "Breaking Lip")
+            .Enum(WaterAnomalyEmitterKind::BREAKING_IMPACT, "Breaking Impact")
+            .Enum(WaterAnomalyEmitterKind::WHIRLPOOL_RIM, "Whirlpool Rim")
+            .Enum(WaterAnomalyEmitterKind::WHIRLPOOL_THROAT, "Whirlpool Throat");
 
         context->Register<SwimmingPhase>("SwimmingPhase")
             .EnumRange(SwimmingPhase::OUT_OF_WATER, SwimmingPhase::END)
@@ -164,6 +183,86 @@ namespace sky::water {
             .Member<&OceanFftSettings::cascadeDirAligns>("cascadeDirAligns")
             .Member<&OceanFftSettings::cascadeSeeds>("cascadeSeeds");
 
+        context->Register<OceanWhirlpoolFeature>("OceanWhirlpoolFeature")
+            .Member<&OceanWhirlpoolFeature::enabled>("enabled")
+            .Member<&OceanWhirlpoolFeature::mode>("mode")
+            .Member<&OceanWhirlpoolFeature::centerXZ>("centerXZ")
+            .Member<&OceanWhirlpoolFeature::outerRadius>("outerRadius")
+            .Property(min, Any(0.1f))
+            .Property(max, Any(WaterStateLimits::MAX_WHIRLPOOL_RADIUS))
+            .Member<&OceanWhirlpoolFeature::coreRadius>("coreRadius")
+            .Property(min, Any(0.01f))
+            .Property(max, Any(WaterStateLimits::MAX_WHIRLPOOL_RADIUS))
+            .Member<&OceanWhirlpoolFeature::seamRadiusRatio>("seamRadiusRatio")
+            .Property(min, Any(0.55f))
+            .Property(max, Any(0.90f))
+            .Member<&OceanWhirlpoolFeature::tangentialSpeed>("tangentialSpeed")
+            .Property(min, Any(-WaterStateLimits::MAX_SPEED))
+            .Property(max, Any(WaterStateLimits::MAX_SPEED))
+            .Member<&OceanWhirlpoolFeature::inflowSpeed>("inflowSpeed")
+            .Property(min, Any(-WaterStateLimits::MAX_SPEED))
+            .Property(max, Any(WaterStateLimits::MAX_SPEED))
+            .Member<&OceanWhirlpoolFeature::drawdownDepth>("drawdownDepth")
+            .Property(min, Any(0.f))
+            .Property(max, Any(WaterStateLimits::MAX_DEPTH))
+            .Member<&OceanWhirlpoolFeature::spiralArms>("spiralArms")
+            .Property(min, Any(1u))
+            .Property(max, Any(32u))
+            .Member<&OceanWhirlpoolFeature::spiralTwist>("spiralTwist")
+            .Property(min, Any(-20.f))
+            .Property(max, Any(20.f))
+            .Member<&OceanWhirlpoolFeature::spiralWaveAmp>("spiralWaveAmp")
+            .Property(min, Any(0.f))
+            .Property(max, Any(WaterStateLimits::MAX_WAVE_AMPLITUDE))
+            .Member<&OceanWhirlpoolFeature::foamIntensity>("foamIntensity")
+            .Property(min, Any(0.f))
+            .Property(max, Any(10.f))
+            .Member<&OceanWhirlpoolFeature::throatMist>("throatMist")
+            .Property(min, Any(0.f))
+            .Property(max, Any(10.f))
+            .Member<&OceanWhirlpoolFeature::seed>("seed");
+
+        context->Register<OceanBreakingWaveFeature>("OceanBreakingWaveFeature")
+            .Member<&OceanBreakingWaveFeature::enabled>("enabled")
+            .Member<&OceanBreakingWaveFeature::mode>("mode")
+            .Member<&OceanBreakingWaveFeature::centerXZ>("centerXZ")
+            .Member<&OceanBreakingWaveFeature::directionXZ>("directionXZ")
+            .Member<&OceanBreakingWaveFeature::crestLength>("crestLength")
+            .Property(min, Any(0.5f))
+            .Property(max, Any(WaterStateLimits::MAX_WHIRLPOOL_RADIUS))
+            .Member<&OceanBreakingWaveFeature::wavelength>("wavelength")
+            .Property(min, Any(WaterStateLimits::MIN_WAVELENGTH))
+            .Property(max, Any(WaterStateLimits::MAX_WAVELENGTH))
+            .Member<&OceanBreakingWaveFeature::waveHeight>("waveHeight")
+            .Property(min, Any(0.01f))
+            .Property(max, Any(WaterStateLimits::MAX_WAVE_AMPLITUDE))
+            .Member<&OceanBreakingWaveFeature::curlStrength>("curlStrength")
+            .Property(min, Any(0.f))
+            .Property(max, Any(2.f))
+            .Member<&OceanBreakingWaveFeature::barrelThickness>("barrelThickness")
+            .Property(min, Any(0.01f))
+            .Property(max, Any(50.f))
+            .Member<&OceanBreakingWaveFeature::phase>("phase")
+            .Property(min, Any(0.f))
+            .Property(max, Any(1.f))
+            .Member<&OceanBreakingWaveFeature::cycleDuration>("cycleDuration")
+            .Property(min, Any(0.1f))
+            .Property(max, Any(600.f))
+            .Member<&OceanBreakingWaveFeature::phaseOffset>("phaseOffset")
+            .Property(min, Any(-600.f))
+            .Property(max, Any(600.f))
+            .Member<&OceanBreakingWaveFeature::autoLoop>("autoLoop")
+            .Member<&OceanBreakingWaveFeature::foamIntensity>("foamIntensity")
+            .Property(min, Any(0.f))
+            .Property(max, Any(10.f))
+            .Member<&OceanBreakingWaveFeature::sprayIntensity>("sprayIntensity")
+            .Property(min, Any(0.f))
+            .Property(max, Any(10.f))
+            .Member<&OceanBreakingWaveFeature::trailLength>("trailLength")
+            .Property(min, Any(0.f))
+            .Property(max, Any(WaterStateLimits::MAX_WHIRLPOOL_RADIUS))
+            .Member<&OceanBreakingWaveFeature::emitImpactRipple>("emitImpactRipple");
+
         context->Register<OceanBodyParams>("OceanBodyParams")
             .Member<&OceanBodyParams::enabled>("enabled")
             .Member<&OceanBodyParams::infinite>("infinite")
@@ -172,8 +271,13 @@ namespace sky::water {
             .Member<&OceanBodyParams::boundsMin>("boundsMin")
             .Member<&OceanBodyParams::boundsMax>("boundsMax")
             .Member<&OceanBodyParams::fft>("fft")
+            .Property(persistDefault, Any(OceanFftSettings{}))
             .Member<&OceanBodyParams::wavelet>("wavelet")
-            .Member<&OceanBodyParams::procedural>("procedural");
+            .Member<&OceanBodyParams::procedural>("procedural")
+            .Member<&OceanBodyParams::whirlpools>("whirlpools")
+            .Property(persistDefault, Any(std::vector<OceanWhirlpoolFeature>{}))
+            .Member<&OceanBodyParams::breakingWaves>("breakingWaves")
+            .Property(persistDefault, Any(std::vector<OceanBreakingWaveFeature>{}));
 
         context->Register<RiverBodyParams>("RiverBodyParams")
             .Member<&RiverBodyParams::enabled>("enabled")

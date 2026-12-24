@@ -24,13 +24,13 @@ namespace sky::water {
 
     WaterStatus ValidateWaterWakeSettings(const WaterWakeSettings &value)
     {
-        if (!detail::InRange(value.minRelativeSpeed, 0.0, WaterStateLimits::MAX_SPEED) ||
-            !detail::InRange(value.emitIntervalSeconds, 0.01, 60.0) ||
-            !detail::InRange(value.amplitudeScale, 0.0, 10.0) ||
-            !detail::InRange(value.maxAmplitude, 0.005, WaterStateLimits::MAX_WAVE_AMPLITUDE) ||
-            !detail::InRange(value.baseRadius, 0.05, WaterStateLimits::MAX_PARTICLE_RADIUS) ||
-            !detail::InRange(value.dispersionSpeed, 0.05, WaterStateLimits::MAX_SPEED) ||
-            !detail::InRange(value.lifetimeSeconds, 0.05, WaterStateLimits::MAX_PARTICLE_LIFETIME)) {
+        if (!detail::InRange(value.minRelativeSpeed, 0.0f, WaterStateLimits::MAX_SPEED) ||
+            !detail::InRange(value.emitIntervalSeconds, 0.01f, 60.0f) ||
+            !detail::InRange(value.amplitudeScale, 0.0f, 10.0f) ||
+            !detail::InRange(value.maxAmplitude, 0.005f, WaterStateLimits::MAX_WAVE_AMPLITUDE) ||
+            !detail::InRange(value.baseRadius, 0.05f, WaterStateLimits::MAX_PARTICLE_RADIUS) ||
+            !detail::InRange(value.dispersionSpeed, 0.05f, WaterStateLimits::MAX_SPEED) ||
+            !detail::InRange(value.lifetimeSeconds, 0.05f, WaterStateLimits::MAX_PARTICLE_LIFETIME)) {
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid water wake settings"};
         }
         return {};
@@ -38,7 +38,7 @@ namespace sky::water {
 
     WaterStatus EvaluateWaterSubmersion(const WaterSnapshot &snapshot, const WaterSubmersionQuery &query, WaterSubmersionResult &out)
     {
-        if (!detail::FiniteVec3(query.center) || !detail::InRange(query.radius, 0.001, 10000.0))
+        if (!detail::FiniteVec3(query.center) || !detail::InRange(query.radius, 0.001f, 10000.0f))
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid water submersion query"};
         WaterSurfaceSample sample;
         if (const auto error = snapshot.SampleSurface(query.center, sample))
@@ -69,76 +69,148 @@ namespace sky::water {
             if (const auto error = ValidateBuoyancySettings(settings))
                 return error;
             if (!detail::FiniteVec3(body.position) || !detail::FiniteVec3(body.linearVelocity) || !detail::FiniteVec3(body.angularVelocity) ||
-                !detail::InRange(body.mass, 0.001, 1e9)) {
+                !detail::InRange(body.mass, 0.001f, 1e9f)) {
                 return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid rigid body state for buoyancy evaluation"};
+            }
+            if (!std::isfinite(body.rotation.x) || !std::isfinite(body.rotation.y) ||
+                !std::isfinite(body.rotation.z) || !std::isfinite(body.rotation.w)) {
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid rigid body rotation for buoyancy evaluation"};
+            }
+            const float rotNormSq = body.rotation.Dot(body.rotation);
+            if (!std::isfinite(rotNormSq) || std::abs(rotNormSq - 1.f) > 1e-2f) {
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Rigid body rotation must be unit-length"};
             }
             if (pontoons.empty())
                 return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy evaluation requires at least one pontoon"};
             if (!outPontoonForces.empty() && outPontoonForces.size() != pontoons.size())
                 return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Pontoon force output size must match pontoon count"};
 
-            float totalWeight = 0.f;
+            double totalWeight = 0.0;
             for (const auto &p : pontoons) {
-                if (!detail::FiniteVec3(p.localOffset) || !detail::InRange(p.radius, 0.001, 1000.0) ||
-                    !detail::InRange(p.volumeWeight, 0.0, 1000.0))
+                if (!detail::FiniteVec3(p.localOffset) || !detail::InRange(p.radius, 0.001f, 1000.0f) ||
+                    !detail::InRange(p.volumeWeight, 0.0f, 1000.0f))
                     return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid buoyancy pontoon"};
-                totalWeight += p.volumeWeight;
+                totalWeight += static_cast<double>(p.volumeWeight);
             }
-            if (totalWeight <= 0.f)
+            if (totalWeight <= 0.0)
                 return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy pontoon weights must sum above zero"};
 
+            struct Double3 {
+                double x = 0.0;
+                double y = 0.0;
+                double z = 0.0;
+            };
+            const auto add3 = [](Double3 a, Double3 b) noexcept -> Double3 { return {a.x + b.x, a.y + b.y, a.z + b.z}; };
+            const auto cross3 = [](Double3 a, Double3 b) noexcept -> Double3 {
+                return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+            };
+            const auto scale3 = [](Double3 a, double s) noexcept -> Double3 { return {a.x * s, a.y * s, a.z * s}; };
+            const auto finite3 = [](Double3 a) noexcept -> bool {
+                return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);
+            };
+            const auto toVec3 = [](Double3 a) noexcept -> Vector3 {
+                return {static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z)};
+            };
+
+            std::vector<BuoyancyPontoonForce> stagedPontoons;
+            if (!outPontoonForces.empty())
+                stagedPontoons.resize(pontoons.size());
+            std::vector<Double3> stagedForces(pontoons.size());
+
             // Compute displaced volume scaled so full pontoon weight yields neutral equilibrium at fluidDensity = 1025.
-            const float nominalDisplacedVolume = body.mass / 512.5f;
-            Vector3     forceAccum{};
-            Vector3     torqueAccum{};
-            Vector3     velocityAccum{};
-            float       weightedSubmersion = 0.f;
-            uint32_t    submergedCount     = 0;
+            const double nominalDisplacedVolume = static_cast<double>(body.mass) / 512.5;
+            Double3      forceAccum{};
+            Double3      forceTorqueAccum{};
+            Double3      velocityAccum{};
+            double       weightedSubmersion = 0.0;
+            uint32_t     submergedCount     = 0;
+
+            const Double3 linVel{body.linearVelocity.x, body.linearVelocity.y, body.linearVelocity.z};
+            const Double3 angVel{body.angularVelocity.x, body.angularVelocity.y, body.angularVelocity.z};
 
             for (size_t i = 0; i < pontoons.size(); ++i) {
-                const auto            &p     = pontoons[i];
-                const Vector3          arm   = body.rotation * p.localOffset;
-                const Vector3          world = body.position + arm;
-                WaterSubmersionResult  sub;
+                const auto   &p     = pontoons[i];
+                const Vector3 arm   = body.rotation * p.localOffset;
+                const Vector3 world = body.position + arm;
+                if (!detail::FiniteVec3(arm) || !detail::FiniteVec3(world))
+                    return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy pontoon world position overflowed"};
+
+                WaterSubmersionResult sub;
                 if (const auto error = EvaluateWaterSubmersion(snapshot, {world, p.radius}, sub))
                     return error;
                 if (!outPontoonForces.empty())
-                    outPontoonForces[i] = BuoyancyPontoonForce{world, {}, sub.submergedRatio, sub.submerged};
+                    stagedPontoons[i] = BuoyancyPontoonForce{world, {}, sub.submergedRatio, sub.submerged};
 
-                const float weightFraction = p.volumeWeight / totalWeight;
+                const double weightFraction = static_cast<double>(p.volumeWeight) / totalWeight;
                 if (!sub.submerged)
                     continue;
                 ++submergedCount;
-                weightedSubmersion += sub.submergedRatio * weightFraction;
-                velocityAccum += sub.waterVelocity * weightFraction;
+                const double subRatio = static_cast<double>(sub.submergedRatio);
+                weightedSubmersion += subRatio * weightFraction;
+                velocityAccum = add3(velocityAccum, {static_cast<double>(sub.waterVelocity.x) * weightFraction,
+                                                     static_cast<double>(sub.waterVelocity.y) * weightFraction,
+                                                     static_cast<double>(sub.waterVelocity.z) * weightFraction});
 
-                const float   buoyantMag = settings.fluidDensity * settings.gravity * nominalDisplacedVolume * weightFraction * sub.submergedRatio;
-                const Vector3 pointVel   = body.linearVelocity + body.angularVelocity.Cross(arm);
-                const Vector3 relVel     = pointVel - sub.waterVelocity * settings.flowDriveScale;
-                const Vector3 dragForce  = -relVel * (settings.linearDrag * body.mass * weightFraction * sub.submergedRatio);
-                const Vector3 pForce     = Vector3{0.f, buoyantMag, 0.f} + dragForce;
-                forceAccum += pForce;
-                torqueAccum += arm.Cross(pForce);
-                if (!outPontoonForces.empty())
-                    outPontoonForces[i].force = pForce;
+                const double  buoyantMag = static_cast<double>(settings.fluidDensity) * static_cast<double>(settings.gravity) *
+                                           nominalDisplacedVolume * weightFraction * subRatio;
+                const Double3 armD{arm.x, arm.y, arm.z};
+                const Double3 pointVel   = add3(linVel, cross3(angVel, armD));
+                const double  flowScale  = static_cast<double>(settings.flowDriveScale);
+                const Double3 relVel{pointVel.x - static_cast<double>(sub.waterVelocity.x) * flowScale,
+                                     pointVel.y - static_cast<double>(sub.waterVelocity.y) * flowScale,
+                                     pointVel.z - static_cast<double>(sub.waterVelocity.z) * flowScale};
+                const double  dragCoeff  = static_cast<double>(settings.linearDrag) * static_cast<double>(body.mass) *
+                                           weightFraction * subRatio;
+                const Double3 dragForce  = scale3(relVel, -dragCoeff);
+                const Double3 pForce{dragForce.x, buoyantMag + dragForce.y, dragForce.z};
+                if (!finite3(pForce))
+                    return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy pontoon force overflowed"};
+
+                forceAccum       = add3(forceAccum, pForce);
+                forceTorqueAccum = add3(forceTorqueAccum, cross3(armD, pForce));
+                stagedForces[i]  = pForce;
             }
 
-            if (weightedSubmersion > 0.f)
-                torqueAccum -= body.angularVelocity * (settings.angularDrag * body.mass * weightedSubmersion);
+            if (!finite3(forceAccum) || !finite3(forceTorqueAccum))
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy force or torque overflowed"};
 
-            const float maxForce = settings.maxAcceleration * body.mass;
-            const float fLen     = forceAccum.Length();
-            if (fLen > maxForce && fLen > 1e-6f) {
-                const float scale = maxForce / fLen;
-                forceAccum *= scale;
-                for (auto &pf : outPontoonForces)
-                    pf.force *= scale;
+            const double maxForce = static_cast<double>(settings.maxAcceleration) * static_cast<double>(body.mass);
+            const double fLenSq   = forceAccum.x * forceAccum.x + forceAccum.y * forceAccum.y + forceAccum.z * forceAccum.z;
+            const double fLen     = std::sqrt(fLenSq);
+            if (std::isfinite(fLen) && fLen > maxForce && fLen > 1e-6) {
+                const double scale = maxForce / fLen;
+                forceAccum         = scale3(forceAccum, scale);
+                forceTorqueAccum   = scale3(forceTorqueAccum, scale);
+                for (auto &sf : stagedForces)
+                    sf = scale3(sf, scale);
             }
 
-            out.netForce             = forceAccum;
-            out.netTorque            = torqueAccum;
-            out.submergedRatio       = std::clamp(weightedSubmersion, 0.f, 1.f);
-            out.averageWaterVelocity = weightedSubmersion > 0.f ? velocityAccum / weightedSubmersion : Vector3{};
+            Double3 netTorque = forceTorqueAccum;
+            if (weightedSubmersion > 0.0) {
+                const double angCoeff = static_cast<double>(settings.angularDrag) * static_cast<double>(body.mass) * weightedSubmersion;
+                netTorque             = add3(netTorque, scale3(angVel, -angCoeff));
+            }
+
+            const Vector3 finalForce  = toVec3(forceAccum);
+            const Vector3 finalTorque = toVec3(netTorque);
+            const Vector3 finalAvgVel = weightedSubmersion > 0.0 ? toVec3(scale3(velocityAccum, 1.0 / weightedSubmersion)) : Vector3{};
+            if (!detail::FiniteVec3(finalForce) || !detail::FiniteVec3(finalTorque) || !detail::FiniteVec3(finalAvgVel))
+                return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy result overflowed float range"};
+
+            if (!outPontoonForces.empty()) {
+                for (size_t i = 0; i < stagedPontoons.size(); ++i) {
+                    const Vector3 pf = toVec3(stagedForces[i]);
+                    if (!detail::FiniteVec3(pf))
+                        return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Buoyancy pontoon force overflowed float range"};
+                    stagedPontoons[i].force = pf;
+                }
+                std::copy(stagedPontoons.begin(), stagedPontoons.end(), outPontoonForces.begin());
+            }
+
+            out.netForce             = finalForce;
+            out.netTorque            = finalTorque;
+            out.submergedRatio       = std::clamp(static_cast<float>(weightedSubmersion), 0.f, 1.f);
+            out.averageWaterVelocity = finalAvgVel;
             out.submergedPontoons    = submergedCount;
             return {};
         }

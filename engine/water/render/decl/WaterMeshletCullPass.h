@@ -13,7 +13,11 @@
     F(T, FLOAT4, boundsAndSettings)                                                                                                                \
     F(T, FLOAT4, hizInfo)                                                                                                                          \
     F(T, FLOAT4, displayAndFft)                                                                                                                    \
-    F(T, FLOAT4, indirectAndFlags)
+    F(T, FLOAT4, indirectAndFlags)                                                                                                                 \
+    A(T, FLOAT4, whirlpoolHoles, 4)                                                                                                                \
+    A(T, FLOAT4, breakingHolesPosDir, 8)                                                                                                           \
+    A(T, FLOAT4, breakingHolesExtents, 8)                                                                                                          \
+    F(T, FLOAT4, anomalyHoleCounts)
 
 #define WATER_MESHLET_CULL_RESOURCES(R)                                                                                                            \
     R(UNIFORM, WaterMeshletCullParams, gWaterMeshletParams, 1, 0, WATER_MESHLET_CULL_FIELDS)                                                       \

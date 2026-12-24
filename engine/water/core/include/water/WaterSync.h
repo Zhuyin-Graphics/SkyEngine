@@ -9,6 +9,7 @@
 #include <vector>
 #include <water/WaterCommon.h>
 #include <water/WaterTypes.h>
+#include <water/body/OceanAnomaly.h>
 #include <water/wave/GerstnerWaveSimulator.h>
 #include <water/wave/WaterFftSpectrum.h>
 #include <water/wave/WaveParticleSimulator.h>
@@ -45,6 +46,7 @@ namespace sky::water {
         WaterWaveSyncCapability                    capability;
         std::optional<WaterWaveSimulatorSyncState> wave;
         std::optional<OceanFftSettings>            oceanFft;
+        std::optional<OceanAnomalySyncState>       oceanAnomalies;
     };
 
     struct WaterClockSyncPayload {

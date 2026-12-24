@@ -7,6 +7,7 @@
 #include "WaterValidation.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <water/WaterSync.h>
 #include <water/geometry/InfiniteOceanGeometry.h>
@@ -94,7 +95,8 @@ namespace sky::water {
                     gerstner.waveCount = 0;
 
                 const OceanFftResolvedParams fftResolved = ResolveOceanFftRuntimeParams(params.fft, gerstner, global.wind);
-                WaterWaveSample              wave;
+                WaterWaveSample wave;
+                Vector3         baseSpectrumDisp{};
                 if (fftResolved.active) {
                     if (!std::isfinite(position.x) || !std::isfinite(position.z))
                         return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Ocean sample position must be finite"};
@@ -110,6 +112,7 @@ namespace sky::water {
                         wave.normal                       = fftSample.normal;
                         wave.orbitalVelocity              = fftSample.orbitalVelocity;
                         wave.crestFoam                    = fftSample.crestFoam;
+                        baseSpectrumDisp                  = fftSample.displacement;
                     }
                     if (field) {
                         WaterWaveSample extra;
@@ -129,11 +132,59 @@ namespace sky::water {
                 } else if (field) {
                     if (const auto error = field->SampleWave({position.x, position.z}, wave))
                         return error;
+                    WaterWaveSample extra;
+                    if (const auto error = field->SampleNonGerstnerWave({position.x, position.z}, extra))
+                        return error;
+                    baseSpectrumDisp = wave.displacement - extra.displacement;
+                }
+
+                // Evaluate active whirlpools (legacy fallback only when whirlpools list is empty).
+                const Vector2 posXZ{position.x, position.z};
+                float         minFftAtten = 1.f;
+                float         anomHeight  = 0.f;
+                Vector2       anomSlope{};
+                Vector2       anomVel{};
+                float         anomFoam    = 0.f;
+
+                if (!params.whirlpools.empty()) {
+                    for (const auto &wp : params.whirlpools) {
+                        const auto s = EvaluateWhirlpoolField(wp, posXZ, phaseSeconds);
+                        if (!s.insideOuter)
+                            continue;
+                        anomHeight += s.heightOffset;
+                        anomSlope += s.slopeXZ;
+                        anomVel += s.velocityXZ;
+                        anomFoam    = std::max(anomFoam, s.foamFactor);
+                        minFftAtten = std::min(minFftAtten, s.fftAttenuation);
+                    }
+                } else if (params.procedural.whirlpool.enabled &&
+                           params.procedural.whirlpool.outerRadius > params.procedural.whirlpool.coreRadius) {
+                    const auto &lwp = params.procedural.whirlpool;
+                    OceanWhirlpoolFeature legacy;
+                    legacy.enabled         = true;
+                    legacy.mode            = WhirlpoolMode::HEIGHTFIELD;
+                    legacy.centerXZ        = lwp.centerXZ;
+                    legacy.outerRadius     = lwp.outerRadius;
+                    legacy.coreRadius      = std::max(0.01f, lwp.coreRadius);
+                    legacy.seamRadiusRatio = 0.78f;
+                    legacy.tangentialSpeed = lwp.tangentialSpeed;
+                    legacy.inflowSpeed     = 0.f;
+                    legacy.drawdownDepth   = lwp.drawdownDepth;
+                    legacy.foamIntensity   = 0.6f;
+                    const auto s = EvaluateWhirlpoolField(legacy, posXZ, phaseSeconds);
+                    if (s.insideOuter) {
+                        anomHeight += s.heightOffset;
+                        anomSlope += s.slopeXZ;
+                        anomVel += s.velocityXZ;
+                        anomFoam = std::max(anomFoam, s.foamFactor);
+                    }
                 }
 
                 const float baseY     = params.seaLevel + global.waterLevelOffset;
                 const float baseDepth = std::max(0.f, baseY - params.bedElevation);
                 Vector3     disp      = wave.displacement;
+                if (minFftAtten < 1.f)
+                    disp -= baseSpectrumDisp * (1.f - minFftAtten);
                 Vector3     vel{global.ambientCurrent.x + global.wind.x * 0.05f + wave.orbitalVelocity.x,
                             wave.orbitalVelocity.y,
                             global.ambientCurrent.y + global.wind.z * 0.05f + wave.orbitalVelocity.z};
@@ -167,29 +218,57 @@ namespace sky::water {
                     foam += excess * params.procedural.breakingWave.foamGeneration * 2.f;
                 }
 
-                if (params.procedural.whirlpool.enabled &&
-                    params.procedural.whirlpool.outerRadius > params.procedural.whirlpool.coreRadius) {
-                    const auto &wp   = params.procedural.whirlpool;
-                    const float rx   = position.x - wp.centerXZ.x;
-                    const float rz   = position.z - wp.centerXZ.y;
-                    const float dist = std::sqrt(rx * rx + rz * rz);
-                    if (dist < wp.outerRadius) {
-                        const float u    = 1.f - std::clamp((dist - wp.coreRadius) / (wp.outerRadius - wp.coreRadius), 0.f, 1.f);
-                        const float pull = u * u;
-                        disp.y -= wp.drawdownDepth * pull;
-                        if (dist > 1e-4f) {
-                            const float invD = 1.f / dist;
-                            vel.x += -rz * invD * wp.tangentialSpeed * pull;
-                            vel.z += rx * invD * wp.tangentialSpeed * pull;
-                            const float dPull = 2.f * u / std::max(0.01f, wp.outerRadius - wp.coreRadius);
-                            const float slope = wp.drawdownDepth * dPull;
-                            normal.x += rx * invD * slope;
-                            normal.z += rz * invD * slope;
-                            normal.Normalize();
+                const float baseOceanY       = baseY + disp.y + anomHeight;
+                bool        hasLipDepthBound = false;
+                float       lipDepthBound    = 0.f;
+                for (const auto &bw : params.breakingWaves) {
+                    if (bw.mode == BreakingWaveMode::PLUNGING_RIBBON) {
+                        const auto col = EvaluateBreakingWaveColumn(bw, posXZ, phaseSeconds);
+                        if (!col.insideOuter || col.interfaceCount == 0u)
+                            continue;
+                        const float                          localY = position.y - baseOceanY;
+                        const BreakingWaveVerticalInterface *selected = &col.interfaces[0];
+                        if (col.hasOverhang && col.interfaceCount >= 3u && localY >= col.interfaces[1].heightOffset)
+                            selected = &col.interfaces[2];
+                        anomHeight += selected->heightOffset;
+                        if (selected->normal.y > 1e-3f && selected->normal.y < 0.999999f) {
+                            const float invY = 1.f / std::max(selected->normal.y, 0.1f);
+                            anomSlope.x += -selected->normal.x * invY;
+                            anomSlope.y += -selected->normal.z * invY;
                         }
-                        foam += pull * 0.6f;
+                        anomVel += selected->velocityXZ;
+                        anomFoam = std::max(anomFoam, selected->foamFactor);
+
+                        if (col.hasOverhang) {
+                            for (uint32_t ii = 0u; ii < col.intervalCount; ++ii) {
+                                const auto &interval = col.intervals[ii];
+                                if (!interval.isBaseSea && localY >= interval.bottomOffset && localY <= interval.topOffset) {
+                                    const float layerDepth = std::max(0.f, interval.topOffset - interval.bottomOffset);
+                                    lipDepthBound          = hasLipDepthBound ? std::min(lipDepthBound, layerDepth) : layerDepth;
+                                    hasLipDepthBound       = true;
+                                }
+                            }
+                        }
+                    } else {
+                        const auto s = EvaluateBreakingWaveField(bw, posXZ, phaseSeconds);
+                        if (!s.insideOuter)
+                            continue;
+                        anomHeight += s.heightOffset;
+                        anomSlope += s.slopeXZ;
+                        anomVel += s.velocityXZ;
+                        anomFoam = std::max(anomFoam, s.foamFactor);
                     }
                 }
+
+                disp.y += anomHeight;
+                vel.x += anomVel.x;
+                vel.z += anomVel.y;
+                if (std::abs(anomSlope.x) > 1e-6f || std::abs(anomSlope.y) > 1e-6f) {
+                    normal.x -= anomSlope.x;
+                    normal.z -= anomSlope.y;
+                    normal.Normalize();
+                }
+                foam = std::max(foam, anomFoam);
 
                 if (params.procedural.shoreline.enabled && params.procedural.shoreline.depthThreshold > 0.f &&
                     baseDepth < params.procedural.shoreline.depthThreshold) {
@@ -201,6 +280,9 @@ namespace sky::water {
 
                 out.surfaceHeight   = baseY + disp.y;
                 out.waterDepth      = std::max(0.f, out.surfaceHeight - params.bedElevation);
+                out.lipBounded      = hasLipDepthBound;
+                if (hasLipDepthBound)
+                    out.waterDepth = std::min(out.waterDepth, lipDepthBound);
                 out.displacement    = disp;
                 out.normal          = normal;
                 out.velocity        = vel;
@@ -221,7 +303,32 @@ namespace sky::water {
                 draw.bedElevation           = params.bedElevation;
                 draw.flowVelocity           = params.procedural.current.enabled ? params.procedural.current.velocity : Vector2{};
                 draw.shorelineFoamIntensity = params.procedural.shoreline.enabled ? params.procedural.shoreline.foamIntensity : 0.f;
-                draw.whirlpoolDrawdown      = params.procedural.whirlpool.enabled ? params.procedural.whirlpool.drawdownDepth : 0.f;
+                float maxDrawdown = 0.f;
+                if (!params.whirlpools.empty()) {
+                    const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(params.whirlpools.size()),
+                                                              WaterStateLimits::MAX_OCEAN_WHIRLPOOLS);
+                    draw.whirlpoolCount = count;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        draw.whirlpools[i] = params.whirlpools[i];
+                        if (params.whirlpools[i].enabled)
+                            maxDrawdown = std::max(maxDrawdown, params.whirlpools[i].drawdownDepth);
+                    }
+                } else if (params.procedural.whirlpool.enabled &&
+                           params.procedural.whirlpool.outerRadius > params.procedural.whirlpool.coreRadius) {
+                    maxDrawdown = params.procedural.whirlpool.drawdownDepth;
+                }
+                float maxWaveHeight = 0.f;
+                {
+                    const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(params.breakingWaves.size()),
+                                                              WaterStateLimits::MAX_OCEAN_BREAKING_WAVES);
+                    draw.breakingWaveCount = count;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        draw.breakingWaves[i] = params.breakingWaves[i];
+                        if (params.breakingWaves[i].enabled)
+                            maxWaveHeight = std::max(maxWaveHeight, params.breakingWaves[i].waveHeight);
+                    }
+                }
+                draw.whirlpoolDrawdown      = maxDrawdown;
                 if (!field || !field->ExtractGerstnerConfig(draw.gerstner))
                     draw.gerstner.waveCount = 0;
                 if (field)
@@ -238,13 +345,14 @@ namespace sky::water {
                 draw.fft                            = params.fft;
                 draw.geometry                       = geomDesc;
                 draw.geometry.elevation             = draw.baseElevation;
-                draw.geometry.verticalBoundsPadding = std::max(1.f, ampSum * fftAmpMult + surge + waveletAmp + draw.whirlpoolDrawdown + 1.f);
+                draw.geometry.verticalBoundsPadding =
+                    std::max(1.f, ampSum * fftAmpMult + surge + waveletAmp + maxDrawdown + maxWaveHeight + 1.f);
                 draw.shading                        = shading;
                 if (params.wavelet.enabled) {
                     draw.waveletParams = {params.wavelet.amplitude, params.wavelet.frequencyScale,
                                           params.wavelet.propagationSpeed, params.wavelet.damping};
                 }
-                if (params.procedural.whirlpool.enabled &&
+                if (params.whirlpools.empty() && params.procedural.whirlpool.enabled &&
                     params.procedural.whirlpool.outerRadius > params.procedural.whirlpool.coreRadius) {
                     draw.whirlpoolParams = {params.procedural.whirlpool.centerXZ.x, params.procedural.whirlpool.centerXZ.y,
                                             params.procedural.whirlpool.outerRadius, params.procedural.whirlpool.coreRadius};
@@ -325,7 +433,7 @@ namespace sky::water {
             !detail::InRange(wp.drawdownDepth, 0.0, WaterStateLimits::MAX_DEPTH)) {
             return WaterError{WaterErrorCode::INVALID_ARGUMENT, "Invalid WhirlpoolSettings"};
         }
-        return {};
+        return ValidateOceanAnomalies(value.whirlpools, value.breakingWaves);
     }
 
     OceanWaterBody::OceanWaterBody(Uuid                                 inId,
@@ -347,8 +455,9 @@ namespace sky::water {
         WaterBodySyncState state;
         state.bodyId     = id;
         state.bodyType   = WaterBodyType::OCEAN;
-        state.capability = GetSyncCapability();
-        state.oceanFft   = params.fft;
+        state.capability     = GetSyncCapability();
+        state.oceanFft       = params.fft;
+        state.oceanAnomalies = OceanAnomalySyncState{params.whirlpools, params.breakingWaves};
         if (state.capability.syncable && simulator) {
             WaterWaveSimulatorSyncState waveState;
             if (const auto error = simulator->ExportSyncState(waveState))
@@ -367,6 +476,10 @@ namespace sky::water {
             if (const auto error = ValidateOceanFftSettings(*state.oceanFft))
                 return error;
         }
+        if (state.oceanAnomalies.has_value()) {
+            if (const auto error = ValidateOceanAnomalies(state.oceanAnomalies->whirlpools, state.oceanAnomalies->breakingWaves))
+                return error;
+        }
         if (!simulator)
             return WaterError{WaterErrorCode::NOT_READY, "OceanWaterBody simulator unavailable"};
         return simulator->CanApplySyncState(*state.wave);
@@ -382,6 +495,11 @@ namespace sky::water {
             params.fft = *state.oceanFft;
             if (fftCache)
                 std::static_pointer_cast<OceanFftCpuCache>(fftCache)->Reset();
+        }
+        if (state.oceanAnomalies.has_value()) {
+            params.whirlpools    = state.oceanAnomalies->whirlpools;
+            params.breakingWaves = state.oceanAnomalies->breakingWaves;
+            lastImpactCycles.fill(std::nullopt);
         }
         latestPhaseSeconds = wavePhaseSeconds;
         return {};
@@ -405,8 +523,51 @@ namespace sky::water {
     void OceanWaterBody::Step(double dtSeconds, double wavePhaseSeconds)
     {
         latestPhaseSeconds = wavePhaseSeconds;
-        if (simulator)
-            simulator->Step(dtSeconds, wavePhaseSeconds);
+        if (!simulator)
+            return;
+        simulator->Step(dtSeconds, wavePhaseSeconds);
+
+        const size_t count = std::min<size_t>(params.breakingWaves.size(), lastImpactCycles.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto &bw = params.breakingWaves[i];
+            if (!bw.enabled || bw.mode != BreakingWaveMode::PLUNGING_RIBBON || !bw.emitImpactRipple)
+                continue;
+            const float phase = ResolveBreakingWavePhase(bw, wavePhaseSeconds);
+            if (phase < 0.55f || phase > 0.78f)
+                continue;
+            uint64_t cycleIndex = 0u;
+            if (bw.autoLoop && std::isfinite(wavePhaseSeconds) && std::isfinite(bw.cycleDuration) && bw.cycleDuration > 1e-4f &&
+                std::isfinite(bw.phaseOffset)) {
+                const double shifted = wavePhaseSeconds / static_cast<double>(bw.cycleDuration) +
+                                       static_cast<double>(bw.phaseOffset);
+                if (!std::isfinite(shifted))
+                    continue;
+                const double floored = std::max(0.0, std::floor(shifted));
+                // 2^64 exact double limit prevents UB on float-to-uint64 cast.
+                const double maxU64PlusOne = std::ldexp(1.0, 64);
+                cycleIndex = (floored < maxU64PlusOne) ? static_cast<uint64_t>(floored) : std::numeric_limits<uint64_t>::max();
+            }
+            if (lastImpactCycles[i].has_value() && *lastImpactCycles[i] == cycleIndex)
+                continue;
+            lastImpactCycles[i] = cycleIndex;
+
+            const float dirLen = std::hypot(bw.directionXZ.x, bw.directionXZ.y);
+            const bool  dirOk  = std::isfinite(dirLen) && dirLen > 1e-4f;
+            const float dirX   = dirOk ? (bw.directionXZ.x / dirLen) : 1.f;
+            const float dirZ   = dirOk ? (bw.directionXZ.y / dirLen) : 0.f;
+            const float fwd    = bw.wavelength * 0.30f;
+
+            WaveDisturbance impulse;
+            impulse.originXZ              = {bw.centerXZ.x + dirX * fwd, bw.centerXZ.y + dirZ * fwd};
+            impulse.directionXZ           = {dirX, dirZ};
+            impulse.amplitude             = std::clamp(bw.waveHeight * 0.25f, 0.05f, WaterStateLimits::MAX_WAVE_AMPLITUDE);
+            impulse.radius                = std::clamp(bw.wavelength * 0.45f, 0.5f, WaterStateLimits::MAX_PARTICLE_RADIUS);
+            impulse.dispersionSpeed       = std::clamp(std::sqrt(9.81f * std::max(bw.wavelength, 1.f) / (2.f * 3.14159265359f)),
+                                                       1.f, WaterStateLimits::MAX_SPEED);
+            impulse.lifetimeSeconds       = std::clamp(bw.cycleDuration * 0.85f, 1.f, WaterStateLimits::MAX_PARTICLE_LIFETIME);
+            impulse.spawnWavePhaseSeconds = wavePhaseSeconds;
+            (void)simulator->ApplyDisturbance(impulse);
+        }
     }
 
     WaterStatus OceanWaterBody::ApplyDisturbance(const WaveDisturbance &impulse)
@@ -430,6 +591,7 @@ namespace sky::water {
         auto copy = std::make_unique<OceanWaterBody>(
             id, params, simulator ? simulator->Clone() : nullptr, geometry ? geometry->Clone() : nullptr, shading);
         copy->latestPhaseSeconds = latestPhaseSeconds;
+        copy->lastImpactCycles   = lastImpactCycles;
         return copy;
     }
 } // namespace sky::water
