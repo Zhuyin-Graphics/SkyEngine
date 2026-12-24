@@ -458,7 +458,7 @@ namespace {
                     ADD_FAILURE() << "RegisterScenePass failed";
                     return false;
                 }
-                packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, feature});
+                packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, feature});
                 initialized = true;
             }
             packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
@@ -940,7 +940,7 @@ TEST(WaterNative, RendersMultiBodyOpticalWaterAndAllDebugViewsOnGpu)
                 ResourceCpuReady{flowPayload},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, oceanFeature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, oceanFeature});
         }
         packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
                                                     {.hdr                = 1u,
@@ -1144,7 +1144,7 @@ TEST(WaterNative, RendersAllDiagnosticDebugViewsOnGpu)
                 ResourceCpuReady{islandMat},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, feature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, feature});
         }
         packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
                                                     {.hdr                = 1u,
@@ -1279,7 +1279,7 @@ TEST(WaterNative, DynamicMultiFrameAnimationAndCameraOrbitOnGpu)
                 CreateRenderEntity{{{0, 1}, {0, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, sunLight},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, oceanFeature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, oceanFeature});
         }
         packet->extensions.push_back(
             SceneViewInput(Name("aurora.scene"), {0, 1}, {.hdr = 1u, .toneMap = RenderToneMapMode::ACES_FITTED, .environmentEnabled = 0u}));
@@ -1449,7 +1449,7 @@ TEST(WaterNative, PerScenarioIsolatedWaterBodiesOnGpu)
                 ResourceCpuReady{flowPayload},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, oceanFeature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, oceanFeature});
         }
         packet->extensions.push_back(
             SceneViewInput(Name("aurora.scene"), {0, 1}, {.hdr = 1u, .toneMap = RenderToneMapMode::ACES_FITTED, .environmentEnabled = 0u}));
@@ -1571,7 +1571,7 @@ TEST(WaterNative, HighDetailOceanGpuBenchmark1440p)
                 ResourceCpuReady{flowPayload},
             };
             EXPECT_FALSE(RegisterScenePass(*packet, {63, 1}, resources).has_value());
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, oceanFeature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, oceanFeature});
         }
         packet->extensions.push_back(
             SceneViewInput(Name("aurora.scene"), {0, 1}, {.hdr = 1u, .toneMap = RenderToneMapMode::ACES_FITTED, .environmentEnabled = 0u}));
@@ -1767,7 +1767,7 @@ TEST(WaterNative, FftOceanNonPeriodicAndAnimatedOnGpu)
                 CreateRenderEntity{{{0, 1}, {0, 2}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, sunLight},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, oceanFeature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, oceanFeature});
         }
         packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), {0, 1},
                                                     {.hdr                = 1u,
@@ -2432,7 +2432,7 @@ TEST(WaterNative, ComputeSoftMeshletUltraNearDetailAndOcclusionOnGpu)
                 ResourceCpuReady{wallMat},
             };
             ASSERT_FALSE(RegisterScenePass(*packet, {63, 1}, resources));
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, feature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, feature});
         } else {
             wallTrs.translation = wallPos;
             packet->commands.push_back(SetRenderTransform{{{0, 1}, {0, 1}}, wallTrs.ToMatrix(), 1u});

@@ -577,7 +577,7 @@ TEST_F(WaterAuthoring, ShowcaseWorldsSaveReloadAndSimulate)
         configureRichOcean(oceanData);
         ocean->SetSettings(oceanData);
         addDrifter(w, "Buoy_Fore", {-5.5f, 0.f, 16.f}, meshBuoy, matBuoy);
-        addDrifter(w, "Buoy_Whirlpool", {13.f, 0.f, 11.f}, meshBuoy, matBuoy);
+        addDrifter(w, "Buoy_Whirlpool", {13.f, -1.5f, 11.f}, meshBuoy, matBuoy);
         addDrifter(w, "Buoy_Stack", {-10.f, 0.f, 12.f}, meshBuoy, matBuoy);
     });
 
@@ -742,7 +742,7 @@ TEST_F(WaterAuthoring, ShowcaseWorldsSaveReloadAndSimulate)
         wf->SetSettings(wfData);
 
         addDrifter(w, "Buoy_Bay", {-5.f, 0.f, 16.f}, meshBuoy, matBuoy);
-        addDrifter(w, "Buoy_Whirlpool", {13.f, 0.f, 15.f}, meshBuoy, matBuoy);
+        addDrifter(w, "Buoy_Whirlpool", {13.f, -1.5f, 15.f}, meshBuoy, matBuoy);
         addDrifter(w, "Raft_River", {26.f + 4.5f * std::sin(-2.f * 0.13f), 2.25f, -6.f}, meshRaft, matRaft);
         addDrifter(w, "Buoy_Lake", {-22.f, 2.25f, -8.f}, meshBuoy, matBuoy);
     });

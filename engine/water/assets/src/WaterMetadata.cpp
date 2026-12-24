@@ -5,7 +5,6 @@
 #include <core/math/Matrix4.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
-#include <string>
 #include <string_view>
 #include <water/WaterIntegration.h>
 #include <water/WaterPhysics.h>
@@ -27,8 +26,7 @@ namespace sky::water {
         if (context == nullptr)
             return;
 
-        constexpr auto assetType = static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE);
-        constexpr auto label     = static_cast<uint32_t>(CommonPropertyKey::LABEL);
+        constexpr auto label          = static_cast<uint32_t>(CommonPropertyKey::LABEL);
         constexpr auto min       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
         constexpr auto max       = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
         constexpr auto persistDefault = static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT);
@@ -288,9 +286,7 @@ namespace sky::water {
             .Member<&RiverBodyParams::flowMapStrength>("flowMapStrength")
             .Member<&RiverBodyParams::flowUvScale>("flowUvScale")
             .Member<&RiverBodyParams::flowMapAsset>("flowMapAsset")
-            .Property(assetType, Any(std::string("AuroraTexture")))
             .Member<&RiverBodyParams::customMeshAsset>("customMeshAsset")
-            .Property(assetType, Any(std::string("AuroraMesh")))
             .Member<&RiverBodyParams::boundsMin>("boundsMin")
             .Member<&RiverBodyParams::boundsMax>("boundsMax")
             .Member<&RiverBodyParams::modelMatrix>("modelMatrix");
@@ -316,9 +312,7 @@ namespace sky::water {
             .Member<&WaterfallBodyParams::foamTrim>("foamTrim")
             .Member<&WaterfallBodyParams::mistIntensity>("mistIntensity")
             .Member<&WaterfallBodyParams::flowMapAsset>("flowMapAsset")
-            .Property(assetType, Any(std::string("AuroraTexture")))
             .Member<&WaterfallBodyParams::customMeshAsset>("customMeshAsset")
-            .Property(assetType, Any(std::string("AuroraMesh")))
             .Member<&WaterfallBodyParams::boundsMin>("boundsMin")
             .Member<&WaterfallBodyParams::boundsMax>("boundsMax")
             .Member<&WaterfallBodyParams::modelMatrix>("modelMatrix");
@@ -349,7 +343,6 @@ namespace sky::water {
 
         context->Register<CustomMeshSettings>("CustomMeshSettings")
             .Member<&CustomMeshSettings::meshAsset>("meshAsset")
-            .Property(assetType, Any(std::string("AuroraMesh")))
             .Member<&CustomMeshSettings::fallback>("fallback");
 
         context->Register<BuoyancyPontoon>("BuoyancyPontoon")

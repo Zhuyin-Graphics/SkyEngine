@@ -6,6 +6,10 @@
 
 #include <array>
 #include <editor/core/extension/EditorActionRegistry.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
+#include <water/body/RiverWaterBody.h>
+#include <water/body/WaterfallWaterBody.h>
+#include <water/geometry/CustomMeshGeometry.h>
 #include <framework/world/Actor.h>
 #include <framework/world/World.h>
 #include <framework/world/WorldDesc.h>
@@ -103,6 +107,32 @@ TEST_F(WaterEditorTest, RegistersAllWaterDebugActionsAndCyclesCleanly)
         EXPECT_EQ(registry->Find(id), nullptr) << id;
     EXPECT_EQ(registry->Find("water.debug.cycle"), nullptr);
     EXPECT_FALSE(service->Register());
+}
+
+TEST_F(WaterEditorTest, RegistersAndUnregistersAssetTypeUiMetaOverlays)
+{
+    auto  service = std::make_shared<WaterEditorService>();
+    auto *uiMeta  = PropertyUiMetaRegistry::Get();
+
+    ASSERT_TRUE(service->Register());
+    auto expectAssetType = [&](const Uuid &typeId, std::string_view memberName, std::string_view expected) {
+        const auto *meta = uiMeta->Find(typeId, memberName);
+        ASSERT_NE(meta, nullptr) << memberName;
+        ASSERT_TRUE(meta->assetType.has_value()) << memberName;
+        EXPECT_EQ(*meta->assetType, expected) << memberName;
+    };
+    expectAssetType(TypeInfo<CustomMeshSettings>::RegisteredId(), "meshAsset", "AuroraMesh");
+    expectAssetType(TypeInfo<RiverBodyParams>::RegisteredId(), "flowMapAsset", "AuroraTexture");
+    expectAssetType(TypeInfo<RiverBodyParams>::RegisteredId(), "customMeshAsset", "AuroraMesh");
+    expectAssetType(TypeInfo<WaterfallBodyParams>::RegisteredId(), "flowMapAsset", "AuroraTexture");
+    expectAssetType(TypeInfo<WaterfallBodyParams>::RegisteredId(), "customMeshAsset", "AuroraMesh");
+
+    service->Deactivate();
+    EXPECT_EQ(uiMeta->Find(TypeInfo<CustomMeshSettings>::RegisteredId(), "meshAsset"), nullptr);
+    EXPECT_EQ(uiMeta->Find(TypeInfo<RiverBodyParams>::RegisteredId(), "flowMapAsset"), nullptr);
+    EXPECT_EQ(uiMeta->Find(TypeInfo<RiverBodyParams>::RegisteredId(), "customMeshAsset"), nullptr);
+    EXPECT_EQ(uiMeta->Find(TypeInfo<WaterfallBodyParams>::RegisteredId(), "flowMapAsset"), nullptr);
+    EXPECT_EQ(uiMeta->Find(TypeInfo<WaterfallBodyParams>::RegisteredId(), "customMeshAsset"), nullptr);
 }
 
 TEST_F(WaterEditorTest, DebugViewOverrideAppliesToAuthoredAndLiveFramesWithoutMutatingComponent)

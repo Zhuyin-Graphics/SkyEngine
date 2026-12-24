@@ -177,22 +177,19 @@ TEST(WaterAssets, MetadataRegistersSeparatedTypes)
     checkEnumRange("WaterDebugView", static_cast<uint64_t>(WaterDebugView::END), 13u);
     checkEnumRange("SwimmingPhase", static_cast<uint64_t>(SwimmingPhase::END), 4u);
 
-    auto checkAssetTag = [&](std::string_view typeName, std::string_view memberName, std::string_view expectedAsset) {
+    auto checkAssetMember = [&](std::string_view typeName, std::string_view memberName) {
         auto *node = ctx->FindType(typeName);
         ASSERT_NE(node, nullptr) << typeName;
         auto it = node->members.find(memberName);
         ASSERT_NE(it, node->members.end()) << typeName << "::" << memberName;
-        auto prop = it->second.properties.find(static_cast<uint32_t>(CommonPropertyKey::ASSET_TYPE));
-        ASSERT_NE(prop, it->second.properties.end()) << typeName << "::" << memberName;
-        const auto *tag = prop->second.GetAsConst<std::string>();
-        ASSERT_NE(tag, nullptr) << typeName << "::" << memberName;
-        EXPECT_EQ(*tag, expectedAsset) << typeName << "::" << memberName;
+        ASSERT_NE(it->second.info, nullptr) << typeName << "::" << memberName;
+        EXPECT_EQ(it->second.info->registeredId, TypeInfo<Uuid>::RegisteredId()) << typeName << "::" << memberName;
     };
-    checkAssetTag("CustomMeshSettings", "meshAsset", "AuroraMesh");
-    checkAssetTag("RiverBodyParams", "customMeshAsset", "AuroraMesh");
-    checkAssetTag("RiverBodyParams", "flowMapAsset", "AuroraTexture");
-    checkAssetTag("WaterfallBodyParams", "customMeshAsset", "AuroraMesh");
-    checkAssetTag("WaterfallBodyParams", "flowMapAsset", "AuroraTexture");
+    checkAssetMember("CustomMeshSettings", "meshAsset");
+    checkAssetMember("RiverBodyParams", "customMeshAsset");
+    checkAssetMember("RiverBodyParams", "flowMapAsset");
+    checkAssetMember("WaterfallBodyParams", "customMeshAsset");
+    checkAssetMember("WaterfallBodyParams", "flowMapAsset");
 }
 
 TEST(WaterAssets, V3BodiesWithQuadtreeCustomMeshAndModelMatrixRoundTrip)

@@ -646,7 +646,7 @@ namespace sky {
                 break;
             }
             case Kind::SEQUENCE: {
-                const auto *elementType = FindType(type->containerInfo->GetValueTypeId());
+                const auto *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
                 if (const auto *fixed = type->containerInfo->fixedArrayView) {
                     const auto count = fixed->Count();
                     if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
@@ -660,7 +660,6 @@ namespace sky {
                 const auto      count = visitor.Count();
                 if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
                     return Fail(writer.error, "World sequence is too large");
-                const auto *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
                 for (size_t i = 0; i < count; ++i)
                     if (!CaptureValue(writer, elementType, visitor.GetByIndex(i), budget, depth + 1))
                         return false;

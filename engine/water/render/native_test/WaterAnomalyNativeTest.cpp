@@ -347,7 +347,7 @@ namespace {
                 ADD_FAILURE() << "RegisterScenePass failed";
                 return false;
             }
-            packet->featureCommands.push_back(RegisterSceneExtension{{11, 1}, {63, 1}, feature});
+            packet->featureCommands.push_back(RegisterSceneExtension{{13, 1}, {63, 1}, feature});
         } else {
             packet->commands.push_back(UpdateView{{0, 1}, camera, seq});
         }

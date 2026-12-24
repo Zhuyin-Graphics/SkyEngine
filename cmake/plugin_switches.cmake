@@ -101,7 +101,7 @@ else()
 endif()
 list(APPEND _sky_build_option_names SKY_BUILD_NETWORK_STREAM_PLUGIN)
 string(APPEND _sky_build_options "    {\"SKY_BUILD_NETWORK_STREAM_PLUGIN\", ${_runtime_enabled}},\n")
-math(EXPR _sky_build_option_count "${_sky_plugin_count} + 5")
+math(EXPR _sky_build_option_count "${_sky_plugin_count} + 6")
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/framework/BuildOptions.h" CONTENT
 "#pragma once
 #include <array>

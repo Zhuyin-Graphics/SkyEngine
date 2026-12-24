@@ -7,6 +7,10 @@
 #include <array>
 #include <cstdlib>
 #include <editor/core/extension/EditorActionRegistry.h>
+#include <editor/core/property/PropertyUiMetaRegistry.h>
+#include <water/body/RiverWaterBody.h>
+#include <water/body/WaterfallWaterBody.h>
+#include <water/geometry/CustomMeshGeometry.h>
 
 namespace sky::water {
     namespace {
@@ -84,6 +88,15 @@ namespace sky::water {
         };
         actions->Add(std::move(cycle));
 
+        auto *uiMeta = editor::PropertyUiMetaRegistry::Get();
+        uiMeta->ForType<CustomMeshSettings>().Member("meshAsset", editor::PropertyUiMeta{.assetType = "AuroraMesh"});
+        uiMeta->ForType<RiverBodyParams>()
+            .Member("flowMapAsset", editor::PropertyUiMeta{.assetType = "AuroraTexture"})
+            .Member("customMeshAsset", editor::PropertyUiMeta{.assetType = "AuroraMesh"});
+        uiMeta->ForType<WaterfallBodyParams>()
+            .Member("flowMapAsset", editor::PropertyUiMeta{.assetType = "AuroraTexture"})
+            .Member("customMeshAsset", editor::PropertyUiMeta{.assetType = "AuroraMesh"});
+
         registered = true;
         return true;
     }
@@ -96,6 +109,10 @@ namespace sky::water {
         for (const auto &spec : kDebugActions)
             actions->Remove("global", spec.id);
         actions->Remove("global", CYCLE_ACTION);
+        auto *uiMeta = editor::PropertyUiMetaRegistry::Get();
+        uiMeta->UnregisterType(TypeInfo<CustomMeshSettings>::RegisteredId());
+        uiMeta->UnregisterType(TypeInfo<RiverBodyParams>::RegisteredId());
+        uiMeta->UnregisterType(TypeInfo<WaterfallBodyParams>::RegisteredId());
         WaterDebugViewOverride::Get()->ClearOverride();
         registered = false;
     }
