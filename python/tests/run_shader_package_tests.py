@@ -36,7 +36,7 @@ def add_native_programs(project):
     ]
     programs.append(('PackageMaterial.slang', [{'stage': 'vertex', 'name': 'VSMain'},
                                                {'stage': 'fragment', 'name': 'FSMain'}], r"""
-        #include <aurora/pipeline/SceneBatch.slangh>
+        #include <aurora/materials/DrawPushConstants.slangh>
         struct MaterialValues {
             [AuroraField("tint")] float4 tint;
             [AuroraField("gain")] float4 gain;
@@ -47,7 +47,7 @@ def add_native_programs(project):
         struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
         Vertex VSMain(float3 position : POSITION) {
             Vertex v;
-            v.position = mul(gSceneBatch.world, float4(position.xy * 1.8, 0.5, 1));
+            v.position = mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position.xy * 1.8, 0.5, 1));
             v.uv = position.xy + 0.5;
             return v;
         }
@@ -71,8 +71,8 @@ def add_native_programs(project):
         (sources / (filename + '.json')).write_text(json.dumps({'entries': [entry['name'] for entry in entries],
             'sources': [{'name': 'shader', 'width': 1}] if variant else [],
             'variants': [{'key': 'PACKAGE_VALUE', 'source': 'shader', 'width': 1, 'default': 0, 'symbol': 'kPackageValue'}] if variant else []}), encoding='utf-8')
-        # SceneAssetSource resolves every scene pipeline variant while preparing a material.
-        material_variants = [{}, {'SHADOWS': 1}, {'IBL': 1}, {'SHADOWS': 1, 'IBL': 1}]
+        # AssetResourceFeeder resolves active scene pipeline variants while preparing a material.
+        material_variants = [{}]
         inventory.append({'path': 'first/pipeline/' + filename, 'entries': entries,
                           'variants': [{'PACKAGE_VALUE': 1}] if variant else material_variants})
     config.write_text(json.dumps(description, indent=2), encoding='utf-8')

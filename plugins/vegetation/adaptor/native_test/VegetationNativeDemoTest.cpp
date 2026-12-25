@@ -2,9 +2,10 @@
 // Created on 2026/12/22.
 //
 
-#include <aurora/adaptor/ShaderCacheHost.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/shader/ShaderCacheService.h>
@@ -177,21 +178,24 @@ namespace {
     }
 
     // Minimal test-only upstream sky backdrop (order 5 < terrain 20 < vegetation 25).
-    class MeadowSkyExtension final : public ISceneRenderExtension {
+    class MeadowSkyExtension final : public ISceneRenderExtension, public IRenderStageContributor {
     public:
+        IRenderStageContributor     *AsStageContributor() noexcept override { return this; }
         Name                         GetName() const override { return Name("test.vegetation.sky"); }
         uint32_t                     GetOrder() const override { return 5u; }
+        RenderStageMask              GetStageMask() const override { return StageBit(RenderStage::OPAQUE); }
         bool                         RequiresDepth() const override { return false; }
         bool                         SupportsReverseDepth() const override { return true; }
         std::optional<RendererError> Validate(const FrameExtensionPayload &) const override { return {}; }
 
-        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
+        FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override { return OnPrepare(context); }
+        FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
-            if (shader) {
+            if (shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             auto files = std::make_shared<ShaderFileSystem>();
-            files->AddVirtualFile("test/MeadowSky.slang.json", R"({"schema": 2, "options": []})");
+            files->AddVirtualFile("test/MeadowSky.slang.json", R"({"entries":["VSMain","FSMain"],"sources":[],"variants":[]})");
             files->AddVirtualFile("test/MeadowSky.slang", R"(
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {
@@ -222,15 +226,25 @@ float4 FSMain(VSOut i) : SV_Target {
             if (const auto *err = std::get_if<FrameError>(&created)) {
                 return *err;
             }
-            shader = std::get<ShaderPtr>(std::move(created));
+            shader = std::get<ShaderHandle>(std::move(created));
             return FrameOperationComplete{};
         }
 
         FrameOperationResult Build(FrameGraphBuildContext        &context,
                                    const SceneRenderStageContext &stage,
-                                   const FrameExtensionPayload &) override
+                                   const FrameExtensionPayload   &payload) override
         {
-            if (!shader) {
+            return OnBuildStage(RenderStage::OPAQUE, context,
+                                SceneStageViewContext{.view = stage.view, .color = stage.color, .depth = stage.depth, .extent = stage.extent},
+                                payload);
+        }
+
+        FrameOperationResult OnBuildStage(RenderStage,
+                                          FrameGraphBuildContext      &context,
+                                          const SceneStageViewContext &stage,
+                                          const FrameExtensionPayload &) override
+        {
+            if (!shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             RasterDraw draw;
@@ -249,7 +263,7 @@ float4 FSMain(VSOut i) : SV_Target {
         void OnRetired() override { shader = {}; }
 
     private:
-        ShaderPtr shader;
+        ShaderHandle shader;
     };
 
     class VegetationNativeTestEnvironment final : public ::testing::Environment {
@@ -262,7 +276,7 @@ float4 FSMain(VSOut i) : SV_Target {
             previous = ShaderCompilerFactory::Get().GetCompiler();
             ShaderCompilerFactory::Get().Register(&compiler);
             platformInitialized = Platform::Get()->GetImpl() == nullptr && Platform::Get()->Init({});
-            ConfigureHostDevelopmentShaderCache();
+            ConfigureShaderCacheHost({}, Platform::Get()->GetImpl() ? Platform::Get()->GetCachePath() : std::string{});
             NativeFileSystem bundle{FilePath(VEGETATION_TEST_BUNDLE)};
             auto             loaded = LoadShaderResources(bundle, API::VULKAN, ShaderResourceMode::DEVELOPMENT);
             ASSERT_TRUE(std::holds_alternative<ShaderResources>(loaded)) << std::get<std::string>(loaded);
@@ -311,11 +325,11 @@ float4 FSMain(VSOut i) : SV_Target {
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderer>>(created)) << std::get<RendererError>(created).message;
             renderer = std::move(std::get<std::unique_ptr<IRenderer>>(created));
 
-            terrainSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::TERRAIN, 1u});
+            terrainSource = std::make_unique<TerrainRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
             Interface<ITerrainRenderSink>::Get()->Register(*terrainSource);
 
-            vegSource = std::make_shared<VegetationRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::VEGETATION, 1u});
-            VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(vegSource));
+            vegSource = std::make_shared<VegetationRenderSource>(RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR + 1u, 1u});
+            VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(vegSource));
 
             world      = World::CreateWorld();
             terrainSys = new TerrainSystem();

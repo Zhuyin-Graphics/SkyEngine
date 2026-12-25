@@ -2,13 +2,13 @@
 // Created on 2026/10/17.
 //
 
-#include "frame/FrameScheduler.h"
 #include "GpuTestSupport.h"
 #include "graph/FrameGraphBuilder.h"
 
 #include <D3D12Device.h>
 #include <VulkanInstance.h>
 #include <algorithm>
+#include <aurora/rhi/SwapChain.h>
 #include <d3d12sdklayers.h>
 #include <map>
 #include <windows.h>
@@ -120,6 +120,7 @@ namespace {
         uint32_t                          presentExtensions = 0, createdSwapchains = 0, destroyedSwapchains = 0, queueDrains = 0;
         static inline VulkanSurfaceProbe *active = nullptr;
     };
+
     void PumpWindows()
     {
         MSG message{};
@@ -128,6 +129,7 @@ namespace {
             DispatchMessageW(&message);
         }
     }
+
     struct OutputWindow {
         OutputWindow()
         {
@@ -153,102 +155,28 @@ namespace {
         }
         HWND handle = nullptr;
     };
-    class ControlledSwapChain final : public SwapChain {
-    public:
-        explicit ControlledSwapChain(SwapChainPtr value) : native(std::move(value))
-        {
-        }
-        Device *GetDevice() const noexcept override
-        {
-            return native->GetDevice();
-        }
-        SurfaceQueryResult QuerySurface() const noexcept override
-        {
-            ++queries;
-            auto result = native->QuerySurface();
-            if (surfaceQuery)
-                surfaceQuery(result);
-            return result;
-        }
-        SwapChainAcquireResult TryAcquireFrame(uint64_t timeout) noexcept override
-        {
-            ++acquires;
-            EXPECT_LE(timeout, 1'000'000u);
-            if (acquireFailure)
-                return {*acquireFailure, {}};
-            auto result = blockAcquire ? SwapChainAcquireResult{{PresentationStatus::BUSY}, {}} : native->TryAcquireFrame(timeout);
-            if (result.status == PresentationStatus::READY && afterAcquire)
-                std::exchange(afterAcquire, {})();
-            return result;
-        }
-        PresentationResult TryPresentFrame(uint64_t serial, bool gpuComplete) noexcept override
-        {
-            ++presents;
-            return blockPresent ? PresentationResult{PresentationStatus::BUSY} : native->TryPresentFrame(serial, gpuComplete);
-        }
-        FenceQueryResult RetireFrame(uint64_t serial, bool abandon) noexcept override
-        {
-            ++retires;
-            return blockRetire ? FenceQueryResult{FenceStatus::PENDING} : native->RetireFrame(serial, abandon);
-        }
-        PresentationResult TryResize(uint32_t width, uint32_t height) noexcept override
-        {
-            ++resizes;
-            if (resizeFailure)
-                return *resizeFailure;
-            return native->TryResize(width, height);
-        }
-        PresentationResult TryClose() noexcept override
-        {
-            ++closes;
-            return native->TryClose();
-        }
-        uint32_t AcquireNextImage(sky::aurora::Semaphore *, Fence *, uint64_t) override
-        {
-            ADD_FAILURE();
-            return INVALID_INDEX;
-        }
-        void Present(uint32_t, uint32_t, sky::aurora::Semaphore *const *) override
-        {
-            ADD_FAILURE();
-        }
-        void Resize(uint32_t, uint32_t) override
-        {
-            ADD_FAILURE();
-        }
-        Image *GetImage(uint32_t index) const override
-        {
-            return native->GetImage(index);
-        }
-        uint32_t GetImageCount() const override
-        {
-            return native->GetImageCount();
-        }
-        PixelFormat GetFormat() const override
-        {
-            return native->GetFormat();
-        }
-        Extent2D GetExtent() const override
-        {
-            return native->GetExtent();
-        }
-        SwapChainStatus GetStatus() const override
-        {
-            return native->GetStatus();
-        }
-        Extent2D GetSurfaceSize() const override
-        {
-            return native->GetSurfaceSize();
-        }
-        SwapChainPtr                              native;
-        bool                                      blockAcquire = false, blockPresent = false, blockRetire = false;
-        uint32_t                                  acquires = 0, presents = 0, retires = 0, resizes = 0, closes = 0;
-        std::function<void()>                     afterAcquire;
-        std::function<void(SurfaceQueryResult &)> surfaceQuery;
-        mutable uint32_t                          queries = 0;
-        std::optional<PresentationResult>         acquireFailure;
-        std::optional<PresentationResult>         resizeFailure;
+
+    struct AcquiredSurfaceItem {
+        SurfaceHandle        surface;
+        AcquiredSurfaceImage acquired;
     };
+
+    FrameGraphImage MakeSurfaceGraphImage(SurfaceHandle surface, const AcquiredSurfaceImage &acquired)
+    {
+        FrameGraphImage image{};
+        image.image                = acquired.image;
+        image.surface              = surface;
+        image.surfaceAcquireSerial = acquired.acquireSerial;
+        image.descriptor.imageType = ImageType::IMAGE_2D;
+        image.descriptor.format    = acquired.format;
+        image.descriptor.extent    = {acquired.extent.width, acquired.extent.height, 1};
+        image.descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
+        image.initial              = ImageLayout::UNDEFINED;
+        image.final                = ImageLayout::PRESENT;
+        image.initialized          = false;
+        return image;
+    }
+
     class FrameOutputs : public testing::TestWithParam<uint32_t> {
     protected:
         void SetUp() override
@@ -259,59 +187,50 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            DeviceFrameContextInitInfo info;
-            info.parallelNum = 3;
-            info.deviceEpoch = 211;
-            context.reset(device->CreateFrameContext(info));
+            pool    = std::make_unique<ThreadPool>(3);
+            context = CreateTestBackend(*device, RenderBackendInit{});
             ASSERT_TRUE(context);
-            scheduler = std::make_unique<FrameScheduler>(*device, *context);
         }
         void TearDown() override
         {
-            for (const auto &output : outputs)
-                output->blockAcquire = output->blockPresent = output->blockRetire = false;
-            scheduler->RequestShutdown();
-            if (!terminalTeardown)
-                EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
-            scheduler.reset();
             context.reset();
-            outputs.clear();
+            pool.reset();
             windows.clear();
             debug.Reset();
             gputest::ReleaseSharedDevice(device);
             device = nullptr;
         }
-        ControlledSwapChain *Add(ViewportId id)
+        SurfaceHandle AddSurface(uint32_t width = 96, uint32_t height = 64)
         {
             windows.push_back(std::make_unique<OutputWindow>());
-            SwapChain::Descriptor descriptor;
-            descriptor.window          = windows.back()->handle;
-            descriptor.width           = 96;
-            descriptor.height          = 64;
-            descriptor.preferredFormat = PixelFormat::BGRA8_UNORM;
-            SwapChainPtr native(device->CreateSwapChain(descriptor));
-            EXPECT_TRUE(native);
-            if (!native)
-                return nullptr;
-            CounterPtr<ControlledSwapChain> output(new ControlledSwapChain(std::move(native)));
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(scheduler->AddOutput(id, SwapChainPtr(output.Get()))));
-            outputs.push_back(output);
-            return output.Get();
+            BackendSurfaceDesc desc{};
+            desc.windowHandle    = windows.back()->handle;
+            desc.width           = width;
+            desc.height          = height;
+            desc.preferredFormat = PixelFormat::BGRA8_UNORM;
+            auto created         = context->CreateSurface(desc);
+            EXPECT_TRUE(std::holds_alternative<SurfaceHandle>(created));
+            auto *handle = std::get_if<SurfaceHandle>(&created);
+            return handle ? *handle : SurfaceHandle{};
+        }
+        SwapChainPtr CreateRawSwapChain(uint32_t width = 96, uint32_t height = 64)
+        {
+            windows.push_back(std::make_unique<OutputWindow>());
+            SwapChain::Descriptor desc{};
+            desc.window          = windows.back()->handle;
+            desc.width           = width;
+            desc.height          = height;
+            desc.preferredFormat = PixelFormat::BGRA8_UNORM;
+            return SwapChainPtr(device->CreateSwapChain(desc));
         }
         void Pump()
         {
             PumpWindows();
-            std::array<FrameCompletion, 4> completed;
-            const auto                     count = context->PollCompleted(completed);
-            scheduler->OnCompleted(std::span(completed).first(count));
+            std::array<FrameCompletion, 4> completed{};
+            const auto                     count = context->PollCompletedFrames(completed);
+            for (size_t i = 0; i < count; ++i)
+                EXPECT_EQ(completed[i].status, FrameCompletionStatus::COMPLETE);
             completedCount += static_cast<uint32_t>(count);
-            std::array<OutputProgress, 64> progress;
-            const auto                     events = scheduler->Pump(progress);
-            for (size_t i = 0; i < events; ++i) {
-                EXPECT_NE(progress[i].kind, OutputProgressKind::FAILED) << progress[i].error.nativeCode;
-                if (progress[i].kind == OutputProgressKind::CLOSED)
-                    closed.push_back(progress[i].viewport);
-            }
         }
         bool Until(const std::function<bool()> &predicate)
         {
@@ -325,19 +244,19 @@ namespace {
             } while (std::chrono::steady_clock::now() < deadline);
             return false;
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            BeginSlotResult result;
+            BeginBackendSlotResult result;
             EXPECT_TRUE(Until([&] {
-                result = context->TryBeginSlot();
+                result = context->BeginFrameSlot();
                 return !std::holds_alternative<FrameBusy>(result);
             }));
-            EXPECT_TRUE(std::holds_alternative<DeviceFrameLease>(result));
-            return std::holds_alternative<DeviceFrameLease>(result) ? std::get<DeviceFrameLease>(result) : DeviceFrameLease{};
+            EXPECT_TRUE(std::holds_alternative<BackendFrameSlot>(result));
+            return std::holds_alternative<BackendFrameSlot>(result) ? std::get<BackendFrameSlot>(result) : BackendFrameSlot{};
         }
-        std::unique_ptr<RecordedFrame> Record(DeviceFrameLease lease, std::shared_ptr<const FrozenFrameGraph> graph)
+        std::unique_ptr<RecordedFrame> Record(BackendFrameSlot slot, std::shared_ptr<const FrozenFrameGraph> graph)
         {
-            auto compiled = context->Compile(lease, std::move(graph));
+            auto compiled = context->CompileFrame(slot, std::move(graph));
             if (const auto *error = std::get_if<FrameError>(&compiled)) {
                 ADD_FAILURE() << error->message << " native=" << error->cause.nativeCode;
                 return {};
@@ -345,7 +264,7 @@ namespace {
             if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
                 return {};
             auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-            auto dispatched = context->Dispatch(plan);
+            auto dispatched = context->DispatchEncode(plan, pool.get());
             if (!std::holds_alternative<EncodingTicket>(dispatched)) {
                 ADD_FAILURE();
                 return {};
@@ -353,7 +272,7 @@ namespace {
             const auto         ticket = std::get<EncodingTicket>(dispatched);
             FrameCollectResult result;
             EXPECT_TRUE(Until([&] {
-                result = context->TryCollect(ticket);
+                result = context->TryCollectEncode(ticket);
                 return !std::holds_alternative<FramePending>(result);
             }));
             if (const auto *error = std::get_if<EncodingFailed>(&result))
@@ -362,11 +281,11 @@ namespace {
                 return {};
             return std::move(std::get<std::unique_ptr<RecordedFrame>>(result));
         }
-        std::shared_ptr<const FrozenFrameGraph> Graph(OutputAcquireBatch batch)
+        std::shared_ptr<const FrozenFrameGraph> GraphForSurfaces(std::span<const AcquiredSurfaceItem> items)
         {
             FrameGraphBuilder builder;
-            for (auto &output : batch.outputs) {
-                const auto imported = builder.Import(std::move(output.image));
+            for (const auto &item : items) {
+                const auto imported = builder.Import(MakeSurfaceGraphImage(item.surface, item.acquired));
                 if (!std::holds_alternative<GraphImageHandle>(imported)) {
                     ADD_FAILURE();
                     return {};
@@ -385,67 +304,71 @@ namespace {
             }
             return std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
         }
-        size_t Render(std::vector<OutputSnapshot> snapshots)
+        SurfaceAcquireResult AcquireReady(SurfaceHandle surface)
         {
-            const auto lease    = Begin();
-            auto       acquired = scheduler->Acquire(lease, snapshots);
-            if (!std::holds_alternative<OutputAcquireBatch>(acquired)) {
-                ADD_FAILURE();
+            SurfaceAcquireResult result;
+            EXPECT_TRUE(Until([&] {
+                result = context->AcquireSurface(surface, 1'000'000u);
+                return result.status != PresentationStatus::BUSY;
+            }));
+            return result;
+        }
+        size_t RenderSurfaces(std::span<const SurfaceHandle> surfaces)
+        {
+            if (surfaces.empty())
+                return 0;
+            const auto                       slot = Begin();
+            std::vector<AcquiredSurfaceItem> items;
+            std::vector<SurfacePresentItem>  presents;
+            for (const auto surface : surfaces) {
+                const auto acq = AcquireReady(surface);
+                if (acq.status != PresentationStatus::READY)
+                    continue;
+                items.push_back({surface, acq.acquired});
+                presents.push_back({surface, acq.acquired.acquireSerial});
+            }
+            if (items.empty()) {
+                (void)context->DiscardFrameSlot(slot);
                 return 0;
             }
-            auto       batch = std::move(std::get<OutputAcquireBatch>(acquired));
-            const auto count = batch.outputs.size();
-            if (!count) {
-                context->DiscardUnsubmitted(lease);
-                return 0;
-            }
-            auto recorded = Record(lease, Graph(std::move(batch)));
+            auto recorded = Record(slot, GraphForSurfaces(items));
             if (!recorded) {
-                scheduler->Abandon(lease);
-                context->DiscardUnsubmitted(lease);
+                for (const auto &item : items)
+                    (void)context->AbandonSurface(item.surface, item.acquired.acquireSerial);
+                (void)context->DiscardFrameSlot(slot);
                 return 0;
             }
-            const auto submitted = scheduler->Submit(recorded);
+            const auto submitted = context->SubmitFrame(recorded, presents);
             EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(submitted));
             if (std::holds_alternative<SubmissionRejected>(submitted)) {
                 recorded.reset();
-                scheduler->Abandon(lease);
-                context->DiscardUnsubmitted(lease);
+                for (const auto &item : items)
+                    (void)context->AbandonSurface(item.surface, item.acquired.acquireSerial);
+                (void)context->DiscardFrameSlot(slot);
                 return 0;
             }
-            return count;
+            return items.size();
         }
         void VerifySkippedOutputSubmission(bool skipAll)
         {
-            auto *first  = Add({0, 1});
-            auto *second = Add({1, 1});
-            ASSERT_TRUE(first && second);
-            first->acquireFailure = PresentationResult{PresentationStatus::OUT_OF_DATE};
-            if (skipAll)
-                second->acquireFailure = first->acquireFailure;
-            const auto snapshots = scheduler->Snapshot();
-            const auto lease     = Begin();
+            const auto first  = AddSurface();
+            const auto second = AddSurface();
+            ASSERT_TRUE(first.IsValid() && second.IsValid());
 
-            Buffer::Descriptor sourceInfo;
-            sourceInfo.size   = 16;
-            sourceInfo.usage  = BufferUsageFlagBit::TRANSFER_SRC;
-            sourceInfo.memory = MemoryType::CPU_TO_GPU;
-            BufferPtr source(device->CreateBuffer(sourceInfo));
-            auto      targetInfo = sourceInfo;
-            targetInfo.size      = 272;
-            targetInfo.usage     = BufferUsageFlagBit::TRANSFER_DST;
-            targetInfo.memory    = MemoryType::GPU_TO_CPU;
-            BufferPtr target(device->CreateBuffer(targetInfo));
-            ASSERT_TRUE(source && target);
+            const auto slot = Begin();
+
+            const auto source = CreateBackendBuffer(*context, 16, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+            const auto target = CreateBackendBuffer(*context, 272, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+            ASSERT_TRUE(source.IsValid() && target.IsValid());
             const std::array<uint32_t, 4> expected{11, 22, 33, 44};
-            auto                         *mappedSource = source->Map();
-            ASSERT_TRUE(mappedSource);
-            std::memcpy(mappedSource, expected.data(), sizeof(expected));
-            source->UnMap();
+            ASSERT_TRUE(
+                std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(source, 0, std::as_bytes(std::span{expected}))));
 
             FrameGraphBuilder builder;
-            const auto src = std::get<GraphBufferHandle>(builder.Import(source, CopyBufferState::HOST_WRITE, CopyBufferState::COPY_SOURCE, true));
-            const auto dst = std::get<GraphBufferHandle>(builder.Import(target, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            const auto        src =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, source, CopyBufferState::HOST_WRITE, CopyBufferState::COPY_SOURCE, true));
+            const auto dst =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, target, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({src, dst, 0, 0, 16})));
             Image::Descriptor imageInfo;
             imageInfo.format     = PixelFormat::RGBA8_UNORM;
@@ -463,96 +386,94 @@ namespace {
             region.subRange     = {0, 0, 1, AspectFlagBit::COLOR_BIT};
             ASSERT_TRUE(
                 std::holds_alternative<FrameOperationComplete>(builder.Copy({dst, offscreen.color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, targetInfo.size})));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, 272})));
 
-            auto acquired = scheduler->Acquire(lease, snapshots);
-            ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-            auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-            ASSERT_EQ(batch.outputs.size(), skipAll ? 0u : 1u);
-            ASSERT_EQ(batch.skipped.size(), skipAll ? 2u : 1u);
-            for (const auto &skipped : batch.skipped)
-                EXPECT_EQ(skipped.kind, OutputProgressKind::SKIPPED);
-            for (auto &output : batch.outputs) {
-                const auto imported = builder.Import(std::move(output.image));
+            // Force surface acquisition skip on first (or both) surfaces while offscreen & copy work proceed.
+            std::vector<SurfacePresentItem> presents;
+            if (GetParam() != 2) {
+                VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
+                probe.acquireOutOfDate = true;
+                EXPECT_EQ(context->AcquireSurface(first, 0).status, PresentationStatus::OUT_OF_DATE);
+                if (skipAll)
+                    EXPECT_EQ(context->AcquireSurface(second, 0).status, PresentationStatus::OUT_OF_DATE);
+            } else {
+                // Simulate skipping surfaces before acquisition on DX12; acquire second only when !skipAll.
+                windows[0]->Resize(128, 80);
+                EXPECT_EQ(context->QuerySurface(first).status, PresentationStatus::OUT_OF_DATE);
+                if (skipAll) {
+                    windows[1]->Resize(128, 80);
+                    EXPECT_EQ(context->QuerySurface(second).status, PresentationStatus::OUT_OF_DATE);
+                }
+            }
+            if (!skipAll) {
+                const auto acq = AcquireReady(second);
+                ASSERT_EQ(acq.status, PresentationStatus::READY);
+                const auto imported = builder.Import(MakeSurfaceGraphImage(second, acq.acquired));
                 ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(imported));
                 FrameRasterPass pass;
                 pass.color = std::get<GraphImageHandle>(imported);
                 pass.clear = {0.f, 1.f, 0.f, 1.f};
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(pass.color)));
+                presents.push_back({second, acq.acquired.acquireSerial});
             }
+
             auto frozen = builder.Freeze();
             ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-            auto graph    = std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-            auto recorded = Record(lease, std::move(graph));
+            auto recorded = Record(slot, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
             ASSERT_TRUE(recorded);
             ASSERT_TRUE(recorded->GetGraphReceipt());
             const std::vector<uint32_t> expectedPasses = skipAll ? std::vector<uint32_t>{0, 1, 2} : std::vector<uint32_t>{0, 1, 2, 3};
             EXPECT_EQ(recorded->GetGraphReceipt()->passes, expectedPasses);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-            scheduler->RequestClose({0, 1});
-            scheduler->RequestClose({1, 1});
-            ASSERT_TRUE(Until([&] { return completedCount == 1 && closed.size() == 2; }));
-            EXPECT_EQ(first->acquires, 1u);
-            EXPECT_EQ(second->acquires, 1u);
-            EXPECT_EQ(first->presents, 0u);
-            EXPECT_EQ(first->retires, 0u);
-            if (skipAll) {
-                EXPECT_EQ(second->presents, 0u);
-                EXPECT_EQ(second->retires, 0u);
-            } else {
-                EXPECT_GT(second->presents, 0u);
-                EXPECT_GT(second->retires, 0u);
-            }
-            const auto *readback = static_cast<const uint8_t *>(target->Map());
-            ASSERT_TRUE(readback);
-            EXPECT_EQ(std::memcmp(readback, expected.data(), sizeof(expected)), 0);
+            const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(target, 272)};
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, presents, readbacks)));
+            ASSERT_TRUE(Until([&] { return completedCount == 1; }));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(first)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(second)));
+            const auto readback = TakeReadbackBytes(*context);
+            ASSERT_EQ(readback.size(), 272u);
+            EXPECT_EQ(std::memcmp(readback.data(), expected.data(), sizeof(expected)), 0);
             const std::array<uint8_t, 4> red{255, 0, 0, 255};
             for (uint32_t pixel = 0; pixel < 64; ++pixel)
-                EXPECT_EQ(std::memcmp(readback + 16 + pixel * 4, red.data(), red.size()), 0) << pixel;
-            target->UnMap();
+                EXPECT_EQ(std::memcmp(readback.data() + 16 + pixel * 4, red.data(), red.size()), 0) << pixel;
         }
-        Device                                      *device = nullptr;
-        std::unique_ptr<DeviceFrameContext>          context;
-        std::unique_ptr<FrameScheduler>              scheduler;
-        std::vector<std::unique_ptr<OutputWindow>>   windows;
-        std::vector<CounterPtr<ControlledSwapChain>> outputs;
-        std::vector<ViewportId>                      closed;
-        uint32_t                                     completedCount   = 0;
-        bool                                         terminalTeardown = false;
-        Microsoft::WRL::ComPtr<ID3D12InfoQueue>      debug;
+        Device                                    *device = nullptr;
+        std::unique_ptr<ThreadPool>                pool;
+        std::unique_ptr<IRenderBackend>            context;
+        std::vector<std::unique_ptr<OutputWindow>> windows;
+        uint32_t                                   completedCount = 0;
+        Microsoft::WRL::ComPtr<ID3D12InfoQueue>    debug;
     };
     class FrameOutputsRaster : public FrameOutputs {};
     class VulkanFrameOutputs : public FrameOutputs {};
 } // namespace
 
-TEST_P(FrameOutputsRaster, BeginViewportQueriesWithoutAcquiringAndDetectsNativeResize)
+TEST_P(FrameOutputsRaster, QuerySurfaceDetectsNativeResizeAndRebuildsOnResizeSurface)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    auto prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    const auto original = std::get<OutputSnapshot>(prepared);
-    const auto queries  = output->queries;
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto original = context->QuerySurface(surface);
+    ASSERT_EQ(original.status, PresentationStatus::READY);
     for (uint32_t i = 0; i < 3; ++i) {
-        prepared = scheduler->BeginViewport({0, 1});
-        ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-        EXPECT_EQ(std::get<OutputSnapshot>(prepared).revision, original.revision);
+        const auto queried = context->QuerySurface(surface);
+        ASSERT_EQ(queried.status, PresentationStatus::READY);
+        EXPECT_EQ(queried.configuration.revision, original.configuration.revision);
     }
-    EXPECT_EQ(output->queries, queries + 3);
-    EXPECT_EQ(output->acquires, 0u);
     windows[0]->Resize(128, 80);
-    EXPECT_TRUE(std::holds_alternative<OutputProgress>(scheduler->BeginViewport({0, 1})));
-    EXPECT_EQ(Render({original}), 0u);
-    ASSERT_TRUE(Until([&] { return output->resizes == 1; }));
-    prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    const auto updated = std::get<OutputSnapshot>(prepared);
-    EXPECT_EQ(updated.extent.width, 128u);
-    EXPECT_EQ(updated.extent.height, 80u);
-    EXPECT_GT(updated.surfaceRevision, original.surfaceRevision);
-    EXPECT_GT(updated.revision, original.revision);
-    EXPECT_EQ(Render({updated}), 1u);
+    const auto resizedQuery = context->QuerySurface(surface);
+    EXPECT_EQ(resizedQuery.status, PresentationStatus::OUT_OF_DATE);
+    EXPECT_EQ(resizedQuery.configuration.extent.width, 128u);
+    EXPECT_EQ(resizedQuery.configuration.extent.height, 80u);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->ResizeSurface(surface, 128, 80)));
+    const auto updated = context->QuerySurface(surface);
+    ASSERT_EQ(updated.status, PresentationStatus::READY);
+    EXPECT_EQ(updated.configuration.extent.width, 128u);
+    EXPECT_EQ(updated.configuration.extent.height, 80u);
+    EXPECT_GT(updated.configuration.revision, original.configuration.revision);
+    const std::array<SurfaceHandle, 1> list{surface};
+    EXPECT_EQ(RenderSurfaces(list), 1u);
+    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndRetiresOldGenerations)
@@ -561,11 +482,12 @@ TEST_P(VulkanFrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndReti
         GTEST_SKIP() << "Vulkan core WSI compatibility";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.deviceFunctions.vkReleaseSwapchainImagesEXT = nullptr;
-    auto *output                                      = Add({0, 1});
-    ASSERT_TRUE(output);
-    const uint32_t frameCount = output->GetImageCount() * 3;
+    const auto surface                                = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const uint32_t                     frameCount = 9u;
+    const std::array<SurfaceHandle, 1> list{surface};
     for (uint32_t frame = 0; frame < frameCount; ++frame)
-        ASSERT_TRUE(Until([&] { return Render(scheduler->Snapshot()) == 1; }));
+        ASSERT_TRUE(Until([&] { return RenderSurfaces(list) == 1; }));
     ASSERT_TRUE(Until([&] { return completedCount == frameCount && probe.presented.size() == frameCount; }));
     std::map<uint32_t, VkSemaphore> perImage;
     for (const auto &present : probe.presented) {
@@ -575,17 +497,18 @@ TEST_P(VulkanFrameOutputs, VulkanCorePresentationReusesPerImageSemaphoresAndReti
     EXPECT_GT(probe.presented.size(), perImage.size());
     EXPECT_EQ(probe.presentExtensions, 0U);
     windows.front()->Resize(128, 80);
-    scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(Until([&] { return output->resizes == 1; }));
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::OUT_OF_DATE);
+    ASSERT_TRUE(Until([&] {
+        return std::holds_alternative<FrameOperationComplete>(context->ResizeSurface(surface, 128, 80));
+    }));
     EXPECT_EQ(probe.createdSwapchains, 2U);
     EXPECT_EQ(probe.destroyedSwapchains, 0U);
     EXPECT_EQ(probe.queueDrains, 0U);
     for (uint32_t frame = 0; frame < frameCount; ++frame)
-        ASSERT_TRUE(Until([&] { return Render(scheduler->Snapshot()) == 1; }));
-    ASSERT_TRUE(Until([&] { return probe.destroyedSwapchains == 1; }));
+        ASSERT_TRUE(Until([&] { return RenderSurfaces(list) == 1; }));
+    ASSERT_TRUE(Until([&] { return completedCount == frameCount * 2 && probe.destroyedSwapchains == 1; }));
     EXPECT_EQ(probe.queueDrains, 0U);
-    scheduler->RequestClose({0, 1});
-    ASSERT_TRUE(Until([&] { return scheduler->Empty(); }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
     EXPECT_EQ(probe.destroyedSwapchains, 2U);
     EXPECT_EQ(probe.queueDrains, 1U);
 }
@@ -596,27 +519,20 @@ TEST_P(VulkanFrameOutputs, VulkanCoreAbandonRecreatesWithoutPresentingTheUnusedI
         GTEST_SKIP() << "Vulkan core WSI compatibility";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.deviceFunctions.vkReleaseSwapchainImagesEXT = nullptr;
-    auto *output                                      = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-    ASSERT_EQ(batch.outputs.size(), 1U);
-    batch = {};
-    scheduler->Abandon(lease);
-    context->DiscardUnsubmitted(lease);
-    ASSERT_TRUE(Until([&] {
-        scheduler->BeginViewport({0, 1});
-        return output->resizes == 1;
-    }));
+    const auto surface                                = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto acq = AcquireReady(surface);
+    ASSERT_EQ(acq.status, PresentationStatus::READY);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->AbandonSurface(surface, acq.acquired.acquireSerial)));
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::OUT_OF_DATE);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->ResizeSurface(surface, 96, 64)));
     EXPECT_TRUE(probe.presented.empty());
     EXPECT_EQ(probe.queueDrains, 0U);
     EXPECT_EQ(probe.createdSwapchains, 2U);
-    ASSERT_TRUE(Until([&] { return Render(scheduler->Snapshot()) == 1; }));
+    const std::array<SurfaceHandle, 1> list{surface};
+    ASSERT_TRUE(Until([&] { return RenderSurfaces(list) == 1; }));
     ASSERT_TRUE(Until([&] { return completedCount == 1 && !probe.presented.empty(); }));
-    scheduler->RequestClose({0, 1});
-    ASSERT_TRUE(Until([&] { return scheduler->Empty(); }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanCoreResizeQueryFailureDoesNotRetireTheLiveSwapchain)
@@ -625,290 +541,84 @@ TEST_P(VulkanFrameOutputs, VulkanCoreResizeQueryFailureDoesNotRetireTheLiveSwapc
         GTEST_SKIP() << "Vulkan core WSI compatibility";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.deviceFunctions.vkReleaseSwapchainImagesEXT = nullptr;
-    auto *output                                      = Add({0, 1});
-    ASSERT_TRUE(output);
+    const auto surface                                = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
     probe.capsResult  = VK_ERROR_OUT_OF_HOST_MEMORY;
-    const auto failed = output->native->TryResize(128, 80);
-    EXPECT_EQ(failed.status, PresentationStatus::FAILED);
-    EXPECT_EQ(failed.error.nativeCode, VK_ERROR_OUT_OF_HOST_MEMORY);
+    const auto failed = context->ResizeSurface(surface, 128, 80);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
+    EXPECT_EQ(std::get<FrameError>(failed).cause.nativeCode, VK_ERROR_OUT_OF_HOST_MEMORY);
     EXPECT_EQ(probe.createdSwapchains, 1U);
     EXPECT_EQ(probe.destroyedSwapchains, 0U);
     probe.capsResult = VK_SUCCESS;
     windows.front()->Resize(128, 80);
-    scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(Until([&] { return output->resizes == 1; }));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->ResizeSurface(surface, 128, 80)));
     EXPECT_EQ(probe.createdSwapchains, 2U);
-    ASSERT_TRUE(Until([&] { return Render(scheduler->Snapshot()) == 1; }));
-    scheduler->RequestClose({0, 1});
-    ASSERT_TRUE(Until([&] { return scheduler->Empty(); }));
+    const std::array<SurfaceHandle, 1> list{surface};
+    ASSERT_TRUE(Until([&] { return RenderSurfaces(list) == 1; }));
+    ASSERT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
-TEST_P(FrameOutputs, SurfaceQueryFailureAndBusyRecoverWithoutCancellingOtherOutput)
+TEST_P(FrameOutputsRaster, UnusedAcquiredSurfaceCanAbandonWhileAnotherSurfaceSubmits)
 {
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first && Add({1, 1}));
-    first->surfaceQuery = [](auto &result) { result = {{PresentationStatus::FAILED, {GpuErrorCode::NATIVE_ERROR, -710}}, {}}; };
-    auto prepared       = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputProgress>(prepared));
-    EXPECT_EQ(std::get<OutputProgress>(prepared).kind, OutputProgressKind::FAILED);
-    EXPECT_EQ(std::get<OutputProgress>(prepared).error.nativeCode, -710);
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    first->surfaceQuery = [](auto &result) { result = {{PresentationStatus::BUSY}, {}}; };
-    prepared            = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputProgress>(prepared));
-    EXPECT_EQ(std::get<OutputProgress>(prepared).kind, OutputProgressKind::SKIPPED);
-    EXPECT_EQ(first->acquires, 0u);
-    EXPECT_EQ(first->resizes, 0u);
-    first->surfaceQuery = {};
-    prepared            = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(prepared)}), 1u);
-    EXPECT_TRUE(Until([&] { return completedCount == 2; }));
-}
+    const auto unused = AddSurface();
+    const auto used   = AddSurface();
+    ASSERT_TRUE(unused.IsValid() && used.IsValid());
+    const auto slot = Begin();
+    const auto acq0 = AcquireReady(unused);
+    const auto acq1 = AcquireReady(used);
+    ASSERT_EQ(acq0.status, PresentationStatus::READY);
+    ASSERT_EQ(acq1.status, PresentationStatus::READY);
 
-TEST_P(FrameOutputs, TransformOnlyChangeWaitsForRetirementAndInvalidatesOldPrepare)
-{
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto original = std::get<OutputSnapshot>(scheduler->BeginViewport({0, 1}));
-    output->blockRetire = true;
-    EXPECT_EQ(Render({original}), 1u);
-    ASSERT_TRUE(Until([&] { return completedCount == 1 && output->presents > 0; }));
-    output->surfaceQuery = [revision = original.surfaceRevision](auto &result) {
-        result.configuration.transform = SurfaceTransform::ROTATE_90;
-        if (result.configuration.revision == revision)
-            result.status = PresentationStatus::OUT_OF_DATE;
-    };
-    EXPECT_TRUE(std::holds_alternative<OutputProgress>(scheduler->BeginViewport({0, 1})));
-    const auto changed = scheduler->Snapshot().front();
-    EXPECT_GT(changed.revision, original.revision);
-    EXPECT_EQ(changed.extent.width, original.extent.width);
-    EXPECT_EQ(changed.transform, SurfaceTransform::ROTATE_90);
-    Pump();
-    EXPECT_EQ(output->resizes, 0u);
-    output->blockRetire = false;
-    ASSERT_TRUE(Until([&] { return output->resizes == 1; }));
-    auto prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    EXPECT_EQ(std::get<OutputSnapshot>(prepared).transform, SurfaceTransform::ROTATE_90);
-    EXPECT_EQ(Render({original}), 0u);
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(prepared)}), 1u);
-    output->surfaceQuery = {};
-}
+    // Abandoning the unused surface invalidates its acquired image handle while the second surface submits normally.
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->AbandonSurface(unused, acq0.acquired.acquireSerial)));
+    {
+        FrameGraphBuilder staleBuilder;
+        const auto        staleImport = staleBuilder.Import(MakeSurfaceGraphImage(unused, acq0.acquired));
+        ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(staleImport));
+        FrameRasterPass stalePass;
+        stalePass.color = std::get<GraphImageHandle>(staleImport);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(staleBuilder.Raster(stalePass)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(staleBuilder.Export(stalePass.color)));
+        auto staleGraph = std::get<std::shared_ptr<const FrozenFrameGraph>>(staleBuilder.Freeze());
+        const auto staleCompile = context->CompileFrame(slot, std::move(staleGraph));
+        ASSERT_TRUE(std::holds_alternative<FrameError>(staleCompile));
+        EXPECT_EQ(std::get<FrameError>(staleCompile).code, FrameErrorCode::STALE_LEASE);
+    }
 
-TEST_P(FrameOutputs, B13FeatureOwnerSurvivesGpuCompletionUntilPresentationRetires)
-{
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    output->blockRetire = true;
-    const auto snapshot = std::get<OutputSnapshot>(scheduler->BeginViewport({0, 1}));
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, std::span(&snapshot, 1));
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto               owner    = std::make_shared<int>(1);
-    std::weak_ptr<int> lifetime = owner;
-    scheduler->Retain(lease, std::move(owner));
-    auto graph    = Graph(std::move(std::get<OutputAcquireBatch>(acquired)));
-    auto recorded = Record(lease, std::move(graph));
-    ASSERT_TRUE(recorded);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-    ASSERT_TRUE(Until([&] { return completedCount == 1 && output->retires > 0; }));
-    EXPECT_FALSE(lifetime.expired());
-    output->blockRetire = false;
-    EXPECT_TRUE(Until([&] { return lifetime.expired(); }));
-}
-
-TEST_P(FrameOutputsRaster, B13UnusedAcquiredOutputCanRetireWhileAnotherOutputSubmits)
-{
-    auto *unused = Add({0, 1});
-    auto *used   = Add({1, 1});
-    ASSERT_TRUE(unused && used);
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-    ASSERT_EQ(batch.outputs.size(), 2u);
     FrameGraphBuilder builder;
-    ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(builder.Import(std::move(batch.outputs[0].image))));
-    auto target = builder.Import(std::move(batch.outputs[1].image));
+    const auto        target = builder.Import(MakeSurfaceGraphImage(used, acq1.acquired));
     ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(target));
     FrameRasterPass pass;
     pass.color = std::get<GraphImageHandle>(target);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(pass.color)));
-    scheduler->AbandonOutput(lease, {0, 1});
-    auto graph    = builder.Freeze();
-    auto recorded = Record(lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(graph)));
+    auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    auto recorded = Record(slot, std::move(graph));
     ASSERT_TRUE(recorded);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-    EXPECT_TRUE(Until([&] { return completedCount == 1 && unused->retires > 0 && used->presents > 0; }));
-    EXPECT_EQ(unused->presents, 0u);
-}
-
-TEST_P(FrameOutputs, TransformChangesDuringAcquireAbandonOnlyThatOutput)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first && Add({1, 1}));
-    const auto snapshots = scheduler->Snapshot();
-    first->afterAcquire  = [first] { first->surfaceQuery = [](auto &result) { result.configuration.transform = SurfaceTransform::ROTATE_270; }; };
-    EXPECT_EQ(Render(snapshots), 1u);
-    ASSERT_TRUE(Until([&] { return first->retires > 0 && completedCount == 1; }));
-    EXPECT_EQ(first->presents, 0u);
-    const auto prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    EXPECT_EQ(std::get<OutputSnapshot>(prepared).transform, SurfaceTransform::ROTATE_270);
-    first->surfaceQuery = {};
-}
-
-TEST_P(FrameOutputs, QueryErrorAfterAcquirePreservesCauseAndReleasesBorrowedOutput)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first && Add({1, 1}));
-    first->afterAcquire = [first] {
-        first->surfaceQuery = [](auto &result) { result = {{PresentationStatus::FAILED, {GpuErrorCode::NATIVE_ERROR, -712}}, {}}; };
-    };
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-    ASSERT_EQ(batch.outputs.size(), 1u);
-    ASSERT_EQ(batch.skipped.size(), 1u);
-    EXPECT_EQ(batch.skipped.front().kind, OutputProgressKind::FAILED);
-    EXPECT_EQ(batch.skipped.front().error.nativeCode, -712);
-    auto recorded = Record(lease, Graph(std::move(batch)));
-    ASSERT_TRUE(recorded);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-    first->surfaceQuery = {};
-    ASSERT_TRUE(Until([&] { return completedCount == 1 && first->retires > 0; }));
-    EXPECT_EQ(first->presents, 0u);
-    const auto restored = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(restored));
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(restored)}), 1u);
-}
-
-TEST_P(FrameOutputs, OutOfDateRequeryFailureIsReportedBeforeOtherOutputSubmission)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first && Add({1, 1}));
-    first->acquireFailure = PresentationResult{PresentationStatus::OUT_OF_DATE};
-    first->surfaceQuery   = [](auto &result) { result = {{PresentationStatus::FAILED, {GpuErrorCode::NATIVE_ERROR, -713}}, {}}; };
-    const auto lease      = Begin();
-    auto       acquired   = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-    ASSERT_EQ(batch.outputs.size(), 1u);
-    ASSERT_EQ(batch.skipped.size(), 1u);
-    EXPECT_EQ(batch.skipped.front().kind, OutputProgressKind::FAILED);
-    EXPECT_EQ(batch.skipped.front().error.nativeCode, -713);
-    first->surfaceQuery = {};
-    first->acquireFailure.reset();
-    auto recorded = Record(lease, Graph(std::move(batch)));
-    ASSERT_TRUE(recorded);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-    ASSERT_TRUE(Until([&] { return completedCount == 1; }));
-    EXPECT_TRUE(std::holds_alternative<OutputSnapshot>(scheduler->BeginViewport({0, 1})));
-}
-
-TEST_P(FrameOutputs, DeviceLostDuringAcquireAbandonsEarlierOutputAndStopsNewWork)
-{
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    second->acquireFailure = PresentationResult{PresentationStatus::FAILED, {GpuErrorCode::DEVICE_LOST, -714}};
-    const auto lease       = Begin();
-    const auto acquired    = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<FrameError>(acquired));
-    EXPECT_EQ(std::get<FrameError>(acquired).code, FrameErrorCode::DEVICE_LOST);
-    EXPECT_EQ(std::get<FrameError>(acquired).cause.nativeCode, -714);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    ASSERT_TRUE(Until([&] { return first->retires > 0; }));
-    EXPECT_EQ(first->presents, 0u);
-    EXPECT_EQ(completedCount, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(scheduler->Acquire(lease, scheduler->Snapshot())));
-    const auto stopped = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputProgress>(stopped));
-    EXPECT_EQ(std::get<OutputProgress>(stopped).error.code, GpuErrorCode::DEVICE_LOST);
-}
-
-TEST_P(FrameOutputs, DeviceLostQueryRejectsAlreadyRecordedSubmission)
-{
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    const auto snapshots = scheduler->Snapshot();
-    const auto lease     = Begin();
-    auto       acquired  = scheduler->Acquire(lease, std::span(snapshots).first(1));
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto recorded = Record(lease, Graph(std::move(std::get<OutputAcquireBatch>(acquired))));
-    ASSERT_TRUE(recorded);
-    second->surfaceQuery = [](auto &result) { result = {{PresentationStatus::FAILED, {GpuErrorCode::DEVICE_LOST, -715}}, {}}; };
-    const auto prepared  = scheduler->BeginViewport({1, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputProgress>(prepared));
-    const auto submitted = scheduler->Submit(recorded);
-    ASSERT_TRUE(std::holds_alternative<SubmissionRejected>(submitted));
-    EXPECT_EQ(std::get<SubmissionRejected>(submitted).error.cause.nativeCode, -715);
-    EXPECT_TRUE(recorded);
-    recorded.reset();
-    scheduler->Abandon(lease);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    ASSERT_TRUE(Until([&] { return first->retires > 0; }));
-    EXPECT_EQ(first->presents, 0u);
-    EXPECT_EQ(completedCount, 0u);
-}
-
-TEST_P(FrameOutputs, SurfaceLostReportsThenHostCanReplaceClosedOutput)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first);
-    first->surfaceQuery = [](auto &result) { result = {{PresentationStatus::SURFACE_LOST, {GpuErrorCode::NATIVE_ERROR, -711}}, {}}; };
-    const auto prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputProgress>(prepared));
-    EXPECT_EQ(std::get<OutputProgress>(prepared).error.nativeCode, -711);
-    scheduler->RequestClose({0, 1});
-    ASSERT_TRUE(Until([&] { return closed.size() == 1; }));
-    ASSERT_TRUE(Add({0, 2}));
-    const auto restored = scheduler->BeginViewport({0, 2});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(restored));
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(restored)}), 1u);
-    EXPECT_EQ(first->acquires, 0u);
-}
-
-TEST_P(FrameOutputs, ConsecutiveSurfaceChangesRebuildLatestExtentAfterRetirement)
-{
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    output->blockRetire = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    ASSERT_TRUE(Until([&] { return completedCount == 1 && output->presents > 0; }));
-    for (uint32_t width : {128u, 144u, 160u}) {
-        windows[0]->Resize(width, 80);
-        EXPECT_TRUE(std::holds_alternative<OutputProgress>(scheduler->BeginViewport({0, 1})));
-        Pump();
-        EXPECT_EQ(output->resizes, 0u);
-    }
-    output->blockRetire = false;
-    ASSERT_TRUE(Until([&] { return output->resizes == 1; }));
-    const auto prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
-    EXPECT_EQ(std::get<OutputSnapshot>(prepared).extent.width, 160u);
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(prepared)}), 1u);
+    const std::array<SurfacePresentItem, 1> presents{{{used, acq1.acquired.acquireSerial}}};
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, presents)));
+    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(unused)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(used)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanStableFrameQueriesCapabilitiesWithoutEnumeratingOptions)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
-    const auto         prepared = scheduler->BeginViewport({0, 1});
-    ASSERT_TRUE(std::holds_alternative<OutputSnapshot>(prepared));
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     EXPECT_EQ(probe.capsQueries, 1u);
-    EXPECT_EQ(Render({std::get<OutputSnapshot>(prepared)}), 1u);
+    const std::array<SurfaceHandle, 1> list{surface};
+    EXPECT_EQ(RenderSurfaces(list), 1u);
     EXPECT_EQ(probe.capsQueries, 2u);
     EXPECT_EQ(probe.formatQueries, 0u);
     EXPECT_EQ(probe.modeQueries, 0u);
     ASSERT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanCheckedSurfaceAllowsCorePresentationWithoutReleaseExtension)
@@ -917,47 +627,42 @@ TEST_P(VulkanFrameOutputs, VulkanCheckedSurfaceAllowsCorePresentationWithoutRele
         GTEST_SKIP() << "Vulkan presentation capability";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.deviceFunctions.vkReleaseSwapchainImagesEXT = nullptr;
-    auto *output                                      = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto queried = output->QuerySurface();
+    const auto surface                                = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto queried = context->QuerySurface(surface);
     EXPECT_EQ(queried.status, PresentationStatus::READY);
-    EXPECT_EQ(output->acquires, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanSurfaceQueryPreservesErrorsAndRejectsUnsupportedConfiguration)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_DEVICE_LOST}) {
         probe.capsResult   = error;
-        const auto queried = output->native->QuerySurface();
+        const auto queried = context->QuerySurface(surface);
         EXPECT_EQ(queried.error.nativeCode, error);
         EXPECT_NE(queried.status, PresentationStatus::READY);
         EXPECT_EQ(queried.configuration.extent.width, 0u);
     }
     probe.capsResult = VK_SUCCESS;
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     probe.changeCaps       = [](auto &caps) { caps.supportedUsageFlags &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT; };
-    const auto unsupported = output->native->QuerySurface();
+    const auto unsupported = context->QuerySurface(surface);
     EXPECT_EQ(unsupported.status, PresentationStatus::FAILED);
     EXPECT_EQ(unsupported.error.code, GpuErrorCode::UNSUPPORTED);
-    EXPECT_EQ(output->acquires, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanLegacyQueriesContinueToEnumerateOptions)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan legacy surface query";
-    windows.push_back(std::make_unique<OutputWindow>());
-    SwapChain::Descriptor descriptor;
-    descriptor.window = windows.back()->handle;
-    descriptor.width  = 96;
-    descriptor.height = 64;
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
-    SwapChainPtr       native(device->CreateSwapChain(descriptor));
+    SwapChainPtr       native = CreateRawSwapChain();
     ASSERT_TRUE(native);
     EXPECT_EQ(probe.formatQueries, 2u);
     native->Resize(96, 64);
@@ -973,68 +678,73 @@ TEST_P(VulkanFrameOutputs, VulkanCapabilitiesTrackTransformAndNativeExtent)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan surface capability queries";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto original = output->native->QuerySurface();
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto original = context->QuerySurface(surface);
     ASSERT_EQ(original.status, PresentationStatus::READY);
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.changeCaps = [](auto &caps) { caps.supportedTransforms |= VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR; };
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     probe.changeCaps = [](auto &caps) {
         caps.supportedTransforms |= VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
         caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
     };
-    const auto rotated = output->native->QuerySurface();
+    const auto rotated = context->QuerySurface(surface);
     EXPECT_EQ(rotated.status, PresentationStatus::OUT_OF_DATE);
     EXPECT_EQ(rotated.configuration.transform, SurfaceTransform::ROTATE_90);
     EXPECT_EQ(rotated.configuration.extent.width, original.configuration.extent.width);
     EXPECT_EQ(rotated.configuration.revision, original.configuration.revision);
     probe.changeCaps = [](auto &caps) { caps.currentExtent = {UINT32_MAX, UINT32_MAX}; };
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     windows[0]->Resize(128, 80);
-    const auto resized = output->native->QuerySurface();
+    const auto resized = context->QuerySurface(surface);
     EXPECT_EQ(resized.status, PresentationStatus::OUT_OF_DATE);
     EXPECT_EQ(resized.configuration.extent.width, 128u);
     EXPECT_EQ(resized.configuration.extent.height, 80u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanSuboptimalKeepsImageAndDoesNotRebuildUnchangedConfiguration)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan suboptimal acquisition";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.acquireSuboptimal = true;
     probe.reverseFormats    = true;
-    const auto original     = std::get<OutputSnapshot>(scheduler->BeginViewport({0, 1}));
+    const auto                         original = context->QuerySurface(surface);
+    const std::array<SurfaceHandle, 1> list{surface};
     for (uint32_t frame = 1; frame <= 3; ++frame) {
-        EXPECT_EQ(Render({std::get<OutputSnapshot>(scheduler->BeginViewport({0, 1}))}), 1u);
-        ASSERT_TRUE(Until([&] { return completedCount == frame && output->presents >= frame; }));
+        EXPECT_EQ(RenderSurfaces(list), 1u);
+        ASSERT_TRUE(Until([&] { return completedCount == frame && probe.presented.size() >= frame; }));
     }
-    EXPECT_EQ(output->resizes, 0u);
-    EXPECT_EQ(std::get<OutputSnapshot>(scheduler->BeginViewport({0, 1})).revision, original.revision);
+    EXPECT_EQ(probe.createdSwapchains, 0u);
+    EXPECT_EQ(context->QuerySurface(surface).configuration.revision, original.configuration.revision);
     EXPECT_EQ(probe.formatQueries, 6u);
     EXPECT_EQ(probe.modeQueries, 6u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanSuboptimalPresentInvalidatesOptionsOnce)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.presentSuboptimal = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    ASSERT_TRUE(Until([&] { return completedCount == 1 && output->presents == 1; }));
+    const std::array<SurfaceHandle, 1> list{surface};
+    EXPECT_EQ(RenderSurfaces(list), 1u);
+    ASSERT_TRUE(Until([&] { return completedCount == 1 && probe.presented.size() == 1; }));
     EXPECT_EQ(probe.formatQueries, 0u);
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     EXPECT_EQ(probe.formatQueries, 2u);
     EXPECT_EQ(probe.modeQueries, 2u);
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(context->QuerySurface(surface).status, PresentationStatus::READY);
     EXPECT_EQ(probe.formatQueries, 2u);
-    EXPECT_EQ(output->resizes, 0u);
+    EXPECT_EQ(probe.createdSwapchains, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
 TEST_P(VulkanFrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquisitionCanRetire)
@@ -1042,14 +752,14 @@ TEST_P(VulkanFrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquis
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
-    auto              *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    SwapChainPtr       native = CreateRawSwapChain();
+    ASSERT_TRUE(native);
     probe.acquireSuboptimal = true;
-    const auto original     = output->native->QuerySurface();
+    const auto original     = native->QuerySurface();
     for (uint32_t option = 0; option < 3; ++option) {
         SwapChainAcquireResult acquired;
         ASSERT_TRUE(Until([&] {
-            acquired = output->native->TryAcquireFrame(0);
+            acquired = native->TryAcquireFrame(0);
             return acquired.status != PresentationStatus::BUSY;
         }));
         ASSERT_EQ(acquired.status, PresentationStatus::READY);
@@ -1071,41 +781,42 @@ TEST_P(VulkanFrameOutputs, VulkanChangedOptionsStayInvalidUntilRestoredAndAcquis
             };
         }
         for (uint32_t query = 0; query < 2; ++query) {
-            const auto changed = output->native->QuerySurface();
+            const auto changed = native->QuerySurface();
             const auto expected =
                 option == 2 && probe.createdPresentMode == VK_PRESENT_MODE_FIFO_KHR ? PresentationStatus::READY : PresentationStatus::OUT_OF_DATE;
             EXPECT_EQ(changed.status, expected);
             EXPECT_EQ(changed.configuration.revision, original.configuration.revision);
         }
-        EXPECT_EQ(output->native->TryResize(96, 64).status, PresentationStatus::BUSY);
+        EXPECT_EQ(native->TryResize(96, 64).status, PresentationStatus::BUSY);
         probe.changeFormats = {};
         probe.changeModes   = {};
-        EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+        EXPECT_EQ(native->QuerySurface().status, PresentationStatus::READY);
         const auto queries = probe.formatQueries;
-        EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+        EXPECT_EQ(native->QuerySurface().status, PresentationStatus::READY);
         EXPECT_EQ(probe.formatQueries, queries);
-        ASSERT_TRUE(Until([&] { return output->native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
+        ASSERT_TRUE(Until([&] { return native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
     }
+    EXPECT_EQ(native->TryClose().status, PresentationStatus::READY);
 }
 
 TEST_P(VulkanFrameOutputs, VulkanInvalidatedNegotiationRetriesErrorsAndIncomplete)
 {
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    SwapChainPtr native = CreateRawSwapChain();
+    ASSERT_TRUE(native);
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     probe.acquireSuboptimal = true;
     SwapChainAcquireResult acquired;
     ASSERT_TRUE(Until([&] {
-        acquired = output->native->TryAcquireFrame(0);
+        acquired = native->TryAcquireFrame(0);
         return acquired.status != PresentationStatus::BUSY;
     }));
     ASSERT_EQ(acquired.status, PresentationStatus::READY);
     for (auto *result : {&probe.formatResult, &probe.modeResult}) {
         for (const auto error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_DEVICE_LOST}) {
             *result            = error;
-            const auto queried = output->native->QuerySurface();
+            const auto queried = native->QuerySurface();
             EXPECT_NE(queried.status, PresentationStatus::READY);
             EXPECT_EQ(queried.error.nativeCode, error);
             EXPECT_EQ(queried.configuration.extent.width, 0u);
@@ -1114,14 +825,15 @@ TEST_P(VulkanFrameOutputs, VulkanInvalidatedNegotiationRetriesErrorsAndIncomplet
     }
     for (auto *incomplete : {&probe.formatIncomplete, &probe.modeIncomplete}) {
         *incomplete = true;
-        EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::BUSY);
+        EXPECT_EQ(native->QuerySurface().status, PresentationStatus::BUSY);
         *incomplete = false;
     }
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(native->QuerySurface().status, PresentationStatus::READY);
     const auto queries = probe.formatQueries;
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::READY);
+    EXPECT_EQ(native->QuerySurface().status, PresentationStatus::READY);
     EXPECT_EQ(probe.formatQueries, queries);
-    ASSERT_TRUE(Until([&] { return output->native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
+    ASSERT_TRUE(Until([&] { return native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
+    EXPECT_EQ(native->TryClose().status, PresentationStatus::READY);
 }
 
 TEST_P(VulkanFrameOutputs, VulkanOutOfDateRecreatesWithFullNegotiationThenReturnsToCheapQueries)
@@ -1129,203 +841,132 @@ TEST_P(VulkanFrameOutputs, VulkanOutOfDateRecreatesWithFullNegotiationThenReturn
     if (GetParam() == 2)
         GTEST_SKIP() << "Vulkan presentation options";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
-    auto              *output = Add({0, 1});
-    ASSERT_TRUE(output);
+    SwapChainPtr       native = CreateRawSwapChain();
+    ASSERT_TRUE(native);
     EXPECT_EQ(probe.formatQueries, 2u);
     EXPECT_EQ(probe.modeQueries, 2u);
-    const auto original    = output->native->QuerySurface();
+    const auto original    = native->QuerySurface();
     probe.acquireOutOfDate = true;
-    const auto acquired    = output->native->TryAcquireFrame(0);
+    const auto acquired    = native->TryAcquireFrame(0);
     EXPECT_EQ(acquired.status, PresentationStatus::OUT_OF_DATE);
     EXPECT_EQ(acquired.frame.serial, 0u);
-    EXPECT_EQ(output->native->QuerySurface().status, PresentationStatus::OUT_OF_DATE);
+    EXPECT_EQ(native->QuerySurface().status, PresentationStatus::OUT_OF_DATE);
     EXPECT_EQ(probe.formatQueries, 4u);
     probe.acquireOutOfDate = false;
-    EXPECT_EQ(output->native->TryResize(96, 64).status, PresentationStatus::READY);
+    EXPECT_EQ(native->TryResize(96, 64).status, PresentationStatus::READY);
     EXPECT_EQ(probe.formatQueries, 6u);
     EXPECT_EQ(probe.modeQueries, 6u);
-    const auto recreated = output->native->QuerySurface();
+    const auto recreated = native->QuerySurface();
     EXPECT_EQ(recreated.status, PresentationStatus::READY);
     EXPECT_GT(recreated.configuration.revision, original.configuration.revision);
     EXPECT_EQ(probe.formatQueries, 6u);
+    EXPECT_EQ(native->TryClose().status, PresentationStatus::READY);
 }
 
-TEST_P(FrameOutputs, DelayedAcquireAndTwoOutputClose)
+TEST_P(FrameOutputs, TwoSurfacePresentAndIndependentDestroy)
 {
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    const auto snapshots = scheduler->Snapshot();
-    EXPECT_EQ(first->acquires + second->acquires, 0u);
-    EXPECT_EQ(Render(snapshots), 2u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return closed.size() == 1; }));
-    EXPECT_EQ(first->closes, 1u);
-    EXPECT_EQ(second->closes, 0u);
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
+    const auto first  = AddSurface();
+    const auto second = AddSurface();
+    ASSERT_TRUE(first.IsValid() && second.IsValid());
+    const std::array<SurfaceHandle, 2> both{first, second};
+    EXPECT_EQ(RenderSurfaces(both), 2u);
+    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(first)));
+    EXPECT_NE(context->QuerySurface(first).status, PresentationStatus::READY);
+    const std::array<SurfaceHandle, 1> remaining{second};
+    EXPECT_EQ(RenderSurfaces(remaining), 1u);
     EXPECT_TRUE(Until([&] { return completedCount == 2; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(second)));
 }
 
-TEST_P(FrameOutputs, BusyOutputDoesNotBlockOtherOutputOrControl)
+TEST_P(FrameOutputs, ResizeRejectedWhileAcquireIsActiveAndMinimizedExtentRejected)
 {
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    first->blockAcquire = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return closed.size() == 1 && completedCount == 1; }));
-    EXPECT_EQ(first->presents, 0u);
-    EXPECT_GT(second->presents, 0u);
-}
-
-TEST_P(FrameOutputs, ResizeAfterPrepareAndMinimizedOutputAreSkipped)
-{
-    ASSERT_TRUE(Add({0, 1}));
-    ASSERT_TRUE(Add({1, 1}));
-    const auto prepared = scheduler->Snapshot();
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto acq = AcquireReady(surface);
+    ASSERT_EQ(acq.status, PresentationStatus::READY);
+    const auto whileActive = context->ResizeSurface(surface, 128, 80);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(whileActive));
+    EXPECT_EQ(std::get<FrameError>(whileActive).code, FrameErrorCode::INVALID_STATE);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->AbandonSurface(surface, acq.acquired.acquireSerial)));
+    const auto zeroResize = context->ResizeSurface(surface, 0, 0);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(zeroResize));
+    EXPECT_EQ(std::get<FrameError>(zeroResize).code, FrameErrorCode::INVALID_ARGUMENT);
     windows[0]->Resize(128, 80);
-    scheduler->RequestResize({0, 1}, {128, 80});
-    EXPECT_EQ(Render(prepared), 1u);
-    EXPECT_TRUE(Until([&] { return outputs[0]->resizes == 1 && completedCount == 1; }));
-    scheduler->RequestResize({1, 1}, {0, 0});
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    EXPECT_TRUE(Until([&] { return completedCount == 2; }));
-    scheduler->RequestResize({1, 1}, {96, 64});
-    EXPECT_TRUE(Until([&] { return Render(scheduler->Snapshot()) == 2; }));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->ResizeSurface(surface, 128, 80)));
+    const auto queried = context->QuerySurface(surface);
+    ASSERT_EQ(queried.status, PresentationStatus::READY);
+    EXPECT_EQ(queried.configuration.extent.width, 128u);
+    EXPECT_EQ(queried.configuration.extent.height, 80u);
+    const std::array<SurfaceHandle, 1> list{surface};
+    EXPECT_EQ(RenderSurfaces(list), 1u);
+    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
-TEST_P(FrameOutputs, CompileFailureReleasesAcquireAfterCpuBorrowersExit)
+TEST_P(FrameOutputs, CompileFailureAllowsAbandonAndCleanSurfaceDestroy)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto graph = Graph(std::move(std::get<OutputAcquireBatch>(acquired)));
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto slot = Begin();
+    const auto acq  = AcquireReady(surface);
+    ASSERT_EQ(acq.status, PresentationStatus::READY);
+    const std::array<AcquiredSurfaceItem, 1> items{{{surface, acq.acquired}}};
+    auto                                     graph = GraphForSurfaces(items);
     ASSERT_TRUE(graph);
     auto data = graph->GetData();
     data.passes.emplace_back(FrameComputePass{});
     auto invalid = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(lease, invalid)));
-    scheduler->Abandon(lease);
-    scheduler->RequestClose({0, 1});
-    Pump();
-    EXPECT_EQ(output->presents, 0u);
-    EXPECT_EQ(output->closes, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CompileFrame(slot, invalid)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->AbandonSurface(surface, acq.acquired.acquireSerial)));
     invalid.reset();
     graph.reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
-    EXPECT_EQ(output->presents, 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(slot)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
-TEST_P(FrameOutputs, GraphicsCompletionDoesNotAcknowledgePresentationRetirement)
+TEST_P(FrameOutputs, MissingPresentRejectsSubmissionAndRetainsRecording)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    output->blockRetire = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return completedCount == 1 && output->retires > 0; }));
-    EXPECT_TRUE(closed.empty());
-    EXPECT_EQ(output->closes, 0u);
-    output->blockRetire = false;
-    EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
-}
-
-TEST_P(FrameOutputs, PresentRetryKeepsOutputAliveAndOtherOutputProgresses)
-{
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    first->blockPresent = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 2u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return completedCount == 1 && second->retires > 0; }));
-    EXPECT_TRUE(closed.empty());
-    EXPECT_GT(first->presents, 0u);
-    first->blockPresent = false;
-    EXPECT_TRUE(Until([&] { return closed.size() == 1; }));
-}
-
-TEST_P(FrameOutputs, EmptyOutputFrameDoesNotSubmitOrResetSlot)
-{
-    EXPECT_EQ(Render({}), 0u);
-    EXPECT_EQ(completedCount, 0u);
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
-}
-
-TEST_P(FrameOutputs, AllOutputsBusyAndStaleSlotDoNotAcquireOrSubmit)
-{
-    auto *first  = Add({0, 1});
-    auto *second = Add({1, 1});
-    ASSERT_TRUE(first && second);
-    first->blockAcquire = second->blockAcquire = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 0u);
-    const auto lease = Begin();
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    const auto calls = first->acquires + second->acquires;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(scheduler->Acquire(lease, scheduler->Snapshot())));
-    EXPECT_EQ(first->acquires + second->acquires, calls);
-    first->blockAcquire = second->blockAcquire = false;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 2u);
-    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
-}
-
-TEST_P(FrameOutputs, MissingExportRejectsSubmissionAndReleasesBothAcquires)
-{
-    ASSERT_TRUE(Add({0, 1}));
-    ASSERT_TRUE(Add({1, 1}));
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto batch = std::move(std::get<OutputAcquireBatch>(acquired));
-    ASSERT_EQ(batch.outputs.size(), 2u);
-    batch.outputs.pop_back();
-    auto recorded = Record(lease, Graph(std::move(batch)));
+    const auto first  = AddSurface();
+    const auto second = AddSurface();
+    ASSERT_TRUE(first.IsValid() && second.IsValid());
+    const auto slot = Begin();
+    const auto acq0 = AcquireReady(first);
+    const auto acq1 = AcquireReady(second);
+    ASSERT_EQ(acq0.status, PresentationStatus::READY);
+    ASSERT_EQ(acq1.status, PresentationStatus::READY);
+    const std::array<AcquiredSurfaceItem, 2> items{{{first, acq0.acquired}, {second, acq1.acquired}}};
+    auto                                     recorded = Record(slot, GraphForSurfaces(items));
     ASSERT_TRUE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(scheduler->Submit(recorded)));
-    EXPECT_TRUE(recorded);
-    recorded.reset();
-    scheduler->Abandon(lease);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    scheduler->RequestShutdown();
-    EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
-    EXPECT_EQ(outputs[0]->presents + outputs[1]->presents, 0u);
-    EXPECT_EQ(completedCount, 0u);
-}
 
-TEST_P(FrameOutputs, BorrowedOutputCannotBypassSchedulerSynchronization)
-{
-    ASSERT_TRUE(Add({0, 1}));
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto recorded = Record(lease, Graph(std::move(std::get<OutputAcquireBatch>(acquired))));
+    // Submitting without presents or missing one of the two imported surfaces must reject and preserve recording.
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->SubmitFrame(recorded)));
     ASSERT_TRUE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->Submit(recorded)));
+    const std::array<SurfacePresentItem, 1> partial{{{first, acq0.acquired.acquireSerial}}};
+    const auto                              rejected = context->SubmitFrame(recorded, partial);
+    ASSERT_TRUE(std::holds_alternative<SubmissionRejected>(rejected));
+    EXPECT_EQ(std::get<SubmissionRejected>(rejected).error.code, FrameErrorCode::INVALID_ARGUMENT);
     ASSERT_TRUE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
+
+    const std::array<SurfacePresentItem, 2> both{{{first, acq0.acquired.acquireSerial}, {second, acq1.acquired.acquireSerial}}};
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, both)));
     EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(first)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(second)));
 }
 
-TEST_P(FrameOutputs, NativeAcquireFailurePreservesErrorAndOtherOutputProgresses)
+TEST_P(FrameOutputs, NativeAcquireFailurePreservesErrorAndOtherSurfaceProgresses)
 {
-    ASSERT_TRUE(Add({0, 1}));
-    ASSERT_TRUE(Add({1, 1}));
-    const auto                                   snapshots = scheduler->Snapshot();
-    const auto                                   lease     = Begin();
-    std::variant<FrameError, OutputAcquireBatch> acquired;
-    int64_t                                      expected = 0;
+    const auto first  = AddSurface();
+    const auto second = AddSurface();
+    ASSERT_TRUE(first.IsValid() && second.IsValid());
+    SurfaceAcquireResult acquired;
+    int64_t              expected = 0;
     if (GetParam() == 2) {
         auto      &functions = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
         const auto saved     = functions;
         functions.removed    = [](ID3D12Device *) -> HRESULT { return DXGI_ERROR_DEVICE_REMOVED; };
-        acquired             = scheduler->Acquire(lease, std::span(snapshots).first(1));
+        acquired             = context->AcquireSurface(first, 0);
         functions            = saved;
         expected             = DXGI_ERROR_DEVICE_REMOVED;
     } else {
@@ -1334,40 +975,35 @@ TEST_P(FrameOutputs, NativeAcquireFailurePreservesErrorAndOtherOutputProgresses)
         functions.vkAcquireNextImageKHR = [](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t *) -> VkResult {
             return VK_ERROR_SURFACE_LOST_KHR;
         };
-        acquired  = scheduler->Acquire(lease, std::span(snapshots).first(1));
+        acquired  = context->AcquireSurface(first, 0);
         functions = saved;
         expected  = VK_ERROR_SURFACE_LOST_KHR;
     }
     if (GetParam() == 2) {
-        ASSERT_TRUE(std::holds_alternative<FrameError>(acquired));
-        EXPECT_EQ(std::get<FrameError>(acquired).code, FrameErrorCode::DEVICE_LOST);
-        EXPECT_EQ(std::get<FrameError>(acquired).cause.nativeCode, expected);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(scheduler->Acquire(lease, std::span(snapshots).last(1))));
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_EQ(acquired.error.code, GpuErrorCode::DEVICE_LOST);
+        EXPECT_EQ(acquired.error.nativeCode, expected);
+        EXPECT_EQ(context->AcquireSurface(second, 0).error.code, GpuErrorCode::DEVICE_LOST);
         return;
     }
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    const auto &failed = std::get<OutputAcquireBatch>(acquired);
-    ASSERT_EQ(failed.skipped.size(), 1u);
-    EXPECT_EQ(failed.skipped[0].error.nativeCode, expected);
-    EXPECT_TRUE(failed.outputs.empty());
-    auto other = scheduler->Acquire(lease, std::span(snapshots).last(1));
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(other));
-    auto recorded = Record(lease, Graph(std::move(std::get<OutputAcquireBatch>(other))));
-    ASSERT_TRUE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return closed.size() == 1 && completedCount == 1; }));
+    EXPECT_EQ(acquired.status, PresentationStatus::SURFACE_LOST);
+    EXPECT_EQ(acquired.error.nativeCode, expected);
+    const std::array<SurfaceHandle, 1> other{second};
+    EXPECT_EQ(RenderSurfaces(other), 1u);
+    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(first)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(second)));
 }
 
 TEST_P(FrameOutputs, NativePresentRetryDoesNotConsumeTheAcquiredFrame)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    output->blockPresent = true;
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    EXPECT_TRUE(Until([&] { return completedCount == 1; }));
-    output->blockPresent = false;
+    SwapChainPtr native = CreateRawSwapChain();
+    ASSERT_TRUE(native);
+    SwapChainAcquireResult acquired;
+    ASSERT_TRUE(Until([&] {
+        acquired = native->TryAcquireFrame(0);
+        return acquired.status != PresentationStatus::BUSY;
+    }));
+    ASSERT_EQ(acquired.status, PresentationStatus::READY);
     if (GetParam() == 2) {
         auto      &functions = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
         const auto saved     = functions;
@@ -1375,44 +1011,32 @@ TEST_P(FrameOutputs, NativePresentRetryDoesNotConsumeTheAcquiredFrame)
             EXPECT_NE(flags & DXGI_PRESENT_DO_NOT_WAIT, 0u);
             return DXGI_ERROR_WAS_STILL_DRAWING;
         };
-        Pump();
+        EXPECT_EQ(native->TryPresentFrame(acquired.frame.serial, true).status, PresentationStatus::BUSY);
         functions = saved;
     } else {
         auto      &functions        = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
         const auto saved            = functions;
         functions.vkQueuePresentKHR = [](VkQueue, const VkPresentInfoKHR *) -> VkResult { return VK_ERROR_OUT_OF_HOST_MEMORY; };
-        Pump();
+        const auto failed           = native->TryPresentFrame(acquired.frame.serial, true);
+        EXPECT_EQ(failed.status, PresentationStatus::BUSY);
+        EXPECT_EQ(failed.error.nativeCode, VK_ERROR_OUT_OF_HOST_MEMORY);
         functions = saved;
     }
-    EXPECT_EQ(output->retires, 0u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
-}
-
-TEST_P(FrameOutputs, SurfaceChangedDuringAcquireAbandonsOnlyThatOutput)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(Add({1, 1}));
-    first->afterAcquire = [&] { windows[0]->Resize(128, 80); };
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    EXPECT_TRUE(Until([&] { return completedCount == 1 && first->resizes == 1; }));
-    EXPECT_EQ(first->presents, 0u);
-    EXPECT_EQ(scheduler->Snapshot()[0].extent.width, 128u);
-    EXPECT_EQ(Render(scheduler->Snapshot()), 2u);
+    ASSERT_TRUE(Until([&] { return native->RetireFrame(acquired.frame.serial, true).status == FenceStatus::SIGNALED; }));
+    EXPECT_EQ(native->TryClose().status, PresentationStatus::READY);
 }
 
 TEST_P(FrameOutputs, NativeResizeFailurePreservesErrorAndStillCloses)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    PresentationResult resized;
-    int64_t            expected = 0;
+    const auto           surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    FrameOperationResult resized;
+    int64_t              expected = 0;
     if (GetParam() == 2) {
         auto      &functions    = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
         const auto saved        = functions;
         functions.resizeBuffers = [](IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT) -> HRESULT { return E_OUTOFMEMORY; };
-        resized                 = output->native->TryResize(96, 64);
+        resized                 = context->ResizeSurface(surface, 96, 64);
         functions               = saved;
         expected                = E_OUTOFMEMORY;
     } else {
@@ -1421,48 +1045,41 @@ TEST_P(FrameOutputs, NativeResizeFailurePreservesErrorAndStillCloses)
         functions.vkCreateSwapchainKHR = [](VkDevice, const VkSwapchainCreateInfoKHR *, const VkAllocationCallbacks *, VkSwapchainKHR *) -> VkResult {
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         };
-        resized   = output->native->TryResize(96, 64);
+        resized   = context->ResizeSurface(surface, 96, 64);
         functions = saved;
         expected  = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    EXPECT_EQ(resized.status, PresentationStatus::FAILED);
-    EXPECT_EQ(resized.error.code, GpuErrorCode::OUT_OF_MEMORY);
-    EXPECT_EQ(resized.error.nativeCode, expected);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return scheduler->Empty(); }));
+    ASSERT_TRUE(std::holds_alternative<FrameError>(resized));
+    EXPECT_EQ(std::get<FrameError>(resized).cause.code, GpuErrorCode::OUT_OF_MEMORY);
+    EXPECT_EQ(std::get<FrameError>(resized).cause.nativeCode, expected);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
-TEST_P(FrameOutputs, NoOutputUploadStillUsesTheSameFrameContext)
+TEST_P(FrameOutputs, NoOutputUploadStillUsesTheSameBackend)
 {
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, {});
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    Buffer::Descriptor sourceInfo;
-    sourceInfo.size   = 16;
-    sourceInfo.usage  = BufferUsageFlagBit::TRANSFER_SRC;
-    sourceInfo.memory = MemoryType::CPU_TO_GPU;
-    BufferPtr source(device->CreateBuffer(sourceInfo));
-    auto      targetInfo = sourceInfo;
-    targetInfo.usage     = BufferUsageFlagBit::TRANSFER_DST;
-    targetInfo.memory    = MemoryType::GPU_TO_CPU;
-    BufferPtr target(device->CreateBuffer(targetInfo));
-    ASSERT_TRUE(source && target);
+    const auto slot   = Begin();
+    const auto source = CreateBackendBuffer(*context, 16, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+    const auto target = CreateBackendBuffer(*context, 16, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(source.IsValid() && target.IsValid());
     const std::array<uint32_t, 4> expected{11, 22, 33, 44};
-    std::memcpy(source->Map(), expected.data(), sizeof(expected));
-    source->UnMap();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(source, 0, std::as_bytes(std::span{expected}))));
     FrameGraphBuilder builder;
-    const auto src = std::get<GraphBufferHandle>(builder.Import({source, 16, CopyBufferState::HOST_WRITE, CopyBufferState::COPY_SOURCE, true}));
-    const auto dst = std::get<GraphBufferHandle>(builder.Import({target, 16, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ}));
+    const auto        src =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, source, CopyBufferState::HOST_WRITE, CopyBufferState::COPY_SOURCE, true));
+    const auto dst =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, target, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({src, dst, 0, 0, 16})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, 16})));
     auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-    auto recorded = Record(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+    auto recorded = Record(slot, std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     ASSERT_TRUE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(scheduler->Submit(recorded)));
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(target, 16)};
+    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, readbacks)));
     ASSERT_TRUE(Until([&] { return completedCount == 1; }));
-    EXPECT_EQ(std::memcmp(target->Map(), expected.data(), sizeof(expected)), 0);
-    target->UnMap();
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), sizeof(expected));
+    EXPECT_EQ(std::memcmp(bytes.data(), expected.data(), sizeof(expected)), 0);
 }
 
 TEST_P(FrameOutputs, AcquireFailurePreservesOtherOutputOffscreenAndCopySubmission)
@@ -1475,16 +1092,19 @@ TEST_P(FrameOutputs, AllAcquiresFailButOffscreenAndCopyStillSubmit)
     VerifySkippedOutputSubmission(true);
 }
 
-TEST_P(FrameOutputs, UncertainSubmissionNeverPresentsOrAcknowledgesClose)
+TEST_P(FrameOutputs, UncertainSubmissionNeverPresents)
 {
-    auto *output = Add({0, 1});
-    ASSERT_TRUE(output);
-    const auto lease    = Begin();
-    auto       acquired = scheduler->Acquire(lease, scheduler->Snapshot());
-    ASSERT_TRUE(std::holds_alternative<OutputAcquireBatch>(acquired));
-    auto recorded = Record(lease, Graph(std::move(std::get<OutputAcquireBatch>(acquired))));
+    const auto surface = AddSurface();
+    ASSERT_TRUE(surface.IsValid());
+    const auto slot = Begin();
+    const auto acq  = AcquireReady(surface);
+    ASSERT_EQ(acq.status, PresentationStatus::READY);
+    const std::array<AcquiredSurfaceItem, 1> items{{{surface, acq.acquired}}};
+    auto                                     recorded = Record(slot, GraphForSurfaces(items));
     ASSERT_TRUE(recorded);
-    FrameSubmitResult submitted;
+    const std::array<SurfacePresentItem, 1> presents{{{surface, acq.acquired.acquireSerial}}};
+    FrameSubmitResult                       submitted;
+    bool                                    presentedCalled = false;
     if (GetParam() == 2) {
         auto      &functions = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
         const auto saved     = functions;
@@ -1492,42 +1112,27 @@ TEST_P(FrameOutputs, UncertainSubmissionNeverPresentsOrAcknowledgesClose)
             queue->Signal(fence, value);
             return E_FAIL;
         };
-        submitted = scheduler->Submit(recorded);
+        submitted = context->SubmitFrame(recorded, presents);
         functions = saved;
     } else {
-        auto      &functions     = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
-        const auto saved         = functions;
-        functions.vkQueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) -> VkResult { return VK_ERROR_DEVICE_LOST; };
-        submitted                = scheduler->Submit(recorded);
-        functions                = saved;
+        static bool *gPresentedPtr = nullptr;
+        gPresentedPtr              = &presentedCalled;
+        auto      &functions       = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
+        const auto saved           = functions;
+        functions.vkQueueSubmit2   = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) -> VkResult { return VK_ERROR_DEVICE_LOST; };
+        functions.vkQueuePresentKHR = [](VkQueue, const VkPresentInfoKHR *) -> VkResult {
+            if (gPresentedPtr)
+                *gPresentedPtr = true;
+            return VK_SUCCESS;
+        };
+        submitted     = context->SubmitFrame(recorded, presents);
+        functions     = saved;
+        gPresentedPtr = nullptr;
     }
-    terminalTeardown = true;
     EXPECT_TRUE(std::holds_alternative<SubmissionIndeterminate>(submitted));
     EXPECT_FALSE(recorded);
-    scheduler->RequestClose({0, 1});
-    Pump();
-    EXPECT_FALSE(scheduler->Empty());
-    EXPECT_TRUE(closed.empty());
-    EXPECT_EQ(output->presents, 0u);
-    EXPECT_EQ(output->closes, 0u);
-}
-
-TEST_P(FrameOutputs, SurfaceLostDuringResizeReportsOnceAndOtherOutputContinues)
-{
-    auto *first = Add({0, 1});
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(Add({1, 1}));
-    first->resizeFailure = PresentationResult{PresentationStatus::SURFACE_LOST, {GpuErrorCode::NATIVE_ERROR, -44}};
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(scheduler->RequestResize({0, 1}, {128, 80})));
-    std::array<OutputProgress, 2> progress;
-    ASSERT_EQ(scheduler->Pump(progress), 1u);
-    EXPECT_EQ(progress[0].kind, OutputProgressKind::FAILED);
-    EXPECT_EQ(progress[0].error.nativeCode, -44);
-    EXPECT_EQ(scheduler->Pump(progress), 0u);
-    EXPECT_EQ(first->resizes, 1u);
-    EXPECT_EQ(Render(scheduler->Snapshot()), 1u);
-    scheduler->RequestClose({0, 1});
-    EXPECT_TRUE(Until([&] { return closed.size() == 1 && completedCount == 1; }));
+    EXPECT_FALSE(presentedCalled);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
 }
 
 INSTANTIATE_TEST_SUITE_P(NativeCompilers, FrameOutputs, testing::Values(0u, 2u));

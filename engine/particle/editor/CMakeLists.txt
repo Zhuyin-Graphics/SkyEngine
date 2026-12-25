@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Engine/Particle)
+
 file(GLOB_RECURSE SRC_FILES src/* include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 

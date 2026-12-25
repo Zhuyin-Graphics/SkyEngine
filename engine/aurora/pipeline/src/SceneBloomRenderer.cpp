@@ -29,15 +29,15 @@ namespace sky::aurora {
 
     void SceneBloomRenderer::Reset()
     {
-        prefilter         = nullptr;
-        prefilter32f      = nullptr;
-        downsample        = nullptr;
-        anamorphicBlur    = nullptr;
-        anamorphicCombine = nullptr;
-        upsample          = nullptr;
-        composite         = nullptr;
-        composite32f      = nullptr;
-        linearSampler     = nullptr;
+        prefilter         = {};
+        prefilter32f      = {};
+        downsample        = {};
+        anamorphicBlur    = {};
+        anamorphicCombine = {};
+        upsample          = {};
+        composite         = {};
+        composite32f      = {};
+        linearSampler     = {};
         preparedInfo.reset();
     }
 
@@ -53,11 +53,11 @@ namespace sky::aurora {
             "FSPrefilter", "FSPrefilter32F", "FSDownsample", "FSAnamorphicBlur",
             "FSAnamorphicCombine", "FSUpsample", "FSComposite", "FSComposite32F",
         };
-        std::array<ShaderPtr, 8> staged{
+        std::array<ShaderHandle, 8> staged{
             prefilter, prefilter32f, downsample, anamorphicBlur, anamorphicCombine, upsample, composite, composite32f,
         };
         for (size_t i = 0; i < kEntries.size(); ++i) {
-            if (staged[i])
+            if (staged[i].IsValid())
                 continue;
             const ShaderTechnique technique{{"aurora/pipeline/Bloom.slang", "VSMain"}, {"aurora/pipeline/Bloom.slang", kEntries[i]}};
             const auto            compiled = CompileShaderTechnique(shaders, info.backend, technique);
@@ -66,7 +66,7 @@ namespace sky::aurora {
             const auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            staged[i] = std::get<ShaderPtr>(created);
+            staged[i] = std::get<ShaderHandle>(created);
         }
         // Commit all prepared programs atomically so partial failure never leaves stale epoch shaders.
         prefilter         = std::move(staged[0]);
@@ -83,7 +83,7 @@ namespace sky::aurora {
 
     FrameOperationResult SceneBloomRenderer::EnsureSampler(FrameGraphBuildContext &context)
     {
-        if (!linearSampler) {
+        if (!linearSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter    = Filter::LINEAR;
             desc.magFilter    = Filter::LINEAR;
@@ -94,13 +94,13 @@ namespace sky::aurora {
             const auto created = context.CreateSampler(desc);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            linearSampler = std::get<SamplerPtr>(created);
+            linearSampler = std::get<SamplerHandle>(created);
         }
         return FrameOperationComplete{};
     }
 
     FrameOperationResult SceneBloomRenderer::RunFullscreen(FrameGraphBuildContext    &context,
-                                                           const ShaderPtr           &shader,
+                                                           ShaderHandle               shader,
                                                            const shared::BloomParams &params,
                                                            GraphImageHandle           source,
                                                            GraphImageHandle           secondary,
@@ -149,7 +149,8 @@ namespace sky::aurora {
     {
         if (!settings.enabled || settings.intensity <= 0.f || extent.width < 2u || extent.height < 2u)
             return hdrColor;
-        if (!prefilter || !prefilter32f || !downsample || !anamorphicBlur || !anamorphicCombine || !upsample || !composite || !composite32f)
+        if (!prefilter.IsValid() || !prefilter32f.IsValid() || !downsample.IsValid() || !anamorphicBlur.IsValid() ||
+            !anamorphicCombine.IsValid() || !upsample.IsValid() || !composite.IsValid() || !composite32f.IsValid())
             return FrameError{FrameErrorCode::INVALID_STATE, "Bloom programs were not prepared before graph construction"};
         if (const auto result = EnsureSampler(context); const auto *error = std::get_if<FrameError>(&result))
             return *error;

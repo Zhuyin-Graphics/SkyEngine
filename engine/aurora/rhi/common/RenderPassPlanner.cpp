@@ -2,38 +2,16 @@
 
 #include <algorithm>
 #include <aurora/rdg/FrameBindings.h>
+#include <aurora/rdg/GraphIntervalSet.h>
 #include <limits>
 #include <unordered_set>
 
 namespace sky::aurora {
     namespace {
-        bool RangesOverlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) noexcept
-        {
-            return a0 < b1 && b0 < a1;
-        }
-
-        bool SubrangesOverlap(const ImageSubRange &a, const ImageSubRange &b) noexcept
-        {
-            const bool mipOverlap = a.baseLevel < b.baseLevel + b.levels && b.baseLevel < a.baseLevel + a.levels;
-            const bool lyrOverlap = a.baseLayer < b.baseLayer + b.layers && b.baseLayer < a.baseLayer + a.layers;
-            return mipOverlap && lyrOverlap;
-        }
-
         bool PassHasSideEffect(const FrameGraphPass &pass) noexcept
         {
             return std::visit([](const auto &p) { return p.sideEffect; }, pass);
         }
-
-        struct BufferHazardInterval {
-            uint32_t buffer = 0;
-            uint64_t begin  = 0;
-            uint64_t end    = 0;
-        };
-
-        struct ImageHazardRange {
-            uint32_t      image = 0;
-            ImageSubRange range{};
-        };
 
         struct PassHazardSummary {
             bool                              sideEffect = false;
@@ -42,40 +20,6 @@ namespace sky::aurora {
             std::vector<ImageHazardRange>     writeImages;
             std::vector<ImageHazardRange>     readImages;
         };
-
-        void CoalesceBufferIntervals(std::vector<BufferHazardInterval> &intervals)
-        {
-            if (intervals.size() <= 1)
-                return;
-            std::sort(intervals.begin(), intervals.end(), [](const BufferHazardInterval &a, const BufferHazardInterval &b) {
-                return a.buffer != b.buffer ? a.buffer < b.buffer : (a.begin != b.begin ? a.begin < b.begin : a.end < b.end);
-            });
-            size_t out = 0;
-            for (const auto &iv : intervals) {
-                if (out > 0 && intervals[out - 1].buffer == iv.buffer && intervals[out - 1].end >= iv.begin) {
-                    intervals[out - 1].end = std::max(intervals[out - 1].end, iv.end);
-                } else {
-                    intervals[out++] = iv;
-                }
-            }
-            intervals.resize(out);
-        }
-
-        void DeduplicateImageRanges(std::vector<ImageHazardRange> &ranges)
-        {
-            if (ranges.size() <= 1)
-                return;
-            std::sort(ranges.begin(), ranges.end(), [](const ImageHazardRange &a, const ImageHazardRange &b) {
-                return std::tie(a.image, a.range.baseLayer, a.range.layers, a.range.baseLevel, a.range.levels) <
-                       std::tie(b.image, b.range.baseLayer, b.range.layers, b.range.baseLevel, b.range.levels);
-            });
-            ranges.erase(std::unique(ranges.begin(), ranges.end(),
-                                     [](const ImageHazardRange &a, const ImageHazardRange &b) {
-                                         return a.image == b.image && a.range.baseLayer == b.range.baseLayer && a.range.layers == b.range.layers &&
-                                                a.range.baseLevel == b.range.baseLevel && a.range.levels == b.range.levels;
-                                     }),
-                         ranges.end());
-        }
 
         PassHazardSummary BuildPassHazardSummary(const FrameGraphPass &pass, const FramePassResourceUses &uses)
         {
@@ -100,58 +44,6 @@ namespace sky::aurora {
             DeduplicateImageRanges(s.writeImages);
             DeduplicateImageRanges(s.readImages);
             return s;
-        }
-
-        bool BufferIntervalSetsOverlap(const std::vector<BufferHazardInterval> &a, const std::vector<BufferHazardInterval> &b) noexcept
-        {
-            if (a.empty() || b.empty())
-                return false;
-            size_t i = 0;
-            size_t j = 0;
-            while (i < a.size() && j < b.size()) {
-                if (a[i].buffer < b[j].buffer) {
-                    ++i;
-                } else if (b[j].buffer < a[i].buffer) {
-                    ++j;
-                } else if (a[i].end <= b[j].begin) {
-                    ++i;
-                } else if (b[j].end <= a[i].begin) {
-                    ++j;
-                } else {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool ImageRangeSetsOverlap(const std::vector<ImageHazardRange> &a, const std::vector<ImageHazardRange> &b) noexcept
-        {
-            if (a.empty() || b.empty())
-                return false;
-            size_t i = 0;
-            size_t j = 0;
-            while (i < a.size() && j < b.size()) {
-                if (a[i].image < b[j].image) {
-                    ++i;
-                } else if (b[j].image < a[i].image) {
-                    ++j;
-                } else {
-                    const uint32_t img  = a[i].image;
-                    size_t         iEnd = i + 1;
-                    while (iEnd < a.size() && a[iEnd].image == img)
-                        ++iEnd;
-                    size_t jEnd = j + 1;
-                    while (jEnd < b.size() && b[jEnd].image == img)
-                        ++jEnd;
-                    for (size_t ia = i; ia < iEnd; ++ia)
-                        for (size_t jb = j; jb < jEnd; ++jb)
-                            if (SubrangesOverlap(a[ia].range, b[jb].range))
-                                return true;
-                    i = iEnd;
-                    j = jEnd;
-                }
-            }
-            return false;
         }
 
         bool PassesHaveHazard(const PassHazardSummary &a, const PassHazardSummary &b) noexcept

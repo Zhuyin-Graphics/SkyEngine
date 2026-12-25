@@ -1,4 +1,4 @@
-set(CURRENT_FOLDER Engine)
+set(CURRENT_FOLDER Engine/Interfaces)
 
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
@@ -13,5 +13,5 @@ sky_add_library(TARGET Vegetation STATIC
     PUBLIC_INC
         include
     LINK_LIBS
-        Framework
+        Core
 )

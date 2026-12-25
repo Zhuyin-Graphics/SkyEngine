@@ -3,19 +3,19 @@
 //
 
 #include "LauncherSceneTestHelper.h"
-#include "RendererShutdown.h"
 #include "ShaderArtifactTestHelper.h"
 #include <algorithm>
-#include <aurora/renderer/ISkeletalRigSource.h>
 #include <array>
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/PointLightComponent.h>
-#include <aurora/adaptor/renderer/IRuntimeSceneSource.h>
+#include <aurora/adaptor/renderer/ISceneProducer.h>
+#include <aurora/adaptor/renderer/RenderHostDriver.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
-#include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <chrono>
 #include <cstring>
@@ -38,7 +38,7 @@ using namespace sky::aurora;
 
 static_assert(!std::is_base_of_v<IModule, AuroraModule>);
 static_assert(std::is_base_of_v<IWindowEvent, AuroraModule>);
-static_assert(std::is_base_of_v<ILauncherSceneSource, AuroraModule>);
+static_assert(std::is_base_of_v<ISceneProducerHost, AuroraModule>);
 
 namespace {
     struct HostTrace {
@@ -140,18 +140,17 @@ namespace {
 
 TEST(RendererHostDrain, PausedNativePumpNeverWaitsForAnOSMessageToObserveCompletion)
 {
-    HostTrace                  trace;
-    HostRenderer               renderer(trace);
-    std::vector<EventPollMode> polls;
-    sky::aurora::detail::DrainRenderer(renderer, [&](EventPollMode mode) {
+    HostTrace    trace;
+    HostRenderer renderer(trace);
+    uint32_t     pumps = 0;
+    sky::aurora::DrainRenderer(renderer, [&]() {
         EXPECT_EQ(renderer.GetState(), RendererState::STOPPING);
-        EXPECT_EQ(mode, EventPollMode::NON_BLOCKING);
-        polls.push_back(mode);
+        ++pumps;
     });
     EXPECT_EQ(renderer.GetState(), RendererState::STOPPED);
     EXPECT_EQ(trace.polls, 2U);
     EXPECT_EQ(trace.stops, 1U);
-    ASSERT_EQ(polls.size(), 1U);
+    EXPECT_EQ(pumps, 1U);
 }
 
 TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
@@ -161,7 +160,7 @@ TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
     renderer.state = RendererState::STOPPED;
     renderer.terminalEvents.push_back(RendererFailure{17, {RendererErrorCode::DEVICE_LOST, "injected stopped renderer failure"}});
     renderer.terminalEvents.push_back(RendererStopped{});
-    sky::aurora::detail::DrainRenderer(renderer, [](EventPollMode) { ADD_FAILURE() << "terminal event drain must not pump native events"; });
+    sky::aurora::DrainRenderer(renderer, []() { ADD_FAILURE() << "terminal event drain must not pump native events"; });
     EXPECT_EQ(renderer.GetState(), RendererState::STOPPED);
     EXPECT_EQ(trace.stops, 1U);
     EXPECT_EQ(trace.polls, 0U);
@@ -172,7 +171,7 @@ TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
 TEST(RendererHost, PublishesOneOwnerAndDrainsBeforeUnregistering)
 {
     HostProvider provider;
-    RendererHost owner, duplicate;
+    RendererHost owner(MakePlatformRendererHostHooks()), duplicate(MakePlatformRendererHostHooks());
     ASSERT_FALSE(owner.Init(provider, {}));
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), owner.Get());
     EXPECT_TRUE(duplicate.Init(provider, {}));
@@ -192,7 +191,7 @@ TEST(RendererHost, FailedCreationLeavesNoPublishedOrPartiallyOwnedRenderer)
 {
     HostProvider provider;
     provider.fail = true;
-    RendererHost host;
+    RendererHost host(MakePlatformRendererHostHooks());
     const auto   error = host.Init(provider, {});
     ASSERT_TRUE(error);
     EXPECT_EQ(error->code, RendererErrorCode::OUT_OF_MEMORY);
@@ -301,6 +300,61 @@ TEST_F(AuroraModuleLifecycleTest, InvalidDescriptorCapacityArgumentsFailBeforePr
         EXPECT_EQ(source->configuration.samplerDescriptors, source->configuration.resourceDescriptors);
         EXPECT_EQ(source->configuration.descriptorSets, source->configuration.resourceDescriptors);
         module.Shutdown();
+    }
+}
+
+TEST_F(AuroraModuleLifecycleTest, VulkanBindingModeArgumentsReachProviderAndRejectInvalidValues)
+{
+    // Default binding mode is AUTO.
+    {
+        auto         provider = std::make_unique<HostProvider>();
+        const auto  *source   = provider.get();
+        AuroraModule module(std::move(provider), {});
+        ASSERT_TRUE(module.Init({}));
+        EXPECT_EQ(source->configuration.vulkan.bindingMode, VulkanBindingMode::AUTO);
+        module.Shutdown();
+    }
+
+    const std::array<std::pair<const char *, VulkanBindingMode>, 3> validModes{{
+        {"auto", VulkanBindingMode::AUTO},
+        {"descriptor-heap", VulkanBindingMode::DESCRIPTOR_HEAP},
+        {"descriptor-set", VulkanBindingMode::DESCRIPTOR_SET},
+    }};
+    for (const auto &[text, expected] : validModes) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = {"BindingModeTest", "--aurora-vulkan-binding-mode", text};
+        ASSERT_TRUE(module.Init(arguments)) << text;
+        EXPECT_EQ(source->configuration.vulkan.bindingMode, expected);
+        module.Shutdown();
+    }
+
+    for (const auto *badVal : {"", "legacy", "DESCRIPTOR_HEAP", "heap"}) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = {"BindingModeTest", "--aurora-vulkan-binding-mode", badVal};
+        EXPECT_FALSE(module.Init(arguments)) << badVal;
+        EXPECT_EQ(source->trace.creates, 0u);
+    }
+
+    // Missing value, duplicate flag, and '=' syntax are rejected before provider creation.
+    const std::array<std::vector<const char *>, 3> malformed{{
+        {"BindingModeTest", "--aurora-vulkan-binding-mode"},
+        {"BindingModeTest", "--aurora-vulkan-binding-mode", "auto", "--aurora-vulkan-binding-mode", "descriptor-set"},
+        {"BindingModeTest", "--aurora-vulkan-binding-mode=descriptor-set"},
+    }};
+    for (const auto &args : malformed) {
+        auto           provider = std::make_unique<HostProvider>();
+        const auto    *source   = provider.get();
+        AuroraModule   module(std::move(provider), {});
+        StartArguments arguments;
+        arguments.args = args;
+        EXPECT_FALSE(module.Init(arguments));
+        EXPECT_EQ(source->trace.creates, 0u);
     }
 }
 
@@ -563,13 +617,13 @@ namespace {
                         result.push_back(*value);
             return result;
         }
-        LauncherSceneRegistration RegisterSource(test::LauncherSceneSession::AppendFunction append,
+        SceneProducerRegistration RegisterSource(test::LauncherSceneSession::AppendFunction append,
                                                  test::LauncherSceneSession::EventFunction  event = {})
         {
-            const auto  result = module->RegisterSceneSession(std::make_shared<test::LauncherSceneSession>(std::move(append), std::move(event)));
-            const auto *registration = std::get_if<LauncherSceneRegistration>(&result);
+            const auto  result       = module->RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>(std::move(append), std::move(event)));
+            const auto *registration = std::get_if<SceneProducerRegistration>(&result);
             EXPECT_NE(registration, nullptr);
-            return registration ? *registration : LauncherSceneRegistration{};
+            return registration ? *registration : SceneProducerRegistration{};
         }
         std::filesystem::path          root;
         std::shared_ptr<LauncherTrace> trace = std::make_shared<LauncherTrace>();
@@ -599,7 +653,7 @@ TEST_F(LauncherSurfaceTest, DefaultVulkanPreferenceIsEnabledAndRenderPassOptionD
 TEST_F(LauncherSurfaceTest, ReplacementWaitsForExactRetirementAndRebindsTheExistingSceneAndView)
 {
     uint32_t sources = 0;
-    RegisterSource([&](FramePacket &, const LauncherSceneContext &context) {
+    RegisterSource([&](FramePacket &, const SceneProducerContext &context) {
         EXPECT_EQ(context.scene, (SceneId{0, 1}));
         ++sources;
     });
@@ -644,12 +698,12 @@ TEST_F(LauncherSurfaceTest, ReplacementWaitsForExactRetirementAndRebindsTheExist
 
 TEST_F(LauncherSurfaceTest, SceneSourceServicePublishesTheLauncherAndReleasesCapturesBeforeDrain)
 {
-    auto *service = Interface<ILauncherSceneSource>::Get();
-    ASSERT_EQ(service->GetApi(), static_cast<ILauncherSceneSource *>(module.get()));
+    auto *service = Interface<ISceneProducerHost>::Get();
+    ASSERT_EQ(service->GetApi(), static_cast<ISceneProducerHost *>(module.get()));
     auto               capture  = std::make_shared<int>(7);
     std::weak_ptr<int> retained = capture;
     uint32_t           calls    = 0;
-    RegisterSource([capture, &calls](FramePacket &, const LauncherSceneContext &context) {
+    RegisterSource([capture, &calls](FramePacket &, const SceneProducerContext &context) {
         EXPECT_EQ(*capture, 7);
         EXPECT_EQ(context.scene, (SceneId{0, 1}));
         ++calls;
@@ -671,20 +725,20 @@ TEST_F(LauncherSurfaceTest, SceneSourceServicePublishesTheLauncherAndReleasesCap
 TEST_F(LauncherSurfaceTest, SessionRegistrationRejectsNullCompetitionAndStaleOwners)
 {
     auto session = std::make_shared<test::LauncherSceneSession>(nullptr);
-    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneSession(nullptr)));
-    const auto first = module->RegisterSceneSession(session);
-    ASSERT_TRUE(std::holds_alternative<LauncherSceneRegistration>(first));
-    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneSession(session)));
-    const auto registration = std::get<LauncherSceneRegistration>(first);
+    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneProducer(nullptr)));
+    const auto first = module->RegisterSceneProducer(session);
+    ASSERT_TRUE(std::holds_alternative<SceneProducerRegistration>(first));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneProducer(session)));
+    const auto registration = std::get<SceneProducerRegistration>(first);
     auto       foreign      = registration;
     foreign.host            = Uuid::Create();
-    EXPECT_TRUE(module->UnregisterSceneSession(foreign));
-    ASSERT_FALSE(module->UnregisterSceneSession(registration));
-    const auto second = module->RegisterSceneSession(session);
-    ASSERT_TRUE(std::holds_alternative<LauncherSceneRegistration>(second));
-    EXPECT_NE(std::get<LauncherSceneRegistration>(second), registration);
-    EXPECT_TRUE(module->UnregisterSceneSession(registration));
-    EXPECT_FALSE(module->UnregisterSceneSession(std::get<LauncherSceneRegistration>(second)));
+    EXPECT_TRUE(module->UnregisterSceneProducer(foreign));
+    ASSERT_FALSE(module->UnregisterSceneProducer(registration));
+    const auto second = module->RegisterSceneProducer(session);
+    ASSERT_TRUE(std::holds_alternative<SceneProducerRegistration>(second));
+    EXPECT_NE(std::get<SceneProducerRegistration>(second), registration);
+    EXPECT_TRUE(module->UnregisterSceneProducer(registration));
+    EXPECT_FALSE(module->UnregisterSceneProducer(std::get<SceneProducerRegistration>(second)));
 }
 
 TEST_F(LauncherSurfaceTest, SessionOwnsCapturesUntilUnregistered)
@@ -692,11 +746,11 @@ TEST_F(LauncherSurfaceTest, SessionOwnsCapturesUntilUnregistered)
     auto               capture  = std::make_shared<int>(7);
     std::weak_ptr<int> retained = capture;
     const auto         registered =
-        module->RegisterSceneSession(std::make_shared<test::LauncherSceneSession>([capture](FramePacket &, const LauncherSceneContext &) {}));
-    ASSERT_TRUE(std::holds_alternative<LauncherSceneRegistration>(registered));
+        module->RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>([capture](FramePacket &, const SceneProducerContext &) {}));
+    ASSERT_TRUE(std::holds_alternative<SceneProducerRegistration>(registered));
     capture.reset();
     EXPECT_FALSE(retained.expired());
-    EXPECT_FALSE(module->UnregisterSceneSession(std::get<LauncherSceneRegistration>(registered)));
+    EXPECT_FALSE(module->UnregisterSceneProducer(std::get<SceneProducerRegistration>(registered)));
     EXPECT_TRUE(retained.expired());
 }
 
@@ -704,15 +758,15 @@ TEST_F(LauncherSurfaceTest, SelfRemovalKeepsTheCurrentCallAliveAndReplacementWai
 {
     auto                      capture  = std::make_shared<int>(7);
     std::weak_ptr<int>        retained = capture;
-    LauncherSceneRegistration first, second;
+    SceneProducerRegistration first, second;
     uint32_t                  calls = 0;
-    first                           = RegisterSource([&, capture](FramePacket &, const LauncherSceneContext &context) {
+    first                           = RegisterSource([&, capture](FramePacket &, const SceneProducerContext &context) {
         EXPECT_EQ(context.mainView, (ViewId{0, 1}));
         EXPECT_EQ(context.output, (ViewportId{0, 1}));
         EXPECT_EQ(context.extent.width, 64u);
         EXPECT_EQ(context.extent.height, 64u);
-        EXPECT_FALSE(module->UnregisterSceneSession(first));
-        second = RegisterSource([&](FramePacket &, const LauncherSceneContext &replacement) {
+        EXPECT_FALSE(module->UnregisterSceneProducer(first));
+        second = RegisterSource([&](FramePacket &, const SceneProducerContext &replacement) {
             EXPECT_EQ(replacement.scene, (SceneId{0, 2}));
             ++calls;
         });
@@ -738,7 +792,7 @@ TEST_F(LauncherSurfaceTest, SelfRemovalKeepsTheCurrentCallAliveAndReplacementWai
     const auto views = Commands<UpdateView>();
     ASSERT_FALSE(views.empty());
     EXPECT_EQ(views.back().desc.scene, (SceneId{0, 2}));
-    EXPECT_FALSE(module->UnregisterSceneSession(second));
+    EXPECT_FALSE(module->UnregisterSceneProducer(second));
     EXPECT_FALSE(failed);
 }
 
@@ -746,9 +800,9 @@ TEST_F(LauncherSurfaceTest, ShutdownFromAppendDefersDrainUntilTheCurrentCallRetu
 {
     auto               capture  = std::make_shared<int>(7);
     std::weak_ptr<int> retained = capture;
-    RegisterSource([&, capture](FramePacket &packet, const LauncherSceneContext &) {
+    RegisterSource([&, capture](FramePacket &packet, const SceneProducerContext &) {
         module->Shutdown();
-        EXPECT_EQ(Interface<ILauncherSceneSource>::Get()->GetApi(), nullptr);
+        EXPECT_EQ(Interface<ISceneProducerHost>::Get()->GetApi(), nullptr);
         EXPECT_FALSE(retained.expired());
         EXPECT_EQ(*capture, 7);
         packet.readbacks.clear();
@@ -776,7 +830,7 @@ TEST_F(LauncherSurfaceTest, SessionReceivesExactEntityRetirementsAndReusesBridge
     auto bridge = std::make_shared<RenderSceneBridge>(RendererInfo{API::VULKAN, 1}, std::make_shared<EmptyResources>());
     bridge->SetWorld(world.Get());
     RegisterSource(
-        [bridge](FramePacket &packet, const LauncherSceneContext &context) {
+        [bridge](FramePacket &packet, const SceneProducerContext &context) {
             EXPECT_FALSE(bridge->Append(packet, context.scene, context.output));
             EXPECT_TRUE(bridge->GetIssues().empty());
         },
@@ -834,7 +888,7 @@ TEST_F(LauncherSurfaceTest, DefaultWorldPresentsWithoutTickingSimulationAndYield
     EXPECT_EQ(cameras.back().desc.output, (ViewportId{0, 1}));
     EXPECT_GT(cameras.back().revision, 0u);
     uint32_t   explicitCalls = 0;
-    const auto explicitOwner = RegisterSource([&](FramePacket &, const LauncherSceneContext &context) {
+    const auto explicitOwner = RegisterSource([&](FramePacket &, const SceneProducerContext &context) {
         EXPECT_EQ(context.scene, (SceneId{0, 2}));
         ++explicitCalls;
     });
@@ -844,7 +898,7 @@ TEST_F(LauncherSurfaceTest, DefaultWorldPresentsWithoutTickingSimulationAndYield
     module->Tick(0);
     EXPECT_EQ(explicitCalls, 1u);
     EXPECT_EQ(Commands<CreateRenderEntity>().size(), 1u);
-    EXPECT_FALSE(module->UnregisterSceneSession(explicitOwner));
+    EXPECT_FALSE(module->UnregisterSceneProducer(explicitOwner));
     module->Tick(0);
     trace->events.push_back(SceneDestroyed{{0, 2}});
     module->Tick(0);
@@ -875,12 +929,12 @@ TEST_F(LauncherSurfaceTest, ProviderOnlyDoesNotPublishALauncherSceneSource)
         args.args.push_back(value.c_str());
     }
     ASSERT_TRUE(module->Init(args));
-    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneSession(std::make_shared<test::LauncherSceneSession>(nullptr))));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(module->RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>(nullptr))));
     EXPECT_NE(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
-    EXPECT_EQ(Interface<ILauncherSceneSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISceneProducerHost>::Get()->GetApi(), nullptr);
     module->Shutdown();
-    EXPECT_EQ(Interface<ILauncherSceneSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISceneProducerHost>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
 }
 
@@ -892,27 +946,27 @@ TEST_F(LauncherSurfaceTest, FailedLauncherInitCannotRegisterOrPublishASession)
     module         = std::make_unique<AuroraModule>(std::move(provider), FileSystemPtr{});
     EXPECT_FALSE(module->Init({}));
     EXPECT_TRUE(failed);
-    const auto result = module->RegisterSceneSession(std::make_shared<test::LauncherSceneSession>(nullptr));
+    const auto result = module->RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>(nullptr));
     EXPECT_TRUE(std::holds_alternative<RendererError>(result));
-    EXPECT_EQ(Interface<ILauncherSceneSource>::Get()->GetApi(), nullptr);
+    EXPECT_EQ(Interface<ISceneProducerHost>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), nullptr);
     EXPECT_EQ(Interface<IRendererProvider>::Get()->GetApi(), nullptr);
 }
 
 TEST_F(LauncherSurfaceTest, CompetingSceneSourceIsNeitherReplacedNorUnregistered)
 {
-    class OtherSource final : public ILauncherSceneSource {
+    class OtherSource final : public ISceneProducerHost {
     public:
-        std::variant<RendererError, LauncherSceneRegistration> RegisterSceneSession(std::shared_ptr<ILauncherSceneSession>) override
+        std::variant<RendererError, SceneProducerRegistration> RegisterSceneProducer(std::shared_ptr<ISceneProducer>) override
         {
             return RendererError{RendererErrorCode::NOT_READY};
         }
-        std::optional<RendererError> UnregisterSceneSession(LauncherSceneRegistration) override
+        std::optional<RendererError> UnregisterSceneProducer(SceneProducerRegistration) override
         {
             return RendererError{RendererErrorCode::STALE_HANDLE};
         }
     } other;
-    auto *service = Interface<ILauncherSceneSource>::Get();
+    auto *service = Interface<ISceneProducerHost>::Get();
     service->Register(other);
     module->Shutdown();
     EXPECT_EQ(service->GetApi(), &other);
@@ -938,17 +992,17 @@ TEST_F(LauncherSurfaceTest, PendingNativeBorrowStaysAliveThroughShutdownDrain)
 }
 
 namespace {
-    class ProjectSceneSource final : public IRuntimeSceneSource {
+    class ProjectSceneSource final : public ISceneProducer {
     public:
         ProjectSceneSource()
         {
-            Interface<IRuntimeSceneSource>::Get()->Register(*this);
+            Interface<ISceneProducer>::Get()->Register(*this);
         }
         ~ProjectSceneSource() override
         {
-            Interface<IRuntimeSceneSource>::Get()->UnRegister();
+            Interface<ISceneProducer>::Get()->UnRegister();
         }
-        std::optional<RendererError> Append(FramePacket &packet, const RuntimeSceneContext &value) override
+        std::optional<RendererError> Append(FramePacket &packet, const SceneProducerContext &value) override
         {
             ++appends;
             context = value;
@@ -959,14 +1013,14 @@ namespace {
             camera.scene          = value.scene;
             camera.output         = value.output;
             camera.cameraPosition = {3, 4, 5};
-            packet.commands.push_back(UpdateView{value.view, camera, 1});
+            packet.commands.push_back(UpdateView{value.mainView, camera, 1});
             return {};
         }
         void OnRendererEvent(const RendererEvent &) override
         {
             ++events;
         }
-        RuntimeSceneContext   context;
+        SceneProducerContext  context;
         std::vector<uint64_t> sequences;
         uint32_t              appends = 0, events = 0;
         bool                  fail = false;
@@ -979,7 +1033,7 @@ TEST_F(LauncherSurfaceTest, ProjectSourceUsesHostContextAndDoesNotAppendAgainWhi
     module->Tick(.016f);
     ASSERT_EQ(source.appends, 1u);
     EXPECT_EQ(source.context.scene, (SceneId{0, 1}));
-    EXPECT_EQ(source.context.view, (ViewId{0, 1}));
+    EXPECT_EQ(source.context.mainView, (ViewId{0, 1}));
     EXPECT_EQ(source.context.output, (ViewportId{0, 1}));
     trace->busy = true;
     module->Tick(.016f);
@@ -1009,7 +1063,7 @@ TEST_F(LauncherSurfaceTest, ExplicitSessionTakesPriorityOverProjectSource)
 {
     ProjectSceneSource source;
     uint32_t           calls = 0;
-    RegisterSource([&](FramePacket &, const LauncherSceneContext &) { ++calls; });
+    RegisterSource([&](FramePacket &, const SceneProducerContext &) { ++calls; });
     module->Tick(0);
     EXPECT_EQ(calls, 1u);
     EXPECT_EQ(source.appends, 0u);
@@ -1042,7 +1096,7 @@ TEST_F(LauncherSurfaceTest, UnregisteredProjectIsNotCalledByLaterHostTicks)
 TEST_F(LauncherSurfaceTest, CameraUpdatesDuringSurfaceLossAreCoalescedAndRebound)
 {
     float camera = 1;
-    RegisterSource([&](FramePacket &packet, const LauncherSceneContext &context) {
+    RegisterSource([&](FramePacket &packet, const SceneProducerContext &context) {
         ViewDesc description;
         description.scene          = context.scene;
         description.output         = context.output;
@@ -1120,7 +1174,7 @@ TEST_F(LauncherSurfaceTest, SurfaceFailureRequestsReplacementWithoutStoppingTheL
 
 TEST_F(LauncherSurfaceTest, CloseFromSceneSourceDoesNotSubmitThePacketReentrantly)
 {
-    RegisterSource([&](FramePacket &, const LauncherSceneContext &) { module->OnWindowClose(&window); });
+    RegisterSource([&](FramePacket &, const SceneProducerContext &) { module->OnWindowClose(&window); });
     module->Tick(0);
     EXPECT_EQ(Commands<CreateViewport>().size(), 1u);
     EXPECT_EQ(Commands<DestroyViewport>().size(), 1u);
@@ -1128,197 +1182,79 @@ TEST_F(LauncherSurfaceTest, CloseFromSceneSourceDoesNotSubmitThePacketReentrantl
     EXPECT_FALSE(failed);
 }
 
-namespace {
-    class UiBuildCapture final : public FrameGraphBuildContext {
-    public:
-        explicit UiBuildCapture(API backend)
-        {
-            inputs.lease.context.backend = backend;
-            target.output.viewport       = {0, 1};
-            target.output.extent         = {256, 128};
-            target.color                 = {1, 0};
-            if (backend == API::METAL || backend == API::DX12)
-                target.logicalToClip.v[5] = -1;
-        }
-        const FrameBuildInputs &GetInputs() const override
-        {
-            return inputs;
-        }
-        std::optional<FrameRenderTarget> GetOutput(ViewportId id) const override
-        {
-            return id == target.output.viewport ? std::optional{target} : std::nullopt;
-        }
-        std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef) const override
-        {
-            return {};
-        }
-        std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &) const override
-        {
-            return GraphImageHandle{1, 1};
-        }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &code) override
-        {
-            // This CPU capture varies coordinate conventions without creating a native shader.
-            EXPECT_EQ(code.backend, API::METAL);
-            return ShaderPtr(new Shader);
-        }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override
-        {
-            return SamplerPtr(new Sampler);
-        }
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t = 0) override
-        {
-            if (usage.TestBit(BufferUsageFlagBit::VERTEX)) {
-                vertices.resize(bytes.size() / sizeof(RenderUiVertex));
-                std::memcpy(vertices.data(), bytes.data(), bytes.size());
-            }
-            return RasterBufferRange{{1, nextBuffer++}, 0, bytes.size()};
-        }
-        std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType) override
-        {
-            ADD_FAILURE() << "UI pass has no uniform buffers";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *) override
-        {
-            ADD_FAILURE() << "UI pass has no scene extraction";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Copy(BufferCopyPass) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Copy(BufferImageCopyPass) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Custom(FrameCustomPass) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult ClearImage(ClearImagePass) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Export(GraphBufferExport) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Export(GraphImageHandle image) override
-        {
-            if (image != target.color)
-                return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-            target.exportRequested = true;
-            return FrameOperationComplete{};
-        }
-        std::variant<FrameError, GraphImageHandle> CreateImage(const Image::Descriptor &) override
-        {
-            ADD_FAILURE() << "UI pass uses imported images";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameOperationResult Raster(FrameRasterPass pass) override
-        {
-            rasters.push_back(std::move(pass));
-            return FrameOperationComplete{};
-        }
-        FrameOperationResult Compute(FrameComputePass) override
-        {
-            ADD_FAILURE() << "UI pass has no compute work";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameBuildInputs             inputs;
-        FrameRenderTarget            target;
-        std::vector<RenderUiVertex>  vertices;
-        std::vector<FrameRasterPass> rasters;
-        uint32_t                     nextBuffer = 0;
-    };
-} // namespace
-
-TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRows)
+TEST(RenderHostDriverTest, AccumulatesSanitizedDeltaPacesInFlightAndDrainsTargetSceneRetirements)
 {
-    RenderUiSnapshot snapshot;
-    snapshot.output   = {0, 1};
-    snapshot.vertices = {{0, 0}, {1, 0}, {0, 1}};
-    snapshot.indices  = {0, 1, 2};
-    const RenderResourceKey white{Uuid::Create(), 1, 0, 1};
-    for (const auto clip : {std::array{.125f, .125f, .75f, .375f}, std::array{.125f, .625f, .75f, .875f}})
-        snapshot.draws.push_back({.firstIndex = 0, .indexCount = 3, .clip = clip, .image = white});
-    const auto encoded = EncodeRenderUiSnapshot(Name("ui.clip"), snapshot);
-    ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
-    constexpr std::string_view     source = R"MSL(
-        #include <metal_stdlib>
-        using namespace metal;
-        struct UiInput { float2 position [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 color [[attribute(2)]]; };
-        struct UiVarying { float4 position [[position]]; float2 uv; float4 color; };
-        vertex UiVarying VSMain(UiInput input [[stage_in]]) {
-            return {float4(input.position, 0, 1), input.uv, input.color};
+    RenderHostDriver driver(2);
+    EXPECT_TRUE(driver.CanBuildPacket());
+    driver.AccumulateDelta(-5.f);
+    driver.AccumulateDelta(std::numeric_limits<float>::quiet_NaN());
+    driver.AccumulateDelta(0.25f);
+    driver.AccumulateDelta(0.50f);
+    auto first = driver.CreateFramePacket();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->sequence, 1u);
+    EXPECT_DOUBLE_EQ(first->timeSeconds, 0.75);
+    EXPECT_FLOAT_EQ(first->deltaSeconds, 0.75f);
+
+    auto second = driver.CreateFramePacket();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->sequence, 2u);
+    EXPECT_DOUBLE_EQ(second->timeSeconds, 0.75);
+    EXPECT_FLOAT_EQ(second->deltaSeconds, 0.f);
+
+    class DriverTestRenderer final : public IRenderer {
+    public:
+        PacketSubmitResult TrySubmit(std::unique_ptr<FramePacket> &packet) override
+        {
+            packet.reset();
+            return {.status = PacketSubmitStatus::ACCEPTED};
         }
-        fragment float4 FSMain(UiVarying input [[stage_in]], texture2d<float> image [[texture(0)]], sampler imageSampler [[sampler(1)]]) {
-            return image.sample(imageSampler, input.uv) * input.color;
+        size_t PollEvents(std::span<RendererEvent>) override
+        {
+            return 0;
         }
-    )MSL";
-    const std::span<const uint8_t> bytes{reinterpret_cast<const uint8_t *>(source.data()), source.size()};
-    ShaderResource                 image{"image", ShaderResourceType::SAMPLED_IMAGE, 3, 0, 1};
-    image.texture          = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4, false, false};
-    image.stages           = ShaderStageFlagBit::FS;
-    image.declarationOwner = "adaptor-test/Ui.metal";
-    ShaderResource sampler{"imageSampler", ShaderResourceType::SAMPLER, 3, 1, 1};
-    sampler.sampler          = ShaderSamplerType::REGULAR;
-    sampler.stages           = ShaderStageFlagBit::FS;
-    sampler.declarationOwner = image.declarationOwner;
-    ShaderReflection vertexReflection, fragmentReflection;
-    vertexReflection.declarations = fragmentReflection.declarations = {image, sampler};
-    fragmentReflection.resources                                    = {image, sampler};
-    fragmentReflection.nativeBindings                               = {{3, 0, ShaderStageFlagBit::FS, 0}, {3, 1, ShaderStageFlagBit::FS, 1}};
-    fragmentReflection.nativeBindings[0].category                   = ShaderNativeCategory::METAL_TEXTURE;
-    fragmentReflection.nativeBindings[1].category                   = ShaderNativeCategory::METAL_SAMPLER;
-    RenderTechniqueData program;
-    program.backend = API::METAL;
-    program.vertex =
-        test::MakeTestShaderArtifact(ShaderTarget::MSL, ShaderStageFlagBit::VS, bytes, "VSMain", std::move(vertexReflection), image.declarationOwner);
-    program.fragment = test::MakeTestShaderArtifact(ShaderTarget::MSL, ShaderStageFlagBit::FS, bytes, "FSMain", std::move(fragmentReflection),
-                                                    image.declarationOwner);
-    ASSERT_TRUE(program.vertex);
-    ASSERT_TRUE(program.fragment);
-    std::string error;
-    ASSERT_TRUE(MergeShaderReflections(program.vertex->reflection, program.reflection, error)) << error;
-    ASSERT_TRUE(MergeShaderReflections(program.fragment->reflection, program.reflection, error)) << error;
-    for (const auto backend : {API::METAL, API::DX12, API::VULKAN}) {
-        SCOPED_TRACE(static_cast<uint32_t>(backend));
-        auto created = CreateUiRenderFeature(Name("ui.clip"), program);
-        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<IFrameGraphFeature>>(created));
-        auto           feature = std::get<std::shared_ptr<IFrameGraphFeature>>(created);
-        UiBuildCapture context(backend);
-        const auto     result = feature->BuildFrame(context, std::get<FrameExtensionPayload>(encoded));
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result));
-        EXPECT_TRUE(context.target.exportRequested);
-        ASSERT_EQ(context.rasters.size(), 1u);
-        ASSERT_EQ(context.rasters.front().draws.size(), 2u);
-        for (size_t draw = 0; draw < 2; ++draw) {
-            const auto &scissor = context.rasters.front().draws[draw].scissor;
-            EXPECT_EQ(scissor.offset.x, 32);
-            EXPECT_EQ(scissor.offset.y, draw == 0 ? 16 : 80);
-            EXPECT_EQ(scissor.extent.width, 160u);
-            EXPECT_EQ(scissor.extent.height, 32u);
+        RendererState GetState() const override
+        {
+            return RendererState::RUNNING;
         }
-        ASSERT_EQ(context.vertices.size(), 3u);
-        EXPECT_EQ(context.vertices.front().y, backend == API::VULKAN ? -1.f : 1.f);
-        UiBuildCapture   emptyContext(backend);
-        RenderUiSnapshot emptySnapshot;
-        emptySnapshot.output    = emptyContext.target.output.viewport;
-        const auto emptyPayload = EncodeRenderUiSnapshot(Name("ui.clip"), emptySnapshot);
-        ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(emptyPayload));
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->BuildFrame(emptyContext, std::get<FrameExtensionPayload>(emptyPayload))));
-        ASSERT_EQ(emptyContext.rasters.size(), 1u);
-        EXPECT_TRUE(emptyContext.rasters.front().draws.empty());
-        EXPECT_EQ(emptyContext.rasters.front().load, LoadOp::CLEAR);
-        EXPECT_TRUE(emptyContext.target.exportRequested);
-        feature->OnRetired();
-    }
+        RendererInfo GetInfo() const override
+        {
+            return {API::VULKAN, 1};
+        }
+        void RequestShutdown() override
+        {
+        }
+    };
+    DriverTestRenderer renderer;
+    EXPECT_EQ(driver.TrySubmit(renderer, first).status, PacketSubmitStatus::ACCEPTED);
+    EXPECT_TRUE(driver.CanBuildPacket());
+    EXPECT_EQ(driver.TrySubmit(renderer, second).status, PacketSubmitStatus::ACCEPTED);
+    EXPECT_FALSE(driver.CanBuildPacket());
+
+    auto third = driver.CreateFramePacket();
+    EXPECT_EQ(driver.TrySubmit(renderer, third).status, PacketSubmitStatus::BUSY);
+    ASSERT_NE(third, nullptr);
+    driver.ObserveEvent(FrameCompleted{1, 1});
+    EXPECT_TRUE(driver.CanBuildPacket());
+    EXPECT_EQ(driver.TrySubmit(renderer, third).status, PacketSubmitStatus::ACCEPTED);
+
+    const RenderFeatureId targetScene{BuiltinRenderFeatureIndex::RUNTIME_SCENE, 1};
+    const RenderFeatureId siblingScene{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
+    SceneExtensionRetirementQueue::Get()->Request({20, 1}, targetScene);
+    SceneExtensionRetirementQueue::Get()->Request({21, 1}, siblingScene);
+
+    FramePacket extPacket;
+    ASSERT_FALSE(RenderHostDriver::AppendSceneExtensions(extPacket, targetScene, 1, {API::VULKAN, 1}, nullptr, {}, {}));
+    ASSERT_EQ(extPacket.featureCommands.size(), 1u);
+    const auto *retired = std::get_if<RetireSceneExtension>(&extPacket.featureCommands.front());
+    ASSERT_NE(retired, nullptr);
+    EXPECT_EQ(retired->id, (RenderFeatureId{20, 1}));
+    EXPECT_EQ(retired->scene, targetScene);
+
+    std::vector<SceneExtensionRetirement> remaining;
+    SceneExtensionRetirementQueue::Get()->Drain(siblingScene, remaining);
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining.front().extension, (RenderFeatureId{21, 1}));
 }
 
 TEST(RendererWorkerDefaults, BoundedHeuristicScalesWithCoreCount)
@@ -1403,4 +1339,30 @@ TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAlia
         EXPECT_FALSE(module.Init(args));
         module.Shutdown();
     }
+}
+
+TEST(SceneExtensionRetirementQueueTest, SelectiveDrainPreservesOtherScenes)
+{
+    auto *queue = SceneExtensionRetirementQueue::Get();
+    std::vector<SceneExtensionRetirement> leftover;
+    queue->Drain(leftover);
+
+    const RenderFeatureId runtimeScene{10, 1};
+    const RenderFeatureId editorScene{20, 1};
+    const RenderFeatureId extA{30, 1};
+    const RenderFeatureId extB{40, 2};
+    queue->Request(extA, runtimeScene);
+    queue->Request(extB, editorScene);
+
+    std::vector<SceneExtensionRetirement> runtimeOut;
+    queue->Drain(runtimeScene, runtimeOut);
+    ASSERT_EQ(runtimeOut.size(), 1u);
+    EXPECT_EQ(runtimeOut.front().extension, extA);
+    EXPECT_EQ(runtimeOut.front().scene, runtimeScene);
+
+    std::vector<SceneExtensionRetirement> editorOut;
+    queue->Drain(editorScene, editorOut);
+    ASSERT_EQ(editorOut.size(), 1u);
+    EXPECT_EQ(editorOut.front().extension, extB);
+    EXPECT_EQ(editorOut.front().scene, editorScene);
 }

@@ -13,7 +13,6 @@
 #include "graph/FrameGraphBuilder.h"
 #include <D3D12Device.h>
 #include <algorithm>
-#include <aurora/rdg/DeviceFrameContext.h>
 #include <d3d12sdklayers.h>
 #include <utility>
 
@@ -57,13 +56,13 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.deviceEpoch = 139;
-            info.parallelNum = 3;
+            workerCount = 3;
             ResetContext();
         }
         void TearDown() override
         {
             context.reset();
+            pool.reset();
             debug.Reset();
             gputest::ReleaseSharedDevice(device);
             device = nullptr;
@@ -71,16 +70,21 @@ namespace {
         void ResetContext()
         {
             context.reset();
-            context.reset(device->CreateFrameContext(info));
+            pool.reset();
+            if (workerCount > 1)
+                pool = std::make_unique<ThreadPool>(workerCount);
+            context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
         }
-        BufferPtr BufferOf(bool upload, uint64_t size = 1024)
+        BufferHandle BufferOf(bool upload, uint64_t size = 1024)
         {
-            Buffer::Descriptor desc;
-            desc.size   = size;
-            desc.memory = upload || GetParam() != 2 ? MemoryType::CPU_ONLY : MemoryType::GPU_TO_CPU;
-            desc.usage  = upload ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST;
-            return BufferPtr(device->CreateBuffer(desc));
+            const auto memory = upload || GetParam() != 2 ? MemoryType::CPU_ONLY : MemoryType::GPU_TO_CPU;
+            const auto usage  = upload ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST;
+            return CreateBackendBuffer(*context, size, usage, memory);
+        }
+        void WriteBytes(BufferHandle buffer, uint64_t offset, std::span<const uint8_t> data)
+        {
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(buffer, offset, std::as_bytes(data))));
         }
         FrameGraphImage ImageOf()
         {
@@ -90,14 +94,14 @@ namespace {
             image.descriptor.mipLevels   = 4;
             image.descriptor.arrayLayers = 2;
             image.descriptor.usage       = ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::RENDER_TARGET;
-            image.image                  = ImagePtr(device->CreateImage(image.descriptor));
-            EXPECT_TRUE(image.image);
+            image.image                  = CreateBackendImage(*context, image.descriptor);
+            EXPECT_TRUE(image.image.IsValid());
             return image;
         }
-        GraphBufferHandle Import(FrameGraphBuilder &builder, BufferPtr buffer, bool upload)
+        GraphBufferHandle Import(FrameGraphBuilder &builder, BufferHandle buffer, bool upload)
         {
             const auto state    = upload ? CopyBufferState::HOST_WRITE : CopyBufferState::HOST_READ;
-            auto       imported = builder.Import(std::move(buffer), state, state, upload);
+            auto       imported = ImportBackendBuffer(builder, *context, buffer, state, state, upload);
             EXPECT_TRUE(std::holds_alternative<GraphBufferHandle>(imported));
             auto *handle = std::get_if<GraphBufferHandle>(&imported);
             return handle ? *handle : GraphBufferHandle{};
@@ -108,6 +112,27 @@ namespace {
             EXPECT_TRUE(std::holds_alternative<GraphImageHandle>(imported));
             auto *handle = std::get_if<GraphImageHandle>(&imported);
             return handle ? *handle : GraphImageHandle{};
+        }
+        ResolvedFrameGraphHandles ResolvedFor(const FrameGraphData &data)
+        {
+            ResolvedFrameGraphHandles resolved;
+            resolved.buffers.resize(data.buffers.size());
+            for (size_t i = 0; i < data.buffers.size(); ++i) {
+                if (data.buffers[i].transient)
+                    continue;
+                Buffer::Descriptor desc{};
+                desc.size           = data.buffers[i].size;
+                desc.usage          = data.buffers[i].usage;
+                desc.memory         = MemoryType::GPU_ONLY;
+                resolved.buffers[i] = BufferPtr(device->CreateBuffer(desc));
+            }
+            resolved.images.resize(data.images.size());
+            for (size_t i = 0; i < data.images.size(); ++i) {
+                if (data.images[i].transient)
+                    continue;
+                resolved.images[i] = FrameImageBacking(ImagePtr(device->CreateImage(data.images[i].descriptor)));
+            }
+            return resolved;
         }
         BufferImageCopy Region(uint32_t mip, uint32_t layer, uint64_t offset = 0)
         {
@@ -124,16 +149,18 @@ namespace {
             auto *graph = std::get_if<std::shared_ptr<const FrozenFrameGraph>>(&frozen);
             return graph ? std::move(*graph) : nullptr;
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            auto begin = context->TryBeginSlot();
-            EXPECT_TRUE(std::holds_alternative<DeviceFrameLease>(begin));
-            auto *lease = std::get_if<DeviceFrameLease>(&begin);
-            return lease ? *lease : DeviceFrameLease{};
+            auto begin = context->BeginFrameSlot();
+            EXPECT_TRUE(std::holds_alternative<BackendFrameSlot>(begin));
+            auto *lease = std::get_if<BackendFrameSlot>(&begin);
+            return lease ? *lease : BackendFrameSlot{};
         }
-        bool Execute(std::shared_ptr<const FrozenFrameGraph> graph, const std::function<void(const BackendCompiledFrame &)> &inspect = {})
+        bool Execute(std::shared_ptr<const FrozenFrameGraph>                 graph,
+                     const std::function<void(const BackendCompiledFrame &)> &inspect   = {},
+                     std::span<const ReadbackRequest>                         readbacks = {})
         {
-            auto  compiled = context->Compile(Begin(), graph);
+            auto  compiled = context->CompileFrame(Begin(), graph);
             auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
             if (!plan) {
                 ADD_FAILURE() << "Compile failed";
@@ -142,7 +169,7 @@ namespace {
             if (inspect)
                 inspect(**plan);
             graph.reset();
-            auto  dispatched = context->Dispatch(*plan);
+            auto  dispatched = context->DispatchEncode(*plan, pool.get());
             auto *ticket     = std::get_if<EncodingTicket>(&dispatched);
             if (!ticket) {
                 ADD_FAILURE() << "Dispatch failed";
@@ -150,20 +177,20 @@ namespace {
             }
             const auto start     = std::chrono::steady_clock::now();
             const auto deadline  = start + 5s;
-            auto       collected = context->TryCollect(*ticket);
+            auto       collected = context->TryCollectEncode(*ticket);
             while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
                 gputest::PollWait(start);
-                collected = context->TryCollect(*ticket);
+                collected = context->TryCollectEncode(*ticket);
             }
             auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
-            if (!recording || !std::holds_alternative<SubmissionAccepted>(context->Submit(*recording))) {
+            if (!recording || !std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording, {}, readbacks))) {
                 ADD_FAILURE() << "Recording/submission failed";
                 return false;
             }
             std::array<FrameCompletion, 1> completed;
             const auto                     pollStart = std::chrono::steady_clock::now();
             while (std::chrono::steady_clock::now() < deadline) {
-                if (context->PollCompleted(completed)) {
+                if (context->PollCompletedFrames(completed)) {
                     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
                     return completed[0].status == FrameCompletionStatus::COMPLETE;
                 }
@@ -184,10 +211,12 @@ namespace {
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, 32})));
             return Freeze(builder);
         }
-        Device                             *device = nullptr;
-        DeviceFrameContextInitInfo          info;
-        std::unique_ptr<DeviceFrameContext> context;
-        ComPtr<ID3D12InfoQueue>             debug;
+        Device                         *device      = nullptr;
+        RenderBackendInit               info;
+        uint32_t                        workerCount = 3;
+        std::unique_ptr<ThreadPool>     pool;
+        std::unique_ptr<IRenderBackend> context;
+        ComPtr<ID3D12InfoQueue>         debug;
     };
     class ImageState : public ImageSubresource {};
 } // namespace
@@ -195,19 +224,16 @@ namespace {
 TEST_P(ImageSubresource, NonPowerOfTwoMipsAndLayersRoundTripInSerialAndParallel)
 {
     for (const auto workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
         FrameGraphBuilder builder;
-        auto              upload   = BufferOf(true);
+        const auto        upload   = BufferOf(true);
         const auto        readback = BufferOf(false);
-        ASSERT_TRUE(upload && readback);
+        ASSERT_TRUE(upload.IsValid() && readback.IsValid());
         std::array<uint8_t, 1024> bytes;
         for (uint32_t i = 0; i < bytes.size(); ++i)
             bytes[i] = static_cast<uint8_t>((i * 17u + i / 13u) % 251u);
-        auto *mapped = upload->Map();
-        ASSERT_TRUE(mapped);
-        std::memcpy(mapped, bytes.data(), bytes.size());
-        upload->UnMap();
+        WriteBytes(upload, 0, bytes);
         const auto source      = Import(builder, upload, true);
         const auto destination = Import(builder, readback, false);
         auto       storage     = ImageOf();
@@ -230,32 +256,30 @@ TEST_P(ImageSubresource, NonPowerOfTwoMipsAndLayersRoundTripInSerialAndParallel)
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
         auto graph    = Freeze(builder);
         storage.image = {};
-        upload.Reset(nullptr);
-        ASSERT_TRUE(Execute(std::move(graph)));
-        mapped = readback->Map();
-        ASSERT_TRUE(mapped);
+        const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 1024)};
+        ASSERT_TRUE(Execute(std::move(graph), {}, readbacks));
+        const auto mapped = TakeReadbackBytes(*context);
+        ASSERT_EQ(mapped.size(), 1024u);
         for (const auto &[begin, size] : ranges)
-            EXPECT_EQ(std::memcmp(mapped + begin, bytes.data() + begin, size), 0) << begin << ", " << size;
-        readback->UnMap();
+            EXPECT_EQ(std::memcmp(mapped.data() + begin, bytes.data() + begin, size), 0) << begin << ", " << size;
     }
 }
 
 TEST_P(ImageSubresource, CullingTracksEachSubresourceAndEarlierReadVersions)
 {
     FrameGraphBuilder builder;
-    auto              upload   = BufferOf(true);
+    const auto        upload   = BufferOf(true);
     const auto        readback = BufferOf(false);
-    ASSERT_TRUE(upload && readback);
-    auto *mapped = upload->Map();
-    ASSERT_TRUE(mapped);
-    std::fill_n(mapped, 32, uint8_t{31});
-    std::fill_n(mapped + 32, 32, uint8_t{67});
-    std::fill_n(mapped + 64, 32, uint8_t{113});
-    upload->UnMap();
+    ASSERT_TRUE(upload.IsValid() && readback.IsValid());
+    std::array<uint8_t, 96> init{};
+    std::fill_n(init.data(), 32, uint8_t{31});
+    std::fill_n(init.data() + 32, 32, uint8_t{67});
+    std::fill_n(init.data() + 64, 32, uint8_t{113});
+    WriteBytes(upload, 0, init);
     const auto source     = Import(builder, upload, true);
     const auto output     = Import(builder, readback, false);
-    auto       dead       = BufferOf(true);
-    auto       deadImport = builder.Import(dead, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, false);
+    const auto dead       = BufferOf(true);
+    auto       deadImport = ImportBackendBuffer(builder, *context, dead, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(deadImport));
     const auto storage = ImageOf();
     const auto image   = Import(builder, storage);
@@ -274,16 +298,16 @@ TEST_P(ImageSubresource, CullingTracksEachSubresourceAndEarlierReadVersions)
     const auto analyzed = AnalyzeFrameGraph(*graph);
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
     EXPECT_EQ(std::get<FrameGraphAnalysis>(analyzed).livePasses, (std::vector<uint32_t>{1, 2, 3, 4, 5, 6}));
-    ASSERT_TRUE(Execute(std::move(graph)));
-    mapped = readback->Map();
-    ASSERT_TRUE(mapped);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 128)};
+    ASSERT_TRUE(Execute(std::move(graph), {}, readbacks));
+    const auto mapped = TakeReadbackBytes(*context);
+    ASSERT_EQ(mapped.size(), 128u);
     for (uint32_t i = 0; i < 32; ++i) {
         EXPECT_EQ(mapped[4 + i], 31);
         EXPECT_EQ(mapped[40 + i], 113);
     }
     for (uint32_t i = 0; i < 8; ++i)
         EXPECT_EQ(mapped[80 + i], 67);
-    readback->UnMap();
 }
 
 TEST_P(ImageSubresource, PartialProductionDoesNotDefineOtherMipsLayersOrWholeImage)
@@ -300,7 +324,7 @@ TEST_P(ImageSubresource, PartialProductionDoesNotDefineOtherMipsLayersOrWholeIma
             read.region = Region(1, 1);
         else
             data.imageExports.push_back(read.image);
-        auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         const auto &error = std::get<FrameError>(result);
         EXPECT_EQ(error.code, FrameErrorCode::COMPILE_FAILED);
@@ -315,10 +339,10 @@ TEST_P(ImageSubresource, PartialProductionDoesNotDefineOtherMipsLayersOrWholeIma
     data.images[0].initialized = true;
     data.imageExports.push_back({graph->GetId(), 0});
     EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(data)))));
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(ImageSubresource, InvalidAndUnsupportedRegionsDoNotBorrowTheLease)
@@ -356,7 +380,7 @@ TEST_P(ImageSubresource, InvalidAndUnsupportedRegionsDoNotBorrowTheLease)
             break;
         case 15: data.images[0].initialized = true; break;
         }
-        auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).code, expected);
     }
@@ -364,16 +388,16 @@ TEST_P(ImageSubresource, InvalidAndUnsupportedRegionsDoNotBorrowTheLease)
         auto  data  = graph->GetData();
         auto &image = data.images[0];
         image.descriptor.arrayLayers += 65536u;
-        image.image = ImagePtr(device->CreateImage(image.descriptor));
-        ASSERT_TRUE(image.image);
-        auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        image.image = CreateBackendImage(*context, image.descriptor);
+        ASSERT_TRUE(image.image.IsValid());
+        auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::COMPILE_FAILED);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(ImageSubresource, InvalidAttachmentViewsLeaveLeaseReusable)
@@ -390,29 +414,28 @@ TEST_P(ImageSubresource, InvalidAttachmentViewsLeaveLeaseReusable)
         pass.colorView  = view;
         pass.sideEffect = true;
         data.passes.emplace_back(std::move(pass));
-        auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::COMPILE_FAILED);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, ImageSubresource, testing::Values(0u, 2u));
 
 TEST_P(ImageState, PartialImportsKeepContentsAcrossGraphs)
 {
-    auto image   = ImageOf();
-    image.final  = ImageLayout::GENERAL;
-    auto  upload = BufferOf(true), readback = BufferOf(false);
-    auto *bytes = upload->Map();
-    ASSERT_TRUE(bytes);
-    std::fill_n(bytes, 32, uint8_t{31});
-    std::fill_n(bytes + 32, 8, uint8_t{77});
-    std::fill_n(bytes + 64, 8, uint8_t{113});
-    upload->UnMap();
+    auto       image = ImageOf();
+    image.final      = ImageLayout::GENERAL;
+    const auto upload = BufferOf(true), readback = BufferOf(false);
+    std::array<uint8_t, 72> init{};
+    std::fill_n(init.data(), 32, uint8_t{31});
+    std::fill_n(init.data() + 32, 8, uint8_t{77});
+    std::fill_n(init.data() + 64, 8, uint8_t{113});
+    WriteBytes(upload, 0, init);
     FrameGraphBuilder initial;
     const auto        source = Import(initial, upload, true);
     const auto        target = Import(initial, image);
@@ -444,31 +467,30 @@ TEST_P(ImageState, PartialImportsKeepContentsAcrossGraphs)
         else
             data.images[0].initial = ImageLayout::UNDEFINED;
         EXPECT_TRUE(
-            std::holds_alternative<FrameError>(context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)))));
+            std::holds_alternative<FrameError>(context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)))));
     }
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    ASSERT_TRUE(Execute(graph));
-    bytes = readback->Map();
-    ASSERT_TRUE(bytes);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 72)};
+    ASSERT_TRUE(Execute(graph, {}, readbacks));
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), 72u);
     for (uint32_t i = 0; i < 32; ++i)
         EXPECT_EQ(bytes[i], 31);
     for (uint32_t i = 32; i < 40; ++i)
         EXPECT_EQ(bytes[i], 77);
     for (uint32_t i = 64; i < 72; ++i)
         EXPECT_EQ(bytes[i], 113);
-    readback->UnMap();
 }
 
 TEST_P(ImageState, NativeBarriersTrackTouchedSubresourcesAndFinalBoundary)
 {
-    auto image   = ImageOf();
-    image.final  = ImageLayout::GENERAL;
-    auto  upload = BufferOf(true), readback = BufferOf(false);
-    auto *bytes = upload->Map();
-    ASSERT_TRUE(bytes);
-    std::fill_n(bytes, 32, uint8_t{31});
-    std::fill_n(bytes + 32, 8, uint8_t{77});
-    upload->UnMap();
+    auto       image = ImageOf();
+    image.final      = ImageLayout::GENERAL;
+    const auto upload = BufferOf(true), readback = BufferOf(false);
+    std::array<uint8_t, 40> init{};
+    std::fill_n(init.data(), 32, uint8_t{31});
+    std::fill_n(init.data() + 32, 8, uint8_t{77});
+    WriteBytes(upload, 0, init);
     FrameGraphBuilder builder;
     const auto        source = Import(builder, upload, true), output = Import(builder, readback, false);
     const auto        handle = Import(builder, image);
@@ -481,33 +503,38 @@ TEST_P(ImageState, NativeBarriersTrackTouchedSubresourcesAndFinalBoundary)
         std::holds_alternative<FrameOperationComplete>(builder.Copy({output, handle, Region(2, 1, 96), ImageCopyDirection::IMAGE_TO_BUFFER})));
     for (const auto range : {std::pair{0u, 32u}, std::pair{64u, 32u}, std::pair{96u, 8u}})
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, range.first, range.second})));
-    std::unique_ptr<ImageStateProbe> probe;
-    if (GetParam() != 2)
-        probe =
-            std::make_unique<ImageStateProbe>(*static_cast<VulkanDevice *>(device), static_cast<VulkanImage *>(image.image.Get())->GetNativeHandle());
-    ASSERT_TRUE(Execute(Freeze(builder), [&](const BackendCompiledFrame &plan) {
-        if (GetParam() != 2)
-            return;
-        const auto &tasks  = static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks;
-        auto       *native = static_cast<D3D12Image *>(image.image.Get())->GetNativeHandle();
-        ASSERT_EQ(tasks.size(), 5u);
-        std::vector<uint32_t> changed;
-        for (uint32_t i = 0; i < tasks.size(); ++i)
-            for (const auto &barrier : tasks[i].before)
-                if (barrier.Transition.pResource == native) {
-                    EXPECT_NE(barrier.Transition.Subresource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
-                    EXPECT_NE(i, 3u);
-                    changed.push_back(barrier.Transition.Subresource);
-                }
-        EXPECT_EQ(changed, (std::vector<uint32_t>{1, 1, 6, 6}));
-        std::vector<uint32_t> finished;
-        for (const auto &barrier : tasks.back().after)
-            if (barrier.Transition.pResource == native) {
-                EXPECT_EQ(barrier.Transition.StateAfter, D3D12_RESOURCE_STATE_COMMON);
-                finished.push_back(barrier.Transition.Subresource);
+    std::unique_ptr<ImageStateProbe>     probe;
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 104)};
+    ASSERT_TRUE(Execute(
+        Freeze(builder),
+        [&](const BackendCompiledFrame &plan) {
+            if (GetParam() != 2) {
+                auto *vkImage = static_cast<VulkanImage *>(static_cast<const VulkanCompiledFrame &>(plan).resources.images[handle.index].Get());
+                probe         = std::make_unique<ImageStateProbe>(*static_cast<VulkanDevice *>(device), vkImage->GetNativeHandle());
+                return;
             }
-        EXPECT_EQ(finished, (std::vector<uint32_t>{1, 6}));
-    }));
+            const auto &dxPlan = static_cast<const D3D12CompiledFrame &>(plan);
+            const auto &tasks  = dxPlan.encoder->tasks;
+            auto       *native = static_cast<D3D12Image *>(dxPlan.resources.images[handle.index].Get())->GetNativeHandle();
+            ASSERT_EQ(tasks.size(), 5u);
+            std::vector<uint32_t> changed;
+            for (uint32_t i = 0; i < tasks.size(); ++i)
+                for (const auto &barrier : tasks[i].before)
+                    if (barrier.Transition.pResource == native) {
+                        EXPECT_NE(barrier.Transition.Subresource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+                        EXPECT_NE(i, 3u);
+                        changed.push_back(barrier.Transition.Subresource);
+                    }
+            EXPECT_EQ(changed, (std::vector<uint32_t>{1, 1, 6, 6}));
+            std::vector<uint32_t> finished;
+            for (const auto &barrier : tasks.back().after)
+                if (barrier.Transition.pResource == native) {
+                    EXPECT_EQ(barrier.Transition.StateAfter, D3D12_RESOURCE_STATE_COMMON);
+                    finished.push_back(barrier.Transition.Subresource);
+                }
+            EXPECT_EQ(finished, (std::vector<uint32_t>{1, 6}));
+        },
+        readbacks));
     if (probe) {
         std::array<VkImageLayout, 8> states{};
         bool                         finishing = false;
@@ -532,23 +559,21 @@ TEST_P(ImageState, NativeBarriersTrackTouchedSubresourcesAndFinalBoundary)
         for (const auto state : states)
             EXPECT_EQ(state, VK_IMAGE_LAYOUT_GENERAL);
     }
-    bytes = readback->Map();
-    ASSERT_TRUE(bytes);
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), 104u);
     EXPECT_EQ(bytes[0], 31);
     EXPECT_EQ(bytes[64], 31);
     EXPECT_EQ(bytes[96], 77);
-    readback->UnMap();
 }
 
 TEST_P(ImageState, AliasedImagesRetainPhysicalSubresourceStatesWithoutSharingContents)
 {
-    auto  upload = BufferOf(true), readback = BufferOf(false);
-    auto *bytes = upload->Map();
-    ASSERT_TRUE(bytes);
-    std::fill_n(bytes, 32, uint8_t{31});
-    std::fill_n(bytes + 32, 32, uint8_t{77});
-    std::fill_n(bytes + 64, 8, uint8_t{113});
-    upload->UnMap();
+    const auto              upload = BufferOf(true), readback = BufferOf(false);
+    std::array<uint8_t, 72> init{};
+    std::fill_n(init.data(), 32, uint8_t{31});
+    std::fill_n(init.data() + 32, 32, uint8_t{77});
+    std::fill_n(init.data() + 64, 8, uint8_t{113});
+    WriteBytes(upload, 0, init);
     FrameGraphBuilder builder;
     const auto        source = Import(builder, upload, true), output = Import(builder, readback, false);
     const auto        desc  = ImageOf().descriptor;
@@ -566,18 +591,21 @@ TEST_P(ImageState, AliasedImagesRetainPhysicalSubresourceStatesWithoutSharingCon
     auto       invalid = graph->GetData();
     invalid.passes.erase(invalid.passes.begin() + 2);
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(invalid)))));
-    ASSERT_TRUE(Execute(graph, [&](const BackendCompiledFrame &plan) {
-        const auto &resources =
-            GetParam() == 2 ? static_cast<const D3D12CompiledFrame &>(plan).resources : static_cast<const VulkanCompiledFrame &>(plan).resources;
-        EXPECT_EQ(resources.imageBacking[a.index], resources.imageBacking[b.index]);
-        EXPECT_EQ(resources.images[a.index].Get(), resources.images[b.index].Get());
-    }));
-    bytes = readback->Map();
-    ASSERT_TRUE(bytes);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 72)};
+    ASSERT_TRUE(Execute(
+        graph,
+        [&](const BackendCompiledFrame &plan) {
+            const auto &resources =
+                GetParam() == 2 ? static_cast<const D3D12CompiledFrame &>(plan).resources : static_cast<const VulkanCompiledFrame &>(plan).resources;
+            EXPECT_EQ(resources.imageBacking[a.index], resources.imageBacking[b.index]);
+            EXPECT_EQ(resources.images[a.index].Get(), resources.images[b.index].Get());
+        },
+        readbacks));
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), 72u);
     EXPECT_EQ(bytes[0], 31);
     EXPECT_EQ(bytes[32], 77);
     EXPECT_EQ(bytes[64], 113);
-    readback->UnMap();
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, ImageState, testing::Values(0u, 2u));
@@ -589,17 +617,14 @@ namespace {
 TEST_P(ImageRectangle, PaddedRectangleRoundTripPreservesBufferCanaries)
 {
     for (uint32_t workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
-        auto                      sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+        const auto                sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
         std::array<uint8_t, 1024> expected;
         for (uint32_t i = 0; i < expected.size(); ++i)
             expected[i] = static_cast<uint8_t>((i * 17 + i / 13) % 251);
         std::fill(expected.begin() + 512, expected.begin() + 768, uint8_t{219});
-        auto *mapped = sourceBuffer->Map();
-        ASSERT_TRUE(mapped);
-        std::memcpy(mapped, expected.data(), expected.size());
-        sourceBuffer->UnMap();
+        WriteBytes(sourceBuffer, 0, expected);
         FrameGraphBuilder builder;
         const auto        source = Import(builder, sourceBuffer, true), output = Import(builder, outputBuffer, false);
         const auto        image = Import(builder, ImageOf());
@@ -618,20 +643,24 @@ TEST_P(ImageRectangle, PaddedRectangleRoundTripPreservesBufferCanaries)
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, 256})));
         auto graph = Freeze(builder);
         ASSERT_TRUE(graph);
-        ASSERT_TRUE(Execute(graph, [&](const BackendCompiledFrame &plan) {
-            if (GetParam() != 2)
-                return;
-            const auto &tasks = static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks;
-            for (const auto &task : tasks)
-                if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation)) {
-                    EXPECT_EQ(copy->footprint.Footprint.Width, 3u);
-                    EXPECT_EQ(copy->footprint.Footprint.Height, 3u);
-                    EXPECT_EQ(copy->footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0u);
-                    EXPECT_EQ(copy->footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, 0u);
-                }
-        }));
-        mapped = outputBuffer->Map();
-        ASSERT_TRUE(mapped);
+        const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 256)};
+        ASSERT_TRUE(Execute(
+            graph,
+            [&](const BackendCompiledFrame &plan) {
+                if (GetParam() != 2)
+                    return;
+                const auto &tasks = static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks;
+                for (const auto &task : tasks)
+                    if (const auto *copy = std::get_if<D3D12ImageCopyStep>(&task.operation)) {
+                        EXPECT_EQ(copy->footprint.Footprint.Width, 3u);
+                        EXPECT_EQ(copy->footprint.Footprint.Height, 3u);
+                        EXPECT_EQ(copy->footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 0u);
+                        EXPECT_EQ(copy->footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, 0u);
+                    }
+            },
+            readbacks));
+        const auto mapped = TakeReadbackBytes(*context);
+        ASSERT_EQ(mapped.size(), 256u);
         for (uint32_t i = 0; i < 256; ++i) {
             uint8_t value = 219;
             for (uint32_t row = 0; row < 3; ++row)
@@ -639,19 +668,17 @@ TEST_P(ImageRectangle, PaddedRectangleRoundTripPreservesBufferCanaries)
                     value = expected[12 + row * 28 + i - (20 + row * 32)];
             EXPECT_EQ(mapped[i], value) << i;
         }
-        outputBuffer->UnMap();
     }
 }
 
 TEST_P(ImageRectangle, TilesAndOverlappingPatchKeepEarlierVersionsAndCullDeadProducer)
 {
-    auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-    auto *mapped = sourceBuffer->Map();
-    ASSERT_TRUE(mapped);
-    std::fill_n(mapped, 24, uint8_t{31});
-    std::fill_n(mapped + 24, 24, uint8_t{77});
-    std::fill_n(mapped + 128, 8, uint8_t{113});
-    sourceBuffer->UnMap();
+    const auto               sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+    std::array<uint8_t, 136> init{};
+    std::fill_n(init.data(), 24, uint8_t{31});
+    std::fill_n(init.data() + 24, 24, uint8_t{77});
+    std::fill_n(init.data() + 128, 8, uint8_t{113});
+    WriteBytes(sourceBuffer, 0, init);
     FrameGraphBuilder builder;
     const auto        source = Import(builder, sourceBuffer, true), output = Import(builder, outputBuffer, false);
     auto              desc = ImageOf().descriptor;
@@ -660,7 +687,7 @@ TEST_P(ImageRectangle, TilesAndOverlappingPatchKeepEarlierVersionsAndCullDeadPro
     const auto created                = builder.CreateTransient(desc);
     ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(created));
     const auto image         = std::get<GraphImageHandle>(created);
-    const auto uninitialized = builder.Import(BufferOf(true), CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, false);
+    const auto uninitialized = ImportBackendBuffer(builder, *context, BufferOf(true), CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(uninitialized));
     auto left                = Region(0, 0);
     left.imageExtent         = {2, 3, 1};
@@ -691,9 +718,10 @@ TEST_P(ImageRectangle, TilesAndOverlappingPatchKeepEarlierVersionsAndCullDeadPro
     auto gap                                                              = graph->GetData();
     std::get<BufferImageCopyPass>(gap.passes[2]).region.imageExtent.width = 1;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(gap)))));
-    ASSERT_TRUE(Execute(graph));
-    mapped = outputBuffer->Map();
-    ASSERT_TRUE(mapped);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 112)};
+    ASSERT_TRUE(Execute(graph, {}, readbacks));
+    const auto mapped = TakeReadbackBytes(*context);
+    ASSERT_EQ(mapped.size(), 112u);
     for (uint32_t row = 0; row < 3; ++row)
         for (uint32_t col = 0; col < 4; ++col)
             for (uint32_t channel = 0; channel < 4; ++channel) {
@@ -702,17 +730,15 @@ TEST_P(ImageRectangle, TilesAndOverlappingPatchKeepEarlierVersionsAndCullDeadPro
                 EXPECT_EQ(mapped[offset], initial);
                 EXPECT_EQ(mapped[64 + offset], row == 1 && col >= 1 && col < 3 ? 113 : initial);
             }
-    outputBuffer->UnMap();
 }
 
 TEST_P(ImageRectangle, BufferPaddingIsNeitherReadNorDefined)
 {
-    auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-    auto *mapped = sourceBuffer->Map();
-    ASSERT_TRUE(mapped);
+    const auto              sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+    std::array<uint8_t, 12> init{};
     for (uint32_t i = 0; i < 12; ++i)
-        mapped[i] = static_cast<uint8_t>(31 + i);
-    sourceBuffer->UnMap();
+        init[i] = static_cast<uint8_t>(31 + i);
+    WriteBytes(sourceBuffer, 0, init);
     FrameGraphBuilder  builder;
     const auto         source = Import(builder, sourceBuffer, true), output = Import(builder, outputBuffer, false);
     Buffer::Descriptor desc;
@@ -744,13 +770,13 @@ TEST_P(ImageRectangle, BufferPaddingIsNeitherReadNorDefined)
             data.passes.erase(data.passes.begin() + 1);
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(data)))));
     }
-    ASSERT_TRUE(Execute(graph));
-    mapped = outputBuffer->Map();
-    ASSERT_TRUE(mapped);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 40)};
+    ASSERT_TRUE(Execute(graph, {}, readbacks));
+    const auto mapped = TakeReadbackBytes(*context);
+    ASSERT_EQ(mapped.size(), 40u);
     for (uint32_t row = 0; row < 3; ++row)
         for (uint32_t byte = 0; byte < 4; ++byte)
             EXPECT_EQ(mapped[4 + row * 12 + byte], 31 + row * 4 + byte);
-    outputBuffer->UnMap();
 }
 
 TEST_P(ImageRectangle, InvalidPitchesBoundsAndOverflowLeaveLeaseReusable)
@@ -771,26 +797,25 @@ TEST_P(ImageRectangle, InvalidPitchesBoundsAndOverflowLeaveLeaseReusable)
         case 6: region.imageOffset.y = 1; break;
         case 7: region.imageOffset.y = INT32_MAX; break;
         }
-        const auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        const auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result)) << fault;
         EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::COMPILE_FAILED) << fault;
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(ImageRectangle, PartialPatchPreservesInitializedMipAcrossGraphs)
 {
-    auto image         = ImageOf();
-    image.final        = ImageLayout::GENERAL;
-    auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-    auto *mapped = sourceBuffer->Map();
-    ASSERT_TRUE(mapped);
-    std::fill_n(mapped, 180, uint8_t{31});
-    std::fill_n(mapped + 192, 36, uint8_t{77});
-    sourceBuffer->UnMap();
+    auto       image = ImageOf();
+    image.final      = ImageLayout::GENERAL;
+    const auto sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+    std::array<uint8_t, 228> init{};
+    std::fill_n(init.data(), 180, uint8_t{31});
+    std::fill_n(init.data() + 192, 36, uint8_t{77});
+    WriteBytes(sourceBuffer, 0, init);
     FrameGraphBuilder first;
     const auto        source = Import(first, sourceBuffer, true);
     const auto        target = Import(first, image);
@@ -808,29 +833,31 @@ TEST_P(ImageRectangle, PartialPatchPreservesInitializedMipAcrossGraphs)
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(second.Copy({nextSource, nextTarget, patch})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(second.Copy({output, nextTarget, Region(0, 1), ImageCopyDirection::IMAGE_TO_BUFFER})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(second.Export({output, 0, 180})));
-    ASSERT_TRUE(Execute(Freeze(second), [&](const BackendCompiledFrame &plan) {
-        if (GetParam() == 2)
-            for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
-                if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                    EXPECT_TRUE(task.initializeImages.empty());
-    }));
-    mapped = outputBuffer->Map();
-    ASSERT_TRUE(mapped);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 180)};
+    ASSERT_TRUE(Execute(
+        Freeze(second),
+        [&](const BackendCompiledFrame &plan) {
+            if (GetParam() == 2)
+                for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
+                    if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
+                        EXPECT_TRUE(task.initializeImages.empty());
+        },
+        readbacks));
+    const auto mapped = TakeReadbackBytes(*context);
+    ASSERT_EQ(mapped.size(), 180u);
     for (uint32_t row = 0; row < 5; ++row)
         for (uint32_t col = 0; col < 9; ++col)
             for (uint32_t channel = 0; channel < 4; ++channel)
                 EXPECT_EQ(mapped[(row * 9 + col) * 4 + channel], row >= 1 && row < 4 && col >= 2 && col < 5 ? 77 : 31);
-    outputBuffer->UnMap();
 }
 
 TEST_P(ImageRectangle, AliasedRectangleWritesDoNotInheritLogicalContents)
 {
-    auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-    auto *mapped = sourceBuffer->Map();
-    ASSERT_TRUE(mapped);
-    std::fill_n(mapped, 16, uint8_t{31});
-    std::fill_n(mapped + 16, 16, uint8_t{77});
-    sourceBuffer->UnMap();
+    const auto              sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+    std::array<uint8_t, 32> init{};
+    std::fill_n(init.data(), 16, uint8_t{31});
+    std::fill_n(init.data() + 16, 16, uint8_t{77});
+    WriteBytes(sourceBuffer, 0, init);
     FrameGraphBuilder builder;
     const auto        source = Import(builder, sourceBuffer, true), output = Import(builder, outputBuffer, false);
     const auto        desc   = ImageOf().descriptor;
@@ -850,23 +877,26 @@ TEST_P(ImageRectangle, AliasedRectangleWritesDoNotInheritLogicalContents)
     auto invalid                                            = graph->GetData();
     std::get<BufferImageCopyPass>(invalid.passes[3]).region = Region(1, 1, 16);
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(invalid)))));
-    ASSERT_TRUE(Execute(graph, [&](const BackendCompiledFrame &plan) {
-        const auto &resources =
-            GetParam() == 2 ? static_cast<const D3D12CompiledFrame &>(plan).resources : static_cast<const VulkanCompiledFrame &>(plan).resources;
-        EXPECT_EQ(resources.images[a.index].Get(), resources.images[b.index].Get());
-        if (GetParam() == 2) {
-            uint32_t discards = 0;
-            for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
-                if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                    discards += static_cast<uint32_t>(task.initializeImages.size());
-            EXPECT_EQ(discards, 1u);
-        }
-    }));
-    mapped = outputBuffer->Map();
-    ASSERT_TRUE(mapped);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 32)};
+    ASSERT_TRUE(Execute(
+        graph,
+        [&](const BackendCompiledFrame &plan) {
+            const auto &resources =
+                GetParam() == 2 ? static_cast<const D3D12CompiledFrame &>(plan).resources : static_cast<const VulkanCompiledFrame &>(plan).resources;
+            EXPECT_EQ(resources.images[a.index].Get(), resources.images[b.index].Get());
+            if (GetParam() == 2) {
+                uint32_t discards = 0;
+                for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
+                    if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
+                        discards += static_cast<uint32_t>(task.initializeImages.size());
+                EXPECT_EQ(discards, 1u);
+            }
+        },
+        readbacks));
+    const auto mapped = TakeReadbackBytes(*context);
+    ASSERT_EQ(mapped.size(), 32u);
     for (uint32_t i = 0; i < 32; ++i)
         EXPECT_EQ(mapped[i], i < 16 ? 31 : 77);
-    outputBuffer->UnMap();
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, ImageRectangle, testing::Values(0u, 2u));
@@ -874,16 +904,15 @@ INSTANTIATE_TEST_SUITE_P(Backends, ImageRectangle, testing::Values(0u, 2u));
 TEST_P(ImageRectangle, CompletedRectanglesContinueAcrossGraphsWithoutDefiningGaps)
 {
     for (uint32_t workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
-        auto image         = ImageOf();
-        image.final        = ImageLayout::GENERAL;
-        auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-        auto *bytes = sourceBuffer->Map();
-        ASSERT_TRUE(bytes);
-        std::fill_n(bytes, 16, uint8_t{31});
-        std::fill_n(bytes + 16, 16, uint8_t{77});
-        sourceBuffer->UnMap();
+        auto       image = ImageOf();
+        image.final      = ImageLayout::GENERAL;
+        const auto sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+        std::array<uint8_t, 32> init{};
+        std::fill_n(init.data(), 16, uint8_t{31});
+        std::fill_n(init.data() + 16, 16, uint8_t{77});
+        WriteBytes(sourceBuffer, 0, init);
         auto left              = Region(1, 1);
         left.imageExtent.width = 2;
         FrameGraphBuilder first;
@@ -919,23 +948,26 @@ TEST_P(ImageRectangle, CompletedRectanglesContinueAcrossGraphsWithoutDefiningGap
                 std::get<BufferImageCopyPass>(invalid.passes.front()).region.imageExtent.width = 4;
             else
                 invalid.imageExports.push_back(nextTarget);
-            const auto rejected = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(invalid)));
+            const auto rejected = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(invalid)));
             EXPECT_TRUE(std::holds_alternative<FrameError>(rejected)) << fault;
         }
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-        ASSERT_TRUE(Execute(graph, [&](const BackendCompiledFrame &plan) {
-            if (GetParam() == 2)
-                for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
-                    if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
-                        EXPECT_TRUE(task.initializeImages.empty());
-        }));
-        bytes = outputBuffer->Map();
-        ASSERT_TRUE(bytes);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+        const std::array<ReadbackRequest, 1> readbacks2{MakeBufferReadback(outputBuffer, 96)};
+        ASSERT_TRUE(Execute(
+            graph,
+            [&](const BackendCompiledFrame &plan) {
+                if (GetParam() == 2)
+                    for (const auto &task : static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks)
+                        if (std::holds_alternative<D3D12ImageCopyStep>(task.operation))
+                            EXPECT_TRUE(task.initializeImages.empty());
+            },
+            readbacks2));
+        auto bytes = TakeReadbackBytes(*context);
+        ASSERT_EQ(bytes.size(), 96u);
         for (uint32_t i = 0; i < 16; ++i)
             EXPECT_EQ(bytes[i], 31);
         for (uint32_t i = 0; i < 32; ++i)
             EXPECT_EQ(bytes[64 + i], i % 16 < 8 ? 31 : 77);
-        outputBuffer->UnMap();
 
         image.initializedRegions.push_back({1, 1, {{2, 0}, {2, 2}}});
         FrameGraphBuilder third;
@@ -947,12 +979,12 @@ TEST_P(ImageRectangle, CompletedRectanglesContinueAcrossGraphsWithoutDefiningGap
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
             third.Copy({finalOutput, finalTarget, Region(1, 1), ImageCopyDirection::IMAGE_TO_BUFFER})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(third.Export({finalOutput, 0, 32})));
-        ASSERT_TRUE(Execute(Freeze(third)));
-        bytes = outputBuffer->Map();
-        ASSERT_TRUE(bytes);
+        const std::array<ReadbackRequest, 1> readbacks3{MakeBufferReadback(outputBuffer, 32)};
+        ASSERT_TRUE(Execute(Freeze(third), {}, readbacks3));
+        bytes = TakeReadbackBytes(*context);
+        ASSERT_EQ(bytes.size(), 32u);
         for (uint32_t i = 0; i < 32; ++i)
             EXPECT_EQ(bytes[i], i % 16 < 8 ? 31 : 77);
-        outputBuffer->UnMap();
     }
 }
 
@@ -963,14 +995,13 @@ TEST_P(ImageRectangle, RectangleUnionAllowsRasterLoadOnlyAfterAllTexelsAreDefine
     desc.mipLevels = desc.arrayLayers = 1;
     FrameGraphImage image;
     image.descriptor = desc;
-    image.image      = ImagePtr(device->CreateImage(desc));
-    ASSERT_TRUE(image.image);
+    image.image      = CreateBackendImage(*context, desc);
+    ASSERT_TRUE(image.image.IsValid());
     image.final        = ImageLayout::GENERAL;
-    auto  sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
-    auto *bytes = sourceBuffer->Map();
-    ASSERT_TRUE(bytes);
-    std::fill_n(bytes, 32, uint8_t{117});
-    sourceBuffer->UnMap();
+    const auto sourceBuffer = BufferOf(true), outputBuffer = BufferOf(false);
+    std::array<uint8_t, 32> init{};
+    std::fill_n(init.data(), 32, uint8_t{117});
+    WriteBytes(sourceBuffer, 0, init);
     FrameGraphBuilder first;
     const auto        source = Import(first, sourceBuffer, true);
     const auto        target = Import(first, image);
@@ -1000,12 +1031,12 @@ TEST_P(ImageRectangle, RectangleUnionAllowsRasterLoadOnlyAfterAllTexelsAreDefine
     auto gap = graph->GetData();
     gap.passes.erase(gap.passes.begin());
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(graph->GetId(), std::move(gap)))));
-    ASSERT_TRUE(Execute(graph));
-    bytes = outputBuffer->Map();
-    ASSERT_TRUE(bytes);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(outputBuffer, 32)};
+    ASSERT_TRUE(Execute(graph, {}, readbacks));
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), 32u);
     for (uint32_t i = 0; i < 32; ++i)
         EXPECT_EQ(bytes[i], 117);
-    outputBuffer->UnMap();
 }
 
 namespace {
@@ -1015,7 +1046,7 @@ namespace {
 TEST_P(ImageBoundary, MixedLayoutsSurviveBoundaryOnlyExportAndAllSubresourceReadback)
 {
     for (const uint32_t workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
         auto                     image = ImageOf();
         const ImageBoundaryState first{{ImageLayout::GENERAL, ImageLayout::TRANSFER_SRC, ImageLayout::TRANSFER_DST, ImageLayout::GENERAL,
@@ -1023,16 +1054,12 @@ TEST_P(ImageBoundary, MixedLayoutsSurviveBoundaryOnlyExportAndAllSubresourceRead
         const ImageBoundaryState second{{ImageLayout::TRANSFER_SRC, ImageLayout::TRANSFER_DST, ImageLayout::GENERAL, ImageLayout::TRANSFER_DST,
                                          ImageLayout::GENERAL, ImageLayout::TRANSFER_SRC, ImageLayout::TRANSFER_DST, ImageLayout::GENERAL}};
         image.final = first;
-        ASSERT_TRUE(
-            std::holds_alternative<FrameOperationComplete>(context->TrackResource(FrameResource{image.image.GetOwned()}, ImageLayout::UNDEFINED)));
-        auto                 upload = BufferOf(true), output = BufferOf(false);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->TrackImage(image.image, ImageLayout::UNDEFINED)));
+        const auto           upload = BufferOf(true), output = BufferOf(false);
         std::vector<uint8_t> expected(448);
         for (uint32_t i = 0; i < expected.size(); ++i)
             expected[i] = static_cast<uint8_t>(i * 19 + 7);
-        auto *bytes = upload->Map();
-        ASSERT_TRUE(bytes);
-        std::copy(expected.begin(), expected.end(), bytes);
-        upload->UnMap();
+        WriteBytes(upload, 0, expected);
         FrameGraphBuilder producer;
         const auto        source = Import(producer, upload, true);
         const auto        handle = Import(producer, image);
@@ -1046,21 +1073,23 @@ TEST_P(ImageBoundary, MixedLayoutsSurviveBoundaryOnlyExportAndAllSubresourceRead
             }
         ASSERT_EQ(offset, expected.size());
         ASSERT_TRUE(Execute(Freeze(producer)));
-        const auto snapshot = std::get<FrameResourceStateSnapshot>(context->GetResourceState(FrameResource{image.image.GetOwned()}));
-        EXPECT_EQ(snapshot.accepted.state, FrameResourceBoundaryState{first});
-        EXPECT_EQ(snapshot.completed.state, snapshot.accepted.state);
-        image.initial     = std::get<ImageBoundaryState>(snapshot.accepted.state);
+        const auto snapshot = std::get<TrackedImageStateSnapshot>(context->GetImageState(image.image));
+        EXPECT_EQ(snapshot.accepted, first);
+        EXPECT_EQ(snapshot.completed, snapshot.accepted);
+        image.initial     = snapshot.accepted;
         image.final       = second;
         image.initialized = true;
         FrameGraphBuilder boundary;
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(boundary.Export(Import(boundary, image))));
+        const auto        boundaryHandle = Import(boundary, image);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(boundary.Export(boundaryHandle)));
         std::unique_ptr<ImageStateProbe> probe;
-        if (GetParam() != 2)
-            probe = std::make_unique<ImageStateProbe>(*static_cast<VulkanDevice *>(device),
-                                                      static_cast<VulkanImage *>(image.image.Get())->GetNativeHandle());
         ASSERT_TRUE(Execute(Freeze(boundary), [&](const BackendCompiledFrame &plan) {
-            if (GetParam() != 2)
+            if (GetParam() != 2) {
+                auto *vkImage =
+                    static_cast<VulkanImage *>(static_cast<const VulkanCompiledFrame &>(plan).resources.images[boundaryHandle.index].Get());
+                probe = std::make_unique<ImageStateProbe>(*static_cast<VulkanDevice *>(device), vkImage->GetNativeHandle());
                 return;
+            }
             const auto &tasks = static_cast<const D3D12CompiledFrame &>(plan).encoder->tasks;
             ASSERT_EQ(tasks.size(), 1u);
             const auto nativeState = [](ImageLayout layout) {
@@ -1099,10 +1128,10 @@ TEST_P(ImageBoundary, MixedLayoutsSurviveBoundaryOnlyExportAndAllSubresourceRead
             EXPECT_TRUE(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }));
             probe.reset();
         }
-        const auto changed = std::get<FrameResourceStateSnapshot>(context->GetResourceState(FrameResource{image.image.GetOwned()}));
-        EXPECT_GT(changed.accepted.submission.serial, snapshot.accepted.submission.serial);
-        EXPECT_EQ(changed.completed.state, FrameResourceBoundaryState{second});
-        image.initial = std::get<ImageBoundaryState>(changed.accepted.state);
+        const auto changed = std::get<TrackedImageStateSnapshot>(context->GetImageState(image.image));
+        EXPECT_GT(changed.acceptedSerial, snapshot.acceptedSerial);
+        EXPECT_EQ(changed.completed, second);
+        image.initial = changed.accepted;
         image.final   = ImageLayout::GENERAL;
         FrameGraphBuilder consumer;
         const auto        target = Import(consumer, output, false);
@@ -1116,12 +1145,12 @@ TEST_P(ImageBoundary, MixedLayoutsSurviveBoundaryOnlyExportAndAllSubresourceRead
                 offset += uint64_t(region.imageExtent.width) * region.imageExtent.height * 4;
             }
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(consumer.Export({target, 0, offset})));
-        ASSERT_TRUE(Execute(Freeze(consumer)));
-        bytes = output->Map();
-        ASSERT_TRUE(bytes);
-        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes));
-        output->UnMap();
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->UntrackResource(FrameResource{image.image.GetOwned()})));
+        const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(output, offset)};
+        ASSERT_TRUE(Execute(Freeze(consumer), {}, readbacks));
+        const auto bytes = TakeReadbackBytes(*context);
+        ASSERT_EQ(bytes.size(), expected.size());
+        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->UntrackImage(image.image)));
     }
 }
 
@@ -1152,14 +1181,14 @@ TEST_P(ImageBoundary, InvalidUnusedMipBoundariesDoNotBorrowOrPoisonTheLease)
             final[7] = ImageLayout::PRESENT;
         if (fault == 4)
             final[7] = ImageLayout::SHADER_READ_ONLY;
-        const auto failed = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        const auto failed = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(failed)) << fault;
         EXPECT_EQ(std::get<FrameError>(failed).code, fault == 3 ? FrameErrorCode::UNSUPPORTED : FrameErrorCode::INVALID_ARGUMENT);
     }
-    auto good = context->Compile(lease, graph);
+    auto good = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(good));
     std::get<std::unique_ptr<BackendCompiledFrame>>(good).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, ImageBoundary, testing::Values(0u, 2u));
@@ -1171,7 +1200,7 @@ namespace {
 TEST_P(AttachmentViews, ClearLoadAndReadbackEachMipLayerWithViewAwareScopeMerging)
 {
     for (const auto workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
         FrameGraphBuilder builder;
         const auto        storage  = ImageOf();
@@ -1197,20 +1226,24 @@ TEST_P(AttachmentViews, ClearLoadAndReadbackEachMipLayerWithViewAwareScopeMergin
                 offset += uint64_t(region.imageExtent.width) * region.imageExtent.height * 4;
             }
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, offset})));
-        ASSERT_TRUE(Execute(Freeze(builder), [&](const BackendCompiledFrame &compiled) {
-            if (GetParam() == 2) {
-                const auto &plan = static_cast<const D3D12CompiledFrame &>(compiled);
-                EXPECT_EQ(plan.encoder->scopes.size(), 16u);
-            } else {
-                const auto &plan     = static_cast<const VulkanCompiledFrame &>(compiled);
-                const bool  canMerge = GetParam() == 1 || device->GetCapability().supportsDynamicRenderingLocalRead;
-                ASSERT_EQ(plan.rasterPasses.size(), 16u);
-                for (uint32_t i = 0; i < 16; ++i)
-                    EXPECT_EQ(plan.rasterPasses[i].nativeScope, canMerge ? i / 2 : i);
-            }
-        }));
-        auto *bytes = readback->Map();
-        ASSERT_TRUE(bytes);
+        const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, offset)};
+        ASSERT_TRUE(Execute(
+            Freeze(builder),
+            [&](const BackendCompiledFrame &compiled) {
+                if (GetParam() == 2) {
+                    const auto &plan = static_cast<const D3D12CompiledFrame &>(compiled);
+                    EXPECT_EQ(plan.encoder->scopes.size(), 16u);
+                } else {
+                    const auto &plan     = static_cast<const VulkanCompiledFrame &>(compiled);
+                    const bool  canMerge = GetParam() == 1 || device->GetCapability().supportsDynamicRenderingLocalRead;
+                    ASSERT_EQ(plan.rasterPasses.size(), 16u);
+                    for (uint32_t i = 0; i < 16; ++i)
+                        EXPECT_EQ(plan.rasterPasses[i].nativeScope, canMerge ? i / 2 : i);
+                }
+            },
+            readbacks));
+        const auto bytes = TakeReadbackBytes(*context);
+        ASSERT_EQ(bytes.size(), offset);
         offset = 0;
         for (uint32_t layer = 0; layer < 2; ++layer)
             for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -1222,21 +1255,19 @@ TEST_P(AttachmentViews, ClearLoadAndReadbackEachMipLayerWithViewAwareScopeMergin
                     EXPECT_EQ(bytes[offset++], 255);
                 }
             }
-        readback->UnMap();
     }
 }
 
 TEST_P(AttachmentViews, RasterWritesPreserveOtherCellsAndEarlierVersions)
 {
-    FrameGraphBuilder builder;
-    const auto        storage  = ImageOf();
-    const auto        image    = Import(builder, storage);
-    const auto        upload   = BufferOf(true);
-    const auto        readback = BufferOf(false);
-    auto             *bytes    = upload->Map();
-    ASSERT_TRUE(bytes);
-    std::fill_n(bytes, 1024, uint8_t{73});
-    upload->UnMap();
+    FrameGraphBuilder         builder;
+    const auto                storage  = ImageOf();
+    const auto                image    = Import(builder, storage);
+    const auto                upload   = BufferOf(true);
+    const auto                readback = BufferOf(false);
+    std::array<uint8_t, 1024> init{};
+    init.fill(uint8_t{73});
+    WriteBytes(upload, 0, init);
     const auto input  = Import(builder, upload, true);
     const auto output = Import(builder, readback, false);
     for (uint32_t layer = 0; layer < 2; ++layer)
@@ -1260,9 +1291,10 @@ TEST_P(AttachmentViews, RasterWritesPreserveOtherCellsAndEarlierVersions)
         }
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, offset})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 512, 32})));
-    ASSERT_TRUE(Execute(Freeze(builder)));
-    bytes = readback->Map();
-    ASSERT_TRUE(bytes);
+    const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, 544)};
+    ASSERT_TRUE(Execute(Freeze(builder), {}, readbacks));
+    const auto bytes = TakeReadbackBytes(*context);
+    ASSERT_EQ(bytes.size(), 544u);
     offset = 0;
     for (uint32_t layer = 0; layer < 2; ++layer)
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -1273,7 +1305,6 @@ TEST_P(AttachmentViews, RasterWritesPreserveOtherCellsAndEarlierVersions)
         }
     for (uint32_t i = 0; i < 32; ++i)
         EXPECT_EQ(bytes[512 + i], 73);
-    readback->UnMap();
 }
 
 TEST_P(AttachmentViews, ContentCullingLoadsAndDiscardAreScopedToSelectedCell)
@@ -1326,8 +1357,8 @@ TEST_P(AttachmentViews, SwitchingDepthViewSplitsScopesAndKeepsEarlierDepthConten
     depth.descriptor.arrayLayers = 2;
     depth.descriptor.usage       = ImageUsageFlagBit::DEPTH_STENCIL;
     depth.final                  = ImageLayout::DEPTH_STENCIL_ATTACHMENT;
-    depth.image                  = ImagePtr(device->CreateImage(depth.descriptor));
-    ASSERT_TRUE(depth.image);
+    depth.image                  = CreateBackendImage(*context, depth.descriptor);
+    ASSERT_TRUE(depth.image.IsValid());
     const auto      depthImage = Import(builder, depth);
     FrameRasterPass pass;
     pass.color       = color;
@@ -1356,8 +1387,8 @@ TEST_P(AttachmentViews, SwitchingDepthViewSplitsScopesAndKeepsEarlierDepthConten
 
 namespace {
     struct AttachmentViewProbe {
-        explicit AttachmentViewProbe(VulkanDevice &device, VkImage image = VK_NULL_HANDLE)
-            : fn(const_cast<VulkanDeviceFunctions &>(device.GetDeviceFn())), saved(fn), image(image)
+        explicit AttachmentViewProbe(VulkanDevice &device, std::function<bool(const VkImageViewCreateInfo &)> filter = {})
+            : fn(const_cast<VulkanDeviceFunctions &>(device.GetDeviceFn())), saved(fn), filter(std::move(filter))
         {
             active                = this;
             fn.vkCreateImageView  = Create;
@@ -1370,7 +1401,7 @@ namespace {
         }
         static VkResult VKAPI_PTR Create(VkDevice device, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *allocator, VkImageView *out)
         {
-            if (active->image && active->image != info->image)
+            if (active->filter && !active->filter(*info))
                 return active->saved.vkCreateImageView(device, info, allocator, out);
             ++active->attempts;
             if (active->frozen)
@@ -1388,13 +1419,13 @@ namespace {
                 ++active->destroyed;
             active->saved.vkDestroyImageView(device, view, allocator);
         }
-        inline static AttachmentViewProbe *active = nullptr;
-        VkImage                            image  = VK_NULL_HANDLE;
-        VulkanDeviceFunctions             &fn;
-        VulkanDeviceFunctions              saved;
-        std::vector<VkImageView>           live;
-        uint32_t                           attempts = 0, failAt = 0, destroyed = 0, lateCreates = 0;
-        bool                               frozen = false;
+        inline static AttachmentViewProbe                *active = nullptr;
+        VulkanDeviceFunctions                            &fn;
+        VulkanDeviceFunctions                             saved;
+        std::function<bool(const VkImageViewCreateInfo &)> filter;
+        std::vector<VkImageView>                          live;
+        uint32_t                                          attempts = 0, failAt = 0, destroyed = 0, lateCreates = 0;
+        bool                                              frozen = false;
     };
     class VulkanAttachmentViews : public ImageSubresource {};
 } // namespace
@@ -1403,18 +1434,23 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
 {
     for (uint32_t outcome = 0; outcome < 3; ++outcome) {
         ResetContext();
-        auto graph = [&]() {
+        ImageHandle colorHandle;
+        ImageHandle depthHandle;
+        auto        graph = [&]() {
             FrameGraphBuilder builder;
-            const auto        color = Import(builder, ImageOf());
-            FrameGraphImage   depth;
+            const auto        colorImg = ImageOf();
+            colorHandle                = colorImg.image;
+            const auto      color      = Import(builder, colorImg);
+            FrameGraphImage depth;
             depth.descriptor.format      = PixelFormat::D32;
             depth.descriptor.extent      = {9, 5, 1};
             depth.descriptor.mipLevels   = 4;
             depth.descriptor.arrayLayers = 2;
             depth.descriptor.usage       = ImageUsageFlagBit::DEPTH_STENCIL;
             depth.final                  = ImageLayout::DEPTH_STENCIL_ATTACHMENT;
-            depth.image                  = ImagePtr(device->CreateImage(depth.descriptor));
-            EXPECT_TRUE(depth.image);
+            depth.image                  = CreateBackendImage(*context, depth.descriptor);
+            EXPECT_TRUE(depth.image.IsValid());
+            depthHandle = depth.image;
             FrameRasterPass pass;
             pass.color       = color;
             pass.colorView   = {1, 1};
@@ -1431,14 +1467,14 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
         const auto          lease = Begin();
         AttachmentViewProbe views(*static_cast<VulkanDevice *>(device));
         views.failAt = 2;
-        auto failed  = context->Compile(lease, graph);
+        auto failed  = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
         EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::COMPILE_FAILED);
         EXPECT_EQ(views.attempts, 2u);
         EXPECT_EQ(views.destroyed, 0u);
         EXPECT_EQ(views.live.size(), 1u);
         views.failAt   = 0;
-        auto  compiled = context->Compile(lease, graph);
+        auto  compiled = context->CompileFrame(lease, graph);
         auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
         ASSERT_TRUE(plan);
         EXPECT_EQ(views.live.size(), 2u);
@@ -1446,31 +1482,31 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
         views.frozen = true;
         if (outcome == 0) {
             plan->reset();
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         } else {
-            auto dispatched = context->Dispatch(*plan);
+            auto dispatched = context->DispatchEncode(*plan, pool.get());
             ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
             const auto ticket = std::get<EncodingTicket>(dispatched);
             if (outcome == 1)
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-            auto       collected = context->TryCollect(ticket);
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+            auto       collected = context->TryCollectEncode(ticket);
             const auto start     = std::chrono::steady_clock::now();
             const auto deadline  = start + 5s;
             while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
                 gputest::PollWait(start);
-                collected = context->TryCollect(ticket);
+                collected = context->TryCollectEncode(ticket);
             }
             if (outcome == 1) {
                 EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(collected));
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
             } else {
                 auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
                 ASSERT_TRUE(recording);
-                ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(*recording)));
+                ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording)));
                 device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
                 EXPECT_EQ(views.live.size(), 2u);
                 std::array<FrameCompletion, 1> completed;
-                ASSERT_EQ(context->PollCompleted(completed), 1u);
+                ASSERT_EQ(context->PollCompletedFrames(completed), 1u);
                 EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
             }
         }
@@ -1478,6 +1514,8 @@ TEST_P(VulkanAttachmentViews, ViewsRollbackShareAndStayAliveUntilDrainOrRetireme
         EXPECT_EQ(views.destroyed, 0u);
         EXPECT_EQ(views.lateCreates, 0u);
         graph.reset();
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyImage(colorHandle)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyImage(depthHandle)));
         EXPECT_TRUE(views.live.empty());
         EXPECT_EQ(views.destroyed, 2u);
     }
@@ -1590,17 +1628,16 @@ TEST_P(MultisampleResolve, ResolveDiscardedColorPreservesUnselectedTargetCells)
 {
     for (auto samples : {SampleCount::X2, SampleCount::X4, SampleCount::X8})
         for (const auto workers : {1u, 3u}) {
-            info.parallelNum = workers;
+            workerCount = workers;
             ResetContext();
-            FrameGraphBuilder builder;
-            const auto        source   = Source(builder, samples);
-            const auto        target   = Import(builder, ImageOf());
-            const auto        upload   = BufferOf(true);
-            const auto        readback = BufferOf(false);
-            auto             *bytes    = upload->Map();
-            ASSERT_TRUE(bytes);
-            std::fill_n(bytes, 1024, uint8_t{73});
-            upload->UnMap();
+            FrameGraphBuilder         builder;
+            const auto                source   = Source(builder, samples);
+            const auto                target   = Import(builder, ImageOf());
+            const auto                upload   = BufferOf(true);
+            const auto                readback = BufferOf(false);
+            std::array<uint8_t, 1024> init{};
+            init.fill(uint8_t{73});
+            WriteBytes(upload, 0, init);
             const auto input  = Import(builder, upload, true);
             const auto output = Import(builder, readback, false);
             for (uint32_t layer = 0; layer < 2; ++layer)
@@ -1622,24 +1659,28 @@ TEST_P(MultisampleResolve, ResolveDiscardedColorPreservesUnselectedTargetCells)
                     offset += uint64_t(region.imageExtent.width) * region.imageExtent.height * 4;
                 }
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, offset})));
-            ASSERT_TRUE(Execute(Freeze(builder), [&](const BackendCompiledFrame &compiled) {
-                if (GetParam() == 2) {
-                    const auto &plan    = static_cast<const D3D12CompiledFrame &>(compiled);
-                    const auto  resolve = std::find_if(plan.encoder->tasks.begin(), plan.encoder->tasks.end(),
-                                                       [](const auto &task) { return std::holds_alternative<D3D12ColorResolveStep>(task.operation); });
-                    ASSERT_NE(resolve, plan.encoder->tasks.end());
-                    const auto &step = std::get<D3D12ColorResolveStep>(resolve->operation);
-                    EXPECT_EQ(step.sourceSubresource, 1u);
-                    EXPECT_EQ(step.destinationSubresource, 5u);
-                } else if (GetParam() == 0) {
-                    const auto &plan = static_cast<const VulkanCompiledFrame &>(compiled);
-                    ASSERT_EQ(plan.rasterPasses.size(), 1u);
-                    EXPECT_EQ(std::get<VulkanRenderingInheritance>(plan.rasterPasses[0].inheritance).samples,
-                              static_cast<VkSampleCountFlagBits>(samples));
-                }
-            }));
-            bytes = readback->Map();
-            ASSERT_TRUE(bytes);
+            const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(readback, offset)};
+            ASSERT_TRUE(Execute(
+                Freeze(builder),
+                [&](const BackendCompiledFrame &compiled) {
+                    if (GetParam() == 2) {
+                        const auto &plan    = static_cast<const D3D12CompiledFrame &>(compiled);
+                        const auto  resolve = std::find_if(plan.encoder->tasks.begin(), plan.encoder->tasks.end(),
+                                                           [](const auto &task) { return std::holds_alternative<D3D12ColorResolveStep>(task.operation); });
+                        ASSERT_NE(resolve, plan.encoder->tasks.end());
+                        const auto &step = std::get<D3D12ColorResolveStep>(resolve->operation);
+                        EXPECT_EQ(step.sourceSubresource, 1u);
+                        EXPECT_EQ(step.destinationSubresource, 5u);
+                    } else if (GetParam() == 0) {
+                        const auto &plan = static_cast<const VulkanCompiledFrame &>(compiled);
+                        ASSERT_EQ(plan.rasterPasses.size(), 1u);
+                        EXPECT_EQ(std::get<VulkanRenderingInheritance>(plan.rasterPasses[0].inheritance).samples,
+                                  static_cast<VkSampleCountFlagBits>(samples));
+                    }
+                },
+                readbacks));
+            const auto bytes = TakeReadbackBytes(*context);
+            ASSERT_EQ(bytes.size(), offset);
             offset = 0;
             for (uint32_t layer = 0; layer < 2; ++layer)
                 for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -1648,7 +1689,6 @@ TEST_P(MultisampleResolve, ResolveDiscardedColorPreservesUnselectedTargetCells)
                         for (uint32_t channel = 0; channel < 4; ++channel)
                             EXPECT_EQ(bytes[offset++], mip == 1 && layer == 1 ? (channel == 0 || channel == 3 ? 255 : 0) : 73);
                 }
-            readback->UnMap();
         }
 }
 
@@ -1674,14 +1714,14 @@ TEST_P(MultisampleResolve, InvalidDeclarationsAndContentDoNotAllocateOrConsumeLe
         case 11: std::get<BufferImageCopyPass>(data.passes[1]).image = pass.color; break;
         case 12: data.images[0].descriptor.format = PixelFormat::D32; break;
         }
-        const auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        const auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         EXPECT_TRUE(std::holds_alternative<FrameError>(result)) << fault;
         EXPECT_EQ(Pool().GetStats().allocations, 0u);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(MultisampleResolve, CapabilityRejectionAndNativeFailurePrecedeAllocationAndAllowRetry)
@@ -1692,7 +1732,7 @@ TEST_P(MultisampleResolve, CapabilityRejectionAndNativeFailurePrecedeAllocationA
         MultisampleSupportProbe probe(*device);
         for (const bool fail : {false, true}) {
             probe.fail  = fail;
-            auto result = context->Compile(lease, graph);
+            auto result = context->CompileFrame(lease, graph);
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             EXPECT_EQ(std::get<FrameError>(result).code, fail ? FrameErrorCode::COMPILE_FAILED : FrameErrorCode::UNSUPPORTED);
             if (fail)
@@ -1702,14 +1742,14 @@ TEST_P(MultisampleResolve, CapabilityRejectionAndNativeFailurePrecedeAllocationA
         EXPECT_EQ(probe.queries, 2u);
         auto dead = graph->GetData();
         dead.exports.clear();
-        auto noWork = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(dead)));
+        auto noWork = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(dead)));
         EXPECT_TRUE(std::holds_alternative<FrameNoWork>(noWork));
         EXPECT_EQ(probe.queries, 2u);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(MultisampleResolve, TransientBudgetIncludesSamplesAndBackingWaitsForBorrowers)
@@ -1718,18 +1758,20 @@ TEST_P(MultisampleResolve, TransientBudgetIncludesSamplesAndBackingWaitsForBorro
     auto       analyzed = AnalyzeFrameGraph(*graph);
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
     const auto        &analysis = std::get<FrameGraphAnalysis>(analyzed);
+    const auto         resolved = ResolvedFor(graph->GetData());
+    const uint32_t     epoch    = context->GetDeviceEpoch();
     const uint64_t     bytes    = 4 * 2 * 2 * 4 * 4;
     FrameTransientPool tooSmall(*device, {4, bytes - 1});
-    EXPECT_TRUE(std::holds_alternative<FrameError>(tooSmall.Acquire(graph->GetData(), analysis, info.deviceEpoch)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(tooSmall.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved)));
     EXPECT_EQ(tooSmall.GetStats().allocations, 0u);
     FrameTransientPool pool(*device, {4, bytes});
-    auto               first = pool.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    auto               first = pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved);
     ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(first));
     EXPECT_EQ(pool.GetStats().bytes, bytes);
     EXPECT_EQ(pool.GetStats().borrowed, 1u);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(pool.Acquire(graph->GetData(), analysis, info.deviceEpoch)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved)));
     first       = FrameError{};
-    auto reused = pool.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    auto reused = pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved);
     ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(reused));
     EXPECT_EQ(pool.GetStats().allocations, 1u);
     EXPECT_EQ(pool.GetStats().reuses, 1u);
@@ -1743,33 +1785,33 @@ TEST_P(MultisampleResolve, TransientResolveStorageRetiresAfterCancelDrainOrGpuCo
         ResetContext();
         const auto graph    = ResolveGraph();
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
+        auto       compiled = context->CompileFrame(lease, graph);
         auto      *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
         ASSERT_TRUE(plan);
         EXPECT_EQ(Pool().GetStats().borrowed, 1u);
-        auto dispatched = context->Dispatch(*plan);
+        auto dispatched = context->DispatchEncode(*plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto ticket = std::get<EncodingTicket>(dispatched);
         if (cancel)
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-        auto       collected = context->TryCollect(ticket);
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+        auto       collected = context->TryCollectEncode(ticket);
         const auto start     = std::chrono::steady_clock::now();
         const auto deadline  = start + 5s;
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
             gputest::PollWait(start);
-            collected = context->TryCollect(ticket);
+            collected = context->TryCollectEncode(ticket);
         }
         if (cancel) {
             EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(collected));
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         } else {
             auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
             ASSERT_TRUE(recording);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(*recording)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording)));
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
             EXPECT_EQ(Pool().GetStats().borrowed, 1u);
             std::array<FrameCompletion, 1> completed;
-            ASSERT_EQ(context->PollCompleted(completed), 1u);
+            ASSERT_EQ(context->PollCompletedFrames(completed), 1u);
             EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
         }
         EXPECT_EQ(Pool().GetStats().borrowed, 0u);
@@ -1782,46 +1824,48 @@ namespace {
 
 TEST_P(VulkanMultisampleResolve, ResolveViewFailureRollsBackAndSuccessfulViewRetiresWithGpu)
 {
-    auto                graph  = ResolveGraph();
-    const auto          lease  = Begin();
-    const auto         *target = static_cast<VulkanImage *>(graph->GetData().images[1].image.Get());
-    AttachmentViewProbe views(*static_cast<VulkanDevice *>(device), target->GetNativeHandle());
+    auto                graph        = ResolveGraph();
+    const ImageHandle   targetHandle = graph->GetData().images[1].image;
+    const auto          lease        = Begin();
+    AttachmentViewProbe views(*static_cast<VulkanDevice *>(device),
+                              [](const VkImageViewCreateInfo &viewInfo) { return viewInfo.subresourceRange.baseMipLevel == 1; });
     views.failAt = 1;
-    auto failed  = context->Compile(lease, graph);
+    auto failed  = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
     EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::COMPILE_FAILED);
     EXPECT_EQ(std::get<FrameError>(failed).cause.code, GpuErrorCode::OUT_OF_MEMORY);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
     EXPECT_TRUE(views.live.empty());
     views.failAt   = 0;
-    auto  compiled = context->Compile(lease, graph);
+    auto  compiled = context->CompileFrame(lease, graph);
     auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
     ASSERT_TRUE(plan);
     EXPECT_EQ(views.attempts, 2u);
     EXPECT_EQ(views.live.size(), 1u);
     views.frozen    = true;
-    auto dispatched = context->Dispatch(*plan);
+    auto dispatched = context->DispatchEncode(*plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    auto       collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     const auto start     = std::chrono::steady_clock::now();
     const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
         gputest::PollWait(start);
-        collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     }
     auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(*recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording)));
     device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
     EXPECT_EQ(views.live.size(), 1u);
     std::array<FrameCompletion, 1> completed;
-    ASSERT_EQ(context->PollCompleted(completed), 1u);
+    ASSERT_EQ(context->PollCompletedFrames(completed), 1u);
     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(views.live.size(), 1u);
     EXPECT_EQ(views.destroyed, 0u);
     EXPECT_EQ(views.lateCreates, 0u);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
     graph.reset();
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyImage(targetHandle)));
     EXPECT_TRUE(views.live.empty());
     EXPECT_EQ(views.destroyed, 1u);
 }
@@ -1885,16 +1929,16 @@ TEST_P(MultisampleDepth, InvalidSamplesViewsAndDepthContentsFailBeforeAllocation
             first.sideEffect = last.sideEffect = true;
             break;
         }
-        const auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        const auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         EXPECT_TRUE(std::holds_alternative<FrameError>(result)) << fault;
         EXPECT_EQ(Pool().GetStats().allocations, 0u) << fault;
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     EXPECT_EQ(Pool().GetStats().borrowed, 2u);
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(MultisampleDepth, DepthCapabilityIsQueriedIndependentlyBeforeAllocation)
@@ -1906,7 +1950,7 @@ TEST_P(MultisampleDepth, DepthCapabilityIsQueriedIndependentlyBeforeAllocation)
         probe.depthOnly = true;
         for (const bool fail : {false, true}) {
             probe.fail        = fail;
-            const auto result = context->Compile(lease, graph);
+            const auto result = context->CompileFrame(lease, graph);
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             EXPECT_EQ(std::get<FrameError>(result).code, fail ? FrameErrorCode::COMPILE_FAILED : FrameErrorCode::UNSUPPORTED);
             if (fail)
@@ -1917,13 +1961,13 @@ TEST_P(MultisampleDepth, DepthCapabilityIsQueriedIndependentlyBeforeAllocation)
         auto dead = graph->GetData();
         dead.exports.clear();
         EXPECT_TRUE(
-            std::holds_alternative<FrameNoWork>(context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(dead)))));
+            std::holds_alternative<FrameNoWork>(context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(dead)))));
         EXPECT_EQ(probe.queries, 2u);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(MultisampleDepth, ColorAndDepthBudgetCountSeparateMultisampleStorage)
@@ -1932,20 +1976,22 @@ TEST_P(MultisampleDepth, ColorAndDepthBudgetCountSeparateMultisampleStorage)
     const auto analyzed = AnalyzeFrameGraph(*graph);
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
     const auto        &analysis = std::get<FrameGraphAnalysis>(analyzed);
+    const auto         resolved = ResolvedFor(graph->GetData());
+    const uint32_t     epoch    = context->GetDeviceEpoch();
     const uint64_t     bytes    = 2 * 4 * 2 * 2 * 4 * 4;
     FrameTransientPool tooSmall(*device, {4, bytes - 1});
-    EXPECT_TRUE(std::holds_alternative<FrameError>(tooSmall.Acquire(graph->GetData(), analysis, info.deviceEpoch)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(tooSmall.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved)));
     EXPECT_EQ(tooSmall.GetStats().borrowed, 0u);
     FrameTransientPool pool(*device, {4, bytes});
-    auto               first = pool.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    auto               first = pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved);
     ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(first));
     EXPECT_EQ(pool.GetStats().bytes, bytes);
     EXPECT_EQ(pool.GetStats().borrowed, 2u);
     const auto &bindings = std::get<FrameResourceBindings>(first);
     EXPECT_NE(bindings.images[0].Get(), bindings.images[2].Get());
-    EXPECT_TRUE(std::holds_alternative<FrameError>(pool.Acquire(graph->GetData(), analysis, info.deviceEpoch)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved)));
     first       = FrameError{};
-    auto reused = pool.Acquire(graph->GetData(), analysis, info.deviceEpoch);
+    auto reused = pool.Acquire(graph->GetData(), analysis, epoch, nullptr, &resolved);
     ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(reused));
     EXPECT_EQ(pool.GetStats().allocations, 2u);
     EXPECT_EQ(pool.GetStats().reuses, 2u);
@@ -1956,33 +2002,33 @@ TEST_P(MultisampleDepth, ColorAndDepthRetireAfterCancelDrainOrGpuCompletion)
         ResetContext();
         const auto graph    = DepthGraph();
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
+        auto       compiled = context->CompileFrame(lease, graph);
         auto      *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
         ASSERT_TRUE(plan);
         EXPECT_EQ(Pool().GetStats().borrowed, 2u);
-        auto dispatched = context->Dispatch(*plan);
+        auto dispatched = context->DispatchEncode(*plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto ticket = std::get<EncodingTicket>(dispatched);
         if (cancel)
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-        auto       collected = context->TryCollect(ticket);
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+        auto       collected = context->TryCollectEncode(ticket);
         const auto start     = std::chrono::steady_clock::now();
         const auto deadline  = start + 5s;
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
             gputest::PollWait(start);
-            collected = context->TryCollect(ticket);
+            collected = context->TryCollectEncode(ticket);
         }
         if (cancel) {
             EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(collected));
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         } else {
             auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
             ASSERT_TRUE(recording);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(*recording)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording)));
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
             EXPECT_EQ(Pool().GetStats().borrowed, 2u);
             std::array<FrameCompletion, 1> completed;
-            ASSERT_EQ(context->PollCompleted(completed), 1u);
+            ASSERT_EQ(context->PollCompletedFrames(completed), 1u);
             EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
         }
         EXPECT_EQ(Pool().GetStats().borrowed, 0u);
@@ -2000,48 +2046,50 @@ TEST_P(VulkanMultisampleDepth, DepthViewFailureRollsBackAndSuccessfulViewRetires
     auto  data      = graph->GetData();
     auto &depth     = data.images[2];
     depth.transient = false;
-    depth.image     = ImagePtr(device->CreateImage(depth.descriptor));
-    ASSERT_TRUE(depth.image);
-    const auto         *native = static_cast<VulkanImage *>(depth.image.Get());
-    AttachmentViewProbe views(*static_cast<VulkanDevice *>(device), native->GetNativeHandle());
+    depth.image     = CreateBackendImage(*context, depth.descriptor);
+    ASSERT_TRUE(depth.image.IsValid());
+    const ImageHandle   depthHandle = depth.image;
+    AttachmentViewProbe views(*static_cast<VulkanDevice *>(device),
+                              [](const VkImageViewCreateInfo &viewInfo) { return viewInfo.format == VK_FORMAT_D32_SFLOAT; });
     graph            = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
     const auto lease = Begin();
     views.failAt     = 1;
-    auto failed      = context->Compile(lease, graph);
+    auto failed      = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
     EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::COMPILE_FAILED);
     EXPECT_EQ(std::get<FrameError>(failed).cause.code, GpuErrorCode::OUT_OF_MEMORY);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
     EXPECT_TRUE(views.live.empty());
     views.failAt   = 0;
-    auto  compiled = context->Compile(lease, graph);
+    auto  compiled = context->CompileFrame(lease, graph);
     auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
     ASSERT_TRUE(plan);
     EXPECT_EQ(views.attempts, 2u);
     EXPECT_EQ(views.live.size(), 1u);
     views.frozen    = true;
-    auto dispatched = context->Dispatch(*plan);
+    auto dispatched = context->DispatchEncode(*plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    auto       collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     const auto start     = std::chrono::steady_clock::now();
     const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
         gputest::PollWait(start);
-        collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     }
     auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(*recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(*recording)));
     device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
     EXPECT_EQ(views.live.size(), 1u);
     std::array<FrameCompletion, 1> completed;
-    ASSERT_EQ(context->PollCompleted(completed), 1u);
+    ASSERT_EQ(context->PollCompletedFrames(completed), 1u);
     EXPECT_EQ(completed[0].status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(views.live.size(), 1u);
     EXPECT_EQ(views.destroyed, 0u);
     EXPECT_EQ(views.lateCreates, 0u);
     EXPECT_EQ(Pool().GetStats().borrowed, 0u);
     graph.reset();
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyImage(depthHandle)));
     EXPECT_TRUE(views.live.empty());
     EXPECT_EQ(views.destroyed, 1u);
 }

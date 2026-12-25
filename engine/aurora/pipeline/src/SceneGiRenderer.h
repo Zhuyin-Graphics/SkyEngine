@@ -37,18 +37,29 @@ namespace sky::aurora {
                                    bool                  hasDraws);
         void                 Reset();
         void                 OnFrameSubmitted(uint64_t sequence);
+        void                 OnFrameDiscarded(uint64_t sequence);
+        void                 OnViewDestroyed(ViewId view);
+        void                 OnSceneDestroyed(SceneId scene);
+        size_t               ActiveHistoryCount() const noexcept
+        {
+            return histories.size();
+        }
 
     private:
+        struct SizedBuffer {
+            BufferHandle handle;
+            uint64_t     size = 0;
+        };
         // Immutable host-visible upload sources, shared by exact mesh version.
         struct MeshStaging {
             std::weak_ptr<const SceneGiMesh> mesh;
-            BufferPtr                        nodes, triangles;
+            SizedBuffer                      nodes, triangles;
             uint64_t                         nodeBytes = 0, triangleBytes = 0;
         };
         // Only accepted same-queue contents are a valid diff/repack baseline; pending is a proposal.
         struct GpuGeometry {
             void                                   OnFrameSubmitted(uint64_t sequence);
-            BufferPtr                              nodes, triangles, instances, transforms;
+            SizedBuffer                            nodes, triangles, instances, transforms;
             std::shared_ptr<const SceneGiGeometry> committed, pending;
             std::shared_ptr<GpuGeometry>           previous;
             uint64_t                               pendingSequence = 0;
@@ -56,7 +67,7 @@ namespace sky::aurora {
         // Staging represents data; the shared GPU allocation can still contain an older committed snapshot.
         struct PreparedGeometry {
             SceneId                                         scene;
-            BufferPtr                                       nodes, instances, emptyTriangles, transforms;
+            SizedBuffer                                     nodes, instances, emptyTriangles, transforms;
             std::shared_ptr<const SceneGiGeometry>          data;
             std::vector<std::shared_ptr<const MeshStaging>> meshes;
             std::shared_ptr<GpuGeometry>                    gpu;
@@ -83,7 +94,7 @@ namespace sky::aurora {
         };
         struct Programs {
             bool                       IsReady(SceneGiMethod method) const;
-            ShaderPtr                  trace, integrate, cacheVisibility, cacheTrace;
+            ShaderHandle               trace, integrate, cacheVisibility, cacheTrace;
             SceneVctRenderer::Programs vct;
         };
         struct ProbeImages {
@@ -96,16 +107,17 @@ namespace sky::aurora {
         FrameOperationResult        BuildProbes(FrameGraphBuildContext &,
                                                 History &,
                                                 shared::SceneGiParams &,
-                                                PassResourceBindings &,
-                                                GraphImageHandle fallback,
-                                                bool             cacheChanged,
+                                                PassResourceBindings &traceResources,
+                                                GraphImageHandle      vctImage,
+                                                GraphImageHandle      fallback,
+                                                bool                  cacheChanged,
                                                 ProbeImages &);
         static FrameOperationResult UploadGeometry(FrameGraphBuildContext &, const PreparedGeometry &, PassResourceBindings &, bool transforms);
         Programs                    programs;
         // Rejected settings, removals and allocations must not replace accepted view history.
         std::map<std::pair<uint32_t, uint32_t>, History>                  histories, pendingHistories;
         uint64_t                                                          pendingSequence = 0;
-        SamplerPtr                                                        sampler;
+        SamplerHandle                                                     sampler;
         SceneGiGeometryCache                                              geometryCache;
         std::map<const SceneGiMesh *, std::shared_ptr<const MeshStaging>> meshStaging;
     };

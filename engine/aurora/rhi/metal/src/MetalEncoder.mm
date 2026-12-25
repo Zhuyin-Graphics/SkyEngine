@@ -223,16 +223,24 @@ namespace sky::aurora {
             return;
         }
 
-        uint32_t    length  = 0;
-        const void *block   = AccumulatePushConstant(pushConstantBlock, shader->GetPushConstantSize(), offset, size, data, length);
-        const uint32_t slot = shader->GetPushConstantSlot();
+        uint32_t    length = 0;
+        const void *block  = AccumulatePushConstant(pushConstantBlock, shader->GetPushConstantSize(), offset, size, data, length);
 
         id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)renderEncoder;
+        const uint32_t vsSlot           = shader->GetPushConstantSlot(0);
+        const uint32_t fsSlot           = shader->GetPushConstantSlot(1);
+        const bool     hasStageSlots    = vsSlot != UINT32_MAX || fsSlot != UINT32_MAX;
         if (stages & ShaderStageFlagBit::VS) {
-            [enc setVertexBytes:block length:length atIndex:slot];
+            const uint32_t slot = hasStageSlots ? vsSlot : shader->GetPushConstantSlot();
+            if (slot != UINT32_MAX) {
+                [enc setVertexBytes:block length:length atIndex:slot];
+            }
         }
         if (stages & ShaderStageFlagBit::FS) {
-            [enc setFragmentBytes:block length:length atIndex:slot];
+            const uint32_t slot = hasStageSlots ? fsSlot : shader->GetPushConstantSlot();
+            if (slot != UINT32_MAX) {
+                [enc setFragmentBytes:block length:length atIndex:slot];
+            }
         }
     }
 
@@ -417,8 +425,9 @@ namespace sky::aurora {
         uint32_t    length = 0;
         const void *block  = AccumulatePushConstant(pushConstantBlock, shader->GetPushConstantSize(), offset, size, data, length);
 
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)computeEncoder;
-        [enc setBytes:block length:length atIndex:shader->GetPushConstantSlot()];
+        id<MTLComputeCommandEncoder> enc    = (__bridge id<MTLComputeCommandEncoder>)computeEncoder;
+        const uint32_t               csSlot = shader->GetPushConstantSlot(2);
+        [enc setBytes:block length:length atIndex:(csSlot != UINT32_MAX ? csSlot : shader->GetPushConstantSlot())];
     }
 
     void MetalComputeEncoder::Dispatch(uint32_t groupX, uint32_t groupY, uint32_t groupZ)

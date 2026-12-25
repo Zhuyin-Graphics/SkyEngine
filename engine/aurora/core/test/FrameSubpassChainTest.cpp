@@ -2,36 +2,60 @@
 
 #include <aurora/renderer/FrameSubpassChain.h>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/rhi/Device.h>
-#include <aurora/rhi/Shader.h>
 #include <gtest/gtest.h>
+#include <unordered_map>
 
 using namespace sky;
 using namespace sky::aurora;
 
 namespace {
 
-    struct FakeShader final : Shader {
-        ShaderReflection reflection;
-        FakeShader() = default;
-        bool InitTable()
-        {
-            std::string error;
-            return BuildShaderParameterTable(reflection, 1, {}, parameters, error);
-        }
-        Device                 *GetDevice() const noexcept override { return nullptr; }
-        const ShaderReflection &GetReflection() const noexcept override { return reflection; }
+    struct FakeShaderRecord {
+        std::shared_ptr<ShaderReflection>     reflection;
+        std::shared_ptr<ShaderParameterTable> parameters;
     };
 
     struct MockSubpassBuildContext final : FrameGraphBuildContext {
-        FrameGraphBuilder &builder;
-        DeviceCapability   caps;
-        FrameBuildInputs   inputs;
+        FrameGraphBuilder  &builder;
+        BackendCapabilities caps;
+        FrameBuildInputs    inputs;
+        uint32_t            nextShaderId = 1;
+        std::unordered_map<ShaderHandle, FakeShaderRecord, BackendHandleHash<ShaderHandleTag>> shaders;
 
-        MockSubpassBuildContext(FrameGraphBuilder &b, DeviceCapability c) : builder(b), caps(c) {}
+        MockSubpassBuildContext(FrameGraphBuilder &b, BackendCapabilities c) : builder(b), caps(c) {}
+
+        ShaderHandle MakeShader(std::vector<ShaderResource> resources)
+        {
+            auto refl             = std::make_shared<ShaderReflection>();
+            refl->protocolVersion = ShaderReflection::kProtocolVersion;
+            refl->complete        = true;
+            refl->kind            = ShaderReflectionKind::PROGRAM;
+            refl->stages          = ShaderStageFlags(ShaderStageFlagBit::VS) | ShaderStageFlags(ShaderStageFlagBit::FS);
+            refl->bindingModel    = ShaderBindingModel::VULKAN_DESCRIPTORS;
+            for (const auto &r : resources) {
+                ShaderNativeBinding nb{};
+                nb.set      = r.set;
+                nb.binding  = r.binding;
+                nb.stage    = ShaderStageFlagBit::FS;
+                nb.index    = r.binding;
+                nb.category = ShaderNativeCategory::DESCRIPTOR;
+                nb.space    = r.set;
+                nb.count    = 1;
+                refl->nativeBindings.push_back(nb);
+            }
+            refl->resources    = resources;
+            refl->declarations = std::move(resources);
+            auto        params = std::make_shared<ShaderParameterTable>();
+            std::string error;
+            EXPECT_TRUE(BuildShaderParameterTable(*refl, 1, {}, *params, error)) << error;
+            const ShaderHandle handle{nextShaderId++, 1, 1};
+            shaders.emplace(handle, FakeShaderRecord{refl, std::move(params)});
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.RegisterShaderMetadata(handle, refl)));
+            return handle;
+        }
 
         const FrameBuildInputs &GetInputs() const override { return inputs; }
-        DeviceCapability        GetDeviceCapability() const noexcept override { return caps; }
+        BackendCapabilities     GetBackendCapabilities() const noexcept override { return caps; }
         std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept override
         {
             return builder.GetImageDescriptor(image);
@@ -40,17 +64,23 @@ namespace {
         std::optional<FrameRenderTarget>            GetOutput(ViewportId) const override { return {}; }
         std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const override { return {}; }
         std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const override { return {}; }
-        std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
-        std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
+        std::variant<FrameError, ShaderHandle>      CreateShader(const RenderTechniqueData &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
+        std::shared_ptr<const ShaderReflection>     GetShaderReflection(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.reflection;
+        }
+        std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.parameters;
+        }
+        std::variant<FrameError, SamplerHandle>     CreateSampler(const Sampler::Descriptor &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
         std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t) override
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
         std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *) override
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
@@ -86,31 +116,6 @@ namespace {
         return r;
     }
 
-    ShaderPtr MakeShader(std::vector<ShaderResource> resources)
-    {
-        auto *raw                       = new FakeShader();
-        raw->reflection.protocolVersion = ShaderReflection::kProtocolVersion;
-        raw->reflection.complete        = true;
-        raw->reflection.kind            = ShaderReflectionKind::PROGRAM;
-        raw->reflection.stages          = ShaderStageFlags(ShaderStageFlagBit::VS) | ShaderStageFlags(ShaderStageFlagBit::FS);
-        raw->reflection.bindingModel    = ShaderBindingModel::VULKAN_DESCRIPTORS;
-        for (const auto &r : resources) {
-            ShaderNativeBinding nb{};
-            nb.set      = r.set;
-            nb.binding  = r.binding;
-            nb.stage    = ShaderStageFlagBit::FS;
-            nb.index    = r.binding;
-            nb.category = ShaderNativeCategory::DESCRIPTOR;
-            nb.space    = r.set;
-            nb.count    = 1;
-            raw->reflection.nativeBindings.push_back(nb);
-        }
-        raw->reflection.resources       = resources;
-        raw->reflection.declarations    = std::move(resources);
-        EXPECT_TRUE(raw->InitTable());
-        return ShaderPtr(raw);
-    }
-
     Image::Descriptor TransientColorDesc(PixelFormat format = PixelFormat::RGBA8_UNORM)
     {
         Image::Descriptor d;
@@ -135,8 +140,8 @@ TEST(FrameSubpassChainTest, UnifiedChainLowersToTileSubpassesOnVulkanAndAppleMet
 {
     for (const bool isAppleMetal : {false, true}) {
         SCOPED_TRACE(isAppleMetal ? "AppleMetal" : "VulkanTBDR");
-        FrameGraphBuilder builder;
-        DeviceCapability  caps;
+        FrameGraphBuilder   builder;
+        BackendCapabilities caps;
         caps.supportsMemoryless                = true;
         caps.supportsTileLocalRead             = true;
         caps.supportsDepthTileLocalRead        = !isAppleMetal;
@@ -164,13 +169,13 @@ TEST(FrameSubpassChainTest, UnifiedChainLowersToTileSubpassesOnVulkanAndAppleMet
         toneSchema.resources    = {MakeFetchRes("gHdr", 1, 0, false, 2)};
         toneSchema.declarations = toneSchema.resources;
 
-        const auto gbufShader = MakeShader({});
-        const auto lightShader = MakeShader({MakeFetchRes("gAlbedo", 1, 0, caps.supportsTileLocalRead, 0),
-                                             MakeFetchRes("gNormal", 1, 1, caps.supportsTileLocalRead, 1),
-                                             MakeFetchRes("gDepth", 1, 2, caps.supportsDepthTileLocalRead, 2,
-                                                          caps.supportsDepthTileLocalRead ? 4u : 1u)});
-        const auto fogShader   = MakeShader({MakeFetchRes("gHdr", 1, 0, caps.supportsTileLocalRead, 2)});
-        const auto toneShader  = MakeShader({MakeFetchRes("gHdr", 1, 0, caps.supportsTileLocalRead, 2)});
+        const auto gbufShader  = ctx.MakeShader({});
+        const auto lightShader = ctx.MakeShader({MakeFetchRes("gAlbedo", 1, 0, caps.supportsTileLocalRead, 0),
+                                                 MakeFetchRes("gNormal", 1, 1, caps.supportsTileLocalRead, 1),
+                                                 MakeFetchRes("gDepth", 1, 2, caps.supportsDepthTileLocalRead, 2,
+                                                              caps.supportsDepthTileLocalRead ? 4u : 1u)});
+        const auto fogShader   = ctx.MakeShader({MakeFetchRes("gHdr", 1, 0, caps.supportsTileLocalRead, 2)});
+        const auto toneShader  = ctx.MakeShader({MakeFetchRes("gHdr", 1, 0, caps.supportsTileLocalRead, 2)});
 
         PassResourceBindings lightBindings(lightingSchema);
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(lightBindings.Fetch(Name("gAlbedo"), albedo)));
@@ -227,8 +232,8 @@ TEST(FrameSubpassChainTest, UnifiedChainLowersToTileSubpassesOnVulkanAndAppleMet
 
 TEST(FrameSubpassChainTest, NonTbdrFallbackLowersFetchToSampledAndFetchAppendToZeroCopyPingPong)
 {
-    FrameGraphBuilder builder;
-    DeviceCapability  dxCaps; // All TBDR capabilities false (DX12 / Intel Metal / non-local-read DynamicRendering).
+    FrameGraphBuilder       builder;
+    BackendCapabilities     dxCaps; // All TBDR capabilities false (DX12 / Intel Metal / non-local-read DynamicRendering).
     MockSubpassBuildContext ctx(builder, dxCaps);
 
     const auto albedo = std::get<GraphImageHandle>(ctx.CreateImage(TransientColorDesc()));
@@ -243,10 +248,10 @@ TEST(FrameSubpassChainTest, NonTbdrFallbackLowersFetchToSampledAndFetchAppendToZ
     singleHdrSchema.resources    = {MakeFetchRes("gHdr", 1, 0, false, 2)};
     singleHdrSchema.declarations = singleHdrSchema.resources;
 
-    const auto gbufShader  = MakeShader({});
-    const auto lightShader = MakeShader(lightingSchema.resources);
-    const auto fogShader   = MakeShader(singleHdrSchema.resources);
-    const auto toneShader  = MakeShader(singleHdrSchema.resources);
+    const auto gbufShader  = ctx.MakeShader({});
+    const auto lightShader = ctx.MakeShader(lightingSchema.resources);
+    const auto fogShader   = ctx.MakeShader(singleHdrSchema.resources);
+    const auto toneShader  = ctx.MakeShader(singleHdrSchema.resources);
 
     PassResourceBindings lightBindings(lightingSchema);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(lightBindings.Fetch(Name("gAlbedo"), albedo)));
@@ -299,10 +304,10 @@ TEST(FrameSubpassChainTest, RejectsInvalidFetchAppendCombinationsExplicitly)
     // Non-TBDR partial-screen (non-fullscreen) Fetch+Append is explicitly rejected instead of corrupting pixels.
     {
         FrameGraphBuilder       builder;
-        DeviceCapability        dxCaps;
+        BackendCapabilities     dxCaps;
         MockSubpassBuildContext ctx(builder, dxCaps);
         const auto              hdr    = std::get<GraphImageHandle>(ctx.CreateImage(TransientColorDesc()));
-        const auto              shader = MakeShader({MakeFetchRes("gHdr", 1, 0, false, 0)});
+        const auto              shader = ctx.MakeShader({MakeFetchRes("gHdr", 1, 0, false, 0)});
         ShaderReflection        schema;
         schema.resources    = {MakeFetchRes("gHdr", 1, 0, false, 0)};
         schema.declarations = schema.resources;
@@ -311,7 +316,7 @@ TEST(FrameSubpassChainTest, RejectsInvalidFetchAppendCombinationsExplicitly)
         const PassResourceBindings *groups[]{&bindings};
 
         FrameSubpassChain chain(ctx);
-        chain.Append(hdr).Draw(RasterDraw{MakeShader({}), {}, {3, 1, 0, 0}, {}});
+        chain.Append(hdr).Draw(RasterDraw{ctx.MakeShader({}), {}, {3, 1, 0, 0}, {}});
         chain.Fetch(hdr).Append(hdr).Draw(RasterDraw{shader, {}, {3, 1, 0, 0}, {}}, groups);
         const auto res = chain.End();
         ASSERT_TRUE(std::holds_alternative<FrameError>(res));
@@ -319,14 +324,14 @@ TEST(FrameSubpassChainTest, RejectsInvalidFetchAppendCombinationsExplicitly)
     }
     // Fetching a writable depth attachment in the same subpass is rejected.
     {
-        FrameGraphBuilder builder;
-        DeviceCapability  vkCaps;
+        FrameGraphBuilder       builder;
+        BackendCapabilities     vkCaps;
         vkCaps.supportsTileLocalRead      = true;
         vkCaps.supportsDepthTileLocalRead = true;
         MockSubpassBuildContext ctx(builder, vkCaps);
         const auto              depth = std::get<GraphImageHandle>(ctx.CreateImage(TransientDepthDesc()));
         FrameSubpassChain       chain(ctx);
-        chain.Depth(depth, LoadOp::LOAD).Fetch(depth).Draw(RasterDraw{MakeShader({}), {}, {3, 1, 0, 0}, {}});
+        chain.Depth(depth, LoadOp::LOAD).Fetch(depth).Draw(RasterDraw{ctx.MakeShader({}), {}, {3, 1, 0, 0}, {}});
         const auto res = chain.End();
         ASSERT_TRUE(std::holds_alternative<FrameError>(res));
         EXPECT_EQ(std::get<FrameError>(res).code, FrameErrorCode::INVALID_ARGUMENT);

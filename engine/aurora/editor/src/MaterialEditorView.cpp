@@ -337,7 +337,7 @@ namespace sky::aurora::editor {
         }
 
         // Set one render-state field from an edited text value; returns false for unknown keys.
-        bool SetRenderStateValue(MaterialRenderState &rs, const std::string &key, const std::string &value)
+        bool SetRenderStateValue(MaterialAssetRenderState &rs, const std::string &key, const std::string &value)
         {
             const bool flag = (value == "true" || value == "1");
             const auto num  = static_cast<float>(std::strtod(value.c_str(), nullptr));
@@ -479,7 +479,7 @@ namespace sky::aurora::editor {
                     AddRow(rows, "vertex.entry", t.program.vertex.entry, ti, 2);
                     AddRow(rows, "fragment.source", t.program.fragment.relativePath, ti, 3);
                     AddRow(rows, "fragment.entry", t.program.fragment.entry, ti, 4);
-                    const MaterialRenderState &rs = t.renderState;
+                    const MaterialAssetRenderState &rs = t.renderState;
                     auto addBool = [&](const char *key, bool v) { AddRow(rows, std::string("rs.") + key, v ? "true" : "false", ti, 10, key); };
                     auto addStr  = [&](const char *key, const std::string &v) { AddRow(rows, std::string("rs.") + key, v, ti, 10, key); };
                     addBool("depthTest", rs.depthStencil.depthTest);

@@ -152,7 +152,9 @@ namespace sky::aurora {
                              uint32_t                apiVersion,
                              bool                    dynamicRendering,
                              bool                    renderPass2,
-                             bool                    dynamicRenderingLocalRead)
+                             bool                    dynamicRenderingLocalRead,
+                             bool                    bufferDeviceAddress,
+                             bool                    descriptorHeap)
     {
 #define LOAD_DEVICE(name) fn.name = reinterpret_cast<PFN_##name>(gdpa(device, #name))
         LOAD_DEVICE(vkDestroyDevice);
@@ -259,6 +261,7 @@ namespace sky::aurora {
 
 #undef LOAD_DEVICE
         LoadVulkanPromotedFunctions(gdpa, device, apiVersion, dynamicRendering, renderPass2, fn, dynamicRenderingLocalRead);
+        LoadVulkanDescriptorHeapFunctions(gdpa, device, apiVersion, bufferDeviceAddress, descriptorHeap, fn);
     }
 
 } // namespace sky::aurora

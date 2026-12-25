@@ -3,17 +3,13 @@
 //
 #include <editor/render/EditorRenderer.h>
 
-#include "EditorFramePacer.h"
 #include "EditorPreviewSessions.h"
 #include "EditorViewportState.h"
 
 #include <algorithm>
 #include <array>
-#include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
-#include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/shader/IShaderCompiler.h>
@@ -25,6 +21,7 @@
 #include <editor/core/document/EditorWorldContext.h>
 #include <editor/core/resource/SandboxResources.h>
 #include <editor/render/SceneOverlayRegistry.h>
+#include <editor/render/UiRenderFeature.h>
 #include <editor/render/UiSnapshotProducer.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/ISystem.h>
@@ -45,7 +42,7 @@ namespace sky::editor {
         CompileUi(API api, const std::shared_ptr<ShaderLocalCache> &localCache)
         {
             ShaderFileSystem uiFiles;
-            if (!uiFiles.AddVirtualFile("aurora/adaptor/Ui.slang", std::string(RenderUiShaderSource()))) {
+            if (!uiFiles.AddVirtualFile("editor/render/Ui.slang", std::string(RenderUiShaderSource()))) {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Editor UI shader source registration failed"};
             }
             const ShaderVariantSchema emptySchema;
@@ -55,7 +52,7 @@ namespace sky::editor {
             code.backend = api;
             for (const bool vertex : {true, false}) {
                 ShaderResolver::Request request;
-                request.relativePath = "aurora/adaptor/Ui.slang";
+                request.relativePath = "editor/render/Ui.slang";
                 request.entry        = vertex ? "VSMain" : "FSMain";
                 request.stage        = vertex ? ShaderStageFlagBit::VS : ShaderStageFlagBit::FS;
                 request.target       = static_cast<uint32_t>(target);
@@ -127,9 +124,7 @@ namespace sky::editor {
             Shutdown();
             return false;
         }
-        if (!ShaderCacheService::Get().GetDefaultLocalCache()) {
-            ownsLocalShaderCache = ConfigureHostDevelopmentShaderCache(shaderCacheConfig);
-        }
+        driver.EnsureDevelopmentShaderCache(shaderCacheConfig);
         const auto localCache = ShaderCacheService::Get().GetDefaultLocalCache();
         auto       compiled   = CompileUi(host.Get()->GetInfo().backend, localCache);
         if (const auto *error = std::get_if<RendererError>(&compiled)) {
@@ -151,25 +146,27 @@ namespace sky::editor {
             return false;
         }
         shaderResources  = std::move(std::get<ShaderResources>(resources));
-        auto sceneSource = CreateSceneAssetSource(shaderResources, {}, {}, SceneMaterialCompilation::Asynchronous);
+        auto sceneSource = std::make_shared<AssetResourceFeeder>(host.Get()->GetResourceHost(), shaderResources,
+                                                                 std::function<AssetPtr(const Uuid &)>{},
+                                                                 std::shared_ptr<const SceneMaterialCapabilitySource>{},
+                                                                 SceneMaterialCompilation::Asynchronous);
         if (!sceneSource) {
             Fail({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene asset source creation failed"});
             Shutdown();
             return false;
         }
         sceneResources = std::move(sceneSource);
-        sceneBridge    = std::make_unique<RenderSceneBridge>(host.Get()->GetInfo(), sceneResources);
-        sceneBridge->EnableGeometrySnapshots(viewportPickingEnabled);
-        textures = std::make_unique<UiSnapshotProducer>(host.Get()->GetInfo().deviceEpoch);
+        sceneEntityIds->Reset();
+        sceneBridge = std::make_unique<RenderSceneBridge>(host.Get()->GetInfo(), sceneResources, sceneEntityIds);
+        sceneGeometry.SetEnabled(sceneBridge.get(), viewportPickingEnabled);
+        textures = std::make_unique<UiSnapshotProducer>(host.Get()->GetInfo().deviceEpoch, host.Get()->GetResourceHost());
         if (AssetPreviewProviderRegistry::Get()->GetProvider()) {
             Fail({RendererErrorCode::NOT_READY, "An editor preview host is already registered"});
             Shutdown();
             return false;
         }
-        auto previewSource = CreateSceneAssetSource(
-            shaderResources, [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); },
-            {}, SceneMaterialCompilation::Asynchronous);
-        previewSessions = std::make_unique<EditorPreviewSessions>(host.Get()->GetInfo(), std::move(previewSource), *textures, [this] {
+        // Main viewport and asset previews share a single AssetResourceFeeder cache and compiler pool.
+        previewSessions = std::make_unique<EditorPreviewSessions>(host.Get()->GetInfo(), sceneResources, *textures, [this] {
             if (nextViewportId == UINT32_MAX || surfaces.size() + previewSessions->Count() >= 63)
                 return ViewportId{};
             return ViewportId{nextViewportId++, 1};
@@ -191,9 +188,13 @@ namespace sky::editor {
         if (started || sceneWorldBound || !host.Get() || !source || !previewSessions || !previewSessions->SetResources(source))
             return false;
         viewportPicker->Reset();
+        if (sceneBridge) {
+            sceneBridge->SetObserver(nullptr);
+        }
         sceneResources = std::move(source);
-        sceneBridge    = std::make_unique<aurora::RenderSceneBridge>(host.Get()->GetInfo(), sceneResources);
-        sceneBridge->EnableGeometrySnapshots(viewportPickingEnabled);
+        sceneEntityIds->Reset();
+        sceneBridge = std::make_unique<aurora::RenderSceneBridge>(host.Get()->GetInfo(), sceneResources, sceneEntityIds);
+        sceneGeometry.SetEnabled(sceneBridge.get(), viewportPickingEnabled);
         return true;
     }
     void EditorRenderer::Start()
@@ -213,8 +214,7 @@ namespace sky::editor {
         window->SetCloseDeferred(true);
         Event<IWindowEvent>::Connect(window, this);
         surfaces.insert(surfaces.begin(), std::move(surface));
-        pending           = std::make_unique<FramePacket>();
-        pending->sequence = ++sequence;
+        pending = driver.CreateBootstrapPacket();
         pending->featureCommands.push_back(RegisterRenderFeature{{BuiltinRenderFeatureIndex::EDITOR_UI, 1}, Name(UI_FEATURE), feature});
         if (const auto error = RegisterScenePass(*pending, SCENE_FEATURE, shaderResources)) {
             Fail(*error);
@@ -241,7 +241,7 @@ namespace sky::editor {
         if (!pending)
             return true;
         const auto submittedSequence = pending->sequence;
-        const auto result            = framePacer->TrySubmit(*host.Get(), pending);
+        const auto result            = driver.TrySubmit(*host.Get(), pending);
         if (result.status == PacketSubmitStatus::ACCEPTED && gpuProfile.pending && gpuProfile.pending->sequence == submittedSequence) {
             if (IsGpuProfileActive())
                 gpuProfile.submitted.push_back(*gpuProfile.pending);
@@ -343,11 +343,17 @@ namespace sky::editor {
         std::vector<std::string>      closed;
         while ((count = host.Get()->PollEvents(events)) != 0) {
             for (const auto &event : std::span(events).first(count)) {
-                framePacer->OnEvent(event);
+                driver.ObserveEvent(event);
                 scene.OnEvent(event);
                 if (sceneBridge)
                     sceneBridge->OnEvent(event);
                 SceneOverlayRegistry::Get()->OnEvent(event);
+                if (const auto *destroyedScene = std::get_if<SceneDestroyed>(&event); destroyedScene && destroyedScene->scene == SCENE) {
+                    sceneEntityIds->Reset();
+                }
+                if (std::holds_alternative<RendererStopped>(event)) {
+                    sceneEntityIds->Reset();
+                }
                 if (previewSessions)
                     previewSessions->OnEvent(event);
                 if (const auto *failure = std::get_if<RendererFailure>(&event))
@@ -361,7 +367,7 @@ namespace sky::editor {
                     for (const auto &surface : surfaces)
                         if (surface->output->OnFailure(*failure))
                             LOG_W("EditorRender", "Viewport %u unavailable: %s", failure->viewport.index, failure->error.message.c_str());
-                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
+                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED)
                     LOG_W("EditorRender", "Resource unavailable: %s", failure->error.message.c_str());
                 if (const auto *destroyed = std::get_if<ViewportDestroyed>(&event)) {
                     std::erase_if(surfaces, [&](const auto &surface) {
@@ -399,30 +405,16 @@ namespace sky::editor {
         }
         if (host.Get()->GetState() != RendererState::RUNNING)
             return;
-        constexpr double kMaxFloatSeconds = static_cast<double>(std::numeric_limits<float>::max());
-        // Accumulate sanitized delta before pacing early-returns so elapsed time never drifts.
-        const double safeDelta = (std::isfinite(delta) && delta > 0.f) ? static_cast<double>(delta) : 0.0;
-        pendingDeltaSeconds =
-            (safeDelta <= kMaxFloatSeconds - pendingDeltaSeconds) ? (pendingDeltaSeconds + safeDelta) : kMaxFloatSeconds;
-        if (!Submit() || !framePacer->CanBuild())
+        driver.AccumulateDelta(delta);
+        if (!Submit() || !driver.CanBuildPacket())
             return;
-        const double step = std::min(pendingDeltaSeconds, kMaxFloatSeconds - elapsedSeconds);
-        elapsedSeconds += step;
-        const float frameDelta = static_cast<float>(step);
-        pendingDeltaSeconds    = 0.0;
-        pending                = std::make_unique<FramePacket>();
-        pending->sequence      = ++sequence;
-        pending->timeSeconds   = elapsedSeconds;
-        pending->deltaSeconds  = frameDelta;
-        std::unique_ptr<ISceneLightInputExtraction> lightExtraction;
-        if (auto *provider = Interface<ISceneLightInputProvider>::Get()->GetApi()) {
-            auto extraction = provider->BeginExtraction(pending->timeSeconds);
-            if (const auto *error = std::get_if<RendererError>(&extraction)) {
-                Fail(*error);
-                return;
-            }
-            lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
+        pending = driver.CreateFramePacket();
+        auto extraction = RenderHostDriver::BeginLightInputExtraction(pending->timeSeconds);
+        if (const auto *error = std::get_if<RendererError>(&extraction)) {
+            Fail(*error);
+            return;
         }
+        auto lightExtraction = std::move(std::get<std::unique_ptr<ISceneLightInputExtraction>>(extraction));
         std::vector<std::string> closed;
         for (auto &surface : surfaces) {
             if (surface->closed && !surface->closeNotified) {
@@ -459,10 +451,10 @@ namespace sky::editor {
                 return;
             }
             if (viewportPickingEnabled) {
-                viewportPicker->Prepare(sceneBridge->GeometrySnapshot(), pickContext);
+                viewportPicker->Prepare(sceneGeometry.Snapshot(), pickContext);
             }
             if (!selectedActors.empty()) {
-                const auto entities = sceneBridge->Entities(selectedActors, true);
+                const auto entities = sceneGeometry.HighlightEntities(*sceneBridge, selectedActors);
                 if (!entities.empty()) {
                     const auto color = [](uint32_t value) {
                         return Vector4{float(value & 255) / 255.f, float((value >> 8) & 255) / 255.f, float((value >> 16) & 255) / 255.f,
@@ -509,34 +501,26 @@ namespace sky::editor {
             sceneSource(*pending, scene.GetSceneId());
         if (!sceneSource)
             SceneOverlayRegistry::Get()->Append(*pending, scene.GetSceneId(), EditorWorldContext::Get()->GetWorld(), host.Get()->GetInfo(),
-                                                sceneResources);
+                                                sceneResources, sceneEntityIds);
         if (previewSessions) {
             if (const auto error = previewSessions->Append(*pending)) {
                 Fail(*error);
                 return;
             }
         }
-        std::vector<SceneExtensionRetirement> retirements;
-        SceneExtensionRetirementQueue::Get()->Drain(retirements);
-        for (const auto &retirement : retirements)
-            if (retirement.scene == SCENE_FEATURE)
-                pending->featureCommands.push_back(RetireSceneExtension{retirement.extension, retirement.scene});
-        auto *extensionSources = SceneRenderExtensionSourceRegistry::Get();
-        if (!extensionSources->Empty()) {
-            std::vector<SceneExtensionSourceView> extensionViews;
-            const auto                           *world = EditorWorldContext::Get()->GetWorld();
-            if (!sceneSource && world) {
-                for (const auto &command : pending->commands)
-                    if (const auto *update = std::get_if<UpdateView>(&command); update && update->desc.output == CONTENT)
-                        extensionViews.push_back({world->GetRuntimeId(), CONTENT, update->desc.cameraPosition});
-            }
-            if (previewSessions)
-                previewSessions->CollectExtensionViews(extensionViews);
-            if (const auto error = extensionSources->Append(
-                    *pending, {SCENE_FEATURE, extensionEpoch, host.Get()->GetInfo(), sceneResources, extensionViews, shaderResources})) {
-                Fail(*error);
-                return;
-            }
+        std::vector<SceneExtensionSourceView> extensionViews;
+        const auto                           *world = EditorWorldContext::Get()->GetWorld();
+        if (!sceneSource && world) {
+            for (const auto &command : pending->commands)
+                if (const auto *update = std::get_if<UpdateView>(&command); update && update->desc.output == CONTENT)
+                    extensionViews.push_back({world->GetRuntimeId(), CONTENT, update->desc.cameraPosition});
+        }
+        if (previewSessions)
+            previewSessions->CollectExtensionViews(extensionViews);
+        if (const auto error = RenderHostDriver::AppendSceneExtensions(*pending, SCENE_FEATURE, extensionEpoch, host.Get()->GetInfo(),
+                                                                       sceneResources, extensionViews, shaderResources)) {
+            Fail(*error);
+            return;
         }
         lightExtraction.reset();
         // All windows finish glyph generation before snapshots select the final atlas revision.
@@ -610,9 +594,7 @@ namespace sky::editor {
             return;
         }
         viewportPickingEnabled = enabled;
-        if (sceneBridge) {
-            sceneBridge->EnableGeometrySnapshots(enabled);
-        }
+        sceneGeometry.SetEnabled(sceneBridge.get(), enabled);
     }
     std::string EditorRenderer::GetScenePreparationStatus() const
     {
@@ -622,7 +604,7 @@ namespace sky::editor {
             return "Scene resource preparation failed: " + sceneIssue;
         if (!viewportPickingEnabled)
             return {};
-        const auto snapshot = sceneBridge->GeometrySnapshot();
+        const auto snapshot = sceneGeometry.Snapshot();
         if (!snapshot)
             return "Preparing scene resources";
         bool pending = false;
@@ -657,17 +639,18 @@ namespace sky::editor {
             previewSessions->OnRendererStopped();
             previewSessions.reset();
         }
-        framePacer->Reset();
+        driver.Reset();
         viewportPicker->Reset();
+        if (sceneBridge) {
+            sceneBridge->SetObserver(nullptr);
+        }
         sceneBridge.reset();
+        sceneGeometry.Reset();
+        sceneEntityIds->Reset();
         sceneResources.reset();
         sceneWorldBound = false;
         shaderResources = {};
-        if (ownsLocalShaderCache) {
-            LogShaderCacheSummary("EditorRender", "shutdown");
-            ShaderCacheService::Get().ShutdownLocalCache();
-            ownsLocalShaderCache = false;
-        }
+        driver.ShutdownDevelopmentShaderCache("EditorRender");
         scene.OnRendererStopped();
         feature.reset();
         textSystem.reset();
@@ -675,9 +658,6 @@ namespace sky::editor {
         for (auto &surface : surfaces)
             surface->window->SetCloseDeferred(false);
         surfaces.clear();
-        sequence            = 0;
-        elapsedSeconds      = 0.0;
-        pendingDeltaSeconds = 0.0;
         nextSurfaceId  = 1;
         nextViewportId = 1024;
         sceneRevision = viewRevision = 0;

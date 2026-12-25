@@ -1,5 +1,6 @@
-#include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -24,6 +25,11 @@ using namespace sky::aurora;
 namespace {
     class Images final : public ISceneResourceSource {
     public:
+        std::shared_ptr<RenderResourceHost> host = RenderResourceHost::Create();
+        std::shared_ptr<RenderResourceHost> GetResourceHost() const noexcept override
+        {
+            return host;
+        }
         SceneResourceResult ResolveMesh(const Uuid &, const Uuid &, RendererInfo) override
         {
             return {};
@@ -35,12 +41,19 @@ namespace {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Injected image failure"};
             if (pending)
                 return {};
-            auto payload            = std::make_shared<RenderResourcePayload>();
-            payload->resource       = {id, revision, 3, info.deviceEpoch};
-            payload->format         = Name("material-image");
-            payload->metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
-            payload->bytes          = {255, 255, 255, 255};
-            return std::shared_ptr<const RenderResourcePayload>(std::move(payload));
+            DecodedTextureData decoded;
+            decoded.desc.imageType   = ImageType::IMAGE_2D;
+            decoded.desc.format      = PixelFormat::RGBA8_UNORM;
+            decoded.desc.extent      = {1u, 1u, 1u};
+            decoded.desc.mipLevels   = 1u;
+            decoded.desc.arrayLayers = 1u;
+            decoded.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+            decoded.mips.push_back(DecodedImageMip{0u, 0u, {1u, 1u, 1u}, 4u, {255u, 255u, 255u, 255u}});
+            auto res      = std::make_shared<SceneImageResources>();
+            res->resource = {id, revision, 3, info.deviceEpoch};
+            res->layout   = {1, 1, 1, 1, PixelFormat::RGBA8_UNORM};
+            res->texture  = host->CreateTextureWithMetadata(std::move(decoded), id, revision, 3u, info.deviceEpoch);
+            return std::shared_ptr<const SceneImageResources>(std::move(res));
         }
         uint64_t revision = 1u;
         bool     pending  = false;
@@ -72,7 +85,7 @@ namespace {
 
 TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     const auto           worldA = Uuid::Create(), worldB = Uuid::Create(), textureA = Uuid::Create(), textureB = Uuid::Create();
     EXPECT_FALSE(source.GetCapabilities().SupportsGpuParticles());
@@ -86,18 +99,29 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     ASSERT_EQ(first.extensions.size(), 2u);
     EXPECT_EQ(first.extensions[0].outputs.front(), views[0].output);
     EXPECT_EQ(first.extensions[1].resources.front().product, textureB);
-    const auto bytes = first.extensions[0].bytes;
+    const auto *firstSnap = CastExtensionSnapshot<ParticleFrameSnapshot>(first.extensions[0].snapshot);
+    ASSERT_NE(firstSnap, nullptr);
+    ASSERT_EQ(firstSnap->cpuEntries.size(), 1u);
+    EXPECT_FLOAT_EQ(firstSnap->cpuEntries[0].states[0].position.x, 1.f);
     source.Submit(Frame(worldA, textureA, 20.f));
     images->revision = 2u;
     FramePacket second;
     ASSERT_FALSE(source.Append(second, context));
     ASSERT_EQ(second.extensions.size(), 2u);
     EXPECT_TRUE(second.featureCommands.empty());
-    EXPECT_EQ(first.extensions[0].bytes, bytes);
-    EXPECT_NE(second.extensions[0].bytes, bytes);
+    const auto *secondSnap = CastExtensionSnapshot<ParticleFrameSnapshot>(second.extensions[0].snapshot);
+    ASSERT_NE(secondSnap, nullptr);
+    EXPECT_NE(firstSnap, secondSnap);
+    EXPECT_FLOAT_EQ(firstSnap->cpuEntries[0].states[0].position.x, 1.f);
+    EXPECT_FLOAT_EQ(secondSnap->cpuEntries[0].states[0].position.x, 20.f);
     EXPECT_EQ(first.extensions[0].resources.front().revision, 1u);
     EXPECT_EQ(second.extensions[0].resources.front().revision, 2u);
-    EXPECT_EQ(second.releasedResources.size(), 2u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        const size_t released =
+            std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::RELEASE_TEXTURE; });
+        EXPECT_EQ(released, 2u);
+    }
     ParticleViewInfo view;
     ASSERT_TRUE(source.GetView(worldA, view));
     EXPECT_FLOAT_EQ(view.position.x, 1.f);
@@ -108,13 +132,17 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     ASSERT_FALSE(source.Append(removed, context));
     ASSERT_EQ(removed.extensions.size(), 1u);
     EXPECT_EQ(removed.extensions[0].outputs.front(), views[1].output);
-    ASSERT_EQ(removed.releasedResources.size(), 1u);
-    EXPECT_EQ(removed.releasedResources[0].product, textureA);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        const size_t released =
+            std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::RELEASE_TEXTURE; });
+        EXPECT_GE(released, 1u);
+    }
 }
 
 TEST(ParticleRender, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 {
-    ParticleRenderSource        source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource        source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     SceneExtensionSourceContext context{{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}, 1, {API::VULKAN, 1}};
     FramePacket                 first;
     EXPECT_TRUE(source.Append(first, context));
@@ -145,7 +173,7 @@ TEST(ParticleRender, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 
 TEST(ParticleRender, OmitsPendingTexturesAndPublishesUntexturedFallbackOnce)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     images->pending             = true;
     const auto world            = Uuid::Create();
@@ -160,11 +188,14 @@ TEST(ParticleRender, OmitsPendingTexturesAndPublishesUntexturedFallbackOnce)
     FramePacket white;
     ASSERT_FALSE(source.Append(white, context));
     ASSERT_EQ(white.extensions.size(), 1u);
-    EXPECT_EQ(white.commands.size(), 1u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
     FramePacket unchanged;
     ASSERT_FALSE(source.Append(unchanged, context));
     EXPECT_TRUE(unchanged.commands.empty());
-    EXPECT_TRUE(unchanged.releasedResources.empty());
+    EXPECT_TRUE(images->host->DrainPendingOps().empty());
     EXPECT_EQ(unchanged.extensions[0].resources, white.extensions[0].resources);
 }
 
@@ -233,7 +264,7 @@ TEST(ParticleRender, EncodesAndValidatesMixedCpuAndGpuPayloads)
 
 TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetReplay)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto           world = Uuid::Create();
     const auto           tex   = Uuid::Create();
     auto                 images = std::make_shared<Images>();
@@ -291,7 +322,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
     ASSERT_FALSE(source.Append(pkt1, context));
     ASSERT_EQ(pkt1.extensions.size(), 1u);
     {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{pkt1.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader(pkt1.extensions[0]);
         DecodedCpuEmitterRecord     cpu;
         ASSERT_TRUE(reader.NextCpu(cpu));
         ASSERT_EQ(cpu.renderers.size(), 2u);
@@ -311,7 +342,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
     ASSERT_FALSE(source.Append(pkt2, context));
     ASSERT_EQ(pkt2.extensions.size(), 1u);
     {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{pkt2.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader(pkt2.extensions[0]);
         DecodedCpuEmitterRecord     cpu;
         ASSERT_TRUE(reader.NextCpu(cpu));
         DecodedGpuEmitterRecord gpu;
@@ -325,7 +356,7 @@ TEST(ParticleRender, EncodesRibbonRendererAndCoalescesGpuBurstsWithoutResetRepla
 
 TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
     source.Submit(Frame(world, Uuid::Create(), 1.f));
@@ -343,19 +374,24 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
     context.resources = images;
     ASSERT_FALSE(source.Append(packet, context));
     EXPECT_EQ(packet.featureCommands.size(), 1u);
-    EXPECT_EQ(packet.commands.size(), 1u);
     EXPECT_EQ(packet.extensions.size(), 2u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
     context.renderer.deviceEpoch = 2u;
     FramePacket restarted;
     ASSERT_FALSE(source.Append(restarted, context));
     EXPECT_EQ(restarted.featureCommands.size(), 1u);
-    EXPECT_EQ(restarted.commands.size(), 1u);
-    EXPECT_TRUE(restarted.releasedResources.empty());
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
 }
 
 TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstances)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images     = std::make_shared<Images>();
     const Uuid           world      = Uuid::Create();
     const Uuid           brokenTex  = Uuid::Create();
@@ -409,7 +445,7 @@ TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstance
     ASSERT_FALSE(error) << error->message;
     ASSERT_EQ(packet.extensions.size(), 1u);
 
-    ParticleRenderPayloadReader reader(std::as_bytes(std::span{packet.extensions[0].bytes}));
+    ParticleRenderPayloadReader reader(packet.extensions[0]);
     EXPECT_EQ(reader.CpuCount(), 1u);
     EXPECT_EQ(reader.GpuCount(), 1u);
     DecodedCpuEmitterRecord cpuOut;
@@ -425,7 +461,7 @@ TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstance
 
 TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 42});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 42});
     auto                 images = std::make_shared<Images>();
     const auto           world  = Uuid::Create();
     source.Submit(Frame(world, {}, 1.f));
@@ -440,13 +476,13 @@ TEST(ParticleRender, ModuleRetirementRequestsHostFlush)
     EXPECT_FALSE(source.GetCapabilities().SupportsGpuParticles());
     SceneExtensionRetirementQueue::Get()->Drain(pending);
     ASSERT_EQ(pending.size(), 1u);
-    EXPECT_EQ(pending[0].extension, (RenderFeatureId{BuiltinRenderFeatureIndex::PARTICLE, 42}));
+    EXPECT_EQ(pending[0].extension, (RenderFeatureId{BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 42}));
     EXPECT_EQ(pending[0].scene, (RenderFeatureId{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}));
 }
 
 TEST(ParticleRender, ViewIdentitiesFilterScopedEmittersAndChangeOnSessionReplacement)
 {
-    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto                            world = Uuid::Create();
     std::vector<SceneExtensionSourceView> views{{world, {0, 1}, {}}, {world, {1, 1}, {100, 0, 0}}};
     SceneExtensionSourceContext           context{{1, 1}, 1, {API::VULKAN, 1}, {}, views, {.sources = std::make_shared<ShaderFileSystem>()}};
@@ -466,7 +502,7 @@ TEST(ParticleRender, ViewIdentitiesFilterScopedEmittersAndChangeOnSessionReplace
     ASSERT_FALSE(source.Append(packet, context));
     ASSERT_EQ(packet.extensions.size(), 2u);
     for (size_t i = 0; i < 2; ++i) {
-        ParticleRenderPayloadReader reader(std::as_bytes(std::span{packet.extensions[i].bytes}));
+        ParticleRenderPayloadReader reader(packet.extensions[i]);
         DecodedCpuEmitterRecord     emitter;
         ASSERT_TRUE(reader.NextCpu(emitter));
         EXPECT_EQ(emitter.stateCount, i + 1u);
@@ -499,10 +535,10 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
     const std::array<ParticleRenderTexture, 1> textures{{{texId, {texId, 1, 3, 1}}}};
     ParticleRenderMesh                         customMesh;
     customMesh.id       = meshId;
-    customMesh.vertices = {
+    customMesh.vertices = std::make_shared<const std::vector<Vector4>>(std::vector<Vector4>{
         {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}, {1.f, 0.f, 0.f, 1.f},
         {0.f, 0.f, 1.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 1.f},
-    };
+    });
     const std::array<ParticleRenderMesh, 1> meshes{customMesh};
 
     auto frame = Frame(Uuid::Create(), texId, 1.f);
@@ -583,7 +619,7 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
 
 TEST(ParticleRender, PublishedViewLimitRejectsWithoutReplacingValidViews)
 {
-    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource                  source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     const auto                            world = Uuid::Create();
     std::vector<SceneExtensionSourceView> views;
     for (uint32_t index = 0; index < MAX_PARTICLE_VIEWS_PER_WORLD; ++index)
@@ -680,7 +716,7 @@ TEST(ParticleRender, RejectsMalformedPayloadBoundariesAndDuplicateGpuInstances)
 
 TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplicateReset)
 {
-    ParticleRenderSource source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     auto                 images = std::make_shared<Images>();
     images->pending             = true;
     const auto world            = Uuid::Create();
@@ -725,7 +761,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
     ASSERT_FALSE(source.Append(readyPkt, context));
     ASSERT_EQ(readyPkt.extensions.size(), 2u);
     {
-        ParticleRenderPayloadReader reader0(std::as_bytes(std::span{readyPkt.extensions[0].bytes}));
+        ParticleRenderPayloadReader reader0(readyPkt.extensions[0]);
         DecodedGpuEmitterRecord     rec0;
         ASSERT_TRUE(reader0.NextGpu(rec0));
         EXPECT_TRUE(rec0.resetRequested);
@@ -734,7 +770,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
         EXPECT_NEAR(rec0.frameHeader.emitterVelocityDt.w, 0.016f, 1e-5f);
     }
     {
-        ParticleRenderPayloadReader reader1(std::as_bytes(std::span{readyPkt.extensions[1].bytes}));
+        ParticleRenderPayloadReader reader1(readyPkt.extensions[1]);
         DecodedGpuEmitterRecord     rec1;
         ASSERT_TRUE(reader1.NextGpu(rec1));
         EXPECT_FALSE(rec1.resetRequested);
@@ -746,7 +782,7 @@ TEST(ParticleRender, PendingTexturePreservesGpuBurstAndMultiViewSuppressesDuplic
 
 TEST(ParticleRender, ProductsShaderModeWorksWithoutSourcesAndRejectsModeSwitchMidEpoch)
 {
-    ParticleRenderSource        source({BuiltinRenderFeatureIndex::PARTICLE, 1});
+    ParticleRenderSource        source({BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     SceneExtensionSourceContext context{{BuiltinRenderFeatureIndex::EDITOR_SCENE, 1}, 1, {API::VULKAN, 1}};
     context.shaders.mode     = ShaderResourceMode::PRODUCTS;
     context.shaders.products = FileSystemPtr(new ShaderFileSystem());

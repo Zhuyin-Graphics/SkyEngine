@@ -27,6 +27,104 @@ static void ConfigureSamplerAnisotropy(Device *device, Sampler::Descriptor &desc
     desc.anisotropyEnable = capability.anisotropyEnable;
 }
 
+static void VerifyUnifiedBindlessLifecycle(Device *device)
+{
+    ASSERT_NE(device, nullptr);
+    const auto &caps = device->GetCapability();
+    if (caps.bindlessCapability == BindlessCapability::NONE) {
+        GTEST_SKIP() << "Device does not advertise unified bindless support";
+    }
+    EXPECT_GT(caps.maxBindlessResources, 0u);
+    EXPECT_GT(caps.maxBindlessSamplers, 0u);
+
+    Image::Descriptor sampledDesc{};
+    sampledDesc.imageType = ImageType::IMAGE_2D;
+    sampledDesc.format    = PixelFormat::RGBA8_UNORM;
+    sampledDesc.extent    = {64, 64, 1};
+    sampledDesc.usage     = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+    sampledDesc.memory    = MemoryType::GPU_ONLY;
+    CounterPtr<Image> sampledImg(device->CreateImage(sampledDesc));
+    ASSERT_NE(sampledImg, nullptr);
+
+    Image::Descriptor storageDesc{};
+    storageDesc.imageType = ImageType::IMAGE_2D;
+    storageDesc.format    = PixelFormat::RGBA8_UNORM;
+    storageDesc.extent    = {64, 64, 1};
+    storageDesc.usage     = ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::SAMPLED;
+    storageDesc.memory    = MemoryType::GPU_ONLY;
+    CounterPtr<Image> storageImg(device->CreateImage(storageDesc));
+    ASSERT_NE(storageImg, nullptr);
+
+    Buffer::Descriptor storageBufDesc{};
+    storageBufDesc.size   = 1024;
+    storageBufDesc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
+    storageBufDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> storageBuf(device->CreateBuffer(storageBufDesc));
+    ASSERT_NE(storageBuf, nullptr);
+
+    Buffer::Descriptor transferOnlyDesc{};
+    transferOnlyDesc.size   = 256;
+    transferOnlyDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+    transferOnlyDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> transferOnlyBuf(device->CreateBuffer(transferOnlyDesc));
+    ASSERT_NE(transferOnlyBuf, nullptr);
+
+    Sampler::Descriptor smpDesc{};
+    ConfigureSamplerAnisotropy(device, smpDesc);
+    CounterPtr<Sampler> sampler(device->CreateSampler(smpDesc));
+    ASSERT_NE(sampler, nullptr);
+
+    // Wrong usage / kind rejected explicitly.
+    const auto badImgKind = device->RegisterBindlessImage(sampledImg.Get(), BindlessResourceKind::STORAGE_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(badImgKind));
+    EXPECT_EQ(std::get<FrameError>(badImgKind).code, FrameErrorCode::INVALID_ARGUMENT);
+
+    const auto badBufUsage = device->RegisterBindlessBuffer(transferOnlyBuf.Get(), BindlessResourceKind::STORAGE_BUFFER);
+    ASSERT_TRUE(std::holds_alternative<FrameError>(badBufUsage));
+    EXPECT_EQ(std::get<FrameError>(badBufUsage).code, FrameErrorCode::INVALID_ARGUMENT);
+
+    // Valid registrations across image, storage image, storage buffer, and sampler.
+    const auto rSampled = device->RegisterBindlessImage(sampledImg.Get(), BindlessResourceKind::SAMPLED_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(rSampled));
+    const auto hSampled = std::get<BindlessHandle>(rSampled);
+    EXPECT_TRUE(hSampled.IsValid());
+    EXPECT_EQ(hSampled.kind, BindlessResourceKind::SAMPLED_IMAGE);
+
+    const auto rStorageImg = device->RegisterBindlessImage(storageImg.Get(), BindlessResourceKind::STORAGE_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(rStorageImg));
+    const auto hStorageImg = std::get<BindlessHandle>(rStorageImg);
+    EXPECT_EQ(hStorageImg.kind, BindlessResourceKind::STORAGE_IMAGE);
+
+    const auto rStorageBuf = device->RegisterBindlessBuffer(storageBuf.Get(), BindlessResourceKind::STORAGE_BUFFER, 0u, 512u);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(rStorageBuf));
+    const auto hStorageBuf = std::get<BindlessHandle>(rStorageBuf);
+    EXPECT_EQ(hStorageBuf.kind, BindlessResourceKind::STORAGE_BUFFER);
+
+    const auto rSampler = device->RegisterBindlessSampler(sampler.Get());
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(rSampler));
+    const auto hSampler = std::get<BindlessHandle>(rSampler);
+    EXPECT_EQ(hSampler.kind, BindlessResourceKind::SAMPLER);
+
+    // Tampered kind or double-unregister fails closed; re-registration increments generation.
+    auto tampered = hSampled;
+    tampered.kind = BindlessResourceKind::STORAGE_BUFFER;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(device->UnregisterBindless(tampered)));
+
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(device->UnregisterBindless(hSampled)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(device->UnregisterBindless(hSampled)));
+
+    const auto rReused = device->RegisterBindlessImage(sampledImg.Get(), BindlessResourceKind::SAMPLED_IMAGE);
+    ASSERT_TRUE(std::holds_alternative<BindlessHandle>(rReused));
+    const auto hReused = std::get<BindlessHandle>(rReused);
+    EXPECT_EQ(hReused.index, hSampled.index);
+    EXPECT_EQ(hReused.generation, hSampled.generation + 1u);
+
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(device->UnregisterBindless(hReused)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(device->UnregisterBindless(hStorageImg)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(device->UnregisterBindless(hStorageBuf)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(device->UnregisterBindless(hSampler)));
+}
+
 TEST_F(ResourceTestVulkan, CreateBuffer)
 {
     auto *device = GetDevice();
@@ -167,6 +265,39 @@ TEST_F(ResourceTestVulkan, CreateSamplerNearest)
     CounterPtr<Sampler> guard(sampler);
 }
 
+TEST_F(ResourceTestVulkan, UnifiedBindlessHandleLifecycle)
+{
+    VerifyUnifiedBindlessLifecycle(GetDevice());
+}
+
+TEST(ResourceTestVulkanDescriptorHeap, LiveDescriptorHeapAndIndexHeapBindlessLifecycle)
+{
+    Instance::Descriptor desc{};
+    desc.appName            = "AuroraDescriptorHeapTest";
+    desc.engineName         = "SkyEngine";
+    desc.enableDebugLayer   = false;
+    desc.api                = API::VULKAN;
+    desc.vulkan.bindingMode = VulkanBindingMode::AUTO;
+    Instance::Get()->Init(desc);
+    Device *device = Instance::Get()->GetDevice();
+    ASSERT_NE(device, nullptr);
+    const auto &caps = device->GetCapability();
+    if (caps.bindlessCapability == BindlessCapability::INDEX_HEAP) {
+        DescriptorHeap::Descriptor heapDesc{};
+        heapDesc.maxTextures = 16;
+        heapDesc.maxBuffers  = 16;
+        heapDesc.maxSamplers = 8;
+        CounterPtr<DescriptorHeap> heap(device->CreateDescriptorHeap(heapDesc));
+        ASSERT_NE(heap, nullptr);
+        const auto alloc = heap->Allocate({4, 4, 2});
+        EXPECT_EQ(alloc.texCount, 4u);
+        EXPECT_EQ(alloc.bufCount, 4u);
+        EXPECT_EQ(alloc.smpCount, 2u);
+    }
+    VerifyUnifiedBindlessLifecycle(device);
+    Instance::Destroy();
+}
+
 // ---------------------------------------------------------------------------
 // D3D12
 // ---------------------------------------------------------------------------
@@ -237,6 +368,11 @@ TEST_F(ResourceTestD3D12, CreateSampler)
     auto *sampler = device->CreateSampler(desc);
     ASSERT_NE(sampler, nullptr);
     CounterPtr<Sampler> guard(sampler);
+}
+
+TEST_F(ResourceTestD3D12, UnifiedBindlessHandleLifecycle)
+{
+    VerifyUnifiedBindlessLifecycle(GetDevice());
 }
 #endif
 
@@ -324,5 +460,10 @@ TEST_F(ResourceTestMetal, CreateSampler)
     auto *sampler = device->CreateSampler(desc);
     ASSERT_NE(sampler, nullptr);
     CounterPtr<Sampler> guard(sampler);
+}
+
+TEST_F(ResourceTestMetal, UnifiedBindlessHandleLifecycle)
+{
+    VerifyUnifiedBindlessLifecycle(GetDevice());
 }
 #endif

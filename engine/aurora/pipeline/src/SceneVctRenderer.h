@@ -20,13 +20,15 @@ namespace sky::aurora {
         bool                full   = false;
     };
     Extent2D        SceneVctAtlasExtent(uint32_t resolution);
+    Extent2D        SceneVctPackedAtlasExtent(uint32_t resolution);
+    Offset2D        SceneVctLevelOffset(uint32_t resolution, uint32_t level);
     SceneVctRegions BuildSceneVctRegions(const SceneGiSettings &, const SceneGiGeometry *previous, const SceneGiGeometry &current);
 
     class SceneVctRenderer {
     public:
-        using RadianceImages = std::array<GraphImageHandle, 7>;
+        static constexpr size_t LEVEL_COUNT = 7;
         struct Programs {
-            ShaderPtr voxelize, relight, filter;
+            ShaderHandle voxelize, relight, filter, pack;
         };
         bool HasContentChanges(const SceneGiSettings &, const std::shared_ptr<const SceneGiGeometry> &, const shared::SceneGiParams &) const;
         bool NeedsUpdate(const SceneGiSettings &, const std::shared_ptr<const SceneGiGeometry> &, const shared::SceneGiParams &) const;
@@ -34,9 +36,9 @@ namespace sky::aurora {
                                    const SceneGiSettings &,
                                    std::shared_ptr<const SceneGiGeometry>,
                                    shared::SceneGiParams &,
-                                   const PassResourceBindings &resources,
+                                   const PassResourceBindings &traceResources,
                                    const Programs &,
-                                   RadianceImages &images);
+                                   GraphImageHandle &outRadiance);
         void                 OnFrameSubmitted(uint64_t sequence);
 
     private:
@@ -46,9 +48,9 @@ namespace sky::aurora {
             shared::SceneGiParams                  lighting{};
             std::shared_ptr<const SceneGiGeometry> geometry;
         };
-        FramePersistentImage                surface;
-        std::array<FramePersistentImage, 7> radiance;
-        uint32_t                            allocatedResolution = 0;
-        Snapshot                            committed, pending;
+        FramePersistentImage surface;
+        FramePersistentImage radiance;
+        uint32_t             allocatedResolution = 0;
+        Snapshot             committed, pending;
     };
 } // namespace sky::aurora

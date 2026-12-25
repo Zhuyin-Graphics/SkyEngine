@@ -3,6 +3,7 @@
 #include "SceneCopyPass.h"
 #include "TransparentPass.h"
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
@@ -19,9 +20,9 @@ namespace sky::aurora {
 
     void SceneTransparentRenderer::Reset()
     {
-        sceneCopyShader = nullptr;
+        sceneCopyShader = {};
         sceneCopyError.reset();
-        colorSampler = nullptr;
+        colorSampler = {};
         preparedInfo.reset();
     }
 
@@ -30,7 +31,7 @@ namespace sky::aurora {
         const auto info = context.GetRendererInfo();
         if (preparedInfo && (preparedInfo->backend != info.backend || preparedInfo->deviceEpoch != info.deviceEpoch))
             Reset();
-        if (sceneCopyShader)
+        if (sceneCopyShader.IsValid())
             return;
 
         preparedInfo = info;
@@ -49,7 +50,7 @@ namespace sky::aurora {
             sceneCopyError = *error;
             return;
         }
-        sceneCopyShader = std::get<ShaderPtr>(created);
+        sceneCopyShader = std::get<ShaderHandle>(created);
         sceneCopyError.reset();
     }
 
@@ -60,7 +61,7 @@ namespace sky::aurora {
     {
         if (!extent.width || !extent.height)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SceneCopy requires a non-zero render target extent"};
-        if (!sceneCopyShader) {
+        if (!sceneCopyShader.IsValid()) {
             if (sceneCopyError)
                 return *sceneCopyError;
             return FrameError{FrameErrorCode::INVALID_STATE, "SceneCopy program was not prepared before graph construction"};
@@ -100,9 +101,9 @@ namespace sky::aurora {
         return destination;
     }
 
-    std::variant<FrameError, SamplerPtr> SceneTransparentRenderer::EnsureColorSampler(FrameGraphBuildContext &context)
+    std::variant<FrameError, SamplerHandle> SceneTransparentRenderer::EnsureColorSampler(FrameGraphBuildContext &context)
     {
-        if (!colorSampler) {
+        if (!colorSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter    = Filter::LINEAR;
             desc.magFilter    = Filter::LINEAR;
@@ -113,12 +114,12 @@ namespace sky::aurora {
             const auto created = context.CreateSampler(desc);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            colorSampler = std::get<SamplerPtr>(created);
+            colorSampler = std::get<SamplerHandle>(created);
         }
         return colorSampler;
     }
 
-    void SceneTransparentRenderer::SortDrawsBackToFront(std::span<ResolvedRasterDraw> draws, const Vector3 &cameraPosition)
+    void SceneTransparentRenderer::SortDrawsBackToFront(std::span<PipelineSceneDraw> draws, const Vector3 &cameraPosition)
     {
         if (draws.size() <= 1)
             return;
@@ -134,7 +135,7 @@ namespace sky::aurora {
         std::iota(order.begin(), order.end(), size_t{0});
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return keys[a] > keys[b]; });
 
-        std::vector<ResolvedRasterDraw> sorted;
+        std::vector<PipelineSceneDraw> sorted;
         sorted.reserve(draws.size());
         for (const size_t idx : order)
             sorted.push_back(std::move(draws[idx]));
@@ -144,18 +145,17 @@ namespace sky::aurora {
 
     FrameOperationResult SceneTransparentRenderer::BuildPassParams(const FrameRenderTarget       &target,
                                                                    const PreparedViewData        &view,
-                                                                   API                            backend,
+                                                                   API                            /*backend*/,
                                                                    bool                           reverseDepth,
                                                                    shared::TransparentPassParams &out)
     {
         if (!target.output.extent.width || !target.output.extent.height)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires a non-zero render target extent"};
 
-        auto flip      = RenderIdentityMatrix();
-        flip.v[5]      = -1.f;
-        const auto vp  = target.logicalToClip * flip * view.view.projection * view.view.view;
-        // Normalize native clip Y so top-left UV NDC (uv*float2(2,-2)+float2(-1,1)) matches across all backends.
-        const auto normalizedVp = (backend == API::VULKAN ? flip : RenderIdentityMatrix()) * vp;
+        auto flip               = RenderIdentityMatrix();
+        flip.v[5]               = -1.f;
+        const auto vp           = target.logicalToClip * flip * view.view.projection * view.view.view;
+        const auto normalizedVp = vp;
         const float det         = normalizedVp.Determinant();
         if (!std::isfinite(det) || std::abs(det) < 1e-12f)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent pass requires an invertible finite camera"};

@@ -18,7 +18,7 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
 endif ()
 
 # Slang compiler implementation. Depends on aurora/core (ShaderRef / variants /
-# ShaderFileSystem / RgBlockDesc) which stays slang-free.
+# ShaderFileSystem) which stays slang-free.
 sky_add_library(TARGET Aurora.ShaderCompiler.Static STATIC
     SOURCES
         ${SRC_FILES}
@@ -49,17 +49,6 @@ sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher SandboxEdi
 
 # Offline tools are independent of C++ pass declarations.
 if (NOT SKY_MOBILE)
-    sky_add_exe(TARGET ShaderHeaderTool
-        SOURCES
-            tool/ShaderHeaderTool.cpp
-        INCS
-            include
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-        LIBS
-            Aurora.Core.Static
-            Core
-    )
-
     # offline shader cook: usage.json -> index/blobs
     sky_add_exe(TARGET ShaderCookTool
         SOURCES
@@ -68,7 +57,19 @@ if (NOT SKY_MOBILE)
             include
         LIBS
             Aurora.ShaderCompiler.Static
-            Aurora.Pipeline.Static
+            Aurora.Core.Static
+            Core
+    )
+
+    # offline shader metadata header generator: .slang -> C++ struct/slot header
+    sky_add_exe(TARGET ShaderMetaTool
+        SOURCES
+            tool/ShaderMetaTool.cpp
+        INCS
+            include
+        LIBS
+            Aurora.ShaderCompiler.Static
+            Aurora.Core.Static
             Core
     )
 endif()

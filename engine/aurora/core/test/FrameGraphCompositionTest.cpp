@@ -6,12 +6,16 @@
 #include "RendererRuntime.h"
 #include "graph/FrameComposer.h"
 #include "graph/FrameFeatureRegistry.h"
-#include "resource/ResourceCatalog.h"
+#include "resource/RenderResourceManager.h"
+#include "RenderThreadSystem.h"
 
 #include <array>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
+#include <aurora/renderer/MaterialBinder.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
+#include <aurora/renderer/RenderResourceHandles.h>
+#include <common/MockRenderBackend.h>
 #include <deque>
 #include <type_traits>
 
@@ -19,27 +23,17 @@ using namespace sky;
 using namespace sky::aurora;
 
 namespace {
-    class CompositionShader final : public Shader {
-    public:
-        CompositionShader(Device *owner, ShaderReflection source) : owner(owner), reflection(std::move(source))
-        {
-        }
-        const Device *GetDevice() const noexcept override
-        {
-            return owner;
-        }
-        const ShaderReflection &GetReflection() const override
-        {
-            return reflection;
-        }
-        bool InitializeNames()
-        {
-            return BuildShaderParameterTable(reflection, 123, {}, parameters, error);
-        }
-        Device          *owner;
-        ShaderReflection reflection;
-        std::string      error;
-    };
+    ShaderHandle CreateMockReflectionShader(MockRenderBackend &backend, ShaderReflection source)
+    {
+        BackendShaderDesc desc{};
+        desc.stages.push_back(std::make_shared<ShaderStageArtifact>());
+        desc.reflection = std::move(source);
+        auto created    = backend.CreateShader(desc);
+        EXPECT_TRUE(std::holds_alternative<ShaderHandle>(created))
+            << (std::holds_alternative<FrameError>(created) ? std::get<FrameError>(created).message : "");
+        return std::holds_alternative<ShaderHandle>(created) ? std::get<ShaderHandle>(created) : ShaderHandle{};
+    }
+
     ShaderReflection UniformReflection()
     {
         ShaderResource resource;
@@ -62,6 +56,7 @@ namespace {
         reflection.nativeBindings = {{1, 0, ShaderStageFlagBit::FS, 0, ShaderNativeCategory::DESCRIPTOR, 1, 1}};
         return reflection;
     }
+
     class FrameGraphComposition : public testing::Test {
     protected:
         void SetUp() override
@@ -74,33 +69,49 @@ namespace {
             Instance::Get()->Init({"FrameGraphComposition", "SkyEngine", true, api});
             device = Instance::Get()->GetDevice();
             ASSERT_TRUE(device);
-            DeviceFrameContextInitInfo info;
-            info.allocations.uniformBytes = device->GetCapability().minUniformBufferOffsetAlignment;
-            context.reset(device->CreateFrameContext(info));
-            ASSERT_TRUE(context);
-            const auto begun = context->TryBeginSlot();
-            ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
-            inputs.lease = std::get<DeviceFrameLease>(begun);
+            RenderBackendInit info{};
+            auto              created = device->CreateRenderBackend(info);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+            backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+            ASSERT_TRUE(backend);
+            anchor           = std::make_shared<BackendLifetimeAnchor>(backend.get());
+            const auto begun = backend->BeginFrameSlot();
+            ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+            inputs.slot = std::get<BackendFrameSlot>(begun);
         }
         void TearDown() override
         {
-            context.reset();
+            if (anchor) {
+                anchor->Detach();
+                anchor.reset();
+            }
+            backend.reset();
             Instance::Destroy();
         }
-        Device                             *device = nullptr;
-        std::unique_ptr<DeviceFrameContext> context;
-        FrameBuildInputs                    inputs;
+        Device                                *device = nullptr;
+        std::unique_ptr<IRenderBackend>        backend;
+        std::shared_ptr<BackendLifetimeAnchor> anchor;
+        FrameBuildInputs                       inputs;
     };
 } // namespace
 
 TEST_F(FrameGraphComposition, SharedParameterGroupsDoNotExhaustTheUniformBudget)
 {
+    MockRenderBackendConfig cfg{};
+    cfg.capabilities.minUniformBufferOffsetAlignment = 4096u;
+    cfg.uploadPageBytes                              = 4096u;
+    cfg.maxUploadBytes                               = 4096u;
+    MockRenderBackend mockBackend(cfg);
+    FrameBuildInputs  mockInputs;
+    const auto        begun = mockBackend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    mockInputs.slot = std::get<BackendFrameSlot>(begun);
+
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
-    auto              reflection     = UniformReflection();
-    auto             *implementation = new CompositionShader(device, reflection);
-    ShaderPtr         shader(implementation);
-    ASSERT_TRUE(implementation->InitializeNames()) << implementation->error;
+    FrameComposer     composer(mockBackend, builder, mockInputs);
+    const auto        reflection = UniformReflection();
+    const auto        shader     = CreateMockReflectionShader(mockBackend, reflection);
+    ASSERT_TRUE(shader.IsValid());
     PassResourceBindings pass(reflection);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(pass.Data(Name("Pass.gain"), MakeShaderData(0.25f))));
     const PassResourceBindings *groups[]{&pass};
@@ -124,35 +135,45 @@ TEST_F(FrameGraphComposition, SharedParameterGroupsDoNotExhaustTheUniformBudget)
     EXPECT_EQ(std::get<FrameError>(failed).code, FrameErrorCode::OUT_OF_MEMORY);
     EXPECT_EQ(second.groups[1].group, previous);
 
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(inputs.lease)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mockBackend.DiscardFrameSlot(mockInputs.slot)));
     EXPECT_TRUE(std::holds_alternative<FrameError>(PassResourceBindings::Apply(composer, second, groups)));
 }
 
 TEST_F(FrameGraphComposition, ShaderLayoutIdentityPreventsParameterGroupReuse)
 {
+    MockRenderBackend mockBackend;
+    FrameBuildInputs  mockInputs;
+    const auto        begun = mockBackend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    mockInputs.slot = std::get<BackendFrameSlot>(begun);
+
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(mockBackend, builder, mockInputs);
     const auto        reflection   = UniformReflection();
-    auto             *firstShader  = new CompositionShader(device, reflection);
-    auto             *secondShader = new CompositionShader(device, reflection);
-    ShaderPtr         firstOwner(firstShader), secondOwner(secondShader);
-    ASSERT_TRUE(firstShader->InitializeNames());
-    ASSERT_TRUE(secondShader->InitializeNames());
+    const auto        firstShader  = CreateMockReflectionShader(mockBackend, reflection);
+    const auto        secondShader = CreateMockReflectionShader(mockBackend, reflection);
+    ASSERT_TRUE(firstShader.IsValid() && secondShader.IsValid());
     ShaderParameterTransactionState state;
     state.fields[0]["gain"] = MakeShaderData(0.5f);
-    const auto first        = composer.MaterializeParameters(firstOwner, 1, state, {});
-    const auto second       = composer.MaterializeParameters(secondOwner, 1, state, {});
+    const auto first        = composer.MaterializeParameters(firstShader, 1, state, {});
+    const auto second       = composer.MaterializeParameters(secondShader, 1, state, {});
     ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(first));
     ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(second));
     EXPECT_NE(std::get<FrameBindingGroupUse>(first).group, std::get<FrameBindingGroupUse>(second).group);
-    EXPECT_EQ(std::get<FrameBindingGroupUse>(first).group->GetData().layoutOwner.Get(), firstShader);
-    EXPECT_EQ(std::get<FrameBindingGroupUse>(second).group->GetData().layoutOwner.Get(), secondShader);
+    EXPECT_EQ(std::get<FrameBindingGroupUse>(first).group->GetData().layoutOwner, firstShader);
+    EXPECT_EQ(std::get<FrameBindingGroupUse>(second).group->GetData().layoutOwner, secondShader);
 }
 
 TEST_F(FrameGraphComposition, FeatureCanDeclareGpuOnlyComputeStorageWithoutAnUpload)
 {
+    MockRenderBackend mockBackend;
+    FrameBuildInputs  mockInputs;
+    const auto        begun = mockBackend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    mockInputs.slot = std::get<BackendFrameSlot>(begun);
+
     FrameGraphBuilder       builder;
-    FrameComposer           composer(*device, *context, builder, inputs);
+    FrameComposer           composer(mockBackend, builder, mockInputs);
     FrameGraphDeclarations &graph = composer;
     Buffer::Descriptor      descriptor;
     descriptor.size    = 32;
@@ -163,14 +184,23 @@ TEST_F(FrameGraphComposition, FeatureCanDeclareGpuOnlyComputeStorageWithoutAnUpl
     const auto       buffer = std::get<GraphBufferHandle>(created);
     ShaderReflection reflection;
     ShaderResource   output;
-    output.type          = ShaderResourceType::STORAGE_BUFFER;
-    output.bufferKind    = ShaderBufferKind::STRUCTURED;
-    output.elementStride = 4;
-    output.access        = ShaderResourceAccess::READ_WRITE;
-    output.stages        = ShaderStageFlagBit::CS;
-    reflection.resources = {output};
+    output.name             = "output";
+    output.declarationOwner = "test/compute";
+    output.type             = ShaderResourceType::STORAGE_BUFFER;
+    output.bufferKind       = ShaderBufferKind::STRUCTURED;
+    output.elementStride    = 4;
+    output.access           = ShaderResourceAccess::READ_WRITE;
+    output.stages           = ShaderStageFlagBit::CS;
+    reflection.resources    = {output};
+    reflection.declarations = reflection.resources;
+    reflection.kind         = ShaderReflectionKind::PROGRAM;
+    reflection.complete     = true;
+    reflection.stages       = ShaderStageFlagBit::CS;
+    reflection.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+    reflection.nativeBindings = {{0, 0, ShaderStageFlagBit::CS, 0, ShaderNativeCategory::DESCRIPTOR, 0, 1}};
     FrameComputePass compute;
-    compute.shader = new CompositionShader(device, reflection);
+    compute.shader = CreateMockReflectionShader(mockBackend, reflection);
+    ASSERT_TRUE(compute.shader.IsValid());
     ComputeBindingDraft bindings;
     bindings.buffers.push_back({0, 0, {buffer, 0, 32}, 0, FrameAccessMode::WRITE});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(compute, std::move(bindings))));
@@ -181,7 +211,7 @@ TEST_F(FrameGraphComposition, FeatureCanDeclareGpuOnlyComputeStorageWithoutAnUpl
     const auto &data = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)->GetData();
     ASSERT_EQ(data.buffers.size(), 1u);
     EXPECT_TRUE(data.buffers[0].transient);
-    EXPECT_FALSE(data.buffers[0].buffer);
+    EXPECT_FALSE(data.buffers[0].buffer.IsValid());
     ASSERT_EQ(data.passes.size(), 1u);
     EXPECT_TRUE(std::holds_alternative<FrameComputePass>(data.passes[0]));
     EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(*std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen))));
@@ -189,11 +219,16 @@ TEST_F(FrameGraphComposition, FeatureCanDeclareGpuOnlyComputeStorageWithoutAnUpl
 
 TEST_F(FrameGraphComposition, CachedExternalUniformCanReturnToTheDefaultDynamicOffset)
 {
+    MockRenderBackend mockBackend;
+    FrameBuildInputs  mockInputs;
+    const auto        begun = mockBackend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    mockInputs.slot = std::get<BackendFrameSlot>(begun);
+
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
-    auto             *implementation = new CompositionShader(device, UniformReflection());
-    ShaderPtr         shader(implementation);
-    ASSERT_TRUE(implementation->InitializeNames());
+    FrameComposer     composer(mockBackend, builder, mockInputs);
+    const auto        shader = CreateMockReflectionShader(mockBackend, UniformReflection());
+    ASSERT_TRUE(shader.IsValid());
     ShaderParameterTransactionState state;
     state.resources[{0, 0}] = {0, 0, 0, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC};
     RasterBindingDraft resources;
@@ -210,8 +245,18 @@ TEST_F(FrameGraphComposition, CachedExternalUniformCanReturnToTheDefaultDynamicO
 
 TEST_F(FrameGraphComposition, MismatchedParameterResourcesFailBeforeUniformAllocation)
 {
+    MockRenderBackendConfig cfg{};
+    cfg.capabilities.minUniformBufferOffsetAlignment = 4096u;
+    cfg.uploadPageBytes                              = 4096u;
+    cfg.maxUploadBytes                               = 4096u;
+    MockRenderBackend mockBackend(cfg);
+    FrameBuildInputs  mockInputs;
+    const auto        begun = mockBackend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    mockInputs.slot = std::get<BackendFrameSlot>(begun);
+
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(mockBackend, builder, mockInputs);
     auto              reflection = UniformReflection();
     ShaderResource    image;
     image.name             = "Input";
@@ -224,23 +269,18 @@ TEST_F(FrameGraphComposition, MismatchedParameterResourcesFailBeforeUniformAlloc
     reflection.resources.push_back(image);
     reflection.declarations.push_back(image);
     reflection.nativeBindings.push_back({1, 1, ShaderStageFlagBit::FS, 1, ShaderNativeCategory::DESCRIPTOR, 1, 1});
-    auto     *implementation = new CompositionShader(device, reflection);
-    ShaderPtr shader(implementation);
-    ASSERT_TRUE(implementation->InitializeNames()) << implementation->error;
+    const auto shader = CreateMockReflectionShader(mockBackend, reflection);
+    ASSERT_TRUE(shader.IsValid());
     ShaderParameterTransactionState state;
     state.fields[0]["gain"] = MakeShaderData(0.5f);
     state.resources[{1, 0}] = {1, 0, 0, ShaderResourceType::SAMPLED_IMAGE};
-    const auto before       = context->AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
-    ASSERT_TRUE(std::holds_alternative<uint64_t>(before));
     RasterBindingDraft resources;
     resources.images    = {{1, 2, {7, 0}, {}}};
     const auto rejected = composer.MaterializeParameters(shader, 1, state, resources);
     ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
     EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
-    const auto after = context->AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
-    ASSERT_TRUE(std::holds_alternative<uint64_t>(after));
-    EXPECT_EQ(std::get<uint64_t>(before), std::get<uint64_t>(after));
 
+    // Budget holds exactly one aligned uniform slot; succeeding proves the rejected call allocated 0 bytes.
     resources.images.front().binding = 1;
     ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(composer.MaterializeParameters(shader, 1, state, resources)));
     state.fields[31]["unused"] = MakeShaderData(0.5f);
@@ -251,20 +291,20 @@ TEST_F(FrameGraphComposition, MismatchedParameterResourcesFailBeforeUniformAlloc
 
 TEST_F(FrameGraphComposition, PersistentBufferImportKeepsOwnershipAndRejectsConflicts)
 {
-    FrameGraphBuilder  builder;
-    FrameComposer      composer(*device, *context, builder, inputs);
-    Buffer::Descriptor descriptor;
+    FrameGraphBuilder builder;
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
+    BackendBufferDesc descriptor{};
     descriptor.size   = 64;
     descriptor.memory = MemoryType::GPU_ONLY;
     descriptor.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
-    BufferPtr persistent(device->CreateBuffer(descriptor));
-    ASSERT_TRUE(persistent);
-    BufferPtr alias = persistent;
+    auto created      = backend->CreateBuffer(descriptor);
+    ASSERT_TRUE(std::holds_alternative<BufferHandle>(created));
+    const auto persistent = std::get<BufferHandle>(created);
+    const auto alias      = persistent;
 
     const auto imported = composer.ImportBuffer(persistent, CopyBufferState::COMMON, CopyBufferState::COMMON, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(imported));
     const auto handle = std::get<GraphBufferHandle>(imported);
-    persistent        = nullptr;
 
     const auto duplicate = composer.ImportBuffer(alias, CopyBufferState::COMMON, CopyBufferState::COMMON, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(duplicate));
@@ -278,14 +318,15 @@ TEST_F(FrameGraphComposition, PersistentBufferImportKeepsOwnershipAndRejectsConf
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     const auto &data = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)->GetData();
     ASSERT_EQ(data.buffers.size(), 1u);
-    EXPECT_TRUE(data.buffers[0].buffer);
+    EXPECT_TRUE(data.buffers[0].buffer.IsValid());
     EXPECT_FALSE(data.buffers[0].transient);
+    (void)backend->DestroyBuffer(persistent);
 }
 
 TEST_F(FrameGraphComposition, OutputExportsAreExplicitAndRepeatedPublicationKeepsTheFinalContents)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor descriptor;
     descriptor.extent  = {1, 1, 1};
     descriptor.format  = PixelFormat::RGBA8_UNORM;
@@ -326,7 +367,7 @@ TEST_F(FrameGraphComposition, CopyAndMultisampleResolveCanPublishOutputWithoutAD
     for (const bool resolve : {false, true}) {
         SCOPED_TRACE(resolve);
         FrameGraphBuilder builder;
-        FrameComposer     composer(*device, *context, builder, inputs);
+        FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
         Image::Descriptor descriptor;
         descriptor.extent = {1, 1, 1};
         descriptor.format = PixelFormat::RGBA8_UNORM;
@@ -368,7 +409,7 @@ TEST_F(FrameGraphComposition, CopyAndMultisampleResolveCanPublishOutputWithoutAD
         const auto analyzed = AnalyzeFrameGraph(*graph);
         ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
         EXPECT_EQ(std::get<FrameGraphAnalysis>(analyzed).livePasses.size(), resolve ? 1u : 2u);
-        const auto compiled = context->Compile(inputs.lease, graph);
+        const auto compiled = backend->CompileFrame(inputs.slot, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
             << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "No compiled output");
     }
@@ -379,7 +420,7 @@ TEST_F(FrameGraphComposition, ExportIntentDoesNotValidateUndefinedDiscardedOrPre
     for (uint32_t fault = 0; fault < 4; ++fault) {
         SCOPED_TRACE(fault);
         FrameGraphBuilder builder;
-        FrameComposer     composer(*device, *context, builder, inputs);
+        FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
         Image::Descriptor descriptor;
         descriptor.extent  = {2, 2, 1};
         descriptor.format  = PixelFormat::RGBA8_UNORM;
@@ -423,20 +464,26 @@ TEST_F(FrameGraphComposition, ExportIntentDoesNotValidateUndefinedDiscardedOrPre
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
         const auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(*graph)));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(inputs.lease, graph)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(backend->CompileFrame(inputs.slot, graph)));
     }
 }
 
 TEST_F(FrameGraphComposition, ImportedPreviousContentsDoNotPublishTheCurrentOutput)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     FrameGraphImage   imported;
     imported.descriptor.extent = {1, 1, 1};
     imported.descriptor.format = PixelFormat::RGBA8_UNORM;
     imported.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-    imported.image             = ImagePtr(device->CreateImage(imported.descriptor));
-    ASSERT_TRUE(imported.image);
+    BackendImageDesc bDesc{};
+    bDesc.extent = imported.descriptor.extent;
+    bDesc.format = imported.descriptor.format;
+    bDesc.usage  = imported.descriptor.usage;
+    auto imgRes  = backend->CreateImage(bDesc);
+    ASSERT_TRUE(std::holds_alternative<ImageHandle>(imgRes));
+    imported.image = std::get<ImageHandle>(imgRes);
+    ASSERT_TRUE(imported.image.IsValid());
     imported.initial = imported.final = ImageLayout::GENERAL;
     imported.initialized              = true;
     const auto created                = builder.Import(std::move(imported));
@@ -451,49 +498,76 @@ TEST_F(FrameGraphComposition, ImportedPreviousContentsDoNotPublishTheCurrentOutp
     const auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
     EXPECT_TRUE(graph->GetData().images.front().initialized);
     EXPECT_TRUE(graph->GetData().imageExports.empty());
+    (void)backend->DestroyImage(graph->GetData().images.front().image);
 }
 
 namespace {
-    class PreparedRasterResolution : public FrameGraphComposition {
+    class ResourceBackedResolution : public testing::Test {
     protected:
         void SetUp() override
         {
-            FrameGraphComposition::SetUp();
-            if (!device || !context)
-                return;
-            const auto epoch = inputs.lease.context.deviceEpoch;
-            meshKey          = {Uuid::CreateWithSeed(4201), 1, 1, epoch};
-            materialKey      = {Uuid::CreateWithSeed(4202), 1, 1, epoch};
-            imageKey         = {Uuid::CreateWithSeed(4203), 1, 1, epoch};
-            Buffer::Descriptor descriptor;
-            descriptor.size  = 16;
-            descriptor.usage = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX;
-            BufferPtr buffer(device->CreateBuffer(descriptor));
-            ASSERT_TRUE(buffer);
-            auto meshCpu          = std::make_shared<ResourceVersionData>();
-            meshCpu->resource     = meshKey;
-            auto materialCpu      = std::make_shared<ResourceVersionData>();
-            materialCpu->resource = materialKey;
-            catalog.pins          = {std::make_shared<ResourceVersionLease>(
-                                ResourceVersionLease{meshCpu, std::make_shared<const ResourceBacking>(ResourceBufferBacking{buffer})}),
-                                     std::make_shared<ResourceVersionLease>(
-                                ResourceVersionLease{materialCpu, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})})};
-            meshes.push_back({meshKey, {{0, 12, 12}}, {{0, 0, 0, Format::F_RGB32, "POSITION", 0}}, {{12, 4, IndexType::U16, {1, 1, 0, 0, 0}}}});
-            view.view.scene = {1, 1};
-            PreparedDrawPacket packet;
-            packet.entity.scene      = view.view.scene;
-            packet.entity.entity     = {1, 1};
-            packet.mesh.resource     = meshKey;
-            packet.material.resource = materialKey;
-            view.draws.push_back(packet);
+            const auto begun = mockBackend.BeginFrameSlot();
+            ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+            slot           = std::get<BackendFrameSlot>(begun);
+            auto threadRes = RenderThreadSystem::Create({.frameWorkers = 1, .backgroundWorkers = 1});
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadRes));
+            threads     = std::move(std::get<std::unique_ptr<RenderThreadSystem>>(threadRes));
+            auto mgrRes = RenderResourceManager::Create(mockBackend, *threads, retirement);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrRes));
+            resources = std::move(std::get<std::unique_ptr<RenderResourceManager>>(mgrRes));
+            host      = RenderResourceHost::Create();
+            resources->SetResourceHost(host);
+
+            meshHandle = RegisterTestMesh(Format::F_RGB32, false);
+            ASSERT_TRUE(meshHandle.IsValid());
+            inputs.slot     = slot;
+            inputs.prepared = std::make_shared<PreparedFrame>();
         }
+
         void TearDown() override
         {
             builder.Reset();
-            catalog.pins.clear();
-            FrameGraphComposition::TearDown();
+            if (host) {
+                host->Close();
+            }
+            if (resources) {
+                resources->Shutdown();
+                resources.reset();
+            }
+            threads.reset();
         }
-        PreparedMaterialLayout Layout(bool declaresImage, bool activeImage, bool requiresPosition = false)
+
+        MeshResHandle RegisterTestMesh(Format posFormat, bool duplicatePos)
+        {
+            MeshGeometryData geom;
+            geom.vertexStride = (posFormat == Format::F_RGB32 ? 12u : 8u);
+            geom.vertexCount  = 3u;
+            geom.vertexBytes.resize(geom.vertexStride * geom.vertexCount, 0u);
+            geom.attributes.push_back(RasterVertexAttribute{0u, 0u, 0u, posFormat, "POSITION", 0u});
+            if (duplicatePos) {
+                geom.attributes.push_back(RasterVertexAttribute{1u, 0u, 0u, posFormat, "POSITION", 0u});
+            }
+            geom.semanticMask.Set(VertexSemantic::POSITION);
+            geom.indexType = IndexType::U16;
+            geom.indexBytes.resize(3u * sizeof(uint16_t), 0u);
+            MeshLodDesc lod;
+            lod.indexType  = IndexType::U16;
+            lod.indexCount = 3u;
+            lod.subMeshes.push_back(MeshSubMeshRange{.firstIndex = 0u, .indexCount = 3u, .vertexOffset = 0, .materialSlot = 0u});
+            geom.lods.push_back(std::move(lod));
+            geom.bounds = {{-1.f, -1.f, -1.f}, {1.f, 1.f, 1.f}};
+
+            auto proxy = host->CreateMesh(std::move(geom), Uuid::CreateWithSeed(nextSeed++), 1u);
+            if (!proxy.IsValid()) {
+                return {};
+            }
+            meshProxies.push_back(proxy);
+            auto ops = host->DrainPendingOps();
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->ApplyResourceOps(ops, nextSerial++)));
+            return proxy.GetHandle();
+        }
+
+        ShaderHandle MakeReflectionShader(bool declaresImage, bool activeImage, bool requiresPosition = false)
         {
             ShaderReflection reflection;
             reflection.kind         = ShaderReflectionKind::PROGRAM;
@@ -508,158 +582,175 @@ namespace {
                 ShaderResource image{"opacity", ShaderResourceType::SAMPLED_IMAGE, 2, 1, 1};
                 image.texture           = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4, false, false};
                 image.stages            = ShaderStageFlagBit::FS;
-                image.declarationOwner  = "test/prepared-raster";
+                image.declarationOwner  = "test/resource-resolution";
                 reflection.declarations = {image};
                 if (activeImage) {
                     reflection.resources      = {image};
                     reflection.nativeBindings = {{2, 1, ShaderStageFlagBit::FS, 1, ShaderNativeCategory::DESCRIPTOR, 2, 1}};
                 }
             }
-            auto                  *shader = new CompositionShader(device, std::move(reflection));
-            PreparedMaterialLayout layout;
-            layout.resource   = materialKey;
-            layout.shader     = ShaderPtr(shader);
-            layout.vertexMask = RenderVertexMask(meshes.front().streams, meshes.front().attributes).mask;
-            EXPECT_TRUE(shader->InitializeNames()) << shader->error;
-            if (declaresImage) {
-                layout.parameters.set = 2;
-                layout.parameters.images.push_back({Name("opacity"), imageKey});
-            }
-            return layout;
+            return CreateMockReflectionShader(mockBackend, std::move(reflection));
         }
-        std::variant<FrameError, PreparedRasterView>
-        Resolve(const PreparedRasterIndex &index, Name tag = Name("opaque"), const ShaderVariant &pipeline = {})
-        {
-            return ResolvePreparedRaster(*device, *context, inputs.lease, builder, view.view.scene, view.draws, {}, index, tag, {}, pipeline);
-        }
-        RenderResourceKey               meshKey, materialKey, imageKey;
-        FrozenResourceCatalog           catalog;
-        std::vector<PreparedMeshLayout> meshes;
-        PreparedViewData                view;
-        FrameGraphBuilder               builder;
+
+        MockRenderBackend                      mockBackend;
+        BackendFrameSlot                       slot;
+        SerialRetirementQueue                  retirement;
+        std::unique_ptr<RenderThreadSystem>    threads;
+        std::unique_ptr<RenderResourceManager> resources;
+        std::shared_ptr<RenderResourceHost>    host;
+        RenderResourceHandlePool               pool;
+        std::vector<RenderMesh>                meshProxies;
+        MeshResHandle                          meshHandle;
+        FrameBuildInputs                       inputs;
+        FrameGraphBuilder                      builder;
+        uint32_t                               nextSeed   = 4201u;
+        uint64_t                               nextSerial = 1u;
     };
 } // namespace
 
-TEST_F(PreparedRasterResolution, UnselectedTechniqueResourcesDoNotSuppressTheSelectedQueue)
+TEST_F(ResourceBackedResolution, UnselectedTechniqueResourcesDoNotSuppressTheSelectedQueue)
 {
-    const std::array materials{
-        PreparedMaterialTechniques{materialKey, {{Name("opaque"), Layout(false, false)}, {Name("shadow"), Layout(true, true)}}}};
-    const auto indexed = BuildPreparedRasterIndex(catalog, meshes, materials);
-    ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
-    const auto &index = std::get<PreparedRasterIndex>(indexed);
-    EXPECT_TRUE(index.GeometryReady(view.draws.front()));
-    auto opaque = Resolve(index);
-    ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(opaque));
-    EXPECT_EQ(std::get<PreparedRasterView>(opaque).draws.size(), 1u);
+    const auto opaqueShader = MakeReflectionShader(false, false);
+    const auto shadowShader = MakeReflectionShader(true, true);
+    ASSERT_TRUE(opaqueShader.IsValid() && shadowShader.IsValid());
+
+    const auto tpl  = pool.AllocateMaterialTemplate();
+    const auto inst = pool.AllocateMaterialInstance();
+    FrameComposer composer(mockBackend, builder, inputs, nullptr, nullptr, resources.get());
+    const auto    vmask = composer.ResolveMeshVertexMask(meshHandle, false);
+    ASSERT_TRUE(vmask.has_value());
+
+    MaterialSchema schema;
+    std::string    err;
+    ASSERT_TRUE(BuildMaterialSchema(*mockBackend.GetShaderReflection(shadowShader), {}, schema, err)) << err;
+    auto defaultBlob = MaterialBinder::PackDefaultBlob(schema.set2Layout, {});
+    ASSERT_TRUE(std::holds_alternative<MaterialParamBlob>(defaultBlob));
+
+    MaterialVariantShaderEntry opaqueEntry;
+    opaqueEntry.tag        = Name("opaque");
+    opaqueEntry.vertexMask = *vmask;
+    opaqueEntry.shader     = opaqueShader;
+    opaqueEntry.reflection = mockBackend.GetShaderReflection(opaqueShader);
+
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->RegisterMaterialTemplateLayout(
+        tpl, Uuid::CreateWithSeed(4301), 1u, schema, std::get<MaterialParamBlob>(defaultBlob), MaterialRenderState{}, {}, {opaqueEntry}, false,
+        false)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->ApplyMaterialInstanceBlob(
+        inst, Uuid::CreateWithSeed(4302), 1u, tpl, std::get<MaterialParamBlob>(defaultBlob), SceneSurfaceFacts::StaticOpaque(1u), 1u)));
+
+    auto opaque = composer.ResolveMaterialBinding(inst, Name("opaque"), *vmask, false);
+    ASSERT_TRUE(std::holds_alternative<ResolvedMaterialBinding>(opaque));
+    EXPECT_EQ(std::get<ResolvedMaterialBinding>(opaque).shader, opaqueShader);
+
     for (const auto tag : {Name("shadow"), Name("other")}) {
-        const auto omitted = Resolve(index, tag);
-        ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(omitted));
-        EXPECT_TRUE(std::get<PreparedRasterView>(omitted).draws.empty());
+        const auto omitted = composer.ResolveMaterialBinding(inst, tag, *vmask, false);
+        ASSERT_TRUE(std::holds_alternative<ResolvedMaterialBinding>(omitted));
+        EXPECT_FALSE(std::get<ResolvedMaterialBinding>(omitted).shader.IsValid());
     }
 }
 
-TEST_F(PreparedRasterResolution, InactiveImageParametersDoNotRequireBacking)
+TEST_F(ResourceBackedResolution, InactiveImageParametersResolveToFallbackAndPassMeshDraw)
 {
-    const std::array materials{PreparedMaterialTechniques{materialKey, {{Name("opaque"), Layout(true, false)}}}};
-    const auto       indexed = BuildPreparedRasterIndex(catalog, meshes, materials);
-    ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
-    const auto resolved = Resolve(std::get<PreparedRasterIndex>(indexed));
-    ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(resolved));
-    EXPECT_EQ(std::get<PreparedRasterView>(resolved).draws.size(), 1u);
+    const auto    opaqueShader = MakeReflectionShader(true, false);
+    ASSERT_TRUE(opaqueShader.IsValid());
+    FrameComposer composer(mockBackend, builder, inputs, nullptr, nullptr, resources.get());
+    const auto    vmask = composer.ResolveMeshVertexMask(meshHandle, false);
+    ASSERT_TRUE(vmask.has_value());
+
+    MaterialSchema schema;
+    std::string    err;
+    ASSERT_TRUE(BuildMaterialSchema(*mockBackend.GetShaderReflection(opaqueShader), {}, schema, err)) << err;
+    auto defaultBlob = MaterialBinder::PackDefaultBlob(schema.set2Layout, {});
+    ASSERT_TRUE(std::holds_alternative<MaterialParamBlob>(defaultBlob));
+
+    const auto                 tpl  = pool.AllocateMaterialTemplate();
+    const auto                 inst = pool.AllocateMaterialInstance();
+    MaterialVariantShaderEntry entry;
+    entry.tag        = Name("opaque");
+    entry.vertexMask = *vmask;
+    entry.shader     = opaqueShader;
+    entry.reflection = mockBackend.GetShaderReflection(opaqueShader);
+
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->RegisterMaterialTemplateLayout(
+        tpl, Uuid::CreateWithSeed(4310), 1u, schema, std::get<MaterialParamBlob>(defaultBlob), MaterialRenderState{}, {}, {entry}, false, false)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->ApplyMaterialInstanceBlob(
+        inst, Uuid::CreateWithSeed(4311), 1u, tpl, std::get<MaterialParamBlob>(defaultBlob), SceneSurfaceFacts::StaticOpaque(1u), 1u)));
+
+    auto mat = composer.ResolveMaterialBinding(inst, Name("opaque"), *vmask, false);
+    ASSERT_TRUE(std::holds_alternative<ResolvedMaterialBinding>(mat));
+    EXPECT_EQ(std::get<ResolvedMaterialBinding>(mat).shader, opaqueShader);
+    auto meshDraw = composer.ResolveMeshDraw(meshHandle, 0u, 0u, opaqueShader);
+    ASSERT_TRUE(std::holds_alternative<ResolvedMeshDraw>(meshDraw));
+    EXPECT_EQ(std::get<ResolvedMeshDraw>(meshDraw).vertices.size(), 1u);
 }
 
-TEST_F(PreparedRasterResolution, UnavailableImagesDoNotHideInvalidVariantsAndResources)
+TEST_F(ResourceBackedResolution, InvalidVertexInputsAndMismatchedPipelineVariantsFailExplicitly)
 {
-    for (uint32_t fault = 0; fault < 6; ++fault) {
-        SCOPED_TRACE(fault);
-        auto       layout        = Layout(true, true);
-        const auto originalCount = catalog.pins.size();
-        if (fault == 0)
-            layout.pipeline.entries.push_back({Name("SHADOWS"), 1});
-        else if (fault == 1)
-            ++layout.parameters.images.front().resource.deviceEpoch;
-        else if (fault == 2)
-            layout.parameters.images.front().name = Name("unknown");
-        else if (fault >= 3) {
-            auto cpu      = std::make_shared<ResourceVersionData>();
-            cpu->resource = imageKey;
-            if (fault == 3)
-                catalog.pins.push_back(std::make_shared<ResourceVersionLease>(
-                    ResourceVersionLease{cpu, std::make_shared<const ResourceBacking>(ResourceBufferBacking{})}));
-            else {
-                ResourceImageBacking backing;
-                backing.descriptor.extent = {1, 1, 1};
-                backing.descriptor.format = PixelFormat::RGBA8_UNORM;
-                backing.descriptor.usage  = ImageUsageFlagBit::SAMPLED;
-                backing.image             = fault == 4 ? ImagePtr(new Image()) : ImagePtr(device->CreateImage(backing.descriptor));
-                ASSERT_TRUE(backing.image);
-                if (fault == 5)
-                    backing.descriptor.arrayLayers = 2;
-                catalog.pins.push_back(
-                    std::make_shared<ResourceVersionLease>(ResourceVersionLease{cpu, std::make_shared<const ResourceBacking>(backing)}));
-            }
-        }
-        const std::array materials{PreparedMaterialTechniques{materialKey, {{Name("opaque"), std::move(layout)}}}};
-        const auto       indexed = BuildPreparedRasterIndex(catalog, meshes, materials);
-        ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(Resolve(std::get<PreparedRasterIndex>(indexed))));
-        catalog.pins.resize(originalCount);
+    const auto shader = MakeReflectionShader(true, true, true);
+    ASSERT_TRUE(shader.IsValid());
+    const auto badFormatMesh = RegisterTestMesh(Format::F_RG32, false);
+    const auto dupSemMesh    = RegisterTestMesh(Format::F_RGB32, true);
+    ASSERT_TRUE(badFormatMesh.IsValid() && dupSemMesh.IsValid());
+
+    FrameComposer composer(mockBackend, builder, inputs, nullptr, nullptr, resources.get());
+    {
+        const auto badFmt = composer.ResolveMeshDraw(badFormatMesh, 0u, 0u, shader);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(badFmt));
+        EXPECT_EQ(std::get<FrameError>(badFmt).code, FrameErrorCode::INVALID_ARGUMENT);
+        EXPECT_EQ(std::get<FrameError>(badFmt).message, "Mesh vertex format does not match the shader input type");
     }
+    {
+        const auto dupSem = composer.ResolveMeshDraw(dupSemMesh, 0u, 0u, shader);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(dupSem));
+        EXPECT_EQ(std::get<FrameError>(dupSem).code, FrameErrorCode::INVALID_ARGUMENT);
+        EXPECT_EQ(std::get<FrameError>(dupSem).message, "Mesh has duplicate shader input semantics");
+    }
+
+    const auto                 vmask = composer.ResolveMeshVertexMask(meshHandle, false);
+    ASSERT_TRUE(vmask.has_value());
+    MaterialSchema             schema;
+    std::string                err;
+    ASSERT_TRUE(BuildMaterialSchema(*mockBackend.GetShaderReflection(shader), {}, schema, err)) << err;
+    auto defaultBlob = MaterialBinder::PackDefaultBlob(schema.set2Layout, {});
+    ASSERT_TRUE(std::holds_alternative<MaterialParamBlob>(defaultBlob));
+
+    MaterialVariantShaderEntry variantEntry;
+    variantEntry.tag        = Name("opaque");
+    variantEntry.vertexMask = *vmask;
+    variantEntry.shader     = shader;
+    variantEntry.pipeline.entries.push_back({Name("SHADOWS"), 1u});
+    variantEntry.reflection = mockBackend.GetShaderReflection(shader);
+
+    const auto tpl  = pool.AllocateMaterialTemplate();
+    const auto inst = pool.AllocateMaterialInstance();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->RegisterMaterialTemplateLayout(
+        tpl, Uuid::CreateWithSeed(4320), 1u, schema, std::get<MaterialParamBlob>(defaultBlob), MaterialRenderState{}, {}, {variantEntry}, false,
+        false)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resources->ApplyMaterialInstanceBlob(
+        inst, Uuid::CreateWithSeed(4321), 1u, tpl, std::get<MaterialParamBlob>(defaultBlob), SceneSurfaceFacts::StaticOpaque(1u), 1u)));
+
+    const ShaderVariant emptyPipeline;
+    const auto          mismatch = composer.ResolveMaterialBinding(inst, Name("opaque"), *vmask, false, &emptyPipeline);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(mismatch));
 }
 
-TEST_F(PreparedRasterResolution, UnavailableImagesDoNotHideInvalidVertexInputs)
+TEST_F(ResourceBackedResolution, RepeatedMeshResolutionCachesImportsAndVertexInputs)
 {
-    const auto attributes = meshes.front().attributes;
-    for (const bool duplicate : {false, true}) {
-        SCOPED_TRACE(duplicate);
-        meshes.front().attributes = attributes;
-        if (duplicate)
-            meshes.front().attributes.push_back(attributes.front());
-        else
-            meshes.front().attributes.front().format = Format::F_RG32;
-        const std::array materials{PreparedMaterialTechniques{materialKey, {{Name("opaque"), Layout(true, true, true)}}}};
-        const auto       indexed = BuildPreparedRasterIndex(catalog, meshes, materials);
-        ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
-        const auto &index = std::get<PreparedRasterIndex>(indexed);
-        EXPECT_FALSE(index.pins.contains(PreparedRasterIndex::Key(imageKey)));
-        const auto resolved = Resolve(index);
-        ASSERT_TRUE(std::holds_alternative<FrameError>(resolved));
-        EXPECT_EQ(std::get<FrameError>(resolved).code, FrameErrorCode::INVALID_ARGUMENT);
-        EXPECT_EQ(std::get<FrameError>(resolved).message,
-                  duplicate ? "Mesh has duplicate shader input semantics" : "Mesh vertex format does not match the shader input type");
-    }
-}
-
-TEST_F(PreparedRasterResolution, GraphLocalBuffersAndRepeatedViewsUseTheSameExactIndex)
-{
-    const std::array   materials{PreparedMaterialTechniques{materialKey, {{Name("opaque"), Layout(false, false)}}}};
-    Buffer::Descriptor descriptor;
-    descriptor.size  = 16;
-    descriptor.usage = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX;
-    const auto local = builder.CreateTransient(descriptor);
-    ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(local));
-    const auto       handle = std::get<GraphBufferHandle>(local);
-    const std::array buffers{PreparedGraphBuffer{meshKey, handle}};
-    const auto       indexed = BuildPreparedRasterIndex(catalog, meshes, materials, buffers);
-    ASSERT_TRUE(std::holds_alternative<PreparedRasterIndex>(indexed));
-    const auto &index = std::get<PreparedRasterIndex>(indexed);
-    for (uint32_t i = 0; i < 2; ++i) {
-        view.draws.front().world.v[12] = static_cast<float>(i);
-        const auto resolved            = Resolve(index);
-        ASSERT_TRUE(std::holds_alternative<PreparedRasterView>(resolved));
-        const auto &draw = std::get<PreparedRasterView>(resolved).draws.front();
-        EXPECT_EQ(draw.draw.vertices.front().range.buffer, handle);
-        EXPECT_EQ(draw.world.v[12], static_cast<float>(i));
-    }
-    ++view.draws.front().material.resource.revision;
-    EXPECT_FALSE(index.GeometryReady(view.draws.front()));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(Resolve(index)));
+    const auto shader = MakeReflectionShader(false, false, true);
+    ASSERT_TRUE(shader.IsValid());
+    FrameComposer composer(mockBackend, builder, inputs, nullptr, nullptr, resources.get());
+    auto          first  = composer.ResolveMeshDraw(meshHandle, 0u, 0u, shader);
+    auto          second = composer.ResolveMeshDraw(meshHandle, 0u, 0u, shader);
+    ASSERT_TRUE(std::holds_alternative<ResolvedMeshDraw>(first));
+    ASSERT_TRUE(std::holds_alternative<ResolvedMeshDraw>(second));
+    EXPECT_EQ(std::get<ResolvedMeshDraw>(first).vertices.front().range.buffer, std::get<ResolvedMeshDraw>(second).vertices.front().range.buffer);
+    EXPECT_EQ(std::get<ResolvedMeshDraw>(first).attributes, std::get<ResolvedMeshDraw>(second).attributes);
 }
 
 TEST_F(FrameGraphComposition, PersistentImageImportRetainsTrackingAlongsideOtherGraphOwners)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor descriptor;
     descriptor.format = PixelFormat::RGBA8_UNORM;
     descriptor.extent = {4, 4, 1};
@@ -680,25 +771,25 @@ TEST_F(FrameGraphComposition, PersistentImageImportRetainsTrackingAlongsideOther
     auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     auto       graph       = std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-    const auto nativeImage = graph->GetData().images.front().image.GetOwned();
+    const auto imageHandle = graph->GetData().images.front().image;
     persistent             = {};
     owner.reset();
     EXPECT_FALSE(retainedOwner.expired());
-    EXPECT_EQ(context->PollCompleted({}), 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameResourceStateSnapshot>(context->GetResourceState(FrameResource{nativeImage})));
+    EXPECT_EQ(backend->PollCompletedFrames({}), 0u);
+    EXPECT_TRUE(std::holds_alternative<TrackedImageStateSnapshot>(backend->GetImageState(imageHandle)));
     EXPECT_FALSE(graph->GetData().images.front().initialized);
     EXPECT_EQ(graph->GetData().images.front().initial, ImageBoundaryState{ImageLayout::UNDEFINED});
     EXPECT_EQ(graph->GetData().images.front().final, ImageBoundaryState{ImageLayout::SHADER_READ_ONLY});
     graph.reset();
     EXPECT_TRUE(retainedOwner.expired());
-    EXPECT_EQ(context->PollCompleted({}), 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->GetResourceState(FrameResource{nativeImage})));
+    EXPECT_EQ(backend->PollCompletedFrames({}), 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(backend->GetImageState(imageHandle)));
 }
 
 TEST_F(FrameGraphComposition, PersistentImageCreationAndImportRejectInvalidStorageAndOwners)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor descriptor;
     descriptor.format = PixelFormat::RGBA8_UNORM;
     descriptor.extent = {4, 4, 1};
@@ -710,15 +801,16 @@ TEST_F(FrameGraphComposition, PersistentImageCreationAndImportRejectInvalidStora
     descriptor.extent.depth = 1;
     auto created            = composer.CreatePersistentImage(descriptor);
     ASSERT_TRUE(std::holds_alternative<FramePersistentImage>(created));
-    auto                                persistent = std::move(std::get<FramePersistentImage>(created));
-    std::unique_ptr<DeviceFrameContext> otherContext(device->CreateFrameContext({}));
-    ASSERT_TRUE(otherContext);
-    const auto begun = otherContext->TryBeginSlot();
-    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
+    auto persistent   = std::move(std::get<FramePersistentImage>(created));
+    auto otherCreated = device->CreateRenderBackend({});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(otherCreated));
+    auto       otherBackend = std::move(std::get<std::unique_ptr<IRenderBackend>>(otherCreated));
+    const auto begun        = otherBackend->BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
     FrameBuildInputs otherInputs;
-    otherInputs.lease = std::get<DeviceFrameLease>(begun);
+    otherInputs.slot = std::get<BackendFrameSlot>(begun);
     FrameGraphBuilder otherBuilder;
-    FrameComposer     other(*device, *otherContext, otherBuilder, otherInputs);
+    FrameComposer     other(*otherBackend, otherBuilder, otherInputs);
     const auto        wrongContext = other.ImportPersistentImage(persistent);
     ASSERT_TRUE(std::holds_alternative<FrameError>(wrongContext));
     EXPECT_EQ(std::get<FrameError>(wrongContext).code, FrameErrorCode::WRONG_CONTEXT);
@@ -731,7 +823,7 @@ TEST_F(FrameGraphComposition, PersistentImageCreationAndImportRejectInvalidStora
 TEST_F(FrameGraphComposition, ImageStatisticsValidateIdentityFormatExtentAndFreezeMetadata)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor descriptor;
     descriptor.extent  = {8, 4, 1};
     descriptor.format  = PixelFormat::RGBA8_UNORM;
@@ -763,7 +855,8 @@ TEST_F(FrameGraphComposition, ImageStatisticsValidateIdentityFormatExtentAndFree
     auto pending                 = composer.TakeImageStatistics();
     ASSERT_EQ(pending.size(), 1u);
     EXPECT_EQ(pending[0].statistics.values.front().value, 2u);
-    EXPECT_EQ(pending[0].buffer->GetSize(), 8u * 4u * 4u);
+    EXPECT_EQ(pending[0].bytes, 8u * 4u * 4u);
+    EXPECT_TRUE(pending[0].buffer.IsValid());
     EXPECT_TRUE(composer.TakeImageStatistics().empty());
     const auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
@@ -776,7 +869,7 @@ TEST_F(FrameGraphComposition, ImageStatisticsValidateIdentityFormatExtentAndFree
 TEST_F(FrameGraphComposition, ImageStatisticsBudgetRejectsOverflowBeforeAllocation)
 {
     FrameGraphBuilder           builder;
-    FrameComposer               composer(*device, *context, builder, inputs);
+    FrameComposer               composer(*backend, builder, inputs, nullptr, anchor);
     FrameImageStatisticsRequest request{{}, Name("test.statistics"), {0, 1}, {UINT32_MAX, UINT32_MAX}};
     const auto                  result = composer.CollectImageStatistics(request);
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
@@ -788,7 +881,7 @@ TEST_F(FrameGraphComposition, ImageStatisticsBudgetRejectsOverflowBeforeAllocati
 TEST_F(FrameGraphComposition, ImageStatisticsPassCapacityFailureLeavesNoImportedReadback)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor descriptor;
     descriptor.extent = {8, 4, 1};
     descriptor.format = PixelFormat::RGBA8_UNORM;
@@ -840,9 +933,12 @@ TEST_F(FrameGraphComposition, ImageStatisticsPassCapacityFailureLeavesNoImported
 
 TEST_F(FrameGraphComposition, SamplerCacheDeduplicatesAndInvalidatesAcrossDeviceEpochs)
 {
+    auto nextCreated = device->CreateRenderBackend({});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(nextCreated));
+    auto              nextBackend = std::move(std::get<std::unique_ptr<IRenderBackend>>(nextCreated));
     FrameSamplerCache cache;
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs, &cache);
+    FrameComposer     composer(*backend, builder, inputs, &cache, anchor);
     Sampler::Descriptor linear;
     linear.minFilter = Filter::LINEAR;
     linear.magFilter = Filter::LINEAR;
@@ -853,39 +949,44 @@ TEST_F(FrameGraphComposition, SamplerCacheDeduplicatesAndInvalidatesAcrossDevice
     auto s1 = composer.CreateSampler(linear);
     auto s2 = composer.CreateSampler(linear);
     auto s3 = composer.CreateSampler(nearest);
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s1));
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s2));
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s3));
-    EXPECT_EQ(std::get<SamplerPtr>(s1).Get(), std::get<SamplerPtr>(s2).Get());
-    EXPECT_NE(std::get<SamplerPtr>(s1).Get(), std::get<SamplerPtr>(s3).Get());
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(s1));
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(s2));
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(s3));
+    EXPECT_EQ(std::get<SamplerHandle>(s1), std::get<SamplerHandle>(s2));
+    EXPECT_NE(std::get<SamplerHandle>(s1), std::get<SamplerHandle>(s3));
 
-    auto nextInputs = inputs;
-    ++nextInputs.lease.context.deviceEpoch;
-    FrameComposer nextComposer(*device, *context, builder, nextInputs, &cache);
+    const auto nextBegun = nextBackend->BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(nextBegun));
+    FrameBuildInputs nextInputs;
+    nextInputs.slot = std::get<BackendFrameSlot>(nextBegun);
+    FrameComposer nextComposer(*nextBackend, builder, nextInputs, &cache);
     auto          s4 = nextComposer.CreateSampler(linear);
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(s4));
-    EXPECT_NE(std::get<SamplerPtr>(s4).Get(), std::get<SamplerPtr>(s1).Get());
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(s4));
+    EXPECT_NE(std::get<SamplerHandle>(s4), std::get<SamplerHandle>(s1));
 
     // Fill past the 1024-entry LRU cap and verify newly inserted descriptors still cache instead of freezing.
     for (uint32_t i = 0; i < 1030; ++i) {
         Sampler::Descriptor varied = linear;
         varied.minLod              = static_cast<float>(i);
-        ASSERT_TRUE(std::holds_alternative<SamplerPtr>(nextComposer.CreateSampler(varied)));
+        varied.maxLod              = varied.minLod + 10.f;
+        ASSERT_TRUE(std::holds_alternative<SamplerHandle>(nextComposer.CreateSampler(varied)));
     }
     Sampler::Descriptor fresh = linear;
     fresh.minLod              = 5000.f;
+    fresh.maxLod              = 5010.f;
     auto fresh1               = nextComposer.CreateSampler(fresh);
     auto fresh2               = nextComposer.CreateSampler(fresh);
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(fresh1));
-    ASSERT_TRUE(std::holds_alternative<SamplerPtr>(fresh2));
-    EXPECT_EQ(std::get<SamplerPtr>(fresh1).Get(), std::get<SamplerPtr>(fresh2).Get());
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(fresh1));
+    ASSERT_TRUE(std::holds_alternative<SamplerHandle>(fresh2));
+    EXPECT_EQ(std::get<SamplerHandle>(fresh1), std::get<SamplerHandle>(fresh2));
+    cache.Clear();
 }
 
 TEST_F(FrameGraphComposition, SharedLinearUploadCoalescesOver300UploadsAndPreservesStorageAlignment)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
-    const uint64_t    storageAlign = std::max<uint64_t>(64u, device->GetCapability().minStorageBufferOffsetAlignment);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
+    const uint64_t    storageAlign = std::max<uint64_t>(64u, backend->GetCapabilities().minStorageBufferOffsetAlignment);
     std::array<std::byte, 48> smallPayload{};
     std::vector<RasterBufferRange> ranges;
     ranges.reserve(320);
@@ -938,7 +1039,7 @@ TEST_F(FrameGraphComposition, SharedLinearUploadCoalescesOver300UploadsAndPreser
 TEST_F(FrameGraphComposition, ImportPersistentImageHonorsCustomFinalLayoutAndRejectsInvalid)
 {
     FrameGraphBuilder builder;
-    FrameComposer     composer(*device, *context, builder, inputs);
+    FrameComposer     composer(*backend, builder, inputs, nullptr, anchor);
     Image::Descriptor desc;
     desc.format = PixelFormat::RGBA8_UNORM;
     desc.extent = {4, 4, 1};

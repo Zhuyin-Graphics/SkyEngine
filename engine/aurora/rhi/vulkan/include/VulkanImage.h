@@ -46,6 +46,8 @@ namespace sky::aurora {
             return defaultView;
         }
         VkResult GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView);
+        VkImageViewCreateInfo BuildViewCreateInfo(const VulkanImageViewKey &key) const noexcept;
+        VkImageViewCreateInfo BuildDefaultViewCreateInfo(bool depthOnly = false) const noexcept;
         size_t   GetCachedViewCount() const noexcept
         {
             std::lock_guard lock(viewCacheMutex);

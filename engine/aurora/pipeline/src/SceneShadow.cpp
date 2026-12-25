@@ -193,7 +193,7 @@ namespace sky::aurora {
     }
 
     std::variant<FrameError, ShadowCascadePlan>
-    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light)
+    BuildDirectionalShadowCascades(const PreparedViewData &view, const RenderLightDesc &light, bool hasExternalShadowCasters)
     {
         const DirectionalShadowConfig cfg = SanitizeDirectionalShadowConfig(light);
         const CameraFrustumInfo       cam = ExtractCameraFrustum(view.view);
@@ -204,25 +204,49 @@ namespace sky::aurora {
         const Vector3 up      = SafeNormalize(forward.Cross(right), {0.f, 1.f, 0.f});
 
         // Validate mesh bounds and measure scene extent along camera forward for automatic small-scene tightening.
-        bool  anyBounds          = false;
-        float maxReceiverViewZ   = 0.f;
-        float maxSceneDistFromCam = 0.f;
-        for (const auto *list : {&view.draws, &view.shadowCasters}) {
-            for (const auto &draw : *list) {
+        bool       anyBounds           = false;
+        float      maxReceiverViewZ    = 0.f;
+        float      maxSceneDistFromCam = 0.f;
+        const auto accumulateBounds    = [&](const AABB &b) {
+            anyBounds            = true;
+            const Vector3 center = (b.min + b.max) * 0.5f;
+            const Vector3 ext    = (b.max - b.min) * 0.5f;
+            const Vector3 rel    = center - cam.position;
+            const float   fwd    = rel.Dot(cam.forward);
+            const float   extFwd = std::abs(cam.forward.x) * ext.x + std::abs(cam.forward.y) * ext.y + std::abs(cam.forward.z) * ext.z;
+            maxReceiverViewZ     = std::max(maxReceiverViewZ, fwd + extFwd);
+            const float diag     = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
+            const float dist     = std::sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z) + diag;
+            maxSceneDistFromCam  = std::max(maxSceneDistFromCam, dist);
+        };
+        if (!view.preparedDraws.empty()) {
+            for (const auto &item : view.preparedDraws) {
+                if (item.objectIndex >= view.preparedObjects.size() || !view.preparedObjects[item.objectIndex].worldBounds) {
+                    return FrameError{.code = FrameErrorCode::UNSUPPORTED, .message = "Directional shadows require mesh bounds"};
+                }
+                accumulateBounds(*view.preparedObjects[item.objectIndex].worldBounds);
+            }
+        } else {
+            for (const auto &draw : view.draws) {
                 if (!draw.worldBounds) {
                     return FrameError{.code = FrameErrorCode::UNSUPPORTED, .message = "Directional shadows require mesh bounds"};
                 }
-                anyBounds = true;
-                const auto   &b      = *draw.worldBounds;
-                const Vector3 center = (b.min + b.max) * 0.5f;
-                const Vector3 ext    = (b.max - b.min) * 0.5f;
-                const Vector3 rel    = center - cam.position;
-                const float   fwd    = rel.Dot(cam.forward);
-                const float   extFwd = std::abs(cam.forward.x) * ext.x + std::abs(cam.forward.y) * ext.y + std::abs(cam.forward.z) * ext.z;
-                maxReceiverViewZ     = std::max(maxReceiverViewZ, fwd + extFwd);
-                const float diag     = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
-                const float dist     = std::sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z) + diag;
-                maxSceneDistFromCam  = std::max(maxSceneDistFromCam, dist);
+                accumulateBounds(*draw.worldBounds);
+            }
+        }
+        if (!view.preparedShadowCasters.empty()) {
+            for (const auto &item : view.preparedShadowCasters) {
+                if (item.objectIndex >= view.preparedObjects.size() || !view.preparedObjects[item.objectIndex].worldBounds) {
+                    return FrameError{.code = FrameErrorCode::UNSUPPORTED, .message = "Directional shadows require mesh bounds"};
+                }
+                accumulateBounds(*view.preparedObjects[item.objectIndex].worldBounds);
+            }
+        } else {
+            for (const auto &draw : view.shadowCasters) {
+                if (!draw.worldBounds) {
+                    return FrameError{.code = FrameErrorCode::UNSUPPORTED, .message = "Directional shadows require mesh bounds"};
+                }
+                accumulateBounds(*draw.worldBounds);
             }
         }
 
@@ -239,7 +263,7 @@ namespace sky::aurora {
         plan.slopeBiasScale     = cfg.slopeBiasScale;
         plan.normalBiasTexels   = cfg.normalBiasTexels;
 
-        if (!anyBounds) {
+        if (!anyBounds && !hasExternalShadowCasters) {
             plan.maxShadowDistance = cfg.maxDistance;
             return plan;
         }
@@ -248,9 +272,10 @@ namespace sky::aurora {
         float       farD  = std::min(cam.farPlane, cfg.maxDistance);
         // For small scenes whose entire extent is much closer than shadowDistance, quantize farD to a stable
         // power-of-two ceiling so small rooms retain high texel density without per-frame radius jitter.
+        // External shadow contributors (terrain/vegetation) have unbounded world extent, so skip tightening.
         const float sceneExtent = std::max(maxReceiverViewZ, maxSceneDistFromCam * 0.75f);
         bool        tightened   = false;
-        if (sceneExtent > 0.f && sceneExtent < farD * 0.5f) {
+        if (!hasExternalShadowCasters && sceneExtent > 0.f && sceneExtent < farD * 0.5f) {
             const float tightenedFar = NextPowerOfTwo(sceneExtent + 2.f);
             if (tightenedFar < farD) {
                 farD      = tightenedFar;
@@ -280,11 +305,26 @@ namespace sky::aurora {
             float minX, maxX, minY, maxY, minZ, maxZ;
         };
         std::vector<LightSpaceCaster> projectedCasters;
-        projectedCasters.reserve(view.shadowCasters.size());
-        for (const auto &caster : view.shadowCasters) {
-            float cx, ex, cy, ey, cz, ez;
-            ProjectAabbOnAxes(*caster.worldBounds, right, up, forward, cx, ex, cy, ey, cz, ez);
-            projectedCasters.push_back({cx - ex, cx + ex, cy - ey, cy + ey, cz - ez, cz + ez});
+        if (!view.preparedShadowCasters.empty()) {
+            projectedCasters.reserve(view.preparedShadowCasters.size());
+            for (const auto &caster : view.preparedShadowCasters) {
+                if (caster.objectIndex >= view.preparedObjects.size() || !view.preparedObjects[caster.objectIndex].worldBounds) {
+                    continue;
+                }
+                float cx, ex, cy, ey, cz, ez;
+                ProjectAabbOnAxes(*view.preparedObjects[caster.objectIndex].worldBounds, right, up, forward, cx, ex, cy, ey, cz, ez);
+                projectedCasters.push_back({cx - ex, cx + ex, cy - ey, cy + ey, cz - ez, cz + ez});
+            }
+        } else {
+            projectedCasters.reserve(view.shadowCasters.size());
+            for (const auto &caster : view.shadowCasters) {
+                if (!caster.worldBounds) {
+                    continue;
+                }
+                float cx, ex, cy, ey, cz, ez;
+                ProjectAabbOnAxes(*caster.worldBounds, right, up, forward, cx, ex, cy, ey, cz, ez);
+                projectedCasters.push_back({cx - ex, cx + ex, cy - ey, cy + ey, cz - ez, cz + ez});
+            }
         }
 
         const float resF = static_cast<float>(cfg.resolution);

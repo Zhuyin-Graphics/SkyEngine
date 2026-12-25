@@ -28,6 +28,11 @@ namespace sky::aurora {
             return sampler;
         }
 
+        const VkSamplerCreateInfo &GetNativeCreateInfo() const noexcept
+        {
+            return nativeCreateInfo;
+        }
+
         uint64_t GetId() const
         {
             return mId;
@@ -35,8 +40,9 @@ namespace sky::aurora {
 
     private:
         VulkanDevice &device;
-        Descriptor    descriptor;
-        VkSampler     sampler = VK_NULL_HANDLE;
+        Descriptor          descriptor;
+        VkSamplerCreateInfo nativeCreateInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        VkSampler           sampler = VK_NULL_HANDLE;
         uint64_t      mId     = 0;
     };
 

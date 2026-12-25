@@ -1,27 +1,22 @@
 #pragma once
 
 #include <array>
+#include <aurora/backend/BackendTypes.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/Image.h>
-#include <aurora/rhi/Sampler.h>
-#include <aurora/rhi/Shader.h>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sky::aurora {
 
+    class Buffer;
     class CommandBuffer;
-
-    // Values are append-only: existing copy/raster validation ranges stay stable.
-    enum class CopyBufferState : uint8_t { COMMON, HOST_WRITE, COPY_SOURCE, COPY_DESTINATION, HOST_READ, RASTER_READ, SHADER_READ, UNORDERED_ACCESS, END };
-    constexpr bool IsValidFrameBufferState(CopyBufferState state) noexcept
-    {
-        return state < CopyBufferState::END;
-    }
+    class Image;
 
     struct GraphBufferHandle {
         uint64_t graph                                       = 0;
@@ -33,8 +28,10 @@ namespace sky::aurora {
         uint64_t offset = 0, size = 0;
         bool     operator==(const BufferContentRange &) const = default;
     };
+
     struct FrameGraphBuffer {
-        BufferPtr                         buffer;
+        BufferHandle                      buffer;
+        BufferUsageFlags                  usage;
         uint64_t                          size        = 0;
         CopyBufferState                   initial     = CopyBufferState::COMMON;
         CopyBufferState                   final       = CopyBufferState::COMMON;
@@ -65,93 +62,19 @@ namespace sky::aurora {
         uint32_t index                                      = UINT32_MAX;
         bool     operator==(const GraphImageHandle &) const = default;
     };
-    struct ImageContentSpan {
-        uint64_t begin = 0, end = 0;
-        bool     operator==(const ImageContentSpan &) const = default;
-    };
-    using ImageContentSnapshot = std::shared_ptr<const std::vector<ImageContentSpan>>;
 
     struct ImageContentRegion {
         uint32_t mip = 0, layer = 0;
         Rect2D   rectangle{};
     };
-    struct ImageBoundaryState {
-        ImageBoundaryState(ImageLayout layout = ImageLayout::UNDEFINED) : layouts(layout)
-        {
-        }
-        explicit ImageBoundaryState(std::vector<ImageLayout> values) : layouts(std::move(values))
-        {
-        }
-        // Validate against the descriptor before indexing; explicit tables use layer * mipLevels + mip.
-        ImageLayout At(uint32_t subresource) const
-        {
-            const auto *uniform = std::get_if<ImageLayout>(&layouts);
-            return uniform ? *uniform : std::get<std::vector<ImageLayout>>(layouts)[subresource];
-        }
-        bool                                                operator==(const ImageBoundaryState &) const noexcept;
-        std::variant<ImageLayout, std::vector<ImageLayout>> layouts;
-    };
-    std::optional<FrameError> ValidateImageBoundaryState(const ImageBoundaryState &, uint64_t subresourceCount, bool final = false) noexcept;
-
-    class FrameImageReference {
-    public:
-        FrameImageReference() = default;
-        FrameImageReference(ImagePtr value) : owned(std::move(value))
-        {
-        }
-        static FrameImageReference Borrow(Image *image, DeviceFrameLease lease, std::shared_ptr<const void> owner)
-        {
-            FrameImageReference result;
-            result.borrowed = image;
-            result.lease    = lease;
-            result.owner    = std::move(owner);
-            return result;
-        }
-        Image *Get() const noexcept
-        {
-            return owned ? owned.Get() : borrowed;
-        }
-        Image *operator->() const noexcept
-        {
-            return Get();
-        }
-        explicit operator bool() const noexcept
-        {
-            return Get() != nullptr;
-        }
-        bool IsBorrowed() const noexcept
-        {
-            return borrowed != nullptr;
-        }
-        bool ValidFor(const DeviceFrameLease &value) const noexcept
-        {
-            return !borrowed || (owner && lease == value);
-        }
-        bool HasOwner() const noexcept
-        {
-            return !borrowed || bool(owner);
-        }
-        const ImagePtr &GetOwned() const noexcept
-        {
-            return owned;
-        }
-        bool HasSameLifetime(const FrameImageReference &other) const noexcept
-        {
-            return Get() == other.Get() && IsBorrowed() == other.IsBorrowed() && (!borrowed || (lease == other.lease && owner == other.owner));
-        }
-
-    private:
-        ImagePtr                    owned;
-        Image                      *borrowed = nullptr;
-        DeviceFrameLease            lease;
-        std::shared_ptr<const void> owner;
-    };
 
     struct FrameGraphImage {
-        FrameImageReference image;
-        Image::Descriptor   descriptor;
-        ImageBoundaryState  initial = ImageLayout::UNDEFINED;
-        ImageBoundaryState  final   = ImageLayout::TRANSFER_SRC;
+        ImageHandle                     image;
+        SurfaceHandle                   surface;
+        uint64_t                        surfaceAcquireSerial = 0;
+        Image::Descriptor               descriptor;
+        ImageBoundaryState              initial = ImageLayout::UNDEFINED;
+        ImageBoundaryState              final   = ImageLayout::TRANSFER_SRC;
         // Whole initialization excludes partial declarations; contents do not change the boundary layout.
         bool                            initialized = false;
         bool                            transient   = false;
@@ -159,6 +82,17 @@ namespace sky::aurora {
         std::vector<ImageContentRegion> initializedRegions;
         ImageContentSnapshot            initializedContents;
     };
+
+    struct GraphShaderMetadata {
+        ShaderHandle                            handle;
+        std::shared_ptr<const ShaderReflection> reflection;
+    };
+
+    struct GraphSamplerMetadata {
+        SamplerHandle      handle;
+        BackendSamplerDesc desc;
+    };
+
     enum class ImageCopyDirection : uint8_t { BUFFER_TO_IMAGE, IMAGE_TO_BUFFER, END };
     struct BufferImageCopyPass {
         GraphBufferHandle  buffer;
@@ -224,10 +158,11 @@ namespace sky::aurora {
         uint32_t         set = 0, binding = 0;
         GraphImageHandle image;
         RasterImageView  view;
+        bool             unfilteredLoad = false;
     };
     struct RasterSamplerBinding {
-        uint32_t   set = 0, binding = 0;
-        SamplerPtr sampler;
+        uint32_t      set = 0, binding = 0;
+        SamplerHandle sampler;
     };
     enum class FrameAccessMode : uint8_t { READ, WRITE, READ_WRITE, END };
     // REFLECTED is valid only for Compute; Custom declares the descriptor kind explicitly.
@@ -246,14 +181,15 @@ namespace sky::aurora {
         uint32_t              binding = 0;
         GraphImageHandle      image;
         RasterImageView       view;
-        FrameImageBindingKind kind = FrameImageBindingKind::REFLECTED;
+        FrameImageBindingKind kind           = FrameImageBindingKind::REFLECTED;
+        bool                  unfilteredLoad = false;
     };
     struct FrameGroupSamplerBinding {
-        uint32_t   binding = 0;
-        SamplerPtr sampler;
+        uint32_t      binding = 0;
+        SamplerHandle sampler;
     };
     struct FrameBindingGroupData {
-        ShaderPtr                             layoutOwner;
+        ShaderHandle                          layoutOwner;
         uint32_t                              set = 0;
         std::vector<FrameGroupBufferBinding>  buffers;
         std::vector<FrameGroupImageBinding>   images;
@@ -294,8 +230,19 @@ namespace sky::aurora {
     };
     using FrameBindingGroups = std::array<FrameBindingGroupUse, MAX_SHADER_SETS>;
 
+    constexpr uint32_t MAX_PUSH_CONSTANT_BYTES = 128;
+
+    // Inline small draw/dispatch constants; size must be <= 128 bytes and 4-byte aligned.
+    struct FramePushConstants {
+        std::array<uint8_t, MAX_PUSH_CONSTANT_BYTES> data{};
+        uint32_t                                     size = 0;
+        ShaderStageFlags                             stages;
+
+        bool operator==(const FramePushConstants &) const = default;
+    };
+
     struct RasterDraw {
-        ShaderPtr                          shader;
+        ShaderHandle                       shader;
         BlendState                         blend;
         CmdDrawLinear                      command;
         Rect2D                             scissor{};
@@ -304,6 +251,7 @@ namespace sky::aurora {
         std::optional<RasterIndexedDraw>   indexed;
         std::optional<RasterIndirectDraw>  indirect;
         FrameBindingGroups                 groups;
+        FramePushConstants                 pushConstants;
         RasterDepthState                   depth;
         CullingModeFlags                   cullMode = CullModeFlagBits::NONE;
         std::vector<BlendState>            blendStates;
@@ -402,18 +350,20 @@ namespace sky::aurora {
         uint32_t              set = 0, binding = 0;
         GraphImageHandle      image;
         RasterImageView       view;
-        FrameAccessMode       access = FrameAccessMode::READ;
-        FrameImageBindingKind kind   = FrameImageBindingKind::REFLECTED;
+        FrameAccessMode       access         = FrameAccessMode::READ;
+        FrameImageBindingKind kind           = FrameImageBindingKind::REFLECTED;
+        bool                  unfilteredLoad = false;
     };
     struct ComputeIndirectDispatch {
         RasterBufferRange arguments;
     };
     // Declarations retain their order; native bindings are identified by set/binding.
     struct FrameComputePass {
-        ShaderPtr shader;
+        ShaderHandle shader;
         // Direct dispatch dimensions must be nonzero to define declared write contents.
         std::variant<CmdDispatch, ComputeIndirectDispatch> dispatch = CmdDispatch{};
         FrameBindingGroups                                 groups;
+        FramePushConstants                                 pushConstants;
         bool                                               sideEffect = false;
         std::string                                        profileLabel;
     };
@@ -442,15 +392,39 @@ namespace sky::aurora {
     using FrameGraphPass = std::variant<BufferCopyPass, BufferImageCopyPass, FrameRasterPass, FrameComputePass, FrameCustomPass, ClearImagePass>;
 
     struct FrameGraphData {
-        std::vector<FrameGraphBuffer>  buffers;
-        std::vector<FrameGraphImage>   images;
-        std::vector<FrameGraphPass>    passes;
-        std::vector<GraphBufferExport> exports;
-        std::vector<GraphImageHandle>  imageExports;
-        std::shared_ptr<const void>    payload;
+        std::vector<FrameGraphBuffer>     buffers;
+        std::vector<FrameGraphImage>      images;
+        std::vector<FrameGraphPass>       passes;
+        std::vector<GraphBufferExport>    exports;
+        std::vector<GraphImageHandle>     imageExports;
+        std::vector<GraphShaderMetadata>  shaders;
+        std::vector<GraphSamplerMetadata> samplers;
+        std::shared_ptr<const void>       payload;
+
+        const ShaderReflection *FindShaderReflection(ShaderHandle handle) const noexcept
+        {
+            if (!handle.IsValid())
+                return nullptr;
+            for (const auto &entry : shaders) {
+                if (entry.handle == handle)
+                    return entry.reflection.get();
+            }
+            return nullptr;
+        }
+
+        const BackendSamplerDesc *FindSamplerDesc(SamplerHandle handle) const noexcept
+        {
+            if (!handle.IsValid())
+                return nullptr;
+            for (const auto &entry : samplers) {
+                if (entry.handle == handle)
+                    return &entry.desc;
+            }
+            return nullptr;
+        }
     };
 
-    // Immutable declarations and retained objects; buffer contents still obey external access/retirement rules.
+    // Immutable pure-handle declarations; buffer/image contents still obey external access/retirement rules.
     class FrozenFrameGraph final {
     public:
         FrozenFrameGraph(uint64_t id, FrameGraphData data) : id(id), data(std::move(data))
@@ -538,7 +512,7 @@ namespace sky::aurora {
     std::variant<FrameError, RasterImageView>
     ResolveFrameImageView(const FrameImageBinding &, const Image::Descriptor &, bool storage = false) noexcept;
     // Requires validated compute bindings; returns dynamic offsets in ascending binding order.
-    std::vector<uint32_t> ResolveComputeDynamicOffsets(const FrameComputePass &, uint32_t set);
+    std::vector<uint32_t> ResolveComputeDynamicOffsets(const FrameComputePass &, const ShaderReflection &, uint32_t set);
 
     constexpr uint32_t                                        MAX_BUFFER_INITIAL_RANGES = 256;
     std::variant<FrameError, std::vector<BufferContentRange>> ResolveInitializedBufferContents(const FrameGraphBuffer &) noexcept;
@@ -551,7 +525,6 @@ namespace sky::aurora {
     // Raw declarations and expanded accesses are charged before culling or content-range merging.
     constexpr uint32_t MAX_FRAME_RESOURCE_DECLARATIONS = 65536;
     constexpr uint32_t MAX_FRAME_ACCESS_WORK           = 65536;
-    constexpr uint32_t MAX_FRAME_IMAGE_SUBRESOURCES    = 65536;
     constexpr uint32_t MAX_FRAME_IMAGE_COPY_RANGES     = 65536;
     constexpr uint32_t MAX_FRAME_IMAGE_INITIAL_RANGES  = 65536;
     struct ResolvedImageContents {
@@ -570,6 +543,9 @@ namespace sky::aurora {
                                                                                        const Image::Descriptor &) noexcept;
     std::variant<FrameError, RasterImageView>              ResolveRasterImageView(const RasterImageView &, const Image::Descriptor &) noexcept;
     bool                                                   IsRasterResourceSupported(const ShaderResource &) noexcept;
+    std::optional<FrameError>                              ValidatePushConstants(const FramePushConstants &,
+                                                                                 const ShaderReflection &,
+                                                                                 ShaderStageFlags allowedStages) noexcept;
     std::optional<FrameError>                              ValidateRasterBindings(const RasterDraw &, const ShaderReflection &) noexcept;
     bool                                                   RasterPipelineLess(const RasterDraw &, const RasterDraw &) noexcept;
     PipelineState                                          RasterPipelineState(const RasterDraw &, uint32_t colorAttachmentCount = 1);

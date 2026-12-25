@@ -4,16 +4,16 @@
 
 #include "SceneGiRenderer.h"
 
+#include "SceneGiTracePass.h"
 #include <algorithm>
-#include <aurora/pipeline/SceneMaterialContract.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/ISceneGeometryResolver.h>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <chrono>
 #include <cmath>
 #include <core/logger/Logger.h>
+#include <core/platform/Platform.h>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -21,17 +21,8 @@
 namespace sky::aurora {
     namespace {
         using Slots                = shared::SceneGiPassBindings;
+        using TraceSlots           = shared::SceneGiTracePassBindings;
         constexpr size_t MAX_VIEWS = 8;
-
-        FrameOperationResult BindVctRadiance(PassResourceBindings &bindings, const SceneVctRenderer::RadianceImages &images)
-        {
-            constexpr std::array slots{Slots::gVct0, Slots::gVct1, Slots::gVct2, Slots::gVct3, Slots::gVct4, Slots::gVct5, Slots::gVct6};
-            for (size_t i = 0; i < images.size(); ++i) {
-                if (const auto result = bindings.Image(slots[i], images[i]); std::holds_alternative<FrameError>(result))
-                    return result;
-            }
-            return FrameOperationComplete{};
-        }
 
         FrameOperationResult FillLights(const PreparedViewData &view, shared::SceneGiParams &params)
         {
@@ -79,12 +70,12 @@ namespace sky::aurora {
 
     bool SceneGiRenderer::Programs::IsReady(SceneGiMethod method) const
     {
-        const bool probesReady = bool(integrate);
-        const bool vctReady    = vct.voxelize && vct.relight && vct.filter;
+        const bool probesReady = integrate.IsValid();
+        const bool vctReady    = vct.voxelize.IsValid() && vct.relight.IsValid() && vct.filter.IsValid() && vct.pack.IsValid();
         switch (method) {
-        case SceneGiMethod::PROBES: return probesReady && trace;
+        case SceneGiMethod::PROBES: return probesReady && trace.IsValid();
         case SceneGiMethod::VCT: return vctReady;
-        case SceneGiMethod::VCT_PROBES: return probesReady && vctReady && cacheVisibility && cacheTrace;
+        case SceneGiMethod::VCT_PROBES: return probesReady && vctReady && cacheVisibility.IsValid() && cacheTrace.IsValid();
         default: return false;
         }
     }
@@ -106,12 +97,16 @@ namespace sky::aurora {
     {
         if (outputs.empty())
             return FrameOperationComplete{};
+#if defined(SKY_PLATFORM_ANDROID) || defined(SKY_PLATFORM_OHOS) || defined(SKY_PLATFORM_IOS)
+        return FrameError{FrameErrorCode::UNSUPPORTED, "Dynamic GI is currently unsupported on mobile platforms"};
+#else
         const auto backend = context.GetRendererInfo().backend;
         if (backend != API::VULKAN && backend != API::DX12)
             return FrameError{FrameErrorCode::UNSUPPORTED, "Dynamic GI currently supports PC Vulkan and DX12"};
         if (const auto result = PreparePrograms(context, shaders, requirements); std::holds_alternative<FrameError>(result))
             return result;
         return PrepareGeometry(context, outputs);
+#endif
     }
 
     FrameOperationResult SceneGiRenderer::PreparePrograms(FrameFeaturePrepareContext &context,
@@ -119,12 +114,12 @@ namespace sky::aurora {
                                                           const Requirements         &requirements)
     {
         struct Request {
-            const char *entry;
-            ShaderPtr  &shader;
+            const char   *entry;
+            ShaderHandle &shader;
         };
         const auto prepare = [&](const char *source, std::initializer_list<Request> requests) -> FrameOperationResult {
             for (const auto &request : requests) {
-                if (request.shader)
+                if (request.shader.IsValid())
                     continue;
                 const ShaderTechnique technique{.vertex   = {.relativePath = source, .entry = "VSMain"},
                                                 .fragment = {.relativePath = source, .entry = request.entry}};
@@ -134,7 +129,7 @@ namespace sky::aurora {
                 auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                request.shader = std::get<ShaderPtr>(std::move(created));
+                request.shader = std::get<ShaderHandle>(created);
             }
             return FrameOperationComplete{};
         };
@@ -156,8 +151,10 @@ namespace sky::aurora {
         }
         if (requirements.vct || requirements.cachedVct) {
             if (const auto result =
-                    prepare("aurora/pipeline/SceneVct.slang",
-                            {{"FSVoxelize", programs.vct.voxelize}, {"FSRelight", programs.vct.relight}, {"FSFilter", programs.vct.filter}});
+                    prepare("aurora/pipeline/SceneVct.slang", {{"FSVoxelize", programs.vct.voxelize},
+                                                               {"FSRelight", programs.vct.relight},
+                                                               {"FSFilter", programs.vct.filter},
+                                                               {"FSPack", programs.vct.pack}});
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -199,7 +196,7 @@ namespace sky::aurora {
             auto geometry  = std::make_shared<PreparedGeometry>();
             geometry->data = std::move(data);
             std::erase_if(meshStaging, [](const auto &entry) { return entry.second->mesh.expired(); });
-            const auto retain = [&](const std::vector<Vector4> &data, BufferPtr &out) -> FrameOperationResult {
+            const auto retain = [&](const std::vector<Vector4> &data, SizedBuffer &out) -> FrameOperationResult {
                 const Vector4 zero{};
                 const auto    values  = data.empty() ? std::span<const Vector4>{&zero, 1} : std::span<const Vector4>{data};
                 const auto    bytes   = std::as_bytes(values);
@@ -207,13 +204,12 @@ namespace sky::aurora {
                     {.size = bytes.size(), .usage = BufferUsageFlagBit::TRANSFER_SRC, .memory = MemoryType::CPU_TO_GPU});
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                auto  buffer = std::get<BufferPtr>(created);
-                auto *mapped = buffer->Map();
-                if (!mapped)
-                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "GI geometry staging mapping failed"};
-                std::memcpy(mapped, bytes.data(), bytes.size());
-                buffer->UnMap();
-                out = std::move(buffer);
+                const auto buffer = std::get<BufferHandle>(created);
+                if (const auto written = context.WritePersistentBuffer(buffer, 0, bytes); std::holds_alternative<FrameError>(written)) {
+                    (void)context.DestroyPersistentBuffer(buffer);
+                    return written;
+                }
+                out = {buffer, bytes.size()};
                 return FrameOperationComplete{};
             };
             if (const auto result = retain(geometry->data->nodes, geometry->nodes); std::holds_alternative<FrameError>(result))
@@ -249,8 +245,8 @@ namespace sky::aurora {
             }
             if (const auto result = retain(geometry->data->transforms, geometry->transforms); std::holds_alternative<FrameError>(result))
                 return result;
-            stagingBytes += geometry->transforms->GetDescriptor().size;
-            updatedBytes += geometry->transforms->GetDescriptor().size;
+            stagingBytes += geometry->transforms.size;
+            updatedBytes += geometry->transforms.size;
             const auto previous = history.geometry && history.geometry->scene == view.view.scene ? history.geometry : nullptr;
             if (const auto result = PrepareGpuGeometry(context, *geometry, previous.get()); std::holds_alternative<FrameError>(result))
                 return result;
@@ -277,14 +273,15 @@ namespace sky::aurora {
             geometry.gpu = previous->gpu;
         } else {
             auto       gpu      = std::make_shared<GpuGeometry>();
-            const auto allocate = [&](uint64_t bytes, BufferPtr &buffer) -> FrameOperationResult {
-                const auto created = context.CreatePersistentBuffer(
-                    {.size   = std::max(uint64_t(sizeof(Vector4)), bytes),
+            const auto allocate = [&](uint64_t bytes, SizedBuffer &buffer) -> FrameOperationResult {
+                const uint64_t allocSize = std::max(uint64_t(sizeof(Vector4)), bytes);
+                const auto     created   = context.CreatePersistentBuffer(
+                    {.size   = allocSize,
                      .usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST,
                      .memory = MemoryType::GPU_ONLY});
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                buffer = std::get<BufferPtr>(created);
+                buffer = {std::get<BufferHandle>(created), allocSize};
                 return FrameOperationComplete{};
             };
             if (const auto result = allocate(uint64_t(geometry.data->nodeCount) * 3 * sizeof(Vector4), gpu->nodes);
@@ -293,9 +290,9 @@ namespace sky::aurora {
             if (const auto result = allocate(uint64_t(geometry.data->triangleCount) * 3 * sizeof(Vector4), gpu->triangles);
                 std::holds_alternative<FrameError>(result))
                 return result;
-            if (const auto result = allocate(geometry.instances->GetDescriptor().size, gpu->instances); std::holds_alternative<FrameError>(result))
+            if (const auto result = allocate(geometry.instances.size, gpu->instances); std::holds_alternative<FrameError>(result))
                 return result;
-            if (const auto result = allocate(geometry.transforms->GetDescriptor().size, gpu->transforms); std::holds_alternative<FrameError>(result))
+            if (const auto result = allocate(geometry.transforms.size, gpu->transforms); std::holds_alternative<FrameError>(result))
                 return result;
             // Retain only the last accepted source, never a chain of rejected allocations.
             if (previous)
@@ -314,13 +311,14 @@ namespace sky::aurora {
         const bool initialized = bool(gpu.committed);
         const bool changed     = gpu.committed != geometry.data;
         uint64_t   uploaded = 0, reused = 0, copies = 0;
-        const auto import = [&](const BufferPtr &buffer, bool ready) {
-            return context.ImportBuffer(buffer, ready ? CopyBufferState::SHADER_READ : CopyBufferState::COMMON, CopyBufferState::SHADER_READ, ready);
+        const auto import = [&](const SizedBuffer &buffer, bool ready) {
+            return context.ImportBuffer(buffer.handle, ready ? CopyBufferState::SHADER_READ : CopyBufferState::COMMON, CopyBufferState::SHADER_READ,
+                                        ready);
         };
-        const auto copy = [&](const BufferPtr &source, GraphBufferHandle target, uint64_t sourceOffset, uint64_t destinationOffset, uint64_t bytes,
-                              bool device) -> FrameOperationResult {
+        const auto copy = [&](const SizedBuffer &source, GraphBufferHandle target, uint64_t sourceOffset, uint64_t destinationOffset,
+                              uint64_t bytes, bool device) -> FrameOperationResult {
             const auto imported =
-                device ? import(source, true) : context.ImportBuffer(source, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
+                device ? import(source, true) : context.ImportBuffer(source.handle, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
             if (const auto *error = std::get_if<FrameError>(&imported))
                 return *error;
             const auto result = context.Copy({std::get<GraphBufferHandle>(imported), target, sourceOffset, destinationOffset, bytes, false,
@@ -331,10 +329,10 @@ namespace sky::aurora {
             ++copies;
             return FrameOperationComplete{};
         };
-        const auto patch = [&](const BufferPtr &source, GraphBufferHandle target, const std::vector<Vector4> &current,
+        const auto patch = [&](const SizedBuffer &source, GraphBufferHandle target, const std::vector<Vector4> &current,
                                const std::vector<Vector4> *before) -> FrameOperationResult {
             if (!before || before->size() != current.size())
-                return copy(source, target, 0, 0, source->GetDescriptor().size, false);
+                return copy(source, target, 0, 0, source.size, false);
             for (size_t i = 0; i < current.size();) {
                 if (std::memcmp(&current[i], &(*before)[i], sizeof(Vector4)) == 0) {
                     ++i;
@@ -350,7 +348,7 @@ namespace sky::aurora {
             return FrameOperationComplete{};
         };
         std::array<GraphBufferHandle, 4> handles;
-        const BufferPtr                  buffers[]{gpu.nodes, gpu.triangles, gpu.instances, gpu.transforms};
+        const SizedBuffer                buffers[]{gpu.nodes, gpu.triangles, gpu.instances, gpu.transforms};
         for (size_t i = 0; i < handles.size(); ++i) {
             const auto imported = import(buffers[i], initialized);
             if (const auto *error = std::get_if<FrameError>(&imported))
@@ -407,21 +405,21 @@ namespace sky::aurora {
             }
         }
         for (size_t i = 0; i < handles.size(); ++i) {
-            const auto result = context.Export(GraphBufferExport{handles[i], 0, buffers[i]->GetDescriptor().size});
+            const auto result = context.Export(GraphBufferExport{handles[i], 0, buffers[i].size});
             if (std::holds_alternative<FrameError>(result))
                 return result;
         }
-        if (const auto result = resources.Storage(Slots::gGiNodes, {handles[0], 0, buffers[0]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiNodes, {handles[0], 0, buffers[0].size});
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Storage(Slots::gGiTriangles, {handles[1], 0, buffers[1]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiTriangles, {handles[1], 0, buffers[1].size});
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Storage(Slots::gGiInstances, {handles[2], 0, buffers[2]->GetDescriptor().size});
+        if (const auto result = resources.Storage(TraceSlots::gGiInstances, {handles[2], 0, buffers[2].size});
             std::holds_alternative<FrameError>(result))
             return result;
         if (transforms) {
-            const auto result = resources.Storage(Slots::gVctTransforms, {handles[3], 0, buffers[3]->GetDescriptor().size});
+            const auto result = resources.Storage(TraceSlots::gVctTransforms, {handles[3], 0, buffers[3].size});
             if (std::holds_alternative<FrameError>(result))
                 return result;
         }
@@ -429,15 +427,17 @@ namespace sky::aurora {
         gpu.pending         = geometry.data;
         gpu.pendingSequence = context.GetInputs().prepared->packetSequence;
         if (const char *diagnostics = std::getenv("SKY_GI_DIAGNOSTICS"); diagnostics && std::strcmp(diagnostics, "1") == 0)
-            LOG_I("SceneGi", "GI_GPU_UPLOAD sequence=%llu upload_bytes=%llu reuse_bytes=%llu copies=%llu changed=%u", gpu.pendingSequence, uploaded,
-                  reused, copies, changed ? 1u : 0u);
+            LOG_I("SceneGi", "GI_GPU_UPLOAD sequence=%llu upload_bytes=%llu reuse_bytes=%llu copies=%llu changed=%u",
+                  static_cast<unsigned long long>(gpu.pendingSequence), static_cast<unsigned long long>(uploaded),
+                  static_cast<unsigned long long>(reused), static_cast<unsigned long long>(copies), changed ? 1u : 0u);
         return FrameOperationComplete{};
     }
 
     FrameOperationResult SceneGiRenderer::BuildProbes(FrameGraphBuildContext &context,
                                                       History                &history,
                                                       shared::SceneGiParams  &params,
-                                                      PassResourceBindings   &resources,
+                                                      PassResourceBindings   &traceResources,
+                                                      GraphImageHandle        vctImage,
                                                       GraphImageHandle        fallback,
                                                       bool                    cacheChanged,
                                                       ProbeImages            &images)
@@ -486,26 +486,31 @@ namespace sky::aurora {
         const uint32_t refresh = cachedVct ? (cacheChanged || !initialized ? count : probes.committed.refreshRemaining) : 0;
         params.update          = {initialized ? float(probes.committed.cursor) : 0, float(updates), initialized ? 1.f : 0.f, refresh ? 1.f : 0.f};
         params.trace = {float(settings.raysPerProbe), float(sequence % 1024) * 2.39996323f, float(history.geometry->data->nodes.size() / 3), 0};
-        if (const auto result = resources.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
+        PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
+        if (const auto result = giSet0.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Image(Slots::gGiIrradiance, initialized ? irr[previous].image : fallback);
+        if (const auto result = giSet0.Image(Slots::gGiIrradiance, initialized ? irr[previous].image : fallback);
             std::holds_alternative<FrameError>(result))
             return result;
-        if (const auto result = resources.Image(Slots::gGiDistance, initialized ? dist[previous].image : fallback);
+        if (const auto result = giSet0.Image(Slots::gGiDistance, initialized ? dist[previous].image : fallback);
             std::holds_alternative<FrameError>(result))
+            return result;
+        if (const auto result = giSet0.Image(Slots::gGiVctVolume, vctImage); std::holds_alternative<FrameError>(result))
+            return result;
+        if (const auto result = giSet0.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
             return result;
         const Extent2D rayExtent{settings.raysPerProbe, updates};
         descriptor.extent = {rayExtent.width, rayExtent.height, 1};
         const auto rays   = context.CreateImage(descriptor);
         if (const auto *error = std::get_if<FrameError>(&rays))
             return *error;
-        const auto raster = [&](const ShaderPtr &program, GraphImageHandle target, Extent2D size, const char *label,
-                                const PassResourceBindings &passResources) -> FrameOperationResult {
+        const auto raster = [&](ShaderHandle program, GraphImageHandle target, Extent2D size, const char *label,
+                                const PassResourceBindings &passTrace) -> FrameOperationResult {
             RasterDraw draw;
             draw.shader              = program;
             draw.command.vertexCount = 3;
             draw.scissor.extent      = size;
-            const PassResourceBindings *groups[]{&passResources};
+            const PassResourceBindings *groups[]{&giSet0, &passTrace};
             if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                 return result;
             FrameRasterPass pass;
@@ -515,22 +520,22 @@ namespace sky::aurora {
             return context.Fullscreen(std::move(pass));
         };
         auto rayImage = std::get<GraphImageHandle>(rays);
-        if (const auto result = raster(cachedVct ? programs.cacheVisibility : programs.trace, rayImage, rayExtent, "scene.gi.trace", resources);
+        if (const auto result = raster(cachedVct ? programs.cacheVisibility : programs.trace, rayImage, rayExtent, "scene.gi.trace", traceResources);
             std::holds_alternative<FrameError>(result))
             return result;
         if (cachedVct) {
-            auto traceResources = resources;
-            if (const auto result = traceResources.Image(Slots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
+            auto tracePass = traceResources;
+            if (const auto result = tracePass.Image(TraceSlots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
                 return result;
             const auto traced = context.CreateImage(descriptor);
             if (const auto *error = std::get_if<FrameError>(&traced))
                 return *error;
             rayImage = std::get<GraphImageHandle>(traced);
-            if (const auto result = raster(programs.cacheTrace, rayImage, rayExtent, "scene.gi.cache", traceResources);
+            if (const auto result = raster(programs.cacheTrace, rayImage, rayExtent, "scene.gi.cache", tracePass);
                 std::holds_alternative<FrameError>(result))
                 return result;
         }
-        if (const auto result = resources.Image(Slots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
+        if (const auto result = traceResources.Image(TraceSlots::gGiRays, rayImage); std::holds_alternative<FrameError>(result))
             return result;
         images.irradiance = irr[destination].image;
         images.distance   = dist[destination].image;
@@ -539,7 +544,7 @@ namespace sky::aurora {
             draw.shader              = programs.integrate;
             draw.command.vertexCount = 3;
             draw.scissor.extent      = extent;
-            const PassResourceBindings *groups[]{&resources};
+            const PassResourceBindings *groups[]{&giSet0, &traceResources};
             if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                 return result;
             FrameRasterPass pass;
@@ -575,13 +580,13 @@ namespace sky::aurora {
             if (!hasDraws)
                 return FrameOperationComplete{};
         }
-        if (!sampler) {
+        if (!sampler.IsValid()) {
             Sampler::Descriptor descriptor;
             descriptor.addressModeU = descriptor.addressModeV = descriptor.addressModeW = WrapMode::CLAMP_TO_EDGE;
             auto created                                                                = context.CreateSampler(descriptor);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            sampler = std::get<SamplerPtr>(std::move(created));
+            sampler = std::get<SamplerHandle>(created);
         }
         SceneGiSettings effectiveSettings = settings;
         if (effectiveSettings.enabled && effectiveSettings.followCamera != 0u) {
@@ -597,9 +602,9 @@ namespace sky::aurora {
                                  effectiveSettings.maxDistance};
         params.controls       = {effectiveSettings.enabled ? effectiveSettings.strength : 0, effectiveSettings.normalBias,
                                  effectiveSettings.historyWeight, effectiveSettings.enabled ? float(effectiveSettings.debug) : 0};
-        ProbeImages                      probeImages{fallback, fallback};
-        SceneVctRenderer::RadianceImages vctImages;
-        vctImages.fill(fallback);
+        params.vctAtlas       = {1.f, 1.f, 0.f, 0.f};
+        ProbeImages      probeImages{fallback, fallback};
+        GraphImageHandle vctImage = fallback;
         if (effectiveSettings.enabled) {
             const bool cachedVct  = effectiveSettings.method == SceneGiMethod::VCT_PROBES;
             const bool usesVct    = effectiveSettings.method != SceneGiMethod::PROBES;
@@ -623,37 +628,38 @@ namespace sky::aurora {
             params.trace.z   = float(history.geometry->data->nodes.size() / 3);
             if (const auto result = FillLights(view, params); std::holds_alternative<FrameError>(result))
                 return result;
-            PassResourceBindings resources(shared::GetSceneGiPassReflection());
-            if (const auto result = resources.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
-                return result;
-            if (usesProbes || history.vct.NeedsUpdate(settings, history.geometry->data, params)) {
-                if (const auto result = UploadGeometry(context, *history.geometry, resources, usesVct); std::holds_alternative<FrameError>(result))
+            PassResourceBindings traceResources(shared::GetSceneGiTracePassReflection());
+            if (usesProbes || history.vct.NeedsUpdate(effectiveSettings, history.geometry->data, params)) {
+                if (const auto result = UploadGeometry(context, *history.geometry, traceResources, usesVct);
+                    std::holds_alternative<FrameError>(result))
                     return result;
             }
-            bool cacheChanged = false;
+            bool             cacheChanged = false;
+            GraphImageHandle probeVctImage = fallback;
             if (usesVct) {
-                params.vct         = {cachedVct ? 0.f : 1.f, float(settings.vctResolution), 0, 0};
-                params.vctTracing  = {float(settings.vctConeCount), std::log2(float(settings.vctResolution)), 0, 0};
-                params.vctExtent   = {float(settings.countX - 1) * settings.spacing, float(settings.countY - 1) * settings.spacing,
-                                      float(settings.countZ - 1) * settings.spacing, 0};
-                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(settings.vctResolution);
-                cacheChanged       = history.vct.HasContentChanges(settings, history.geometry->data, params);
-                if (const auto result = history.vct.Build(context, settings, history.geometry->data, params, resources, programs.vct, vctImages);
+                params.vct         = {cachedVct ? 0.f : 1.f, float(effectiveSettings.vctResolution), 0, 0};
+                params.vctTracing  = {float(effectiveSettings.vctConeCount), std::log2(float(effectiveSettings.vctResolution)), 0, 0};
+                params.vctExtent   = {float(effectiveSettings.countX - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countY - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countZ - 1) * effectiveSettings.spacing, 0};
+                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(effectiveSettings.vctResolution);
+                cacheChanged       = history.vct.HasContentChanges(effectiveSettings, history.geometry->data, params);
+                if (const auto result =
+                        history.vct.Build(context, effectiveSettings, history.geometry->data, params, traceResources, programs.vct, vctImage);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (cachedVct) {
-                    if (const auto result = BindVctRadiance(resources, vctImages); std::holds_alternative<FrameError>(result))
-                        return result;
-                    vctImages.fill(fallback);
+                    probeVctImage = vctImage;
+                    vctImage      = fallback;
                 }
             }
             if (usesProbes) {
-                if (const auto result = BuildProbes(context, history, params, resources, fallback, cacheChanged, probeImages);
+                if (const auto result = BuildProbes(context, history, params, traceResources, probeVctImage, fallback, cacheChanged, probeImages);
                     std::holds_alternative<FrameError>(result))
                     return result;
             }
         }
-        if (const auto result = BindVctRadiance(bindings, vctImages); std::holds_alternative<FrameError>(result))
+        if (const auto result = bindings.Image(Slots::gGiVctVolume, vctImage); std::holds_alternative<FrameError>(result))
             return result;
         if (const auto result = bindings.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
             return result;
@@ -701,6 +707,28 @@ namespace sky::aurora {
         histories       = std::move(pendingHistories);
         pendingSequence = 0;
     }
+
+    void SceneGiRenderer::OnFrameDiscarded(uint64_t sequence)
+    {
+        if (pendingSequence == sequence) {
+            pendingHistories.clear();
+            pendingSequence = 0;
+        }
+    }
+
+    void SceneGiRenderer::OnViewDestroyed(ViewId view)
+    {
+        const auto key = std::pair{view.index, view.generation};
+        histories.erase(key);
+        pendingHistories.erase(key);
+    }
+
+    void SceneGiRenderer::OnSceneDestroyed(SceneId scene)
+    {
+        std::erase_if(histories, [scene](const auto &entry) { return entry.second.scene == scene; });
+        std::erase_if(pendingHistories, [scene](const auto &entry) { return entry.second.scene == scene; });
+    }
+
     void SceneGiRenderer::Reset()
     {
         histories.clear();
@@ -709,6 +737,6 @@ namespace sky::aurora {
         meshStaging.clear();
         geometryCache.Clear();
         programs = {};
-        sampler.Reset(nullptr);
+        sampler  = {};
     }
 } // namespace sky::aurora

@@ -1,39 +1,45 @@
 #include <aurora/rdg/FrameBindings.h>
+#include <common/MockRenderBackend.h>
 #include <gtest/gtest.h>
 
 using namespace sky::aurora;
 
 namespace {
-    class AnalysisBuffer final : public Buffer {
-    public:
-        explicit AnalysisBuffer(BufferUsageFlags usage, uint64_t size = 64) : descriptor{size, usage, MemoryType::GPU_ONLY}
-        {
-        }
-        uint64_t GetSize() const override
-        {
-            return descriptor.size;
-        }
-        const Descriptor &GetDescriptor() const noexcept override
-        {
-            return descriptor;
-        }
+    uint32_t gNextHandleId = 1;
 
-    private:
-        const Descriptor descriptor;
-    };
-    class AnalysisShader final : public Shader {
-    public:
-        explicit AnalysisShader(ShaderReflection reflection) : reflection(std::move(reflection))
-        {
-        }
-        const ShaderReflection &GetReflection() const override
-        {
-            return reflection;
-        }
+    BufferHandle NextBufferHandle()
+    {
+        return BufferHandle{gNextHandleId++, 1, 1};
+    }
 
-    private:
-        const ShaderReflection reflection;
-    };
+    ImageHandle NextImageHandle()
+    {
+        return ImageHandle{gNextHandleId++, 1, 1};
+    }
+
+    ShaderHandle RegisterShader(FrameGraphData &data, ShaderReflection reflection)
+    {
+        const ShaderHandle handle{gNextHandleId++, 1, 1};
+        data.shaders.push_back({handle, std::make_shared<const ShaderReflection>(std::move(reflection))});
+        return handle;
+    }
+
+    SamplerHandle RegisterSampler(FrameGraphData &data, const BackendSamplerDesc &desc)
+    {
+        const SamplerHandle handle{gNextHandleId++, 1, 1};
+        data.samplers.push_back({handle, desc});
+        return handle;
+    }
+
+    const ShaderReflection &FindShaderReflection(const FrameGraphData &data, ShaderHandle handle)
+    {
+        for (const auto &meta : data.shaders)
+            if (meta.handle == handle && meta.reflection)
+                return *meta.reflection;
+        static const ShaderReflection kEmpty{};
+        return kEmpty;
+    }
+
     class AnalysisCustomEncoder final : public FrameCustomPassEncoder {
     public:
         FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
@@ -41,20 +47,8 @@ namespace {
             return FrameOperationComplete{};
         }
     };
-    class AnalysisSampler final : public Sampler {
-    public:
-        explicit AnalysisSampler(Descriptor descriptor) : descriptor(descriptor)
-        {
-        }
-        const Descriptor *GetDescriptor() const noexcept override
-        {
-            return &descriptor;
-        }
 
-    private:
-        Descriptor descriptor;
-    };
-    ShaderPtr UniformShader(ShaderStageFlags stages)
+    ShaderReflection UniformShaderReflection(ShaderStageFlags stages)
     {
         ShaderReflection reflection;
         ShaderResource   resource;
@@ -87,9 +81,10 @@ namespace {
         reflection.declaredBlocks.push_back(block);
         if (stages.TestBit(ShaderStageFlagBit::CS))
             reflection.threadGroupSize[0] = reflection.threadGroupSize[1] = reflection.threadGroupSize[2] = 1;
-        return ShaderPtr(new AnalysisShader(std::move(reflection)));
+        return reflection;
     }
-    ShaderPtr RasterStorageShader()
+
+    ShaderReflection RasterStorageShaderReflection()
     {
         ShaderReflection reflection;
         ShaderResource   resource;
@@ -105,8 +100,9 @@ namespace {
         resource.declarationOwner = "rhi-test/framegraph-analysis";
         reflection.resources.push_back(resource);
         reflection.declarations.push_back(resource);
-        return ShaderPtr(new AnalysisShader(std::move(reflection)));
+        return reflection;
     }
+
     FrameGraphImage ColorTarget()
     {
         FrameGraphImage color;
@@ -118,9 +114,10 @@ namespace {
         color.descriptor.memory = MemoryType::GPU_ONLY;
         return color;
     }
+
     FrameGraphData SamplingFormatGraph(bool                                      compute,
                                        ShaderStageFlags                          imageStages,
-                                       const std::optional<Sampler::Descriptor> &sampler,
+                                       const std::optional<BackendSamplerDesc> &sampler,
                                        ShaderStageFlags                          samplerStages,
                                        bool                                      scalar = false)
     {
@@ -154,24 +151,25 @@ namespace {
         if (compute) {
             reflection.threadGroupSize[0] = reflection.threadGroupSize[1] = reflection.threadGroupSize[2] = 1;
             FrameComputePass pass;
-            pass.shader     = ShaderPtr(new AnalysisShader(std::move(reflection)));
+            pass.shader     = RegisterShader(data, std::move(reflection));
             pass.sideEffect = true;
             ComputeBindingDraft bindings;
             bindings.images.push_back({0, 0, {1, 1}, {}});
             if (sampler)
-                bindings.samplers.push_back({0, 1, SamplerPtr(new AnalysisSampler(*sampler))});
+                bindings.samplers.push_back({0, 1, RegisterSampler(data, *sampler)});
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, std::move(bindings))));
             data.passes.push_back(std::move(pass));
         } else {
             RasterDraw draw;
-            draw.shader         = ShaderPtr(new AnalysisShader(std::move(reflection)));
-            draw.command        = {3, 1, 0, 0};
-            draw.scissor.extent = {8, 8};
+            const auto shaderRefl = reflection;
+            draw.shader           = RegisterShader(data, std::move(reflection));
+            draw.command          = {3, 1, 0, 0};
+            draw.scissor.extent   = {8, 8};
             RasterBindingDraft bindings;
             bindings.images.push_back({0, 0, {1, 1}, {}});
             if (sampler)
-                bindings.samplers.push_back({0, 1, SamplerPtr(new AnalysisSampler(*sampler))});
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+                bindings.samplers.push_back({0, 1, RegisterSampler(data, *sampler)});
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, shaderRefl, std::move(bindings))));
             FrameRasterPass pass;
             pass.color      = {1, 0};
             pass.sideEffect = true;
@@ -192,7 +190,7 @@ TEST(FrameFormatFeatures, BlendRequirementFollowsLiveDrawStateInsteadOfAttachmen
     pass.color      = {1, 0};
     pass.sideEffect = true;
     RasterDraw draw;
-    draw.shader         = ShaderPtr(new AnalysisShader(ShaderReflection{}));
+    draw.shader         = RegisterShader(data, ShaderReflection{});
     draw.command        = {3, 1, 0, 0};
     draw.scissor.extent = {8, 8};
     pass.draws.push_back(draw);
@@ -220,13 +218,13 @@ TEST(FrameFormatFeatures, BlendRequirementFollowsLiveDrawStateInsteadOfAttachmen
 
 TEST(FrameFormatFeatures, Float32FilteringRequiresAnActiveOverlappingStageSampler)
 {
-    Sampler::Descriptor nearest;
+    BackendSamplerDesc nearest;
     nearest.minFilter = nearest.magFilter = Filter::NEAREST;
     nearest.mipmapMode                    = MipFilter::NEAREST;
     const auto noFilter                   = [](PixelFormat) { return PixelFormatFeatureFlagBit::COLOR | PixelFormatFeatureFlagBit::SAMPLE; };
     for (const bool compute : {false, true}) {
         const ShaderStageFlags stage = compute ? ShaderStageFlagBit::CS : ShaderStageFlagBit::FS;
-        for (const auto sampler : {std::optional<Sampler::Descriptor>{}, std::optional{nearest}}) {
+        for (const auto sampler : {std::optional<BackendSamplerDesc>{}, std::optional{nearest}}) {
             const auto data     = SamplingFormatGraph(compute, stage, sampler, stage);
             const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
             ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
@@ -253,24 +251,57 @@ TEST(FrameFormatFeatures, Float32FilteringRequiresAnActiveOverlappingStageSample
             }));
         }
     }
-    const auto data     = SamplingFormatGraph(false, ShaderStageFlagBit::VS, Sampler::Descriptor{}, ShaderStageFlagBit::FS);
+    const auto data     = SamplingFormatGraph(false, ShaderStageFlagBit::VS, BackendSamplerDesc{}, ShaderStageFlagBit::FS);
     const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
     EXPECT_FALSE(ValidateFrameFormatFeatures(data, std::get<FrameGraphAnalysis>(analyzed), noFilter));
-    auto otherFormat                        = SamplingFormatGraph(false, ShaderStageFlagBit::FS, Sampler::Descriptor{}, ShaderStageFlagBit::FS);
+    auto otherFormat                        = SamplingFormatGraph(false, ShaderStageFlagBit::FS, BackendSamplerDesc{}, ShaderStageFlagBit::FS);
     otherFormat.images[1].descriptor.format = PixelFormat::RGBA16_SFLOAT;
     const auto otherAnalysis                = AnalyzeFrameGraph(FrozenFrameGraph(1, otherFormat));
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(otherAnalysis));
     EXPECT_FALSE(ValidateFrameFormatFeatures(otherFormat, std::get<FrameGraphAnalysis>(otherAnalysis), noFilter));
+
+    // Mixed stage with a 32-bit float image and a filterable RGBA8_UNORM image alongside a LINEAR sampler
+    // must reject by default, and pass only when the 32f image is explicitly marked unfilteredLoad (.Load()-only).
+    auto mixed                        = SamplingFormatGraph(false, ShaderStageFlagBit::FS, BackendSamplerDesc{}, ShaderStageFlagBit::FS);
+    mixed.images[1].descriptor.format = PixelFormat::R32_SFLOAT;
+    auto filterableImg                = mixed.images[1];
+    filterableImg.descriptor.format   = PixelFormat::RGBA8_UNORM;
+    mixed.images.push_back(filterableImg);
+    FrameRasterPass initFilterable;
+    initFilterable.color = {1, 2};
+    mixed.passes.insert(mixed.passes.begin() + 1, initFilterable);
+    auto            &mixedPass = std::get<FrameRasterPass>(mixed.passes[2]);
+    ShaderReflection mixedRefl = FindShaderReflection(mixed, mixedPass.draws[0].shader);
+    mixedRefl.resources[0].texture.components = 1u;
+    ShaderResource splatTex{"gSplatAtlas", ShaderResourceType::SAMPLED_IMAGE, 0, 2, 1};
+    splatTex.texture          = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 4u};
+    splatTex.access           = ShaderResourceAccess::READ_ONLY;
+    splatTex.stages           = ShaderStageFlagBit::FS;
+    mixedRefl.resources.push_back(splatTex);
+    mixedRefl.declarations    = mixedRefl.resources;
+    mixedPass.draws[0].shader = RegisterShader(mixed, std::move(mixedRefl));
+    auto mixedGroup           = mixedPass.draws[0].groups[0].group->GetData();
+    mixedGroup.layoutOwner    = mixedPass.draws[0].shader;
+    mixedGroup.images.push_back({2, {1, 2}, {}, FrameImageBindingKind::SAMPLED, false});
+    mixedPass.draws[0].groups[0].group = std::make_shared<FrameBindingGroup>(mixedGroup);
+    const auto mixedRejectedAnalysis   = AnalyzeFrameGraph(FrozenFrameGraph(1, mixed));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(mixedRejectedAnalysis));
+    const auto mixedRejected = ValidateFrameFormatFeatures(mixed, std::get<FrameGraphAnalysis>(mixedRejectedAnalysis), noFilter);
+    ASSERT_TRUE(mixedRejected);
+    EXPECT_EQ(mixedRejected->code, FrameErrorCode::UNSUPPORTED);
+    mixedGroup.images[0].unfilteredLoad = true;
+    mixedPass.draws[0].groups[0].group  = std::make_shared<FrameBindingGroup>(std::move(mixedGroup));
+    const auto mixedAnalysis            = AnalyzeFrameGraph(FrozenFrameGraph(1, mixed));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(mixedAnalysis));
+    EXPECT_FALSE(ValidateFrameFormatFeatures(mixed, std::get<FrameGraphAnalysis>(mixedAnalysis), noFilter));
 }
 
 TEST(FrameResourceUses, Float32ImagesPreserveSixteenByteCopyRangesAndRejectMsaa)
 {
     FrameGraphData data;
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_DST)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_DST, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false});
     auto image              = ColorTarget();
     image.descriptor.format = PixelFormat::RGBA32_SFLOAT;
     image.descriptor.extent = {2, 2, 1};
@@ -319,7 +350,7 @@ TEST(FrameResourceUses, Float32ImagesPreserveSixteenByteCopyRangesAndRejectMsaa)
 TEST(FrameFormatFeatures, ScalarHistoryLoadNeedsNoFilterAndLinearSamplingChecksCapabilities)
 {
     for (const bool linear : {false, true}) {
-        Sampler::Descriptor sampler;
+        BackendSamplerDesc sampler;
         sampler.minFilter = sampler.magFilter = Filter::LINEAR;
         auto data = SamplingFormatGraph(false, ShaderStageFlagBit::FS, linear ? std::optional{sampler} : std::nullopt, ShaderStageFlagBit::FS, true);
         const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
@@ -334,8 +365,7 @@ TEST(FrameFormatFeatures, ScalarHistoryLoadNeedsNoFilterAndLinearSamplingChecksC
 TEST(FrameResourceUses, ScalarFloatHistorySupportsAttachmentSamplingAndFourByteCopies)
 {
     FrameGraphData data;
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_DST, 16)), 16, CopyBufferState::COMMON, CopyBufferState::COMMON, false});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_DST, 16, CopyBufferState::COMMON, CopyBufferState::COMMON, false});
     auto image              = ColorTarget();
     image.descriptor.format = PixelFormat::R32_SFLOAT;
     image.descriptor.extent = {2, 2, 1};
@@ -372,7 +402,7 @@ TEST(FrameResourceUses, ScalarFloatComputeImagesRejectMismatchedShaderTypes)
                 auto  data                  = SamplingFormatGraph(true, ShaderStageFlagBit::CS, std::nullopt, ShaderStageFlagBit::CS, true);
                 auto &pass                  = std::get<FrameComputePass>(data.passes.back());
                 auto  bindings              = ResolveComputeBindings(pass);
-                auto  reflection            = pass.shader->GetReflection();
+                auto  reflection            = FindShaderReflection(data, pass.shader);
                 auto &resource              = reflection.resources.front();
                 resource.texture.scalarType = scalar;
                 resource.texture.components = components;
@@ -384,7 +414,7 @@ TEST(FrameResourceUses, ScalarFloatComputeImagesRejectMismatchedShaderTypes)
                     bindings.images.front().access = FrameAccessMode::WRITE;
                 }
                 reflection.declarations = reflection.resources;
-                pass.shader             = ShaderPtr(new AnalysisShader(std::move(reflection)));
+                pass.shader             = RegisterShader(data, std::move(reflection));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, std::move(bindings))));
                 const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
                 EXPECT_EQ(std::holds_alternative<FrameGraphAnalysis>(analyzed), scalar == ShaderScalarType::FLOAT && components == 1)
@@ -398,12 +428,13 @@ TEST(FrameResourceUses, EffectiveRangesStagesAndCustomOrderAreCompileLocal)
 {
     FrameGraphData   data;
     FrameGraphBuffer buffer;
-    buffer.buffer            = BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::UNIFORM));
+    buffer.buffer            = NextBufferHandle();
+    buffer.usage             = BufferUsageFlagBit::UNIFORM;
     buffer.size              = 64;
     buffer.initializedRanges = {{16, 16}};
     data.buffers.push_back(buffer);
     FrameComputePass pass;
-    pass.shader     = UniformShader(ShaderStageFlagBit::CS);
+    pass.shader     = RegisterShader(data, UniformShaderReflection(ShaderStageFlagBit::CS));
     pass.sideEffect = true;
     ComputeBindingDraft bindings;
     bindings.buffers = {{0, 0, {{1, 0}, 0, 16}, 16, FrameAccessMode::READ}};
@@ -422,7 +453,7 @@ TEST(FrameResourceUses, EffectiveRangesStagesAndCustomOrderAreCompileLocal)
 
     data.buffers[0].initializedRanges.clear();
     data.buffers[0].initialized = true;
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::UNIFORM)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::UNIFORM, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     FrameCustomPass custom;
     custom.encoder      = std::make_shared<AnalysisCustomEncoder>();
     custom.sideEffect   = true;
@@ -448,13 +479,13 @@ TEST(FrameResourceUses, DeadRasterReflectionIsValidatedBeforeCulling)
         data.images.push_back(ColorTarget());
         if (compute) {
             FrameComputePass pass;
-            pass.shader = UniformShader(ShaderStageFlagBit::CS);
+            pass.shader = RegisterShader(data, UniformShaderReflection(ShaderStageFlagBit::CS));
             data.passes.push_back(pass);
         } else {
             FrameRasterPass pass;
             pass.color = {1, 0};
             RasterDraw draw;
-            draw.shader  = UniformShader(ShaderStageFlagBit::VS | ShaderStageFlagBit::FS);
+            draw.shader  = RegisterShader(data, UniformShaderReflection(ShaderStageFlagBit::VS | ShaderStageFlagBit::FS));
             draw.command = {3, 1, 0, 0};
             pass.draws.push_back(draw);
             data.passes.push_back(pass);
@@ -465,7 +496,7 @@ TEST(FrameResourceUses, DeadRasterReflectionIsValidatedBeforeCulling)
         ShaderReflection emptyReflection;
         if (compute)
             emptyReflection.threadGroupSize[0] = emptyReflection.threadGroupSize[1] = emptyReflection.threadGroupSize[2] = 1;
-        const ShaderPtr empty(new AnalysisShader(std::move(emptyReflection)));
+        const ShaderHandle empty = RegisterShader(data, std::move(emptyReflection));
         if (compute)
             std::get<FrameComputePass>(data.passes[0]).shader = empty;
         else
@@ -488,17 +519,17 @@ TEST(FrameResourceUses, RasterStorageAndVertexReadsKeepTheirProducer)
     storage.transient =
         Buffer::Descriptor{64, BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::STORAGE, MemoryType::GPU_ONLY};
     data.buffers.push_back(storage);
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     data.passes.push_back(BufferCopyPass{{1, 1}, {1, 0}, 0, 0, 64});
     data.images.push_back(ColorTarget());
+    const auto storageRefl = RasterStorageShaderReflection();
     RasterDraw draw;
-    draw.shader  = RasterStorageShader();
+    draw.shader  = RegisterShader(data, storageRefl);
     draw.command = {3, 1, 0, 0};
     draw.vertices.push_back({{{1, 0}, 0, 24}, 8});
     RasterBindingDraft bindings;
     bindings.storage = {{0, 0, {{1, 0}, 16, 16}, 0}};
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, storageRefl, std::move(bindings))));
     FrameRasterPass raster;
     raster.color = {1, 0};
     raster.draws.push_back(draw);
@@ -523,10 +554,10 @@ TEST(FrameResourceUses, RasterStorageAndVertexReadsKeepTheirProducer)
 TEST(FrameResourceUses, IndirectArgumentsAreReadDependenciesAndRequireInitializedContent)
 {
     FrameGraphData data;
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::INDIRECT)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::INDIRECT, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     data.images.push_back(ColorTarget());
     RasterDraw draw;
-    draw.shader   = ShaderPtr(new AnalysisShader(ShaderReflection{}));
+    draw.shader   = RegisterShader(data, ShaderReflection{});
     draw.indirect = RasterIndirectDraw{{{1, 0}, 0, 64}, 1, 0};
     FrameRasterPass raster;
     raster.color = {1, 0};
@@ -556,11 +587,11 @@ TEST(FrameResourceUses, IndirectArgumentsAreReadDependenciesAndRequireInitialize
 TEST(FrameResourceUses, DispatchSelectsExactlyOneCommandAndReadsIndirectArguments)
 {
     FrameGraphData data;
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::INDIRECT)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::INDIRECT, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     ShaderReflection reflection;
     reflection.threadGroupSize[0] = reflection.threadGroupSize[1] = reflection.threadGroupSize[2] = 1;
     FrameComputePass pass;
-    pass.shader     = ShaderPtr(new AnalysisShader(std::move(reflection)));
+    pass.shader     = RegisterShader(data, std::move(reflection));
     pass.dispatch   = ComputeIndirectDispatch{{{1, 0}, 0, 64}};
     pass.sideEffect = true;
     data.passes.push_back(pass);
@@ -607,10 +638,10 @@ TEST(IndirectArgumentLayout, NormalizesPackingAndRejectsInvalidShape)
 TEST(FrameResourceUses, RejectsMisalignedIndirectStrideAndInsufficientPaddedRange)
 {
     FrameGraphData data;
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::INDIRECT)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::INDIRECT, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     data.images.push_back(ColorTarget());
     RasterDraw draw;
-    draw.shader   = ShaderPtr(new AnalysisShader(ShaderReflection{}));
+    draw.shader   = RegisterShader(data, ShaderReflection{});
     draw.indirect = RasterIndirectDraw{{{1, 0}, 0, 64}, 2, 17};
     FrameRasterPass raster;
     raster.color = {1, 0};
@@ -629,7 +660,7 @@ TEST(FrameResourceUses, RejectsMisalignedIndirectStrideAndInsufficientPaddedRang
 TEST(FrameAnalysisBudget, RawDeclarationsAreChargedAcrossDeadPassesBeforeResolution)
 {
     FrameGraphData data;
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::UNIFORM)), 64});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::UNIFORM, 64});
     FrameCustomPass pass;
     pass.encoder = std::make_shared<AnalysisCustomEncoder>();
     const FrameBufferBinding binding{0, 0, {{1, 0}, 16, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM};
@@ -696,8 +727,7 @@ TEST(FrameAnalysisBudget, MipLayerWorkIsChargedBeforeMergingIncludingDeadPasses)
 TEST(FrameResourceUses, MergedContentRangesPreservePartialProducersAndCustomOrder)
 {
     FrameGraphData data;
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     FrameGraphBuffer destination;
     destination.size      = 64;
     destination.transient = Buffer::Descriptor{64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_ONLY};
@@ -753,9 +783,8 @@ TEST(FrameResourceUses, DiscardWritesNeverBecomeDefinedContents)
 TEST(FrameAnalysisDiagnostics, InvalidHandlesReportPassAndRangeWithoutDereferencingThem)
 {
     FrameGraphData data;
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
-    data.buffers.push_back({BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_DST)), 64});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_DST, 64});
     data.passes.push_back(BufferCopyPass{{1, 0}, {1, 1}, 0, 0, 16});
     data.passes.push_back(BufferCopyPass{{42, UINT32_MAX}, {1, 1}, 8, 0, 16});
     const auto result = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
@@ -855,7 +884,7 @@ TEST(FrameImageContents, FinalContentsFollowLiveWritesAndPreservePartialRows)
     auto           color    = ColorTarget();
     color.descriptor.extent = {4, 4, 1};
     color.transient         = false;
-    color.image             = ImagePtr(new Image());
+    color.image             = NextImageHandle();
     data.images.push_back(color);
     FrameRasterPass clear;
     clear.color = {1, 0};
@@ -889,8 +918,7 @@ TEST(FrameGraphHardening, Bgra8CopyAndImportedDescriptorValidation)
 {
     for (const auto format : {PixelFormat::BGRA8_UNORM, PixelFormat::BGRA8_SRGB}) {
         FrameGraphData data;
-        data.buffers.push_back(
-            {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+        data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
         FrameGraphImage image = ColorTarget();
         image.descriptor.format = format;
         image.descriptor.extent = {4, 4, 1};
@@ -908,67 +936,74 @@ TEST(FrameGraphHardening, Bgra8CopyAndImportedDescriptorValidation)
     }
 
     // Imported D32 image with illegal STORAGE usage must be rejected before backend compilation.
-    FrameGraphData illegal;
+    FrameGraphData  illegal;
     FrameGraphImage depth;
     depth.transient         = false;
-    depth.image             = ImagePtr(new Image());
+    depth.image             = NextImageHandle();
     depth.descriptor.extent = {4, 4, 1};
     depth.descriptor.format = PixelFormat::D32;
     depth.descriptor.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::STORAGE;
     illegal.images.push_back(depth);
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, illegal))));
 
-    // Imported buffer size mismatch (< and > actualSize) must be rejected with INVALID_ARGUMENT.
+    // Backend compilation validates imported buffer size and image descriptor against backend state.
+    MockRenderBackend backend;
+    const auto        slotRes = backend.BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(slotRes));
+    const auto slot = std::get<BackendFrameSlot>(slotRes);
+
+    const auto bufRes = backend.CreateBuffer({64, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY});
+    ASSERT_TRUE(std::holds_alternative<BufferHandle>(bufRes));
+    const auto backendBuf = std::get<BufferHandle>(bufRes);
     for (const uint64_t declaredSize : {32ull, 128ull}) {
         FrameGraphData mismatch;
         mismatch.buffers.push_back(
-            {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC, 64)), declaredSize, CopyBufferState::COMMON, CopyBufferState::COMMON,
-             true});
-        const auto error = AnalyzeFrameGraph(FrozenFrameGraph(1, mismatch));
+            {backendBuf, BufferUsageFlagBit::TRANSFER_SRC, declaredSize, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+        const auto error = backend.CompileFrame(slot, std::make_shared<const FrozenFrameGraph>(1, std::move(mismatch)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(error));
         EXPECT_EQ(std::get<FrameError>(error).code, FrameErrorCode::INVALID_ARGUMENT);
     }
 
-    // Imported image descriptor mismatch against Image::GetDescriptor() must be rejected with INVALID_ARGUMENT.
-    class DescribedImage final : public Image {
-    public:
-        explicit DescribedImage(Descriptor d) : desc(d)
-        {
-        }
-        const Descriptor &GetDescriptor() const noexcept override
-        {
-            return desc;
-        }
-
-    private:
-        Descriptor desc;
-    };
-    FrameGraphData imageMismatch;
-    auto           actualDesc = ColorTarget().descriptor;
+    const auto       actualDesc = ColorTarget().descriptor;
+    BackendImageDesc backendImgDesc{};
+    backendImgDesc.imageType   = actualDesc.imageType;
+    backendImgDesc.format      = actualDesc.format;
+    backendImgDesc.extent      = actualDesc.extent;
+    backendImgDesc.mipLevels   = actualDesc.mipLevels;
+    backendImgDesc.arrayLayers = actualDesc.arrayLayers;
+    backendImgDesc.samples     = actualDesc.samples;
+    backendImgDesc.usage       = actualDesc.usage;
+    backendImgDesc.viewUsage   = actualDesc.viewUsage;
+    backendImgDesc.memory      = actualDesc.memory;
+    const auto imgRes          = backend.CreateImage(backendImgDesc);
+    ASSERT_TRUE(std::holds_alternative<ImageHandle>(imgRes));
+    const auto      backendImg = std::get<ImageHandle>(imgRes);
+    FrameGraphData  imageMismatch;
     FrameGraphImage importedImg;
-    importedImg.transient  = false;
-    importedImg.image      = ImagePtr(new DescribedImage(actualDesc));
-    importedImg.descriptor = actualDesc;
+    importedImg.transient               = false;
+    importedImg.image                   = backendImg;
+    importedImg.descriptor              = actualDesc;
     importedImg.descriptor.extent.width = 16;
     imageMismatch.images.push_back(importedImg);
-    const auto imgError = AnalyzeFrameGraph(FrozenFrameGraph(1, imageMismatch));
+    const auto imgError = backend.CompileFrame(slot, std::make_shared<const FrozenFrameGraph>(1, std::move(imageMismatch)));
     ASSERT_TRUE(std::holds_alternative<FrameError>(imgError));
     EXPECT_EQ(std::get<FrameError>(imgError).code, FrameErrorCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(backend.DiscardFrameSlot(slot)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(backend.DestroyBuffer(backendBuf)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(backend.DestroyImage(backendImg)));
 }
 
 TEST(FrameGraphHardening, IndirectComputePreservesUpstreamWritesAndRejectsStorageHazards)
 {
     FrameGraphData data;
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::TRANSFER_SRC)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::TRANSFER_SRC, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
     FrameGraphBuffer output;
     output.size      = 64;
     output.transient = Buffer::Descriptor{64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::INDIRECT,
                                           MemoryType::GPU_ONLY};
     data.buffers.push_back(output);
-    data.buffers.push_back(
-        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::INDIRECT | BufferUsageFlagBit::STORAGE)), 64, CopyBufferState::COMMON,
-         CopyBufferState::COMMON, true});
+    data.buffers.push_back({NextBufferHandle(), BufferUsageFlagBit::INDIRECT | BufferUsageFlagBit::STORAGE, 64, CopyBufferState::COMMON,
+                            CopyBufferState::COMMON, true});
     data.passes.push_back(BufferCopyPass{{1, 0}, {1, 1}, 0, 0, 64});
 
     ShaderReflection reflection;
@@ -984,7 +1019,7 @@ TEST(FrameGraphHardening, IndirectComputePreservesUpstreamWritesAndRejectsStorag
     reflection.resources   = {readOnly, writeOut};
 
     FrameComputePass compute;
-    compute.shader   = ShaderPtr(new AnalysisShader(reflection));
+    compute.shader   = RegisterShader(data, reflection);
     compute.dispatch = ComputeIndirectDispatch{{{1, 2}, 0, 16}};
     ComputeBindingDraft draft;
     // Same buffer serves both INDIRECT and READ_ONLY STORAGE in one pass.
@@ -1009,10 +1044,10 @@ TEST(FrameGraphHardening, IndirectComputePreservesUpstreamWritesAndRejectsStorag
     EXPECT_EQ(std::get<FrameGraphAnalysis>(directAnalyzed).livePasses, (std::vector<uint32_t>{1}));
 
     // Overlapping writable storage buffer ranges in one Compute pass must be rejected.
-    ShaderReflection hazardRefl = reflection;
+    ShaderReflection hazardRefl    = reflection;
     hazardRefl.resources[0].access = ShaderResourceAccess::READ_WRITE;
     FrameComputePass hazard;
-    hazard.shader   = ShaderPtr(new AnalysisShader(hazardRefl));
+    hazard.shader   = RegisterShader(data, std::move(hazardRefl));
     hazard.dispatch = CmdDispatch{1, 1, 1};
     ComputeBindingDraft hazardDraft;
     hazardDraft.buffers.push_back({0, 0, {{1, 1}, 0, 32}, 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE, ShaderResourceAccess::READ_WRITE,
@@ -1054,9 +1089,9 @@ TEST(FrameFormatFeatures, MixedNearestAndLinearSamplersInSameStageDoNotFalseReje
     nearestSmp.binding        = 2;
     reflection.resources      = {tex, linearSmp, nearestSmp};
 
-    Sampler::Descriptor linearDesc{};
+    BackendSamplerDesc linearDesc{};
     linearDesc.minFilter = linearDesc.magFilter = Filter::LINEAR;
-    Sampler::Descriptor nearestDesc{};
+    BackendSamplerDesc nearestDesc{};
     nearestDesc.minFilter = nearestDesc.magFilter = Filter::NEAREST;
     nearestDesc.mipmapMode                        = MipFilter::NEAREST;
 
@@ -1064,13 +1099,13 @@ TEST(FrameFormatFeatures, MixedNearestAndLinearSamplersInSameStageDoNotFalseReje
     pass.color      = {1, 0};
     pass.sideEffect = true;
     RasterDraw draw;
-    draw.shader  = ShaderPtr(new AnalysisShader(reflection));
+    draw.shader  = RegisterShader(data, reflection);
     draw.command = {3, 1, 0, 0};
     RasterBindingDraft draft;
     draft.images.push_back({0, 0, {1, 1}, {}});
-    draft.samplers.push_back({0, 1, SamplerPtr(new AnalysisSampler(linearDesc))});
-    draft.samplers.push_back({0, 2, SamplerPtr(new AnalysisSampler(nearestDesc))});
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+    draft.samplers.push_back({0, 1, RegisterSampler(data, linearDesc)});
+    draft.samplers.push_back({0, 2, RegisterSampler(data, nearestDesc)});
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, reflection, std::move(draft))));
     pass.draws.push_back(std::move(draw));
     data.passes.push_back(std::move(pass));
 
@@ -1107,7 +1142,7 @@ TEST(FrameGraphExpressiveness, MrtValidationSubresourceAliasingAndBlendStates)
     };
     mrt.sideEffect = true;
     RasterDraw draw;
-    draw.shader      = ShaderPtr(new AnalysisShader({}));
+    draw.shader      = RegisterShader(valid, ShaderReflection{});
     draw.command     = {3, 1, 0, 0};
     draw.blendStates = {BlendState{.blendEn = true}, BlendState{.blendEn = false}, BlendState{.blendEn = false, .writeMask = 0x3},
                         BlendState{.blendEn = false, .writeMask = 0x1}};
@@ -1205,12 +1240,12 @@ TEST(FrameGraphExpressiveness, ReadOnlyDepthAllowsSimultaneousSamplingAndRejects
     readPass.depth      = RasterDepthAttachment{.image = {1, 1}, .load = LoadOp::LOAD, .store = StoreOp::STORE, .readOnly = true};
     readPass.sideEffect = true;
     RasterDraw draw;
-    draw.shader  = ShaderPtr(new AnalysisShader(refl));
+    draw.shader  = RegisterShader(data, refl);
     draw.command = {3, 1, 0, 0};
     draw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS_OR_EQUAL};
     RasterBindingDraft draft;
     draft.images.push_back({0, 0, {1, 1}, {}});
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, refl, std::move(draft))));
     readPass.draws.push_back(std::move(draw));
     data.passes.push_back(readPass);
 
@@ -1287,15 +1322,15 @@ TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
     samplePass.color      = {1, 3};
     samplePass.sideEffect = true;
     RasterDraw draw;
-    draw.shader  = ShaderPtr(new AnalysisShader(refl));
+    draw.shader  = RegisterShader(data, refl);
     draw.command = {3, 1, 0, 0};
-    Sampler::Descriptor linearDesc{};
+    BackendSamplerDesc linearDesc{};
     linearDesc.minFilter = linearDesc.magFilter = Filter::LINEAR;
     RasterBindingDraft draft;
     draft.images.push_back({0, 0, {1, 1}, {}});
     draft.images.push_back({0, 1, {1, 2}, {}});
-    draft.samplers.push_back({0, 2, SamplerPtr(new AnalysisSampler(linearDesc))});
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+    draft.samplers.push_back({0, 2, RegisterSampler(data, linearDesc)});
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, refl, std::move(draft))));
     samplePass.draws.push_back(std::move(draw));
     data.passes.push_back(std::move(samplePass));
 
@@ -1310,4 +1345,79 @@ TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
     auto msaaRg32                         = data;
     msaaRg32.images[2].descriptor.samples = SampleCount::X4;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, msaaRg32))));
+}
+
+TEST(FrameGraphPushConstants, ValidatesSizeAlignmentStagesAndReflectionCoverage)
+{
+    ShaderReflection refl;
+    refl.pushConstants.push_back(PushConstantRange{ShaderStageFlagBit::VS | ShaderStageFlagBit::FS, 0, 64});
+
+    auto makeRasterGraph = [&](FramePushConstants pc) {
+        FrameGraphData data;
+        data.images.push_back(ColorTarget());
+        FrameRasterPass pass;
+        pass.color      = {1, 0};
+        pass.sideEffect = true;
+        RasterDraw draw;
+        draw.shader        = RegisterShader(data, refl);
+        draw.command       = {3, 1, 0, 0};
+        draw.scissor       = {{0, 0}, {8, 8}};
+        draw.pushConstants = pc;
+        pass.draws.push_back(std::move(draw));
+        data.passes.push_back(std::move(pass));
+        return data;
+    };
+
+    // Valid 64-byte push constants matching VS | FS reflection.
+    FramePushConstants validPc;
+    validPc.size   = 64;
+    validPc.stages = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(validPc)))));
+
+    // Undersized payload (only 32 bytes for a 64-byte reflected range).
+    auto undersized = validPc;
+    undersized.size = 32;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(undersized)))));
+
+    // Oversized payload (> 128 bytes).
+    auto oversized = validPc;
+    oversized.size = 132;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(oversized)))));
+
+    // Unaligned payload (not a multiple of 4 bytes).
+    auto unaligned = validPc;
+    unaligned.size = 66;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(unaligned)))));
+
+    // Compute stage flag is disallowed on raster draws.
+    auto wrongStage   = validPc;
+    wrongStage.stages = ShaderStageFlagBit::CS;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, makeRasterGraph(wrongStage)))));
+
+    // Valid compute push constants.
+    ShaderReflection csRefl;
+    csRefl.threadGroupSize[0] = csRefl.threadGroupSize[1] = csRefl.threadGroupSize[2] = 1;
+    csRefl.pushConstants.push_back(PushConstantRange{ShaderStageFlagBit::CS, 0, 128});
+    FrameGraphData   csData;
+    FrameComputePass csPass;
+    csPass.shader               = RegisterShader(csData, csRefl);
+    csPass.dispatch             = CmdDispatch{1, 1, 1};
+    csPass.sideEffect           = true;
+    csPass.pushConstants.size   = 128;
+    csPass.pushConstants.stages = ShaderStageFlagBit::CS;
+    csData.passes.push_back(csPass);
+    EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, csData))));
+
+    // Providing push constants for a shader with no reflected push constants fails.
+    FrameGraphData   noPcData;
+    FrameComputePass noPcPass;
+    ShaderReflection emptyCsRefl;
+    emptyCsRefl.threadGroupSize[0] = emptyCsRefl.threadGroupSize[1] = emptyCsRefl.threadGroupSize[2] = 1;
+    noPcPass.shader                = RegisterShader(noPcData, emptyCsRefl);
+    noPcPass.dispatch             = CmdDispatch{1, 1, 1};
+    noPcPass.sideEffect           = true;
+    noPcPass.pushConstants.size   = 16;
+    noPcPass.pushConstants.stages = ShaderStageFlagBit::CS;
+    noPcData.passes.push_back(noPcPass);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, noPcData))));
 }

@@ -6,6 +6,7 @@
 #include "EnvironmentPass.h"
 #include "EnvironmentPayload.h"
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderTechnique.h>
@@ -78,12 +79,15 @@ namespace sky::weather {
 
     aurora::FrameOperationResult EnvironmentRenderFeature::Prepare(aurora::FrameFeaturePrepareContext &context)
     {
-        const auto info = context.GetRendererInfo();
-        const bool temporal =
-            std::ranges::any_of(context.GetInputs().prepared->extensions, [](const auto &payload) { return payload.conservativeRasterVisibility; });
-        const size_t required   = temporal ? shaders.size() : static_cast<size_t>(Program::REACTIVE);
+        return OnPrepare(context);
+    }
+
+    aurora::FrameOperationResult EnvironmentRenderFeature::OnPrepare(aurora::FrameFeaturePrepareContext &context)
+    {
+        const auto   info       = context.GetRendererInfo();
+        const size_t required   = shaders.size();
         const bool   sameDevice = backend == info.backend && epoch == info.deviceEpoch;
-        if (sameDevice && std::all_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return bool(shader); }))
+        if (sameDevice && std::all_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return shader.IsValid(); }))
             return aurora::FrameOperationComplete{};
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader sources are unavailable"};
@@ -91,7 +95,7 @@ namespace sky::weather {
         static_assert(entries.size() == static_cast<uint32_t>(Program::END));
         auto prepared = sameDevice ? shaders : decltype(shaders){};
         for (size_t i = 0; i < required; ++i) {
-            if (prepared[i])
+            if (prepared[i].IsValid())
                 continue;
             aurora::ShaderTechnique technique;
             technique.vertex   = {.relativePath = "weather/Environment.slang", .entry = "VSMain"};
@@ -102,7 +106,7 @@ namespace sky::weather {
             auto created = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            prepared[i] = std::get<aurora::ShaderPtr>(created);
+            prepared[i] = std::get<aurora::ShaderHandle>(created);
         }
         shaders = std::move(prepared);
         backend = info.backend;
@@ -114,14 +118,39 @@ namespace sky::weather {
                                                                  const aurora::SceneRenderStageContext &stage,
                                                                  const aurora::FrameExtensionPayload   &payload)
     {
+        const aurora::SceneStageViewContext viewStage{
+            .view             = stage.view,
+            .color            = stage.color,
+            .depth            = stage.depth,
+            .stableDepth      = stage.depth,
+            .temporalResponse = stage.temporalResponse,
+            .extent           = stage.extent,
+            .reverseDepth     = stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE,
+            .tsaaActive       = stage.temporalResponse.graph != 0u,
+            .blackboard       = stage.blackboard,
+        };
+        return OnBuildStage(aurora::RenderStage::SKY_AND_MEDIUM, context, viewStage, payload);
+    }
+
+    aurora::FrameOperationResult EnvironmentRenderFeature::OnBuildStage(aurora::RenderStage                  renderStage,
+                                                                        aurora::FrameGraphBuildContext      &context,
+                                                                        const aurora::SceneStageViewContext &stage,
+                                                                        const aurora::FrameExtensionPayload &payload)
+    {
+        if (renderStage != aurora::RenderStage::SKY_AND_MEDIUM)
+            return aurora::FrameOperationComplete{};
         auto decoded = DecodeEnvironment(payload);
         if (const auto *error = std::get_if<aurora::RendererError>(&decoded))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
         const auto target   = context.GetOutput(stage.view.view.output);
         const auto required = stage.temporalResponse.graph ? shaders.size() : static_cast<size_t>(Program::REACTIVE);
-        if (std::any_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return !shader; }) || !target || !stage.depth.graph ||
-            !stage.extent.width || !stage.extent.height)
+        if (std::any_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return !shader.IsValid(); }) || !target ||
+            !stage.depth.graph || !stage.extent.width || !stage.extent.height)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader or scene attachments are unavailable"};
+        const auto *bb             = aurora::BlackboardFromStageContext(stage);
+        const auto  mediumOpt      = bb ? bb->medium : std::optional<aurora::SceneHeightFog>{};
+        const auto  mediumLighting = bb ? bb->mediumLighting : aurora::SceneMediumLightingResources{};
+        const auto  mediumQuality  = bb ? bb->mediumQuality : aurora::SceneMediumRenderQuality{};
         const auto &wire           = std::get<EnvironmentPayload>(decoded);
         const auto &v              = wire.values;
         auto        sceneToLogical = aurora::RenderIdentityMatrix();
@@ -134,7 +163,7 @@ namespace sky::weather {
                 return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Environment requires invertible camera matrices"};
         params.depthPolicy = {stage.view.view.depthMode == aurora::RenderDepthMode::REVERSE ? 1.f : 0.f, 0, 0, 0};
         params.camera      = {camera.v[12], camera.v[13], camera.v[14], stage.view.view.projection.v[15] != 0.f ? 1.f : 0.f};
-        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, backend == aurora::API::VULKAN ? 1.f : -1.f,
+        params.display     = {1.f / stage.extent.width, 1.f / stage.extent.height, -1.f,
                               static_cast<float>(wire.skyEnabled)};
         params.horizon     = {v.sky.horizon.x, v.sky.horizon.y, v.sky.horizon.z, 0.f};
         params.zenith      = {v.sky.zenith.x, v.sky.zenith.y, v.sky.zenith.z, 0.f};
@@ -144,12 +173,12 @@ namespace sky::weather {
         params.cloudOffset = {wire.cloudOffset.x, wire.cloudOffset.y, 0.f, 0.f};
         params.horizon.w   = wire.celestial.sunRadius;
         params.zenith.w    = wire.celestial.moonRadius;
-        const auto volume  = aurora::PackSceneMedium(stage.medium ? *stage.medium : SceneMedium(wire));
+        const auto volume  = aurora::PackSceneMedium(mediumOpt ? *mediumOpt : SceneMedium(wire));
         params.medium      = volume[aurora::SCENE_MEDIUM_HEIGHT_FOG_SLOT];
         params.mediumColor = volume[aurora::SCENE_MEDIUM_FOG_COLOR_SLOT];
         std::copy(volume.begin(), volume.end(), params.volume);
         const bool  physical = v.physical.steps != 0;
-        const auto &quality  = stage.mediumQuality;
+        const auto &quality  = mediumQuality;
         if (!quality.resolutionDivisor)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Environment integration divisor must be nonzero"};
         for (const float tolerance : {quality.continuityRelativeTolerance, quality.depthRelativeTolerance, quality.opticalDepthTolerance})
@@ -207,16 +236,16 @@ namespace sky::weather {
             if (auto result = bindings.Image(shared::EnvironmentPassBindings::gSceneDepth, stage.depth);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereTransmittance, stage.mediumLighting.transmittance);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereTransmittance, mediumLighting.transmittance);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gEnvironmentCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gEnvironmentCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereMultipleScattering, stage.mediumLighting.atmosphereIncident);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereMultipleScattering, mediumLighting.atmosphereIncident);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gCloudScattering, stage.mediumLighting.cloudScattering);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gCloudScattering, mediumLighting.cloudScattering);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
             if (program == Program::RESOLVE) {
@@ -256,16 +285,16 @@ namespace sky::weather {
             if (auto result = bindings.Image(shared::EnvironmentPassBindings::gSceneDepth, stage.depth);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereTransmittance, stage.mediumLighting.transmittance);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereTransmittance, mediumLighting.transmittance);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gEnvironmentCloudOpticalDepth, stage.mediumLighting.cloudOpticalDepth);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gEnvironmentCloudOpticalDepth, mediumLighting.cloudOpticalDepth);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereMultipleScattering, stage.mediumLighting.atmosphereIncident);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gAtmosphereMultipleScattering, mediumLighting.atmosphereIncident);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
-            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gCloudScattering, stage.mediumLighting.cloudScattering);
+            if (auto result = bindings.Image(shared::EnvironmentPassBindings::gCloudScattering, mediumLighting.cloudScattering);
                 std::holds_alternative<aurora::FrameError>(result))
                 return result;
             const aurora::PassResourceBindings *groups[] = {&bindings};
@@ -286,6 +315,11 @@ namespace sky::weather {
         if (stage.temporalResponse.graph)
             return render(Program::REACTIVE, Composite::TRANSMITTANCE, stage.temporalResponse, stage.extent, "weather.tsaa.reactive", true);
         return aurora::FrameOperationComplete{};
+    }
+
+    void EnvironmentRenderFeature::OnDeviceReset()
+    {
+        OnRetired();
     }
 
     void EnvironmentRenderFeature::OnRetired()

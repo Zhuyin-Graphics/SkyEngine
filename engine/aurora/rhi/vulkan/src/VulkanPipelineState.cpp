@@ -7,6 +7,7 @@
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanShader.h>
+#include "rdg/VulkanDescriptorHeapLayout.h"
 #include <core/logger/Logger.h>
 
 namespace sky::aurora {
@@ -64,7 +65,7 @@ namespace sky::aurora {
         return &device;
     }
 
-    bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead)
+    bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead, bool useDescriptorHeap)
     {
         if (!device.IsDynamicRenderingEnabled()) {
             LOG_E(TAG, "graphics pipelines without a render pass require dynamic rendering");
@@ -105,15 +106,15 @@ namespace sky::aurora {
         (void)localRead;
 #endif
 
-        return BuildPipeline(desc, &renderingInfo, nullptr);
+        return BuildPipeline(desc, &renderingInfo, nullptr, useDescriptorHeap);
     }
 
-    bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const SubpassInfo &subpassInfo)
+    bool VulkanGraphicsPipeline::Init(const Descriptor &desc, const SubpassInfo &subpassInfo, bool useDescriptorHeap)
     {
-        return BuildPipeline(desc, nullptr, &subpassInfo);
+        return BuildPipeline(desc, nullptr, &subpassInfo, useDescriptorHeap);
     }
 
-    bool VulkanGraphicsPipeline::BuildPipeline(const Descriptor &desc, const void *pNext, const SubpassInfo *subpassInfo)
+    bool VulkanGraphicsPipeline::BuildPipeline(const Descriptor &desc, const void *pNext, const SubpassInfo *subpassInfo, bool useDescriptorHeap)
     {
         if (desc.state == nullptr) {
             LOG_E(TAG, "graphics pipeline descriptor missing state");
@@ -132,10 +133,31 @@ namespace sky::aurora {
             return false;
         }
 
-        layoutHandle = vkShader->GetPipelineLayout();
-        if (layoutHandle == VK_NULL_HANDLE) {
-            LOG_E(TAG, "graphics pipeline missing layout (shader has none)");
-            return false;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        const bool                                      enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
+        VulkanShaderHeapMappingPlan                     heapMappingPlan;
+        VkShaderDescriptorSetAndBindingMappingInfoEXT   heapMappingInfo{VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
+        VkPipelineCreateFlags2CreateInfo                heapFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+        if (enableDescriptorHeap) {
+            std::string mappingError;
+            if (!BuildVulkanDescriptorHeapMappingPlan(vkShader->GetBindingPlan(), device.GetDescriptorHeapMetrics(), heapMappingPlan, mappingError)) {
+                LOG_E(TAG, "graphics pipeline descriptor heap mapping failed: %s", mappingError.c_str());
+                return false;
+            }
+            heapMappingInfo.mappingCount = static_cast<uint32_t>(heapMappingPlan.vkMappings.size());
+            heapMappingInfo.pMappings    = heapMappingPlan.vkMappings.empty() ? nullptr : heapMappingPlan.vkMappings.data();
+            heapFlags2.flags             = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+            layoutHandle                 = VK_NULL_HANDLE;
+        } else
+#else
+        (void)useDescriptorHeap;
+#endif
+        {
+            layoutHandle = vkShader->GetPipelineLayout();
+            if (layoutHandle == VK_NULL_HANDLE) {
+                LOG_E(TAG, "graphics pipeline missing layout (shader has none)");
+                return false;
+            }
         }
 
         // ---- specialization constants (weak variants) ----
@@ -148,6 +170,11 @@ namespace sky::aurora {
         const auto                                  *vs = vkShader->GetVertexFunction();
         if (vs != nullptr) {
             VkPipelineShaderStageCreateInfo stageCI = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+            if (enableDescriptorHeap && heapMappingInfo.mappingCount > 0u) {
+                stageCI.pNext = &heapMappingInfo;
+            }
+#endif
             stageCI.stage                           = FromShaderStage(vs->GetStage());
             stageCI.module                          = vs->GetNativeHandle();
             stageCI.pName                           = vs->GetNativeEntry().c_str();
@@ -157,6 +184,11 @@ namespace sky::aurora {
         const auto *fs = vkShader->GetFragmentFunction();
         if (fs != nullptr) {
             VkPipelineShaderStageCreateInfo stageCI = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+            if (enableDescriptorHeap && heapMappingInfo.mappingCount > 0u) {
+                stageCI.pNext = &heapMappingInfo;
+            }
+#endif
             stageCI.stage                           = FromShaderStage(fs->GetStage());
             stageCI.module                          = fs->GetNativeHandle();
             stageCI.pName                           = fs->GetNativeEntry().c_str();
@@ -293,6 +325,12 @@ namespace sky::aurora {
             ci.renderPass = VK_NULL_HANDLE;
             ci.pNext      = pNext;
         }
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        if (enableDescriptorHeap) {
+            heapFlags2.pNext = ci.pNext;
+            ci.pNext         = &heapFlags2;
+        }
+#endif
 
         const VkResult result = device.GetDeviceFn().vkCreateGraphicsPipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
         createResult          = result;
@@ -322,7 +360,7 @@ namespace sky::aurora {
         return &device;
     }
 
-    bool VulkanComputePipeline::Init(const Descriptor &desc)
+    bool VulkanComputePipeline::Init(const Descriptor &desc, bool useDescriptorHeap)
     {
         if (!desc.cs || desc.cs->GetDevice() != &device) {
             LOG_E(TAG, "compute pipeline shader belongs to a different device or is missing");
@@ -334,16 +372,47 @@ namespace sky::aurora {
             return false;
         }
 
-        layoutHandle = vkShader->GetPipelineLayout();
-        if (layoutHandle == VK_NULL_HANDLE) {
-            LOG_E(TAG, "compute pipeline missing layout");
-            return false;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        const bool                                    enableDescriptorHeap = useDescriptorHeap && device.IsDescriptorHeapEnabled();
+        VulkanShaderHeapMappingPlan                   heapMappingPlan;
+        VkShaderDescriptorSetAndBindingMappingInfoEXT heapMappingInfo{VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
+        VkPipelineCreateFlags2CreateInfo              heapFlags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+        if (enableDescriptorHeap) {
+            std::string mappingError;
+            if (!BuildVulkanDescriptorHeapMappingPlan(vkShader->GetBindingPlan(), device.GetDescriptorHeapMetrics(), heapMappingPlan, mappingError)) {
+                LOG_E(TAG, "compute pipeline descriptor heap mapping failed: %s", mappingError.c_str());
+                return false;
+            }
+            heapMappingInfo.mappingCount = static_cast<uint32_t>(heapMappingPlan.vkMappings.size());
+            heapMappingInfo.pMappings    = heapMappingPlan.vkMappings.empty() ? nullptr : heapMappingPlan.vkMappings.data();
+            heapFlags2.flags             = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+            layoutHandle                 = VK_NULL_HANDLE;
+        } else
+#else
+        (void)useDescriptorHeap;
+#endif
+        {
+            layoutHandle = vkShader->GetPipelineLayout();
+            if (layoutHandle == VK_NULL_HANDLE) {
+                LOG_E(TAG, "compute pipeline missing layout");
+                return false;
+            }
         }
 
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.layout                      = layoutHandle;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        if (enableDescriptorHeap) {
+            ci.pNext = &heapFlags2;
+        }
+#endif
 
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        if (enableDescriptorHeap && heapMappingInfo.mappingCount > 0u) {
+            ci.stage.pNext = &heapMappingInfo;
+        }
+#endif
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         if (desc.cs != nullptr) {
             const auto *cs = vkShader->GetComputeFunction();

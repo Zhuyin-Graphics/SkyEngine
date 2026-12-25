@@ -202,6 +202,10 @@ VSOut VSMain(VSIn input, uint instanceId : SV_InstanceID)
     float3 worldPos = float3(worldXZ.x, height, worldXZ.y);
     VSOut output;
     output.position = mul(gTerrain.viewProjection, float4(worldPos, 1.0));
+    // Clamp upstream shadow-caster depth to the cascade near plane (depth pancaking).
+    if (gTerrain.morphParams.w > 0.5) {
+        output.position.z = max(output.position.z, 0.0);
+    }
     output.worldPos = worldPos;
     output.lodInfo  = float4(float(preferredLod), valid ? 1.0 : 0.0, skirtFlag, morph);
     return output;

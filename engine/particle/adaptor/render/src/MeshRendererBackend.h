@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace sky::particle {
@@ -16,27 +17,28 @@ namespace sky::particle {
                                              const aurora::ShaderResources      &files,
                                              bool                                needReactive) override;
         aurora::FrameOperationResult EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                const aurora::SceneRenderStageContext &stage,
+                                                const aurora::SceneStageViewContext   &stage,
                                                 const aurora::FrameExtensionPayload   &payload,
                                                 const ParticleRenderDataBinding       &binding,
                                                 const ParticleDecodedRenderer         &renderer,
                                                 aurora::FrameRasterPass               &colorPass,
                                                 aurora::FrameRasterPass               &reactivePass) override;
+        void                         OnFrameCommitted(uint64_t sequence) override;
+        void                         OnFrameDiscarded(uint64_t sequence) override;
         void                         OnRetired() override;
 
     private:
         struct PrimitiveBuffer {
-            aurora::BufferPtr         buffer;
-            std::vector<Vector4>      cpuVertices;
-            uint32_t                  vertexCount   = 0u;
-            bool                      uploaded      = false;
-            uint64_t                  cachedGraphId = 0u;
-            aurora::GraphBufferHandle cachedHandle;
+            aurora::BufferHandle    buffer;
+            std::vector<Vector4>    cpuVertices;
+            uint32_t                vertexCount = 0u;
+            bool                    committed   = false;
+            std::optional<uint64_t> uploadRecordedSeq;
         };
 
-        aurora::ShaderPtr                                                                     meshShader;
-        aurora::ShaderPtr                                                                     reactiveShader;
-        aurora::SamplerPtr                                                                    meshSampler;
+        aurora::ShaderHandle                                                                  meshShader;
+        aurora::ShaderHandle                                                                  reactiveShader;
+        aurora::SamplerHandle                                                                 meshSampler;
         std::array<PrimitiveBuffer, static_cast<size_t>(ParticleMeshPrimitive::END)>          primitives;
         aurora::API                                                                           shaderBackend = aurora::API::DEFAULT;
         uint64_t                                                                              shaderEpoch   = 0u;

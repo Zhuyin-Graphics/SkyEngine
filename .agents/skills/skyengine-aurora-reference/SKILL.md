@@ -15,14 +15,15 @@ Aurora 属于 foundation，接口与实现均位于 `engine/aurora`。命名空�
 
 | 目录 | 主要 Target | 职责 |
 |---|---|---|
-| `rhi/interface` | `Aurora.RHI.Interface`, `Aurora.RHI.Data.Static`, `Aurora.RHI.Static` | RHI 接口、FrameGraph 声明/冻结/分析 IR（`FrozenFrameGraph` / `DeviceFrameContext` / `DirectFrameContext`） |
+| `rhi/interface` | `Aurora.RHI.Interface`, `Aurora.RHI.Data.Static`, `Aurora.RHI.Static` | RHI 接口、后端执行边界与 FrameGraph 声明/冻结/分析 IR（`FrozenFrameGraph` / `IRenderBackend` / `BackendFrameSlot` / `DirectFrameContext`） |
 | `rhi/{vulkan,dx12,metal,common}` | `Aurora.Vulkan`, `Aurora.DX12`, `Aurora.Metal` | 原生资源、后端 frame compiler/encoder 与共享提交生命周期 |
 | `core/include/aurora/renderer` | `Aurora.Renderer.Interface` | Renderer 公共协议（仅接口 target） |
-| `core/src/renderer` | `Aurora.Core.Static`, `Aurora.ResourceData.Static` | prepare、frame、resource catalog/uploader、FrameComposer 与 graph 实现 |
+| `core/src/renderer` | `Aurora.Core.Static`, `Aurora.ResourceData.Static` | prepare、`FrameOrchestrator`、`RendererHost`、`RenderResourceManager`/`RenderResourceHost`/`UnifiedGeometryPool`、`FrameComposer` 与 graph 实现 |
+| `world_bridge` | `Aurora.WorldBridge.Interface` | 零 Framework 的场景扩展与灯光输入契约头（`ISceneRenderExtensionSource` / `ISceneLightInputProvider` / `SceneRenderExtensionSourceRegistry`） |
 | `core/include/aurora/shader` | `Aurora.Core.Static` | 无 Slang 依赖的声明、technique、uniform、source inventory、resolver 与双轨缓存（`ShaderLocalCache` / `ShaderCacheService`） |
 | `shader` | `Aurora.ShaderCompiler.Static`, `Aurora.ShaderCompiler`, `ShaderCookTool`, `ShaderHeaderTool` | Slang 编译输出 SPIR-V / DXIL / MSL 及离线 shader 工具 |
-| `pipeline` | `Aurora.Pipeline.Static` | `SceneRenderFeature`、`TextureToScreenFeature`、CSM/Clustered 光照、GPU-driven 剔除/Hi-Z、Decal/GTAO/SSR、Bloom/GI/TSAA/Highlight 及具体 Pass 共享声明头 |
-| `adaptor` | `Aurora.Assets.Static`, `Aurora.Adaptor.Static` | 渲染资产编解码/反射、Framework/World 组件对接、`RendererHost` 与场景桥接（单向依赖 Pipeline） |
+| `pipeline` | `Aurora.Pipeline.Static` | `SceneRenderPipeline`/`SceneRenderFeature`、`TextureToScreenFeature`、CSM/Clustered 光照、GPU-driven 剔除/Hi-Z、Decal/GTAO/SSR、Bloom/GI/TSAA/Highlight 及具体 Pass 共享声明头 |
+| `adaptor` | `Aurora.Assets.Static`, `Aurora.Adaptor.Static` | 渲染资产编解码/反射、Framework/World 组件对接、`RenderHostDriver`、`AssetResourceFeeder` 与 `RenderSceneBridge`（单向依赖 Pipeline） |
 | `runtime` | `Aurora.Metadata`, `Aurora.Render` | 唯一持久 metadata owner 与运行期渲染模块入口 |
 | `cook` | `AuroraCook.Static`, `AuroraProcedural.Static`, `Aurora.Cook` | 离线网格/材质/纹理烘焙与程序化几何生成 |
 | `editor` & `editor/mcp` | `Aurora.Render.Editor`, `Aurora.Editor.Mcp.Static` | 编辑器渲染预览/材质编辑视图与 Aurora 场景/程序化模型 MCP 提供方 |
@@ -33,15 +34,15 @@ Core 不依赖 Pipeline、Framework 或 shader compiler。Shader compiler 依赖
 
 ## 生产渲染路径
 
-宿主通过 `RendererHost` 驱动唯一 Renderer producer。World/资产对接产生 owned `FramePacket`；CPU prepare
+宿主通过核心层 `RendererHost`（`aurora/renderer/RendererHost.h`）驱动唯一 Renderer producer，adaptor 层由 `RenderHostDriver` / `AssetResourceFeeder` / `RenderSceneBridge` 负责 World/资产对接并产生 owned `FramePacket`；CPU prepare
 冻结场景/视图数据，coordinator 解析精确资源版本并用 `FrameComposer` 组合已注册 `IFrameGraphFeature` 的 FrameGraph。
-后端编译、录制、提交与完成退休沿既有 `DeviceFrameContext` / `FrameScheduler` 协议进行。
+后端编译、录制、提交与完成退休沿 `IRenderBackend`（`BackendFrameSlot`）与 `FrameOrchestrator` 协议进行。
 `RegisterScenePass` 显式注册场景 feature；没有注册时不存在隐式 scene raster fallback。
 
 Scene 的 technique 由 queue Tag 匹配；无匹配省略 draw，重复/歧义显式失败。材质定义各 stage 的
 source/entry 与生成 schema 的 canonical Key/Value；aliases 仅作旧数据迁移输入；Material 拥有 set 2，Feature 的 Batch 输入属于 set 3。
 FullScreen/Compute 直接使用 technique，可省略 Batch；活跃反射输入缺失仍必须报错。
-`PreparedRaster` 处理几何、资源版本和 owned 数据，不决定通用材质布局。共享 Pass 声明头（`engine/aurora/pipeline/shaders/*.h`）由 C++ 直接包含，并导出持久化 `.slangh` 供 Slang 使用。
+`FrameComposer` 与 `FrameGraphServices`（`ResolveMeshDraw` / `ResolveMaterialBinding`）处理几何、资源版本和 owned 数据，不决定通用材质布局。共享 Pass 声明头（`engine/aurora/pipeline/shaders/*.h`）由 C++ 直接包含，并导出持久化 `.slangh` 供 Slang 使用。
 
 ## 共享声明和资源绑定
 

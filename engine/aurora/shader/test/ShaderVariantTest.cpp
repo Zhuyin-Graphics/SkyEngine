@@ -5,7 +5,6 @@
 #include <aurora/rhi/Shader.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderVariant.h>
-#include <aurora/shader/gen/ShaderVariantGen.h>
 #include <core/platform/Platform.h>
 
 #include <gtest/gtest.h>
@@ -52,58 +51,6 @@ TEST(ShaderVariantTest, ContentHashDiffersByValue)
     b.entries.push_back({Name("A"), 2});
 
     EXPECT_NE(a.ContentHash(), b.ContentHash());
-}
-
-TEST(ShaderVariantTest, KeySetGet)
-{
-    auto schema = MakeSchema();
-
-    ShaderVariantKey key;
-    key.Set(schema, Name("HAS_SKIN"), 1);
-    key.Set(schema, Name("NUM_LIGHTS"), 5);
-
-    EXPECT_EQ(key.Get(schema, Name("HAS_SKIN")), 1u);
-    EXPECT_EQ(key.Get(schema, Name("NUM_LIGHTS")), 5u);
-    EXPECT_EQ(key.Get(schema, Name("HAS_VERTEX_COLOR")), 0u);
-}
-
-TEST(ShaderVariantTest, KeyOrCombine)
-{
-    auto schema = MakeSchema();
-
-    ShaderVariantKey a;
-    a.Set(schema, Name("HAS_SKIN"), 1);
-    ShaderVariantKey b;
-    b.Set(schema, Name("HAS_EMISSIVE"), 1);
-
-    a |= b;
-    EXPECT_EQ(a.Get(schema, Name("HAS_SKIN")), 1u);
-    EXPECT_EQ(a.Get(schema, Name("HAS_EMISSIVE")), 1u);
-}
-
-TEST(ShaderVariantTest, PipelineBit)
-{
-    ShaderVariantKey key;
-    key.SetPipelineBit(0, true);
-    key.SetPipelineBit(1, false);
-
-    EXPECT_EQ(key.GetPipelineBit(0), 1u);
-    EXPECT_EQ(key.GetPipelineBit(1), 0u);
-}
-
-TEST(ShaderVariantTest, KeyShiftLeft)
-{
-    ShaderVariantSchema s;
-    s.sources.push_back({Name("batch"), 0, 1});
-    s.entries.push_back({Name("HAS_EMISSIVE"), Name("batch"), 0, 1, 0});
-    s.totalBits = 1;
-
-    ShaderVariantKey key;
-    ASSERT_TRUE(key.Set(s, Name("HAS_EMISSIVE"), 1));
-    key <<= 16;                          // shift to bit 16
-
-    EXPECT_EQ(key.GetPipelineBit(16), 1u);
-    EXPECT_EQ(key.GetPipelineBit(0), 0u);
 }
 
 TEST(ShaderVariantTest, SchemaOverlapRejected)
@@ -298,90 +245,6 @@ TEST(ShaderVariantTest, BuildSpecialization)
     EXPECT_EQ(spec.entries[0].value, 8u);
 }
 
-TEST(ShaderVariantTest, ParseVariantBlock)
-{
-    const char *source = R"(
-[shader("fragment")]
-float4 mainFS() : SV_Target { return 1.0; }
-
-// ===== @variant =====
-// @source vertex
-//   HAS_SKIN         : bool = 0
-//   HAS_VERTEX_COLOR : bool = 0
-// @source batch
-//   HAS_EMISSIVE     : bool = 0
-//   NUM_LIGHTS       : uint32(4) = 4
-// ===================
-)";
-
-    ShaderVariantSchema schema;
-    uint16_t            reservedBits = 0;
-    std::string         error;
-    ASSERT_TRUE(ShaderVariantGen::Parse(source, schema, reservedBits, error)) << error;
-
-    EXPECT_EQ(reservedBits, 0u); // per-shader file: no @reserved
-
-    ASSERT_EQ(schema.sources.size(), 2u);
-    EXPECT_EQ(schema.sources[0].name, Name("vertex"));
-    EXPECT_EQ(schema.sources[0].bitOffset, 0u); // relative offsets
-    EXPECT_EQ(schema.sources[0].bitWidth, 2u);
-    EXPECT_EQ(schema.sources[1].name, Name("batch"));
-    EXPECT_EQ(schema.sources[1].bitOffset, 2u);
-    EXPECT_EQ(schema.sources[1].bitWidth, 5u);
-
-    ASSERT_EQ(schema.entries.size(), 4u);
-    EXPECT_EQ(schema.entries[3].key, Name("NUM_LIGHTS"));
-    EXPECT_EQ(schema.entries[3].bitWidth, 4u);
-    EXPECT_EQ(schema.entries[3].defaultValue, 4u);
-    EXPECT_EQ(schema.totalBits, 7u);
-}
-
-TEST(ShaderVariantTest, ParseReservedDirective)
-{
-    const char *source = R"(
-// ===== @variant =====
-// @reserved 16
-// @source pipeline
-//   SHADOWS : bool = 0
-//   IBL     : bool = 0
-// ===================
-)";
-
-    ShaderVariantSchema schema;
-    uint16_t            reservedBits = 0;
-    std::string         error;
-    ASSERT_TRUE(ShaderVariantGen::Parse(source, schema, reservedBits, error)) << error;
-
-    EXPECT_EQ(reservedBits, 16u);
-    EXPECT_EQ(schema.totalBits, 2u); // two bool keys
-    ASSERT_EQ(schema.entries.size(), 2u);
-    EXPECT_EQ(schema.entries[0].key, Name("SHADOWS"));
-    EXPECT_EQ(schema.entries[1].key, Name("IBL"));
-}
-
-TEST(ShaderVariantTest, GenerateVariantHeader)
-{
-    const char *source = R"(
-// ===== @variant =====
-// @source batch
-//   HAS_EMISSIVE : bool = 0
-//   NUM_LIGHTS   : uint32(4) = 4
-// ===================
-)";
-
-    ShaderVariantSchema schema;
-    uint16_t            reservedBits = 0;
-    std::string         error;
-    ASSERT_TRUE(ShaderVariantGen::Parse(source, schema, reservedBits, error)) << error;
-
-    std::string header;
-    ASSERT_TRUE(ShaderVariantGen::GenerateHeader("MyScene", schema, header));
-
-    EXPECT_NE(header.find("GetMySceneVariantSchema()"), std::string::npos);
-    EXPECT_NE(header.find("Name(\"HAS_EMISSIVE\")"), std::string::npos);
-    EXPECT_NE(header.find("Name(\"NUM_LIGHTS\")"), std::string::npos);
-}
-
 TEST(ShaderVariantTest, VariantToString)
 {
     ShaderVariant variant;
@@ -389,19 +252,6 @@ TEST(ShaderVariantTest, VariantToString)
     variant.entries.push_back({Name("B"), 2});
 
     EXPECT_EQ(variant.ToString(), "A=1, B=2");
-}
-
-TEST(ShaderVariantTest, KeyToString)
-{
-    auto             schema = MakeSchema();
-    ShaderVariantKey key;
-    key.Set(schema, Name("HAS_SKIN"), 1);
-    key.Set(schema, Name("NUM_LIGHTS"), 5);
-
-    const std::string s = key.ToString(schema);
-    EXPECT_NE(s.find("HAS_SKIN=1"), std::string::npos);
-    EXPECT_NE(s.find("NUM_LIGHTS=5"), std::string::npos);
-    EXPECT_NE(s.find("HAS_VERTEX_COLOR=0"), std::string::npos);
 }
 
 TEST(ShaderVariantTest, VertexSemanticMask)
@@ -434,44 +284,6 @@ TEST(ShaderVariantTest, BuildVertexVariant)
     EXPECT_EQ(variant.entries[0].value, 1u);
     EXPECT_EQ(variant.entries[1].key, Name("HAS_SKIN"));
     EXPECT_EQ(variant.entries[1].value, 0u);
-}
-
-TEST(ShaderVariantTest, VertexSemanticsInKey)
-{
-    VertexSemanticMask mask;
-    mask.Set(VertexSemantic::COLOR, true);
-    mask.Set(VertexSemantic::UV1, true);
-
-    ShaderVariantKey key;
-    key.SetVertexSemantics(16, mask); // vertex region at offset 16
-
-    const VertexSemanticMask read = key.GetVertexSemantics(16);
-    EXPECT_TRUE(read.Test(VertexSemantic::COLOR));
-    EXPECT_TRUE(read.Test(VertexSemantic::UV1));
-    EXPECT_FALSE(read.Test(VertexSemantic::NORMAL));
-}
-
-TEST(ShaderVariantTest, ParseVertexBlock)
-{
-    const char *source = R"(
-// ===== @vertex =====
-//   HAS_VERTEX_COLOR : COLOR
-//   HAS_SKIN         : JOINTS WEIGHTS
-// ===================
-)";
-
-    std::vector<VertexVariantDef> defs;
-    std::string                   error;
-    ASSERT_TRUE(ShaderVariantGen::ParseVertex(source, defs, error)) << error;
-
-    ASSERT_EQ(defs.size(), 2u);
-    EXPECT_EQ(defs[0].name, Name("HAS_VERTEX_COLOR"));
-    ASSERT_EQ(defs[0].semantics.size(), 1u);
-    EXPECT_EQ(defs[0].semantics[0], VertexSemantic::COLOR);
-    EXPECT_EQ(defs[1].name, Name("HAS_SKIN"));
-    ASSERT_EQ(defs[1].semantics.size(), 2u);
-    EXPECT_EQ(defs[1].semantics[0], VertexSemantic::JOINTS);
-    EXPECT_EQ(defs[1].semantics[1], VertexSemantic::WEIGHTS);
 }
 
 TEST(ShaderVariantTest, TargetMappingsComeFromSourceDeclarations)

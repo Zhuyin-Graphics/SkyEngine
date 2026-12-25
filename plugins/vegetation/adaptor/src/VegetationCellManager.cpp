@@ -141,6 +141,63 @@ namespace sky::vegetation {
         }
     }
 
+    void VegetationCellManager::GatherShadowCandidates(const Vector3                      &cameraPos,
+                                                       const VegetationRenderConfig       &config,
+                                                       std::vector<GpuVegetationInstance> &out) const
+    {
+        out.clear();
+        if (cells.empty()) {
+            return;
+        }
+        const float nearDist  = std::max(config.nearTierDistance, 1.f);
+        const float farDist   = std::max(config.farTierDistance, nearDist + 1.f);
+        const float maxDist   = std::max(config.maxDrawDistance, farDist + 1.f);
+        const float fadeW     = std::max(config.fadeWidth, 1.f);
+        const float nearEnd   = nearDist + fadeW;
+        const float nearEndSq = nearEnd * nearEnd;
+        const float maxH      = std::max(config.maxVegetationHeight, 0.5f);
+        const float padXZ     = std::max(1.5f, maxH * 0.5f);
+
+        for (const auto &[key, cell] : cells) {
+            if (cell.instances.empty()) {
+                continue;
+            }
+            const Vector3 bMin(cell.bounds.min.x - padXZ, cell.bounds.min.y - 0.5f, cell.bounds.min.z - padXZ);
+            const Vector3 bMax(cell.bounds.max.x + padXZ, cell.bounds.max.y + maxH, cell.bounds.max.z + padXZ);
+            const float   cx = std::clamp(cameraPos.x, bMin.x, bMax.x);
+            const float   cy = std::clamp(cameraPos.y, bMin.y, bMax.y);
+            const float   cz = std::clamp(cameraPos.z, bMin.z, bMax.z);
+            const float   dx = cameraPos.x - cx;
+            const float   dy = cameraPos.y - cy;
+            const float   dz = cameraPos.z - cz;
+            if (dx * dx + dy * dy + dz * dz >= nearEndSq) {
+                continue;
+            }
+            for (const auto &inst : cell.instances) {
+                const float ix    = inst.inst0.x - cameraPos.x;
+                const float iy    = inst.inst0.y - cameraPos.y;
+                const float iz    = inst.inst0.z - cameraPos.z;
+                const float dist2 = ix * ix + iy * iy + iz * iz;
+                if (dist2 >= nearEndSq) {
+                    continue;
+                }
+                const float dist   = std::sqrt(dist2);
+                const float hash01 = std::clamp(inst.inst1.w, 0.f, 1.f);
+                const float distT  = std::clamp((dist - nearDist) / std::max(maxDist - nearDist, 1.f), 0.f, 1.f);
+                const float keepP  = std::clamp(inst.inst1.z, 0.f, 1.f) * (1.f - 0.75f * distT);
+                if (hash01 > keepP) {
+                    continue;
+                }
+                const float nearFade = 1.f - SmoothStep(nearDist, nearEnd, dist);
+                if (nearFade > 0.02f) {
+                    GpuVegetationInstance vis = inst;
+                    vis.inst1.z               = nearFade;
+                    out.push_back(vis);
+                }
+            }
+        }
+    }
+
     void VegetationCellManager::CullInstancesCpu(const std::vector<GpuVegetationInstance> &candidates,
                                                  const VegetationFrustumPlanes            &frustum,
                                                  const Vector3                            &cameraPos,

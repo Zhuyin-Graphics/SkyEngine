@@ -1,13 +1,14 @@
 //
-// GlobalVariantLayout tests: data-driven pipeline variant layout load + validate.
+// GlobalVariantLayout tests: data-driven JSON pipeline variant layout load + validate.
 //
 
-#include <aurora/pipeline/GlobalVariantLayout.h>
-#include <aurora/pipeline/ShaderVariantAssembler.h>
 #include <aurora/rhi/Device.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderCompanion.h>
 #include <aurora/shader/ShaderFileSystem.h>
+#include <aurora/shader/ShaderVariantAssembler.h>
+
 #include <filesystem>
 
 #include <gtest/gtest.h>
@@ -17,20 +18,19 @@ using namespace sky::aurora;
 
 namespace {
 
-    const char *kPipelineVariantSource = R"(
-// ===== @variant =====
-// @reserved 16
-// @source pipeline
-//   SHADOWS : bool = 0
-//   IBL     : bool = 0
-// ===================
-)";
+    const char *kPipelineVariantSource = R"({
+        "reservedBits": 16,
+        "variants": [
+            { "key": "SHADOWS", "type": "bool", "default": false },
+            { "key": "IBL",     "type": "bool", "default": false }
+        ]
+    })";
 
     bool LoadLayout(const char *source, GlobalVariantLayout &layout, std::string &error)
     {
         ShaderFileSystem fs;
-        fs.AddVirtualFile("pipeline_variants.slang", source);
-        return layout.Load(fs, "pipeline_variants.slang", &error);
+        fs.AddVirtualFile("pipeline_variants.json", source);
+        return layout.Load(fs, "pipeline_variants.json", &error);
     }
 
 } // namespace
@@ -38,18 +38,16 @@ namespace {
 TEST(GlobalVariantLayoutTest, LoadAndValidate)
 {
     GlobalVariantLayout layout;
-    std::string error;
+    std::string         error;
     ASSERT_TRUE(LoadLayout(kPipelineVariantSource, layout, error)) << error;
 
     EXPECT_EQ(layout.reservedBits, 16u);
     EXPECT_EQ(layout.schema.totalBits, 2u);
     ASSERT_NE(layout.Find(Name("SHADOWS")), nullptr);
     ASSERT_NE(layout.Find(Name("IBL")), nullptr);
-
-    ShaderVariantKey key;
-    key.Set(layout.schema, Name("SHADOWS"), 1);
-    EXPECT_NE(layout.ToString(key).find("SHADOWS=1"), std::string::npos);
-    EXPECT_NE(layout.ToString(key).find("IBL=0"), std::string::npos);
+    EXPECT_EQ(layout.Find(Name("SHADOWS"))->type, ShaderVariantType::BOOL);
+    EXPECT_EQ(layout.Find(Name("IBL"))->type, ShaderVariantType::BOOL);
+    EXPECT_NE(layout.fingerprint, 0u);
 }
 
 TEST(GlobalVariantLayoutTest, PublishedSelectionRetainsAllThreeOwnersWithoutSources)
@@ -85,7 +83,7 @@ TEST(GlobalVariantLayoutTest, PublishedSelectionRetainsAllThreeOwnersWithoutSour
     ShaderCacheIndex decoded;
     ASSERT_TRUE(LoadIndex(products, ShaderTargetDirName(0), decoded));
     const auto         local = SelectVariantDomain(decoded.paths.front().second.schema, false);
-    ShaderVariant      pipeline{{{Name("SHADOWS"), 1}}};
+    ShaderVariant      pipeline{{{Name("SHADOWS"), 1, ShaderVariantType::BOOL}}};
     ShaderVariant      material{{{Name("TEXTURED"), 1}}};
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::COLOR);
@@ -100,62 +98,55 @@ TEST(GlobalVariantLayoutTest, PublishedSelectionRetainsAllThreeOwnersWithoutSour
     EXPECT_FALSE(BuildShaderVariant(inputs, resolved, &error));
 }
 
-TEST(GlobalVariantLayoutTest, ToStringWithPerShader)
+TEST(GlobalVariantLayoutTest, StrictJsonRejectsUnknownDuplicateAndBadTypes)
 {
     GlobalVariantLayout layout;
-    std::string error;
+    std::string         error;
     ASSERT_TRUE(LoadLayout(kPipelineVariantSource, layout, error)) << error;
+    const uint64_t savedFp = layout.fingerprint;
 
-    // per-shader schema (relative offsets)
-    ShaderVariantSchema perShader;
-    perShader.sources.push_back({Name("vertex"), 0, 1});
-    perShader.entries.push_back({Name("HAS_SKIN"), Name("vertex"), 0, 1, 0});
-    perShader.totalBits = 1;
-
-    // compose: pipeline bits [0..reservedBits) + per-shader bits [reservedBits..)
-    ShaderVariantKey key;
-    key.Set(layout.schema, Name("SHADOWS"), 1);   // pipeline bit 0
-
-    ShaderVariantKey per;
-    per.Set(perShader, Name("HAS_SKIN"), 1);       // per-shader bit 0
-    per <<= layout.reservedBits;                   // shift to bit 16
-    key |= per;
-
-    const std::string s = layout.ToString(key, perShader);
-    EXPECT_NE(s.find("SHADOWS=1"), std::string::npos);
-    EXPECT_NE(s.find("IBL=0"), std::string::npos);
-    EXPECT_NE(s.find("HAS_SKIN=1"), std::string::npos);
+    for (const char *badJson : {
+             R"({ not json })",
+             R"({"variants": []})",
+             R"({"reservedBits": 16, "extra": 1})",
+             R"({"reservedBits": 16, "reservedBits": 16})",
+             R"({"reservedBits": 16, "variants": [{"key": "A", "type": "bool", "default": 1}]})",
+             R"({"reservedBits": 16, "variants": [{"key": "A", "type": "bool", "unknown": true}]})",
+             R"({"reservedBits": 16, "variants": [{"key": "A", "type": "bool"}, {"key": "A", "type": "bool"}]})",
+             R"({"reservedBits": 16, "variants": [{"key": "A", "type": "float"}]})",
+         }) {
+        EXPECT_FALSE(LoadLayout(badJson, layout, error)) << badJson;
+        EXPECT_EQ(layout.fingerprint, savedFp);
+    }
 }
 
 TEST(GlobalVariantLayoutTest, ExceedsReservedBitsRejected)
 {
-    const char *source = R"(
-// ===== @variant =====
-// @reserved 2
-// @source pipeline
-//   SHADOWS : bool = 0
-//   IBL     : bool = 0
-//   MSAA    : bool = 0
-// ===================
-)";
+    const char *source = R"({
+        "reservedBits": 2,
+        "variants": [
+            { "key": "SHADOWS", "type": "bool", "default": false },
+            { "key": "IBL",     "type": "bool", "default": false },
+            { "key": "MSAA",    "type": "bool", "default": false }
+        ]
+    })";
 
     GlobalVariantLayout layout;
-    std::string error;
+    std::string         error;
     EXPECT_FALSE(LoadLayout(source, layout, error));
 }
 
 TEST(GlobalVariantLayoutTest, AppendTileLocalReadVariantsMatchesDeviceCapabilities)
 {
-    const char *source = R"(
-// ===== @variant =====
-// @reserved 16
-// @source pipeline
-//   SHADOWS                      : bool = 0
-//   IBL                          : bool = 0
-//   AURORA_TILE_LOCAL_READ       : bool = 0
-//   AURORA_TILE_DEPTH_LOCAL_READ : bool = 0
-// ===================
-)";
+    const char *source = R"({
+        "reservedBits": 16,
+        "variants": [
+            { "key": "SHADOWS",                      "type": "bool", "default": false },
+            { "key": "IBL",                          "type": "bool", "default": false },
+            { "key": "AURORA_TILE_LOCAL_READ",       "type": "bool", "default": false },
+            { "key": "AURORA_TILE_DEPTH_LOCAL_READ", "type": "bool", "default": false }
+        ]
+    })";
     GlobalVariantLayout layout;
     std::string         error;
     ASSERT_TRUE(LoadLayout(source, layout, error)) << error;
@@ -190,4 +181,20 @@ TEST(GlobalVariantLayoutTest, AppendTileLocalReadVariantsMatchesDeviceCapabiliti
     AppendTileLocalReadVariants(dx12Caps, layout, dxPipeline);
     EXPECT_EQ(findVal(dxPipeline, "AURORA_TILE_LOCAL_READ"), 0u);
     EXPECT_EQ(findVal(dxPipeline, "AURORA_TILE_DEPTH_LOCAL_READ"), 0u);
+}
+
+TEST(GlobalVariantLayoutTest, ReservedBudgetDoesNotDoubleCountPipelineKeys)
+{
+    const char *source = R"({
+        "reservedBits": 100,
+        "variants": [
+            { "key": "KEY_A", "type": "uint32", "width": 32, "default": 0 },
+            { "key": "KEY_B", "type": "uint32", "width": 32, "default": 0 }
+        ]
+    })";
+    GlobalVariantLayout layout;
+    std::string         error;
+    EXPECT_TRUE(LoadLayout(source, layout, error)) << error;
+    EXPECT_EQ(layout.reservedBits, 100u);
+    EXPECT_EQ(layout.schema.totalBits, 64u);
 }

@@ -198,11 +198,12 @@ INSTANTIATE_TEST_SUITE_P(Windows, RendererHostNativeTest, testing::Values(0u, 1u
 
 TEST_P(RendererHostNativeTest, B14NonemptySceneUsesHostProducerAndSurvivesShutdown)
 {
-    bool       populated = false;
-    const auto registered =
-        module.RegisterSceneSession(std::make_shared<test::LauncherSceneSession>([&](FramePacket &packet, const LauncherSceneContext &context) {
+    bool            populated = false;
+    HostResourceSet ownedResources;
+    const auto      registered =
+        module.RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>([&](FramePacket &packet, const SceneProducerContext &context) {
             if (!populated) {
-                AddHostMesh(packet, context.scene, renderer->GetInfo());
+                AddHostMesh(packet, context.scene, *renderer, ownedResources);
                 packet.commands.push_back(CreateViewport{{90, 1}, {ViewportKind::OFFSCREEN, {32, 32}}});
                 ViewDesc view;
                 view.scene  = context.scene;
@@ -212,7 +213,7 @@ TEST_P(RendererHostNativeTest, B14NonemptySceneUsesHostProducerAndSurvivesShutdo
             }
             packet.readbacks.push_back({90, 1});
         }));
-    ASSERT_TRUE(std::holds_alternative<LauncherSceneRegistration>(registered));
+    ASSERT_TRUE(std::holds_alternative<SceneProducerRegistration>(registered));
     module.Start();
     ASSERT_TRUE(Until([&] {
         for (const auto &event : events)

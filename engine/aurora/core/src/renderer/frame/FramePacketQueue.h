@@ -17,15 +17,17 @@ namespace sky::aurora {
         PacketSubmitResult           TrySubmit(std::unique_ptr<FramePacket> &packet);
         std::unique_ptr<FramePacket> TryPop();
         std::unique_ptr<FramePacket> WaitPop();
+        std::unique_ptr<FramePacket> WaitPopOrWake();
         std::unique_ptr<FramePacket> WaitPopFor(std::chrono::milliseconds);
         void                         Wake();
+        bool                         Empty() const;
         bool                         IsClosed();
         void                         Close();
 
     private:
         std::unique_ptr<FramePacket> PopLocked();
 
-        std::mutex                                mutex;
+        mutable std::mutex                        mutex;
         std::condition_variable                   available;
         std::vector<std::unique_ptr<FramePacket>> packets;
         size_t                                    head         = 0;

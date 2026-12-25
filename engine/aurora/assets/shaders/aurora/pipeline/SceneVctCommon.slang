@@ -1,4 +1,18 @@
 uint VctColumns(uint n) { return 1u << ((firstbithigh(n) + 1u) / 2u); }
+uint2 VctLevelExtent(uint n)
+{
+    uint columns = VctColumns(n);
+    return uint2(n * columns, n * ((n + columns - 1u) / columns));
+}
+uint2 VctLevelOffset(uint baseN, uint level)
+{
+    if (level == 0u) return uint2(0u, 0u);
+    uint2 baseExtent = VctLevelExtent(baseN);
+    uint x = 0u;
+    for (uint i = 1u; i < level; ++i)
+        x += VctLevelExtent(max(1u, baseN >> i)).x;
+    return uint2(x, baseExtent.y);
+}
 uint2 VctPixel(uint3 p, uint n)
 {
     uint columns = VctColumns(n);
@@ -8,28 +22,18 @@ uint3 VctCell(uint2 p, uint n)
 {
     return uint3(p % n, (p.x / n) + (p.y / n) * VctColumns(n));
 }
-float4 VctFetchPair(Texture2D<float4> image, float2 uv0, float2 uv1, float blend)
-{
-    return lerp(image.SampleLevel(gGiSampler, uv0, 0), image.SampleLevel(gGiSampler, uv1, 0), blend);
-}
 float4 VctSampleLevel(float3 uvw, uint level)
 {
-    uint n = max(1u, (uint)gSceneGi.vct.y >> level), columns = VctColumns(n);
+    uint baseN = max(1u, (uint)gSceneGi.vct.y);
+    uint n = max(1u, baseN >> level), columns = VctColumns(n);
     float3 p = clamp(uvw * n - 0.5, 0, float(n - 1));
     uint z = (uint)p.z, next = min(z + 1, n - 1);
-    float2 extent = float2(n * columns, n * ((n + columns - 1) / columns));
-    float2 uv0 = (p.xy + 0.5 + float2(z % columns, z / columns) * n) / extent;
-    float2 uv1 = (p.xy + 0.5 + float2(next % columns, next / columns) * n) / extent;
+    float2 offset = float2(VctLevelOffset(baseN, level));
+    float2 atlasExtent = max(gSceneGi.vctAtlas.xy, float2(1.0, 1.0));
+    float2 uv0 = (offset + p.xy + 0.5 + float2(z % columns, z / columns) * n) / atlasExtent;
+    float2 uv1 = (offset + p.xy + 0.5 + float2(next % columns, next / columns) * n) / atlasExtent;
     float blend = frac(p.z);
-    switch (level) {
-    case 0: return VctFetchPair(gVct0, uv0, uv1, blend);
-    case 1: return VctFetchPair(gVct1, uv0, uv1, blend);
-    case 2: return VctFetchPair(gVct2, uv0, uv1, blend);
-    case 3: return VctFetchPair(gVct3, uv0, uv1, blend);
-    case 4: return VctFetchPair(gVct4, uv0, uv1, blend);
-    case 5: return VctFetchPair(gVct5, uv0, uv1, blend);
-    default: return VctFetchPair(gVct6, uv0, uv1, blend);
-    }
+    return lerp(gGiVctVolume.SampleLevel(gGiSampler, uv0, 0), gGiVctVolume.SampleLevel(gGiSampler, uv1, 0), blend);
 }
 float3 VctCone(float3 origin, float3 direction)
 {

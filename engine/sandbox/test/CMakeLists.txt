@@ -50,12 +50,16 @@ sky_add_test(TARGET EditorRenderTest
     SOURCES
         EditorWindowEventBindingTest.cpp
         EditorPreviewSessionTest.cpp
+        EditorSceneGeometryTrackerTest.cpp
         CpuViewportPickerTest.cpp
         UiSnapshotProducerTest.cpp
+        Stage4EditorSnapshotsPreviewOverlayTest.cpp
         main.cpp
     INCS
         ${CMAKE_CURRENT_SOURCE_DIR}/../render/src
         ${CMAKE_SOURCE_DIR}/engine/aurora/core/test
+        ${CMAKE_SOURCE_DIR}/engine/aurora/rhi/test
+        ${CMAKE_SOURCE_DIR}/engine/aurora/core/src/renderer
     WORKING_DIR
         ${CMAKE_SOURCE_DIR}
     LIBS

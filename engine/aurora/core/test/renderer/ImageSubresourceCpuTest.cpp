@@ -1,5 +1,4 @@
 #include "graph/FrameGraphBuilder.h"
-#include <aurora/rdg/DeviceFrameContext.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -13,11 +12,23 @@
 using namespace sky;
 using namespace sky::aurora;
 
+namespace {
+    ImageHandle MakeTestImageHandle(uint32_t id)
+    {
+        return ImageHandle{id, 1, 1};
+    }
+
+    BufferHandle MakeTestBufferHandle(uint32_t id)
+    {
+        return BufferHandle{id, 1, 1};
+    }
+} // namespace
+
 TEST(FrameGraphImports, ImagesUseOnePhysicalIdentityAndRejectConflictingDeclarations)
 {
     FrameGraphBuilder builder;
     FrameGraphImage   image;
-    image.image             = ImagePtr(new Image());
+    image.image             = MakeTestImageHandle(1);
     image.descriptor.format = PixelFormat::RGBA8_UNORM;
     const auto imported     = builder.Import(image);
     ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(imported));
@@ -38,7 +49,7 @@ TEST(FrameGraphImports, ImagesUseOnePhysicalIdentityAndRejectConflictingDeclarat
     }
     for (uint32_t i = 1; i < MAX_GRAPH_IMAGES; ++i) {
         auto other  = image;
-        other.image = ImagePtr(new Image());
+        other.image = MakeTestImageHandle(i + 1);
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(builder.Import(other)));
     }
 #if SKY_ENABLE_RESOURCE_NAME
@@ -61,7 +72,7 @@ TEST(FrameGraphImports, PartialContentsUseCanonicalUnionAndRejectInvalidRanges)
 {
     FrameGraphBuilder builder;
     FrameGraphImage   image;
-    image.image                  = ImagePtr(new Image());
+    image.image                  = MakeTestImageHandle(1);
     image.descriptor.extent      = {16, 8, 1};
     image.descriptor.mipLevels   = 4;
     image.descriptor.arrayLayers = 3;
@@ -119,7 +130,7 @@ TEST(FrameGraphImports, ImageStateBudgetIsCheckedBeforeNativeAllocation)
     FrameGraphData data;
     for (uint32_t i = 0; i < 2; ++i) {
         FrameGraphImage image;
-        image.image                  = ImagePtr(new Image());
+        image.image                  = MakeTestImageHandle(i + 1);
         image.descriptor.format      = PixelFormat::RGBA8_UNORM;
         image.descriptor.arrayLayers = MAX_FRAME_IMAGE_SUBRESOURCES / 2 + 1;
         data.images.push_back(image);
@@ -136,12 +147,13 @@ TEST(FrameGraphImports, RectangleRangesAndImageAddressesAreBoundedBeforeNativeAl
 {
     FrameGraphData  data;
     FrameGraphImage image;
-    image.image             = ImagePtr(new Image());
+    image.image             = MakeTestImageHandle(1);
     image.descriptor.format = PixelFormat::RGBA8_UNORM;
     image.descriptor.extent = {2, MAX_FRAME_IMAGE_COPY_RANGES, 1};
     data.images.push_back(image);
     FrameGraphBuffer buffer;
-    buffer.buffer      = BufferPtr(new Buffer());
+    buffer.buffer      = MakeTestBufferHandle(1);
+    buffer.usage       = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
     buffer.size        = uint64_t(MAX_FRAME_IMAGE_COPY_RANGES) * 4;
     buffer.initialized = true;
     data.buffers.push_back(buffer);
@@ -174,7 +186,7 @@ TEST(FrameGraphImports, RectangleRangesAndImageAddressesAreBoundedBeforeNativeAl
 TEST(FrameGraphImports, RectangleImportsCompareCoverageRatherThanDeclarationShape)
 {
     FrameGraphImage image;
-    image.image                = ImagePtr(new Image());
+    image.image                = MakeTestImageHandle(1);
     image.descriptor.format    = PixelFormat::RGBA8_UNORM;
     image.descriptor.extent    = {8, 4, 1};
     image.descriptor.mipLevels = image.descriptor.arrayLayers = 2;
@@ -206,7 +218,7 @@ TEST(FrameGraphImports, RectangleImportsCompareCoverageRatherThanDeclarationShap
 TEST(FrameGraphImports, RectangleImportValidationCannotBeBypassedByFrozenDeclarations)
 {
     FrameGraphImage image;
-    image.image                = ImagePtr(new Image());
+    image.image                = MakeTestImageHandle(1);
     image.descriptor.format    = PixelFormat::RGBA8_UNORM;
     image.descriptor.extent    = {8, 4, 1};
     image.descriptor.mipLevels = image.descriptor.arrayLayers = 2;
@@ -250,14 +262,14 @@ TEST(FrameGraphImports, RectangleImportValidationCannotBeBypassedByFrozenDeclara
 TEST(FrameGraphImports, InitialRectangleExpansionSharesOneGraphBudgetEvenForUnusedImages)
 {
     FrameGraphImage image;
-    image.image             = ImagePtr(new Image());
+    image.image             = MakeTestImageHandle(1);
     image.descriptor.format = PixelFormat::RGBA8_UNORM;
     image.descriptor.extent = {2, MAX_FRAME_IMAGE_INITIAL_RANGES / 2 + 1, 1};
     image.initial = image.final = ImageLayout::GENERAL;
     image.initializedRegions    = {{0, 0, {{0, 0}, {1, image.descriptor.extent.height}}}};
     FrameGraphData data;
     data.images.push_back(image);
-    image.image = ImagePtr(new Image());
+    image.image = MakeTestImageHandle(2);
     data.images.push_back(image);
     auto result = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
@@ -281,7 +293,7 @@ TEST(FrameGraphImports, InitialRectangleExpansionSharesOneGraphBudgetEvenForUnus
 TEST(FrameGraphImports, ImageBoundaryTablesCompareSemanticLayoutsAndRequireExactCoverage)
 {
     FrameGraphImage image;
-    image.image                  = ImagePtr(new Image());
+    image.image                  = MakeTestImageHandle(1);
     image.descriptor.extent      = {8, 4, 1};
     image.descriptor.mipLevels   = 3;
     image.descriptor.arrayLayers = 2;
@@ -322,7 +334,7 @@ TEST(FrameGraphImports, ImageBoundaryTablesCompareSemanticLayoutsAndRequireExact
 TEST(FrameGraphImports, MixedUndefinedLayoutsOnlyRejectContentsOnUndefinedSubresources)
 {
     FrameGraphImage image;
-    image.image                  = ImagePtr(new Image());
+    image.image                  = MakeTestImageHandle(1);
     image.descriptor.extent      = {4, 4, 1};
     image.descriptor.mipLevels   = 2;
     image.descriptor.arrayLayers = 2;
@@ -361,5 +373,32 @@ TEST(FrameGraphImports, MixedUndefinedLayoutsOnlyRejectContentsOnUndefinedSubres
     EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
     std::get<std::vector<ImageLayout>>(data.images.front().final.layouts)[3] = ImageLayout::TRANSFER_DST;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
+}
+
+TEST(FrameGraphImports, CompressedPartialImageRegionsEnforceBlockAlignment)
+{
+    FrameGraphImage image;
+    image.image                  = MakeTestImageHandle(1);
+    image.descriptor.extent      = {8, 8, 1};
+    image.descriptor.mipLevels   = 1;
+    image.descriptor.arrayLayers = 1;
+    image.descriptor.format      = PixelFormat::BC7_UNORM_BLOCK;
+    image.descriptor.usage       = ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::SAMPLED;
+    image.initial                = ImageLayout::GENERAL;
+    image.final                  = ImageLayout::GENERAL;
+    image.initializedRegions     = {{0, 0, {{0, 0}, {8, 4}}}};
+    const auto valid             = ResolveInitializedImageContents(image);
+    ASSERT_TRUE(std::holds_alternative<ResolvedImageContents>(valid));
+    ASSERT_EQ(std::get<ResolvedImageContents>(valid).ranges.size(), 1u);
+    EXPECT_EQ(std::get<ResolvedImageContents>(valid).ranges.front().begin, 0u);
+    EXPECT_EQ(std::get<ResolvedImageContents>(valid).ranges.front().end, 32u);
+
+    auto misalignedOffset                = image;
+    misalignedOffset.initializedRegions  = {{0, 0, {{2, 0}, {4, 4}}}};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(misalignedOffset)));
+
+    auto misalignedExtent                = image;
+    misalignedExtent.initializedRegions  = {{0, 0, {{0, 0}, {6, 4}}}};
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveInitializedImageContents(misalignedExtent)));
 }
 

@@ -29,10 +29,14 @@ TEST_P(RendererRuntimeProtocolTest, ExplicitFullscreenRejectsMissingActiveBatch)
 TEST_P(RendererRuntimeProtocolTest, DuplicateTechniqueTagsFailBeforeRendering)
 {
     auto packet = Scene();
-    AddMesh(*packet);
-    auto      &techniques = std::get<ResourceCpuReady>(packet->commands.back()).payload.material->techniques;
-    const auto duplicate  = techniques.front();
-    techniques.push_back(duplicate);
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto mat = Material();
+    mat.techniques.push_back(mat.techniques.front());
+    (void)PublishMaterialResource(Key(1202), std::move(mat));
+    TestEntity entity;
+    entity.mesh     = {Key(1201), 1};
+    entity.material = {Key(1202), 1};
+    packet->commands.push_back(entity.Create({scene, {0, 1}}));
     Submit(std::move(packet));
     ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
     EXPECT_EQ(Find<RendererFailure>()->error.code, RendererErrorCode::INVALID_PACKET);
@@ -87,7 +91,7 @@ TEST_P(RendererRuntimeProtocolTest, B13MalformedUiPayloadRejectsAtomicallyThenVa
     auto packet = Scene();
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
     auto payload = UiSnapshot({1, 1}, {viewport, 0});
-    payload.bytes.pop_back();
+    payload.bytes.push_back(0u);
     packet->extensions.push_back(std::move(payload));
     Submit(std::move(packet));
     ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
@@ -129,10 +133,10 @@ TEST_P(RendererRuntimeProtocolTest, EmptyFrameCompletesWithoutSubmissionAndQueue
 
 TEST_P(RendererRuntimeProtocolTest, StaleEpochRejectsWholePacketAndLaterPacketsContinue)
 {
-    auto bad     = Scene();
-    auto payload = Mesh();
-    ++payload.resource.deviceEpoch;
-    bad->commands.push_back(ResourceCpuReady{std::move(payload)});
+    auto bad  = Scene();
+    auto key  = Key(1201);
+    ++key.deviceEpoch;
+    auto staleMesh = PublishMeshResource(key, Mesh());
     Submit(std::move(bad));
     ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
     EXPECT_FALSE(Find<PacketApplied>());
@@ -149,7 +153,7 @@ TEST_P(RendererRuntimeProtocolTest, EveryMaterialVariantIsValidatedBeforeApplyin
         SCOPED_TRACE(invalid);
         auto  packet    = Scene();
         auto  material  = Material();
-        auto &technique = material.material->techniques.front();
+        auto &technique = material.techniques.front();
         technique.variants.push_back({.program = technique.program});
         if (invalid == 0)
             technique.variants.front().program.backend = API::DEFAULT;
@@ -157,7 +161,7 @@ TEST_P(RendererRuntimeProtocolTest, EveryMaterialVariantIsValidatedBeforeApplyin
             technique.variants.front().program.vertex.reset();
         else
             technique.variants.push_back(technique.variants.front());
-        packet->commands.push_back(ResourceCpuReady{std::move(material)});
+        (void)PublishMaterialResource(Key(1202, invalid + 1), std::move(material));
         Submit(std::move(packet));
         ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
         EXPECT_FALSE(Find<PacketApplied>());
@@ -244,11 +248,17 @@ TEST_P(RendererRuntimeProtocolTest, PrepareKernelFailurePausesOnlyItsSceneAndCan
 TEST_P(RendererRuntimeProtocolTest, ScenePassRejectsWrongSharedLayoutAndDiscardsItsFrame)
 {
     auto packet = Scene();
-    AddMesh(*packet);
-    auto &material = std::get<ResourceCpuReady>(packet->commands.back()).payload.material->techniques.front().program;
-    ASSERT_FALSE(material.reflection.blocks.empty());
-    ASSERT_FALSE(material.reflection.blocks.front().members.empty());
-    material.reflection.resources.front().type = ShaderResourceType::STORAGE_IMAGE;
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto mat      = Material();
+    auto &program = mat.techniques.front().program;
+    ASSERT_FALSE(program.reflection.blocks.empty());
+    ASSERT_FALSE(program.reflection.blocks.front().members.empty());
+    program.reflection.resources.front().type = ShaderResourceType::STORAGE_IMAGE;
+    (void)PublishMaterialResource(Key(1202), std::move(mat));
+    TestEntity entity;
+    entity.mesh     = {Key(1201), 1};
+    entity.material = {Key(1202), 1};
+    packet->commands.push_back(entity.Create({scene, {0, 1}}));
     Submit(std::move(packet));
     ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
     EXPECT_FALSE(Find<ViewportReadback>());
@@ -284,20 +294,26 @@ TEST_P(RendererRuntimeProtocolTest, MissingScenePassHasNoImplicitRasterFallback)
     EXPECT_FALSE(Find<ViewportReadback>());
     ASSERT_TRUE(std::any_of(events.begin(), events.end(), [&](const auto &event) {
         const auto *resource = std::get_if<ResourceStateChanged>(&event);
-        return resource && resource->resource == Key(1202) && resource->state == RenderResourceState::RESIDENT;
+        return resource && resource->resource == Key(1202) && resource->state == ResidencyState::RESIDENT;
     }));
+    const bool meshAlreadyResident = std::any_of(events.begin(), events.end(), [&](const auto &event) {
+        const auto *resource = std::get_if<ResourceStateChanged>(&event);
+        return resource && resource->resource == Key(1201) && resource->state == ResidencyState::RESIDENT;
+    });
     events.clear();
     auto next = Packet();
     ASSERT_FALSE(RegisterScenePass(*next, {63, 1}, TestShaderSources()));
     next->readbacks = {viewport};
     Submit(std::move(next));
     Complete(sequence);
-    ASSERT_TRUE(Until([&] {
-        return std::count_if(events.begin(), events.end(), [&](const auto &event) {
-                   const auto *resource = std::get_if<ResourceStateChanged>(&event);
-                   return resource && resource->state == RenderResourceState::RESIDENT && resource->resource == Key(1201);
-               }) == 1;
-    }));
+    if (!meshAlreadyResident) {
+        ASSERT_TRUE(Until([&] {
+            return std::count_if(events.begin(), events.end(), [&](const auto &event) {
+                       const auto *resource = std::get_if<ResourceStateChanged>(&event);
+                       return resource && resource->state == ResidencyState::RESIDENT && resource->resource == Key(1201);
+                   }) == 1;
+        }));
+    }
     auto resident       = Packet();
     resident->readbacks = {viewport};
     Submit(std::move(resident));

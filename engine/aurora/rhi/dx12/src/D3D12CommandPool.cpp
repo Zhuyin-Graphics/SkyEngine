@@ -9,6 +9,7 @@
 #include <D3D12Device.h>
 #include <D3D12Encoder.h>
 #include <D3D12Image.h>
+#include <algorithm>
 #include <core/logger/Logger.h>
 #include <vector>
 
@@ -132,29 +133,70 @@ namespace sky::aurora {
         barriers.reserve(info.imageBarriers.size() + info.bufferBarriers.size() + info.memoryBarriers.size());
 
         for (const auto &ib : info.imageBarriers) {
-            D3D12_RESOURCE_BARRIER b = {};
-            b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            b.Transition.pResource   = static_cast<D3D12Image *>(ib.image)->GetNativeHandle();
-            b.Transition.StateBefore = ToD3D12States(ib.srcAccess);
-            b.Transition.StateAfter  = ToD3D12States(ib.dstAccess);
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers.push_back(b);
+            if (!ib.image || ib.image->GetDevice() != &device)
+                continue;
+            const auto                 *img    = static_cast<D3D12Image *>(ib.image);
+            const D3D12_RESOURCE_STATES before = ToD3D12States(ib.srcAccess);
+            const D3D12_RESOURCE_STATES after  = ToD3D12States(ib.dstAccess);
+            if (before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                D3D12_RESOURCE_BARRIER b = {};
+                b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                b.UAV.pResource          = img->GetNativeHandle();
+                barriers.push_back(b);
+                continue;
+            }
+            if (before == after)
+                continue;
+            const auto    &desc        = img->GetDescriptor();
+            const uint32_t totalMips   = std::max(1u, desc.mipLevels);
+            const uint32_t totalLayers = std::max(1u, desc.arrayLayers);
+            const bool     fullRange =
+                (ib.subRange.levels == 0 && ib.subRange.layers == 0) ||
+                (ib.subRange.baseLevel == 0 && ib.subRange.baseLayer == 0 && ib.subRange.levels >= totalMips && ib.subRange.layers >= totalLayers);
+            if (fullRange) {
+                D3D12_RESOURCE_BARRIER b = {};
+                b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                b.Transition.pResource   = img->GetNativeHandle();
+                b.Transition.StateBefore = before;
+                b.Transition.StateAfter  = after;
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barriers.push_back(b);
+            } else {
+                const uint32_t endLayer = std::min(totalLayers, ib.subRange.baseLayer + ib.subRange.layers);
+                const uint32_t endLevel = std::min(totalMips, ib.subRange.baseLevel + ib.subRange.levels);
+                for (uint32_t layer = ib.subRange.baseLayer; layer < endLayer; ++layer) {
+                    for (uint32_t mip = ib.subRange.baseLevel; mip < endLevel; ++mip) {
+                        D3D12_RESOURCE_BARRIER b = {};
+                        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Flags                  = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                        b.Transition.pResource   = img->GetNativeHandle();
+                        b.Transition.StateBefore = before;
+                        b.Transition.StateAfter  = after;
+                        b.Transition.Subresource = mip + layer * totalMips;
+                        barriers.push_back(b);
+                    }
+                }
+            }
         }
 
         for (const auto &bb : info.bufferBarriers) {
+            if (!bb.buffer || bb.buffer->GetDevice() != &device)
+                continue;
             D3D12_RESOURCE_BARRIER      b      = {};
             const D3D12_RESOURCE_STATES before = ToD3D12States(bb.srcAccess);
             const D3D12_RESOURCE_STATES after  = ToD3D12States(bb.dstAccess);
             if (before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 b.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 b.UAV.pResource = static_cast<D3D12Buffer *>(bb.buffer)->GetNativeHandle();
-            } else {
+            } else if (before != after) {
                 b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 b.Transition.pResource   = static_cast<D3D12Buffer *>(bb.buffer)->GetNativeHandle();
                 b.Transition.StateBefore = before;
                 b.Transition.StateAfter  = after;
                 b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            } else {
+                continue;
             }
             barriers.push_back(b);
         }

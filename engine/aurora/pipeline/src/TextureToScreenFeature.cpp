@@ -2,14 +2,10 @@
 
 #include "TextureToScreenPass.h"
 #include <aurora/renderer/PassResourceBindings.h>
-#include <cstring>
+#include <cmath>
 
 namespace sky::aurora {
     namespace {
-        struct Input {
-            shared::TextureToScreenParams params;
-            uint64_t                      revision = 0;
-        };
         class TextureToScreenFeature final : public IFrameGraphFeature {
         public:
             TextureToScreenFeature(Name name, RenderTechniqueData code) : name(name), code(std::move(code))
@@ -21,39 +17,56 @@ namespace sky::aurora {
             }
             std::optional<RendererError> Validate(const FrameExtensionPayload &payload) const override
             {
-                if (payload.bytes.size() != sizeof(Input) ||
+                const auto *snap = CastExtensionSnapshot<TextureToScreenSnapshot>(payload.snapshot);
+                if (!snap || !payload.bytes.empty() ||
                     !((payload.outputs.size() == 2 && payload.resources.empty()) || (payload.outputs.size() == 1 && payload.resources.size() == 1)))
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Texture pass requires one output and one image source"};
+                for (const auto &outVp : payload.outputs) {
+                    if (!outVp.IsValid())
+                        return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Texture pass requires valid viewport ids"};
+                }
+                if (payload.outputs.size() == 2 && payload.outputs[0] == payload.outputs[1])
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Texture pass source and output viewports must differ"};
+                if (!std::isfinite(snap->tint.x) || !std::isfinite(snap->tint.y) || !std::isfinite(snap->tint.z) || !std::isfinite(snap->tint.w))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Texture pass tint must be finite"};
                 return {};
             }
             FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &payload) override
             {
                 if (const auto error = Validate(payload))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
-                Input input{};
-                std::memcpy(&input, payload.bytes.data(), sizeof(input));
-                const auto output = context.GetOutput(payload.outputs.front());
-                const auto image  = payload.resources.empty() ? context.ResolveViewOutput({payload.outputs.back(), input.revision})
-                                                              : context.ResolveImage(payload.resources.front());
+                const auto *snap   = CastExtensionSnapshot<TextureToScreenSnapshot>(payload.snapshot);
+                const auto  output = context.GetOutput(payload.outputs.front());
+                const auto  image  = payload.resources.empty() ? context.ResolveViewOutput({payload.outputs.back(), snap->revision})
+                                                               : context.ResolveImage(payload.resources.front());
                 if (!output || !image)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Texture pass input or output is unavailable"};
-                if (!shader) {
+                const uint32_t epoch = context.GetDeviceEpoch();
+                if ((epoch != 0u && cachedDeviceEpoch != 0u && epoch != cachedDeviceEpoch) ||
+                    (shader.IsValid() && epoch != 0u && shader.epoch != 0u && shader.epoch != epoch)) {
+                    shader  = {};
+                    sampler = {};
+                }
+                if (epoch != 0u) {
+                    cachedDeviceEpoch = epoch;
+                }
+                if (!shader.IsValid()) {
                     const auto created = context.CreateShader(code);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
-                    shader = std::get<ShaderPtr>(created);
+                    shader = std::get<ShaderHandle>(created);
                 }
-                if (!sampler) {
+                if (!sampler.IsValid()) {
                     Sampler::Descriptor descriptor;
                     descriptor.addressModeU = descriptor.addressModeV = descriptor.addressModeW = WrapMode::CLAMP_TO_EDGE;
                     const auto created                                                          = context.CreateSampler(descriptor);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
-                    sampler = std::get<SamplerPtr>(created);
+                    sampler = std::get<SamplerHandle>(created);
                 }
                 const auto           slot = shared::TextureToScreenPassBindings::gTextureToScreen;
                 PassResourceBindings bindings(shared::GetTextureToScreenPassReflection());
-                const auto           uniform = bindings.UniformData(slot, input.params);
+                const auto           uniform = bindings.UniformData(slot, shared::TextureToScreenParams{snap->tint});
                 if (std::holds_alternative<FrameError>(uniform))
                     return uniform;
                 const auto sampled = bindings.Image(shared::TextureToScreenPassBindings::gSourceTexture, *image);
@@ -79,25 +92,28 @@ namespace sky::aurora {
             }
             void OnRetired() override
             {
-                shader  = {};
-                sampler = {};
+                shader            = {};
+                sampler           = {};
+                cachedDeviceEpoch = 0u;
             }
 
         private:
             Name                name;
             RenderTechniqueData code;
-            ShaderPtr           shader;
-            SamplerPtr          sampler;
+            ShaderHandle        shader;
+            SamplerHandle       sampler;
+            uint32_t            cachedDeviceEpoch = 0u;
         };
 
-        FrameExtensionPayload Payload(Name feature, ViewportId output, Vector4 tint, uint64_t revision)
+        FrameExtensionPayload MakePayload(Name feature, ViewportId output, Vector4 tint, uint64_t revision)
         {
             FrameExtensionPayload payload;
             payload.feature = feature;
             payload.outputs = {output};
-            const Input input{{tint}, revision};
-            payload.bytes.resize(sizeof(input));
-            std::memcpy(payload.bytes.data(), &input, sizeof(input));
+            auto snap       = std::make_shared<TextureToScreenSnapshot>();
+            snap->tint      = tint;
+            snap->revision  = revision;
+            payload.snapshot = std::move(snap);
             return payload;
         }
     } // namespace
@@ -108,13 +124,13 @@ namespace sky::aurora {
     }
     FrameExtensionPayload TextureToScreenInput(Name feature, ViewportId output, ViewOutputRef source, Vector4 tint)
     {
-        auto payload = Payload(feature, output, tint, source.revision);
+        auto payload = MakePayload(feature, output, tint, source.revision);
         payload.outputs.push_back(source.viewport);
         return payload;
     }
     FrameExtensionPayload TextureToScreenInput(Name feature, ViewportId output, RenderResourceKey source, Vector4 tint)
     {
-        auto payload = Payload(feature, output, tint, 0);
+        auto payload = MakePayload(feature, output, tint, 0);
         payload.resources.push_back(source);
         return payload;
     }

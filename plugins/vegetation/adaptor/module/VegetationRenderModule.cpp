@@ -2,11 +2,11 @@
 // Created on 2026/12/22.
 //
 
-#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <vegetation/VegetationRenderAdaptor.h>
-#include <vegetation/adaptor/VegetationRenderFeature.h>
+#include <vegetation/adaptor/VegetationRenderSource.h>
 
 #include <memory>
 
@@ -22,13 +22,16 @@ namespace sky::vegetation {
             if (source) {
                 return false;
             }
-            auto candidate = std::make_shared<VegetationRenderSource>(
-                aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::VEGETATION, ++generation});
+            const auto featureId = aurora::RenderContributorRegistry::Get()->AcquireFeatureId("aurora.vegetation");
+            if (!featureId.IsValid()) {
+                return false;
+            }
+            auto candidate = std::make_shared<VegetationRenderSource>(featureId);
             if (!aurora::SceneRenderExtensionSourceRegistry::Get()->Register(*candidate)) {
                 return false;
             }
             source = std::move(candidate);
-            VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(source));
+            VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(source));
             return true;
         }
 
@@ -45,7 +48,6 @@ namespace sky::vegetation {
 
     private:
         std::shared_ptr<VegetationRenderSource> source;
-        uint32_t                                generation = 0u;
     };
 
 } // namespace sky::vegetation

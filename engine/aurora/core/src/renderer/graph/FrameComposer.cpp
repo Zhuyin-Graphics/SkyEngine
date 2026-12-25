@@ -3,10 +3,10 @@
 //
 
 #include "graph/FrameComposer.h"
+#include "common/SerialRetirementQueue.h"
 #include "frame/ViewportMapping.h"
+#include "resource/RenderResourceManager.h"
 #include <algorithm>
-#include <aurora/rdg/DeviceFrameContext.h>
-#include <aurora/rhi/Device.h>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -34,16 +34,21 @@ namespace sky::aurora {
                 return entry.statistics.feature == request.feature && entry.statistics.view == request.view;
             }))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate image statistics request"};
-        Buffer::Descriptor descriptor;
+        BackendBufferDesc descriptor{};
         descriptor.size   = pixels * 4;
-        descriptor.usage  = BufferUsageFlagBit::TRANSFER_DST;
-        descriptor.memory = device.GetAPI() == API::DX12 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-        BufferPtr buffer(device.CreateBuffer(descriptor));
-        if (!buffer)
-            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Image statistics readback allocation failed"};
-        const auto imported = builder.Import(buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
-        if (const auto *error = std::get_if<FrameError>(&imported))
+        descriptor.usage  = BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::TRANSFER_SRC;
+        descriptor.memory = MemoryType::GPU_ONLY;
+        auto created      = backend.CreateBuffer(descriptor);
+        if (const auto *error = std::get_if<FrameError>(&created))
             return *error;
+        const auto bufHandle = std::get<BufferHandle>(created);
+        auto       bufOwner  = MakeOwnedBufferToken(anchor, bufHandle, false);
+        const auto imported  = builder.Import(bufHandle, descriptor.size, descriptor.usage, CopyBufferState::COMMON, CopyBufferState::COPY_SOURCE, false);
+        if (const auto *error = std::get_if<FrameError>(&imported)) {
+            if (!bufOwner)
+                (void)backend.DestroyBuffer(bufHandle);
+            return *error;
+        }
         BufferImageCopyPass copy;
         copy.buffer             = std::get<GraphBufferHandle>(imported);
         copy.image              = request.image;
@@ -52,15 +57,18 @@ namespace sky::aurora {
         copy.region.imageExtent = {request.extent.width, request.extent.height, 1};
         copy.sideEffect         = true;
         const auto copied       = builder.Copy(copy);
-        if (const auto *error = std::get_if<FrameError>(&copied))
+        if (const auto *error = std::get_if<FrameError>(&copied)) {
+            if (!bufOwner)
+                (void)backend.DestroyBuffer(bufHandle);
             return *error;
+        }
         FrameImageStatistics statistics;
         statistics.feature = request.feature;
         statistics.view    = request.view;
         statistics.extent  = request.extent;
         statistics.values  = std::move(request.values);
-        imageStatistics.push_back({std::move(statistics), std::move(buffer)});
-        statisticsBytes += pixels * 4;
+        imageStatistics.push_back({std::move(statistics), bufHandle, descriptor.size, 0, std::move(bufOwner)});
+        statisticsBytes += descriptor.size;
         return FrameOperationComplete{};
     }
 
@@ -88,12 +96,19 @@ namespace sky::aurora {
             }
         }
     } // namespace
+
     std::optional<FrameError> ValidateFrameShader(const RenderTechniqueData &source)
     {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
         const bool compute = source.compute != nullptr;
-        if ((compute ? source.vertex || source.fragment : !source.vertex || !source.fragment) || !source.reflection.pushConstants.empty()) {
+        if (compute ? (source.vertex || source.fragment) : (!source.vertex || !source.fragment)) {
             return invalid("Technique requires complete graphics or compute artifacts exclusively");
+        }
+        for (const auto &range : source.reflection.pushConstants) {
+            if (!range.size || (range.offset % 4u) != 0u || (range.size % 4u) != 0u || range.offset > MAX_PUSH_CONSTANT_BYTES ||
+                range.size > MAX_PUSH_CONSTANT_BYTES - range.offset) {
+                return invalid("Technique push constant range exceeds 128 bytes or 4-byte alignment");
+            }
         }
         ShaderReflection linked;
         std::string      message;
@@ -142,41 +157,29 @@ namespace sky::aurora {
                 return invalid("Technique uniform resource requires a reflected block");
         return {};
     }
-    std::variant<FrameError, ShaderPtr> CreateFrameShader(Device &device, const RenderTechniqueData &source)
+
+    std::variant<FrameError, ShaderHandle> CreateFrameShader(IRenderBackend &backend, const RenderTechniqueData &source)
     {
         if (const auto error = ValidateFrameShader(source))
             return *error;
-        const bool compute = source.compute != nullptr;
-        if (source.backend != device.GetAPI()) {
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader artifact backend does not match the active device"};
+        if (backend.GetAPI() != API::DEFAULT && source.backend != backend.GetAPI()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader artifact backend does not match the active backend"};
         }
-        const auto function = [&](ShaderStageFlagBit stage, const ShaderStageArtifactPtr &artifact) {
-            ShaderFunction::Descriptor desc{};
-            desc.stage    = stage;
-            desc.artifact = artifact;
-            return ShaderFunctionPtr(device.CreateShaderFunction(desc));
-        };
-        const auto vs = compute ? ShaderFunctionPtr{} : function(ShaderStageFlagBit::VS, source.vertex);
-        const auto fs = compute ? ShaderFunctionPtr{} : function(ShaderStageFlagBit::FS, source.fragment);
-        const auto cs = compute ? function(ShaderStageFlagBit::CS, source.compute) : ShaderFunctionPtr{};
-        if (compute ? !cs : !vs || !fs) {
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader function creation failed"};
-        }
-        Shader::Descriptor desc{};
-        desc.vs = vs.Get();
-        desc.ps = fs.Get();
-        if (compute) {
-            desc.cs = cs.Get();
-        }
-        desc.reflection       = &source.reflection;
+        BackendShaderDesc desc{};
+        if (source.vertex)
+            desc.stages.push_back(source.vertex);
+        if (source.fragment)
+            desc.stages.push_back(source.fragment);
+        if (source.compute)
+            desc.stages.push_back(source.compute);
+        desc.reflection       = source.reflection;
         desc.bindingPolicies  = source.bindingPolicies;
         desc.parameterAliases = source.parameterAliases;
-        desc.specialization   = &source.specialization;
-        ShaderPtr shader(device.CreateShader(desc));
-        if (!shader)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader layout creation failed"};
-        return shader;
+        if (!source.specialization.entries.empty())
+            desc.specialization = source.specialization;
+        return backend.CreateShader(desc);
     }
+
     bool FrameSamplerCache::Key::operator<(const Key &other) const noexcept
     {
         return std::tie(magFilter, minFilter, mipmapMode, addressModeU, addressModeV, addressModeW, minLodBits, maxLodBits, maxAnisotropyBits,
@@ -185,31 +188,45 @@ namespace sky::aurora {
                         other.minLodBits, other.maxLodBits, other.maxAnisotropyBits, other.anisotropyEnable);
     }
 
-    std::variant<FrameError, SamplerPtr> FrameSamplerCache::Acquire(Device &device, uint64_t deviceEpoch, const Sampler::Descriptor &desc)
+    std::variant<FrameError, SamplerHandle> FrameSamplerCache::Acquire(IRenderBackend &backend, const Sampler::Descriptor &desc)
     {
-        if (owner != &device || epoch != deviceEpoch) {
-            entries.clear();
-            lru.clear();
-            owner = &device;
+        const uint32_t deviceEpoch = backend.GetDeviceEpoch();
+        if (owner != &backend || epoch != deviceEpoch) {
+            Clear();
+            owner = &backend;
             epoch = deviceEpoch;
         }
-        const auto  floatBits     = [](float v) { return std::bit_cast<uint32_t>(v == 0.f ? 0.f : v); };
+        const auto  floatBits      = [](float v) { return std::bit_cast<uint32_t>(v == 0.f ? 0.f : v); };
         const float effectiveAniso = desc.anisotropyEnable ? desc.maxAnisotropy : 0.f;
-        const bool  cacheable     = std::isfinite(desc.minLod) && std::isfinite(desc.maxLod) && std::isfinite(effectiveAniso);
-        const Key   key{desc.magFilter,       desc.minFilter,           desc.mipmapMode,           desc.addressModeU,   desc.addressModeV,
-                      desc.addressModeW,    floatBits(desc.minLod),   floatBits(desc.maxLod),    floatBits(effectiveAniso), desc.anisotropyEnable};
+        const bool  cacheable      = std::isfinite(desc.minLod) && std::isfinite(desc.maxLod) && std::isfinite(effectiveAniso);
+        const Key   key{desc.magFilter,        desc.minFilter,           desc.mipmapMode,            desc.addressModeU, desc.addressModeV,
+                        desc.addressModeW,     floatBits(desc.minLod),   floatBits(desc.maxLod),     floatBits(effectiveAniso),
+                        desc.anisotropyEnable};
         if (cacheable) {
             if (const auto found = entries.find(key); found != entries.end()) {
                 lru.splice(lru.begin(), lru, found->second);
                 return found->second->second;
             }
         }
-        SamplerPtr sampler(device.CreateSampler(desc));
-        if (!sampler)
-            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Feature sampler creation failed"};
+        BackendSamplerDesc bdesc{};
+        bdesc.magFilter        = desc.magFilter;
+        bdesc.minFilter        = desc.minFilter;
+        bdesc.mipmapMode       = desc.mipmapMode;
+        bdesc.addressModeU     = desc.addressModeU;
+        bdesc.addressModeV     = desc.addressModeV;
+        bdesc.addressModeW     = desc.addressModeW;
+        bdesc.minLod           = desc.minLod;
+        bdesc.maxLod           = desc.maxLod;
+        bdesc.maxAnisotropy    = desc.maxAnisotropy;
+        bdesc.anisotropyEnable = desc.anisotropyEnable;
+        auto created           = backend.CreateSampler(bdesc);
+        if (const auto *error = std::get_if<FrameError>(&created))
+            return *error;
+        const auto sampler = std::get<SamplerHandle>(created);
         if (cacheable) {
             constexpr size_t kMaxEntries = 1024;
             if (entries.size() >= kMaxEntries && !lru.empty()) {
+                (void)backend.DestroySampler(lru.back().second);
                 entries.erase(lru.back().first);
                 lru.pop_back();
             }
@@ -221,47 +238,141 @@ namespace sky::aurora {
 
     void FrameSamplerCache::Clear() noexcept
     {
+        if (owner != nullptr) {
+            for (const auto &entry : lru) {
+                (void)owner->DestroySampler(entry.second);
+            }
+        }
         entries.clear();
         lru.clear();
         owner = nullptr;
         epoch = 0;
     }
 
-    FrameComposer::FrameComposer(Device                 &device,
-                                 DeviceFrameContext     &context,
-                                 FrameGraphBuilder      &builder,
-                                 const FrameBuildInputs &inputs,
-                                 FrameSamplerCache      *samplers)
-        : device(device), context(context), builder(builder), inputs(inputs), externalSamplers(samplers)
+    FrameComposer::FrameComposer(IRenderBackend                        &backend,
+                                 FrameGraphBuilder                     &builder,
+                                 const FrameBuildInputs                &inputs,
+                                 FrameSamplerCache                     *samplers,
+                                 std::shared_ptr<BackendLifetimeAnchor> anchor,
+                                 RenderResourceManager                 *resourceManager,
+                                 FeatureResourceTracker                *featureResources,
+                                 SerialRetirementQueue                 *retirementQueue,
+                                 uint64_t                               retireAfterSerial,
+                                 bool                                   frameInFlight)
+        : backend(backend),
+          builder(builder),
+          inputs(inputs),
+          externalSamplers(samplers),
+          anchor(std::move(anchor)),
+          resources(resourceManager),
+          featureResources(featureResources),
+          retirementQueue(retirementQueue),
+          retireAfterSerial(retireAfterSerial),
+          frameInFlight(frameInFlight)
     {
     }
+
+    std::optional<FrameError> FrameComposer::RegisterShaderMeta(ShaderHandle handle)
+    {
+        if (!handle.IsValid())
+            return {};
+        const auto refl = backend.GetShaderReflection(handle);
+        if (!refl)
+            return {};
+        const auto res = builder.RegisterShaderMetadata(handle, refl);
+        if (const auto *err = std::get_if<FrameError>(&res))
+            return *err;
+        return {};
+    }
+
+    std::optional<FrameError> FrameComposer::RegisterSamplerMeta(SamplerHandle handle)
+    {
+        if (!handle.IsValid())
+            return {};
+        const auto desc = backend.GetSamplerDesc(handle);
+        if (!desc)
+            return {};
+        const auto res = builder.RegisterSamplerMetadata(handle, *desc);
+        if (const auto *err = std::get_if<FrameError>(&res))
+            return *err;
+        return {};
+    }
+
+    std::optional<FrameError> FrameComposer::RegisterGroupsMeta(const FrameBindingGroups &groups)
+    {
+        for (const auto &use : groups) {
+            if (!use.group)
+                continue;
+            const auto &gdata = use.group->GetData();
+            if (auto err = RegisterShaderMeta(gdata.layoutOwner))
+                return err;
+            for (const auto &smp : gdata.samplers) {
+                if (auto err = RegisterSamplerMeta(smp.sampler))
+                    return err;
+            }
+        }
+        return {};
+    }
+
     void FrameComposer::AddImage(RenderResourceKey key, GraphImageHandle image)
     {
         images.emplace(key, image);
+        const auto pk = std::tuple{key.product, key.usageVariant, key.deviceEpoch};
+        const auto it = latestImages.find(pk);
+        if (it == latestImages.end() || key.revision >= it->second.first) {
+            latestImages[pk] = {key.revision, image};
+        }
     }
+
     std::optional<GraphImageHandle> FrameComposer::ResolveImage(const RenderResourceKey &key) const
     {
-        const auto found = images.find(key);
-        return found == images.end() ? std::optional<GraphImageHandle>{} : found->second;
+        if (const auto found = images.find(key); found != images.end()) {
+            return found->second;
+        }
+        if (const auto found = latestImages.find({key.product, key.usageVariant, key.deviceEpoch});
+            found != latestImages.end() && found->second.first >= key.revision) {
+            return found->second.second;
+        }
+        if (resources != nullptr) {
+            const TextureResHandle texHandle = resources->FindTextureHandleByKey(key);
+            if (const auto *slot = resources->FindTextureReadOnly(texHandle); slot && slot->gpuImage.IsValid()) {
+                Image::Descriptor desc{};
+                desc.imageType   = slot->desc.imageType;
+                desc.format      = slot->desc.format;
+                desc.extent      = slot->desc.extent;
+                desc.mipLevels   = slot->desc.mipLevels;
+                desc.arrayLayers = slot->desc.arrayLayers;
+                desc.samples     = slot->desc.samples;
+                desc.usage       = slot->desc.usage;
+                desc.memory      = slot->desc.memory;
+                auto imported = ImportCachedSampledImage(slot->gpuImage, desc);
+                if (const auto *handle = std::get_if<GraphImageHandle>(&imported)) {
+                    return *handle;
+                }
+            }
+        }
+        return std::nullopt;
     }
+
     void FrameComposer::AddOutput(FrameRenderTarget target, bool sampleable)
     {
         target.logicalToClip = ViewportMapping{target.output.extent, target.transform}.ClipTransform();
-        if (device.GetAPI() == API::DX12 || device.GetAPI() == API::METAL) {
-            target.logicalToClip.v[1] *= -1;
-            target.logicalToClip.v[5] *= -1;
-        }
+        target.logicalToClip.v[1] *= -1;
+        target.logicalToClip.v[5] *= -1;
         outputs.push_back({target, sampleable});
     }
+
     const FrameBuildInputs &FrameComposer::GetInputs() const
     {
         return inputs;
     }
+
     std::optional<FrameRenderTarget> FrameComposer::GetOutput(ViewportId id) const
     {
         const auto found = std::find_if(outputs.begin(), outputs.end(), [&](const auto &output) { return output.target.output.viewport == id; });
         return found == outputs.end() ? std::optional<FrameRenderTarget>{} : found->target;
     }
+
     std::optional<GraphImageHandle> FrameComposer::ResolveViewOutput(ViewOutputRef ref) const
     {
         const auto found = std::find_if(outputs.begin(), outputs.end(), [&](const auto &output) {
@@ -270,15 +381,56 @@ namespace sky::aurora {
         });
         return found == outputs.end() ? std::optional<GraphImageHandle>{} : found->target.color;
     }
-    std::variant<FrameError, ShaderPtr> FrameComposer::CreateShader(const RenderTechniqueData &source)
+
+    std::variant<FrameError, ShaderHandle> FrameComposer::CreateShader(const RenderTechniqueData &source)
     {
-        return CreateFrameShader(device, source);
+        auto created = CreateFrameShader(backend, source);
+        if (const auto *handle = std::get_if<ShaderHandle>(&created); handle != nullptr && featureResources != nullptr) {
+            featureResources->TrackShader(*handle);
+        }
+        return created;
     }
-    std::variant<FrameError, SamplerPtr> FrameComposer::CreateSampler(const Sampler::Descriptor &desc)
+
+    FrameOperationResult FrameComposer::DestroyShader(ShaderHandle handle)
+    {
+        if (!handle.IsValid() || handle.epoch != backend.GetDeviceEpoch()) {
+            return backend.DestroyShader(handle);
+        }
+        if (featureResources != nullptr) {
+            featureResources->UntrackShader(handle);
+        }
+        if (retirementQueue != nullptr && frameInFlight) {
+            if (!backend.GetShaderReflection(handle)) {
+                return backend.DestroyShader(handle);
+            }
+            IRenderBackend *raw = &backend;
+            retirementQueue->Enqueue(retireAfterSerial, [raw, handle]() { (void)raw->DestroyShader(handle); });
+            return FrameOperationComplete{};
+        }
+        return backend.DestroyShader(handle);
+    }
+
+    std::shared_ptr<const ShaderReflection> FrameComposer::GetShaderReflection(ShaderHandle handle) const noexcept
+    {
+        return backend.GetShaderReflection(handle);
+    }
+
+    std::shared_ptr<const ShaderParameterTable> FrameComposer::GetShaderParameterTable(ShaderHandle handle) const noexcept
+    {
+        return backend.GetShaderParameterTable(handle);
+    }
+
+    std::variant<FrameError, SamplerHandle> FrameComposer::CreateSampler(const Sampler::Descriptor &desc)
     {
         auto &cache = externalSamplers ? *externalSamplers : localSamplers;
-        return cache.Acquire(device, inputs.lease.context.deviceEpoch, desc);
+        return cache.Acquire(backend, desc);
     }
+
+    std::optional<BackendSamplerDesc> FrameComposer::GetSamplerDesc(SamplerHandle handle) const noexcept
+    {
+        return backend.GetSamplerDesc(handle);
+    }
+
     std::variant<FrameError, RasterBufferRange>
     FrameComposer::Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t requestedAlignment)
     {
@@ -286,7 +438,7 @@ namespace sky::aurora {
             !(usage & (BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE)) || requestedAlignment > 65536u)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Feature uploads require aligned vertex/index/storage bytes"};
 
-        const uint64_t deviceStorageAlign = std::max<uint64_t>(4u, device.GetCapability().minStorageBufferOffsetAlignment);
+        const uint64_t deviceStorageAlign = std::max<uint64_t>(4u, backend.GetCapabilities().minStorageBufferOffsetAlignment);
         const uint64_t baseAlign          = usage.TestBit(BufferUsageFlagBit::STORAGE) ? std::max<uint64_t>(64u, deviceStorageAlign) : 16u;
         uint64_t       align              = baseAlign;
         if (requestedAlignment > 1) {
@@ -325,38 +477,49 @@ namespace sky::aurora {
         const bool canExtendTail =
             reusePage && builder.CanExtendTailBufferCopy(activeUploadPage->stagingBuffer, activeUploadPage->gpuBuffer,
                                                          activeUploadPage->lastStagingEnd, activeUploadPage->gpuOffset);
-        uint64_t coalescePad = 0;
+        uint64_t           coalescePad = 0;
+        BackendUploadSlice slice{};
         if (canExtendTail && activeUploadPage->gpuOffset < alignedGpuOffset) {
-            const uint64_t pad       = alignedGpuOffset - activeUploadPage->gpuOffset;
-            const auto     available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::STAGING, 1);
-            if (const auto *availBytes = std::get_if<uint64_t>(&available); availBytes && pad <= 4096 && *availBytes >= pad + bytes.size()) {
-                constexpr std::array<std::byte, 256> kZeros{};
-                uint64_t                             remaining  = pad;
-                uint64_t                             expected   = activeUploadPage->lastStagingEnd;
-                bool                                 contiguous = true;
-                while (remaining > 0) {
-                    const uint64_t chunk  = std::min<uint64_t>(remaining, kZeros.size());
-                    auto           padded = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, std::span{kZeros}.first(chunk), 1);
-                    if (const auto *error = std::get_if<FrameError>(&padded))
-                        return *error;
-                    const auto &padSlice = std::get<FrameBufferSlice>(padded);
-                    if (padSlice.buffer.Get() != activeUploadPage->stagingRaw || padSlice.offset != expected) {
-                        contiguous = false;
-                        break;
+            const uint64_t pad = alignedGpuOffset - activeUploadPage->gpuOffset;
+            if (pad <= 4096) {
+                auto combined = backend.AllocateFrameUpload(inputs.slot, pad + bytes.size(), 1u);
+                if (const auto *s = std::get_if<BackendUploadSlice>(&combined)) {
+                    if (!s->cpuPtr)
+                        return FrameError{FrameErrorCode::INVALID_STATE, "Frame upload slice has no CPU mapping"};
+                    std::memset(s->cpuPtr, 0, static_cast<size_t>(pad));
+                    std::memcpy(s->cpuPtr + pad, bytes.data(), bytes.size());
+                    if (s->buffer == activeUploadPage->stagingHandle && s->offset == activeUploadPage->lastStagingEnd) {
+                        coalescePad  = pad;
+                        slice        = *s;
+                        slice.offset = s->offset + pad;
+                        slice.size   = bytes.size();
+                    } else {
+                        slice        = *s;
+                        slice.offset = s->offset + pad;
+                        slice.size   = bytes.size();
                     }
-                    expected += padSlice.size;
-                    remaining -= chunk;
+                } else {
+                    const auto &err = std::get<FrameError>(combined);
+                    if (err.code != FrameErrorCode::OUT_OF_MEMORY)
+                        return err;
                 }
-                if (contiguous)
-                    coalescePad = pad;
             }
         }
+        if (!slice.buffer.IsValid()) {
+            auto allocated = backend.AllocateFrameUpload(inputs.slot, bytes.size(), canExtendTail ? 1u : 4u);
+            if (const auto *error = std::get_if<FrameError>(&allocated))
+                return *error;
+            slice = std::get<BackendUploadSlice>(allocated);
+            if (!slice.cpuPtr)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Frame upload slice has no CPU mapping"};
+            std::memcpy(slice.cpuPtr, bytes.data(), bytes.size());
+        }
 
-        auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::STAGING, bytes, canExtendTail ? 1u : 4u);
-        if (const auto *error = std::get_if<FrameError>(&written))
-            return *error;
-        const auto &slice   = std::get<FrameBufferSlice>(written);
-        auto        staging = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
+        const auto stagingDesc = backend.GetBufferDesc(slice.buffer);
+        if (!stagingDesc)
+            return FrameError{FrameErrorCode::INVALID_STATE, "Frame upload slice buffer metadata unavailable"};
+        auto staging = builder.Import(slice.buffer, stagingDesc->size, stagingDesc->usage, CopyBufferState::HOST_WRITE,
+                                      CopyBufferState::HOST_WRITE, true);
         if (const auto *error = std::get_if<FrameError>(&staging))
             return *error;
         const auto stagingHandle = std::get<GraphBufferHandle>(staging);
@@ -386,7 +549,7 @@ namespace sky::aurora {
             const uint64_t newRemaining = pageSize - slice.size;
             const uint64_t oldRemaining = activeUploadPage ? (activeUploadPage->capacity - activeUploadPage->gpuOffset) : 0;
             if (!activeUploadPage || newRemaining >= oldRemaining)
-                activeUploadPage = UploadPage{handle, stagingHandle, slice.buffer.Get(), pageSize, slice.size, slice.offset + slice.size};
+                activeUploadPage = UploadPage{handle, stagingHandle, slice.buffer, pageSize, slice.size, slice.offset + slice.size};
             return RasterBufferRange{handle, 0, slice.size};
         }
 
@@ -403,43 +566,53 @@ namespace sky::aurora {
         }
         uploadBytesTotal += bytes.size();
         activeUploadPage->stagingBuffer  = stagingHandle;
-        activeUploadPage->stagingRaw     = slice.buffer.Get();
+        activeUploadPage->stagingHandle  = slice.buffer;
         activeUploadPage->gpuOffset      = alignedGpuOffset + slice.size;
         activeUploadPage->lastStagingEnd = slice.offset + slice.size;
         return RasterBufferRange{activeUploadPage->gpuBuffer, alignedGpuOffset, slice.size};
     }
+
     std::variant<FrameError, RasterUniformBinding>
     FrameComposer::WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType type)
     {
         if (set >= MAX_SHADER_SETS || binding >= 32 ||
             (type != ShaderResourceType::UNIFORM_BUFFER && type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform allocation requires an explicit uniform binding type"};
-        const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
-        if (const auto *error = std::get_if<FrameError>(&available))
-            return *error;
+        if (!inputs.slot.IsValid() || inputs.slot.epoch != backend.GetDeviceEpoch())
+            return FrameError{FrameErrorCode::WRONG_CONTEXT, "Uniform write requires an active frame slot"};
+        if (const auto probe = backend.AllocateFrameUpload(inputs.slot, 0, 1); const auto *err = std::get_if<FrameError>(&probe)) {
+            if (err->code != FrameErrorCode::INVALID_ARGUMENT)
+                return *err;
+        }
         const uint64_t uploadHash = UniformUploadView::ComputeHash(set, binding, type, bytes);
         if (const auto found = uniformUploads.find(UniformUploadView{set, binding, type, bytes, uploadHash}); found != uniformUploads.end())
             return found->second;
         if (bytes.empty())
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform upload is empty"};
-        if (bytes.size() > std::get<uint64_t>(available))
-            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Frame uniform allocation budget exhausted"};
-        auto written = context.WriteFrameBuffer(inputs.lease, FrameBufferKind::UNIFORM, bytes);
-        if (const auto *error = std::get_if<FrameError>(&written))
+        const uint64_t align     = std::max<uint64_t>(1u, backend.GetCapabilities().minUniformBufferOffsetAlignment);
+        auto           allocated = backend.AllocateFrameUpload(inputs.slot, bytes.size(), align);
+        if (const auto *error = std::get_if<FrameError>(&allocated))
             return *error;
-        const auto &slice   = std::get<FrameBufferSlice>(written);
-        const bool  dynamic = type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
+        const auto &slice   = std::get<BackendUploadSlice>(allocated);
+        if (!slice.cpuPtr)
+            return FrameError{FrameErrorCode::INVALID_STATE, "Uniform upload slice has no CPU mapping"};
+        std::memcpy(slice.cpuPtr, bytes.data(), bytes.size());
+        const bool dynamic = type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
         if (dynamic && slice.offset > UINT32_MAX)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Uniform offset exceeds the dynamic offset range"};
         GraphBufferHandle bufferHandle{};
-        if (slice.buffer.Get() == lastUniformBufferRaw && lastUniformBufferHandle.graph != 0) {
+        if (slice.buffer == lastUniformBuffer && lastUniformBufferHandle.graph != 0) {
             bufferHandle = lastUniformBufferHandle;
         } else {
-            auto imported = builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true);
+            const auto sliceDesc = backend.GetBufferDesc(slice.buffer);
+            if (!sliceDesc)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Uniform upload buffer metadata unavailable"};
+            auto imported = builder.Import(slice.buffer, sliceDesc->size, sliceDesc->usage, CopyBufferState::HOST_WRITE,
+                                           CopyBufferState::HOST_WRITE, true);
             if (const auto *error = std::get_if<FrameError>(&imported))
                 return *error;
             bufferHandle            = std::get<GraphBufferHandle>(imported);
-            lastUniformBufferRaw    = slice.buffer.Get();
+            lastUniformBuffer       = slice.buffer;
             lastUniformBufferHandle = bufferHandle;
         }
         RasterUniformBinding result{set,
@@ -450,42 +623,25 @@ namespace sky::aurora {
             uniformUploads.emplace(UniformUploadKey{set, binding, type, bytes, uploadHash}, result);
         return result;
     }
-    bool FrameComposer::ParameterGroupLess::operator()(const ParameterGroupKey &a, const ParameterGroupKey &b) const
-    {
-        if (a.shader.Get() != b.shader.Get())
-            return std::less<const Shader *>{}(a.shader.Get(), b.shader.Get());
-        if (a.set != b.set)
-            return a.set < b.set;
-        if (a.fields != b.fields)
-            return a.fields < b.fields;
-        return FrameBindingGroupLess{}(a.resources.get(), b.resources.get());
-    }
+
     std::variant<FrameError, FrameBindingGroupUse>
-    FrameComposer::MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources)
+    FrameComposer::MaterializeParameters(ShaderHandle shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources)
     {
-        if (!shader || shader->GetDevice() != &device || set >= MAX_SHADER_SETS)
+        if (!shader.IsValid() || shader.epoch != backend.GetDeviceEpoch() || set >= MAX_SHADER_SETS)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid parameter group shader/set"};
-        const auto available = context.AvailableFrameBufferBytes(inputs.lease, FrameBufferKind::UNIFORM);
-        if (const auto *error = std::get_if<FrameError>(&available))
-            return *error;
-        FrameBindingGroupUse resourceKey;
-        if (auto error = ValidateParameterResources(shader, set, state, resources, &resourceKey))
-            return *error;
-        ParameterGroupKey cacheKey{shader, set, state.fields, resourceKey.group};
-        if (const auto entry = parameterGroups.find(cacheKey); entry != parameterGroups.end()) {
-            auto result = entry->second;
-            if (resourceKey.group) {
-                const auto &buffers = resourceKey.group->GetData().buffers;
-                std::erase_if(result.bufferUses, [&](const auto &use) {
-                    return std::ranges::any_of(buffers, [&](const auto &buffer) { return buffer.binding == use.binding; });
-                });
-            }
-            result.bufferUses.insert(result.bufferUses.end(), resourceKey.bufferUses.begin(), resourceKey.bufferUses.end());
-            result.imageUses = resourceKey.imageUses;
-            return result;
+        if (!inputs.slot.IsValid() || inputs.slot.epoch != backend.GetDeviceEpoch())
+            return FrameError{FrameErrorCode::WRONG_CONTEXT, "MaterializeParameters requires an active frame slot"};
+        if (const auto probe = backend.AllocateFrameUpload(inputs.slot, 0, 1); const auto *err = std::get_if<FrameError>(&probe)) {
+            if (err->code != FrameErrorCode::INVALID_ARGUMENT)
+                return *err;
         }
-        // Parameters were already validated above; materialize directly without re-validating.
-        ShaderParameterTransaction                   update(*shader, set, state);
+        const auto reflection = backend.GetShaderReflection(shader);
+        const auto parameters = backend.GetShaderParameterTable(shader);
+        if (!reflection || !parameters)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader reflection or parameter table is unavailable"};
+        if (auto error = ValidateParameterResources(shader, *reflection, *parameters, set, state, resources, nullptr))
+            return *error;
+        ShaderParameterTransaction                   update(*reflection, *parameters, set, state);
         std::shared_ptr<const ShaderParameterPacket> packet;
         if (!update.Finalize(packet))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, update.GetError()};
@@ -496,8 +652,8 @@ namespace sky::aurora {
             resources.uniforms.push_back(std::get<RasterUniformBinding>(allocated));
         }
         RasterDraw staged;
-        staged.shader          = std::move(shader);
-        const auto stagedBound = SetRasterBindings(staged, std::move(resources));
+        staged.shader          = shader;
+        const auto stagedBound = SetRasterBindings(staged, *reflection, std::move(resources));
         if (const auto *error = std::get_if<FrameError>(&stagedBound))
             return *error;
         auto result = std::move(staged.groups[set]);
@@ -507,16 +663,15 @@ namespace sky::aurora {
             else if (internedGroups.size() < 2048)
                 internedGroups.emplace(result.group, result.group);
         }
-        if (parameterGroups.size() < 1024)
-            parameterGroups.emplace(std::move(cacheKey), result);
         return result;
     }
+
     std::variant<FrameError, FrameBindingGroupUse>
-    FrameComposer::InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources)
+    FrameComposer::InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources)
     {
-        if (!shader || shader->GetDevice() != &device || set >= MAX_SHADER_SETS)
+        if (!shader.IsValid() || shader.epoch != backend.GetDeviceEpoch() || set >= MAX_SHADER_SETS)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid binding group shader/set"};
-        auto built = FrameGraphServices::InternBindingGroup(std::move(shader), set, std::move(resources));
+        auto built = FrameGraphServices::InternBindingGroup(shader, set, std::move(resources));
         if (const auto *error = std::get_if<FrameError>(&built))
             return *error;
         auto &result = std::get<FrameBindingGroupUse>(built);
@@ -528,57 +683,331 @@ namespace sky::aurora {
         }
         return std::move(result);
     }
-    void FrameComposer::SetPreparedView(const PreparedViewData *prepared, const PreparedRasterIndex *index)
+
+    uint64_t FrameComposer::GetGraphId() const noexcept
     {
-        view        = prepared;
-        rasterIndex = index;
+        return builder.GetId();
     }
-    std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-    FrameComposer::ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list, const ShaderVariant *pipelineValues)
+
+    uint32_t FrameComposer::GetDeviceEpoch() const noexcept
     {
-        if (!view || !rasterIndex)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared draws require an active BuildView snapshot"};
-        if (tag.Empty() || list >= PreparedDrawList::END)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene queue requires a Tag and a known draw list"};
-        const auto         &packets  = list == PreparedDrawList::VISIBLE ? view->draws : view->shadowCasters;
-        const auto          skinning  = view->skinning ? std::span<const std::shared_ptr<const RenderSkinningData>>{*view->skinning}
-                                                       : std::span<const std::shared_ptr<const RenderSkinningData>>{};
-        const auto          instances = view->instances ? std::span<const std::shared_ptr<const RenderInstanceData>>{*view->instances}
-                                                        : std::span<const std::shared_ptr<const RenderInstanceData>>{};
-        const ShaderVariant empty;
-        auto resolved = ResolvePreparedRaster(device, context, inputs.lease, builder, view->view.scene, packets, skinning, *rasterIndex, tag, scissor,
-                                              pipelineValues ? *pipelineValues : empty, instances);
-        if (const auto *error = std::get_if<FrameError>(&resolved))
+        return backend.GetDeviceEpoch();
+    }
+
+    std::variant<FrameError, GraphBufferHandle>
+    FrameComposer::ImportCachedBuffer(BufferHandle handle, CopyBufferState initial, CopyBufferState final)
+    {
+        if (const auto it = importedBuffers.find(handle); it != importedBuffers.end()) {
+            return it->second;
+        }
+        const auto desc = backend.GetBufferDesc(handle);
+        if (!desc) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Buffer handle is unknown or destroyed"};
+        }
+        auto imported = builder.Import(handle, desc->size, desc->usage, initial, final, true);
+        if (const auto *error = std::get_if<FrameError>(&imported)) {
             return *error;
-        return std::move(std::get<PreparedRasterView>(resolved).draws);
+        }
+        const GraphBufferHandle graphHandle = std::get<GraphBufferHandle>(imported);
+        importedBuffers.emplace(handle, graphHandle);
+        return graphHandle;
     }
+
+    std::variant<FrameError, GraphImageHandle>
+    FrameComposer::ImportCachedSampledImage(ImageHandle handle, const Image::Descriptor &desc) const
+    {
+        if (const auto it = importedImages.find(handle); it != importedImages.end()) {
+            return it->second;
+        }
+        FrameGraphImage img{};
+        img.image       = handle;
+        img.descriptor  = desc;
+        img.initial     = ImageLayout::SHADER_READ_ONLY;
+        img.final       = ImageLayout::SHADER_READ_ONLY;
+        img.initialized = true;
+        auto imported   = builder.Import(std::move(img));
+        if (const auto *error = std::get_if<FrameError>(&imported)) {
+            return *error;
+        }
+        const GraphImageHandle graphHandle = std::get<GraphImageHandle>(imported);
+        importedImages.emplace(handle, graphHandle);
+        return graphHandle;
+    }
+
+    std::optional<uint16_t> FrameComposer::ResolveMeshVertexMask(MeshResHandle meshHandle, bool instanced) const noexcept
+    {
+        if (!resources || !meshHandle.IsValid()) {
+            return std::nullopt;
+        }
+        const auto *slot = resources->FindMeshReadOnly(meshHandle);
+        if (!slot || !slot->vertexBuffer.IsValid()) {
+            return std::nullopt;
+        }
+        VertexSemanticMask mask = RenderVertexMask(slot->renderMeshData.streams, slot->renderMeshData.attributes);
+        if (instanced) {
+            mask.Set(VertexSemantic::INSTANCE);
+        }
+        return mask.mask;
+    }
+
+    std::variant<FrameError, ResolvedMaterialBinding> FrameComposer::ResolveMaterialBinding(MaterialInstanceResHandle instanceHandle,
+                                                                                            Name                      tag,
+                                                                                            uint16_t                  vertexMask,
+                                                                                            bool                      skinned,
+                                                                                            const ShaderVariant      *pipelineValues)
+    {
+        if (!resources) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "RenderResourceManager unavailable for material resolution"};
+        }
+        if (tag.Empty() || !instanceHandle.IsValid()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material binding resolution requires a tag and valid instance handle"};
+        }
+        const auto *inst = resources->FindMaterialInstanceReadOnly(instanceHandle);
+        if (!inst || inst->state == ResidencyState::EVICTING) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material instance handle is missing or evicting"};
+        }
+        const auto *tpl = resources->FindMaterialTemplateReadOnly(inst->templateHandle);
+        if (!tpl) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Material template handle is missing"};
+        }
+
+        const bool hasTagVariants =
+            std::ranges::any_of(tpl->variants, [&](const MaterialVariantShaderEntry &v) { return v.tag == tag; });
+
+        ShaderHandle                            shader;
+        MaterialRenderState                     renderState = tpl->opaqueRenderState;
+        std::shared_ptr<const ShaderReflection> reflection;
+
+        if (!hasTagVariants) {
+            if (tpl->variants.empty() && tpl->placeholderShader.IsValid() && tag == Name("opaque")) {
+                shader     = tpl->placeholderShader;
+                reflection = backend.GetShaderReflection(shader);
+            } else {
+                // Material has no technique for this pass queue tag; return empty binding so caller skips cleanly.
+                return ResolvedMaterialBinding{};
+            }
+        } else {
+            const ShaderVariant               empty;
+            const MaterialVariantShaderEntry *variant =
+                resources->ResolveMaterialVariant(instanceHandle, tag, vertexMask, skinned, pipelineValues ? *pipelineValues : empty);
+            if (variant && variant->shader.IsValid()) {
+                shader      = variant->shader;
+                renderState = variant->renderState;
+                reflection  = variant->reflection ? variant->reflection : backend.GetShaderReflection(shader);
+            } else if (tpl->placeholderShader.IsValid()) {
+                shader     = tpl->placeholderShader;
+                reflection = backend.GetShaderReflection(shader);
+            } else {
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Draw requires its exact material variant for this Pass/View"};
+            }
+        }
+
+        if (!shader.IsValid() || shader.epoch != backend.GetDeviceEpoch() || !reflection) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Resolved material shader is unavailable on this backend"};
+        }
+        if (const auto reg = builder.RegisterShaderMetadata(shader, reflection); std::holds_alternative<FrameError>(reg)) {
+            return std::get<FrameError>(reg);
+        }
+
+        ResolvedMaterialBinding out;
+        out.shader          = shader;
+        out.renderState     = renderState;
+        out.instanceVersion = inst->bindingVersion;
+        out.templateVersion = tpl->bindingVersion;
+        out.usesBindless    = tpl->usesBindless;
+        out.surfaceFacts    = inst->surfaceFacts;
+        out.uniformBinding  = tpl->schema.set2Layout.uniformBinding;
+
+        if (inst->paramSlice.IsValid() && !inst->params.uniformBytes.empty()) {
+            auto importedBuf = ImportCachedBuffer(inst->paramSlice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::SHADER_READ);
+            if (const auto *error = std::get_if<FrameError>(&importedBuf)) {
+                return *error;
+            }
+            out.paramBuffer = std::get<GraphBufferHandle>(importedBuf);
+            out.paramOffset = inst->paramSlice.offset;
+            out.paramSize   = static_cast<uint32_t>(inst->params.uniformBytes.size());
+        }
+
+        uint64_t texHash = 14695981039346656037ull;
+        const auto mixHash = [&](uint64_t v) {
+            texHash ^= v;
+            texHash *= 1099511628211ull;
+        };
+
+        out.textures.reserve(inst->params.textures.size());
+        for (const auto &tb : inst->params.textures) {
+            TextureResHandle texHandle = tb.texture;
+            if (!texHandle.IsValid()) {
+                if (const auto it = inst->textureKeyBindings.find(tb.binding); it != inst->textureKeyBindings.end()) {
+                    texHandle = resources->FindTextureHandleByKey(it->second);
+                }
+            }
+            ImageHandle       imgHandle;
+            Image::Descriptor imgDesc{};
+            uint64_t          ver = 0u;
+            if (const auto *texSlot = resources->FindTextureReadOnly(texHandle);
+                texSlot && texSlot->gpuImage.IsValid() &&
+                (texSlot->state == ResidencyState::RESIDENT || texSlot->state == ResidencyState::PARTIAL_RESIDENT)) {
+                imgHandle           = texSlot->gpuImage;
+                imgDesc.imageType   = texSlot->desc.imageType;
+                imgDesc.format      = texSlot->desc.format;
+                imgDesc.extent      = texSlot->desc.extent;
+                imgDesc.mipLevels   = texSlot->desc.mipLevels;
+                imgDesc.arrayLayers = texSlot->desc.arrayLayers;
+                imgDesc.samples     = texSlot->desc.samples;
+                imgDesc.usage       = texSlot->desc.usage;
+                imgDesc.memory      = texSlot->desc.memory;
+                ver                 = texSlot->bindingVersion;
+            } else {
+                imgHandle           = resources->GetFallbackTexture(tb.fallback);
+                imgDesc.imageType   = ImageType::IMAGE_2D;
+                imgDesc.format      = PixelFormat::RGBA8_UNORM;
+                imgDesc.extent      = {1u, 1u, 1u};
+                imgDesc.mipLevels   = 1u;
+                imgDesc.arrayLayers = 1u;
+                imgDesc.samples     = SampleCount::X1;
+                imgDesc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+                imgDesc.memory      = MemoryType::GPU_ONLY;
+            }
+            auto importedImg = ImportCachedSampledImage(imgHandle, imgDesc);
+            if (const auto *error = std::get_if<FrameError>(&importedImg)) {
+                return *error;
+            }
+            out.textures.emplace_back(tb.binding, std::get<GraphImageHandle>(importedImg));
+            mixHash(tb.binding);
+            mixHash(imgHandle.index);
+            mixHash(imgHandle.generation);
+            mixHash(ver);
+        }
+        out.textureVersionHash = texHash;
+
+        out.samplers.reserve(inst->params.samplers.size());
+        for (const auto &sb : inst->params.samplers) {
+            if (!sb.sampler.IsValid()) {
+                continue;
+            }
+            if (auto err = RegisterSamplerMeta(sb.sampler)) {
+                return *err;
+            }
+            out.samplers.emplace_back(sb.binding, sb.sampler);
+        }
+
+        return out;
+    }
+
+    std::variant<FrameError, ResolvedMeshDraw> FrameComposer::ResolveMeshDraw(MeshResHandle meshHandle,
+                                                                              uint32_t      lodIndex,
+                                                                              uint32_t      subMeshIndex,
+                                                                              ShaderHandle  shader,
+                                                                              uint32_t      instanceCount)
+    {
+        if (!resources) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "RenderResourceManager unavailable for mesh draw resolution"};
+        }
+        const auto *slot = resources->FindMeshReadOnly(meshHandle);
+        if (!slot || !slot->vertexBuffer.IsValid() || lodIndex >= slot->renderMeshData.lods.size()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Draw requires a resident mesh and valid LOD"};
+        }
+        auto matchedAttrs = resources->ResolveCachedVertexInputs(meshHandle, shader);
+        if (const auto *error = std::get_if<FrameError>(&matchedAttrs)) {
+            return *error;
+        }
+        const auto &attrs = std::get<std::span<const RasterVertexAttribute>>(matchedAttrs);
+
+        const auto         vbDesc = backend.GetBufferDesc(slot->vertexBuffer);
+        const BufferHandle ibBuf  = slot->indexBuffer.IsValid() ? slot->indexBuffer : slot->vertexBuffer;
+        const auto         ibDesc = backend.GetBufferDesc(ibBuf);
+        if (!vbDesc || !ibDesc || slot->vertexBuffer.epoch != backend.GetDeviceEpoch() || ibBuf.epoch != backend.GetDeviceEpoch()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Mesh buffer backing is unavailable on this backend"};
+        }
+
+        const auto validRange = [](uint64_t total, uint64_t offset, uint64_t range) {
+            return range != 0u && offset <= total && range <= total - offset;
+        };
+        for (const auto &stream : slot->renderMeshData.streams) {
+            if (!stream.stride || stream.size < stream.stride ||
+                !validRange(vbDesc->size, slot->vertexBufferOffset + stream.offset, stream.size)) {
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared vertex stream exceeds its backing"};
+            }
+        }
+
+        const auto    &lod         = slot->renderMeshData.lods[lodIndex];
+        const uint64_t indexOffset = slot->indexBuffer.IsValid() ? slot->indexBufferOffset : 0u;
+        if ((lod.sections.empty() && subMeshIndex != 0u) || (!lod.sections.empty() && subMeshIndex >= lod.sections.size())) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Draw requires a valid mesh section"};
+        }
+        if (!validRange(ibDesc->size, indexOffset + lod.offset, lod.size)) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared index range exceeds its backing"};
+        }
+        auto           cmd       = lod.sections.empty() ? lod.command : lod.sections[subMeshIndex];
+        const uint64_t indexSize = lod.type == IndexType::U16 ? 2u : 4u;
+        if ((lod.type != IndexType::U16 && lod.type != IndexType::U32) || ((indexOffset + lod.offset) % indexSize) != 0u ||
+            !cmd.indexCount || !cmd.instanceCount || static_cast<uint64_t>(cmd.firstIndex) + cmd.indexCount > lod.size / indexSize) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Prepared mesh section exceeds its index range"};
+        }
+        if (instanceCount > 0u) {
+            cmd.instanceCount = instanceCount;
+            cmd.firstInstance = 0u;
+        }
+
+        auto vbGraph = ImportCachedBuffer(slot->vertexBuffer, CopyBufferState::COMMON, CopyBufferState::COMMON);
+        if (const auto *error = std::get_if<FrameError>(&vbGraph)) {
+            return *error;
+        }
+        auto ibGraph = (ibBuf == slot->vertexBuffer) ? vbGraph : ImportCachedBuffer(ibBuf, CopyBufferState::COMMON, CopyBufferState::COMMON);
+        if (const auto *error = std::get_if<FrameError>(&ibGraph)) {
+            return *error;
+        }
+
+        ResolvedMeshDraw out;
+        out.attributes.assign(attrs.begin(), attrs.end());
+        out.vertices.reserve(slot->renderMeshData.streams.size());
+        const GraphBufferHandle vbHandle = std::get<GraphBufferHandle>(vbGraph);
+        const GraphBufferHandle ibHandle = std::get<GraphBufferHandle>(ibGraph);
+        for (const auto &stream : slot->renderMeshData.streams) {
+            out.vertices.push_back(RasterVertexStream{{vbHandle, slot->vertexBufferOffset + stream.offset, stream.size}, stream.stride, stream.rate});
+        }
+        out.indexed    = RasterIndexedDraw{{ibHandle, indexOffset + lod.offset, lod.size}, lod.type, cmd};
+        out.vertexMask = RenderVertexMask(slot->renderMeshData.streams, slot->renderMeshData.attributes).mask;
+        return out;
+    }
+
     std::variant<FrameError, GraphBufferHandle> FrameComposer::CreateBuffer(const Buffer::Descriptor &desc)
     {
         return builder.CreateTransient(desc);
     }
+
     std::variant<FrameError, GraphBufferHandle>
-    FrameComposer::ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized)
+    FrameComposer::ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized)
     {
-        if (!buffer || buffer->GetDevice() != &device)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported feature buffer belongs to another device"};
-        return builder.Import(std::move(buffer), initial, final, initialized);
+        if (!buffer.IsValid() || buffer.epoch != backend.GetDeviceEpoch())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported feature buffer belongs to another backend"};
+        const auto desc = backend.GetBufferDesc(buffer);
+        if (!desc)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported feature buffer is unknown or destroyed"};
+        return builder.Import(buffer, desc->size, desc->usage, initial, final, initialized);
     }
+
     std::variant<FrameError, GraphImageHandle> FrameComposer::CreateImage(const Image::Descriptor &desc)
     {
         return builder.CreateTransient(desc);
     }
-    DeviceCapability FrameComposer::GetDeviceCapability() const noexcept
+
+    BackendCapabilities FrameComposer::GetBackendCapabilities() const noexcept
     {
-        return device.GetCapability();
+        return backend.GetCapabilities();
     }
+
     std::optional<Image::Descriptor> FrameComposer::GetImageDescriptor(GraphImageHandle image) const noexcept
     {
         return builder.GetImageDescriptor(image);
     }
+
     bool FrameComposer::IsTransientImage(GraphImageHandle image) const noexcept
     {
         return builder.IsTransientImage(image);
     }
+
     std::variant<FrameError, FramePersistentImage> FrameComposer::CreatePersistentImage(const Image::Descriptor &desc)
     {
         if (!desc.extent.width || !desc.extent.height || !desc.extent.depth || !desc.mipLevels || !desc.arrayLayers ||
@@ -586,38 +1015,48 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image requires valid sampled storage"};
         if (desc.memory != MemoryType::GPU_ONLY || desc.usage.TestBit(ImageUsageFlagBit::TRANSIENT))
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent image requires non-transient device storage"};
-        ImagePtr image(device.CreateImage(desc));
-        if (!image)
-            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Persistent image allocation failed"};
-        auto tracked = context.TrackOwnedResource(FrameResource{image}, ImageLayout::UNDEFINED);
-        if (const auto *error = std::get_if<FrameError>(&tracked))
+        BackendImageDesc bdesc{};
+        bdesc.imageType   = desc.imageType;
+        bdesc.format      = desc.format;
+        bdesc.extent      = desc.extent;
+        bdesc.mipLevels   = desc.mipLevels;
+        bdesc.arrayLayers = desc.arrayLayers;
+        bdesc.samples     = desc.samples;
+        bdesc.usage       = desc.usage;
+        bdesc.viewUsage   = desc.viewUsage;
+        bdesc.memory      = desc.memory;
+        auto created      = backend.CreateImage(bdesc);
+        if (const auto *error = std::get_if<FrameError>(&created))
             return *error;
-        return FramePersistentImage{std::move(image), std::move(std::get<std::shared_ptr<const FrameResourceTracking>>(tracked)),
-                                    context.GetIdentity()};
+        const auto handle  = std::get<ImageHandle>(created);
+        const auto tracked = backend.TrackImage(handle, ImageLayout::UNDEFINED);
+        if (const auto *error = std::get_if<FrameError>(&tracked)) {
+            (void)backend.DestroyImage(handle);
+            return *error;
+        }
+        return FramePersistentImage{handle, desc, MakeOwnedImageToken(anchor, handle, true), std::make_shared<uint8_t>(0), backend.GetDeviceEpoch()};
     }
+
     std::variant<FrameError, FrameImportedImage> FrameComposer::ImportPersistentImage(const FramePersistentImage &persistent, ImageLayout finalLayout)
     {
         if (const auto error = ValidateImageBoundaryState(ImageBoundaryState{finalLayout}, 1, true))
             return *error;
-        if (!persistent.image || !persistent.tracking || persistent.image->GetDevice() != &device)
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image requires its original device and tracking owner"};
-        if (persistent.context != context.GetIdentity())
-            return FrameError{FrameErrorCode::WRONG_CONTEXT, "Persistent image belongs to another frame context"};
-        const auto tracked = context.GetResourceState(FrameResource{persistent.image});
+        if (!persistent.image.IsValid())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent image handle is invalid"};
+        if (persistent.deviceEpoch != backend.GetDeviceEpoch())
+            return FrameError{FrameErrorCode::WRONG_CONTEXT, "Persistent image belongs to another backend epoch"};
+        const auto tracked = backend.GetImageState(persistent.image);
         if (const auto *error = std::get_if<FrameError>(&tracked))
             return *error;
-        const auto &accepted = std::get<FrameResourceStateSnapshot>(tracked).accepted;
-        const auto *initial  = std::get_if<ImageBoundaryState>(&accepted.state);
-        if (!initial)
-            return FrameError{FrameErrorCode::INVALID_STATE, "Persistent image has no image boundary state"};
-        FrameGraphImage image;
-        image.image      = persistent.image;
-        image.descriptor = persistent.image->GetDescriptor();
-        image.initial    = *initial;
-        image.final      = finalLayout;
-        if (!accepted.imageContents)
+        const auto &snap = std::get<TrackedImageStateSnapshot>(tracked);
+        if (!snap.acceptedContents)
             return FrameError{FrameErrorCode::INVALID_STATE, "Persistent image has no tracked content state"};
-        image.initializedContents = accepted.imageContents;
+        FrameGraphImage image{};
+        image.image               = persistent.image;
+        image.descriptor          = persistent.descriptor;
+        image.initial             = snap.accepted;
+        image.final               = finalLayout;
+        image.initializedContents = snap.acceptedContents;
         const auto contents       = ResolveInitializedImageContents(image);
         if (const auto *error = std::get_if<FrameError>(&contents))
             return *error;
@@ -627,39 +1066,62 @@ namespace sky::aurora {
         const auto imported = builder.Import(std::move(image));
         if (const auto *error = std::get_if<FrameError>(&imported))
             return *error;
-        const auto retained = builder.KeepAlive(persistent.tracking);
-        if (const auto *error = std::get_if<FrameError>(&retained))
-            return *error;
+        if (persistent.borrowerPin) {
+            if (const auto kept = builder.KeepAlive(persistent.borrowerPin); std::holds_alternative<FrameError>(kept))
+                return std::get<FrameError>(kept);
+        }
+        if (persistent.owner) {
+            if (const auto kept = builder.KeepAlive(persistent.owner); std::holds_alternative<FrameError>(kept))
+                return std::get<FrameError>(kept);
+        }
         return FrameImportedImage{std::get<GraphImageHandle>(imported), initialized};
     }
+
     FrameOperationResult FrameComposer::Copy(BufferCopyPass pass)
     {
         return builder.Copy(pass);
     }
+
     FrameOperationResult FrameComposer::Copy(BufferImageCopyPass pass)
     {
         return builder.Copy(pass);
     }
+
     FrameOperationResult FrameComposer::Raster(FrameRasterPass pass)
     {
+        for (const auto &draw : pass.draws) {
+            if (auto err = RegisterShaderMeta(draw.shader))
+                return *err;
+            if (auto err = RegisterGroupsMeta(draw.groups))
+                return *err;
+        }
         return builder.Raster(std::move(pass));
     }
+
     FrameOperationResult FrameComposer::Compute(FrameComputePass pass)
     {
+        if (auto err = RegisterShaderMeta(pass.shader))
+            return *err;
+        if (auto err = RegisterGroupsMeta(pass.groups))
+            return *err;
         return builder.Compute(std::move(pass));
     }
+
     FrameOperationResult FrameComposer::Custom(FrameCustomPass pass)
     {
         return builder.Custom(std::move(pass));
     }
+
     FrameOperationResult FrameComposer::ClearImage(ClearImagePass pass)
     {
         return builder.ClearImage(std::move(pass));
     }
+
     FrameOperationResult FrameComposer::Export(GraphBufferExport value)
     {
         return builder.Export(value);
     }
+
     FrameOperationResult FrameComposer::Export(GraphImageHandle value)
     {
         const auto result = builder.Export(value);

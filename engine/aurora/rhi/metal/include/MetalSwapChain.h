@@ -55,6 +55,9 @@ namespace sky::aurora {
             return layer;
         }
 
+        // Encodes presentDrawable directly onto the frame's last MTLCommandBuffer prior to commit.
+        bool AttachPresentToCommandBuffer(uint64_t serial, void *mtlCmdBuf) noexcept;
+
     private:
         struct Slot {
             void                       *drawable     = nullptr;

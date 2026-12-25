@@ -184,7 +184,7 @@ namespace sky::aurora {
                                           : physicalSky || (program == Program::BRDF && authoredSpecular);
                 if (!required)
                     continue;
-                if (probes[i])
+                if (probes[i].IsValid())
                     continue;
                 if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources)
                     return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
@@ -196,7 +196,7 @@ namespace sky::aurora {
                 const auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                probes[i] = std::get<ShaderPtr>(created);
+                probes[i] = std::get<ShaderHandle>(created);
             }
         }
         skyProbeShaders = std::move(probes);
@@ -282,7 +282,7 @@ namespace sky::aurora {
             pass.color = image;
             pass.clear = {0.f, cloud ? -1.f : 0.f, 0.f, cloud ? -1.f : 0.f};
             const auto &shader = skyProbeShaders[static_cast<uint32_t>(program)];
-            if (!shader)
+            if (!shader.IsValid())
                 return FrameError{FrameErrorCode::INVALID_STATE, std::string(label) + " program was not prepared"};
             shared::SceneSkyProbeParams params{};
             params.display    = {1.f / extent.width, 1.f / extent.height, 0, float(SampleCount(program))};
@@ -341,7 +341,7 @@ namespace sky::aurora {
                                                          PassResourceBindings                &bindings)
     {
         for (auto *sampler : {&environmentSampler, &brdfSampler}) {
-            if (*sampler) {
+            if (sampler->IsValid()) {
                 continue;
             }
             Sampler::Descriptor desc;
@@ -351,7 +351,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            *sampler = std::get<SamplerPtr>(created);
+            *sampler = std::get<SamplerHandle>(created);
         }
         using Slots      = shared::SceneEnvironmentPassBindings;
         const auto slots = std::array{Slots::gDiffuseIrradiance, Slots::gSpecularEnvironment, Slots::gBrdfIntegration};
@@ -421,7 +421,7 @@ namespace sky::aurora {
     {
         const auto create = [&](uint32_t width, uint32_t height, uint32_t levels = 1) {
             Image::Descriptor desc;
-            desc.format    = PixelFormat::RGBA32_SFLOAT;
+            desc.format    = PixelFormat::RGBA16_SFLOAT;
             desc.extent    = {width, height, 1};
             desc.mipLevels = levels;
             desc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
@@ -437,7 +437,7 @@ namespace sky::aurora {
         const auto render = [&](Program program, GraphImageHandle output, Extent2D extent, uint32_t mip, std::optional<GraphImageHandle> input,
                                 float roughness, const char *label) -> FrameOperationResult {
             const auto &shader = skyProbeShaders[static_cast<uint32_t>(program)];
-            if (!shader)
+            if (!shader.IsValid())
                 return FrameError{FrameErrorCode::INVALID_STATE, "Sky probe program was not prepared"};
             params.display = {1.f / extent.width, 1.f / extent.height, roughness, float(SampleCount(program))};
             using Slots    = shared::SceneSkyProbePassBindings;
@@ -451,10 +451,10 @@ namespace sky::aurora {
             result = bindings.Image(Slots::gSkyCloudOpticalDepth, lighting.cloudOpticalDepth);
             if (std::holds_alternative<FrameError>(result))
                 return result;
-            result = bindings.Image(Slots::gSkyMultipleScattering, lighting.atmosphereIncident);
+            result = bindings.Image(Slots::gSkyMultipleScattering, lighting.atmosphereIncident, {}, true);
             if (std::holds_alternative<FrameError>(result))
                 return result;
-            result = bindings.Image(Slots::gSkyCloudScattering, lighting.cloudScattering);
+            result = bindings.Image(Slots::gSkyCloudScattering, lighting.cloudScattering, {}, true);
             if (std::holds_alternative<FrameError>(result))
                 return result;
             if (input) {
@@ -510,7 +510,7 @@ namespace sky::aurora {
         }
         if (!images[2]) {
             Image::Descriptor descriptor;
-            descriptor.format = PixelFormat::RGBA32_SFLOAT;
+            descriptor.format = PixelFormat::RGBA16_SFLOAT;
             descriptor.extent = {quality.brdfExtent.width, quality.brdfExtent.height, 1};
             descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
             const auto brdf   = AcquireCachedImage(context, Program::BRDF, {float(quality.brdfSamples)}, descriptor);
@@ -535,8 +535,8 @@ namespace sky::aurora {
         cloudLookups.clear();
         cloudLookupGraph = 0;
         for (auto &shader : skyProbeShaders)
-            shader.Reset(nullptr);
-        environmentSampler.Reset(nullptr);
-        brdfSampler.Reset(nullptr);
+            shader = {};
+        environmentSampler = {};
+        brdfSampler        = {};
     }
 } // namespace sky::aurora

@@ -6,7 +6,7 @@
 #include <editor/render/CpuViewportPicker.h>
 
 #include "ViewportPickIndex.h"
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <chrono>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -183,10 +183,23 @@ TEST_F(CpuViewportPickerTest, MaterialSupportAndU16SectionsAreExplicit)
     asset.SetUuid(Uuid::CreateWithSeed(50));
     asset.Data()           = ScenePrimitiveMesh(ScenePrimitive::CUBE);
     asset.Data().subMeshes = {{0, 6, 0}, {6, 30, 1}};
-    auto converted         = ConvertSceneMesh(asset, {API::VULKAN, 1});
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(converted));
+    auto converted         = ConvertSceneMeshGeometry(asset, {API::VULKAN, 1});
+    ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(converted));
+    const auto &geom = std::get<MeshGeometryData>(converted);
+    RenderResourcePayload payload;
+    payload.resource        = {asset.GetUuid(), 1u, 1u, 1u};
+    payload.format          = Name("runtime-mesh");
+    payload.metadata.bounds = geom.bounds;
+    payload.bytes           = geom.vertexBytes;
+    const uint64_t idxOff   = (payload.bytes.size() + 3ull) & ~3ull;
+    payload.bytes.resize(idxOff);
+    payload.bytes.insert(payload.bytes.end(), geom.indexBytes.begin(), geom.indexBytes.end());
+    payload.mesh = geom.ToRenderMeshData();
+    for (auto &lod : payload.mesh->lods) {
+        lod.offset += idxOff;
+    }
     auto data = std::make_shared<SceneMeshResources>();
-    data->payloads.push_back(std::make_shared<const RenderResourcePayload>(std::get<RenderResourcePayload>(converted)));
+    data->payloads.push_back(std::make_shared<const RenderResourcePayload>(std::move(payload)));
     data->parts.push_back({.mesh = {data->payloads[0]->resource, 1}, .surface = SceneSurfaceFacts::StaticOpaque()});
     data->parts.push_back({.part = 1, .mesh = {data->payloads[0]->resource, 1}, .surface = SceneSurfaceFacts::StaticOpaque()});
     scene->instances = {Instance(data)};

@@ -204,8 +204,8 @@ TEST(VegetationCellManagerTest, CpuInstanceCullSplitsNearInstancedAndFarBillboar
 
 TEST(VegetationRenderFeatureTest, CoreFactorySeamDrivesSourceAndPayloadRoundTrip)
 {
-    auto source = std::make_shared<VegetationRenderSource>(aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::VEGETATION, 1u});
-    VegetationRenderFactory::Get()->Register(new AuroraSceneVegetationRenderFactory(source));
+    auto source = std::make_shared<VegetationRenderSource>(aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1u});
+    VegetationRenderFactory::Get()->Register(std::make_shared<AuroraSceneVegetationRenderFactory>(source));
 
     WorldPtr             world = World::CreateWorld();
     FlatSyntheticSurface surface;
@@ -267,15 +267,23 @@ TEST(VegetationRenderFeatureTest, CoreFactorySeamDrivesSourceAndPayloadRoundTrip
     EXPECT_FALSE(feature->Validate(packet.extensions[0]).has_value());
 
     auto decoded = DecodeVegetationRenderPayload(packet.extensions[0]);
-    ASSERT_TRUE(std::holds_alternative<VegetationRenderSnapshot>(decoded));
-    const auto &snap = std::get<VegetationRenderSnapshot>(decoded);
-    EXPECT_TRUE(snap.resetAll);
-    EXPECT_FLOAT_EQ(snap.timeSeconds, 2.5f);
-    EXPECT_FLOAT_EQ(snap.wind.strength, 0.75f);
-    ASSERT_EQ(snap.interactors.size(), 1u);
-    EXPECT_EQ(snap.addedOrUpdated.size(), sys->GetLoadedCellCount());
+    ASSERT_TRUE(std::holds_alternative<const VegetationRenderSnapshot *>(decoded));
+    const auto *snap = std::get<const VegetationRenderSnapshot *>(decoded);
+    ASSERT_NE(snap, nullptr);
+    EXPECT_TRUE(packet.extensions[0].bytes.empty());
+    EXPECT_TRUE(snap->resetAll);
+    EXPECT_FLOAT_EQ(snap->timeSeconds, 2.5f);
+    EXPECT_FLOAT_EQ(snap->wind.strength, 0.75f);
+    ASSERT_EQ(snap->interactors.size(), 1u);
+    EXPECT_EQ(snap->addedOrUpdated.size(), sys->GetLoadedCellCount());
 
-    // Corrupted payload is cleanly rejected by Validate().
+    // Steady-state frame omits redundant idle heartbeat payload when viewport is already bound.
+    aurora::FramePacket steadyPacket;
+    steadyPacket.timeSeconds = 3.0;
+    ASSERT_FALSE(source->Append(steadyPacket, ctx).has_value());
+    EXPECT_TRUE(steadyPacket.extensions.empty());
+
+    // Corrupted / trailing-bytes payload is cleanly rejected by Validate().
     aurora::FrameExtensionPayload bad = packet.extensions[0];
     bad.bytes.resize(8u);
     EXPECT_TRUE(feature->Validate(bad).has_value());

@@ -1,9 +1,8 @@
 #include <aurora/pipeline/GlobalBlock.slangh>
 #include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/FacadeMaterialBlock.slangh>
 #include <aurora/pipeline/SceneLightingPass.slangh>
-#include <aurora/pipeline/SceneSurfaceBatch.slangh>
 #include <aurora/pipeline/SceneEnvironmentPass.slangh>
 #define AURORA_MEDIUM_TRANSMITTANCE_TEXTURE gMediumTransmittance
 #define AURORA_MEDIUM_CLOUD_OPTICAL_TEXTURE gCloudOpticalDepth
@@ -29,10 +28,11 @@ FacadeVarying VSMain(float3 position : POSITION, float3 normal : NORMAL)
 #endif
 {
     FacadeVarying result;
+    float4x4 objectWorld = LoadSceneObjectWorld(gDrawPush.objectIndex);
 #if INSTANCED
-    float4x4 drawWorld = mul(gSceneBatch.world, InstanceMatrix(instanceId));
+    float4x4 drawWorld = mul(objectWorld, InstanceMatrix(instanceId));
 #else
-    float4x4 drawWorld = gSceneBatch.world;
+    float4x4 drawWorld = objectWorld;
 #endif
     float3x3 linearWorld = (float3x3)drawWorld;
     float3 wNormal = mul(linearWorld, normal);
@@ -188,7 +188,7 @@ float4 FSMain(FacadeVarying input) : SV_Target
         float3 toLight  = dirKind.w == 1.0 ? -dirKind.xyz : normalize(posRange.xyz - input.worldPosition);
         float lightScale = coneFl.z > 0.5 ? coneFl.w : SURFACE_PI;
         float shadow = gSceneLighting.shadowControl.x == float(i + 1u)
-            ? SampleDirectionalShadow(input.worldPosition, N, toLight, input.position.xy, gSceneSurface.surface.x)
+            ? SampleDirectionalShadow(input.worldPosition, N, toLight, input.position.xy, DrawReceivesShadow() ? 1.0 : 0.0, gOpaquePass.cameraPosition.xyz)
             : 1.0;
         float3 transmission = dirKind.w == 1.0 ? MediumSurfaceTransmittance(medium, input.worldPosition, toLight) : float3(1.0, 1.0, 1.0);
         radiance += SurfaceDirectBrdf(N, eye, toLight, baseColor, roughness, metallic)

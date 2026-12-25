@@ -392,9 +392,19 @@ namespace sky::aurora {
     } // namespace
 
     ShaderParameterTransaction::ShaderParameterTransaction(const Shader &source, uint32_t targetSet, const ShaderParameterTransactionState &initial)
-        : shader(source), set(targetSet), staged(initial)
+        : reflection(source.GetReflection()), parameters(source.GetParameterTable()), shader(&source), set(targetSet), staged(initial)
     {
-        if (!shader.GetParameterTable().generation)
+        if (!parameters.generation)
+            Fail("Parameter transaction requires an initialized shader parameter table");
+    }
+
+    ShaderParameterTransaction::ShaderParameterTransaction(const ShaderReflection                &sourceReflection,
+                                                           const ShaderParameterTable            &sourceParameters,
+                                                           uint32_t                               targetSet,
+                                                           const ShaderParameterTransactionState &initial)
+        : reflection(sourceReflection), parameters(sourceParameters), shader(nullptr), set(targetSet), staged(initial)
+    {
+        if (!parameters.generation)
             Fail("Parameter transaction requires an initialized shader parameter table");
     }
 
@@ -412,7 +422,7 @@ namespace sky::aurora {
     {
         if (!Open())
             return Fail("Parameter transaction is closed or failed");
-        const auto status = shader.GetParameterTable().Resolve(name, set, handle);
+        const auto status = parameters.Resolve(name, set, handle);
         if (status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE)
             return Fail("Unknown or ambiguous parameter name");
         return true;
@@ -423,7 +433,7 @@ namespace sky::aurora {
         if (!Resolve(name, handle))
             return nullptr;
         const ShaderParameterEntry *entry = nullptr;
-        shader.GetParameterTable().Resolve(handle, entry);
+        parameters.Resolve(handle, entry);
         if (!entry || entry->kind != ShaderParameterKind::RESOURCE) {
             Fail("Parameter name does not identify a resource");
             return nullptr;
@@ -447,7 +457,7 @@ namespace sky::aurora {
     ShaderParameterWriteResult ShaderParameterTransaction::WriteData(ShaderParameterHandle handle, const ShaderDataValue &value)
     {
         const ShaderParameterEntry *entry  = nullptr;
-        const auto                  lookup = shader.GetParameterTable().Resolve(handle, entry);
+        const auto                  lookup = parameters.Resolve(handle, entry);
         if (!Open() || handle.set != set || (lookup != ShaderParameterLookup::READY && lookup != ShaderParameterLookup::INACTIVE) || !entry) {
             Fail("Stale or out-of-scope parameter handle");
             return {};
@@ -472,19 +482,19 @@ namespace sky::aurora {
             Fail("WriteBlock requires a named uniform block");
             return {};
         }
-        const auto *block = ParameterBlock(shader.GetReflection(), set, entry->binding, entry->active);
+        const auto *block = ParameterBlock(reflection, set, entry->binding, entry->active);
         if (!block || bytes.size() != schema.size) {
             Fail("CPU block schema or byte range is incompatible");
             return {};
         }
-        if (entry->active) {
-            if (!shader.GetUniformPlan(set, entry->binding, schema, error)) {
+        if (entry->active && shader) {
+            if (!shader->GetUniformPlan(set, entry->binding, schema, error)) {
                 Fail("CPU block schema is incompatible");
                 return {};
             }
         } else {
             UniformUploadPlan checked;
-            if (!BuildUniformUploadPlan(schema, *block, shader.GetParameterTable().generation, checked, error)) {
+            if (!BuildUniformUploadPlan(schema, *block, parameters.generation, checked, error)) {
                 Fail("CPU block schema is incompatible");
                 return {};
             }
@@ -513,7 +523,7 @@ namespace sky::aurora {
     ShaderParameterWriteResult ShaderParameterTransaction::WriteResource(Name name, ShaderResourceType type, uint32_t token, uint32_t arrayElement)
     {
         const auto *entry    = Resource(name);
-        const auto *resource = entry ? ParameterResource(shader.GetReflection(), set, entry->binding, entry->active) : nullptr;
+        const auto *resource = entry ? ParameterResource(reflection, set, entry->binding, entry->active) : nullptr;
         if (!resource || ParameterBaseType(resource->type) != ParameterBaseType(type) || arrayElement >= resource->count || token == UINT32_MAX) {
             Fail("Invalid named resource semantic type, element or token");
             return {};
@@ -530,9 +540,16 @@ namespace sky::aurora {
     }
     bool ValidateShaderParameterState(const Shader &shader, uint32_t set, const ShaderParameterTransactionState &state, std::string &error)
     {
-        if (!shader.GetParameterTable().generation)
+        return ValidateShaderParameterState(shader.GetReflection(), shader.GetParameterTable(), set, state, error);
+    }
+    bool ValidateShaderParameterState(const ShaderReflection                &reflection,
+                                      const ShaderParameterTable            &parameters,
+                                      uint32_t                               set,
+                                      const ShaderParameterTransactionState &state,
+                                      std::string                           &error)
+    {
+        if (!parameters.generation)
             return Invalid(error, "Parameter transaction requires an initialized shader parameter table");
-        const auto &reflection     = shader.GetReflection();
         uint64_t    resourceCount  = 0;
         size_t      fieldProviders = 0, resourceProviders = 0;
         for (const auto &resource : reflection.resources) {
@@ -579,25 +596,27 @@ namespace sky::aurora {
     {
         if (!Open())
             return Fail("Parameter transaction is closed or failed");
-        return ValidateShaderParameterState(shader, set, staged, error);
+        return ValidateShaderParameterState(reflection, parameters, set, staged, error);
     }
     bool ShaderParameterTransaction::Finalize(std::shared_ptr<const ShaderParameterPacket> &out)
     {
         if (!Complete())
             return false;
         auto packet        = std::make_shared<ShaderParameterPacket>();
-        packet->generation = shader.GetParameterTable().generation;
+        packet->generation = parameters.generation;
         packet->set        = set;
-        for (const auto &resource : shader.GetReflection().resources) {
+        for (const auto &resource : reflection.resources) {
             if (resource.set != set)
                 continue;
             if (ParameterBaseType(resource.type) == ShaderResourceType::UNIFORM_BUFFER && !staged.resources.contains({resource.binding, 0})) {
-                const auto                                          *block  = ParameterBlock(shader.GetReflection(), set, resource.binding, true);
+                const auto                                          *block  = ParameterBlock(reflection, set, resource.binding, true);
                 const auto                                          &fields = staged.fields.at(resource.binding);
                 std::vector<std::pair<std::string, ShaderDataValue>> values(fields.begin(), fields.end());
                 ShaderParameterUniformWrite                          uniform{
                                              .binding = resource.binding, .type = resource.type, .alignment = std::max(256u, block->alignment)};
-                if (!shader.PackUniformData(set, resource.binding, values, uniform.bytes, error))
+                const bool packed = shader ? shader->PackUniformData(set, resource.binding, values, uniform.bytes, error)
+                                           : (block != nullptr && PackShaderData(*block, values, uniform.bytes, error));
+                if (!packed)
                     return Fail("Uniform parameter encoding failed");
                 packet->uniforms.push_back(std::move(uniform));
             } else {

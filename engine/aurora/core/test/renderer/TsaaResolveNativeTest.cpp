@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/renderer/RendererHost.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
@@ -40,7 +40,7 @@ namespace {
     }
 
     FrameOperationResult Fill(FrameGraphBuildContext &context,
-                              ShaderPtr               shader,
+                              ShaderHandle            shader,
                               GraphImageHandle        image,
                               Vector4                 color,
                               LoadOp                  load       = LoadOp::CLEAR,
@@ -70,7 +70,7 @@ namespace {
     }
 
     FrameOperationResult Sample(FrameGraphBuildContext &context,
-                                ShaderPtr               shader,
+                                ShaderHandle            shader,
                                 GraphImageHandle        source,
                                 GraphImageHandle        target,
                                 float                   scale,
@@ -98,18 +98,18 @@ namespace {
     }
 
     struct ProbeShaders {
-        ShaderPtr            fill, scalar, sample;
+        ShaderHandle         fill, scalar, sample;
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context)
         {
-            if (fill && scalar && sample)
+            if (fill.IsValid() && scalar.IsValid() && sample.IsValid())
                 return FrameOperationComplete{};
-            const std::string                                        vertex = R"(
+            const std::string                                           vertex = R"(
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
     float2 p = float2((id << 1) & 2, id & 2);
     return float4(p * 2 - 1, 0, 1);
 }
 )";
-            const std::array<std::pair<ShaderPtr *, std::string>, 3> programs{{
+            const std::array<std::pair<ShaderHandle *, std::string>, 3> programs{{
                 {&fill,
                  "#include <aurora/pipeline/OpaquePass.slangh>\n" + vertex + "float4 FSMain() : SV_Target { return gOpaquePass.cameraPosition; }"},
                 {&scalar,
@@ -125,7 +125,7 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
                 auto created = context.CreateShader(program);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                *destination = std::get<ShaderPtr>(created);
+                *destination = std::get<ShaderHandle>(created);
             }
             return FrameOperationComplete{};
         }
@@ -163,14 +163,14 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
             auto result = shaders.Prepare(context);
             if (std::holds_alternative<FrameError>(result))
                 return result;
-            if (reconstruction && (!pattern || !floatBytes)) {
-                const std::string                                        vertex = R"(
+            if (reconstruction && (!pattern.IsValid() || !floatBytes.IsValid())) {
+                const std::string                                           vertex = R"(
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
     float2 p = float2((id << 1) & 2, id & 2);
     return float4(p * 2 - 1, 0, 1);
 }
 )";
-                const std::array<std::pair<ShaderPtr *, std::string>, 2> programs{{
+                const std::array<std::pair<ShaderHandle *, std::string>, 2> programs{{
                     {&pattern, "#include <aurora/pipeline/OpaquePass.slangh>\n" + vertex + R"(
 float4 FSMain(float4 p : SV_Position) : SV_Target {
     float4 parameters = gOpaquePass.cameraPosition;
@@ -196,7 +196,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                     auto created = context.CreateShader(program);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
-                    *destination = std::get<ShaderPtr>(created);
+                    *destination = std::get<ShaderHandle>(created);
                 }
             }
             ShaderFileSystem files;
@@ -205,7 +205,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             for (const auto &[destination, entry] : {std::pair{&resolve, "FSResolve"}, std::pair{&statistics, "FSStatistics"}}) {
                 if (reconstruction && destination != &resolve)
                     continue;
-                if (*destination)
+                if (destination->IsValid())
                     continue;
                 auto program = CompileShaderTechnique(files, context.GetRendererInfo().backend,
                                                       {{"aurora/pipeline/Tsaa.slang", "VSMain"}, {"aurora/pipeline/Tsaa.slang", entry}});
@@ -214,7 +214,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 auto created = context.CreateShader(std::get<RenderTechniqueData>(program));
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                *destination = std::get<ShaderPtr>(created);
+                *destination = std::get<ShaderHandle>(created);
             }
             return FrameOperationComplete{};
         }
@@ -293,7 +293,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             params.options      = {input.hasHistory, input.unknown, 0, 0};
             params.temporal     = {0, 0, 0, input.skySilhouette ? 1.f : 0.f};
             params.exposure     = input.exposure;
-            const auto execute = [&](ShaderPtr shader, std::initializer_list<RasterColorAttachment> destinations,
+            const auto execute = [&](ShaderHandle shader, std::initializer_list<RasterColorAttachment> destinations,
                                      const std::array<GraphImageHandle, 8> &sources, const char *label) -> FrameOperationResult {
                 PassResourceBindings bindings(shared::GetTsaaPassReflection());
                 auto                 result = bindings.UniformData(shared::TsaaPassBindings::gTsaa, params);
@@ -378,8 +378,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
 
     private:
         ProbeShaders shaders;
-        ShaderPtr    resolve, statistics;
-        ShaderPtr    pattern, floatBytes;
+        ShaderHandle resolve, statistics;
+        ShaderHandle pattern, floatBytes;
         bool         reconstruction;
     };
 
@@ -417,7 +417,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
         {
             const auto prepared = shaders.Prepare(context);
-            if (std::holds_alternative<FrameError>(prepared) || !late || compute)
+            if (std::holds_alternative<FrameError>(prepared) || !late || compute.IsValid())
                 return prepared;
             ShaderFileSystem files;
             if (!files.AddVirtualFile("test/ResponseWrite.slang", std::string(HostShaderAttributes) + R"(
@@ -437,7 +437,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             auto shader = context.CreateShader(std::get<RenderTechniqueData>(program));
             if (const auto *error = std::get_if<FrameError>(&shader))
                 return *error;
-            compute = std::get<ShaderPtr>(std::move(shader));
+            compute = std::get<ShaderHandle>(std::move(shader));
             return FrameOperationComplete{};
         }
         FrameOperationResult
@@ -538,7 +538,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
     private:
         bool         late;
         ProbeShaders shaders;
-        ShaderPtr    compute;
+        ShaderHandle compute;
     };
 
     enum class MeterWrite : uint8_t { NONE, COLOR, DEPTH, REACTIVE, END };

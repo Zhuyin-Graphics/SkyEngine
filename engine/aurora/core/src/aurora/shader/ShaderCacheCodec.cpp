@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace sky::aurora {
@@ -240,9 +241,19 @@ namespace sky::aurora {
         }
         bool ReadKey(Reader &r, ShaderCacheKey &v)
         {
-            return r.U64(v.sourceHash) && r.U64(v.variantHash) && r.U64(v.layoutFp) && r.U64(v.schemaFp) && r.U64(v.toolchainFp) &&
-                   r.U64(v.entryHash) && r.U32(v.target) && r.U32(v.stage) && r.Str(v.sourcePath) && r.Str(v.sourceEntry) &&
-                   ReadList(r, v.variants, ReadVariant) && ReadEnvironment(r, v.environment) && ReadProducer(r, v.producer);
+            ShaderTarget       target = ShaderTarget::SPIRV;
+            ShaderStageFlagBit stage  = ShaderStageFlagBit::VS;
+            if (!r.U64(v.sourceHash) || !r.U64(v.variantHash) || !r.U64(v.layoutFp) || !r.U64(v.schemaFp) || !r.U64(v.toolchainFp) ||
+                !r.U64(v.entryHash) || !r.Enum(target) || !ReadStage(r, stage) || !r.Str(v.sourcePath) || !r.Str(v.sourceEntry) ||
+                !ReadList(r, v.variants, ReadVariant) || !ReadEnvironment(r, v.environment) || !ReadProducer(r, v.producer)) {
+                return false;
+            }
+            if (target != v.environment.target) {
+                return false;
+            }
+            v.target = static_cast<uint32_t>(target);
+            v.stage  = static_cast<uint32_t>(stage);
+            return true;
         }
         void WriteSchema(Writer &w, const ShaderVariantSchema &v)
         {
@@ -401,6 +412,8 @@ namespace sky::aurora {
                 w.U32(p.stageFlags.value);
                 w.U32(p.offset);
                 w.U32(p.size);
+                w.U32(p.nativeRegister);
+                w.U32(p.nativeSpace);
             });
             for (const auto size : v.threadGroupSize) {
                 w.U32(size);
@@ -409,7 +422,7 @@ namespace sky::aurora {
         bool ReadReflection(Reader &r, ShaderReflection &v)
         {
             uint32_t stages = 0;
-            if (!r.U32(v.protocolVersion) || !r.Enum(v.kind) || !r.Enum(v.bindingModel) || !r.Enum(v.usage) || !r.U32(stages) ||
+            if (!r.U32(v.protocolVersion) || v.protocolVersion != ShaderReflection::kProtocolVersion || !r.Enum(v.kind) || !r.Enum(v.bindingModel) || !r.Enum(v.usage) || !r.U32(stages) ||
                 !r.Bool(v.complete) ||
                 !ReadList(r, v.vertexInputs,
                           [](Reader &r, ShaderVertexInput &input) {
@@ -428,7 +441,7 @@ namespace sky::aurora {
                           }) ||
                 !ReadList(r, v.pushConstants, [](Reader &r, PushConstantRange &p) {
                     uint32_t stages = 0;
-                    if (!r.U32(stages) || !r.U32(p.offset) || !r.U32(p.size)) {
+                    if (!r.U32(stages) || !r.U32(p.offset) || !r.U32(p.size) || !r.U32(p.nativeRegister) || !r.U32(p.nativeSpace)) {
                         return false;
                     }
                     p.stageFlags = ShaderStageFlags(stages);
@@ -446,6 +459,60 @@ namespace sky::aurora {
             return ValidateShaderReflection(v, error);
         }
     } // namespace
+    bool ValidateIndex(const ShaderCacheIndex &index)
+    {
+        if (index.formatVersion != ShaderCacheIndex::kFormatVersion) {
+            return false;
+        }
+        std::unordered_set<std::string> paths;
+        paths.reserve(index.paths.size());
+        for (const auto &path : index.paths) {
+            if (path.first.find('\0') != std::string::npos || !paths.insert(path.first).second) {
+                return false;
+            }
+            if (!path.second.schema.Validate() || path.second.schemaFp != HashSchema(path.second.schema)) {
+                return false;
+            }
+            std::unordered_map<uint64_t, std::vector<size_t>> seenPublished;
+            seenPublished.reserve(path.second.artifacts.size());
+            for (size_t i = 0; i < path.second.artifacts.size(); ++i) {
+                const auto &pair   = path.second.artifacts[i];
+                const auto &record = pair.second;
+                std::string error;
+                if (pair.first != ArtifactKey(PublishedRequest(record.key)) || !ValidateCacheRecord(record, error)) {
+                    return false;
+                }
+                if (record.key.sourcePath != path.first || record.key.schemaFp != path.second.schemaFp) {
+                    return false;
+                }
+                if (record.selections.empty()) {
+                    return false;
+                }
+                for (const auto &selection : record.selections) {
+                    ShaderVariant values;
+                    values.entries.reserve(selection.size());
+                    for (const auto &value : selection)
+                        values.entries.push_back({Name(value.name.c_str()), value.value, value.type});
+                    std::vector<ShaderVariantValue> canonical;
+                    if (!CanonicalShaderVariants(&values, path.second.schema, record.key.environment.target, canonical) || canonical != selection)
+                        return false;
+                    for (const auto &codeValue : record.key.variants)
+                        if (std::ranges::find(selection, codeValue) == selection.end())
+                            return false;
+                }
+                const auto req    = PublishedRequest(record.key);
+                auto      &bucket = seenPublished[pair.first];
+                for (const size_t prior : bucket) {
+                    if (PublishedRequest(path.second.artifacts[prior].second.key) == req) {
+                        return false;
+                    }
+                }
+                bucket.push_back(i);
+            }
+        }
+        return true;
+    }
+
     std::vector<uint8_t> EncodeIndex(const ShaderCacheIndex &index)
     {
         Writer w;
@@ -455,10 +522,9 @@ namespace sky::aurora {
             w.U64(p.second.schemaFp);
             WriteSchema(w, p.second.schema);
             WriteList(w, p.second.artifacts, [](Writer &w, const auto &a) {
+                // v12 omits redundant compileHash and ShaderCacheKey; DecodeIndex derives both from identity.
                 w.U64(a.first);
-                w.U64(a.second.compileHash);
                 w.U64(a.second.artifactId);
-                WriteKey(w, a.second.key);
                 WriteIdentity(w, a.second.identity);
                 WriteList(w, a.second.sourceDeps, WriteString);
                 WriteList(w, a.second.selections, [](Writer &w, const auto &selection) { WriteList(w, selection, WriteVariant); });
@@ -478,46 +544,22 @@ namespace sky::aurora {
                               return false;
                           }
                           return ReadList(r, p.second.artifacts, [](Reader &r, auto &a) {
-                              std::string error;
-                              return r.U64(a.first) && r.U64(a.second.compileHash) && r.U64(a.second.artifactId) && ReadKey(r, a.second.key) &&
-                                     ReadIdentity(r, a.second.identity) && ReadList(r, a.second.sourceDeps, ReadString) &&
-                                     ReadList(r, a.second.selections,
-                                              [](Reader &r, auto &selection) { return ReadList(r, selection, ReadVariant); }) &&
-                                     a.first == ArtifactKey(PublishedRequest(a.second.key)) && ValidateCacheRecord(a.second, error);
+                              if (!r.U64(a.first) || !r.U64(a.second.artifactId) || !ReadIdentity(r, a.second.identity) ||
+                                  !ReadList(r, a.second.sourceDeps, ReadString) ||
+                                  !ReadList(r, a.second.selections,
+                                            [](Reader &r, auto &selection) { return ReadList(r, selection, ReadVariant); })) {
+                                  return false;
+                              }
+                              a.second.key         = MakeCacheKeyFromIdentity(a.second.identity);
+                              a.second.compileHash = CompileHash(a.second.key);
+                              return true;
                           });
                       }) ||
             r.position != bytes.size()) {
             return false;
         }
-        std::unordered_set<std::string> paths;
-        for (const auto &path : index.paths) {
-            if (!paths.insert(path.first).second) {
-                return false;
-            }
-            for (size_t i = 0; i < path.second.artifacts.size(); ++i) {
-                const auto &record = path.second.artifacts[i].second;
-                if (record.key.sourcePath != path.first || record.key.schemaFp != path.second.schemaFp) {
-                    return false;
-                }
-                if (record.selections.empty())
-                    return false;
-                for (const auto &selection : record.selections) {
-                    ShaderVariant values;
-                    for (const auto &value : selection)
-                        values.entries.push_back({Name(value.name.c_str()), value.value, value.type});
-                    std::vector<ShaderVariantValue> canonical;
-                    if (!CanonicalShaderVariants(&values, path.second.schema, record.key.environment.target, canonical) || canonical != selection)
-                        return false;
-                    for (const auto &codeValue : record.key.variants)
-                        if (std::ranges::find(selection, codeValue) == selection.end())
-                            return false;
-                }
-                for (size_t j = 0; j < i; ++j) {
-                    if (PublishedRequest(path.second.artifacts[j].second.key) == PublishedRequest(record.key)) {
-                        return false;
-                    }
-                }
-            }
+        if (!ValidateIndex(index)) {
+            return false;
         }
         out = std::move(index);
         return true;

@@ -60,6 +60,9 @@ namespace sky::aurora {
         samplerDesc.lodMinClamp   = desc.minLod;
         samplerDesc.lodMaxClamp   = desc.maxLod;
         samplerDesc.maxAnisotropy = anisotropyEnabled ? static_cast<NSUInteger>(desc.maxAnisotropy) : 1U;
+        if (@available(macOS 11.0, iOS 13.0, *)) {
+            samplerDesc.supportArgumentBuffers = YES;
+        }
 
         auto *nativeSampler = [metalDevice newSamplerStateWithDescriptor:samplerDesc];
 

@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <array>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/DirectFrameContext.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
@@ -37,20 +37,92 @@ namespace sky::aurora::test {
     inline constexpr uint32_t kSize    = 8;
     inline constexpr uint64_t kGraphId = 1;
 
+    inline std::unique_ptr<IRenderBackend> CreateTestMetalBackend(Device *device, uint32_t inflightFrames = 1)
+    {
+        RenderBackendInit init{};
+        init.inflightFrames = inflightFrames;
+        auto created        = device->CreateRenderBackend(init);
+        if (!std::holds_alternative<std::unique_ptr<IRenderBackend>>(created))
+            return {};
+        return std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    }
+
+    inline BufferHandle CreateTestBuffer(IRenderBackend &backend, const Buffer::Descriptor &desc)
+    {
+        BackendBufferDesc bdesc{};
+        bdesc.size   = desc.size;
+        bdesc.usage  = desc.usage;
+        bdesc.memory = desc.memory;
+        auto res     = backend.CreateBuffer(bdesc);
+        return std::holds_alternative<BufferHandle>(res) ? std::get<BufferHandle>(res) : BufferHandle{};
+    }
+
+    inline ImageHandle CreateTestImage(IRenderBackend &backend, const Image::Descriptor &desc)
+    {
+        BackendImageDesc idesc{};
+        idesc.imageType   = desc.imageType;
+        idesc.format      = desc.format;
+        idesc.extent      = desc.extent;
+        idesc.mipLevels   = desc.mipLevels;
+        idesc.arrayLayers = desc.arrayLayers;
+        idesc.samples     = desc.samples;
+        idesc.usage       = desc.usage;
+        idesc.viewUsage   = desc.viewUsage;
+        idesc.memory      = desc.memory;
+        auto res          = backend.CreateImage(idesc);
+        return std::holds_alternative<ImageHandle>(res) ? std::get<ImageHandle>(res) : ImageHandle{};
+    }
+
+    inline SamplerHandle CreateTestSampler(IRenderBackend &backend, const Sampler::Descriptor &desc = {})
+    {
+        BackendSamplerDesc sdesc{};
+        sdesc.magFilter        = desc.magFilter;
+        sdesc.minFilter        = desc.minFilter;
+        sdesc.mipmapMode       = desc.mipmapMode;
+        sdesc.addressModeU     = desc.addressModeU;
+        sdesc.addressModeV     = desc.addressModeV;
+        sdesc.addressModeW     = desc.addressModeW;
+        sdesc.minLod           = desc.minLod;
+        sdesc.maxLod           = desc.maxLod;
+        sdesc.maxAnisotropy    = desc.maxAnisotropy;
+        sdesc.anisotropyEnable = desc.anisotropyEnable;
+        auto res               = backend.CreateSampler(sdesc);
+        return std::holds_alternative<SamplerHandle>(res) ? std::get<SamplerHandle>(res) : SamplerHandle{};
+    }
+
+    inline void RegisterGraphShader(FrameGraphData &data, IRenderBackend &backend, ShaderHandle shader)
+    {
+        for (const auto &entry : data.shaders)
+            if (entry.handle == shader)
+                return;
+        data.shaders.push_back({shader, backend.GetShaderReflection(shader)});
+    }
+
+    inline void RegisterGraphSampler(FrameGraphData &data, IRenderBackend &backend, SamplerHandle sampler)
+    {
+        for (const auto &entry : data.samplers)
+            if (entry.handle == sampler)
+                return;
+        if (const auto desc = backend.GetSamplerDesc(sampler))
+            data.samplers.push_back({sampler, *desc});
+    }
+
     inline std::shared_ptr<const FrozenFrameGraph>
-    BuildClearReadbackGraph(const ImagePtr &image, const Image::Descriptor &imageDesc, const BufferPtr &readback)
+    BuildClearReadbackGraph(ImageHandle image, const Image::Descriptor &imageDesc, BufferHandle readback,
+                            BufferUsageFlags readbackUsage = BufferUsageFlagBit::TRANSFER_DST)
     {
         FrameGraphData data;
 
         FrameGraphBuffer buffer;
         buffer.buffer  = readback;
+        buffer.usage   = readbackUsage;
         buffer.size    = kSize * kSize * 4;
         buffer.initial = CopyBufferState::COMMON;
         buffer.final   = CopyBufferState::HOST_READ;
         data.buffers.push_back(buffer);
 
         FrameGraphImage target;
-        target.image      = FrameImageReference(image);
+        target.image      = image;
         target.descriptor = imageDesc;
         target.initial    = ImageLayout::UNDEFINED;
         target.final      = ImageLayout::TRANSFER_SRC;
@@ -74,7 +146,7 @@ namespace sky::aurora::test {
         return std::make_shared<const FrozenFrameGraph>(kGraphId, std::move(data));
     }
 
-    inline ShaderPtr MakeMetalFixtureShader(Device *device, const char *source, ShaderReflection reflection, bool graphics)
+    inline ShaderHandle MakeMetalFixtureShader(IRenderBackend &backend, const char *source, ShaderReflection reflection, bool graphics)
     {
         std::vector<ShaderBindingPolicy> policies;
         for (auto &resource : reflection.resources) {
@@ -87,33 +159,27 @@ namespace sky::aurora::test {
         }
         reflection.declarations   = reflection.resources;
         reflection.declaredBlocks = reflection.blocks;
-        auto makeFunction         = [&](ShaderStageFlagBit stage, const char *entry) {
+        auto makeArtifact         = [&](ShaderStageFlagBit stage, const char *entry) {
             auto target = reflection;
             std::erase_if(target.resources, [&](const auto &resource) { return !resource.stages.TestBit(stage); });
             for (auto &resource : target.resources)
                 resource.stages = stage;
             std::erase_if(target.blocks, [&](const auto &block) {
                 return std::none_of(target.resources.begin(), target.resources.end(),
-                                            [&](const auto &resource) { return resource.set == block.set && resource.binding == block.binding; });
+                                    [&](const auto &resource) { return resource.set == block.set && resource.binding == block.binding; });
             });
             std::erase_if(target.nativeBindings, [&](const auto &binding) { return binding.stage != stage; });
-            const auto *bytes    = reinterpret_cast<const uint8_t *>(source);
-            auto        artifact = MakeTestShaderArtifact(ShaderTarget::MSL, stage, {bytes, std::strlen(source)}, entry, std::move(target));
-            if (!artifact)
-                return ShaderFunctionPtr{};
-            ShaderFunction::Descriptor descriptor{};
-            descriptor.stage    = stage;
-            descriptor.artifact = std::move(artifact);
-            return ShaderFunctionPtr(device->CreateShaderFunction(descriptor));
+            const auto *bytes = reinterpret_cast<const uint8_t *>(source);
+            return MakeTestShaderArtifact(ShaderTarget::MSL, stage, {bytes, std::strlen(source)}, entry, std::move(target));
         };
-        auto first    = makeFunction(graphics ? ShaderStageFlagBit::VS : ShaderStageFlagBit::CS, graphics ? "VSMain" : "CSMain");
-        auto fragment = graphics ? makeFunction(ShaderStageFlagBit::FS, "FSMain") : ShaderFunctionPtr{};
+        auto first    = makeArtifact(graphics ? ShaderStageFlagBit::VS : ShaderStageFlagBit::CS, graphics ? "VSMain" : "CSMain");
+        auto fragment = graphics ? makeArtifact(ShaderStageFlagBit::FS, "FSMain") : ShaderStageArtifactPtr{};
         if (!first || (graphics && !fragment))
             return {};
         ShaderReflection program;
         std::string      error;
-        if (!MergeShaderReflections(first->GetArtifact()->reflection, program, error) ||
-            (fragment && !MergeShaderReflections(fragment->GetArtifact()->reflection, program, error)))
+        if (!MergeShaderReflections(first->reflection, program, error) ||
+            (fragment && !MergeShaderReflections(fragment->reflection, program, error)))
             return {};
         for (const auto &policy : policies) {
             const auto found = std::find_if(program.resources.begin(), program.resources.end(),
@@ -122,15 +188,14 @@ namespace sky::aurora::test {
                 return {};
             found->type = policy.type;
         }
-        Shader::Descriptor descriptor{};
-        if (graphics) {
-            descriptor.vs = first.Get();
-            descriptor.ps = fragment.Get();
-        } else
-            descriptor.cs = first.Get();
-        descriptor.reflection      = &program;
-        descriptor.bindingPolicies = std::move(policies);
-        return ShaderPtr(device->CreateShader(descriptor));
+        BackendShaderDesc desc{};
+        desc.stages.push_back(std::move(first));
+        if (fragment)
+            desc.stages.push_back(std::move(fragment));
+        desc.reflection      = std::move(program);
+        desc.bindingPolicies = std::move(policies);
+        auto res             = backend.CreateShader(desc);
+        return std::holds_alternative<ShaderHandle>(res) ? std::get<ShaderHandle>(res) : ShaderHandle{};
     }
 
     inline ShaderBlockLayout FixtureUniformBlock(uint32_t set, uint32_t binding, const char *name, bool vector)
@@ -153,7 +218,8 @@ namespace sky::aurora::test {
         return block;
     }
 
-    inline ShaderPtr MakeFullscreenShader(Device *device, const char *fragmentSource = nullptr, const ShaderReflection *reflectionOverride = nullptr)
+    inline ShaderHandle MakeFullscreenShader(IRenderBackend &backend, const char *fragmentSource = nullptr,
+                                             const ShaderReflection *reflectionOverride = nullptr)
     {
         const char *source = R"MSL(
 #include <metal_stdlib>
@@ -172,18 +238,37 @@ fragment float4 FSMain(VOut in [[stage_in]]) {
         if (fragmentSource != nullptr)
             source = fragmentSource;
 
-        return MakeMetalFixtureShader(device, source, reflectionOverride ? *reflectionOverride : ShaderReflection{}, true);
+        return MakeMetalFixtureShader(backend, source, reflectionOverride ? *reflectionOverride : ShaderReflection{}, true);
     }
 
-    inline bool WaitForCompletion(DeviceFrameContext &context)
+    inline bool WaitForCompletion(IRenderBackend &backend, FrameCompletion *outCompletion = nullptr)
     {
         for (uint32_t i = 0; i < 2000; ++i) {
             std::array<FrameCompletion, 1> completion{};
-            if (context.PollCompleted(completion) != 0)
+            if (backend.PollCompletedFrames(completion) != 0) {
+                if (outCompletion)
+                    *outCompletion = completion[0];
                 return completion[0].status == FrameCompletionStatus::COMPLETE;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return false;
+    }
+
+    inline bool SubmitAndReadback(IRenderBackend &backend, std::unique_ptr<RecordedFrame> &recorded, BufferHandle readback, uint64_t size,
+                                  std::vector<uint8_t> &outBytes, FrameCompletion *outCompletion = nullptr)
+    {
+        const ReadbackRequest req{1u, ReadbackKind::BUFFER, readback, {}, 0u, size};
+        const auto            submitted = backend.SubmitFrame(recorded, {}, {&req, 1});
+        if (!std::holds_alternative<SubmissionAccepted>(submitted))
+            return false;
+        if (!WaitForCompletion(backend, outCompletion))
+            return false;
+        const auto readbacks = backend.ConsumeCompletedReadbacks();
+        if (readbacks.size() != 1u || !readbacks[0].succeeded)
+            return false;
+        outBytes = readbacks[0].payload;
+        return outBytes.size() == size;
     }
 } // namespace sky::aurora::test
 

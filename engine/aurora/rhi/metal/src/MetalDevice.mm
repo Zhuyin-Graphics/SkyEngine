@@ -17,9 +17,12 @@
 #include <MetalSync.h>
 #include <core/logger/Logger.h>
 
+#include "MetalBindlessTable.h"
 #include "MetalBlitHelper.h"
+#include <algorithm>
 #include <common/FrameTransientPool.h>
-#include <rdg/MetalDeviceFrameContext.h>
+#include <rdg/MetalRenderBackend.h>
+#include <thread>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -90,15 +93,21 @@ namespace sky::aurora {
         }
     }
 
-    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst)
+    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst), bindlessTable(std::make_unique<MetalBindlessTable>(*this))
     {
     }
 
     MetalDevice::~MetalDevice()
     {
+        WaitIdle();
+        if (bindlessTable) {
+            bindlessTable->Shutdown();
+        }
+        blitHelper.reset();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         transientPool.reset();
+        bindlessTable.reset();
         for (auto &q : queues) {
             q.reset();
         }
@@ -162,15 +171,23 @@ namespace sky::aurora {
             if (@available(macOS 10.15, iOS 13.0, *))
                 capability.supportsTransientHeapAliasing = true;
             // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
-            feature.meshShader = [mtlDevice supportsFamily:MTLGPUFamilyApple7] || [mtlDevice supportsFamily:MTLGPUFamilyMac2];
+            feature.meshShader = SupportsMetalFamily7OrMac2(mtlDevice);
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
-            feature.framebufferFetch                     = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                feature.framebufferFetch = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            } else {
+                feature.framebufferFetch = false;
+            }
             capability.supportsMemoryless                = feature.framebufferFetch;
             capability.supportsTileLocalRead             = feature.framebufferFetch;
             capability.supportsDepthTileLocalRead        = false;
             capability.tileLocalReadRequiresAlignedSlots = true;
             if (feature.framebufferFetch) {
-                capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                if (@available(macOS 10.15, iOS 13.0, *)) {
+                    capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                } else {
+                    capability.maxTileColorBytesPerPixel = 32u;
+                }
             } else {
                 capability.maxTileColorBytesPerPixel = 0u;
             }
@@ -178,10 +195,14 @@ namespace sky::aurora {
             feature.firstInstanceIndirect = true;
             // Metal loops the requested count through indirect encoders.
             feature.multiDrawIndirect = true;
-            // tier2 bindless argument-buffer heap needs shader-side argument
-            // buffer emission, which the slang MSL path does not produce yet
             feature.descriptorHeap     = false;
             feature.descriptorIndexing = false;
+            if (bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+                (void)bindlessTable->Init(4096u, 256u);
+            }
+            capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+            capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+            capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
         }
     }
 
@@ -242,6 +263,31 @@ namespace sky::aurora {
     Sampler *MetalDevice::CreateSampler(const Sampler::Descriptor &desc)
     {
         return CreateAndInit<MetalSampler>(*this, desc);
+    }
+
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
+    {
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    MetalDevice::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    FrameOperationResult MetalDevice::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
     }
 
     ResourceGroup *MetalDevice::CreateResourceGroup(const ResourceGroup::Descriptor &desc)
@@ -346,12 +392,16 @@ namespace sky::aurora {
         return result;
     }
 
-    DeviceFrameContext *MetalDevice::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> MetalDevice::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<MetalDeviceFrameContext>(this, info);
+        auto backend = std::make_unique<MetalRenderBackend>(*this);
+        if (!backend->InitBase(init)) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize MetalRenderBackend"};
+        }
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
-    DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
+    DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DirectFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info);
     }

@@ -1,5 +1,5 @@
 //
-// ShaderVariant implementation: bitmask key, schema validation, and hash.
+// ShaderVariant implementation: schema validation, canonicalization, and hashing.
 //
 
 #include <aurora/rhi/Shader.h>
@@ -139,11 +139,14 @@ namespace sky::aurora {
         for (const auto &entry : shader.entries) {
             if (auto existing = std::ranges::find(merged.entries, entry.key, &ShaderVariantSchema::Entry::key); existing != merged.entries.end()) {
                 if (entry.domain != ShaderVariantDomain::PIPELINE || entry.bitWidth != existing->bitWidth ||
-                    entry.defaultValue != existing->defaultValue || entry.type != existing->type) {
+                    entry.defaultValue != existing->defaultValue || entry.type != existing->type ||
+                    (!existing->symbol.Empty() && !entry.symbol.Empty() && existing->symbol != entry.symbol)) {
                     merged.totalBits = UINT32_MAX;
                     return merged;
                 }
-                existing->symbol = entry.symbol;
+                if (!entry.symbol.Empty()) {
+                    existing->symbol = entry.symbol;
+                }
             } else {
                 append(entry);
             }
@@ -324,29 +327,9 @@ namespace sky::aurora {
         return s;
     }
 
-    std::string ShaderVariantKey::ToString(const ShaderVariantSchema &schema) const
-    {
-        return ToString(schema, 0);
-    }
-
-    std::string ShaderVariantKey::ToString(const ShaderVariantSchema &schema, uint16_t baseOffset) const
-    {
-        if (uint32_t(baseOffset) + schema.totalBits > kMaxBits || !schema.Validate())
-            return "<unrepresentable packed variant>";
-        std::string s;
-        for (const auto &entry : schema.entries) {
-            if (!s.empty()) {
-                s += ", ";
-            }
-            const uint16_t abs = static_cast<uint16_t>(baseOffset + schema.EntryAbsoluteOffset(entry));
-            s += std::string(entry.key.GetStr()) + "=" + std::to_string(GetBits(abs, entry.bitWidth));
-        }
-        return s;
-    }
-
     bool ShaderVariantSchema::Validate(std::string *error) const
     {
-        if (totalBits > kMaxLogicalBits || entries.size() > kMaxEntries || pipelineReservedBits > ShaderVariantKey::kMaxBits) {
+        if (totalBits > kMaxLogicalBits || entries.size() > kMaxEntries || pipelineReservedBits > kMaxLogicalBits) {
             if (error != nullptr) {
                 *error = "variant schema exceeds the logical metadata budget";
             }
@@ -439,124 +422,6 @@ namespace sky::aurora {
     {
         const Source *source = FindSource(entry.source);
         return static_cast<uint16_t>((source != nullptr ? source->bitOffset : 0) + entry.bitOffset);
-    }
-
-    bool ShaderVariantKey::Set(const ShaderVariantSchema &schema, Name key, uint32_t value)
-    {
-        const auto *entry = schema.FindEntry(key);
-        if (schema.totalBits > kMaxBits || !schema.Validate() || !entry || !ValidateShaderVariantValue(*entry, {key, value, entry->type}))
-            return false;
-        SetBits(schema.EntryAbsoluteOffset(*entry), entry->bitWidth, value);
-        totalBits = schema.totalBits;
-        return true;
-    }
-
-    std::optional<uint32_t> ShaderVariantKey::Get(const ShaderVariantSchema &schema, Name key) const
-    {
-        const auto *entry = schema.FindEntry(key);
-        if (schema.totalBits > kMaxBits || !schema.Validate() || !entry)
-            return {};
-        return GetBits(schema.EntryAbsoluteOffset(*entry), entry->bitWidth);
-    }
-
-    void ShaderVariantKey::SetPipelineBit(uint16_t bitOffset, bool on)
-    {
-        const int word  = bitOffset / 64;
-        const int shift = bitOffset % 64;
-        if (on) {
-            words[word] |= (1ull << shift);
-        } else {
-            words[word] &= ~(1ull << shift);
-        }
-    }
-
-    uint32_t ShaderVariantKey::GetPipelineBit(uint16_t bitOffset) const
-    {
-        const int word  = bitOffset / 64;
-        const int shift = bitOffset % 64;
-        return (words[word] >> shift) & 1u;
-    }
-
-    void ShaderVariantKey::SetVertexSemantics(uint16_t offset, const VertexSemanticMask &mask)
-    {
-        for (uint16_t i = 0; i < kVertexSemanticBits; ++i) {
-            const uint16_t bit   = static_cast<uint16_t>(offset + i);
-            const int      word  = bit / 64;
-            const int      shift = bit % 64;
-            if (mask.mask & (1u << i)) {
-                words[word] |= (1ull << shift);
-            } else {
-                words[word] &= ~(1ull << shift);
-            }
-        }
-    }
-
-    VertexSemanticMask ShaderVariantKey::GetVertexSemantics(uint16_t offset) const
-    {
-        VertexSemanticMask mask;
-        for (uint16_t i = 0; i < kVertexSemanticBits; ++i) {
-            const uint16_t bit   = static_cast<uint16_t>(offset + i);
-            const int      word  = bit / 64;
-            const int      shift = bit % 64;
-            if (words[word] & (1ull << shift)) {
-                mask.mask |= static_cast<uint16_t>(1u << i);
-            }
-        }
-        return mask;
-    }
-
-    ShaderVariantKey &ShaderVariantKey::operator|=(const ShaderVariantKey &other)
-    {
-        words[0] |= other.words[0];
-        words[1] |= other.words[1];
-        totalBits = std::max(totalBits, other.totalBits);
-        return *this;
-    }
-
-    ShaderVariantKey &ShaderVariantKey::operator<<=(uint32_t bits)
-    {
-        if (bits >= 128) {
-            words[0] = 0;
-            words[1] = 0;
-        } else if (bits >= 64) {
-            words[1] = words[0] << (bits - 64);
-            words[0] = 0;
-        } else if (bits > 0) {
-            words[1] = (words[1] << bits) | (words[0] >> (64 - bits));
-            words[0] <<= bits;
-        }
-        totalBits += bits;
-        return *this;
-    }
-
-    uint32_t ShaderVariantKey::GetBits(uint16_t offset, uint8_t width) const
-    {
-        uint32_t value = 0;
-        for (uint8_t i = 0; i < width; ++i) {
-            const uint16_t bit   = static_cast<uint16_t>(offset + i);
-            const int      word  = bit / 64;
-            const int      shift = bit % 64;
-            if (words[word] & (1ull << shift)) {
-                value |= (1u << i);
-            }
-        }
-        return value;
-    }
-
-    void ShaderVariantKey::SetBits(uint16_t offset, uint8_t width, uint32_t value)
-    {
-        const uint32_t mask = width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
-        value &= mask;
-        for (uint8_t i = 0; i < width; ++i) {
-            const uint16_t bit   = static_cast<uint16_t>(offset + i);
-            const int      word  = bit / 64;
-            const int      shift = bit % 64;
-            if (value & (1u << i)) {
-                words[word] |= (1ull << shift);
-            } else {
-                words[word] &= ~(1ull << shift);
-            }
-        }
     }
 
 } // namespace sky::aurora

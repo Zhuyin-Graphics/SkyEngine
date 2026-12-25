@@ -1,19 +1,23 @@
 #include "BloomPass.h"
 #include "GlobalBlock.h"
-#include "SceneBatch.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
+#include "SceneGiTracePass.h"
 #include "SceneLightingPass.h"
+#include "SceneObjectBatch.h"
 #include "SceneSkyProbePass.h"
 #include "SceneTransparentRenderer.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
+#include <aurora/pipeline/SceneBlackboard.h>
 #include "ShaderArtifactTest.h"
 #include "ShaderSourcesFixture.h"
 #include "TransparentPass.h"
 #include <algorithm>
+#include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
+#include <aurora/pipeline/SceneRenderPipeline.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <bit>
@@ -45,12 +49,19 @@ TEST(SceneViewSettingsTest, SceneInputIgnoresPublicTsaaPaddingBytes)
     std::fill(firstBytes.begin() + padding, firstBytes.end(), std::byte{0xA5});
     std::fill(secondBytes.begin() + padding, secondBytes.end(), std::byte{0x5A});
     ASSERT_EQ(first.tsaa, second.tsaa);
-    const auto encoded = SceneViewInput(Name("scene"), {0, 1}, first);
-    EXPECT_EQ(encoded.bytes, SceneViewInput(Name("scene"), {0, 1}, second).bytes);
+    const auto encoded  = SceneViewInput(Name("scene"), {0, 1}, first);
+    const auto encoded2 = SceneViewInput(Name("scene"), {0, 1}, second);
+    EXPECT_TRUE(encoded.bytes.empty());
+    EXPECT_TRUE(encoded2.bytes.empty());
+    const auto *snap1 = CastExtensionSnapshot<SceneViewSnapshot>(encoded.snapshot);
+    const auto *snap2 = CastExtensionSnapshot<SceneViewSnapshot>(encoded2.snapshot);
+    ASSERT_NE(snap1, nullptr);
+    ASSERT_NE(snap2, nullptr);
+    EXPECT_EQ(snap1->settings.tsaa, snap2->settings.tsaa);
     EXPECT_FALSE(CreateSceneRenderFeature(Name("scene"))->Validate(encoded));
 }
 
-TEST(SceneViewSettingsTest, SceneInputPreservesTsaaFieldsAndRejectsMalformedWireValues)
+TEST(SceneViewSettingsTest, SceneInputPreservesTsaaFieldsAndRejectsMalformedSnapshotValues)
 {
     const Name        name("scene");
     const auto        feature = CreateSceneRenderFeature(name);
@@ -63,35 +74,49 @@ TEST(SceneViewSettingsTest, SceneInputPreservesTsaaFieldsAndRejectsMalformedWire
                           .statistics    = true};
     const auto encoded = SceneViewInput(name, {0, 1}, settings);
     ASSERT_FALSE(feature->Validate(encoded));
-    // The six TSAA words precede the three environment resource indices in the owned packet.
-    constexpr size_t wordCount = 6;
-    ASSERT_GE(encoded.bytes.size(), (wordCount + 3) * sizeof(uint32_t));
-    const size_t                    offset = encoded.bytes.size() - (wordCount + 3) * sizeof(uint32_t);
-    std::array<uint32_t, wordCount> words;
-    std::memcpy(words.data(), encoded.bytes.data() + offset, sizeof(words));
-    EXPECT_EQ(words[0], static_cast<uint32_t>(settings.tsaa.mode));
-    EXPECT_EQ(std::bit_cast<float>(words[1]), settings.tsaa.historyWeight);
-    EXPECT_EQ(std::bit_cast<float>(words[2]), settings.tsaa.varianceGamma);
-    EXPECT_EQ(std::bit_cast<float>(words[3]), settings.tsaa.sharpen);
-    EXPECT_EQ(words[4], static_cast<uint32_t>(settings.tsaa.debug));
-    EXPECT_EQ(words[5], 1u);
-    for (const uint32_t statistics : {0u, 1u, 2u, 256u, UINT32_MAX}) {
-        auto changed = encoded;
-        std::memcpy(changed.bytes.data() + offset + 5 * sizeof(uint32_t), &statistics, sizeof(statistics));
-        EXPECT_EQ(feature->Validate(changed).has_value(), statistics > 1);
+    EXPECT_TRUE(encoded.bytes.empty());
+    const auto *snap = CastExtensionSnapshot<SceneViewSnapshot>(encoded.snapshot);
+    ASSERT_NE(snap, nullptr);
+    EXPECT_EQ(snap->settings.tsaa, settings.tsaa);
+
+    for (const auto badMode : {SceneTsaaMode::END, static_cast<SceneTsaaMode>(UINT32_MAX)}) {
+        auto s      = settings;
+        s.tsaa.mode = badMode;
+        EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, s)));
     }
-    for (const auto &[word, value] :
-         {std::pair{0u, static_cast<uint32_t>(SceneTsaaMode::END)}, std::pair{4u, static_cast<uint32_t>(SceneTsaaDebug::END)},
-          std::pair{0u, UINT32_MAX}, std::pair{4u, UINT32_MAX}, std::pair{1u, std::bit_cast<uint32_t>(1.f)},
-          std::pair{2u, std::bit_cast<uint32_t>(0.f)}, std::pair{3u, std::bit_cast<uint32_t>(2.f)}}) {
-        auto changed = encoded;
-        std::memcpy(changed.bytes.data() + offset + word * sizeof(uint32_t), &value, sizeof(value));
-        EXPECT_TRUE(feature->Validate(changed)) << "wire word=" << word << " value=" << value;
+    for (const auto badDebug : {SceneTsaaDebug::END, static_cast<SceneTsaaDebug>(UINT32_MAX)}) {
+        auto s       = settings;
+        s.tsaa.debug = badDebug;
+        EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, s)));
     }
+    {
+        auto s = settings;
+        s.tsaa.historyWeight = 1.f;
+        EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, s)));
+    }
+    {
+        auto s = settings;
+        s.tsaa.varianceGamma = 0.f;
+        EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, s)));
+    }
+    {
+        auto s = settings;
+        s.tsaa.sharpen = 2.f;
+        EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, s)));
+    }
+    auto withTrailingBytes = encoded;
+    withTrailingBytes.bytes.push_back(1u);
+    EXPECT_TRUE(feature->Validate(withTrailingBytes));
+    auto legacyOnly = encoded;
+    legacyOnly.snapshot.reset();
+    legacyOnly.bytes.resize(64u);
+    EXPECT_TRUE(feature->Validate(legacyOnly));
+
     settings.tsaa.statistics = false;
-    auto disabled            = SceneViewInput(name, {0, 1}, settings);
-    std::memcpy(&words[5], disabled.bytes.data() + offset + 5 * sizeof(uint32_t), sizeof(uint32_t));
-    EXPECT_EQ(words[5], 0u);
+    const auto disabled      = SceneViewInput(name, {0, 1}, settings);
+    const auto *disabledSnap = CastExtensionSnapshot<SceneViewSnapshot>(disabled.snapshot);
+    ASSERT_NE(disabledSnap, nullptr);
+    EXPECT_FALSE(disabledSnap->settings.tsaa.statistics);
     EXPECT_FALSE(feature->Validate(disabled));
 }
 
@@ -101,10 +126,14 @@ TEST(SceneViewSettingsTest, RejectsMalformedAndNonFiniteDisplayInputs)
     auto       feature = CreateSceneRenderFeature(name);
     auto       input   = SceneViewInput(name, {0, 1}, {1, 0});
     EXPECT_FALSE(feature->Validate(input));
+    EXPECT_TRUE(input.bytes.empty());
     for (float exposure : {-17.f, 17.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
         EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, {1, exposure})));
     EXPECT_TRUE(feature->Validate(SceneViewInput(name, {0, 1}, {2, 0})));
-    input.bytes.pop_back();
+    input.bytes.push_back(0u);
+    EXPECT_TRUE(feature->Validate(input));
+    input = SceneViewInput(name, {0, 1}, {1, 0});
+    input.snapshot.reset();
     EXPECT_TRUE(feature->Validate(input));
     input = SceneViewInput(name, {0, 1}, {});
     input.outputs.clear();
@@ -317,7 +346,11 @@ TEST(SceneViewSettingsTest, HighlightsRejectInvalidStyleIdentityAndPayload)
     entities.back().entity.generation = 0;
     EXPECT_TRUE(feature->Validate(SceneHighlightInput(name, {0, 1}, entities)));
     auto input = SceneHighlightInput(name, {0, 1}, {});
-    input.bytes.pop_back();
+    EXPECT_TRUE(input.bytes.empty());
+    input.bytes.push_back(0u);
+    EXPECT_TRUE(feature->Validate(input));
+    input = SceneHighlightInput(name, {0, 1}, {});
+    input.snapshot.reset();
     EXPECT_TRUE(feature->Validate(input));
     entities.resize(8193);
     EXPECT_TRUE(feature->Validate(SceneHighlightInput(name, {0, 1}, entities)));
@@ -374,7 +407,6 @@ TEST_P(SceneHighlightUniforms, TargetArtifactsEncodeTypedMaskBatchAndOutlineData
         world.v[i]      = float(i + 21);
     }
     const shared::SelectionMaskParams    mask{projection};
-    const shared::SceneBatchParams       batch{world};
     const shared::SelectionOutlineParams outline{{.1f, .2f, .3f, .4f}, {.5f, .6f, .7f, .8f}, {1280, 720, 3, 0}};
     for (const char *path : {"aurora/pipeline/SelectionMask.slang", "aurora/pipeline/SelectionOutline.slang"}) {
         SCOPED_TRACE(path);
@@ -397,10 +429,13 @@ TEST_P(SceneHighlightUniforms, TargetArtifactsEncodeTypedMaskBatchAndOutlineData
         ShaderParameterHandle handle;
         if (std::string_view(path).ends_with("SelectionMask.slang")) {
             EXPECT_EQ(parameters.Resolve(Name("gSelectionMask.viewProjection"), 1, handle), ShaderParameterLookup::READY);
-            EXPECT_EQ(parameters.Resolve(Name("gSceneBatch.world"), shared::SceneBatchBindings::gSceneBatch.set, handle),
-                      ShaderParameterLookup::READY);
+            const auto objectsIt = std::ranges::find_if(program.resources, [](const ShaderResource &r) {
+                return r.set == shared::SceneObjectBatchBindings::gSceneObjects.set &&
+                       r.binding == shared::SceneObjectBatchBindings::gSceneObjects.binding;
+            });
+            EXPECT_NE(objectsIt, program.resources.end());
+            EXPECT_FALSE(program.pushConstants.empty());
             CheckSelectionUniform(program, shared::SelectionMaskPassBindings::gSelectionMask, mask);
-            CheckSelectionUniform(program, shared::SceneBatchBindings::gSceneBatch, batch);
             PassResourceBindings bindings(shared::GetSelectionMaskPassReflection());
             EXPECT_TRUE(
                 std::holds_alternative<FrameOperationComplete>(bindings.UniformData(shared::SelectionMaskPassBindings::gSelectionMask, mask)));
@@ -425,15 +460,14 @@ INSTANTIATE_TEST_SUITE_P(ShaderTargets, SceneHighlightUniforms, testing::Values(
 TEST(SceneViewSettingsTest, ScenePolicyRequestsOnlyRegisteredChoices)
 {
     ShaderVariantSchema schema;
-    schema.sources   = {{Name("pipeline"), 0, 34}};
-    schema.totalBits = 34;
-    schema.entries   = {
-        {Name("SHADOWS"), Name("pipeline"), 0, 1, 0}, {Name("IBL"), Name("pipeline"), 1, 1, 0}, {Name("CUSTOM"), Name("pipeline"), 2, 32, 17}};
+    schema.sources   = {{Name("pipeline"), 0, 32}};
+    schema.totalBits = 32;
+    schema.entries   = {{Name("CUSTOM"), Name("pipeline"), 0, 32, 17}};
     for (auto &entry : schema.entries)
         entry.domain = ShaderVariantDomain::PIPELINE;
     ASSERT_TRUE(schema.Validate());
     const auto requests = ScenePipelineRequests(schema);
-    ASSERT_EQ(requests.size(), 4u);
+    ASSERT_EQ(requests.size(), 1u);
     for (const auto &request : requests) {
         ShaderVariantSelection selection;
         std::string            error;
@@ -442,8 +476,6 @@ TEST(SceneViewSettingsTest, ScenePolicyRequestsOnlyRegisteredChoices)
         ASSERT_NE(custom, selection.identity.end());
         EXPECT_EQ(custom->value, 17u);
     }
-    schema.entries.erase(schema.entries.begin(), schema.entries.begin() + 2);
-    EXPECT_EQ(ScenePipelineRequests(schema).size(), 1u);
 }
 
 TEST(SceneViewSettingsTest, ScenePassAdvertisesStageSupport)
@@ -481,13 +513,13 @@ namespace {
         {
             return {};
         }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &program) override
+        std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &program) override
         {
             if (program.fragment)
                 shaderRequests.push_back(program.fragment->identity.sourcePath);
             return Unsupported();
         }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override
+        std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &) override
         {
             return Unsupported();
         }
@@ -499,10 +531,11 @@ namespace {
         {
             return Unsupported();
         }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *pipeline) override
+        std::variant<FrameError, ResolvedMaterialBinding>
+        ResolveMaterialBinding(MaterialInstanceResHandle, Name, uint16_t, bool, const ShaderVariant *pipeline) override
         {
             pipelineValues = pipeline ? *pipeline : ShaderVariant{};
-            return std::vector<ResolvedRasterDraw>{};
+            return ResolvedMaterialBinding{};
         }
         std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &) override
         {
@@ -563,8 +596,12 @@ namespace {
         std::vector<std::string>       shaderRequests;
         ShaderVariant                  pipelineValues;
     };
-    class SceneExtensionCapture final : public ISceneRenderExtension {
+    class SceneExtensionCapture final : public ISceneRenderExtension, public ISceneMediumProvider {
     public:
+        const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept override
+        {
+            return interfaceId == SCENE_MEDIUM_PROVIDER_INTERFACE ? static_cast<const ISceneMediumProvider *>(this) : nullptr;
+        }
         bool RequiresSampledDepth() const override
         {
             return sampled;
@@ -585,11 +622,13 @@ namespace {
         Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &payload) override
         {
             ++calls;
-            color    = stage.color;
-            depth    = stage.depth;
-            bytes    = payload.bytes;
-            received = stage.medium;
-            lighting = stage.mediumLighting;
+            color = stage.color;
+            depth = stage.depth;
+            bytes = payload.bytes;
+            if (const auto *bb = BlackboardFromStageContext(stage)) {
+                received = bb->medium;
+                lighting = bb->mediumLighting;
+            }
             if (fail)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Stage rejected"};
             FrameRasterPass pass;
@@ -811,7 +850,7 @@ TEST(SceneViewSettingsTest, MediumIsPerOutputAndSampledDepthIsExplicit)
     EXPECT_TRUE(std::holds_alternative<FrameError>(feature->BuildView(context, view)));
 }
 
-TEST(SceneViewSettingsTest, EnvironmentLightingFlagControlsAuthoredIblVariant)
+TEST(SceneViewSettingsTest, EnvironmentLightingFlagDoesNotEmitUnusedIblVariant)
 {
     SceneStageContext      context;
     const auto             feature = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
@@ -825,8 +864,7 @@ TEST(SceneViewSettingsTest, EnvironmentLightingFlagControlsAuthoredIblVariant)
         settings.environmentEnabled = enabled;
         context.frame->extensions   = {SceneViewInput(Name("scene"), {0, 1}, settings, images)};
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(feature->BuildView(context, view)));
-        const auto ibl = std::ranges::find(context.pipelineValues.entries, Name("IBL"), &ShaderVariantEntry::key);
-        EXPECT_EQ(ibl == context.pipelineValues.entries.end() ? 0u : ibl->value, enabled);
+        EXPECT_TRUE(context.pipelineValues.entries.empty());
     }
 }
 
@@ -883,8 +921,16 @@ TEST(SceneViewSettingsTest, SceneBloomSettingsValidationAndWireEncoding)
     const auto   secBytes   = std::as_writable_bytes(std::span{&second.bloom, 1});
     std::fill(firstBytes.begin() + padding, firstBytes.begin() + nextField, std::byte{0xA5});
     std::fill(secBytes.begin() + padding, secBytes.begin() + nextField, std::byte{0x5A});
-    EXPECT_EQ(SceneViewInput(name, {0, 1}, first).bytes, SceneViewInput(name, {0, 1}, second).bytes);
-    EXPECT_FALSE(feature->Validate(SceneViewInput(name, {0, 1}, first)));
+    const auto encFirst  = SceneViewInput(name, {0, 1}, first);
+    const auto encSecond = SceneViewInput(name, {0, 1}, second);
+    EXPECT_TRUE(encFirst.bytes.empty());
+    EXPECT_TRUE(encSecond.bytes.empty());
+    const auto *snapFirst  = CastExtensionSnapshot<SceneViewSnapshot>(encFirst.snapshot);
+    const auto *snapSecond = CastExtensionSnapshot<SceneViewSnapshot>(encSecond.snapshot);
+    ASSERT_NE(snapFirst, nullptr);
+    ASSERT_NE(snapSecond, nullptr);
+    EXPECT_EQ(snapFirst->settings.bloom, snapSecond->settings.bloom);
+    EXPECT_FALSE(feature->Validate(encFirst));
 
     // Bloom requires HDR when enabled.
     SceneViewSettings ldrBloom = first;
@@ -914,17 +960,13 @@ TEST(SceneViewSettingsTest, SceneBloomSettingsValidationAndWireEncoding)
     EXPECT_FALSE(invalid.SetAnamorphicTint({1.f, 5.f, 1.f}));
     EXPECT_FALSE(ValidateSceneBloom(invalid));
 
-    // Malformed wire bloomEnabled (> 1) must be rejected.
-    const auto encoded = SceneViewInput(name, {0, 1}, first);
-    // 10 bloom words immediately precede the 6 TSAA words + 3 environment resource indices.
-    constexpr size_t bloomOffsetWords = 10 + 6 + 3;
-    ASSERT_GE(encoded.bytes.size(), bloomOffsetWords * sizeof(uint32_t));
-    const size_t bloomOffset = encoded.bytes.size() - bloomOffsetWords * sizeof(uint32_t);
-    for (const uint32_t flag : {0u, 1u, 2u, 99u, UINT32_MAX}) {
-        auto mutated = encoded;
-        std::memcpy(mutated.bytes.data() + bloomOffset, &flag, sizeof(flag));
-        EXPECT_EQ(feature->Validate(mutated).has_value(), flag > 1);
-    }
+    // Trailing wire bytes or missing typed snapshot must be rejected.
+    auto withBytes = encFirst;
+    withBytes.bytes.push_back(1u);
+    EXPECT_TRUE(feature->Validate(withBytes));
+    auto noSnap = encFirst;
+    noSnap.snapshot.reset();
+    EXPECT_TRUE(feature->Validate(noSnap));
 }
 
 TEST(SceneViewSettingsTest, SceneBloomPreparesShadersOnlyWhenEnabled)
@@ -974,32 +1016,43 @@ TEST(SceneViewSettingsTest, SceneBloomPreparesShadersOnlyWhenEnabled)
 
 TEST(SceneViewSettingsTest, TransparentAndBloomPassBindingsDoNotCollideWithInvariantSets)
 {
-    std::set<std::pair<uint32_t, uint32_t>> occupied;
-    const ShaderReflection                 *invariantPasses[]{
+    std::set<std::pair<uint32_t, uint32_t>> occupiedSet0;
+    size_t                                  set0SampledImages = 0u;
+    const ShaderReflection                 *set0Schemas[]{
         &shared::GetGlobalBlockReflection(),
-        &shared::GetTransparentPassReflection(),
         &shared::GetSceneLightingPassReflection(),
         &shared::GetSceneEnvironmentPassReflection(),
         &shared::GetSceneGiPassReflection(),
     };
-    for (const auto *schema : invariantPasses) {
+    for (const auto *schema : set0Schemas) {
         for (const auto &res : schema->resources) {
+            EXPECT_EQ(res.set, 0u) << res.name;
             EXPECT_LT(res.binding, 32u) << res.name;
-            EXPECT_TRUE(occupied.emplace(res.set, res.binding).second)
-                << "Duplicate invariant binding (" << res.set << ", " << res.binding << ") for " << res.name;
+            EXPECT_TRUE(occupiedSet0.emplace(res.set, res.binding).second)
+                << "Duplicate Set 0 binding (" << res.set << ", " << res.binding << ") for " << res.name;
+            if (res.type == ShaderResourceType::SAMPLED_IMAGE) {
+                ++set0SampledImages;
+            }
         }
     }
+    // ViewLit Set 0 leaves at least 7 sampled-image slots for Set 1 + Set 2 within Android Vulkan 1.1's 16-texture limit.
+    EXPECT_LE(set0SampledImages, 9u);
 
-    // GlobalBlock owns Set 0 (including gPointClampSampler for D32 depth reads); TransparentPass stays strictly in Set 1.
     const auto &globalResources = shared::GetGlobalBlockReflection().resources;
     EXPECT_TRUE(std::ranges::all_of(globalResources, [](const auto &res) { return res.set == 0u; }));
     EXPECT_TRUE(std::ranges::any_of(globalResources, [](const auto &res) { return res.name == "gPointClampSampler"; }));
 
+    // TransparentPass and SceneGiTracePass each own independent Pass Set 1 spaces starting at binding 0.
     const auto &transparentResources = shared::GetTransparentPassReflection().resources;
-    EXPECT_TRUE(std::ranges::all_of(transparentResources, [](const auto &res) { return res.set == 1u; }));
+    EXPECT_TRUE(std::ranges::all_of(transparentResources, [](const auto &res) { return res.set == 1u && res.binding < 4u; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColor"; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneDepth"; }));
     EXPECT_TRUE(std::ranges::any_of(transparentResources, [](const auto &res) { return res.name == "gSceneColorSampler"; }));
+
+    const auto &giTraceResources = shared::GetSceneGiTracePassReflection().resources;
+    EXPECT_TRUE(std::ranges::all_of(giTraceResources, [](const auto &res) { return res.set == 1u && res.binding < 6u; }));
+    EXPECT_TRUE(std::ranges::any_of(giTraceResources, [](const auto &res) { return res.name == "gGiNodes"; }));
+    EXPECT_TRUE(std::ranges::any_of(giTraceResources, [](const auto &res) { return res.name == "gVctSource"; }));
 
     // BloomPass exposes a single linear sampler; RGBA32F passes use sampler-free .Load() entry points.
     const auto &bloomResources = shared::GetBloomPassReflection().resources;
@@ -1010,13 +1063,13 @@ TEST(SceneViewSettingsTest, TransparentAndBloomPassBindingsDoNotCollideWithInvar
 TEST(SceneViewSettingsTest, TransparentRendererSortsSafelyWithNaNAndNormalizesVulkanInverseVp)
 {
     const auto makeDraw = [](uint32_t id, float z) {
-        ResolvedRasterDraw d;
-        d.subMesh     = id;
-        d.world       = RenderIdentityMatrix();
-        d.world.v[14] = z;
+        PipelineSceneDraw d;
+        d.item.subMeshIndex = id;
+        d.world             = RenderIdentityMatrix();
+        d.world.v[14]       = z;
         return d;
     };
-    std::vector<ResolvedRasterDraw> draws{
+    std::vector<PipelineSceneDraw> draws{
         makeDraw(1u, -2.f),
         makeDraw(2u, std::numeric_limits<float>::quiet_NaN()),
         makeDraw(3u, -10.f),
@@ -1024,23 +1077,23 @@ TEST(SceneViewSettingsTest, TransparentRendererSortsSafelyWithNaNAndNormalizesVu
     };
     SceneTransparentRenderer::SortDrawsBackToFront(draws, {0.f, 0.f, 0.f});
     ASSERT_EQ(draws.size(), 4u);
-    EXPECT_EQ(draws[0].subMesh, 3u);
-    EXPECT_EQ(draws[1].subMesh, 4u);
-    EXPECT_EQ(draws[2].subMesh, 1u);
-    EXPECT_EQ(draws[3].subMesh, 2u);
+    EXPECT_EQ(draws[0].item.subMeshIndex, 3u);
+    EXPECT_EQ(draws[1].item.subMeshIndex, 4u);
+    EXPECT_EQ(draws[2].item.subMeshIndex, 1u);
+    EXPECT_EQ(draws[3].item.subMeshIndex, 2u);
 
-    // Vulkan logicalToClip leaves Y unflipped (+1); Metal/DX12 flips Y (-1). Both must reconstruct identical top-of-screen world Y.
+    // All backends share unified +Y up clip space (logicalToClip flips Y = -1) and reconstruct identical world Y.
     PreparedViewData view;
     view.view.view       = RenderIdentityMatrix();
     view.view.projection = RenderIdentityMatrix();
     view.view.cameraPosition = {0.f, 0.f, 5.f};
 
     FrameRenderTarget vkTarget;
-    vkTarget.output.extent = {1280u, 720u};
-    vkTarget.logicalToClip = RenderIdentityMatrix();
+    vkTarget.output.extent       = {1280u, 720u};
+    vkTarget.logicalToClip       = RenderIdentityMatrix();
+    vkTarget.logicalToClip.v[5]  = -1.f;
 
     FrameRenderTarget mtlTarget = vkTarget;
-    mtlTarget.logicalToClip.v[5] = -1.f;
 
     shared::TransparentPassParams vkParams{}, mtlParams{};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(

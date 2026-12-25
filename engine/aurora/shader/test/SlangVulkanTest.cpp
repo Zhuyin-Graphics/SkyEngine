@@ -79,7 +79,7 @@ TEST_F(AuroraVulkanTest, StageVariantValuesRemainIndependentOnGpu)
 }
 
 namespace {
-    ShaderPtr CompileVulkanSlangGraphics(Device *device, const char *vsSrc, const char *fsSrc)
+    ShaderHandle CompileVulkanSlangGraphics(IRenderBackend &backend, const char *vsSrc, const char *fsSrc)
     {
         ShaderCompilerSlang compiler;
         ShaderCompileDesc   vsDesc{};
@@ -104,26 +104,24 @@ namespace {
             return {};
         }
 
-        CounterPtr<ShaderFunction> vs(device->CreateShaderFunction(MakeShaderFuncDesc(ShaderStageFlagBit::VS, vsOut)));
-        CounterPtr<ShaderFunction> fs(device->CreateShaderFunction(MakeShaderFuncDesc(ShaderStageFlagBit::FS, fsOut)));
-        if (!vs || !fs)
-            return {};
-
         ShaderReflection merged;
         std::string      error;
-        if (!MergeShaderReflections(vs->GetArtifact()->reflection, merged, error) ||
-            !MergeShaderReflections(fs->GetArtifact()->reflection, merged, error)) {
+        if (!MergeShaderReflections(vsOut.reflection, merged, error) || !MergeShaderReflections(fsOut.reflection, merged, error)) {
             ADD_FAILURE() << "MergeShaderReflections failed: " << error;
             return {};
         }
-        Shader::Descriptor shaderDesc{};
-        shaderDesc.vs         = vs.Get();
-        shaderDesc.ps         = fs.Get();
-        shaderDesc.reflection = &merged;
-        return ShaderPtr(device->CreateShader(shaderDesc));
+        BackendShaderDesc shaderDesc{};
+        shaderDesc.stages     = {std::make_shared<const ShaderStageArtifact>(vsOut), std::make_shared<const ShaderStageArtifact>(fsOut)};
+        shaderDesc.reflection = std::move(merged);
+        auto res              = backend.CreateShader(shaderDesc);
+        if (const auto *err = std::get_if<FrameError>(&res)) {
+            ADD_FAILURE() << "CreateShader failed: " << err->message;
+            return {};
+        }
+        return std::get<ShaderHandle>(res);
     }
 
-    ShaderPtr CompileVulkanSlangCompute(Device *device, const char *csSrc)
+    ShaderHandle CompileVulkanSlangCompute(IRenderBackend &backend, const char *csSrc)
     {
         ShaderCompilerSlang compiler;
         ShaderCompileDesc   csDesc{};
@@ -136,18 +134,55 @@ namespace {
             ADD_FAILURE() << "CS compile failed: " << csOut.errorInfo;
             return {};
         }
-        CounterPtr<ShaderFunction> cs(device->CreateShaderFunction(MakeShaderFuncDesc(ShaderStageFlagBit::CS, csOut)));
-        if (!cs)
+        BackendShaderDesc shaderDesc{};
+        shaderDesc.stages = {std::make_shared<const ShaderStageArtifact>(csOut)};
+        auto res          = backend.CreateShader(shaderDesc);
+        if (const auto *err = std::get_if<FrameError>(&res)) {
+            ADD_FAILURE() << "CreateShader failed: " << err->message;
             return {};
-        Shader::Descriptor shaderDesc{};
-        shaderDesc.cs = cs.Get();
-        return ShaderPtr(device->CreateShader(shaderDesc));
+        }
+        return std::get<ShaderHandle>(res);
     }
 
-    FrameGraphBuffer MakeImportedBuffer(const BufferPtr &buf, uint64_t size, CopyBufferState finalState)
+    BufferHandle CreateBackendBuffer(IRenderBackend &backend, uint64_t size, BufferUsageFlags usage, MemoryType memory)
+    {
+        BackendBufferDesc desc{};
+        desc.size   = size;
+        desc.usage  = usage;
+        desc.memory = memory;
+        auto res    = backend.CreateBuffer(desc);
+        return std::holds_alternative<BufferHandle>(res) ? std::get<BufferHandle>(res) : BufferHandle{};
+    }
+
+    ImageHandle CreateBackendImage(IRenderBackend &backend, const Image::Descriptor &desc)
+    {
+        BackendImageDesc bdesc{};
+        bdesc.imageType   = desc.imageType;
+        bdesc.format      = desc.format;
+        bdesc.extent      = desc.extent;
+        bdesc.mipLevels   = desc.mipLevels;
+        bdesc.arrayLayers = desc.arrayLayers;
+        bdesc.samples     = desc.samples;
+        bdesc.usage       = desc.usage;
+        bdesc.viewUsage   = desc.viewUsage;
+        bdesc.memory      = desc.memory;
+        auto res          = backend.CreateImage(bdesc);
+        return std::holds_alternative<ImageHandle>(res) ? std::get<ImageHandle>(res) : ImageHandle{};
+    }
+
+    void RegisterGraphShader(FrameGraphData &data, IRenderBackend &backend, ShaderHandle sh)
+    {
+        for (const auto &entry : data.shaders)
+            if (entry.handle == sh)
+                return;
+        data.shaders.push_back({sh, backend.GetShaderReflection(sh)});
+    }
+
+    FrameGraphBuffer MakeImportedBuffer(BufferHandle buf, BufferUsageFlags usage, uint64_t size, CopyBufferState finalState)
     {
         FrameGraphBuffer b;
         b.buffer  = buf;
+        b.usage   = usage;
         b.size    = size;
         b.initial = CopyBufferState::COMMON;
         b.final   = finalState;
@@ -164,57 +199,63 @@ namespace {
         return img;
     }
 
-    FrameCompletion ExecuteGraphAndCollect(DeviceFrameContext &ctx, const std::shared_ptr<const FrozenFrameGraph> &graph)
+    FrameCompletion ExecuteGraphAndCollect(IRenderBackend                           &backend,
+                                           const std::shared_ptr<const FrozenFrameGraph> &graph,
+                                           std::span<const ReadbackRequest>          readbacks,
+                                           std::vector<CompletedReadback>           &outReadbacks)
     {
-        auto lease = ctx.TryBeginSlot();
-        if (!std::holds_alternative<DeviceFrameLease>(lease)) {
-            ADD_FAILURE() << "TryBeginSlot failed";
+        auto slotRes = backend.BeginFrameSlot();
+        if (!std::holds_alternative<BackendFrameSlot>(slotRes)) {
+            ADD_FAILURE() << "BeginFrameSlot failed";
             return {};
         }
-        auto compiled = ctx.Compile(std::get<DeviceFrameLease>(lease), graph);
+        const auto slot     = std::get<BackendFrameSlot>(slotRes);
+        auto       compiled = backend.CompileFrame(slot, graph);
         if (const auto *err = std::get_if<FrameError>(&compiled)) {
-            ADD_FAILURE() << "Compile failed: code=" << static_cast<int>(err->code) << " msg=" << err->message;
-            ctx.DiscardUnsubmitted(std::get<DeviceFrameLease>(lease));
+            ADD_FAILURE() << "CompileFrame failed: code=" << static_cast<int>(err->code) << " msg=" << err->message;
+            backend.DiscardFrameSlot(slot);
             return {};
         }
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = ctx.Dispatch(plan);
+        auto dispatched = backend.DispatchEncode(plan);
         if (const auto *err = std::get_if<FrameError>(&dispatched)) {
-            ADD_FAILURE() << "Dispatch failed: " << err->message;
+            ADD_FAILURE() << "DispatchEncode failed: " << err->message;
             return {};
         }
-        const auto ticket = std::get<EncodingTicket>(dispatched);
+        const auto                     ticket = std::get<EncodingTicket>(dispatched);
         std::unique_ptr<RecordedFrame> recorded;
         const auto                     start = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
-            auto collected = ctx.TryCollect(ticket);
+            auto collected = backend.TryCollectEncode(ticket);
             if (auto *rec = std::get_if<std::unique_ptr<RecordedFrame>>(&collected)) {
                 recorded = std::move(*rec);
                 break;
             }
             if (const auto *err = std::get_if<FrameError>(&collected)) {
-                ADD_FAILURE() << "TryCollect failed: " << err->message;
+                ADD_FAILURE() << "TryCollectEncode failed: " << err->message;
                 return {};
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (!recorded) {
-            ADD_FAILURE() << "TryCollect timed out";
+            ADD_FAILURE() << "TryCollectEncode timed out";
             return {};
         }
-        auto submitted = ctx.Submit(recorded);
+        auto submitted = backend.SubmitFrame(recorded, {}, readbacks);
         if (!std::holds_alternative<SubmissionAccepted>(submitted)) {
-            ADD_FAILURE() << "Submit failed";
+            ADD_FAILURE() << "SubmitFrame failed";
             return {};
         }
         std::array<FrameCompletion, 1> completed{};
         const auto                     waitStart = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - waitStart < std::chrono::seconds(5)) {
-            if (ctx.PollCompleted(completed))
+            if (backend.PollCompletedFrames(completed)) {
+                outReadbacks = backend.ConsumeCompletedReadbacks();
                 return completed[0];
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        ADD_FAILURE() << "PollCompleted timed out";
+        ADD_FAILURE() << "PollCompletedFrames timed out";
         return {};
     }
 
@@ -236,25 +277,25 @@ namespace {
             if (GetParam() && !device->GetCapability().supportsDynamicRenderingLocalRead) {
                 GTEST_SKIP() << "GPU does not advertise VK_KHR_dynamic_rendering_local_read";
             }
-            DeviceFrameContextInitInfo ctxInfo{};
-            ctxInfo.inflightNum          = 2;
-            ctxInfo.parallelNum          = 1;
-            ctxInfo.deviceEpoch          = session->GetEpoch();
-            ctxInfo.maxRecordingsPerSlot = 8;
-            ctx.reset(device->CreateFrameContext(ctxInfo));
-            ASSERT_NE(ctx.get(), nullptr);
+            RenderBackendInit rbInit{};
+            rbInit.inflightFrames       = 2;
+            rbInit.maxRecordingsPerSlot = 8;
+            auto created                = device->CreateRenderBackend(rbInit);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+            backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+            ASSERT_NE(backend.get(), nullptr);
         }
 
         void TearDown() override
         {
-            ctx.reset();
+            backend.reset();
             session.reset();
             device = nullptr;
         }
 
         std::unique_ptr<Instance::DeviceSession> session;
         Device                                  *device = nullptr;
-        std::unique_ptr<DeviceFrameContext>      ctx;
+        std::unique_ptr<IRenderBackend>          backend;
     };
 } // namespace
 
@@ -308,23 +349,17 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
 }
 )";
 
-    auto gbufShader  = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kGbufFs);
-    auto lightShader = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kLightFs);
-    auto compShader  = CompileVulkanSlangCompute(device, kComputeCs);
-    ASSERT_TRUE(gbufShader && lightShader && compShader);
+    auto gbufShader  = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kGbufFs);
+    auto lightShader = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kLightFs);
+    auto compShader  = CompileVulkanSlangCompute(*backend, kComputeCs);
+    ASSERT_TRUE(gbufShader.IsValid() && lightShader.IsValid() && compShader.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> pixelReadback(device->CreateBuffer(rbDesc));
-
-    Buffer::Descriptor compDesc{};
-    compDesc.size   = 16;
-    compDesc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
-    compDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> compBuf(device->CreateBuffer(compDesc));
-    ASSERT_TRUE(pixelReadback && compBuf);
+    const uint64_t rbSize       = kSize * kSize * 4;
+    const auto     rbUsage      = BufferUsageFlags(BufferUsageFlagBit::TRANSFER_DST);
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, rbUsage, MemoryType::GPU_TO_CPU);
+    const auto     compUsage    = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
+    const auto     compBuf      = CreateBackendBuffer(*backend, 16, compUsage, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid() && compBuf.IsValid());
 
     Image::Descriptor colorDesc{};
     colorDesc.imageType   = ImageType::IMAGE_2D;
@@ -344,9 +379,12 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
     sceneDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
 
     FrameGraphData data;
+    RegisterGraphShader(data, *backend, gbufShader);
+    RegisterGraphShader(data, *backend, lightShader);
+    RegisterGraphShader(data, *backend, compShader);
     // Buffers: 0 = pixelReadback, 1 = compBuf
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
-    data.buffers.push_back(MakeImportedBuffer(compBuf, compDesc.size, CopyBufferState::HOST_READ));
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbUsage, rbSize, CopyBufferState::HOST_READ));
+    data.buffers.push_back(MakeImportedBuffer(compBuf, compUsage, 16, CopyBufferState::HOST_READ));
     // Images: 0 = albedo (transient), 1 = normal (transient), 2 = depth (transient), 3 = sceneColor (transient)
     data.images.push_back(MakeTransientImage(colorDesc));
     data.images.push_back(MakeTransientImage(colorDesc));
@@ -396,13 +434,15 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
             RasterInputAttachment{0, GraphImageHandle{kGraph, 0}, {}},
             RasterInputAttachment{1, GraphImageHandle{kGraph, 1}, {}},
         };
-        RasterDraw draw{lightShader, {}, {3, 1, 0, 0}, {}};
+        RasterDraw         draw{lightShader, {}, {3, 1, 0, 0}, {}};
         RasterBindingDraft draft;
         draft.inputAttachments = {
             {0, 0, GraphImageHandle{kGraph, 0}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
             {0, 1, GraphImageHandle{kGraph, 1}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
         };
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto lightRefl = backend->GetShaderReflection(lightShader);
+        ASSERT_TRUE(lightRefl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *lightRefl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -416,28 +456,30 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
     data.exports.push_back({GraphBufferHandle{kGraph, 1}, 0, 16});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                                 graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const std::array<ReadbackRequest, 2> reqs{{{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize},
+                                               {2u, ReadbackKind::BUFFER, compBuf, {}, 0u, 16u}}};
+    std::vector<CompletedReadback>       readbacks;
+    auto                                 done = ExecuteGraphAndCollect(*backend, graph, reqs, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 2u);
     EXPECT_GE(done.telemetry.elidedStoreOps, 2u);
+    ASSERT_EQ(readbacks.size(), 2u);
+    ASSERT_TRUE(readbacks[0].succeeded && readbacks[1].succeeded);
 
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[0], 204, 2); // 0.2 + 0.6 = 0.8
     EXPECT_NEAR(px[1], 153, 2); // 0.4 + 0.2 = 0.6
     EXPECT_NEAR(px[2], 128, 2); // 0.0 + 0.5 = 0.5
     EXPECT_EQ(px[3], 255);
-    pixelReadback->UnMap();
 
-    const auto *compOut = reinterpret_cast<const uint32_t *>(compBuf->Map());
-    ASSERT_NE(compOut, nullptr);
-    EXPECT_EQ(compOut[0], 0x13579BDFu);
-    compBuf->UnMap();
+    uint32_t compOut = 0;
+    std::memcpy(&compOut, readbacks[1].payload.data(), sizeof(compOut));
+    EXPECT_EQ(compOut, 0x13579BDFu);
 }
 
 TEST_P(VulkanTbdrSubpassTest, InPlaceColorLocalReadProgrammableBlend)
@@ -458,14 +500,12 @@ float4 mainFS() : SV_Target0
     return float4(p.r, 0.5, p.r + 0.5, 1.0);
 }
 )";
-    auto blendShader = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kBlendFs);
-    ASSERT_TRUE(blendShader);
+    auto blendShader = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kBlendFs);
+    ASSERT_TRUE(blendShader.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> pixelReadback(device->CreateBuffer(rbDesc));
+    const uint64_t rbSize        = kSize * kSize * 4;
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid());
 
     Image::Descriptor rtDesc{};
     rtDesc.imageType   = ImageType::IMAGE_2D;
@@ -478,7 +518,8 @@ float4 mainFS() : SV_Target0
     rtDesc.memory      = MemoryType::GPU_ONLY;
 
     FrameGraphData data;
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
+    RegisterGraphShader(data, *backend, blendShader);
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, BufferUsageFlagBit::TRANSFER_DST, rbSize, CopyBufferState::HOST_READ));
     data.images.push_back(MakeTransientImage(rtDesc));
 
     // Pass 0: Clear RT0 to (0.25, 0, 0, 1)
@@ -498,10 +539,12 @@ float4 mainFS() : SV_Target0
         pass.store            = StoreOp::STORE;
         pass.inputAttachments = {RasterInputAttachment{0, GraphImageHandle{kGraph, 0}, {}}};
         EXPECT_TRUE(HasColorLocalRead(pass));
-        RasterDraw draw{blendShader, {}, {3, 1, 0, 0}, {}};
+        RasterDraw         draw{blendShader, {}, {3, 1, 0, 0}, {}};
         RasterBindingDraft draft;
         draft.inputAttachments = {{0, 0, GraphImageHandle{kGraph, 0}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}}};
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto blendRefl   = backend->GetShaderReflection(blendShader);
+        ASSERT_TRUE(blendRefl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *blendRefl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -515,21 +558,22 @@ float4 mainFS() : SV_Target0
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                           graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const ReadbackRequest          req{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize};
+    std::vector<CompletedReadback> readbacks;
+    auto                           done = ExecuteGraphAndCollect(*backend, graph, {&req, 1}, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 2u);
-
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[0], 64, 2);  // 0.25
     EXPECT_NEAR(px[1], 128, 2); // 0.50
     EXPECT_NEAR(px[2], 191, 2); // 0.75
     EXPECT_EQ(px[3], 255);
-    pixelReadback->UnMap();
 }
 
 TEST_P(VulkanTbdrSubpassTest, ThreeSubpassPreserveAndMultiInputAttachment)
@@ -580,16 +624,14 @@ float4 mainFS() : SV_Target0
 }
 )";
 
-    auto s0 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kPass0Fs);
-    auto s1 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kPass1Fs);
-    auto s2 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kPass2Fs);
-    ASSERT_TRUE(s0 && s1 && s2);
+    auto s0 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kPass0Fs);
+    auto s1 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kPass1Fs);
+    auto s2 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kPass2Fs);
+    ASSERT_TRUE(s0.IsValid() && s1.IsValid() && s2.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> pixelReadback(device->CreateBuffer(rbDesc));
+    const uint64_t rbSize        = kSize * kSize * 4;
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid());
 
     Image::Descriptor rtDesc{};
     rtDesc.imageType   = ImageType::IMAGE_2D;
@@ -605,7 +647,10 @@ float4 mainFS() : SV_Target0
     outDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
 
     FrameGraphData data;
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
+    RegisterGraphShader(data, *backend, s0);
+    RegisterGraphShader(data, *backend, s1);
+    RegisterGraphShader(data, *backend, s2);
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, BufferUsageFlagBit::TRANSFER_DST, rbSize, CopyBufferState::HOST_READ));
     // Images: 0 = rt0, 1 = rt1, 2 = rt2, 3 = sceneOut
     data.images.push_back(MakeTransientImage(rtDesc));
     data.images.push_back(MakeTransientImage(rtDesc));
@@ -643,14 +688,16 @@ float4 mainFS() : SV_Target0
             RasterInputAttachment{1, GraphImageHandle{kGraph, 1}, {}},
             RasterInputAttachment{2, GraphImageHandle{kGraph, 2}, {}},
         };
-        RasterDraw draw{s2, {}, {3, 1, 0, 0}, {}};
+        RasterDraw         draw{s2, {}, {3, 1, 0, 0}, {}};
         RasterBindingDraft draft;
         draft.inputAttachments = {
             {0, 0, GraphImageHandle{kGraph, 0}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
             {0, 1, GraphImageHandle{kGraph, 1}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
             {0, 2, GraphImageHandle{kGraph, 2}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
         };
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto s2Refl = backend->GetShaderReflection(s2);
+        ASSERT_TRUE(s2Refl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *s2Refl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -664,22 +711,23 @@ float4 mainFS() : SV_Target0
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                           graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const ReadbackRequest          req{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize};
+    std::vector<CompletedReadback> readbacks;
+    auto                           done = ExecuteGraphAndCollect(*backend, graph, {&req, 1}, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 3u);
     EXPECT_GE(done.telemetry.elidedStoreOps, 3u);
-
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[0], 77, 2);  // rt0 updated in subpass 1 -> 0.3
     EXPECT_NEAR(px[1], 102, 2); // rt1 preserved across subpass 1 -> 0.4
     EXPECT_NEAR(px[2], 153, 2); // rt2 preserved across subpass 1 -> 0.6
     EXPECT_EQ(px[3], 255);
-    pixelReadback->UnMap();
 }
 
 TEST_P(VulkanTbdrSubpassTest, DepthInputAttachmentSubpassRead)
@@ -716,15 +764,13 @@ float4 mainFS() : SV_Target0
 }
 )";
 
-    auto s0 = CompileVulkanSlangGraphics(device, kDepthVs, kDepthWriteFs);
-    auto s1 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kDepthReadFs);
-    ASSERT_TRUE(s0 && s1);
+    auto s0 = CompileVulkanSlangGraphics(*backend, kDepthVs, kDepthWriteFs);
+    auto s1 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kDepthReadFs);
+    ASSERT_TRUE(s0.IsValid() && s1.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> pixelReadback(device->CreateBuffer(rbDesc));
+    const uint64_t rbSize        = kSize * kSize * 4;
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid());
 
     Image::Descriptor rtDesc{};
     rtDesc.imageType   = ImageType::IMAGE_2D;
@@ -744,7 +790,9 @@ float4 mainFS() : SV_Target0
     outDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
 
     FrameGraphData data;
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
+    RegisterGraphShader(data, *backend, s0);
+    RegisterGraphShader(data, *backend, s1);
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, BufferUsageFlagBit::TRANSFER_DST, rbSize, CopyBufferState::HOST_READ));
     data.images.push_back(MakeTransientImage(rtDesc));
     data.images.push_back(MakeTransientImage(depthDesc));
     data.images.push_back(MakeTransientImage(outDesc));
@@ -775,10 +823,12 @@ float4 mainFS() : SV_Target0
         pass.load             = LoadOp::CLEAR;
         pass.store            = StoreOp::STORE;
         pass.inputAttachments = {RasterInputAttachment{0, GraphImageHandle{kGraph, 1}, {}}};
-        RasterDraw draw{s1, {}, {3, 1, 0, 0}, {}};
+        RasterDraw         draw{s1, {}, {3, 1, 0, 0}, {}};
         RasterBindingDraft draft;
         draft.inputAttachments = {{0, 0, GraphImageHandle{kGraph, 1}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}}};
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto s1Refl      = backend->GetShaderReflection(s1);
+        ASSERT_TRUE(s1Refl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *s1Refl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -792,17 +842,19 @@ float4 mainFS() : SV_Target0
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                           graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const ReadbackRequest          req{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize};
+    std::vector<CompletedReadback> readbacks;
+    auto                           done = ExecuteGraphAndCollect(*backend, graph, {&req, 1}, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 2u);
     EXPECT_GE(done.telemetry.elidedStoreOps, 2u);
-
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[1], 64, 2);
     EXPECT_NEAR(px[2], 191, 2);
     EXPECT_EQ(px[3], 255);
@@ -817,7 +869,6 @@ float4 mainFS() : SV_Target0
 #else
     EXPECT_NEAR(px[0], 128, 2);
 #endif
-    pixelReadback->UnMap();
 }
 
 TEST_P(VulkanTbdrSubpassTest, TailMsaaResolveMergeAndElidedMsaaStore)
@@ -835,15 +886,13 @@ float4 mainFS() : SV_Target0 { return float4(0.2, 0.0, 0.0, 1.0); }
 [shader("fragment")]
 float4 mainFS() : SV_Target0 { return float4(0.0, 0.6, 0.0, 1.0); }
 )";
-    auto s0 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kFs0);
-    auto s1 = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kFs1);
-    ASSERT_TRUE(s0 && s1);
+    auto s0 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kFs0);
+    auto s1 = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kFs1);
+    ASSERT_TRUE(s0.IsValid() && s1.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    CounterPtr<Buffer> pixelReadback(device->CreateBuffer(rbDesc));
+    const uint64_t rbSize        = kSize * kSize * 4;
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid());
 
     Image::Descriptor msaaDesc{};
     msaaDesc.imageType   = ImageType::IMAGE_2D;
@@ -860,7 +909,9 @@ float4 mainFS() : SV_Target0 { return float4(0.0, 0.6, 0.0, 1.0); }
     resDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
 
     FrameGraphData data;
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
+    RegisterGraphShader(data, *backend, s0);
+    RegisterGraphShader(data, *backend, s1);
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, BufferUsageFlagBit::TRANSFER_DST, rbSize, CopyBufferState::HOST_READ));
     data.images.push_back(MakeTransientImage(msaaDesc));
     data.images.push_back(MakeTransientImage(resDesc));
 
@@ -897,22 +948,23 @@ float4 mainFS() : SV_Target0 { return float4(0.0, 0.6, 0.0, 1.0); }
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                           graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const ReadbackRequest          req{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize};
+    std::vector<CompletedReadback> readbacks;
+    auto                           done = ExecuteGraphAndCollect(*backend, graph, {&req, 1}, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 2u);
     EXPECT_GE(done.telemetry.elidedStoreOps, 1u);
-
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[0], 51, 2);  // 0.2
     EXPECT_NEAR(px[1], 153, 2); // 0.6
     EXPECT_NEAR(px[2], 0, 2);
     EXPECT_EQ(px[3], 255);
-    pixelReadback->UnMap();
 }
 
 TEST_P(VulkanTbdrSubpassTest, UnifiedSparseColorSlotChainWithFetchAndFetchAppend)
@@ -971,13 +1023,10 @@ FogOut mainFS() {
 }
 )";
 
-    const auto gbufShader  = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kGbufFs);
-    const auto lightShader = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kLightFs);
-    const auto fogShader   = CompileVulkanSlangGraphics(device, kSlangFullscreenVs, kFogFs);
-    ASSERT_TRUE(gbufShader && lightShader && fogShader);
-
-    auto ctx = std::unique_ptr<DeviceFrameContext>(device->CreateFrameContext({1, 2, 1}));
-    ASSERT_TRUE(ctx);
+    const auto gbufShader  = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kGbufFs);
+    const auto lightShader = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kLightFs);
+    const auto fogShader   = CompileVulkanSlangGraphics(*backend, kSlangFullscreenVs, kFogFs);
+    ASSERT_TRUE(gbufShader.IsValid() && lightShader.IsValid() && fogShader.IsValid());
 
     Image::Descriptor transientDesc{};
     transientDesc.imageType   = ImageType::IMAGE_2D;
@@ -991,21 +1040,21 @@ FogOut mainFS() {
 
     Image::Descriptor outDesc = transientDesc;
     outDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::INPUT_ATTACHMENT | ImageUsageFlagBit::TRANSFER_SRC;
-    const ImagePtr hdrImg(device->CreateImage(outDesc));
-    ASSERT_TRUE(hdrImg);
+    const auto hdrImg         = CreateBackendImage(*backend, outDesc);
+    ASSERT_TRUE(hdrImg.IsValid());
 
-    Buffer::Descriptor rbDesc{};
-    rbDesc.size   = kSize * kSize * 4;
-    rbDesc.memory = MemoryType::GPU_TO_CPU;
-    rbDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    const BufferPtr pixelReadback(device->CreateBuffer(rbDesc));
-    ASSERT_TRUE(pixelReadback);
+    const uint64_t rbSize        = kSize * kSize * 4;
+    const auto     pixelReadback = CreateBackendBuffer(*backend, rbSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(pixelReadback.IsValid());
 
     FrameGraphData data;
-    data.images.push_back(MakeTransientImage(transientDesc));                                                                          // 0: Albedo
-    data.images.push_back(MakeTransientImage(transientDesc));                                                                          // 1: Normal
-    data.images.push_back({FrameImageReference(hdrImg), outDesc, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false});    // 2: HDR
-    data.buffers.push_back(MakeImportedBuffer(pixelReadback, rbDesc.size, CopyBufferState::HOST_READ));
+    RegisterGraphShader(data, *backend, gbufShader);
+    RegisterGraphShader(data, *backend, lightShader);
+    RegisterGraphShader(data, *backend, fogShader);
+    data.images.push_back(MakeTransientImage(transientDesc));                                                       // 0: Albedo
+    data.images.push_back(MakeTransientImage(transientDesc));                                                       // 1: Normal
+    data.images.push_back({hdrImg, {}, 0, outDesc, ImageLayout::UNDEFINED, ImageLayout::TRANSFER_SRC, false, false}); // 2: HDR
+    data.buffers.push_back(MakeImportedBuffer(pixelReadback, BufferUsageFlagBit::TRANSFER_DST, rbSize, CopyBufferState::HOST_READ));
 
     // Subpass 0: Append albedo@0, normal@1
     {
@@ -1031,7 +1080,9 @@ FogOut mainFS() {
             {0, 0, GraphImageHandle{kGraph, 0}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
             {0, 1, GraphImageHandle{kGraph, 1}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}},
         };
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto lightRefl = backend->GetShaderReflection(lightShader);
+        ASSERT_TRUE(lightRefl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *lightRefl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -1044,7 +1095,9 @@ FogOut mainFS() {
         RasterDraw         draw{fogShader, {}, {3, 1, 0, 0}, {}};
         RasterBindingDraft draft;
         draft.inputAttachments = {{0, 0, GraphImageHandle{kGraph, 2}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}}};
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        const auto fogRefl     = backend->GetShaderReflection(fogShader);
+        ASSERT_TRUE(fogRefl);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *fogRefl, std::move(draft))));
         pass.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(pass));
     }
@@ -1058,22 +1111,23 @@ FogOut mainFS() {
         copy.region.subRange.layers = 1;
         data.passes.push_back(copy);
     }
-    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbDesc.size});
+    data.exports.push_back({GraphBufferHandle{kGraph, 0}, 0, rbSize});
 
-    auto graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
-    auto done  = ExecuteGraphAndCollect(*ctx, graph);
+    auto                           graph = std::make_shared<const FrozenFrameGraph>(kGraph, std::move(data));
+    const ReadbackRequest          req{1u, ReadbackKind::BUFFER, pixelReadback, {}, 0u, rbSize};
+    std::vector<CompletedReadback> readbacks;
+    auto                           done = ExecuteGraphAndCollect(*backend, graph, {&req, 1}, readbacks);
     ASSERT_EQ(done.status, FrameCompletionStatus::COMPLETE);
     EXPECT_EQ(done.telemetry.mergedRenderPasses, 1u);
     EXPECT_EQ(done.telemetry.mergedSubpasses, 3u);
     EXPECT_GE(done.telemetry.elidedStoreOps, 2u);
-
-    const auto *px = pixelReadback->Map();
-    ASSERT_NE(px, nullptr);
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    const auto &px = readbacks[0].payload;
     EXPECT_NEAR(px[0], 153, 2); // 0.2 + 0.4 = 0.6
     EXPECT_NEAR(px[1], 153, 2); // 0.4 + 0.2 = 0.6
     EXPECT_NEAR(px[2], 153, 2); // 0.2 + 0.4 = 0.6
     EXPECT_EQ(px[3], 255);
-    pixelReadback->UnMap();
 }
 
 INSTANTIATE_TEST_SUITE_P(VulkanPaths,

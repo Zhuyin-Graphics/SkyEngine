@@ -1,4 +1,5 @@
 #include <aurora/pipeline/SceneGiCommon.slang>
+#include <aurora/pipeline/SceneGiTracePass.slangh>
 #include <aurora/materials/SurfaceLighting.slang>
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position

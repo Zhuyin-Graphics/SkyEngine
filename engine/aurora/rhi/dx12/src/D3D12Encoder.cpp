@@ -279,6 +279,13 @@ namespace sky::aurora {
         currentVertexStrides = d3dPso->GetVertexStrides();
         cmdList->SetPipelineState(d3dPso->GetNativeHandle());
         if (currentRootSignature != nullptr) {
+            if (!descriptorHeapsBound) {
+                if (auto *allocator = device.GetDescriptorAllocator()) {
+                    ID3D12DescriptorHeap *heaps[2] = {allocator->GetCbvSrvUavHeap(), allocator->GetSamplerHeap()};
+                    cmdList->SetDescriptorHeaps(2, heaps);
+                    descriptorHeapsBound = true;
+                }
+            }
             // Root signature is a command-list state; it must be bound before any
             // root descriptor table (BindResourceGroup) is set.
             cmdList->SetGraphicsRootSignature(currentRootSignature->GetNativeHandle());
@@ -289,11 +296,13 @@ namespace sky::aurora {
 
     void D3D12GraphicsEncoder::BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets)
     {
+        descriptorHeapsBound = true;
         BindResourceGroupImpl(device, cmdList, currentRootSignature, false, set, group, numDynamicOffsets, dynamicOffsets);
     }
 
     void D3D12GraphicsEncoder::BindDescriptorHeap(DescriptorHeap *heap)
     {
+        descriptorHeapsBound = true;
         BindDescriptorHeapImpl(device, cmdList, heap);
     }
 
@@ -441,17 +450,26 @@ namespace sky::aurora {
         currentRootSignature = d3dPso->GetRootSignature();
         cmdList->SetPipelineState(d3dPso->GetNativeHandle());
         if (currentRootSignature != nullptr) {
+            if (!descriptorHeapsBound) {
+                if (auto *allocator = device.GetDescriptorAllocator()) {
+                    ID3D12DescriptorHeap *heaps[2] = {allocator->GetCbvSrvUavHeap(), allocator->GetSamplerHeap()};
+                    cmdList->SetDescriptorHeaps(2, heaps);
+                    descriptorHeapsBound = true;
+                }
+            }
             cmdList->SetComputeRootSignature(currentRootSignature->GetNativeHandle());
         }
     }
 
     void D3D12ComputeEncoder::BindResourceGroup(uint32_t set, ResourceGroup *group, uint32_t numDynamicOffsets, const uint32_t *dynamicOffsets)
     {
+        descriptorHeapsBound = true;
         BindResourceGroupImpl(device, cmdList, currentRootSignature, true, set, group, numDynamicOffsets, dynamicOffsets);
     }
 
     void D3D12ComputeEncoder::BindDescriptorHeap(DescriptorHeap *heap)
     {
+        descriptorHeapsBound = true;
         BindDescriptorHeapImpl(device, cmdList, heap);
     }
 

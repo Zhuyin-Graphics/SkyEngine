@@ -5,6 +5,7 @@
 #include "SceneVctRenderer.h"
 
 #include "SceneGiGeometry.h"
+#include "SceneGiTracePass.h"
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <bit>
@@ -18,7 +19,9 @@
 
 namespace sky::aurora {
     namespace {
-        using Slots = shared::SceneGiPassBindings;
+        using GiSlots    = shared::SceneGiPassBindings;
+        using TraceSlots = shared::SceneGiTracePassBindings;
+
         bool SameVolume(const SceneGiSettings &a, const SceneGiSettings &b)
         {
             return a.origin == b.origin && a.spacing == b.spacing && a.countX == b.countX && a.countY == b.countY && a.countZ == b.countZ &&
@@ -37,6 +40,32 @@ namespace sky::aurora {
     {
         const uint32_t columns = 1u << ((std::bit_width(resolution) - 1u + 1u) / 2u);
         return {resolution * columns, resolution * ((resolution + columns - 1u) / columns)};
+    }
+
+    Offset2D SceneVctLevelOffset(uint32_t resolution, uint32_t level)
+    {
+        if (level == 0u) {
+            return {0, 0};
+        }
+        const Extent2D base = SceneVctAtlasExtent(resolution);
+        uint32_t       x    = 0u;
+        for (uint32_t i = 1u; i < level; ++i) {
+            x += SceneVctAtlasExtent(std::max(1u, resolution >> i)).width;
+        }
+        return {static_cast<int32_t>(x), static_cast<int32_t>(base.height)};
+    }
+
+    Extent2D SceneVctPackedAtlasExtent(uint32_t resolution)
+    {
+        const Extent2D base  = SceneVctAtlasExtent(resolution);
+        uint32_t       stripW = 0u;
+        uint32_t       stripH = 0u;
+        for (uint32_t i = 1u; i < SceneVctRenderer::LEVEL_COUNT; ++i) {
+            const Extent2D levelExt = SceneVctAtlasExtent(std::max(1u, resolution >> i));
+            stripW += levelExt.width;
+            stripH = std::max(stripH, levelExt.height);
+        }
+        return {std::max(base.width, stripW), base.height + stripH};
     }
 
     SceneVctRegions BuildSceneVctRegions(const SceneGiSettings &settings, const SceneGiGeometry *previous, const SceneGiGeometry &current)
@@ -148,61 +177,65 @@ namespace sky::aurora {
                                                  const SceneGiSettings                 &settings,
                                                  std::shared_ptr<const SceneGiGeometry> geometry,
                                                  shared::SceneGiParams                 &params,
-                                                 const PassResourceBindings            &resources,
+                                                 const PassResourceBindings            &traceResources,
                                                  const Programs                        &programs,
-                                                 RadianceImages                        &images)
+                                                 GraphImageHandle                      &outRadiance)
     {
-        const auto n = settings.vctResolution;
+        const auto     n           = settings.vctResolution;
+        const Extent2D baseExtent  = SceneVctAtlasExtent(n);
+        const Extent2D atlasExtent = SceneVctPackedAtlasExtent(n);
+        params.vctAtlas            = {static_cast<float>(atlasExtent.width), static_cast<float>(atlasExtent.height), 0.f, 0.f};
+
         if (allocatedResolution != n) {
-            std::array<FramePersistentImage, 8> images;
-            for (size_t i = 0; i < images.size(); ++i) {
-                const auto        extent = SceneVctAtlasExtent(i == 0 ? n : std::max(1u, n >> (i - 1)));
-                Image::Descriptor desc;
-                desc.format = PixelFormat::RGBA32_SFLOAT;
-                desc.extent = {extent.width, extent.height, 1};
-                desc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
-                auto image  = context.CreatePersistentImage(desc);
-                if (const auto *error = std::get_if<FrameError>(&image))
-                    return *error;
-                images[i] = std::get<FramePersistentImage>(std::move(image));
-            }
-            surface = std::move(images[0]);
-            for (size_t i = 0; i < radiance.size(); ++i)
-                radiance[i] = std::move(images[i + 1]);
+            Image::Descriptor surfaceDesc;
+            surfaceDesc.format = PixelFormat::RGBA32_SFLOAT;
+            surfaceDesc.extent = {baseExtent.width, baseExtent.height, 1};
+            surfaceDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+            auto createdSurface = context.CreatePersistentImage(surfaceDesc);
+            if (const auto *error = std::get_if<FrameError>(&createdSurface))
+                return *error;
+
+            Image::Descriptor atlasDesc = surfaceDesc;
+            atlasDesc.extent            = {atlasExtent.width, atlasExtent.height, 1};
+            auto createdAtlas           = context.CreatePersistentImage(atlasDesc);
+            if (const auto *error = std::get_if<FrameError>(&createdAtlas))
+                return *error;
+
+            surface             = std::get<FramePersistentImage>(std::move(createdSurface));
+            radiance            = std::get<FramePersistentImage>(std::move(createdAtlas));
             allocatedResolution = n;
             committed           = {};
         }
-        auto imported = context.ImportPersistentImage(surface);
-        if (const auto *error = std::get_if<FrameError>(&imported))
+
+        auto importedSurface = context.ImportPersistentImage(surface);
+        if (const auto *error = std::get_if<FrameError>(&importedSurface))
             return *error;
-        const auto     voxel = std::get<FrameImportedImage>(imported);
-        RadianceImages levels;
-        bool           initialized = voxel.initialized;
-        for (size_t i = 0; i < levels.size(); ++i) {
-            const auto image = context.ImportPersistentImage(radiance[i]);
-            if (const auto *error = std::get_if<FrameError>(&image))
-                return *error;
-            const auto value = std::get<FrameImportedImage>(image);
-            levels[i]        = value.image;
-            initialized      = initialized && value.initialized;
-        }
+        const auto voxel = std::get<FrameImportedImage>(importedSurface);
+
+        auto importedAtlas = context.ImportPersistentImage(radiance);
+        if (const auto *error = std::get_if<FrameError>(&importedAtlas))
+            return *error;
+        const auto atlas = std::get<FrameImportedImage>(importedAtlas);
+
+        const bool initialized = voxel.initialized && atlas.initialized;
         if (NeedsUpdate(settings, geometry, params) || !initialized) {
             const bool compatible = initialized && committed.geometry && SameVolume(settings, committed.settings);
             const auto regions    = BuildSceneVctRegions(settings, compatible ? committed.geometry.get() : nullptr, *geometry);
-            const auto raster = [&](const ShaderPtr &program, std::optional<GraphImageHandle> source, GraphImageHandle target, uint32_t resolution,
-                                    std::span<const Rect2D> rectangles, LoadOp load, const char *label) -> FrameOperationResult {
-                auto passResources = resources;
+            const auto raster     = [&](ShaderHandle program, std::optional<GraphImageHandle> source, GraphImageHandle target,
+                                    uint32_t resolution, std::span<const Rect2D> rectangles, LoadOp load, const char *label) -> FrameOperationResult {
+                PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
+                params.vct.z = float(resolution);
+                if (const auto result = giSet0.UniformData(GiSlots::gSceneGi, params); std::holds_alternative<FrameError>(result))
+                    return result;
+                PassResourceBindings traceSet1 = traceResources;
                 if (source) {
-                    if (const auto result = passResources.Image(Slots::gVctSource, *source); std::holds_alternative<FrameError>(result))
+                    if (const auto result = traceSet1.Image(TraceSlots::gVctSource, *source); std::holds_alternative<FrameError>(result))
                         return result;
                 }
-                params.vct.z = float(resolution);
-                if (const auto result = passResources.UniformData(Slots::gSceneGi, params); std::holds_alternative<FrameError>(result))
-                    return result;
                 RasterDraw draw;
                 draw.shader              = program;
                 draw.command.vertexCount = 3;
-                const PassResourceBindings *groups[]{&passResources};
+                const PassResourceBindings *groups[]{&giSet0, &traceSet1};
                 if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
                     return result;
                 FrameRasterPass pass;
@@ -216,37 +249,86 @@ namespace sky::aurora {
                 }
                 return context.Raster(std::move(pass));
             };
+
             if (!regions.rectangles.empty()) {
                 if (const auto result = raster(programs.voxelize, {}, voxel.image, n, regions.rectangles, compatible ? LoadOp::LOAD : LoadOp::CLEAR,
                                                "scene.vct.voxelize");
                     std::holds_alternative<FrameError>(result))
                     return result;
             }
-            const Rect2D rectangle{{}, SceneVctAtlasExtent(n)};
-            if (const auto result = raster(programs.relight, voxel.image, levels[0], n, {&rectangle, 1}, LoadOp::CLEAR, "scene.vct.relight");
+
+            std::array<GraphImageHandle, LEVEL_COUNT> transientLevels{};
+            for (size_t i = 0; i < LEVEL_COUNT; ++i) {
+                const Extent2D    ext = SceneVctAtlasExtent(std::max(1u, n >> i));
+                Image::Descriptor desc;
+                desc.format  = PixelFormat::RGBA32_SFLOAT;
+                desc.extent  = {ext.width, ext.height, 1};
+                desc.usage   = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+                auto created = context.CreateImage(desc);
+                if (const auto *error = std::get_if<FrameError>(&created))
+                    return *error;
+                transientLevels[i] = std::get<GraphImageHandle>(created);
+            }
+
+            const Rect2D baseRect{{}, baseExtent};
+            if (const auto result = raster(programs.relight, voxel.image, transientLevels[0], n, {&baseRect, 1}, LoadOp::CLEAR, "scene.vct.relight");
                 std::holds_alternative<FrameError>(result))
                 return result;
-            for (size_t i = 1; i < levels.size(); ++i) {
-                const auto   resolution = std::max(1u, n >> i);
-                const Rect2D mipRectangle{{}, SceneVctAtlasExtent(resolution)};
+
+            for (size_t i = 1; i < LEVEL_COUNT; ++i) {
+                const uint32_t resolution = std::max(1u, n >> i);
+                const Rect2D   mipRect{{}, SceneVctAtlasExtent(resolution)};
                 params.vct.w = float(std::max(1u, n >> (i - 1)));
                 if (const auto result =
-                        raster(programs.filter, levels[i - 1], levels[i], resolution, {&mipRectangle, 1}, LoadOp::CLEAR, "scene.vct.filter");
+                        raster(programs.filter, transientLevels[i - 1], transientLevels[i], resolution, {&mipRect, 1}, LoadOp::CLEAR, "scene.vct.filter");
                     std::holds_alternative<FrameError>(result))
                     return result;
             }
+
+            // Pack all 7 VCT hierarchy levels into the single persistent atlas in one hazard-free raster pass.
+            FrameRasterPass packPass;
+            packPass.color        = atlas.image;
+            packPass.load         = LoadOp::CLEAR;
+            packPass.clear        = {0.f, 0.f, 0.f, 0.f};
+            packPass.profileLabel = "scene.vct.pack";
+            packPass.draws.reserve(LEVEL_COUNT);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(LEVEL_COUNT); ++i) {
+                const Offset2D origin  = SceneVctLevelOffset(n, i);
+                const Extent2D ext     = SceneVctAtlasExtent(std::max(1u, n >> i));
+                params.vctAtlas.z      = static_cast<float>(origin.x);
+                params.vctAtlas.w      = static_cast<float>(origin.y);
+                PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
+                if (const auto result = giSet0.UniformData(GiSlots::gSceneGi, params); std::holds_alternative<FrameError>(result))
+                    return result;
+                PassResourceBindings traceSet1(shared::GetSceneGiTracePassReflection());
+                if (const auto result = traceSet1.Image(TraceSlots::gVctSource, transientLevels[i]); std::holds_alternative<FrameError>(result))
+                    return result;
+                RasterDraw draw;
+                draw.shader              = programs.pack;
+                draw.command.vertexCount = 3;
+                draw.scissor             = {origin, ext};
+                const PassResourceBindings *groups[]{&giSet0, &traceSet1};
+                if (const auto result = PassResourceBindings::Apply(context, draw, groups); std::holds_alternative<FrameError>(result))
+                    return result;
+                packPass.draws.push_back(std::move(draw));
+            }
+            params.vctAtlas.z = 0.f;
+            params.vctAtlas.w = 0.f;
+            if (const auto result = context.Raster(std::move(packPass)); std::holds_alternative<FrameError>(result))
+                return result;
+
             pending = {context.GetInputs().prepared->packetSequence, settings, params, std::move(geometry)};
             if (const char *diagnostics = std::getenv("SKY_GI_DIAGNOSTICS"); diagnostics && std::strcmp(diagnostics, "1") == 0)
                 LOG_I("SceneGi", "VCT_UPDATE sequence=%llu resolution=%u voxel_cells=%u total_cells=%u rectangles=%zu full=%u relight_cells=%u",
-                      pending.sequence, n, regions.voxels, n * n * n, regions.rectangles.size(), regions.full ? 1u : 0u, n * n * n);
+                      static_cast<unsigned long long>(pending.sequence), n, regions.voxels, n * n * n, regions.rectangles.size(),
+                      regions.full ? 1u : 0u, n * n * n);
         }
+
         if (const auto result = context.Export(voxel.image); std::holds_alternative<FrameError>(result))
             return result;
-        for (const auto level : levels) {
-            if (const auto result = context.Export(level); std::holds_alternative<FrameError>(result))
-                return result;
-        }
-        images = levels;
+        if (const auto result = context.Export(atlas.image); std::holds_alternative<FrameError>(result))
+            return result;
+        outRadiance = atlas.image;
         return FrameOperationComplete{};
     }
 

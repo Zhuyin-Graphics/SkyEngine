@@ -68,6 +68,18 @@ namespace sky::aurora {
         {
             return layout;
         }
+        VkShaderStageFlags GetPushConstantStages() const noexcept
+        {
+            return pushConstantStages;
+        }
+        uint32_t GetPushConstantSize() const noexcept
+        {
+            return pushConstantSize;
+        }
+        bool HasBindlessIndexingSet() const noexcept
+        {
+            return hasBindlessIndexingSet;
+        }
         const ShaderSpecialization &GetSpecialization() const
         {
             return specialization;
@@ -102,7 +114,10 @@ namespace sky::aurora {
         ShaderSpecialization                           specialization;
         std::map<uint32_t, VkDescriptorSetLayout>      descriptorSetLayouts;      // set index -> layout
         std::map<uint32_t, VkDescriptorUpdateTemplate> descriptorUpdateTemplates; // set index -> template
-        VkPipelineLayout                               layout = VK_NULL_HANDLE;
+        VkPipelineLayout                               layout                 = VK_NULL_HANDLE;
+        VkShaderStageFlags                             pushConstantStages     = 0;
+        uint32_t                                       pushConstantSize       = 0;
+        bool                                           hasBindlessIndexingSet = false;
     };
 
 } // namespace sky::aurora

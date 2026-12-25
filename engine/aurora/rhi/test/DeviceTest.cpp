@@ -3,7 +3,7 @@
 //
 
 #include "AuroraTestHelper.h"
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/DirectFrameContext.h>
 
 using namespace sky;
@@ -32,16 +32,17 @@ TEST_F(DeviceTestVulkan, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
-TEST_F(DeviceTestVulkan, CreateFrameContext)
+TEST_F(DeviceTestVulkan, CreateRenderBackend)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
-    info.inflightNum        = 3;
-    info.parallelNum        = 2;
-    DeviceFrameContext *ctx = device->CreateFrameContext(info);
-    ASSERT_NE(ctx, nullptr);
-    delete ctx;
+    RenderBackendInit init{};
+    init.inflightFrames = 3;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_NE(backend, nullptr);
+    EXPECT_GT(backend->GetDeviceEpoch(), 0u);
 }
 
 #if defined(SKY_PLATFORM_WINDOWS)
@@ -63,9 +64,8 @@ TEST_F(DeviceTestD3D12, CreateDirectFrameContext)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
+    DirectFrameContextInitInfo info{};
     info.inflightNum        = 3;
-    info.parallelNum        = 2;
     DirectFrameContext *ctx = device->CreateDirectFrameContext(info);
     ASSERT_NE(ctx, nullptr);
 
@@ -98,15 +98,16 @@ TEST_F(DeviceTestMetal, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
-TEST_F(DeviceTestMetal, CreateFrameContext)
+TEST_F(DeviceTestMetal, CreateRenderBackend)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
-    info.inflightNum        = 3;
-    info.parallelNum        = 2;
-    DeviceFrameContext *ctx = device->CreateFrameContext(info);
-    ASSERT_NE(ctx, nullptr);
-    delete ctx;
+    RenderBackendInit init{};
+    init.inflightFrames = 3;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_NE(backend, nullptr);
+    EXPECT_GT(backend->GetDeviceEpoch(), 0u);
 }
 #endif

@@ -6,6 +6,8 @@
 
 namespace sky::aurora {
 
+    class RenderResourceHost;
+
     // TrySubmit, PollEvents and RequestShutdown share one host producer thread.
     class IRenderer {
     public:
@@ -40,6 +42,11 @@ namespace sky::aurora {
         virtual TransientAliasingMode GetTransientAliasingMode() const
         {
             return GetInfo().transientAliasingMode;
+        }
+
+        virtual std::shared_ptr<RenderResourceHost> GetResourceHost()
+        {
+            return {};
         }
     };
 

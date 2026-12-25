@@ -1,4 +1,4 @@
-#include "frame/CpuRenderCoordinator.h"
+#include "prepare/ScenePrepareScheduler.h"
 #include <core/async/Completion.h>
 #include <gtest/gtest.h>
 
@@ -40,15 +40,15 @@ namespace {
         const auto key = SceneAccessOwner(owner);
         desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
                           ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
-                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<SceneMeshComponent>("scene", key, AccessMode::READ),
                           ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
         return desc;
     }
     void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
     {
-        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, SceneMeshComponent>(owner).ForEachDirty(
             [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
-               const RenderMesh &mesh) {
+               const SceneMeshComponent &mesh) {
                 object.world          = transform.world;
                 object.mesh           = mesh.mesh;
                 object.material       = mesh.material;
@@ -82,12 +82,6 @@ namespace {
     const RenderEntitySlot *Find(const CpuSceneStore &store, uint32_t index)
     {
         return store.FindScene(scene)->FindEntity(Entity(index).entity);
-    }
-    std::vector<CpuCoordinatorEvent> Drain(CpuRenderCoordinator &coordinator)
-    {
-        std::array<CpuCoordinatorEvent, 8> buffer;
-        const auto                         count = coordinator.PollEvents(buffer);
-        return {std::make_move_iterator(buffer.begin()), std::make_move_iterator(buffer.begin() + count)};
     }
 } // namespace
 
@@ -444,71 +438,81 @@ TEST(PrepareProducts, DeferredStaleRevisionGenerationAndRetirementAreDiagnosed)
     EXPECT_NE(store.FindScene(scene)->FindEntity({1, 2}), nullptr);
 }
 
-TEST(PrepareProducts, CoordinatorRetainsDeferredAcrossInvalidPacketAndConsumesOnce)
+TEST(PrepareProducts, DeferredBatchRetainedAcrossInvalidPacketAndConsumedOnce)
 {
-    std::vector<size_t>  counts;
-    CpuRenderCoordinator coordinator;
-    ASSERT_FALSE(coordinator.Init({3, 3}, [&](const FrozenCpuFrame &frame) {
-        CpuPrepareProgram program;
-        program.systems     = {Reader()};
-        program.outputs     = {{1, 1, 1, 1}};
-        const auto sequence = frame.Sequence();
-        program.kernel      = [&, sequence](const FrozenPrepareContext &context) {
+    CpuSceneStore store;
+    ASSERT_TRUE(store.Apply(Initial()).Succeeded());
+    auto created = ScenePrepareScheduler::Create(ScenePrepareInit{2});
+    ASSERT_TRUE(created.scheduler);
+
+    std::vector<size_t> counts;
+    auto                frame1 = store.Freeze();
+    ASSERT_TRUE(frame1);
+    auto sub1 = created.scheduler->Submit(
+        *frame1, {Reader()},
+        [&](const FrozenPrepareContext &context) {
             counts.push_back(context.Read<RenderTransform>(scene).Size());
-            EXPECT_TRUE(Emit(context, static_cast<uint8_t>(sequence)));
-            if (sequence == 1)
-                EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(0)}));
-        };
-        return program;
-    }));
-    std::array packets{Initial(), Packet(2, {SetRenderTransform{{}, RenderIdentityMatrix(), 0}}), Packet(3)};
-    for (auto &packet : packets) {
-        auto owned = std::make_unique<FramePacket>(std::move(packet));
-        ASSERT_EQ(coordinator.TrySubmit(owned).status, PacketSubmitStatus::ACCEPTED);
-    }
-    coordinator.RequestShutdown();
-    coordinator.Join();
+            EXPECT_TRUE(Emit(context, 1u));
+            EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(0)}));
+        },
+        {}, {{1, 1, 1, 1}});
+    ASSERT_TRUE(sub1.Accepted());
+    const auto res1 = sub1.group->Wait();
+    ASSERT_TRUE(res1.Succeeded());
+    ASSERT_TRUE(res1.products != nullptr);
+    EXPECT_EQ(Values(*res1.products), (std::vector<uint8_t>{1}));
+    ASSERT_EQ(res1.products->deferred.commands.size(), 1u);
+    frame1 = {};
+
+    // Invalid packet fails without consuming the deferred batch.
+    const auto invalidApplied = store.Apply(Packet(2, {SetRenderTransform{{}, RenderIdentityMatrix(), 0}}), &res1.products->deferred);
+    EXPECT_FALSE(invalidApplied.Succeeded());
+
+    // Valid packet consumes the deferred batch once.
+    const auto thirdApplied = store.Apply(Packet(3), &res1.products->deferred);
+    ASSERT_TRUE(thirdApplied.Succeeded());
+    EXPECT_EQ(thirdApplied.deferredSequence, 1u);
+    EXPECT_EQ(thirdApplied.deferredCommands, 1u);
+
+    auto frame3 = store.Freeze();
+    ASSERT_TRUE(frame3);
+    auto sub3 = created.scheduler->Submit(
+        *frame3, {Reader()},
+        [&](const FrozenPrepareContext &context) {
+            counts.push_back(context.Read<RenderTransform>(scene).Size());
+            EXPECT_TRUE(Emit(context, 3u));
+        },
+        {}, {{1, 1, 1, 1}});
+    ASSERT_TRUE(sub3.Accepted());
+    const auto res3 = sub3.group->Wait();
+    ASSERT_TRUE(res3.Succeeded());
     EXPECT_EQ(counts, (std::vector<size_t>{2, 1}));
-    auto events = Drain(coordinator);
-    ASSERT_EQ(events.size(), 4u);
-    const auto &first = std::get<CpuPacketCompleted>(events[0]);
-    EXPECT_TRUE(first.Succeeded());
-    EXPECT_EQ(Values(*first.preparation.products), (std::vector<uint8_t>{1}));
-    EXPECT_FALSE(std::get<CpuPacketCompleted>(events[1]).application.Succeeded());
-    const auto &third = std::get<CpuPacketCompleted>(events[2]);
-    EXPECT_TRUE(third.Succeeded());
-    EXPECT_EQ(third.application.deferredSequence, 1u);
-    EXPECT_EQ(third.application.deferredCommands, 1u);
-    EXPECT_EQ(std::get<CpuCoordinatorStopped>(events[3]).discardedDeferredCommands, 0u);
 }
 
-TEST(PrepareProducts, ShutdownReportsUnappliedCommandsAndFailedPreparePublishesNone)
+TEST(PrepareProducts, FailedPreparePublishesNoProductsOrDeferredBatch)
 {
     for (bool fail : {false, true}) {
-        CpuRenderCoordinator coordinator;
-        ASSERT_FALSE(coordinator.Init({1, 1}, [fail](const FrozenCpuFrame &) {
-            CpuPrepareProgram program;
-            program.systems = {Reader()};
-            program.outputs = {{1, 0, 0, 1}};
-            program.kernel  = [fail](const FrozenPrepareContext &context) {
+        CpuSceneStore store;
+        ASSERT_TRUE(store.Apply(Initial()).Succeeded());
+        auto created = ScenePrepareScheduler::Create(ScenePrepareInit{1});
+        ASSERT_TRUE(created.scheduler);
+        auto frame = store.Freeze();
+        ASSERT_TRUE(frame);
+        auto sub = created.scheduler->Submit(
+            *frame, {Reader()},
+            [fail](const FrozenPrepareContext &context) {
                 EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(0)}));
                 if (fail)
                     context.Fail("Discard deferred request");
-            };
-            return program;
-        }));
-        auto packet = std::make_unique<FramePacket>(Initial());
-        ASSERT_EQ(coordinator.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
-        coordinator.RequestShutdown();
-        coordinator.Join();
-        auto events = Drain(coordinator);
-        ASSERT_EQ(events.size(), 2u);
-        const auto &completed = std::get<CpuPacketCompleted>(events[0]);
-        EXPECT_EQ(completed.Succeeded(), !fail);
-        EXPECT_EQ(completed.preparation.products != nullptr, !fail);
-        const auto &stopped = std::get<CpuCoordinatorStopped>(events[1]);
-        EXPECT_EQ(stopped.error.has_value(), fail);
-        EXPECT_EQ(stopped.discardedDeferredCommands, fail ? 0u : 1u);
+            },
+            {}, {{1, 0, 0, 1}});
+        ASSERT_TRUE(sub.Accepted());
+        const auto res = sub.group->Wait();
+        EXPECT_EQ(res.Succeeded(), !fail);
+        EXPECT_EQ(res.products != nullptr, !fail);
+        if (!fail && res.products) {
+            EXPECT_EQ(res.products->deferred.commands.size(), 1u);
+        }
     }
 }
 
@@ -539,46 +543,39 @@ TEST(PrepareProducts, FreshHostInputOverridesDeferredRevisionButStaleInputDoesNo
     EXPECT_EQ(store.FindScene(scene)->registry.Get<RenderTransform>(Find(store, 1)->entity)->world.v[12], 50);
 }
 
-TEST(PrepareProducts, CoordinatorWaitsForEscapedReadBeforeDeferredApply)
+TEST(PrepareProducts, EscapedFrozenReadKeepsStoreFrozenUntilReleased)
 {
-    std::promise<void>                             captured;
-    auto                                           ready = captured.get_future();
+    CpuSceneStore store;
+    ASSERT_TRUE(store.Apply(Initial()).Succeeded());
+    auto created = ScenePrepareScheduler::Create(ScenePrepareInit{1});
+    ASSERT_TRUE(created.scheduler);
+
     std::optional<FrozenReadView<RenderTransform>> borrowed;
-    std::atomic_uint                               secondRows = 99;
-    CpuRenderCoordinator                           coordinator;
-    ASSERT_FALSE(coordinator.Init({2, 2}, [&](const FrozenCpuFrame &frame) {
-        CpuPrepareProgram program;
-        program.systems = {Reader()};
-        program.outputs = {{1, 0, 0, 1}};
-        program.kernel  = [&, sequence = frame.Sequence()](const FrozenPrepareContext &context) {
-            if (sequence == 1) {
-                borrowed = context.Read<RenderTransform>(scene);
-                EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(0)}));
-                captured.set_value();
-            } else {
-                secondRows = static_cast<unsigned>(context.Read<RenderTransform>(scene).Size());
-            }
-        };
-        return program;
-    }));
-    auto first  = std::make_unique<FramePacket>(Initial());
-    auto second = std::make_unique<FramePacket>(Packet(2));
-    EXPECT_EQ(coordinator.TrySubmit(first).status, PacketSubmitStatus::ACCEPTED);
-    EXPECT_EQ(coordinator.TrySubmit(second).status, PacketSubmitStatus::ACCEPTED);
-    const bool received = ready.wait_for(5s) == std::future_status::ready;
-    EXPECT_TRUE(received);
-    coordinator.RequestShutdown();
-    if (received) {
-        EXPECT_EQ(borrowed->Size(), 2u);
-        EXPECT_EQ(secondRows.load(), 99u);
-        EXPECT_TRUE(Drain(coordinator).empty());
-        borrowed.reset();
-    }
-    coordinator.Join();
-    EXPECT_EQ(secondRows.load(), 1u);
-    const auto events = Drain(coordinator);
-    ASSERT_EQ(events.size(), 3u);
-    EXPECT_EQ(std::get<CpuPacketCompleted>(events[1]).application.deferredCommands, 1u);
+    auto                                           frame1 = store.Freeze();
+    ASSERT_TRUE(frame1);
+    auto sub1 = created.scheduler->Submit(
+        *frame1, {Reader()},
+        [&](const FrozenPrepareContext &context) {
+            borrowed = context.Read<RenderTransform>(scene);
+            EXPECT_TRUE(context.Defer(DestroyRenderEntity{Entity(0)}));
+        },
+        {}, {{1, 0, 0, 1}});
+    ASSERT_TRUE(sub1.Accepted());
+    const auto res1 = sub1.group->Wait();
+    ASSERT_TRUE(res1.Succeeded());
+    frame1 = {};
+
+    EXPECT_TRUE(store.IsFrozen());
+    ASSERT_TRUE(borrowed.has_value());
+    EXPECT_EQ(borrowed->Size(), 2u);
+    borrowed.reset();
+    EXPECT_FALSE(store.IsFrozen());
+
+    ASSERT_TRUE(res1.products != nullptr);
+    const auto applied = store.Apply(Packet(2), &res1.products->deferred);
+    ASSERT_TRUE(applied.Succeeded());
+    EXPECT_EQ(applied.deferredCommands, 1u);
+    EXPECT_EQ(store.FindScene(scene)->liveEntityCount, 1u);
 }
 
 int main(int argc, char **argv)

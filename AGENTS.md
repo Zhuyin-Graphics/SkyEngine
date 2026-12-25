@@ -72,7 +72,7 @@
 - **禁止用具体业务枚举值表示整个枚举的上限**（如 `value <= ShaderPlatform::HARMONYOS`、`ReadEnum(value, ShaderTarget::DXIL)`）；连续枚举使用独立的 `END` / `COUNT` 排他边界，合法范围为 `[首个合法值, END)`，边界本身不得作为有效值读取或序列化。
 - **区分不可信外部输入与受信任的 Cooked 二进制产物**：
   - **不可信外部边界**（JSON/文本源资产、Editor/MCP/CLI 入参、网络协议、插件外部接口、Cook/Builder 入口校验）：读取外部整数时须先检查范围再转型（不得先窄化到 `uint8_t` 再检查），位标志/稀疏枚举使用合法位掩码或成员白名单；失败不得覆盖已有有效输出。`UNKNOWN` / `UNDEFINED` 是否允许按业务契约处理。
-  - **内部 Cooked 二进制产物**（`.bin` / `.pkg`）：业务合法性由源资产导入与 Cook 入口把关、文件完整性由包头版本与校验保障；二进制反序列化仅保留**结构与内存安全防护**（版本号、流截断 `IsValid()`、容器长度防 OOM、`variant`/查表判别子越界），**不要**对 `BlendState`、`StencilState` 等 POD 渲染状态在二进制 `Load()` 或运行期消费侧（如 `SceneAssetSource`）堆叠重复的逐字段业务枚举校验。
+  - **内部 Cooked 二进制产物**（`.bin` / `.pkg`）：业务合法性由源资产导入与 Cook 入口把关、文件完整性由包头版本与校验保障；二进制反序列化仅保留**结构与内存安全防护**（版本号、流截断 `IsValid()`、容器长度防 OOM、`variant`/查表判别子越界），**不要**对 `BlendState`、`StencilState` 等 POD 渲染状态在二进制 `Load()` 或运行期消费侧（如 `AssetResourceFeeder`）堆叠重复的逐字段业务枚举校验。
 - 新增 `END` 边界不改变既有枚举数值；业务只支持部分成员时显式列出，不得把范围边界当作能力支持判断。完整规则见 `.agents/skills/skyengine-coding-rules/SKILL.md`。
 
 ## 代码注释规范

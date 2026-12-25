@@ -420,6 +420,84 @@ TEST_F(EncoderTestVulkan, GraphicsEncoderDrawIndexed)
     device->WaitIdle();
 }
 
+TEST_F(EncoderTestVulkan, PooledSubOffsetVertexIndexDraw)
+{
+    auto *device = GetDevice();
+    ASSERT_NE(device, nullptr);
+
+    auto pipelineBundle = CreateMinimalVulkanGraphicsPipeline(device, PixelFormat::RGBA8_UNORM);
+    ASSERT_NE(pipelineBundle.pipeline, nullptr);
+
+    Buffer::Descriptor vbPageDesc{};
+    vbPageDesc.size   = 4096;
+    vbPageDesc.usage  = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
+    vbPageDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> vertexPage(device->CreateBuffer(vbPageDesc));
+    ASSERT_NE(vertexPage, nullptr);
+
+    Buffer::Descriptor ibPageDesc{};
+    ibPageDesc.size   = 2048;
+    ibPageDesc.usage  = BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
+    ibPageDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> indexPage(device->CreateBuffer(ibPageDesc));
+    ASSERT_NE(indexPage, nullptr);
+
+    Image::Descriptor imgDesc{};
+    imgDesc.imageType   = ImageType::IMAGE_2D;
+    imgDesc.format      = PixelFormat::RGBA8_UNORM;
+    imgDesc.extent      = {64, 64, 1};
+    imgDesc.mipLevels   = 1;
+    imgDesc.arrayLayers = 1;
+    imgDesc.samples     = SampleCount::X1;
+    imgDesc.usage       = ImageUsageFlagBit::RENDER_TARGET;
+    imgDesc.memory      = MemoryType::GPU_ONLY;
+    CounterPtr<Image> colorImage(device->CreateImage(imgDesc));
+    ASSERT_NE(colorImage, nullptr);
+
+    auto pool = CreatePoolFromDevice(device);
+    ASSERT_NE(pool, nullptr);
+    auto *cmdBuf = pool->Allocate();
+    ASSERT_NE(cmdBuf, nullptr);
+
+    cmdBuf->Begin();
+    {
+        auto encoder = cmdBuf->CreateGraphicsEncoder();
+        ASSERT_NE(encoder, nullptr);
+
+        RenderingInfo info{};
+        info.renderArea        = {{0, 0}, {64, 64}};
+        info.numColors         = 1;
+        info.colors[0].image   = colorImage.Get();
+        info.colors[0].loadOp  = LoadOp::CLEAR;
+        info.colors[0].storeOp = StoreOp::STORE;
+
+        encoder->BeginRendering(info);
+        encoder->BindPipeline(pipelineBundle.pipeline.Get());
+        Viewport vp{0.f, 0.f, 64.f, 64.f, 0.f, 1.f};
+        encoder->SetViewport(1, &vp);
+        Rect2D scissor{{0, 0}, {64, 64}};
+        encoder->SetScissor(1, &scissor);
+
+        // Bind two sub-allocated meshes inside one vertex page and one index page at non-zero byte offsets.
+        for (uint32_t meshIdx = 0; meshIdx < 2u; ++meshIdx) {
+            BufferView vbView{};
+            vbView.buffer = vertexPage.Get();
+            vbView.offset = 256u + uint64_t(meshIdx) * 512u;
+            vbView.range  = 256u;
+            encoder->BindVertexBuffers(0, 1, &vbView);
+            encoder->BindIndexBuffer(indexPage.Get(), 128u + uint64_t(meshIdx) * 256u, IndexType::U32);
+            CmdDrawIndexed drawCmd{};
+            drawCmd.indexCount    = 6;
+            drawCmd.instanceCount = 1;
+            encoder->DrawIndexed(drawCmd);
+        }
+
+        encoder->EndRendering();
+    }
+    cmdBuf->End();
+    device->WaitIdle();
+}
+
 TEST_F(EncoderTestVulkan, ComputeEncoderDispatch)
 {
     auto *device = GetDevice();
@@ -885,6 +963,48 @@ TEST_F(EncoderTestD3D12, BlitEncoderCopyBufferToImage)
     }
     cmdBuf->End();
 
+    device->WaitIdle();
+}
+
+TEST_F(EncoderTestD3D12, PooledSubOffsetGeometryPageCopy)
+{
+    auto *device = GetDevice();
+    ASSERT_NE(device, nullptr);
+
+    Buffer::Descriptor srcDesc{};
+    srcDesc.size   = 1024;
+    srcDesc.usage  = BufferUsageFlagBit::TRANSFER_SRC;
+    srcDesc.memory = MemoryType::CPU_TO_GPU;
+    CounterPtr<Buffer> staging(device->CreateBuffer(srcDesc));
+    ASSERT_NE(staging, nullptr);
+
+    Buffer::Descriptor vbPageDesc{};
+    vbPageDesc.size   = 4096;
+    vbPageDesc.usage  = BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
+    vbPageDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> vertexPage(device->CreateBuffer(vbPageDesc));
+    ASSERT_NE(vertexPage, nullptr);
+
+    Buffer::Descriptor ibPageDesc{};
+    ibPageDesc.size   = 2048;
+    ibPageDesc.usage  = BufferUsageFlagBit::INDEX | BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_DST;
+    ibPageDesc.memory = MemoryType::GPU_ONLY;
+    CounterPtr<Buffer> indexPage(device->CreateBuffer(ibPageDesc));
+    ASSERT_NE(indexPage, nullptr);
+
+    auto pool = CreatePoolFromDevice(device);
+    ASSERT_NE(pool, nullptr);
+    auto *cmdBuf = pool->Allocate();
+    ASSERT_NE(cmdBuf, nullptr);
+
+    cmdBuf->Begin();
+    {
+        auto encoder = cmdBuf->CreateBlitEncoder();
+        ASSERT_NE(encoder, nullptr);
+        encoder->CopyBuffer(staging.Get(), vertexPage.Get(), 256, 0, 256);
+        encoder->CopyBuffer(staging.Get(), indexPage.Get(), 128, 256, 128);
+    }
+    cmdBuf->End();
     device->WaitIdle();
 }
 #endif

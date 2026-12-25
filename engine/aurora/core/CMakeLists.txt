@@ -9,12 +9,21 @@ install(TARGETS Aurora.Renderer.Interface EXPORT SkyEngineExport)
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
-set(RESOURCE_DATA_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/Skin.cpp)
+set(RESOURCE_DATA_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/MaterialSchema.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/MeshBuilder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/Skin.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneBloom.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneGi.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/ScenePostProcessSettings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneTsaa.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneViewSettings.cpp
+)
 list(REMOVE_ITEM SRC_FILES ${RESOURCE_DATA_SRC})
 sky_add_library(TARGET Aurora.ResourceData.Static STATIC
     SOURCES ${RESOURCE_DATA_SRC}
     PUBLIC_INC include
-    LINK_LIBS Core Aurora.RHI.Interface
+    LINK_LIBS Core Aurora.Renderer.Interface
     INSTALL_DIR include
 )
 
@@ -31,6 +40,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
         Core
         Aurora.ResourceData.Static
         Aurora.RHI.Static
+        Aurora.FrameBackend.Static
         3rdParty::rapidjson
     INSTALL_DIR
         include
@@ -38,11 +48,7 @@ sky_add_library(TARGET Aurora.Core.Static STATIC
 
 file(GLOB TEST_FILES test/*.cpp)
 set(GPU_TEST_FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/BufferResourceTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/BuiltinGeometryTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameGraphCompositionTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderGeometryTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/TextureResourceTest.cpp
 )
 list(REMOVE_ITEM TEST_FILES ${GPU_TEST_FILES})
 

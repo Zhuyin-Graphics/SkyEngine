@@ -346,14 +346,12 @@ TEST(CpuSceneStore, PreflightRejectsEntireMalformedPacketWithoutApplyingEarlierC
 TEST(CpuSceneStore, UnsupportedPayloadsAreNotSilentlyConsumed)
 {
     CpuSceneStore store;
-    auto          packet = Packet(1, {CreateScene{scene, {}}, ResourceCpuReady{}});
-    auto         &bytes  = std::get<ResourceCpuReady>(packet.commands[1]).payload.bytes;
-    bytes                = {9, 8, 7};
-    auto result          = store.Apply(packet);
+    auto          packet = Packet(1, {CreateScene{scene, {}}});
+    packet.featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("unsupported"), {}});
+    auto result = store.Apply(packet);
     ASSERT_FALSE(result.Succeeded());
     EXPECT_EQ(result.error->code, RendererErrorCode::UNSUPPORTED);
     EXPECT_EQ(store.FindScene(scene), nullptr);
-    EXPECT_EQ(bytes, (std::vector<uint8_t>{9, 8, 7}));
     packet = Packet(2, {CreateScene{scene, {}}});
     packet.extensions.push_back({{}, {1}});
     EXPECT_FALSE(store.Apply(packet).Succeeded());
@@ -449,17 +447,17 @@ TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPool
     ASSERT_NE(state, nullptr);
     const auto meshEcs  = state->FindEntity(meshEntity.entity)->entity;
     const auto lightEcs = state->FindEntity(lightEntity.entity)->entity;
-    EXPECT_NE(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_NE(state->registry.Get<SceneMeshComponent>(meshEcs), nullptr);
     EXPECT_NE(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderLight>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedLight>(meshEcs), nullptr);
     EXPECT_NE(state->registry.Get<RenderLight>(lightEcs), nullptr);
     EXPECT_NE(state->registry.Get<PreparedLight>(lightEcs), nullptr);
-    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
 
     ASSERT_TRUE(store.Apply(Packet(2, {RemoveRenderMesh{meshEntity, 1}, RemoveRenderLight{lightEntity, 1}})).Succeeded());
-    EXPECT_EQ(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderLight>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedLight>(lightEcs), nullptr);
@@ -479,7 +477,7 @@ TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPool
     ASSERT_TRUE(store.Apply(Packet(4, {SetRenderSkinning{lightEntity, skin, 3}})).Succeeded());
     EXPECT_NE(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
     ASSERT_TRUE(store.Apply(Packet(5, {RemoveRenderMesh{lightEntity, 4}})).Succeeded());
-    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
     const auto frozen = store.Freeze();

@@ -62,10 +62,14 @@ namespace sky::aurora {
 
         std::span<const D3D12RootTableBinding>   GetDescriptorTables(uint32_t set) const;
         std::span<const D3D12DynamicRootBinding> GetDynamicBindings(uint32_t set) const;
-        // Root param index of the first push-constant root param.
+        // Root param index and DWORD count of the 32-bit root-constants parameter.
         uint32_t GetPushConstantRootParam() const
         {
             return pushConstantRootParam;
+        }
+        uint32_t GetPushConstantDwords() const noexcept
+        {
+            return pushConstantDwords;
         }
 
     private:
@@ -85,6 +89,7 @@ namespace sky::aurora {
         };
         std::vector<SetRootParams> setParams; // indexed by set index
         uint32_t                   pushConstantRootParam = INVALID_INDEX;
+        uint32_t                   pushConstantDwords    = 0;
     };
 
 } // namespace sky::aurora

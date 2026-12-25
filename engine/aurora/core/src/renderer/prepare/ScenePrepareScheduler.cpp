@@ -6,6 +6,27 @@
 
 namespace sky::aurora {
 
+    namespace {
+        thread_local FrameGraphArena *gCurrentPrepareWorkerArena = nullptr;
+
+        struct PrepareArenaScope final {
+            FrameGraphArena *previous = nullptr;
+            explicit PrepareArenaScope(FrameGraphArena *arena) noexcept : previous(gCurrentPrepareWorkerArena)
+            {
+                gCurrentPrepareWorkerArena = arena;
+            }
+            ~PrepareArenaScope() noexcept
+            {
+                gCurrentPrepareWorkerArena = previous;
+            }
+        };
+    } // namespace
+
+    FrameGraphArena *CurrentPrepareWorkerArena() noexcept
+    {
+        return gCurrentPrepareWorkerArena;
+    }
+
     struct PrepareJobGroup::State {
         struct SystemWork {
             std::vector<FrozenPrepareContext> contexts;
@@ -14,12 +35,14 @@ namespace sky::aurora {
             TaskDispatcher::NodeIndex         exit        = TaskDispatcher::kInvalidNode;
             bool                              partitioned = false;
         };
-        bool Execute(size_t index, size_t chunk)
+        bool Execute(size_t index, size_t chunk, ThreadContext &threadCtx)
         {
-            auto &work    = systems[index];
-            auto  outcome = completion->IsCancelRequested()
-                                ? PrepareNodeResult{result.nodes[index].system, PrepareNodeState::SKIPPED, "Prepare cancelled before kernel entry"}
-                                : FrozenPrepareExecutor::Invoke(work.contexts[chunk], kernel, !work.partitioned);
+            FrameGraphArena  *arena = acquireWorkerArena ? acquireWorkerArena(threadCtx, arenaParity) : nullptr;
+            PrepareArenaScope arenaScope(arena);
+            auto             &work    = systems[index];
+            auto              outcome = completion->IsCancelRequested()
+                                            ? PrepareNodeResult{result.nodes[index].system, PrepareNodeState::SKIPPED, "Prepare cancelled before kernel entry"}
+                                            : FrozenPrepareExecutor::Invoke(work.contexts[chunk], kernel, !work.partitioned);
             if (work.partitioned) {
                 work.outcomes[chunk] = std::move(outcome);
                 // Kernel failures are resolved at the join so every sibling drains before publication or discard.
@@ -77,15 +100,23 @@ namespace sky::aurora {
                     std::find_if(result.nodes.begin(), result.nodes.end(), [](const auto &node) { return node.state == PrepareNodeState::FAILED; });
                 diagnostic = first != result.nodes.end() ? first->diagnostic : "Prepare dependency did not succeed";
             }
+            auto finishedCallback = std::move(onFinished);
+            // Invoke callback before Publish() so PrepareJobGroup::Wait() guarantees callback completion.
+            if (finishedCallback) {
+                finishedCallback();
+            }
             completion->Publish({terminal, std::move(diagnostic)});
         }
-        TaskDispatcher                    dispatcher;
-        std::shared_ptr<CompletionSource> completion = std::make_shared<CompletionSource>();
-        std::vector<SystemWork>           systems;
-        std::shared_ptr<PrepareProducts>  products;
-        PrepareKernel                     kernel;
-        PrepareResult                     result;
-        bool                              serialFallback = false;
+        TaskDispatcher                                              dispatcher;
+        std::shared_ptr<CompletionSource>                           completion = std::make_shared<CompletionSource>();
+        std::vector<SystemWork>                                     systems;
+        std::shared_ptr<PrepareProducts>                            products;
+        PrepareKernel                                               kernel;
+        std::function<void()>                                       onFinished;
+        std::function<FrameGraphArena *(ThreadContext &, uint32_t)> acquireWorkerArena;
+        uint32_t                                                    arenaParity = 0u;
+        PrepareResult                                               result;
+        bool                                                        serialFallback = false;
     };
 
     PrepareJobGroup::PrepareJobGroup(std::shared_ptr<State> state) : state(std::move(state))
@@ -122,11 +153,14 @@ namespace sky::aurora {
     }
 
     struct ScenePrepareScheduler::State {
-        explicit State(const ScenePrepareInit &info) : info(info), pool(info.workers)
+        explicit State(const ScenePrepareInit &info)
+            : info(info), ownedPool(info.externalPool ? nullptr : std::make_unique<ThreadPool>(info.workers)),
+              pool(info.externalPool ? info.externalPool : ownedPool.get())
         {
         }
         ScenePrepareInit                 info;
-        ThreadPool                       pool;
+        std::unique_ptr<ThreadPool>      ownedPool;
+        ThreadPool                      *pool = nullptr;
         std::shared_ptr<PrepareJobGroup> active;
     };
 
@@ -135,8 +169,13 @@ namespace sky::aurora {
     }
     PrepareSchedulerCreateResult ScenePrepareScheduler::Create(const ScenePrepareInit &info)
     {
-        if (info.workers == 0)
+        if (info.externalPool) {
+            if (info.externalPool->GetThreadCount() == 0) {
+                return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Borrowed prepare pool must have nonzero workers"}};
+            }
+        } else if (info.workers == 0) {
             return {{}, RendererError{RendererErrorCode::INVALID_ARGUMENT, "Prepare workers must be nonzero"}};
+        }
         return {std::unique_ptr<ScenePrepareScheduler>(new ScenePrepareScheduler(std::make_unique<State>(info))), {}};
     }
 
@@ -150,7 +189,9 @@ namespace sky::aurora {
                                                       std::vector<SystemDesc>          systems,
                                                       PrepareKernel                    kernel,
                                                       std::vector<ElementWisePrepare>  partitions,
-                                                      std::vector<PrepareOutputConfig> outputs)
+                                                      std::vector<PrepareOutputConfig> outputs,
+                                                      std::function<void()>            onFinished,
+                                                      uint32_t                         arenaParity)
     {
         if (state->active && state->active->Poll() == CompletionState::PENDING) {
             return {{}, RendererError{RendererErrorCode::NOT_READY, "Prepare scheduler already has an active group"}};
@@ -255,9 +296,12 @@ namespace sky::aurora {
             }
         }
         contexts.clear();
-        data->kernel = std::move(kernel);
+        data->kernel             = std::move(kernel);
+        data->onFinished         = std::move(onFinished);
+        data->acquireWorkerArena = state->info.acquireWorkerArena;
+        data->arenaParity        = arenaParity;
         const auto budget =
-            std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool.GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
+            std::min<uint64_t>(state->info.maxParallelNodes, uint64_t{state->pool->GetThreadCount()} * ThreadPool::GetLocalQueueCapacity());
         auto  group = std::shared_ptr<PrepareJobGroup>(new PrepareJobGroup(std::move(data)));
         auto &batch = *group->state;
         uint32_t totalChunks = 0;
@@ -265,12 +309,12 @@ namespace sky::aurora {
             totalChunks += static_cast<uint32_t>(work.contexts.size());
         if (state->info.maxTaskNodes - remainingNodes > budget) {
             batch.serialFallback = true;
-            batch.dispatcher.CreateCheckedTask([ptr = &batch, plan, indices = std::move(indices), totalChunks](ThreadContext &) {
+            batch.dispatcher.CreateCheckedTask([ptr = &batch, plan, indices = std::move(indices), totalChunks](ThreadContext &threadCtx) {
                 ptr->result = ExecuteSerialPrepareChecked(plan, [&](SystemId id) {
                     const auto index = indices.at(id);
                     auto      &work  = ptr->systems[index];
                     for (size_t j = 0; j < work.contexts.size(); ++j)
-                        ptr->Execute(index, j);
+                        ptr->Execute(index, j, threadCtx);
                     if (work.partitioned)
                         ptr->Join(index);
                     return std::move(ptr->result.nodes[index]);
@@ -285,7 +329,8 @@ namespace sky::aurora {
             for (size_t i = 0; i < plan.systems.size(); ++i) {
                 auto &work = batch.systems[i];
                 for (size_t j = 0; j < work.contexts.size(); ++j) {
-                    const auto node = batch.dispatcher.CreateCheckedTask([ptr = &batch, i, j](ThreadContext &) { return ptr->Execute(i, j); });
+                    const auto node =
+                        batch.dispatcher.CreateCheckedTask([ptr = &batch, i, j](ThreadContext &threadCtx) { return ptr->Execute(i, j, threadCtx); });
                     if (j == 0)
                         work.entry = node;
                     work.exit = node;
@@ -303,8 +348,9 @@ namespace sky::aurora {
                 }
             }
         }
-        auto dispatch = batch.dispatcher.Submit(state->pool, [pin = group->state](DispatchState result) { pin->Finish(result); });
+        auto dispatch = batch.dispatcher.Submit(*state->pool, [pin = group->state](DispatchState result) { pin->Finish(result); });
         if (!dispatch.Accepted()) {
+            batch.onFinished   = {};
             batch.result.error = "Prepare dispatcher rejected the batch";
             batch.Finish(DispatchState::FAILED);
             return {{}, RendererError{RendererErrorCode::INTERNAL_ERROR, batch.result.error}};

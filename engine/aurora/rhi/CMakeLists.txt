@@ -2,15 +2,19 @@ file(GLOB_RECURSE TEST_FILES test/*)
 
 # Tests here must stay device-free so headless CI can run them.
 set(RHI_CPU_TEST_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/BackendCommonTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/BarrierInferTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/CoreAndPipelineTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/DeviceFrameDispatcherBenchmark.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/DeviceFrameDispatcherTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameBindingGroupTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/FrameGraphAnalysisTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/MockRenderBackendTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderPassPlannerTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderEnvironmentTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderParameterTransactionTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Stage1BackendContractCpuTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Stage1HandleFrameGraphCpuTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/TransientHeapPlannerTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/UniformUploadPlanTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/VulkanBindingPlanTest.cpp

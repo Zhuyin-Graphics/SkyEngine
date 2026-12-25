@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace sky::aurora {
     class Shader;
@@ -145,16 +146,25 @@ namespace sky::aurora {
     };
     // Validates borrowed semantic values without retaining inputs or encoding target bytes.
     bool ValidateShaderParameterState(const Shader &, uint32_t set, const ShaderParameterTransactionState &, std::string &error);
+    bool ValidateShaderParameterState(const ShaderReflection &,
+                                      const ShaderParameterTable &,
+                                      uint32_t set,
+                                      const ShaderParameterTransactionState &,
+                                      std::string &error);
     struct ShaderParameterPacket {
         uint64_t                                  generation = 0;
         uint32_t                                  set        = 0;
         std::vector<ShaderParameterUniformWrite>  uniforms;
         std::vector<ShaderParameterResourceWrite> resources;
     };
-    // The shader and adapter token registry outlive the transaction and its materialization.
+    // The shader reflection/table and adapter token registry outlive the transaction and its materialization.
     class ShaderParameterTransaction {
     public:
         ShaderParameterTransaction(const Shader &shader, uint32_t set, const ShaderParameterTransactionState &initial = {});
+        ShaderParameterTransaction(const ShaderReflection &reflection,
+                                   const ShaderParameterTable &parameters,
+                                   uint32_t set,
+                                   const ShaderParameterTransactionState &initial = {});
         ShaderParameterWriteResult             WriteData(Name name, const ShaderDataValue &value);
         ShaderParameterWriteResult             WriteData(ShaderParameterHandle handle, const ShaderDataValue &value);
         ShaderParameterWriteResult             WriteBlock(Name name, const ShaderCpuSchema &schema, std::span<const std::byte> bytes);
@@ -177,8 +187,10 @@ namespace sky::aurora {
         bool                                       Resolve(Name name, ShaderParameterHandle &handle);
         const ShaderParameterEntry                *Resource(Name name);
         bool                                       Touch(uint32_t binding, const std::string &field, bool whole);
-        const Shader                              &shader;
-        uint32_t                                   set = 0;
+        const ShaderReflection                    &reflection;
+        const ShaderParameterTable                &parameters;
+        const Shader                              *shader = nullptr;
+        uint32_t                                   set    = 0;
         ShaderParameterTransactionState            staged;
         std::set<std::pair<uint32_t, std::string>> touched;
         std::set<uint32_t>                         wholeBlocks, touchedBindings;

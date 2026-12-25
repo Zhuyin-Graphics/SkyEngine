@@ -473,19 +473,11 @@ namespace sky::aurora {
             if (!lookup || !lookup->index) {
                 return fail("published shader index absent, corrupt or requires recook");
             }
-            const auto                *entry  = lookup->FindPath(request.relativePath);
-            const ShaderCacheArtifact *record = nullptr;
-            if (entry)
-                for (const auto &published : entry->artifacts) {
-                    const auto &candidate = published.second;
-                    if (candidate.key.sourceEntry == key.sourceEntry && candidate.key.stage == key.stage &&
-                        candidate.key.schemaFp == key.schemaFp && candidate.key.layoutFp == key.layoutFp &&
-                        candidate.key.environment == key.environment && IndexSelectionContains(candidate, selection)) {
-                        if (record && record->artifactId != candidate.artifactId)
-                            return fail("Published selection maps to multiple stage artifacts");
-                        record = &candidate;
-                    }
-                }
+            bool                       ambiguous = false;
+            const ShaderCacheArtifact *record    = lookup->FindPublishedSelection(request.relativePath, pubReq, selection, &ambiguous);
+            if (ambiguous) {
+                return fail("Published selection maps to multiple stage artifacts");
+            }
             if (record == nullptr) {
                 return fail("published shader request/environment not found: " + request.relativePath + ":" + request.entry);
             }
@@ -584,8 +576,7 @@ namespace sky::aurora {
                         alreadyInCook = mWriter->LookupArtifact(projectedKey, existing) && IndexSelectionContains(existing, selection);
                     } else {
                         const auto  lookup = cacheService.GetOrLoadProductIndex(*mLocal, projectedKey.target);
-                        const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
-                        const auto *rec    = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                        const auto *rec    = lookup != nullptr ? lookup->FindArtifact(projectedKey.sourcePath, projectedKey) : nullptr;
                         alreadyInCook      = rec != nullptr && IndexSelectionContains(*rec, selection);
                     }
                 }
@@ -595,8 +586,7 @@ namespace sky::aurora {
             // L2: optional read-only offline / pre-cooked products seed.
             if (mOffline != nullptr) {
                 const auto  lookup = cacheService.GetOrLoadProductIndex(*mOffline, projectedKey.target);
-                const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
-                const auto *record = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                const auto *record = lookup != nullptr ? lookup->FindArtifact(projectedKey.sourcePath, projectedKey) : nullptr;
                 if (record != nullptr) {
                     ShaderBlobStore store(mOffline, nullptr);
                     if (store.LoadArtifact(*record, outResult)) {
@@ -634,8 +624,7 @@ namespace sky::aurora {
                     found = mWriter->LookupArtifact(projectedKey, record);
                 } else {
                     const auto  lookup = cacheService.GetOrLoadProductIndex(*mLocal, projectedKey.target);
-                    const auto *entry  = lookup != nullptr ? lookup->FindPath(projectedKey.sourcePath) : nullptr;
-                    const auto *rec    = entry != nullptr ? FindArtifact(*entry, projectedKey) : nullptr;
+                    const auto *rec    = lookup != nullptr ? lookup->FindArtifact(projectedKey.sourcePath, projectedKey) : nullptr;
                     if (rec != nullptr) {
                         record = *rec;
                         found  = true;

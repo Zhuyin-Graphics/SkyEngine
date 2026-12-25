@@ -6,9 +6,9 @@
 
 namespace sky::vegetation {
 
-    void VegetationRenderFactory::Register(Impl *impl)
+    void VegetationRenderFactory::Register(std::shared_ptr<Impl> impl)
     {
-        factory.reset(impl);
+        factory = std::move(impl);
     }
 
     void VegetationRenderFactory::UnRegister()
@@ -16,7 +16,7 @@ namespace sky::vegetation {
         factory.reset();
     }
 
-    IVegetationRenderAdaptor *VegetationRenderFactory::CreateAdaptor()
+    std::shared_ptr<IVegetationRenderAdaptor> VegetationRenderFactory::CreateAdaptor()
     {
         return factory ? factory->CreateAdaptor() : nullptr;
     }

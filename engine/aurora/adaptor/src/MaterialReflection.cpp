@@ -153,9 +153,9 @@ namespace sky::aurora {
             return true;
         }
 
-        bool LoadRenderStateJson(const rapidjson::Value &v, MaterialRenderState &out)
+        bool LoadRenderStateJson(const rapidjson::Value &v, MaterialAssetRenderState &out)
         {
-            MaterialRenderState candidate = out;
+            MaterialAssetRenderState candidate = out;
             constexpr uint32_t  kValidCullMask =
                 static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
             constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
@@ -456,7 +456,7 @@ namespace sky::aurora {
             ar.EndObject();
         }
 
-        void SaveRenderStateJson(sky::JsonOutputArchive &ar, const MaterialRenderState &rs)
+        void SaveRenderStateJson(sky::JsonOutputArchive &ar, const MaterialAssetRenderState &rs)
         {
             ar.StartObject();
             ar.Key("depthStencil");
@@ -798,7 +798,7 @@ namespace sky {
             return OneOf(value, KEEP, ZERO, REPLACE, INCREMENT_AND_CLAMP, DECREMENT_AND_CLAMP, INVERT, INCREMENT_AND_WRAP, DECREMENT_AND_WRAP);
         }
 
-        bool ValidRenderState(const aurora::MaterialRenderState &value)
+        bool ValidRenderState(const aurora::MaterialAssetRenderState &value)
         {
             using namespace aurora;
             const auto &depth  = value.depthStencil;

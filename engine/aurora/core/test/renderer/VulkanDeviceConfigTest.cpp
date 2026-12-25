@@ -7,10 +7,11 @@
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
 #include <array>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Instance.h>
 #include <chrono>
+#include <core/async/ThreadPool.h>
 #include <core/util/DynamicModule.h>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -93,40 +94,50 @@ namespace {
             EXPECT_EQ(native.IsDynamicRenderingEnabled(), GetParam().requested && native.IsDynamicRenderingSupported() && !GetParam().hideEntry);
             if (GetParam().hideFeature)
                 EXPECT_FALSE(native.IsDynamicRenderingSupported());
-            context.reset(device->CreateFrameContext({2, 2, 49}));
-            ASSERT_TRUE(context);
+            RenderBackendInit backendInit{};
+            backendInit.inflightFrames = 2;
+            auto backendResult = device->CreateRenderBackend(backendInit);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
+            renderBackend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));
+            ASSERT_TRUE(renderBackend);
+            framePool = std::make_unique<ThreadPool>(2);
         }
         void TearDown() override
         {
+            if (renderBackend)
+                renderBackend->WaitIdle();
+            renderBackend.reset();
+            framePool.reset();
             if (device)
                 device->WaitIdle();
-            context.reset();
             device.reset();
             probe.reset();
             backend.reset();
         }
 
-        DynamicModule                       library{"Aurora.Vulkan"};
-        std::unique_ptr<Instance::Impl>     backend;
-        std::unique_ptr<FeatureProbe>       probe;
-        std::unique_ptr<Device>             device;
-        std::unique_ptr<DeviceFrameContext> context;
+        DynamicModule                   library{"Aurora.Vulkan"};
+        std::unique_ptr<Instance::Impl> backend;
+        std::unique_ptr<FeatureProbe>   probe;
+        std::unique_ptr<Device>         device;
+        std::unique_ptr<IRenderBackend> renderBackend;
+        std::unique_ptr<ThreadPool>     framePool;
     };
 } // namespace
 
 TEST_P(VulkanDeviceConfigTest, DeviceResolvedModeExecutesRasterAndReadback)
 {
-    const auto begun = context->TryBeginSlot();
-    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
-    const auto         lease = std::get<DeviceFrameLease>(begun);
-    Buffer::Descriptor targetInfo;
+    const auto begun = renderBackend->BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    const auto        slot = std::get<BackendFrameSlot>(begun);
+    BackendBufferDesc targetInfo{};
     targetInfo.size   = 64;
     targetInfo.usage  = BufferUsageFlagBit::TRANSFER_DST;
     targetInfo.memory = MemoryType::GPU_TO_CPU;
-    BufferPtr target(device->CreateBuffer(targetInfo));
-    ASSERT_TRUE(target);
+    auto targetRes    = renderBackend->CreateBuffer(targetInfo);
+    ASSERT_TRUE(std::holds_alternative<BufferHandle>(targetRes));
+    const auto        target = std::get<BufferHandle>(targetRes);
     FrameGraphBuilder builder;
-    const auto        imported = builder.Import(target, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
+    const auto imported = builder.Import(target, targetInfo.size, targetInfo.usage, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
     ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(imported));
     Image::Descriptor image;
     image.format         = PixelFormat::RGBA8_UNORM;
@@ -146,15 +157,15 @@ TEST_P(VulkanDeviceConfigTest, DeviceResolvedModeExecutesRasterAndReadback)
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({std::get<GraphBufferHandle>(imported), 0, targetInfo.size})));
     auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-    auto compiled = context->Compile(lease, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+    auto compiled = renderBackend->CompileFrame(slot, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto       plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    const auto dispatched = context->Dispatch(plan);
+    const auto dispatched = renderBackend->DispatchEncode(plan, framePool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     std::unique_ptr<RecordedFrame> recorded;
     const auto                     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!recorded && std::chrono::steady_clock::now() < deadline) {
-        auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        auto collected = renderBackend->TryCollectEncode(std::get<EncodingTicket>(dispatched));
         if (auto *ready = std::get_if<std::unique_ptr<RecordedFrame>>(&collected))
             recorded = std::move(*ready);
         else
@@ -162,22 +173,28 @@ TEST_P(VulkanDeviceConfigTest, DeviceResolvedModeExecutesRasterAndReadback)
         std::this_thread::yield();
     }
     ASSERT_TRUE(recorded);
-    const auto submitted = context->Submit(recorded);
+    ReadbackRequest rbReq{};
+    rbReq.requestId      = 1;
+    rbReq.kind           = ReadbackKind::BUFFER;
+    rbReq.buffer         = target;
+    rbReq.size           = targetInfo.size;
+    const auto submitted = renderBackend->SubmitFrame(recorded, {}, std::span{&rbReq, 1});
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(submitted));
     std::array<FrameCompletion, 2> completions;
     size_t                         count = 0;
     while (!count && std::chrono::steady_clock::now() < deadline) {
-        count = context->PollCompleted(completions);
+        count = renderBackend->PollCompletedFrames(completions);
         std::this_thread::yield();
     }
     ASSERT_EQ(count, 1u);
     ASSERT_EQ(completions[0].status, FrameCompletionStatus::COMPLETE);
-    const auto *pixels = target->Map();
-    ASSERT_TRUE(pixels);
+    const auto readbacks = renderBackend->ConsumeCompletedReadbacks();
+    ASSERT_EQ(readbacks.size(), 1u);
+    ASSERT_TRUE(readbacks[0].succeeded);
+    ASSERT_EQ(readbacks[0].payload.size(), 64u);
     const std::array<uint8_t, 4> red{255, 0, 0, 255};
     for (uint32_t pixel = 0; pixel < 16; ++pixel)
-        EXPECT_EQ(std::memcmp(pixels + pixel * 4, red.data(), red.size()), 0) << pixel;
-    target->UnMap();
+        EXPECT_EQ(std::memcmp(readbacks[0].payload.data() + pixel * 4, red.data(), red.size()), 0) << pixel;
 
     if (!static_cast<VulkanDevice &>(*device).IsDynamicRenderingEnabled()) {
         std::unique_ptr<CommandPool> pool(device->CreateCommandPool(QueueType::GRAPHICS));

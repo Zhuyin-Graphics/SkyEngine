@@ -1,13 +1,8 @@
-//
-// Aurora image asset: versioned CPU payload for aurora::Texture. Supports 2D,
-// 2D array, 3D and cube maps with an explicit slice table (mip / layer / depth).
-// The header (this struct, minus rawData) is resident; the pixel bytes live in the
-// product bulk and are addressed by slice.offset / dataSize (see CreateTextureFromAsset).
-//
+// Aurora image asset: versioned CPU payload for aurora::Texture with explicit mip/layer/depth slices.
 
 #pragma once
 
-#include <aurora/resource/Texture.h>
+#include <aurora/resource/AssetTags.h>
 #include <framework/asset/Asset.h>
 #include <framework/serialization/BinaryArchive.h>
 

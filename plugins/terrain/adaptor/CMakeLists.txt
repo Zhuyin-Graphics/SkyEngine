@@ -1,15 +1,16 @@
-set(CURRENT_FOLDER Plugins)
-
-file(GLOB_RECURSE SRC_FILES src/*)
-file(GLOB_RECURSE INC_FILES include/* decl/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Aurora render adaptor for Terrain: clipmap geometry, per-LOD GPU height/splat atlases,
-# GPU-driven compute culling + indirect draw, CPU fallback, and legacy chunk mesh bridge.
-sky_add_library(TARGET Terrain.Adaptor STATIC
+# Pure L2/L3 terrain render feature (zero Framework or Aurora.Adaptor.Static dependency).
+sky_add_library(TARGET Terrain.RenderFeature.Static STATIC
     SOURCES
-        ${SRC_FILES}
-        ${INC_FILES}
+        src/TerrainAtlasManager.cpp
+        src/TerrainClipmap.cpp
+        src/TerrainRenderFeature.cpp
+        include/terrain/adaptor/TerrainAtlasManager.h
+        include/terrain/adaptor/TerrainClipmap.h
+        include/terrain/adaptor/TerrainRenderFeature.h
+        decl/TerrainCullPass.h
+        decl/TerrainPass.h
     PRIVATE_INC
         src
         decl
@@ -17,10 +18,23 @@ sky_add_library(TARGET Terrain.Adaptor STATIC
         include
     LINK_LIBS
         Terrain
-        Framework
         Aurora.Core.Static
-        Aurora.Adaptor.Static
-        Aurora.ShaderCompiler.Static
+        Aurora.Pipeline.Static
+)
+
+# World-reading TerrainRenderSource consuming Aurora.WorldBridge.Interface (zero Aurora.Adaptor.Static).
+sky_add_library(TARGET Terrain.Adaptor STATIC
+    SOURCES
+        src/TerrainRenderSource.cpp
+        include/terrain/adaptor/TerrainRenderSource.h
+    PRIVATE_INC
+        src
+    PUBLIC_INC
+        include
+    LINK_LIBS
+        Terrain.RenderFeature.Static
+        Aurora.WorldBridge.Interface
+        Framework
 )
 
 sky_add_module(TARGET Terrain.AuroraRender
@@ -41,7 +55,7 @@ if (SKY_BUILD_TEST)
             Terrain.Static
             Terrain
             Aurora.Core.Static
-            Aurora.Adaptor.Static
+            Aurora.Pipeline.Static
             3rdParty::googletest
         WORKING_DIR
             $<TARGET_FILE_DIR:TerrainAdaptorTest>
@@ -53,7 +67,8 @@ if (SKY_BUILD_TEST)
         LIBS
             Terrain
             Framework
-            Aurora.Adaptor.Static
+            Aurora.WorldBridge.Interface
+            Aurora.Core.Static
             3rdParty::googletest
         WORKING_DIR
             $<TARGET_FILE_DIR:Terrain.ModuleTest>

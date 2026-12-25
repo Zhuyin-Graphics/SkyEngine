@@ -587,7 +587,7 @@ namespace sky::aurora {
         const auto collected = CollectRetiredSwapchains();
         if (!collected.Succeeded())
             return {{PresentationStatus::FAILED, collected.error}, {}};
-        // FrameScheduler validates live capabilities and invalidated options after acquisition, before exposing the image.
+        // IRenderBackend validates live capabilities and invalidated options after acquisition, before exposing the image.
         auto found = std::find_if(presentationFrames.begin(), presentationFrames.end(), [](const auto &frame) { return !frame.serial; });
         if (found == presentationFrames.end()) {
             if (presentationFrames.size() >= images.size())

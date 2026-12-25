@@ -215,21 +215,58 @@ namespace sky::aurora {
             specialization = *desc.specialization;
         }
 
+        pushConstantSize  = 0;
+        pushConstantSlots = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
         for (const auto &range : reflection.pushConstants) {
-            if (range.size > UINT32_MAX - range.offset) {
-                LOG_E(TAG, "invalid push constant range");
+            if (!range.size || (range.offset % 4u) != 0u || (range.size % 4u) != 0u || range.offset > 128u || range.size > 128u - range.offset) {
+                LOG_E(TAG, "invalid Metal push constant range");
                 return false;
             }
             pushConstantSize = std::max(pushConstantSize, range.offset + range.size);
-        }
-        if (pushConstantSize != 0 && !reflection.nativeBindings.empty()) {
-            LOG_E(TAG, "reflected native push constant slots are not implemented");
-            return false;
         }
         MetalMSLBindingPlan bindingPlan;
         if (!BuildMetalMSLBindingPlan(reflection, bindingPlan, message)) {
             LOG_E(TAG, "%s", message.c_str());
             return false;
+        }
+        const auto stageUsesBufferSlot = [&](uint32_t stageIndex, uint32_t slot) {
+            for (const auto &[setIdx, setPlan] : bindingPlan.sets) {
+                (void)setIdx;
+                for (const auto &[logicalBinding, nativeSlot] : setPlan.stages[stageIndex].buffer) {
+                    (void)logicalBinding;
+                    if (nativeSlot == slot)
+                        return true;
+                }
+            }
+            return false;
+        };
+        const ShaderStageFlagBit stageBits[3] = {ShaderStageFlagBit::VS, ShaderStageFlagBit::FS, ShaderStageFlagBit::CS};
+        for (const auto &range : reflection.pushConstants) {
+            for (uint32_t stageIndex = 0; stageIndex < 3u; ++stageIndex) {
+                if (!range.stageFlags.TestBit(stageBits[stageIndex]))
+                    continue;
+                uint32_t resolvedSlot = UINT32_MAX;
+                if (range.nativeRegister != UINT32_MAX) {
+                    const uint32_t limit =
+                        stageIndex == 0u ? METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT : METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT;
+                    if (range.nativeRegister >= limit || stageUsesBufferSlot(stageIndex, range.nativeRegister)) {
+                        LOG_E(TAG, "Metal push constant slot %u is out of range or collides with a buffer/bindless slot", range.nativeRegister);
+                        return false;
+                    }
+                    resolvedSlot = range.nativeRegister;
+                } else {
+                    if (!reflection.nativeBindings.empty()) {
+                        LOG_E(TAG, "Metal push constant range requires an explicit native buffer slot");
+                        return false;
+                    }
+                    resolvedSlot = bindingPlan.stages[stageIndex].PushConstantSlot();
+                }
+                if (pushConstantSlots[stageIndex] != UINT32_MAX && pushConstantSlots[stageIndex] != resolvedSlot) {
+                    LOG_E(TAG, "Conflicting Metal push constant slots on one stage");
+                    return false;
+                }
+                pushConstantSlots[stageIndex] = resolvedSlot;
+            }
         }
 
         // Descriptor::vs/ps and ::cs alias the same union storage; the graphics
@@ -247,12 +284,19 @@ namespace sky::aurora {
             }
             const auto &vertex   = bindingPlan.stages[0];
             const auto &fragment = bindingPlan.stages[1];
-            if (vertex.bufferCount > METAL_VERTEX_BUFFER_SLOT_BASE || fragment.bufferCount > METAL_MAX_BUFFER_SLOTS) {
-                LOG_E(TAG, "invalid graphics resource slots or vertex buffer slot collision");
+            bufferSlotCount      = vertex.bufferCount;
+            if (pushConstantSlots[0] != UINT32_MAX)
+                bufferSlotCount = std::max(bufferSlotCount, pushConstantSlots[0] + 1u);
+            uint32_t fragmentBufferSlots = fragment.bufferCount;
+            if (pushConstantSlots[1] != UINT32_MAX)
+                fragmentBufferSlots = std::max(fragmentBufferSlots, pushConstantSlots[1] + 1u);
+            if (bufferSlotCount > METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT || fragmentBufferSlots > METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT) {
+                LOG_E(TAG, "invalid graphics resource slots or vertex/bindless buffer slot collision");
                 return false;
             }
-            bufferSlotCount  = vertex.bufferCount;
-            pushConstantSlot = vertex.PushConstantSlot();
+            pushConstantSlot = pushConstantSlots[0] != UINT32_MAX   ? pushConstantSlots[0]
+                               : pushConstantSlots[1] != UINT32_MAX ? pushConstantSlots[1]
+                                                                    : vertex.PushConstantSlot();
             resourceSetPlans = std::move(bindingPlan.sets);
             return SpecializeFunctions();
         }
@@ -262,12 +306,14 @@ namespace sky::aurora {
         }
         computeFunction     = static_cast<MetalShaderFunction *>(desc.cs);
         const auto &compute = bindingPlan.stages[2];
-        if (computeFunction->GetStage() != ShaderStageFlagBit::CS || compute.bufferCount > METAL_MAX_BUFFER_SLOTS) {
-            LOG_E(TAG, "invalid compute function or resource slots");
+        bufferSlotCount     = compute.bufferCount;
+        if (pushConstantSlots[2] != UINT32_MAX)
+            bufferSlotCount = std::max(bufferSlotCount, pushConstantSlots[2] + 1u);
+        if (computeFunction->GetStage() != ShaderStageFlagBit::CS || bufferSlotCount > METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT) {
+            LOG_E(TAG, "invalid compute function or bindless buffer slot collision");
             return false;
         }
-        bufferSlotCount  = compute.bufferCount;
-        pushConstantSlot = compute.PushConstantSlot();
+        pushConstantSlot = pushConstantSlots[2] != UINT32_MAX ? pushConstantSlots[2] : compute.PushConstantSlot();
         resourceSetPlans = std::move(bindingPlan.sets);
         return SpecializeFunctions();
     }

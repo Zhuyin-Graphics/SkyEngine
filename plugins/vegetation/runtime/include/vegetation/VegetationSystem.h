@@ -135,7 +135,7 @@ namespace sky::vegetation {
 
         World                                    *attachedWorld   = nullptr;
         IVegetationSurfaceProvider               *surfaceProvider = nullptr;
-        std::unique_ptr<IVegetationRenderAdaptor> renderAdaptor;
+        std::shared_ptr<IVegetationRenderAdaptor> renderAdaptor;
         VegetationPalette                         palette;
         VegetationPlacementConfig                 config;
         bool                                      hasPalette = false;

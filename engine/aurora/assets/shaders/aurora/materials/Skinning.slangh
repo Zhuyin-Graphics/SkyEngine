@@ -1,9 +1,10 @@
 #pragma once
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/SkinningBatch.slangh>
 
 float4x4 SkinMatrix(uint slot, uint normal)
 {
-    uint base = slot * 8 + normal * 4;
+    uint base = (gDrawPush.auxOffset + slot * 2u + normal) * 4u;
     return transpose(float4x4(gSkinningPalette[base], gSkinningPalette[base + 1], gSkinningPalette[base + 2], gSkinningPalette[base + 3]));
 }
 float3 SkinSafeDirection(float3 value, float3 reference)

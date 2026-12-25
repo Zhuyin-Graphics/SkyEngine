@@ -137,6 +137,7 @@
         "Weather.Render",
         "Weather.Editor",
         "Terrain.AuroraRender",
+        "Vegetation.AuroraRender",
         "SkyUsd.Editor"
       ]
     },

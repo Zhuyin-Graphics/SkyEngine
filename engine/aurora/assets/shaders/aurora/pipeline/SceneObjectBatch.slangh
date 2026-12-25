@@ -1,0 +1,18 @@
+// Generated from aurora/pipeline/SceneObjectBatch.h; do not edit.
+// Inputs: 921b8e8bca6b6e6335184e17f06a67351a222a136769fc76011e4c4cbc271834; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+#pragma once
+
+#ifndef AURORA_DECLARATION_ATTRIBUTES
+#define AURORA_DECLARATION_ATTRIBUTES
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owner; };
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraFieldAttribute { string path; };
+#endif
+
+[AuroraResource(3, 0, "aurora/pipeline/SceneObjectBatch.h")]
+[[vk::binding(0, 3)]] StructuredBuffer<float4> gSceneObjects
+#if !AURORA_TARGET_MSL
+    : register(t0, space3)
+#endif
+;

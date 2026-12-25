@@ -7,8 +7,8 @@
 #include "graph/FrameGraphBuilder.h"
 #include <D3D12Device.h>
 #include <d3d12sdklayers.h>
-#include <rdg/D3D12DeviceFrameContext.h>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace {
     VkResult           allocationFault = VK_SUCCESS;
@@ -38,17 +38,22 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.parallelNum                     = 2;
-            info.allocations.stagingBytes        = 96;
-            info.allocations.uniformBytes        = 2 * device->GetCapability().minUniformBufferOffsetAlignment;
-            info.allocations.resourceDescriptors = 2;
-            info.allocations.samplerDescriptors  = 1;
-            info.allocations.descriptorSets      = 3;
+            info.inflightFrames      = 2;
+            info.uploadPageBytes     = 4096;
+            info.maxUploadBytes      = 4096;
+            info.resourceDescriptors = 2;
+            info.samplerDescriptors  = 1;
+            info.descriptorSets      = 3;
+            info.renderTargets       = 2;
+            framePool                = std::make_unique<ThreadPool>(2);
             Reset();
         }
         void TearDown() override
         {
+            if (context)
+                context->WaitIdle();
             context.reset();
+            framePool.reset();
             shader.Reset(nullptr);
             debug.Reset();
             gputest::ReleaseSharedDevice(device);
@@ -56,38 +61,39 @@ namespace {
         }
         void Reset()
         {
-            context.reset(device->CreateFrameContext(info));
+            context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            auto result = context->TryBeginSlot();
-            if (auto *lease = std::get_if<DeviceFrameLease>(&result))
-                return *lease;
-            ADD_FAILURE() << "Begin failed";
+            auto result = context->BeginFrameSlot();
+            if (auto *slot = std::get_if<BackendFrameSlot>(&result))
+                return *slot;
+            ADD_FAILURE() << "BeginFrameSlot failed";
             return {};
         }
-        FrameBufferSlice
-        Write(const DeviceFrameLease &lease, std::span<const std::byte> data, FrameBufferKind kind = FrameBufferKind::STAGING, uint64_t alignment = 1)
+        BackendUploadSlice Write(BackendFrameSlot slot, std::span<const std::byte> data, uint64_t alignment = 1)
         {
-            auto result = context->WriteFrameBuffer(lease, kind, data, alignment);
-            if (auto *slice = std::get_if<FrameBufferSlice>(&result))
-                return std::move(*slice);
-            ADD_FAILURE() << "Write failed";
+            auto result = WriteUploadSlice(*context, slot, data, alignment);
+            if (auto *slice = std::get_if<BackendUploadSlice>(&result))
+                return *slice;
+            ADD_FAILURE() << "AllocateFrameUpload failed";
             return {};
         }
-        std::variant<FrameError, uint64_t> Descriptor(const DeviceFrameLease &lease, bool sampler = false)
+        std::variant<FrameError, uint64_t> Descriptor(BackendFrameSlot slot, bool sampler = false, bool forceRtv = false)
         {
             if (GetParam() == 2) {
-                auto result =
-                    static_cast<D3D12DeviceFrameContext *>(context.get())
-                        ->AllocateDescriptors(lease, sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+                const auto heapType = forceRtv  ? D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+                                      : sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                                                : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                auto       result   = static_cast<D3D12RenderBackend *>(context.get())->AllocateDescriptors(slot, heapType, 1);
                 if (auto *error = std::get_if<FrameError>(&result))
                     return *error;
                 const auto &range = std::get<D3D12FrameDescriptors>(result);
                 EXPECT_NE(range.cpu.ptr, 0u);
-                EXPECT_NE(range.gpu.ptr, 0u);
-                return range.gpu.ptr;
+                if (!forceRtv)
+                    EXPECT_NE(range.gpu.ptr, 0u);
+                return forceRtv ? static_cast<uint64_t>(range.cpu.ptr) : range.gpu.ptr;
             }
             if (!shader) {
                 const auto vs = CompileGpuFunction(*device, kGpuAllocationSource, ShaderStageFlagBit::VS, "VSMain");
@@ -101,223 +107,246 @@ namespace {
                 if (!shader)
                     return FrameError{FrameErrorCode::COMPILE_FAILED};
             }
-            auto result = static_cast<VulkanDeviceFrameContext *>(context.get())->AllocateDescriptorSet(lease, *shader, sampler ? 1 : 0);
+            auto result = static_cast<VulkanRenderBackend *>(context.get())->AllocateDescriptorSet(slot, *shader, sampler ? 1 : 0);
             if (auto *error = std::get_if<FrameError>(&result))
                 return *error;
             return reinterpret_cast<uint64_t>(std::get<VkDescriptorSet>(result));
         }
-        BufferPtr Readback()
+        BufferHandle Readback()
         {
-            Buffer::Descriptor desc;
-            desc.size   = 64;
-            desc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-            desc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-            return BufferPtr(device->CreateBuffer(desc));
+            return CreateBackendBuffer(*context, 64, BufferUsageFlagBit::TRANSFER_DST,
+                                       GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY);
         }
-        std::shared_ptr<const FrozenFrameGraph> CopyGraph(const FrameBufferSlice &slice, BufferPtr readback, bool exported = true)
+        std::shared_ptr<const FrozenFrameGraph> CopyGraph(const BackendUploadSlice &slice, BufferHandle readback, bool exported = true)
         {
             FrameGraphBuilder builder;
-            const auto        src =
-                std::get<GraphBufferHandle>(builder.Import(slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
-            const auto dst = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            const auto        src = std::get<GraphBufferHandle>(
+                ImportBackendBuffer(builder, *context, slice.buffer, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto dst = std::get<GraphBufferHandle>(
+                ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({src, dst, slice.offset, 0, 64})));
             if (exported)
                 EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, 64})));
             return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
         }
+        std::unique_ptr<RecordedFrame> RecordCopy(BackendFrameSlot slot, const BackendUploadSlice &slice, BufferHandle readback)
+        {
+            auto  compiled = context->CompileFrame(slot, CopyGraph(slice, readback));
+            auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
+            if (!plan) {
+                ADD_FAILURE() << "CompileFrame failed";
+                return {};
+            }
+            auto  dispatched = context->DispatchEncode(*plan, framePool.get());
+            auto *ticket     = std::get_if<EncodingTicket>(&dispatched);
+            if (!ticket) {
+                ADD_FAILURE() << "DispatchEncode failed";
+                return {};
+            }
+            auto       collected = context->TryCollectEncode(*ticket);
+            const auto start     = std::chrono::steady_clock::now();
+            const auto deadline  = start + 5s;
+            while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
+                gputest::PollWait(start);
+                collected = context->TryCollectEncode(*ticket);
+            }
+            auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
+            if (!recording) {
+                ADD_FAILURE() << "TryCollectEncode failed";
+                return {};
+            }
+            return std::move(*recording);
+        }
         void Complete(size_t expected)
         {
-            device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
+            context->WaitIdle();
             std::array<FrameCompletion, 2> results;
-            const auto                     count = context->PollCompleted(results);
+            const auto                     count = context->PollCompletedFrames(results);
             ASSERT_EQ(count, expected);
             for (size_t i = 0; i < count; ++i)
                 EXPECT_EQ(results[i].status, FrameCompletionStatus::COMPLETE);
         }
-        Device                             *device = nullptr;
-        DeviceFrameContextInitInfo          info;
-        std::unique_ptr<DeviceFrameContext> context;
-        ShaderPtr                           shader;
-        ComPtr<ID3D12InfoQueue>             debug;
+        Device                         *device = nullptr;
+        RenderBackendInit               info;
+        std::unique_ptr<IRenderBackend> context;
+        std::unique_ptr<ThreadPool>     framePool;
+        ShaderPtr                       shader;
+        ComPtr<ID3D12InfoQueue>         debug;
     };
 } // namespace
 
 TEST_P(FrameAllocations, CheckedRangesAndViewConstantsShareOneLease)
 {
-    const auto                lease = Begin();
+    const auto                slot = Begin();
     std::array<std::byte, 96> data;
     data.fill(std::byte{0x35});
-    auto first = Write(lease, std::span(data).first(33), FrameBufferKind::STAGING, 16);
-    ASSERT_TRUE(first.buffer);
+    auto first = Write(slot, std::span(data).first(33), 16);
+    ASSERT_TRUE(first.buffer.IsValid());
     EXPECT_EQ(first.offset, 0u);
-    EXPECT_EQ(std::get<uint64_t>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING, 16)), 48u);
-    EXPECT_EQ(std::get<FrameError>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING, 3)).code, FrameErrorCode::INVALID_ARGUMENT);
-    auto wrong = lease;
-    ++wrong.context.contextId;
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(wrong, FrameBufferKind::STAGING, data)).code, FrameErrorCode::WRONG_CONTEXT);
-    EXPECT_EQ(std::get<FrameError>(context->AvailableFrameBufferBytes(wrong, FrameBufferKind::STAGING)).code, FrameErrorCode::WRONG_CONTEXT);
+    auto wrong = slot;
+    ++wrong.epoch;
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(wrong, data.size(), 16)).code, FrameErrorCode::WRONG_CONTEXT);
+    wrong = slot;
     ++wrong.generation;
-    wrong.context = lease.context;
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(wrong, FrameBufferKind::STAGING, data)).code, FrameErrorCode::STALE_LEASE);
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, data, 3)).code, FrameErrorCode::INVALID_ARGUMENT);
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, {})).code, FrameErrorCode::INVALID_ARGUMENT);
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, data, uint64_t{1} << 63)).code,
-              FrameErrorCode::OUT_OF_MEMORY);
-    auto second = Write(lease, std::span(data).first(31), FrameBufferKind::STAGING, 16);
-    EXPECT_EQ(second.buffer.Get(), first.buffer.Get());
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(wrong, data.size(), 16)).code, FrameErrorCode::STALE_LEASE);
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(slot, data.size(), 3)).code, FrameErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(slot, 0, 16)).code, FrameErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(slot, data.size(), uint64_t{1} << 63)).code, FrameErrorCode::OUT_OF_MEMORY);
+    auto second = Write(slot, std::span(data).first(31), 16);
+    EXPECT_EQ(second.buffer, first.buffer);
     EXPECT_EQ(second.offset, 48u);
-    EXPECT_EQ(std::get<uint64_t>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING)), 17u);
-    EXPECT_EQ(std::get<uint64_t>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING, 16)), 16u);
-    EXPECT_EQ(Write(lease, std::span(data).first(17)).offset, 79u);
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, data)).code, FrameErrorCode::OUT_OF_MEMORY);
-    EXPECT_EQ(std::get<uint64_t>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING)), 0u);
-    const auto alignment = device->GetCapability().minUniformBufferOffsetAlignment;
-    for (uint32_t view = 0; view < 2; ++view) {
-        auto constants = Write(lease, std::span(data).first(13), FrameBufferKind::UNIFORM);
-        ASSERT_TRUE(constants.buffer);
-        EXPECT_EQ(constants.lease, lease);
-        EXPECT_EQ(constants.offset, view * alignment);
-        EXPECT_EQ(constants.size, alignment);
-        EXPECT_EQ(std::get<uint64_t>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::UNIFORM)), (1 - view) * alignment);
-        const auto *mapped = constants.buffer->Map() + constants.offset;
-        EXPECT_EQ(std::memcmp(mapped, data.data(), 13), 0);
-        for (uint32_t i = 13; i < alignment; ++i)
-            EXPECT_EQ(mapped[i], 0u);
-    }
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::UNIFORM, data)).code, FrameErrorCode::OUT_OF_MEMORY);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    const auto alignment = context->GetCapabilities().minUniformBufferOffsetAlignment;
+    auto       uniform1  = Write(slot, std::span(data).first(13), alignment);
+    auto       uniform2  = Write(slot, std::span(data).first(13), alignment);
+    ASSERT_TRUE(uniform1.buffer.IsValid() && uniform2.buffer.IsValid());
+    EXPECT_EQ(uniform1.buffer, first.buffer);
+    EXPECT_EQ(uniform1.offset % alignment, 0u);
+    EXPECT_EQ(uniform2.offset % alignment, 0u);
+    EXPECT_EQ(uniform2.offset, uniform1.offset + alignment);
+    EXPECT_EQ(std::memcmp(uniform1.cpuPtr, data.data(), 13), 0);
+    // Exhaust remaining 4096-byte page budget and verify OUT_OF_MEMORY.
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(slot, 4096, 16)).code, FrameErrorCode::OUT_OF_MEMORY);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(slot)));
 }
 
 TEST_P(FrameAllocations, UploadOnlyGraphFreezesAllocationsAndOwnsCopiedPayload)
 {
-    auto                      lease = Begin();
+    auto                      slot = Begin();
     std::array<std::byte, 64> data;
     data.fill(std::byte{0x59});
-    auto slice    = Write(lease, data);
+    auto slice    = Write(slot, data);
     auto readback = Readback();
-    ASSERT_TRUE(slice.buffer && readback);
+    ASSERT_TRUE(slice.buffer.IsValid() && readback.IsValid());
     data.fill(std::byte{0});
-    auto compiled = context->Compile(lease, CopyGraph(slice, readback));
+    auto compiled = context->CompileFrame(slot, CopyGraph(slice, readback));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    EXPECT_EQ(std::get<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, data)).code, FrameErrorCode::INVALID_STATE);
-    EXPECT_EQ(std::get<FrameError>(context->AvailableFrameBufferBytes(lease, FrameBufferKind::STAGING)).code, FrameErrorCode::INVALID_STATE);
-    EXPECT_EQ(std::get<FrameError>(Descriptor(lease)).code, FrameErrorCode::INVALID_STATE);
-    auto dispatched = context->Dispatch(plan);
+    EXPECT_EQ(std::get<FrameError>(context->AllocateFrameUpload(slot, data.size(), 16)).code, FrameErrorCode::INVALID_STATE);
+    EXPECT_EQ(std::get<FrameError>(Descriptor(slot)).code, FrameErrorCode::INVALID_STATE);
+    auto dispatched = context->DispatchEncode(plan, framePool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto       ticket    = std::get<EncodingTicket>(dispatched);
-    auto       collected = context->TryCollect(ticket);
+    auto       collected = context->TryCollectEncode(ticket);
     const auto start     = std::chrono::steady_clock::now();
     const auto deadline  = start + 5s;
     while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
         gputest::PollWait(start);
-        collected = context->TryCollect(ticket);
+        collected = context->TryCollectEncode(ticket);
     }
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, data)));
+    auto            recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    ReadbackRequest rbReq     = MakeBufferReadback(readback, 64, 0, 1);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recording, {}, std::span{&rbReq, 1})));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->AllocateFrameUpload(slot, data.size(), 16)));
     Complete(1);
     data.fill(std::byte{0x59});
-    ASSERT_TRUE(readback->Map());
-    EXPECT_EQ(std::memcmp(readback->Map(), data.data(), data.size()), 0);
-    readback->UnMap();
+    const auto bytes = TakeReadbackBytes(*context, 1);
+    ASSERT_EQ(bytes.size(), data.size());
+    EXPECT_EQ(std::memcmp(bytes.data(), data.data(), data.size()), 0);
 }
 
 TEST_P(FrameAllocations, TwoInflightSlotsSurviveEmptyAndSkippedOutputs)
 {
-    sky::aurora::Semaphore::Descriptor desc;
-    desc.type = SemaphoreType::TIMELINE;
-    SemaphorePtr gate(device->CreateSema(desc));
-    ASSERT_TRUE(gate);
-    Finally                         drain{[&] {
-        if (gate->GetCurrentValue() < 1)
-            gate->Signal(1);
-        device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
+    std::array<BufferHandle, 2>       readbacks;
+    std::array<BackendUploadSlice, 2> slices;
+    std::array<BackendFrameSlot, 2>   slots;
+    std::array<uint64_t, 2>           descriptors{};
+    std::array<std::byte, 64>         data;
+    // Hold fence queries PENDING while verifying two simultaneously in-flight slots.
+    std::function<void()> restoreFence;
+    Finally               cleanup{[&] {
+        if (restoreFence)
+            restoreFence();
+        if (context)
+            context->WaitIdle();
     }};
-    std::array<BufferPtr, 2>        readbacks;
-    std::array<FrameBufferSlice, 2> slices;
-    std::array<uint64_t, 2>         descriptors{};
-    std::array<std::byte, 64>       data;
-    auto                           *backend = static_cast<BackendFrameContext *>(context.get());
+    if (GetParam() == 2) {
+        auto      &fn    = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
+        const auto saved = fn.completed;
+        restoreFence     = [&fn, saved] { fn.completed = saved; };
+        fn.completed     = [](ID3D12Fence *) -> UINT64 { return 0; };
+    } else {
+        auto      &fn       = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
+        const auto saved    = fn.vkGetFenceStatus;
+        restoreFence        = [&fn, saved] { fn.vkGetFenceStatus = saved; };
+        fn.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_NOT_READY; };
+    }
     for (uint32_t frame = 0; frame < 2; ++frame) {
-        const auto lease = Begin();
+        const auto slot = Begin();
+        slots[frame]    = slot;
         data.fill(static_cast<std::byte>(frame + 31));
-        slices[frame]    = Write(lease, data);
+        slices[frame]    = Write(slot, data);
         readbacks[frame] = Readback();
-        ASSERT_TRUE(slices[frame].buffer && readbacks[frame]);
-        auto allocated = Descriptor(lease);
+        ASSERT_TRUE(slices[frame].buffer.IsValid() && readbacks[frame].IsValid());
+        auto allocated = Descriptor(slot);
         ASSERT_TRUE(std::holds_alternative<uint64_t>(allocated));
         descriptors[frame] = std::get<uint64_t>(allocated);
-        auto commandResult = backend->AllocateCommand(lease, 0);
-        ASSERT_TRUE(std::holds_alternative<CommandBuffer *>(commandResult));
-        auto *command = std::get<CommandBuffer *>(commandResult);
-        command->Begin();
-        command->CreateBlitEncoder()->CopyBuffer(slices[frame].buffer.Get(), readbacks[frame].Get(), 64, slices[frame].offset, 0);
-        HostReadBarrier(device, command);
-        command->End();
-        FrameRecordingInputs inputs;
-        inputs.waits     = {{gate.Get(), 1, PipelineStageBit::TRANSFER}};
-        inputs.resources = {slices[frame].buffer, readbacks[frame]};
-        auto finished    = backend->FinishRecording(lease, std::move(inputs));
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(finished));
-        auto recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(finished));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+        auto recording     = RecordCopy(slot, slices[frame], readbacks[frame]);
+        ASSERT_TRUE(recording);
+        ReadbackRequest rbReq = MakeBufferReadback(readbacks[frame], 64, 0, frame + 1);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recording, {}, std::span{&rbReq, 1})));
         if (frame == 0) {
             for (uint32_t skip = 0; skip < 5; ++skip) {
                 const auto idle = Begin();
-                EXPECT_NE(idle.slot, lease.slot);
+                EXPECT_NE(idle.slot, slot.slot);
                 if (skip & 1) {
                     const auto unused = Write(idle, data);
-                    EXPECT_TRUE(std::holds_alternative<FrameNoWork>(context->Compile(idle, CopyGraph(unused, readbacks[1] = Readback(), false))));
+                    EXPECT_TRUE(
+                        std::holds_alternative<FrameNoWork>(context->CompileFrame(idle, CopyGraph(unused, readbacks[1] = Readback(), false))));
                 } else {
                     FrameGraphBuilder empty;
                     EXPECT_TRUE(std::holds_alternative<FrameNoWork>(
-                        context->Compile(idle, std::get<std::shared_ptr<const FrozenFrameGraph>>(empty.Freeze()))));
+                        context->CompileFrame(idle, std::get<std::shared_ptr<const FrozenFrameGraph>>(empty.Freeze()))));
                 }
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(idle)));
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(idle)));
             }
         }
     }
-    EXPECT_NE(slices[0].buffer.Get(), slices[1].buffer.Get());
+    EXPECT_NE(slices[0].buffer, slices[1].buffer);
     EXPECT_NE(descriptors[0], descriptors[1]);
-    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
     std::array<FrameCompletion, 2> pending;
-    EXPECT_EQ(context->PollCompleted(pending), 0u);
-    gate->Signal(1);
+    EXPECT_EQ(context->PollCompletedFrames(pending), 0u);
+    restoreFence();
+    restoreFence = {};
     Complete(2);
+    const auto completedReadbacks = context->ConsumeCompletedReadbacks();
+    ASSERT_EQ(completedReadbacks.size(), 2u);
     for (uint32_t i = 0; i < 2; ++i) {
         data.fill(static_cast<std::byte>(i + 31));
-        ASSERT_TRUE(readbacks[i]->Map());
-        EXPECT_EQ(std::memcmp(readbacks[i]->Map(), data.data(), data.size()), 0);
-        readbacks[i]->UnMap();
+        const auto it = std::find_if(completedReadbacks.begin(), completedReadbacks.end(),
+                                     [&](const CompletedReadback &rb) { return rb.requestId == i + 1; });
+        ASSERT_NE(it, completedReadbacks.end());
+        ASSERT_TRUE(it->succeeded);
+        ASSERT_EQ(it->payload.size(), data.size());
+        EXPECT_EQ(std::memcmp(it->payload.data(), data.data(), data.size()), 0);
     }
     auto reused = Begin();
-    EXPECT_GT(reused.generation, slices[0].lease.generation);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->WriteFrameBuffer(slices[reused.slot].lease, FrameBufferKind::STAGING, data)));
+    EXPECT_GT(reused.generation, slots[reused.slot].generation);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->AllocateFrameUpload(slots[reused.slot], data.size(), 16)));
     EXPECT_EQ(Write(reused, data).offset, 0u);
     EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(reused)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(reused)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(reused)));
 }
 
 TEST_P(FrameAllocations, DescriptorBudgetsResetOnlyWithANewLease)
 {
-    info.inflightNum = 1;
+    info.inflightFrames = 1;
     Reset();
-    DeviceFrameLease previous;
+    BackendFrameSlot previous;
     for (uint32_t round = 0; round < 3; ++round) {
-        auto lease = Begin();
-        EXPECT_GT(lease.generation, previous.generation);
+        auto slot = Begin();
+        EXPECT_GT(slot.generation, previous.generation);
         if (previous.generation)
             EXPECT_EQ(std::get<FrameError>(Descriptor(previous)).code, FrameErrorCode::STALE_LEASE);
-        auto first = Descriptor(lease), second = Descriptor(lease);
+        auto first = Descriptor(slot), second = Descriptor(slot);
         ASSERT_TRUE(std::holds_alternative<uint64_t>(first) && std::holds_alternative<uint64_t>(second));
         EXPECT_NE(std::get<uint64_t>(first), std::get<uint64_t>(second));
-        EXPECT_EQ(std::get<FrameError>(Descriptor(lease)).code, FrameErrorCode::OUT_OF_MEMORY);
-        EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(lease, true)));
-        EXPECT_EQ(std::get<FrameError>(Descriptor(lease, true)).code, FrameErrorCode::OUT_OF_MEMORY);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-        previous = lease;
+        EXPECT_EQ(std::get<FrameError>(Descriptor(slot)).code, FrameErrorCode::OUT_OF_MEMORY);
+        EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, true)));
+        EXPECT_EQ(std::get<FrameError>(Descriptor(slot, true)).code, FrameErrorCode::OUT_OF_MEMORY);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(slot)));
+        previous = slot;
     }
 }
 
@@ -325,17 +354,19 @@ INSTANTIATE_TEST_SUITE_P(NativeModes, FrameAllocations, testing::Values(0u, 2u))
 
 TEST_P(FrameAllocations, NativeDescriptorFailuresPreserveBudgetsAndCloseLostContexts)
 {
-    info.inflightNum = 1;
+    info.inflightFrames = 1;
+    // On SM6.6+ DX12, CBV_SRV_UAV uses the pre-allocated unified bindless heap while RTV heaps are created lazily.
+    const bool dxUseRtv = GetParam() == 2 && device->GetCapability().bindlessCapability == BindlessCapability::INDEX_HEAP;
     for (bool lost : {false, true}) {
         Reset();
-        const auto lease = Begin();
-        allocationFault  = lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+        const auto slot = Begin();
+        allocationFault = lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
         if (GetParam() == 2) {
             auto      &fn    = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
             const auto saved = fn.createDescriptorHeap;
             Finally    restore{[&] { fn.createDescriptorHeap = saved; }};
             fn.createDescriptorHeap = FailHeapCreate;
-            const auto result       = Descriptor(lease);
+            const auto result       = Descriptor(slot, false, dxUseRtv);
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             const auto &error = std::get<FrameError>(result);
             EXPECT_EQ(error.cause.code, lost ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::OUT_OF_MEMORY);
@@ -345,44 +376,45 @@ TEST_P(FrameAllocations, NativeDescriptorFailuresPreserveBudgetsAndCloseLostCont
             const auto saved = fn.vkCreateDescriptorPool;
             Finally    restore{[&] { fn.vkCreateDescriptorPool = saved; }};
             fn.vkCreateDescriptorPool = FailPoolCreate;
-            const auto result         = Descriptor(lease);
+            const auto result         = Descriptor(slot);
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             EXPECT_EQ(std::get<FrameError>(result).cause.nativeCode, allocationFault);
         }
         if (!lost) {
-            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(lease)));
+            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, false, dxUseRtv)));
             if (GetParam() != 2) {
                 auto      &fn    = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
                 const auto saved = fn.vkAllocateDescriptorSets;
                 Finally    restore{[&] { fn.vkAllocateDescriptorSets = saved; }};
                 fn.vkAllocateDescriptorSets = FailSetAllocate;
-                EXPECT_EQ(std::get<FrameError>(Descriptor(lease)).cause.nativeCode, allocationFault);
+                EXPECT_EQ(std::get<FrameError>(Descriptor(slot)).cause.nativeCode, allocationFault);
             }
-            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(lease)));
-            EXPECT_EQ(std::get<FrameError>(Descriptor(lease)).code, FrameErrorCode::OUT_OF_MEMORY);
+            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, false, dxUseRtv)));
+            EXPECT_EQ(std::get<FrameError>(Descriptor(slot, false, dxUseRtv)).code, FrameErrorCode::OUT_OF_MEMORY);
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(slot)));
         } else {
-            EXPECT_EQ(std::get<FrameError>(Descriptor(lease)).code, FrameErrorCode::INVALID_STATE);
+            EXPECT_EQ(std::get<FrameError>(Descriptor(slot, false, dxUseRtv)).code, FrameErrorCode::DEVICE_LOST);
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(slot)));
+            EXPECT_EQ(std::get<FrameError>(context->BeginFrameSlot()).code, FrameErrorCode::DEVICE_LOST);
+            continue;
         }
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-        if (lost)
-            EXPECT_EQ(std::get<FrameError>(context->TryBeginSlot()).code, FrameErrorCode::INVALID_STATE);
-        else if (GetParam() != 2) {
+        if (GetParam() != 2) {
             auto      &fn    = const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice *>(device)->GetDeviceFn());
             const auto saved = fn.vkResetDescriptorPool;
             {
                 Finally restore{[&] { fn.vkResetDescriptorPool = saved; }};
                 fn.vkResetDescriptorPool = FailPoolReset;
-                EXPECT_EQ(std::get<FrameError>(context->TryBeginSlot()).cause.nativeCode, allocationFault);
+                EXPECT_EQ(std::get<FrameError>(context->BeginFrameSlot()).cause.nativeCode, allocationFault);
             }
             const auto next = Begin();
-            EXPECT_EQ(next.generation, lease.generation + 1);
+            EXPECT_EQ(next.generation, slot.generation + 1);
             EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(next)));
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(next)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(next)));
             allocationFault = VK_ERROR_DEVICE_LOST;
             Finally restore{[&] { fn.vkResetDescriptorPool = saved; }};
             fn.vkResetDescriptorPool = FailPoolReset;
-            EXPECT_EQ(std::get<FrameError>(context->TryBeginSlot()).cause.nativeCode, allocationFault);
-            EXPECT_EQ(std::get<FrameError>(context->TryBeginSlot()).code, FrameErrorCode::INVALID_STATE);
+            EXPECT_EQ(std::get<FrameError>(context->BeginFrameSlot()).cause.nativeCode, allocationFault);
+            EXPECT_EQ(std::get<FrameError>(context->BeginFrameSlot()).code, FrameErrorCode::DEVICE_LOST);
         }
     }
 }

@@ -30,6 +30,8 @@ namespace sky::particle {
                                                           std::span<const DecodedGpuEmitterRecord> records,
                                                           std::vector<ParticleRenderDataBinding>  &outBindings);
 
+        void OnFrameCommitted(uint64_t sequence);
+        void OnFrameDiscarded(uint64_t sequence);
         void OnRetired();
 
     private:
@@ -52,40 +54,34 @@ namespace sky::particle {
             std::vector<Block> freeBlocks;
         };
 
-        // Per-buffer persistent pool tracking initialization and pending growth migration independently.
+        // Per-buffer persistent pool tracking frame-committed initialization and pending growth migration.
         struct PooledBuffer {
-            aurora::BufferPtr         buf;
-            uint64_t                  bytes         = 0u;
-            bool                      initialized   = false;
-            aurora::BufferPtr         migrateSrc;
-            uint64_t                  migrateBytes  = 0u;
-            uint64_t                  cachedGraphId = 0u;
-            aurora::GraphBufferHandle handle;
+            aurora::BufferHandle    buf;
+            uint64_t                bytes     = 0u;
+            bool                    committed = false;
+            std::optional<uint64_t> initRecordedSeq;
+            aurora::BufferHandle    migrateSrc;
+            uint64_t                migrateBytes = 0u;
 
             void Reset()
             {
-                buf           = nullptr;
-                bytes         = 0u;
-                initialized   = false;
-                migrateSrc    = nullptr;
-                migrateBytes  = 0u;
-                cachedGraphId = 0u;
-                handle        = {};
+                buf       = {};
+                bytes     = 0u;
+                committed = false;
+                initRecordedSeq.reset();
+                migrateSrc   = {};
+                migrateBytes = 0u;
             }
         };
 
         struct ScratchBuffer {
-            aurora::BufferPtr         buf;
-            uint64_t                  bytes         = 0u;
-            uint64_t                  cachedGraphId = 0u;
-            aurora::GraphBufferHandle handle;
+            aurora::BufferHandle buf;
+            uint64_t             bytes = 0u;
 
             void Reset()
             {
-                buf           = nullptr;
-                bytes         = 0u;
-                cachedGraphId = 0u;
-                handle        = {};
+                buf   = {};
+                bytes = 0u;
             }
         };
 
@@ -100,22 +96,23 @@ namespace sky::particle {
         };
 
         struct RibbonSlotAlloc {
-            uint32_t maxPoints     = 0u;
-            uint32_t metaBase      = 0u;
-            uint32_t metaCount     = 0u;
-            uint32_t pointsBase    = 0u;
-            uint32_t pointsCount   = 0u;
-            uint32_t segmentsBase  = 0u;
-            uint32_t segmentsCount = 0u;
-            uint32_t drawArgsSlot  = UINT32_MAX;
-            bool     initialized   = false;
-            uint64_t builtGraphId  = 0u;
+            uint32_t                maxPoints            = 0u;
+            uint32_t                metaBase             = 0u;
+            uint32_t                metaCount            = 0u;
+            uint32_t                pointsBase           = 0u;
+            uint32_t                pointsCount          = 0u;
+            uint32_t                segmentsBase         = 0u;
+            uint32_t                segmentsCount        = 0u;
+            uint32_t                drawArgsSlot         = UINT32_MAX;
+            bool                    committedInitialized = false;
+            std::optional<uint64_t> builtSeq;
         };
 
         struct MeshSlotAlloc {
-            uint32_t drawArgsSlot = UINT32_MAX;
-            uint32_t vertexCount  = 0u;
-            bool     dirty        = true;
+            uint32_t                drawArgsSlot = UINT32_MAX;
+            uint32_t                vertexCount  = 0u;
+            bool                    dirty        = true;
+            std::optional<uint64_t> builtSeq;
         };
 
         struct InstancePoolAlloc {
@@ -126,16 +123,22 @@ namespace sky::particle {
             uint32_t                     eventSlice           = UINT32_MAX;
             uint64_t                     programHash          = 0u;
             uint32_t                     pingPong             = 0u;
-            std::optional<uint64_t>      lastSimulatedRevision;
-            uint64_t                     lastSimulatedGraphId = 0u;
-            uint64_t                     lastResetGraphId     = 0u;
+            uint32_t                     committedPingPong    = 0u;
+            bool                         committedInitialized = false;
+            std::optional<uint64_t>      committedSimulatedRevision;
+            std::optional<uint64_t>      pendingResetSeq;
+            std::optional<uint64_t>      pendingSimSeq;
+            std::optional<uint64_t>      pendingSimRevision;
             uint64_t                     lastSeenFrame        = 0u;
-            bool                         initialized          = false;
             std::vector<RibbonSlotAlloc> ribbonSlots;
             std::vector<MeshSlotAlloc>   meshSlots;
         };
 
-        static void                  CommitReplacedBuffer(PooledBuffer &pb, aurora::BufferPtr newBuf, uint64_t newBytes, uint64_t oldValidBytes);
+        static void                  CommitReplacedBuffer(aurora::FrameFeaturePrepareContext &context,
+                                                          PooledBuffer                       &pb,
+                                                          aurora::BufferHandle                newBuf,
+                                                          uint64_t                            newBytes,
+                                                          uint64_t                            oldValidBytes);
         aurora::FrameOperationResult EnsureShaders(aurora::FrameFeaturePrepareContext &context, const aurora::ShaderResources &files);
         aurora::FrameOperationResult EnsureMainPools(aurora::FrameFeaturePrepareContext &context,
                                                      uint32_t                            minParticles,
@@ -156,19 +159,19 @@ namespace sky::particle {
         void                         ReleaseMeshSlot(MeshSlotAlloc &slot);
 
         // Compiled compute shaders (batched global-pool entry points).
-        aurora::ShaderPtr zeroBufferShader;
-        aurora::ShaderPtr initFreeListShader;
-        aurora::ShaderPtr beginStepShader;
-        aurora::ShaderPtr prepareSimShader;
-        aurora::ShaderPtr buildDrawShader;
-        aurora::ShaderPtr buildMeshDrawShader;
-        aurora::ShaderPtr prepareEventSpawnShader;
-        aurora::ShaderPtr spawnShader;
-        aurora::ShaderPtr spawnFromEventsShader;
-        aurora::ShaderPtr simulateShader;
-        aurora::ShaderPtr clearTrailsShader;
-        aurora::ShaderPtr prepareRibbonShader;
-        aurora::ShaderPtr updateAndBuildRibbonShader;
+        aurora::ShaderHandle zeroBufferShader;
+        aurora::ShaderHandle initFreeListShader;
+        aurora::ShaderHandle beginStepShader;
+        aurora::ShaderHandle prepareSimShader;
+        aurora::ShaderHandle buildDrawShader;
+        aurora::ShaderHandle buildMeshDrawShader;
+        aurora::ShaderHandle prepareEventSpawnShader;
+        aurora::ShaderHandle spawnShader;
+        aurora::ShaderHandle spawnFromEventsShader;
+        aurora::ShaderHandle simulateShader;
+        aurora::ShaderHandle clearTrailsShader;
+        aurora::ShaderHandle prepareRibbonShader;
+        aurora::ShaderHandle updateAndBuildRibbonShader;
 
         // Global persistent particle pools.
         RangeAllocator               particleAlloc;
@@ -206,24 +209,25 @@ namespace sky::particle {
         std::vector<std::byte>                          opAtlasCpu;
         std::vector<std::byte>                          paramAtlasCpu;
         std::vector<std::byte>                          lutAtlasCpu;
-        aurora::BufferPtr                               opAtlasBuf;
-        aurora::BufferPtr                               paramAtlasBuf;
-        aurora::BufferPtr                               lutAtlasBuf;
-        uint64_t                                        opAtlasBufCap        = 0u;
-        uint64_t                                        paramAtlasBufCap     = 0u;
-        uint64_t                                        lutAtlasBufCap       = 0u;
-        uint64_t                                        opAtlasUploaded      = 0u;
-        uint64_t                                        paramAtlasUploaded   = 0u;
-        uint64_t                                        lutAtlasUploaded     = 0u;
-        bool                                            programAtlasDirty    = false;
-        uint64_t                                        programCachedGraphId = 0u;
-        aurora::GraphBufferHandle                       hOpAtlas;
-        aurora::GraphBufferHandle                       hParamAtlas;
-        aurora::GraphBufferHandle                       hLutAtlas;
+        aurora::BufferHandle                            opAtlasBuf;
+        aurora::BufferHandle                            paramAtlasBuf;
+        aurora::BufferHandle                            lutAtlasBuf;
+        uint64_t                                        opAtlasBufCap            = 0u;
+        uint64_t                                        paramAtlasBufCap         = 0u;
+        uint64_t                                        lutAtlasBufCap           = 0u;
+        uint64_t                                        opAtlasCommittedBytes    = 0u;
+        uint64_t                                        paramAtlasCommittedBytes = 0u;
+        uint64_t                                        lutAtlasCommittedBytes   = 0u;
+        uint64_t                                        pendingOpBytes           = 0u;
+        uint64_t                                        pendingParamBytes        = 0u;
+        uint64_t                                        pendingLutBytes          = 0u;
+        bool                                            programAtlasDirty        = false;
+        std::optional<uint64_t>                         programAtlasUploadSeq;
 
         aurora::API                                 shaderBackend = aurora::API::DEFAULT;
         uint64_t                                    shaderEpoch   = 0u;
         uint64_t                                    frameCounter  = 0u;
+        std::vector<aurora::BufferHandle>           retiredBuffers;
         std::unordered_map<Uuid, InstancePoolAlloc> instances;
     };
 

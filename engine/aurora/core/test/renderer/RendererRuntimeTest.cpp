@@ -21,7 +21,8 @@ TEST_P(RendererRuntimeTest, WorldBridgeProductionAssetsTransformAndRemovalReachP
     transform->SetLocalTranslation({0, 0, .5f});
     auto files = std::make_shared<ShaderFileSystem>();
     ASSERT_TRUE(LoadTestShaderSources(*files));
-    auto source = CreateTestSceneAssetSource(std::move(files));
+    auto source = CreateTestSceneAssetSource(
+        std::move(files), {}, {}, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
     ASSERT_NE(source, nullptr);
     RenderSceneBridge bridge(renderer->GetInfo(), source);
     bridge.SetWorld(world.Get());
@@ -60,7 +61,7 @@ TEST_P(RendererRuntimeTest, WorldBridgeProductionAssetsTransformAndRemovalReachP
     EXPECT_EQ(probe->draws.load(), 1u);
     EXPECT_EQ(probe->extracted.load(), 1u);
     for (const auto &event : events) {
-        if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
+        if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED)
             ADD_FAILURE() << "Scene resource: " << failure->error.message;
         if (const auto *failure = std::get_if<ScenePrepareFailed>(&event))
             ADD_FAILURE() << "Scene prepare: " << failure->error.message;
@@ -103,7 +104,7 @@ TEST_P(RendererRuntimeTest, OpaqueQueueMixesUnlitLitAndCustomPrograms)
         }
     } scope;
     auto files  = TestShaderSources();
-    auto source = CreateTestSceneAssetSource(files);
+    auto source = CreateTestSceneAssetSource(files, {}, {}, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
     auto unlit  = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), {}, renderer->GetInfo());
     auto lit    = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), SceneLitMaterialId(), renderer->GetInfo());
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(unlit));
@@ -114,8 +115,8 @@ TEST_P(RendererRuntimeTest, OpaqueQueueMixesUnlitLitAndCustomPrograms)
     ASSERT_TRUE(files->AddVirtualFile("custom/Surface.slang", R"(
         #include <aurora/pipeline/GlobalBlock.slangh>
         #include <aurora/pipeline/OpaquePass.slangh>
-        #include <aurora/pipeline/SceneBatch.slangh>
-        float4 CustomPosition(float3 p : POSITION) : SV_Position { return mul(gOpaquePass.viewProjection, mul(gSceneBatch.world, float4(p, 1))); }
+        #include <aurora/materials/DrawPushConstants.slangh>
+        float4 CustomPosition(float3 p : POSITION) : SV_Position { return mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(p, 1))); }
         [AuroraResource(2,1,"custom/Surface")] [[vk::binding(1,2)]] Texture2D<float4> albedo : register(t1, space2);
         [AuroraResource(2,2,"custom/Surface")] [[vk::binding(2,2)]] SamplerState sampling : register(s2, space2);
         float4 CustomSurface() : SV_Target { return albedo.Sample(sampling, float2(.5, .5)); }
@@ -123,33 +124,29 @@ TEST_P(RendererRuntimeTest, OpaqueQueueMixesUnlitLitAndCustomPrograms)
     ASSERT_TRUE(files->AddVirtualFile("custom/Surface.slang.json", R"({"entries":["CustomPosition","CustomSurface"],"variants":[]})"));
     auto code = CompileShaderTechnique(*files, info.backend, {{"custom/Surface.slang", "CustomPosition"}, {"custom/Surface.slang", "CustomSurface"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(code));
-    RenderResourcePayload custom;
-    custom.resource = Key(1260);
-    custom.format   = Name("runtime-material");
+    const auto customKey = Key(1260);
+    const auto texKey    = Key(1261);
+    RenderMaterialData customData;
     {
         RenderMaterialTechnique technique;
         technique.tag            = Name("opaque");
         technique.program        = std::get<RenderTechniqueData>(std::move(code));
         technique.parameters.set = 2;
-        technique.parameters.images.push_back({Name("albedo"), Key(1261)});
+        technique.parameters.images.push_back({Name("albedo"), texKey});
         technique.parameters.samplers.push_back({Name("sampling"), {}});
-        custom.material.emplace().techniques.push_back(std::move(technique));
+        customData.techniques.push_back(std::move(technique));
     }
+    DecodedTextureData texData;
+    texData.desc.format      = PixelFormat::RGBA8_UNORM;
+    texData.desc.extent      = {1u, 1u, 1u};
+    texData.desc.mipLevels   = 1u;
+    texData.desc.arrayLayers = 1u;
+    texData.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+    texData.mips.push_back({.mipLevel = 0u, .arrayLayer = 0u, .extent = {1u, 1u, 1u}, .rowPitch = 4u, .bytes = {0, 0, 255, 255}});
+    (void)PublishTextureResource(texKey, std::move(texData));
+    (void)PublishMaterialResource(customKey, std::move(customData));
     auto packet                                               = Scene();
     std::get<CreateViewport>(packet->commands[1]).desc.extent = {24, 8};
-    for (const auto &payload : first->payloads)
-        packet->commands.push_back(ResourceCpuReady{*payload});
-    for (const auto &payload : second->payloads)
-        if (payload->material)
-            packet->commands.push_back(ResourceCpuReady{*payload});
-    const auto            customKey = custom.resource;
-    RenderResourcePayload texture;
-    texture.resource       = Key(1261);
-    texture.format         = Name("pass.rgba8");
-    texture.bytes          = {0, 0, 255, 255};
-    texture.metadata.image = RenderImageLayout{1, 1};
-    packet->commands.push_back(ResourceCpuReady{std::move(texture)});
-    packet->commands.push_back(ResourceCpuReady{std::move(custom)});
     const std::array<RenderResourceBinding, 3> materials{first->parts.front().material, second->parts.front().material, {customKey, 1}};
     for (uint32_t i = 0; i < 3; ++i) {
         TestEntity entity;
@@ -185,7 +182,7 @@ TEST_P(RendererRuntimeTest, RelocatedProductsRenderSceneWithoutSourcesOrCompiler
     } noCompiler;
     FileSystemPtr products(new NativeFileSystem(FilePath(root.string())));
     auto          sources  = std::make_shared<ShaderFileSystem>();
-    auto          source   = CreateTestSceneAssetSource(sources, {}, products);
+    auto          source   = CreateTestSceneAssetSource(sources, {}, products, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
     const auto    resolved = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), {}, renderer->GetInfo());
     if (const auto *error = std::get_if<RendererError>(&resolved))
         ADD_FAILURE() << static_cast<int>(error->code) << ": " << error->message;
@@ -203,8 +200,6 @@ TEST_P(RendererRuntimeTest, RelocatedProductsRenderSceneWithoutSourcesOrCompiler
     entity.material    = resources->parts.front().material;
     entity.world.v[14] = .5f;
     packet->commands.push_back(entity.Create({scene, {0, 1}}));
-    for (const auto &payload : resources->payloads)
-        packet->commands.push_back(ResourceCpuReady{*payload});
     packet->readbacks.push_back(viewport);
     Submit(std::move(packet));
     Complete(sequence);
@@ -262,15 +257,14 @@ TEST_P(RendererRuntimeTest, B13TwoCamerasSecondSceneAndUiLoadUseSeparateConstant
     camera.output = secondOutput;
     camera.view   = RenderIdentityMatrix();
     packet->commands.push_back(CreateView{{2, 1}, camera});
-    auto green     = Material();
-    green.resource = Key(1203);
+    auto green = Material();
     const float tint[]{0, 1, 0, 1};
-    green.material->techniques.front().parameters.values.front().value = MakeShaderData(Vector4{tint[0], tint[1], tint[2], tint[3]});
+    green.techniques.front().parameters.values.front().value = MakeShaderData(Vector4{tint[0], tint[1], tint[2], tint[3]});
+    (void)PublishMaterialResource(Key(1203), std::move(green));
     TestEntity entity;
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1203), 1};
     packet->commands.push_back(entity.Create({secondScene, {0, 1}}));
-    packet->commands.push_back(ResourceCpuReady{std::move(green)});
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
     packet->extensions.push_back(UiSnapshot(secondOutput, {viewport, 0}, .5f));
     packet->readbacks = {viewport, cameraOutput, secondOutput};
@@ -302,10 +296,10 @@ TEST_P(RendererRuntimeTest, B13TransparentFragmentsPreserveOrderAndClipAcrossQue
     ASSERT_TRUE(Until([&] {
         return std::count_if(events.begin(), events.end(), [](const auto &event) {
                    const auto *state = std::get_if<ResourceStateChanged>(&event);
-                   return state && state->state == RenderResourceState::RESIDENT;
+                   return state && state->state == ResidencyState::RESIDENT;
                }) == 2;
     }));
-    RenderUiSnapshot snapshot;
+    editor::RenderUiSnapshot snapshot;
     snapshot.output = ui;
     for (uint32_t i = 0; i < 97; ++i) {
         const auto                 base = static_cast<uint32_t>(snapshot.vertices.size());
@@ -316,7 +310,7 @@ TEST_P(RendererRuntimeTest, B13TransparentFragmentsPreserveOrderAndClipAcrossQue
     }
     for (uint32_t i = 0; i < 3; ++i) {
         auto packet  = Packet();
-        auto encoded = EncodeRenderUiSnapshot(Name("ui"), snapshot);
+        auto encoded = editor::EncodeRenderUiSnapshot(Name("ui"), snapshot);
         ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
         packet->extensions.push_back(std::get<FrameExtensionPayload>(std::move(encoded)));
         packet->readbacks = {ui};
@@ -360,12 +354,12 @@ TEST_P(RendererRuntimeTest, OffscreenSceneClearReadbackAndDestroyAcknowledgement
 TEST_P(RendererRuntimeTest, FirstFrameUploadsExactCandidatesAndDrawsPixels)
 {
     auto       packet = Scene();
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), Material());
     TestEntity entity;
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1202), 1};
     packet->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-    packet->commands.emplace_back(ResourceCpuReady{Material()});
     Submit(std::move(packet));
     Complete(sequence);
     const auto *pixels = Find<ViewportReadback>();
@@ -378,7 +372,7 @@ TEST_P(RendererRuntimeTest, FirstFrameUploadsExactCandidatesAndDrawsPixels)
     EXPECT_TRUE(Until([&] {
         return std::count_if(events.begin(), events.end(), [](const auto &event) {
                    const auto *resource = std::get_if<ResourceStateChanged>(&event);
-                   return resource && resource->state == RenderResourceState::RESIDENT;
+                   return resource && resource->state == ResidencyState::RESIDENT;
                }) == 2;
     }));
 }
@@ -436,15 +430,13 @@ TEST_P(RendererRuntimeTest, NativeWindowAndOffscreenSubmitTogetherAndCloseSepara
     camera.output = native;
     packet->commands.push_back(CreateViewport{native, desc});
     packet->commands.push_back(CreateView{{1, 1}, camera});
-    packet->commands.push_back(ResourceCpuReady{Mesh()});
+    (void)PublishMeshResource(Key(1201), Mesh());
     Submit(std::move(packet));
     Complete(sequence);
     EXPECT_TRUE(Find<ViewportReadback>());
     ShowWindow(window, SW_MINIMIZE);
     auto minimized = Packet();
-    auto late      = Mesh();
-    late.resource  = Key(1203);
-    minimized->commands.push_back(ResourceCpuReady{std::move(late)});
+    (void)PublishMeshResource(Key(1203), Mesh());
     minimized->readbacks.push_back(viewport);
     events.clear();
     Submit(std::move(minimized));
@@ -563,14 +555,14 @@ TEST_P(RendererRuntimeTest, RotatedSurfacePreservesLogicalCameraAndMapsItsOutput
     EXPECT_EQ(probe->transform, SurfaceTransform::ROTATE_90);
     auto expectedMapping = RenderIdentityMatrix();
     expectedMapping.v[0] = expectedMapping.v[5] = 0;
-    expectedMapping.v[1]                        = 1;
+    expectedMapping.v[1]                        = -1;
     expectedMapping.v[4]                        = -1;
     for (uint32_t i = 0; i < 16; ++i) {
         EXPECT_FLOAT_EQ(probe->projection.v[i], camera.projection.v[i]) << i;
         EXPECT_FLOAT_EQ(probe->mapping.v[i], expectedMapping.v[i]) << i;
     }
     EXPECT_NEAR(probe->clip.x, .1875f, 1e-6f);
-    EXPECT_NEAR(probe->clip.y, -.15f, 1e-6f);
+    EXPECT_NEAR(probe->clip.y, .15f, 1e-6f);
     EXPECT_FLOAT_EQ(probe->clip.z, .25f);
     EXPECT_FLOAT_EQ(probe->clip.w, 1);
 }
@@ -753,7 +745,7 @@ TEST_P(RendererRuntimeTest, TerminalCompletionFailureCancelsEncodingBeforeDiscar
 
 TEST_P(RendererRuntimeTest, B14OwnedAtlasRevisionsRoundedClippingAndRelease)
 {
-    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch);
+    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch, renderer->GetResourceHost());
     ui::UIImageData            red{2, 2, std::vector<uint8_t>(16)};
     for (size_t i = 0; i < 16; i += 4) {
         red.pixels[i]     = 255;
@@ -792,7 +784,6 @@ TEST_P(RendererRuntimeTest, B14OwnedAtlasRevisionsRoundedClippingAndRelease)
     producer.UpdateTexture(texture, blue);
     packet = Packet();
     snapshot(*packet);
-    ASSERT_EQ(packet->releasedResources.size(), 1u);
     Submit(std::move(packet));
     Complete(sequence);
     const auto *second = Pixels(sequence, viewport);
@@ -802,7 +793,6 @@ TEST_P(RendererRuntimeTest, B14OwnedAtlasRevisionsRoundedClippingAndRelease)
     producer.ReleaseTexture(texture);
     packet = Packet();
     producer.Flush(*packet);
-    ASSERT_EQ(packet->releasedResources.size(), 1u);
     Submit(std::move(packet));
     Complete(sequence);
     EXPECT_EQ(producer.CpuBytes(), 4u);
@@ -847,9 +837,8 @@ TEST_P(RendererRuntimeTest, OffCameraCasterAndLightShadowFlagsChangeReceiverPixe
     const auto compiled    = CompileShaderTechnique(files, info.backend, {{reference.relativePath, "VSMain"}, {reference.relativePath, "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled))
         << (std::get_if<RendererError>(&compiled) ? std::get<RendererError>(compiled).message : "");
-    auto mesh = Mesh(), material = Material();
-    material.material                                   = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
-    material.material->techniques.front().program.depth = {true, true, CompareOp::LESS_OR_EQUAL};
+    auto material                             = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
+    material.techniques.front().program.depth = {true, true, CompareOp::LESS_OR_EQUAL};
     auto shadowProgram =
         CompileShaderTechnique(files, info.backend, {{"aurora/materials/Shadow.slang", "VSMain"}, {"aurora/materials/Shadow.slang", "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(shadowProgram));
@@ -859,11 +848,15 @@ TEST_P(RendererRuntimeTest, OffCameraCasterAndLightShadowFlagsChangeReceiverPixe
         RenderMaterialTechnique technique;
         technique.tag     = Name("shadow");
         technique.program = std::move(shadowCode);
-        material.material->techniques.push_back(std::move(technique));
+        material.techniques.push_back(std::move(technique));
     }
+    const auto meshKey = Key(1201);
+    const auto matKey  = Key(1202);
+    (void)PublishMeshResource(meshKey, Mesh());
+    (void)PublishMaterialResource(matKey, std::move(material));
     TestEntity receiver;
-    receiver.mesh          = {mesh.resource, 1};
-    receiver.material      = {material.resource, 1};
+    receiver.mesh          = {meshKey, 1};
+    receiver.material      = {matKey, 1};
     receiver.world.v[14]   = .8f;
     receiver.receiveShadow = true;
     auto caster            = receiver;
@@ -882,8 +875,6 @@ TEST_P(RendererRuntimeTest, OffCameraCasterAndLightShadowFlagsChangeReceiverPixe
     initial->commands.emplace_back(receiver.Create({scene, {0, 1}}));
     initial->commands.emplace_back(caster.Create({scene, {1, 1}}));
     initial->commands.emplace_back(CreateRenderEntity{{scene, {2, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(mesh)});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(material)});
     Submit(std::move(initial));
     Complete(sequence);
     const auto sample = [&](std::vector<RenderCommand> commands) {
@@ -934,27 +925,27 @@ TEST_P(RendererRuntimeTest, OffCameraCasterAndLightShadowFlagsChangeReceiverPixe
     ASSERT_TRUE(files.AddVirtualFile("custom/Shadow.slang", R"(
         #include <aurora/pipeline/GlobalBlock.slangh>
         #include <aurora/pipeline/ShadowPass.slangh>
-        #include <aurora/pipeline/SceneBatch.slangh>
-        float4 ProjectCaster(float3 p : POSITION) : SV_Position { return mul(gShadowPass.lightViewProjection, mul(gSceneBatch.world, float4(p, 1))); }
+        #include <aurora/materials/DrawPushConstants.slangh>
+        float4 ProjectCaster(float3 p : POSITION) : SV_Position { return mul(gShadowPass.lightViewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(p, 1))); }
         void DiscardCaster() { if (gGlobal.frameTime.y >= 0) discard; }
     )"));
     ASSERT_TRUE(files.AddVirtualFile("custom/Shadow.slang.json", R"({"entries":["ProjectCaster","DiscardCaster"],"variants":[]})"));
     const auto custom =
         CompileShaderTechnique(files, info.backend, {{"custom/Shadow.slang", "ProjectCaster"}, {"custom/Shadow.slang", "DiscardCaster"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(custom));
-    auto transparent     = Material();
-    transparent.resource = Key(1490);
-    transparent.material = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
-    auto alphaShadow     = std::get<RenderTechniqueData>(custom);
-    alphaShadow.depth    = {true, true, CompareOp::LESS_OR_EQUAL};
+    auto transparent  = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
+    auto alphaShadow  = std::get<RenderTechniqueData>(custom);
+    alphaShadow.depth = {true, true, CompareOp::LESS_OR_EQUAL};
     {
         RenderMaterialTechnique technique;
         technique.tag     = Name("shadow");
         technique.program = std::move(alphaShadow);
-        transparent.material->techniques.push_back(std::move(technique));
+        transparent.techniques.push_back(std::move(technique));
     }
-    caster.material = {transparent.resource, 1};
-    EXPECT_NEAR(sample({ResourceCpuReady{std::move(transparent)}, caster.Create({scene, {3, 1}})}), lit, 2);
+    const auto transparentKey = Key(1490);
+    (void)PublishMaterialResource(transparentKey, std::move(transparent));
+    caster.material = {transparentKey, 1};
+    EXPECT_NEAR(sample({caster.Create({scene, {3, 1}})}), lit, 2);
     Stop();
 }
 
@@ -977,17 +968,15 @@ TEST_P(RendererRuntimeTest, ScenePositiveYStaysAboveCenterWithAndWithoutHdr)
     const auto compiled =
         CompileShaderTechnique(files, info.backend, {{"aurora/materials/Unlit.slang", "VSMain"}, {"aurora/materials/Unlit.slang", "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
-    auto material            = Material();
-    material.material        = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 0, 0, 1});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 0, 0, 1}));
     auto       initial = Scene();
     TestEntity entity;
     entity.mesh       = {Key(1201), 1};
-    entity.material   = {material.resource, 1};
+    entity.material   = {Key(1202), 1};
     entity.world.v[0] = entity.world.v[5] = .25f;
     entity.world.v[13]                    = .5f;
     initial->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(material)});
     Submit(std::move(initial));
     Complete(sequence);
     for (uint32_t hdr : {0u, 1u}) {
@@ -1022,15 +1011,13 @@ TEST_P(RendererRuntimeTest, HdrExposureAndResizeKeepQueuedSceneValuesIndependent
     const auto compiled =
         CompileShaderTechnique(files, info.backend, {{"aurora/materials/Unlit.slang", "VSMain"}, {"aurora/materials/Unlit.slang", "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
-    auto material            = Material();
-    material.material        = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {4, 1, .25f, 1});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {4, 1, .25f, 1}));
     auto       initial = Scene();
     TestEntity entity;
     entity.mesh     = {Key(1201), 1};
-    entity.material = {material.resource, 1};
+    entity.material = {Key(1202), 1};
     initial->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(material)});
     Submit(std::move(initial));
     Complete(sequence);
     auto first = Packet();
@@ -1090,24 +1077,23 @@ TEST_P(RendererRuntimeTest, TsaaAcceptedHistoryCutResizeAndMissingMotion)
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(motion));
     auto opaqueProgram                       = std::get<RenderTechniqueData>(opaque);
     opaqueProgram.depth                      = {true, true, CompareOp::LESS_OR_EQUAL};
-    auto material                            = Material();
-    material.material                        = TestSceneMaterial(opaqueProgram, {1, 1, 1, 1});
-    auto motionTechnique                     = material.material->techniques.front();
+    auto material                            = TestSceneMaterial(opaqueProgram, {1, 1, 1, 1});
+    auto motionTechnique                     = material.techniques.front();
     motionTechnique.tag                      = Name("motion");
     motionTechnique.program                  = std::get<RenderTechniqueData>(motion);
-    motionTechnique.program.parameterAliases = material.material->techniques.front().program.parameterAliases;
+    motionTechnique.program.parameterAliases = material.techniques.front().program.parameterAliases;
     motionTechnique.program.depth            = {true, false, CompareOp::EQUAL};
-    material.material->techniques.push_back(std::move(motionTechnique));
+    material.techniques.push_back(std::move(motionTechnique));
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), material);
     auto initial   = Scene();
     auto lifecycle = std::make_shared<LifecycleFaultFeature>();
     initial->featureCommands.push_back(RegisterRenderFeature{{62, 1}, lifecycle->GetName(), lifecycle});
     TestEntity object;
     object.mesh        = {Key(1201), 1};
-    object.material    = {material.resource, 1};
+    object.material    = {Key(1202), 1};
     object.world.v[14] = .5f;
     initial->commands.emplace_back(object.Create({scene, {0, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{material});
     Submit(std::move(initial));
     Complete(sequence, 60s);
     SceneViewSettings settings;
@@ -1349,11 +1335,12 @@ TEST_P(RendererRuntimeTest, TsaaAcceptedHistoryCutResizeAndMissingMotion)
         EXPECT_GT(sample(), 120);
         EXPECT_GT(sample(), 120);
     }
-    auto missing     = material;
-    missing.resource = Key(1202, 2);
-    missing.material->techniques.resize(1);
-    object.material = {missing.resource, 2};
-    ASSERT_EQ(sample({ResourceCpuReady{missing}, SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), 13}}), 0);
+    auto missing = material;
+    missing.techniques.resize(1);
+    const auto missingKey = Key(1202, 2);
+    (void)PublishMaterialResource(missingKey, std::move(missing));
+    object.material = {missingKey, 2};
+    ASSERT_EQ(sample({SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), 13}}), 0);
     ASSERT_EQ(sample(), 0);
     settings.tsaa.mode  = SceneTsaaMode::NONE;
     settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
@@ -1393,11 +1380,15 @@ TEST_P(RendererRuntimeTest, TsaaOccludedOutlineAndUiRemainOutsideAcceptedHistory
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
     ShaderCompilerFactory::Get().Register(&compiler);
     ScopeExit        restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
-    auto             mesh     = Mesh();
-    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false, {.1f, .1f, .1f, 1});
+    auto       mesh     = Mesh();
+    auto       material = TsaaMotionMaterial(renderer->GetInfo(), mesh, false, {.1f, .1f, .1f, 1});
+    const auto meshKey  = Key(1201);
+    const auto matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, std::move(mesh));
+    (void)PublishMaterialResource(matKey, std::move(material));
     TestEntity selected;
-    selected.mesh       = {mesh.resource, 1};
-    selected.material   = {material.resource, 1};
+    selected.mesh       = {meshKey, 1};
+    selected.material   = {matKey, 1};
     selected.world.v[0] = selected.world.v[5] = .625f;
     selected.world.v[14]                      = .6f;
     auto blocker                              = selected;
@@ -1414,8 +1405,6 @@ TEST_P(RendererRuntimeTest, TsaaOccludedOutlineAndUiRemainOutsideAcceptedHistory
     initial->commands.push_back(CreateView{{1, 1}, camera});
     initial->commands.push_back(selected.Create({scene, {0, 1}}));
     initial->commands.push_back(blocker.Create({scene, {1, 1}}));
-    initial->commands.push_back(ResourceCpuReady{mesh});
-    initial->commands.push_back(ResourceCpuReady{material});
     initial->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
     Submit(std::move(initial));
     Complete(sequence, 60s);

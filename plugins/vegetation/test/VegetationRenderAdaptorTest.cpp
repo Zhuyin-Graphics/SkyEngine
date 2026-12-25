@@ -69,12 +69,12 @@ namespace {
 
     class FakeFactory : public VegetationRenderFactory::Impl {
     public:
-        FakeFactory() { adaptor = new FakeAdaptor(); }
-        IVegetationRenderAdaptor *CreateAdaptor() override { return adaptor; }
-        FakeAdaptor *GetAdaptor() const { return adaptor; }
+        FakeFactory() : adaptor(std::make_shared<FakeAdaptor>()) {}
+        std::shared_ptr<IVegetationRenderAdaptor> CreateAdaptor() override { return adaptor; }
+        FakeAdaptor *GetAdaptor() const { return adaptor.get(); }
 
     private:
-        FakeAdaptor *adaptor = nullptr;
+        std::shared_ptr<FakeAdaptor> adaptor;
     };
 
     void Settle(VegetationSystem &system)
@@ -93,7 +93,7 @@ namespace {
 
 TEST(VegetationRenderAdaptorTest, PushesCellEventsToAdaptor)
 {
-    auto *factory = new FakeFactory();
+    auto factory = std::make_shared<FakeFactory>();
     VegetationRenderFactory::Get()->Register(factory);
     FakeAdaptor *adaptor = factory->GetAdaptor();
 

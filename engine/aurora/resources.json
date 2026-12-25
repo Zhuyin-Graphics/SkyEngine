@@ -12,17 +12,21 @@
                 ],
                 "exports": [
                     {"source": "pipeline/shaders/TsaaPass.h", "include": "aurora/pipeline/TsaaPass.h"},
-                    {"source": "pipeline/include/aurora/pipeline/SceneTsaaConstants.h", "include": "aurora/pipeline/SceneTsaaConstants.h"},
+                    {"source": "core/include/aurora/renderer/SceneTsaaConstants.h", "include": "aurora/pipeline/SceneTsaaConstants.h"},
                     {"source": "pipeline/shaders/MotionPass.h", "include": "aurora/pipeline/MotionPass.h"},
-                    {"source": "pipeline/shaders/MotionBatch.h", "include": "aurora/pipeline/MotionBatch.h"},
                     {"source": "pipeline/shaders/PreviousSkin.h", "include": "aurora/pipeline/PreviousSkin.h"},
+                    {"source": "pipeline/shaders/PreviousInstanceBatch.h", "include": "aurora/pipeline/PreviousInstanceBatch.h"},
                     {
                         "source": "pipeline/shaders/SceneGiPass.h",
                         "include": "aurora/pipeline/SceneGiPass.h"
                     },
                     {
-                        "source": "core/include/aurora/shader/SceneMediumLayout.h",
-                        "include": "aurora/shader/SceneMediumLayout.h"
+                        "source": "pipeline/shaders/SceneGiTracePass.h",
+                        "include": "aurora/pipeline/SceneGiTracePass.h"
+                    },
+                    {
+                        "source": "pipeline/include/aurora/pipeline/SceneMediumLayout.h",
+                        "include": "aurora/pipeline/SceneMediumLayout.h"
                     },
                     {
                         "source": "pipeline/shaders/GlobalBlock.h",
@@ -33,10 +37,6 @@
                         "include": "aurora/pipeline/OpaquePass.h"
                     },
                     {
-                        "source": "pipeline/shaders/ScenePass.h",
-                        "include": "aurora/pipeline/ScenePass.h"
-                    },
-                    {
                         "source": "pipeline/shaders/SkinningBatch.h",
                         "include": "aurora/pipeline/SkinningBatch.h"
                     },
@@ -45,16 +45,12 @@
                         "include": "aurora/pipeline/InstanceBatch.h"
                     },
                     {
-                        "source": "pipeline/shaders/SceneBatch.h",
-                        "include": "aurora/pipeline/SceneBatch.h"
+                        "source": "pipeline/shaders/SceneObjectBatch.h",
+                        "include": "aurora/pipeline/SceneObjectBatch.h"
                     },
                     {
                         "source": "pipeline/shaders/SceneLightingPass.h",
                         "include": "aurora/pipeline/SceneLightingPass.h"
-                    },
-                    {
-                        "source": "pipeline/shaders/SceneSurfaceBatch.h",
-                        "include": "aurora/pipeline/SceneSurfaceBatch.h"
                     },
                     {
                         "source": "pipeline/shaders/SceneEnvironmentPass.h",
@@ -152,51 +148,9 @@
                                 "SKINNED": 0
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
                                 "SKINNED": 1
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
                                 "SKINNED": 0,
                                 "INSTANCED": 1
                             }
@@ -208,7 +162,8 @@
                             {"stage": "vertex", "name": "VSMain"},
                             {"stage": "fragment", "name": "FSVoxelize"},
                             {"stage": "fragment", "name": "FSRelight"},
-                            {"stage": "fragment", "name": "FSFilter"}
+                            {"stage": "fragment", "name": "FSFilter"},
+                            {"stage": "fragment", "name": "FSPack"}
                         ]
                     },
                     {
@@ -238,51 +193,9 @@
                                 "SKINNED": 0
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
                                 "SKINNED": 1
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
                                 "SKINNED": 0,
                                 "INSTANCED": 1
                             }
@@ -305,51 +218,9 @@
                                 "SKINNED": 0
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
                                 "SKINNED": 1
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
                                 "SKINNED": 0,
                                 "INSTANCED": 1
                             }
@@ -372,51 +243,9 @@
                                 "SKINNED": 0
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 0
-                            },
-                            {
                                 "SKINNED": 1
                             },
                             {
-                                "SHADOWS": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
-                                "SKINNED": 1
-                            },
-                            {
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "IBL": 1,
-                                "SKINNED": 0,
-                                "INSTANCED": 1
-                            },
-                            {
-                                "SHADOWS": 1,
-                                "IBL": 1,
                                 "SKINNED": 0,
                                 "INSTANCED": 1
                             }
@@ -481,6 +310,18 @@
                                 "stage": "fragment",
                                 "name": "FSMain"
                             }
+                        ],
+                        "variants": [
+                            {
+                                "SKINNED": 0
+                            },
+                            {
+                                "SKINNED": 1
+                            },
+                            {
+                                "SKINNED": 0,
+                                "INSTANCED": 1
+                            }
                         ]
                     },
                     {
@@ -541,17 +382,8 @@
                         ],
                         "variants": [
                             {"SKINNED": 0},
-                            {"SHADOWS": 1, "SKINNED": 0},
-                            {"IBL": 1, "SKINNED": 0},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0},
                             {"SKINNED": 1},
-                            {"SHADOWS": 1, "SKINNED": 1},
-                            {"IBL": 1, "SKINNED": 1},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 1},
-                            {"SKINNED": 0, "INSTANCED": 1},
-                            {"SHADOWS": 1, "SKINNED": 0, "INSTANCED": 1},
-                            {"IBL": 1, "SKINNED": 0, "INSTANCED": 1},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0, "INSTANCED": 1}
+                            {"SKINNED": 0, "INSTANCED": 1}
                         ]
                     },
                     {
@@ -562,17 +394,8 @@
                         ],
                         "variants": [
                             {"SKINNED": 0},
-                            {"SHADOWS": 1, "SKINNED": 0},
-                            {"IBL": 1, "SKINNED": 0},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0},
                             {"SKINNED": 1},
-                            {"SHADOWS": 1, "SKINNED": 1},
-                            {"IBL": 1, "SKINNED": 1},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 1},
-                            {"SKINNED": 0, "INSTANCED": 1},
-                            {"SHADOWS": 1, "SKINNED": 0, "INSTANCED": 1},
-                            {"IBL": 1, "SKINNED": 0, "INSTANCED": 1},
-                            {"SHADOWS": 1, "IBL": 1, "SKINNED": 0, "INSTANCED": 1}
+                            {"SKINNED": 0, "INSTANCED": 1}
                         ]
                     },
                     {

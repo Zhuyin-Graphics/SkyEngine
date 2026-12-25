@@ -41,6 +41,10 @@ namespace sky::aurora {
                     return true;
             return false;
         }
+        uint32_t GetValidationLayerSpecVersion() const noexcept
+        {
+            return validationLayerSpecVersion;
+        }
         bool HasDebugMessenger() const
         {
             return debugMessenger != VK_NULL_HANDLE;
@@ -76,8 +80,9 @@ namespace sky::aurora {
         std::vector<const char *>     enabledLayers;
         std::vector<const char *>     enabledExtensions;
 
-        bool         enableDebugLayer   = false;
-        bool         surfaceMaintenance = false;
+        bool         enableDebugLayer           = false;
+        bool         surfaceMaintenance         = false;
+        uint32_t     validationLayerSpecVersion = 0;
         VulkanConfig config;
 
         VulkanGlobalFunctions   globalFn   = {};

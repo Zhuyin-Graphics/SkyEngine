@@ -166,10 +166,19 @@ namespace sky::aurora {
             }
         }
 
+        validationLayerSpecVersion = 0;
         if (enableDebugLayer) {
             for (const char *layerName : VALIDATION_LAYERS) {
                 if (HasLayer(supportedLayers, layerName)) {
                     enabledLayers.push_back(layerName);
+                    if (std::string_view(layerName) == "VK_LAYER_KHRONOS_validation") {
+                        for (const auto &layer : supportedLayers) {
+                            if (std::string_view(layer.layerName) == "VK_LAYER_KHRONOS_validation") {
+                                validationLayerSpecVersion = layer.specVersion;
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     LOG_W(TAG, "validation layer %s is not available; continuing without it", layerName);
                 }

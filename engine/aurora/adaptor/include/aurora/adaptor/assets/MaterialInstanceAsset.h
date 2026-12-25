@@ -6,7 +6,7 @@
 #pragma once
 
 #include <aurora/adaptor/assets/MaterialAsset.h>
-#include <aurora/resource/Material.h>
+#include <aurora/resource/AssetTags.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/Asset.h>
 #include <framework/serialization/BinaryArchive.h>

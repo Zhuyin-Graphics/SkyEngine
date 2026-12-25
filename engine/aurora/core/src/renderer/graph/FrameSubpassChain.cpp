@@ -4,7 +4,7 @@
 
 namespace sky::aurora {
 
-    FrameSubpassChain::FrameSubpassChain(FrameGraphBuildContext &ctx) noexcept : context(ctx), caps(ctx.GetDeviceCapability())
+    FrameSubpassChain::FrameSubpassChain(FrameGraphBuildContext &ctx) noexcept : context(ctx), caps(ctx.GetBackendCapabilities())
     {
     }
 
@@ -357,10 +357,13 @@ namespace sky::aurora {
         // fetched images via SAMPLED through PassResourceBindings::Fetch.
         auto findReflectedInputSlot = [&](GraphImageHandle physicalImage, RasterAttachmentView view) noexcept -> uint32_t {
             for (const auto &draw : pass.draws) {
-                if (!draw.shader)
+                if (!draw.shader.IsValid())
                     continue;
-                const auto &refl    = draw.shader->GetReflection();
-                const auto  bound   = ResolveRasterBindings(draw);
+                const auto reflPtr = context.GetShaderReflection(draw.shader);
+                if (!reflPtr)
+                    continue;
+                const auto &refl  = *reflPtr;
+                const auto  bound = ResolveRasterBindings(draw);
                 for (const auto &ib : bound.inputAttachments) {
                     if (ib.image == physicalImage && ib.view.baseMip == view.mip && ib.view.baseLayer == view.layer) {
                         for (const auto &res : refl.resources)

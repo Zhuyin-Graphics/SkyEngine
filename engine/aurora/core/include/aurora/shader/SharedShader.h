@@ -13,8 +13,6 @@
 #define AURORA_CPP_MEMBER(owner, type, name)                                                                                                         \
     ::sky::aurora::shared::DescribeMember<::sky::aurora::RgFieldType::type, decltype(owner::name)>(#name, offsetof(owner, name)),
 #define AURORA_CPP_ARRAY_MEMBER(owner, type, name, count) AURORA_CPP_MEMBER(owner, type, name)
-#define AURORA_CPP_RG_FIELD(owner, type, name)            {::sky::aurora::RgFieldType::type, ::sky::Name(#name), 0},
-#define AURORA_CPP_RG_ARRAY(owner, type, name, count)     {::sky::aurora::RgFieldType::type, ::sky::Name(#name), count},
 
 #define AURORA_DECLARE_UNIFORM(params, variable, setIndex, bindingIndex, fieldList)                                                                  \
     struct params {                                                                                                                                  \
@@ -26,14 +24,6 @@
         static const ::sky::aurora::ShaderBlockLayout layout{                                                                                        \
             #variable, #params, setIndex, bindingIndex, sizeof(params), {fieldList(AURORA_CPP_MEMBER, AURORA_CPP_ARRAY_MEMBER, params)}};            \
         return layout;                                                                                                                               \
-    }                                                                                                                                                \
-    inline const ::sky::aurora::RgBlockDesc &Get##params##BlockDesc()                                                                                \
-    {                                                                                                                                                \
-        static const ::sky::aurora::RgBlockDesc block{.set       = setIndex,                                                                         \
-                                                      .binding   = bindingIndex,                                                                     \
-                                                      .blockName = ::sky::Name(#params),                                                             \
-                                                      .fields    = {fieldList(AURORA_CPP_RG_FIELD, AURORA_CPP_RG_ARRAY, params)}};                      \
-        return block;                                                                                                                                \
     }                                                                                                                                                \
     inline const ::sky::aurora::ShaderCpuSchema &Get##params##CpuSchema()                                                                            \
     {                                                                                                                                                \

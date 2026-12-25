@@ -15,7 +15,7 @@
 #include <atomic>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
@@ -158,9 +158,9 @@ namespace {
         }
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
         {
-            if (reduce && toneMap)
+            if (reduce.IsValid() && toneMap.IsValid())
                 return FrameOperationComplete{};
-            const std::string                                        source = R"(
+            const std::string                                           source = R"(
 #include <aurora/pipeline/TextureToScreenPass.slangh>
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
     float2 p = float2((id << 1) & 2, id & 2);
@@ -176,7 +176,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
     return float4(sum / float(scale * scale), 1);
 }
 )";
-            const std::array<std::pair<ShaderPtr *, std::string>, 2> programs{
+            const std::array<std::pair<ShaderHandle *, std::string>, 2> programs{
                 {{&reduce, source}, {&toneMap, "#include <aurora/pipeline/ToneMap.slang>\n"}}};
             for (const auto &[destination, text] : programs) {
                 const auto program = CompileHostRaster(context.GetRendererInfo(), text);
@@ -185,7 +185,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 const auto created = context.CreateShader(program);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                *destination = std::get<ShaderPtr>(created);
+                *destination = std::get<ShaderHandle>(created);
             }
             return FrameOperationComplete{};
         }
@@ -209,16 +209,16 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
             const auto reduced = std::get<GraphImageHandle>(created);
-            if (!sampler) {
+            if (!sampler.IsValid()) {
                 Sampler::Descriptor desc;
                 desc.minFilter = desc.magFilter = Filter::NEAREST;
                 desc.addressModeU = desc.addressModeV = desc.addressModeW = WrapMode::CLAMP_TO_EDGE;
                 const auto value                                          = context.CreateSampler(desc);
                 if (const auto *error = std::get_if<FrameError>(&value))
                     return *error;
-                sampler = std::get<SamplerPtr>(value);
+                sampler = std::get<SamplerHandle>(value);
             }
-            const auto execute = [&](ShaderPtr shader, GraphImageHandle output, const PassResourceBindings &bindings, const char *label) {
+            const auto execute = [&](ShaderHandle shader, GraphImageHandle output, const PassResourceBindings &bindings, const char *label) {
                 RasterDraw draw;
                 draw.shader         = shader;
                 draw.command        = {3, 1, 0, 0};
@@ -253,8 +253,8 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         }
 
     private:
-        ShaderPtr  reduce, toneMap;
-        SamplerPtr sampler;
+        ShaderHandle  reduce, toneMap;
+        SamplerHandle sampler;
     };
     std::optional<uint64_t> Statistic(const FrameImageStatistics &entry, const char *name)
     {
@@ -409,6 +409,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                 EXPECT_TRUE(Wait([&] { return stopped; }, 60s));
                 renderer.reset();
             }
+            ownedResources.Clear();
             provider.reset();
             StopValidation();
             validationQueue.Reset();
@@ -463,11 +464,11 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                         ADD_FAILURE() << "GPU profiling did not produce timestamps";
                     }
                 } else if (const auto *resource = std::get_if<ResourceStateChanged>(&event)) {
-                    if (resource->state == RenderResourceState::RESIDENT)
+                    if (resource->state == ResidencyState::RESIDENT)
                         resident.insert(resource->resource.product);
-                    else if (resource->state == RenderResourceState::FAILED || resource->state == RenderResourceState::CANCELLED) {
+                    else if (resource->state == ResidencyState::FAILED || resource->state == ResidencyState::EVICTING) {
                         ++failures;
-                        ADD_FAILURE() << "Resource failed or cancelled: " << resource->error.message;
+                        ADD_FAILURE() << "Resource failed or evicted: " << resource->error.message;
                     }
                 } else if (std::holds_alternative<RendererStopped>(event))
                     stopped = true;
@@ -665,56 +666,46 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         {
             return {Uuid::CreateWithSeed(seed), 1, 1, renderer->GetInfo().deviceEpoch};
         }
-        RenderResourcePayload Material(uint32_t seed, Vector4 tint, bool lit = false, bool skinned = false)
+        RenderMaterialData Material(Vector4 tint, bool lit = false, bool skinned = false)
         {
             const std::string prefix = skinned ? "#define SKINNED 1\n" : "#define SKINNED 0\n";
             auto opaque  = CompileHostRaster(renderer->GetInfo(), prefix + "#include <aurora/materials/" + (lit ? "Lit" : "Unlit") + ".slang>\n");
             auto motion  = CompileHostRaster(renderer->GetInfo(), prefix + "#include <aurora/materials/Motion.slang>\n");
             opaque.depth = {true, true, CompareOp::LESS_OR_EQUAL};
             motion.depth = {true, false, CompareOp::EQUAL};
-            RenderResourcePayload result;
-            result.resource                  = Key(seed);
-            result.format                    = Name("acceptance-material");
-            result.material                  = TestSceneMaterial(std::move(opaque), tint);
-            auto &first                      = result.material->techniques.front();
+            auto result  = TestSceneMaterial(std::move(opaque), tint);
+            auto &first  = result.techniques.front();
             first.parameters.values[1].value = MakeShaderData(Vector4{lit ? .06f : .5f, lit ? 1.f : 0.f, 0, 0});
             motion.parameterAliases          = first.program.parameterAliases;
             auto previous                    = first;
             previous.tag                     = Name("motion");
             previous.program                 = std::move(motion);
-            result.material->techniques.push_back(std::move(previous));
+            result.techniques.push_back(std::move(previous));
             if (skinned) {
                 constexpr auto mask = uint16_t((1u << uint32_t(VertexSemantic::POSITION)) | (1u << uint32_t(VertexSemantic::JOINTS)) |
                                                (1u << uint32_t(VertexSemantic::WEIGHTS)));
-                for (auto &technique : result.material->techniques)
+                for (auto &technique : result.techniques)
                     technique.variants.push_back({technique.program, {}, true, mask});
             }
             return result;
         }
-        RenderResourcePayload SkinMesh()
+        MeshGeometryData SkinMesh()
         {
-            struct Vertex {
-                float   position[3];
-                uint8_t joints[4];
-                float   weights[4];
-            };
-            const Vertex                  vertices[] = {{{-.8f, -.8f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
-                                                        {{-.8f, .8f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}},
-                                                        {{.8f, -.8f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
-                                                        {{.8f, .8f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}}};
+            const std::array<Vector3, 4> positions = {
+                Vector3{-.8f, -.8f, 0.f}, Vector3{-.8f, .8f, 0.f}, Vector3{.8f, -.8f, 0.f}, Vector3{.8f, .8f, 0.f}};
+            const std::array<std::array<uint8_t, 4>, 4> joints = {
+                std::array<uint8_t, 4>{0, 0, 0, 0},
+                std::array<uint8_t, 4>{1, 0, 0, 0},
+                std::array<uint8_t, 4>{0, 0, 0, 0},
+                std::array<uint8_t, 4>{1, 0, 0, 0}};
+            const std::array<Vector4, 4> weights = {
+                Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}, Vector4{1, 0, 0, 0}};
             const std::array<uint16_t, 6> indices{0, 1, 2, 2, 1, 3};
-            RenderResourcePayload         result;
-            result.resource = Key(9201);
-            result.format   = Name("acceptance-skin-mesh");
-            result.bytes.resize(sizeof(vertices) + sizeof(indices));
-            std::memcpy(result.bytes.data(), vertices, sizeof(vertices));
-            std::memcpy(result.bytes.data() + sizeof(vertices), indices.data(), sizeof(indices));
-            result.metadata.bounds = AABB{{-1, -1, -.1f}, {1, 1, .1f}};
-            result.mesh            = RenderMeshData{
-                           {{0, sizeof(vertices), sizeof(Vertex)}},
-                           {{0, 0, 0, Format::F_RGB32, "POSITION", 0}, {1, 0, 12, Format::U_RGBA8, "JOINTS", 0}, {2, 0, 16, Format::F_RGBA32, "WEIGHTS", 0}},
-                           {{sizeof(vertices), sizeof(indices), IndexType::U16, {6}}}};
-            return result;
+            auto built = MeshBuilder().SetPositions(positions).SetSkinWeights(joints, weights).SetIndices(indices).Build();
+            EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+            auto geom   = std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
+            geom.bounds = AABB{{-1, -1, -.1f}, {1, 1, .1f}};
+            return geom;
         }
         std::shared_ptr<const RenderSkinningData> Pose(float offset) const
         {
@@ -772,12 +763,16 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             light.range     = 10;
             packet->commands.push_back(
                 CreateRenderEntity{{acceptanceScene, {6, 1}}, Transform(.6f, .4f, -.5f, 1, 1), {}, std::nullopt, nullptr, light});
-            packet->commands.push_back(ResourceCpuReady{HostMesh(renderer->GetInfo())});
-            packet->commands.push_back(ResourceCpuReady{SkinMesh()});
-            packet->commands.push_back(ResourceCpuReady{Material(9202, {.025f, .025f, .025f, 1})});
-            packet->commands.push_back(ResourceCpuReady{Material(9203, {3, 3, 3, 1})});
-            packet->commands.push_back(ResourceCpuReady{Material(9204, {.8f, .7f, .6f, 1}, true)});
-            packet->commands.push_back(ResourceCpuReady{Material(9205, {.1f, .8f, .2f, 1}, false, true)});
+            auto host = renderer->GetResourceHost();
+            EXPECT_TRUE(host);
+            if (!host)
+                return false;
+            (void)PublishMesh(*host, Key(1201), HostMeshGeometry(), ownedResources);
+            (void)PublishMesh(*host, Key(9201), SkinMesh(), ownedResources);
+            (void)PublishMaterial(*host, Key(9202), Material({.025f, .025f, .025f, 1}), ownedResources);
+            (void)PublishMaterial(*host, Key(9203), Material({3, 3, 3, 1}), ownedResources);
+            (void)PublishMaterial(*host, Key(9204), Material({.8f, .7f, .6f, 1}, true), ownedResources);
+            (void)PublishMaterial(*host, Key(9205), Material({.1f, .8f, .2f, 1}, false, true), ownedResources);
             Settings(*packet, false, false);
             AcceptanceFrame ignored;
             return Run(std::move(packet), ignored) && Wait([&] { return resident.size() == 6 || failures; }) && !failures;
@@ -843,11 +838,12 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         }
         void NativeClear(Extent2D extent, bool expectedSuccess)
         {
-            DeviceFrameContextInitInfo contextInfo;
-            contextInfo.deviceEpoch = renderer->GetInfo().deviceEpoch;
-            contextInfo.inflightNum = 1;
-            std::unique_ptr<DeviceFrameContext> context(Instance::Get()->GetDevice()->CreateFrameContext(contextInfo));
-            ASSERT_TRUE(context);
+            RenderBackendInit backendInit{};
+            backendInit.inflightFrames = 1;
+            auto backendResult = Instance::Get()->GetDevice()->CreateRenderBackend(backendInit);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
+            auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));
+            ASSERT_TRUE(backend);
             FrameGraphBuilder builder;
             Image::Descriptor descriptor;
             descriptor.format  = PixelFormat::RGBA8_UNORM;
@@ -863,32 +859,32 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
             const auto frozen = builder.Freeze();
             ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-            const auto begin = context->TryBeginSlot();
-            ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begin));
-            const auto lease    = std::get<DeviceFrameLease>(begin);
-            auto       compiled = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+            const auto begin = backend->BeginFrameSlot();
+            ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begin));
+            const auto slot     = std::get<BackendFrameSlot>(begin);
+            auto       compiled = backend->CompileFrame(slot, std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
             if (!expectedSuccess) {
                 ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
                 EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::OUT_OF_MEMORY);
                 EXPECT_NE(std::get<FrameError>(compiled).message.find("pool budget"), std::string::npos);
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(backend->DiscardFrameSlot(slot)));
                 return;
             }
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
             auto       plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-            const auto dispatched = context->Dispatch(plan);
+            const auto dispatched = backend->DispatchEncode(plan, nullptr);
             ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
             const auto         ticket = std::get<EncodingTicket>(dispatched);
             FrameCollectResult collected;
             ASSERT_TRUE(Wait([&] {
-                collected = context->TryCollect(ticket);
+                collected = backend->TryCollectEncode(ticket);
                 return !std::holds_alternative<FramePending>(collected);
             }));
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
             auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(backend->SubmitFrame(recorded)));
             std::array<FrameCompletion, 1> completions;
-            ASSERT_TRUE(Wait([&] { return context->PollCompleted(completions) == 1; }));
+            ASSERT_TRUE(Wait([&] { return backend->PollCompletedFrames(completions) == 1; }));
             EXPECT_EQ(completions.front().status, FrameCompletionStatus::COMPLETE);
         }
         bool InitializeMemoryAdapter()
@@ -943,6 +939,7 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         RendererInitInfo                         info;
         std::unique_ptr<IRendererProvider>       provider;
         std::unique_ptr<IRenderer>               renderer;
+        HostResourceSet                          ownedResources;
         ShaderCompilerSlang                      compiler;
         IShaderCompiler                         *previousCompiler   = nullptr;
         bool                                     compilerRegistered = false;

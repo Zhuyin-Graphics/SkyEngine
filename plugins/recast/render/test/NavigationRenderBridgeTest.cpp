@@ -4,6 +4,8 @@
 
 #include <recast/render/NavigationRenderBridge.h>
 
+#include <aurora/renderer/RenderResourceHost.h>
+
 #include <algorithm>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -16,11 +18,17 @@ using namespace sky::aurora;
 namespace {
     class MaterialSource final : public ISceneResourceSource {
     public:
-        Uuid     materialId = Uuid::Create();
-        Uuid     textureId  = Uuid::Create();
-        uint64_t revision   = 1;
-        bool     textured = false, pending = false, failed = false;
-        uint32_t loads = 0;
+        std::shared_ptr<RenderResourceHost> host       = RenderResourceHost::Create();
+        Uuid                                materialId = Uuid::Create();
+        Uuid                                textureId  = Uuid::Create();
+        uint64_t                            revision   = 1;
+        bool                                textured = false, pending = false, failed = false;
+        uint32_t                            loads = 0;
+
+        std::shared_ptr<RenderResourceHost> GetResourceHost() const noexcept override
+        {
+            return host;
+        }
         uint64_t Revision() const override
         {
             return revision;
@@ -40,18 +48,24 @@ namespace {
                 return {};
             if (failed)
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Material failed"};
-            auto  resources             = std::make_shared<SceneMaterialResources>();
-            auto &material              = resources->material;
-            material.resource           = {materialId, revision, 1, info.deviceEpoch};
-            material.format             = Name("runtime-material");
-            auto &technique             = material.material.emplace().techniques.emplace_back();
-            technique.tag               = Name("opaque");
+            auto resources      = std::make_shared<SceneMaterialResources>();
+            resources->resource = {materialId, revision, 1, info.deviceEpoch};
+            auto matData        = std::make_shared<RenderMaterialData>();
+            auto &technique     = matData->techniques.emplace_back();
+            technique.tag       = Name("opaque");
             technique.parameters.values = {{Name("gMaterial.tint"), MakeShaderData(Vector4{1, 1, 1, 1})}};
+            resources->materialData     = matData;
             if (textured) {
-                RenderResourcePayload image;
-                image.resource = {textureId, revision, 3, info.deviceEpoch};
-                image.bytes    = {128, 64, 32, 255};
-                resources->dependencies.push_back(std::make_shared<const RenderResourcePayload>(std::move(image)));
+                DecodedTextureData texData;
+                texData.desc.imageType   = ImageType::IMAGE_2D;
+                texData.desc.format      = PixelFormat::RGBA8_UNORM;
+                texData.desc.extent      = {1u, 1u, 1u};
+                texData.desc.mipLevels   = 1u;
+                texData.desc.arrayLayers = 1u;
+                texData.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+                texData.mips.push_back(DecodedImageMip{0u, 0u, {1u, 1u, 1u}, 4u, {128u, 64u, 32u, 255u}});
+                resources->dependencyTextures.push_back(
+                    host->CreateTextureWithMetadata(std::move(texData), textureId, revision, 3u, info.deviceEpoch));
             }
             return resources;
         }
@@ -65,6 +79,10 @@ namespace {
     {
         return std::ranges::count_if(packet.commands, [](const auto &command) { return std::holds_alternative<T>(command); });
     }
+    size_t CountOps(const std::vector<ResourceOp> &ops, ResourceOpKind kind)
+    {
+        return std::ranges::count_if(ops, [kind](const ResourceOp &op) { return op.kind == kind; });
+    }
     constexpr RendererInfo    INFO{API::VULKAN, 17};
     constexpr RenderEntityRef SLOT{{0, 1}, {8192, 1}};
 } // namespace
@@ -77,20 +95,26 @@ TEST(NavigationRenderBridgeTest, EmitsOwnedTrianglePayloadAndReusesUnchangedGeom
     FramePacket            packet;
     ASSERT_TRUE(bridge.Append(packet, SLOT, INFO, geometry, resources, resources.materialId));
     ASSERT_EQ(Count<CreateRenderEntity>(packet), 1u);
-    EXPECT_EQ(Count<ResourceCpuReady>(packet), 2u);
     const auto entity =
         std::ranges::find_if(packet.commands, [](const auto &command) { return std::holds_alternative<CreateRenderEntity>(command); });
     ASSERT_NE(entity, packet.commands.end());
-    const auto tags         = std::get<CreateRenderEntity>(*entity).visibility.tags;
-    const auto ordinaryTags = RenderVisibilityDesc{}.tags;
+    const auto &createdEntity = std::get<CreateRenderEntity>(*entity);
+    const auto  tags          = createdEntity.visibility.tags;
+    const auto  ordinaryTags  = RenderVisibilityDesc{}.tags;
     EXPECT_GT(tags, ordinaryTags);
     EXPECT_EQ(tags & ordinaryTags, ordinaryTags);
-    const auto material = std::ranges::find_if(packet.commands, [](const auto &command) {
-        const auto *ready = std::get_if<ResourceCpuReady>(&command);
-        return ready && ready->payload.material.has_value();
-    });
-    ASSERT_NE(material, packet.commands.end());
-    const auto &technique = std::get<ResourceCpuReady>(*material).payload.material->techniques.front();
+    ASSERT_TRUE(createdEntity.mesh.has_value());
+    EXPECT_TRUE(createdEntity.mesh->meshHandle.IsValid());
+    EXPECT_TRUE(createdEntity.mesh->materialHandle.IsValid());
+
+    const auto ops = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(ops, ResourceOpKind::CREATE_MATERIAL_TEMPLATE), 1u);
+    EXPECT_EQ(CountOps(ops, ResourceOpKind::CREATE_MESH), 1u);
+
+    const auto matOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MATERIAL_TEMPLATE; });
+    ASSERT_NE(matOp, ops.end());
+    ASSERT_TRUE(matOp->materialData);
+    const auto &technique = matOp->materialData->techniques.front();
     EXPECT_TRUE(technique.program.depth.test);
     EXPECT_FALSE(technique.program.depth.write);
     EXPECT_TRUE(technique.program.blend.blendEn);
@@ -106,32 +130,34 @@ TEST(NavigationRenderBridgeTest, EmitsOwnedTrianglePayloadAndReusesUnchangedGeom
     EXPECT_FLOAT_EQ(tint.y, .85f);
     EXPECT_FLOAT_EQ(tint.z, .25f);
     EXPECT_FLOAT_EQ(tint.w, .6f);
-    const auto mesh = std::ranges::find_if(packet.commands, [](const auto &command) {
-        const auto *ready = std::get_if<ResourceCpuReady>(&command);
-        return ready && ready->payload.mesh.has_value();
-    });
-    ASSERT_NE(mesh, packet.commands.end());
-    const auto &payload = std::get<ResourceCpuReady>(*mesh).payload;
-    ASSERT_EQ(payload.bytes.size(), 3 * (sizeof(Vector3) + sizeof(uint32_t)));
-    EXPECT_EQ(payload.mesh->lods.front().command.indexCount, 3u);
+
+    const auto meshOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MESH; });
+    ASSERT_NE(meshOp, ops.end());
+    ASSERT_TRUE(meshOp->meshData);
+    EXPECT_EQ(meshOp->meshData->vertexCount, 3u);
+    EXPECT_EQ(meshOp->meshData->lods.front().indexCount, 3u);
     geometry.vertices.clear();
     Vector3 position;
-    std::memcpy(&position, payload.bytes.data(), sizeof(position));
+    std::memcpy(&position, meshOp->meshData->vertexBytes.data(), sizeof(position));
     EXPECT_FLOAT_EQ(position.y, .02f);
+
     FramePacket unchanged;
     EXPECT_TRUE(bridge.Append(unchanged, SLOT, INFO, Triangle(), resources, resources.materialId));
     EXPECT_TRUE(unchanged.commands.empty());
-    // While the previous mesh upload is still in flight, replacement must defer instead of cancelling the upload.
+    EXPECT_TRUE(resources.host->DrainPendingOps().empty());
+
+    // While the previous mesh upload is still in flight, replacement defers until resident.
     FramePacket deferred;
     EXPECT_TRUE(bridge.Append(deferred, SLOT, INFO, Triangle(2), resources, resources.materialId));
     EXPECT_TRUE(deferred.commands.empty());
-    EXPECT_TRUE(deferred.releasedResources.empty());
-    bridge.OnEvent(ResourceStateChanged{payload.resource, RenderResourceState::RESIDENT});
+    EXPECT_TRUE(resources.host->DrainPendingOps().empty());
+
+    bridge.OnEvent(ResourceStateChanged{createdEntity.mesh->mesh.resource, ResidencyState::RESIDENT});
     FramePacket updated;
     EXPECT_TRUE(bridge.Append(updated, SLOT, INFO, Triangle(2), resources, resources.materialId));
     EXPECT_EQ(Count<SetRenderMesh>(updated), 1u);
-    EXPECT_EQ(Count<ResourceCpuReady>(updated), 1u);
-    EXPECT_EQ(updated.releasedResources.size(), 1u);
+    const auto updateOps = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(updateOps, ResourceOpKind::HOT_RELOAD_MESH), 1u);
 }
 
 TEST(NavigationRenderBridgeTest, DisableWaitsForRetirementBeforeRecreatingEntity)
@@ -140,10 +166,13 @@ TEST(NavigationRenderBridgeTest, DisableWaitsForRetirementBeforeRecreatingEntity
     MaterialSource         resources;
     FramePacket            create;
     ASSERT_TRUE(bridge.Append(create, SLOT, INFO, Triangle(), resources, resources.materialId));
+    (void)resources.host->DrainPendingOps();
     FramePacket hide;
     bridge.Clear(hide);
     EXPECT_EQ(Count<DestroyRenderEntity>(hide), 1u);
-    EXPECT_EQ(hide.releasedResources.size(), 2u);
+    const auto clearOps = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(clearOps, ResourceOpKind::RELEASE_MESH), 1u);
+    EXPECT_EQ(CountOps(clearOps, ResourceOpKind::RELEASE_MATERIAL_TEMPLATE), 1u);
     FramePacket waiting;
     EXPECT_TRUE(bridge.Append(waiting, SLOT, INFO, Triangle(), resources, resources.materialId));
     EXPECT_TRUE(waiting.commands.empty());
@@ -187,11 +216,15 @@ TEST(NavigationRenderBridgeTest, RejectsInvalidTrianglesAndRecoversOnNewRenderer
     EXPECT_FALSE(bridge.Append(rejected, SLOT, INFO, invalid, resources, resources.materialId));
     FramePacket create;
     ASSERT_TRUE(bridge.Append(create, SLOT, INFO, Triangle(), resources, resources.materialId));
+    (void)resources.host->DrainPendingOps();
     bridge.OnRendererStopped();
+    (void)resources.host->DrainPendingOps();
     FramePacket restarted;
     ASSERT_TRUE(bridge.Append(restarted, SLOT, {API::VULKAN, 18}, Triangle(), resources, resources.materialId));
     EXPECT_EQ(Count<CreateRenderEntity>(restarted), 1u);
-    EXPECT_EQ(Count<ResourceCpuReady>(restarted), 2u);
+    const auto ops = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(ops, ResourceOpKind::CREATE_MESH), 1u);
+    EXPECT_EQ(CountOps(ops, ResourceOpKind::CREATE_MATERIAL_TEMPLATE), 1u);
 }
 
 TEST(NavigationRenderBridgeTest, MaterialOwnsDependenciesWithoutAnyPlaneAssetAndRefreshesWithSource)
@@ -201,28 +234,36 @@ TEST(NavigationRenderBridgeTest, MaterialOwnsDependenciesWithoutAnyPlaneAssetAnd
     resources.textured = true;
     FramePacket create;
     ASSERT_TRUE(bridge.Append(create, SLOT, INFO, Triangle(), resources, resources.materialId));
-    EXPECT_EQ(Count<ResourceCpuReady>(create), 3u);
+    const auto createOps = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(createOps, ResourceOpKind::CREATE_TEXTURE), 1u);
+    EXPECT_EQ(CountOps(createOps, ResourceOpKind::CREATE_MATERIAL_TEMPLATE), 1u);
+    EXPECT_EQ(CountOps(createOps, ResourceOpKind::CREATE_MESH), 1u);
     EXPECT_EQ(resources.loads, 1u);
-    const auto oldTexture = std::get<ResourceCpuReady>(create.commands.front()).payload.resource;
-    EXPECT_EQ(oldTexture.product, resources.textureId);
-    const auto meshCmd = std::ranges::find_if(create.commands, [](const auto &command) {
-        const auto *ready = std::get_if<ResourceCpuReady>(&command);
-        return ready && ready->payload.mesh.has_value();
-    });
-    ASSERT_NE(meshCmd, create.commands.end());
-    bridge.OnEvent(ResourceStateChanged{std::get<ResourceCpuReady>(*meshCmd).payload.resource, RenderResourceState::RESIDENT});
+    const auto texOp = std::ranges::find_if(createOps, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; });
+    ASSERT_NE(texOp, createOps.end());
+    EXPECT_EQ(texOp->assetKey, resources.textureId);
+    const auto oldTexHandle = texOp->texture;
+
+    const auto &createdEntity = std::get<CreateRenderEntity>(create.commands.front());
+    bridge.OnEvent(ResourceStateChanged{createdEntity.mesh->mesh.resource, ResidencyState::RESIDENT});
     ++resources.revision;
     FramePacket update;
     ASSERT_TRUE(bridge.Append(update, SLOT, INFO, Triangle(), resources, resources.materialId));
     EXPECT_EQ(Count<SetRenderMesh>(update), 1u);
-    EXPECT_EQ(Count<ResourceCpuReady>(update), 3u);
-    EXPECT_NE(std::ranges::find(update.releasedResources, oldTexture), update.releasedResources.end());
+    const auto updateOps = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(updateOps, ResourceOpKind::CREATE_TEXTURE), 1u);
+    EXPECT_EQ(CountOps(updateOps, ResourceOpKind::RELEASE_TEXTURE), 1u);
+    EXPECT_TRUE(std::ranges::any_of(updateOps, [&](const ResourceOp &op) {
+        return op.kind == ResourceOpKind::RELEASE_TEXTURE && op.texture == oldTexHandle;
+    }));
     EXPECT_EQ(resources.loads, 2u);
+
     FramePacket clear;
     bridge.Clear(clear);
-    ASSERT_EQ(clear.releasedResources.size(), 3u);
-    EXPECT_TRUE(std::ranges::any_of(clear.releasedResources,
-                                    [&](const auto &key) { return key.product == resources.textureId && key.revision == resources.revision; }));
+    const auto clearOps = resources.host->DrainPendingOps();
+    EXPECT_EQ(CountOps(clearOps, ResourceOpKind::RELEASE_TEXTURE), 1u);
+    EXPECT_EQ(CountOps(clearOps, ResourceOpKind::RELEASE_MATERIAL_TEMPLATE), 1u);
+    EXPECT_EQ(CountOps(clearOps, ResourceOpKind::RELEASE_MESH), 1u);
 }
 
 TEST(NavigationRenderBridgeTest, PendingOrFailedMaterialPublishesNoPartialResources)
@@ -249,25 +290,23 @@ TEST(NavigationRenderBridgeTest, BoundsReflectYOffsetAndSetTintRebindsMaterial)
     MaterialSource         resources;
     FramePacket            first;
     ASSERT_TRUE(bridge.Append(first, SLOT, INFO, Triangle(), resources, resources.materialId));
-    const auto meshCmd = std::ranges::find_if(first.commands, [](const auto &command) {
-        const auto *ready = std::get_if<ResourceCpuReady>(&command);
-        return ready && ready->payload.mesh.has_value();
-    });
-    ASSERT_NE(meshCmd, first.commands.end());
-    ASSERT_TRUE(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds.has_value());
-    EXPECT_FLOAT_EQ(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds->min.y, 0.02f);
-    EXPECT_FLOAT_EQ(std::get<ResourceCpuReady>(*meshCmd).payload.metadata.bounds->max.y, 0.02f);
+    const auto firstOps = resources.host->DrainPendingOps();
+    const auto meshOp   = std::ranges::find_if(firstOps, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MESH; });
+    ASSERT_NE(meshOp, firstOps.end());
+    ASSERT_TRUE(meshOp->meshData);
+    EXPECT_FLOAT_EQ(meshOp->meshData->bounds.min.y, 0.02f);
+    EXPECT_FLOAT_EQ(meshOp->meshData->bounds.max.y, 0.02f);
 
-    bridge.OnEvent(ResourceStateChanged{std::get<ResourceCpuReady>(*meshCmd).payload.resource, RenderResourceState::RESIDENT});
+    const auto &createdEntity = std::get<CreateRenderEntity>(first.commands.front());
+    bridge.OnEvent(ResourceStateChanged{createdEntity.mesh->mesh.resource, ResidencyState::RESIDENT});
     bridge.SetTint({0.95f, 0.25f, 0.20f, 0.55f});
     FramePacket recolored;
     ASSERT_TRUE(bridge.Append(recolored, SLOT, INFO, Triangle(), resources, resources.materialId));
-    const auto matCmd = std::ranges::find_if(recolored.commands, [](const auto &command) {
-        const auto *ready = std::get_if<ResourceCpuReady>(&command);
-        return ready && ready->payload.material.has_value();
-    });
-    ASSERT_NE(matCmd, recolored.commands.end());
-    const auto &values    = std::get<ResourceCpuReady>(*matCmd).payload.material->techniques.front().parameters.values;
+    const auto recolorOps = resources.host->DrainPendingOps();
+    const auto matOp = std::ranges::find_if(recolorOps, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MATERIAL_TEMPLATE; });
+    ASSERT_NE(matOp, recolorOps.end());
+    ASSERT_TRUE(matOp->materialData);
+    const auto &values    = matOp->materialData->techniques.front().parameters.values;
     const auto  tintValue = std::ranges::find(values, Name("gMaterial.tint"), &RenderMaterialValue::name);
     ASSERT_NE(tintValue, values.end());
     Vector4 tint;
