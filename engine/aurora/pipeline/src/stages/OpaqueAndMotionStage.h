@@ -14,6 +14,7 @@ namespace sky::aurora {
     class OpaqueAndMotionStage {
     public:
         FrameOperationResult BuildDepthPrepass(FrameGraphBuildContext &context,
+                                               const PreparedViewData &view,
                                                SceneBlackboard        &blackboard,
                                                DrawBindingContext     &drawBindings,
                                                const ShaderVariant    &pipelineValues,
@@ -31,14 +32,15 @@ namespace sky::aurora {
                                          bool                        needSampledDepth);
 
         // Builds unjittered depth for post-TSAA transparent/SSR/highlight passes without mutating jittered matrices.
-        FrameOperationResult EnsureStableDepth(FrameGraphBuildContext             &context,
-                                               SceneBlackboard                    &blackboard,
-                                               DrawBindingContext                 &drawBindings,
-                                               const ShaderVariant                &pipelineValues,
-                                               std::span<const ResolvedRasterDraw> temporalDraws,
-                                               const PassResourceBindings         &lighting,
-                                               const PassResourceBindings         &environment,
-                                               const PassResourceBindings         &gi);
+        FrameOperationResult EnsureStableDepth(FrameGraphBuildContext            &context,
+                                               const PreparedViewData            &view,
+                                               SceneBlackboard                   &blackboard,
+                                               DrawBindingContext                &drawBindings,
+                                               const ShaderVariant               &pipelineValues,
+                                               std::span<const PipelineSceneDraw> temporalDraws,
+                                               const PassResourceBindings        &lighting,
+                                               const PassResourceBindings        &environment,
+                                               const PassResourceBindings        &gi);
 
     private:
         using DrawKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;

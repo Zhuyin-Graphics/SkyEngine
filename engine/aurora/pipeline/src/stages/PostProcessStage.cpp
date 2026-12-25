@@ -15,7 +15,7 @@ namespace sky::aurora {
             }
         }
         auto toneMap = toneMapShader;
-        if (req.hdr && !toneMap) {
+        if (req.hdr && !toneMap.IsValid()) {
             if (shaders.mode == ShaderResourceMode::DEVELOPMENT && !shaders.sources) {
                 return FrameError{.code = FrameErrorCode::INVALID_ARGUMENT, .message = "Scene feature has no shader source provider"};
             }
@@ -29,7 +29,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            toneMap = std::get<ShaderPtr>(created);
+            toneMap = std::get<ShaderHandle>(created);
         }
         if (req.gtao || req.ssr) {
             const ScenePostProcessRenderer::Requirements ppReq{.gtao = req.gtao, .ssr = req.ssr};
@@ -91,10 +91,10 @@ namespace sky::aurora {
 
     FrameOperationResult PostProcessStage::ToneMap(FrameGraphBuildContext &context, SceneBlackboard &blackboard)
     {
-        if (!toneMapShader) {
+        if (!toneMapShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
         }
-        if (!toneMapSampler) {
+        if (!toneMapSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter    = desc.magFilter = Filter::NEAREST;
             desc.mipmapMode   = MipFilter::NEAREST;
@@ -103,7 +103,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            toneMapSampler = std::get<SamplerPtr>(created);
+            toneMapSampler = std::get<SamplerHandle>(created);
         }
         const auto                  format = blackboard.target.output.format;
         const bool                  srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
@@ -144,8 +144,8 @@ namespace sky::aurora {
     {
         postProcessRenderer.Reset();
         bloomRenderer.Reset();
-        toneMapShader.Reset(nullptr);
-        toneMapSampler.Reset(nullptr);
+        toneMapShader  = {};
+        toneMapSampler = {};
     }
 
 } // namespace sky::aurora

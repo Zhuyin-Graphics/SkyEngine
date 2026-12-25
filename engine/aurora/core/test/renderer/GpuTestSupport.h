@@ -6,6 +6,7 @@
 #include <VulkanCommandPool.h>
 #include <VulkanDevice.h>
 #include <array>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rhi/DescriptorEncoder.h>
 #include <aurora/rhi/Instance.h>
@@ -13,10 +14,13 @@
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderResolver.h>
 #include <chrono>
+#include <core/async/ThreadPool.h>
 #include <cstring>
 #include <functional>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 using namespace sky;
 using namespace sky::aurora;
@@ -219,37 +223,206 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         std::memcpy(&out, &bits, sizeof(out));
         return out;
     }
-    ShaderFunctionPtr CompileGpuFunction(Device &device, const std::string &source, ShaderStageFlagBit stage, const char *entry)
+    ShaderStageArtifactPtr CompileGpuArtifact(API api, const std::string &source, ShaderStageFlagBit stage, const char *entry)
     {
-        const auto  target = device.GetAPI() == API::DX12 ? ShaderTarget::DXIL : ShaderTarget::SPIRV;
+        const auto  target = api == API::DX12 ? ShaderTarget::DXIL : ShaderTarget::SPIRV;
         std::string error;
         const auto  artifact = sky::aurora::gputest::CompileCachedGpuArtifact(target, kGpuResourceAttributes + source, stage, entry, error);
         if (!artifact) {
             ADD_FAILURE() << error;
             return {};
         }
+        return artifact;
+    }
+    ShaderFunctionPtr CompileGpuFunction(Device &device, const std::string &source, ShaderStageFlagBit stage, const char *entry)
+    {
+        const auto artifact = CompileGpuArtifact(device.GetAPI(), source, stage, entry);
+        if (!artifact)
+            return {};
         ShaderFunction::Descriptor function{};
         function.stage    = stage;
         function.artifact = artifact;
         return ShaderFunctionPtr(device.CreateShaderFunction(function));
     }
+    ShaderHandle CompileGpuGraphicsShader(IRenderBackend                  &backend,
+                                          const std::string               &source,
+                                          const char                      *vsEntry,
+                                          const char                      *fsEntry,
+                                          std::vector<ShaderBindingPolicy> policies = {})
+    {
+        const auto vs = CompileGpuArtifact(backend.GetAPI(), source, ShaderStageFlagBit::VS, vsEntry);
+        const auto fs = CompileGpuArtifact(backend.GetAPI(), source, ShaderStageFlagBit::FS, fsEntry);
+        if (!vs || !fs)
+            return {};
+        BackendShaderDesc desc{};
+        desc.stages          = {vs, fs};
+        desc.bindingPolicies = std::move(policies);
+        auto created         = backend.CreateShader(desc);
+        if (const auto *err = std::get_if<FrameError>(&created)) {
+            ADD_FAILURE() << "CreateShader failed: " << err->message;
+            return {};
+        }
+        return std::get<ShaderHandle>(created);
+    }
+    ShaderHandle CompileGpuComputeShader(IRenderBackend                  &backend,
+                                         const std::string               &source,
+                                         const char                      *csEntry,
+                                         std::vector<ShaderBindingPolicy> policies = {})
+    {
+        const auto cs = CompileGpuArtifact(backend.GetAPI(), source, ShaderStageFlagBit::CS, csEntry);
+        if (!cs)
+            return {};
+        BackendShaderDesc desc{};
+        desc.stages          = {cs};
+        desc.bindingPolicies = std::move(policies);
+        auto created         = backend.CreateShader(desc);
+        if (const auto *err = std::get_if<FrameError>(&created)) {
+            ADD_FAILURE() << "CreateShader failed: " << err->message;
+            return {};
+        }
+        return std::get<ShaderHandle>(created);
+    }
+    inline std::unique_ptr<IRenderBackend> CreateTestBackend(Device &device, const RenderBackendInit &init = {})
+    {
+        auto created = device.CreateRenderBackend(init);
+        if (auto *ptr = std::get_if<std::unique_ptr<IRenderBackend>>(&created))
+            return std::move(*ptr);
+        return {};
+    }
+    BufferHandle CreateBackendBuffer(IRenderBackend  &backend,
+                                     uint64_t         size,
+                                     BufferUsageFlags usage,
+                                     MemoryType       memory = MemoryType::GPU_ONLY)
+    {
+        BackendBufferDesc desc{};
+        desc.size   = size;
+        desc.usage  = usage;
+        desc.memory = memory;
+        auto result = backend.CreateBuffer(desc);
+        if (const auto *err = std::get_if<FrameError>(&result)) {
+            ADD_FAILURE() << "CreateBuffer failed: " << err->message;
+            return {};
+        }
+        return std::get<BufferHandle>(result);
+    }
+    ImageHandle CreateBackendImage(IRenderBackend &backend, const Image::Descriptor &desc, MemoryType memory = MemoryType::GPU_ONLY)
+    {
+        BackendImageDesc bdesc{};
+        bdesc.imageType   = desc.imageType;
+        bdesc.format      = desc.format;
+        bdesc.extent      = desc.extent;
+        bdesc.mipLevels   = desc.mipLevels;
+        bdesc.arrayLayers = desc.arrayLayers;
+        bdesc.samples     = desc.samples;
+        bdesc.usage       = desc.usage;
+        bdesc.viewUsage   = desc.viewUsage;
+        bdesc.memory      = memory;
+        auto result       = backend.CreateImage(bdesc);
+        if (const auto *err = std::get_if<FrameError>(&result)) {
+            ADD_FAILURE() << "CreateImage failed: " << err->message;
+            return {};
+        }
+        return std::get<ImageHandle>(result);
+    }
+    SamplerHandle CreateBackendSampler(IRenderBackend &backend, const BackendSamplerDesc &desc = {})
+    {
+        auto result = backend.CreateSampler(desc);
+        if (const auto *err = std::get_if<FrameError>(&result)) {
+            ADD_FAILURE() << "CreateSampler failed: " << err->message;
+            return {};
+        }
+        return std::get<SamplerHandle>(result);
+    }
+    inline std::variant<FrameError, GraphBufferHandle> ImportBackendBuffer(FrameGraphBuilder    &builder,
+                                                                           const IRenderBackend &backend,
+                                                                           BufferHandle          handle,
+                                                                           CopyBufferState       initial,
+                                                                           CopyBufferState       final,
+                                                                           bool                  initialized)
+    {
+        const auto desc = backend.GetBufferDesc(handle);
+        if (!desc)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unknown backend buffer handle"};
+        return builder.Import(handle, desc->size, desc->usage, initial, final, initialized);
+    }
+    inline FrameOperationResult RegisterGraphShader(FrameGraphBuilder &builder, const IRenderBackend &backend, ShaderHandle shader)
+    {
+        const auto refl = backend.GetShaderReflection(shader);
+        if (!refl)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing shader reflection"};
+        return builder.RegisterShaderMetadata(shader, refl);
+    }
+    inline FrameOperationResult RegisterGraphSampler(FrameGraphBuilder &builder, const IRenderBackend &backend, SamplerHandle sampler)
+    {
+        const auto desc = backend.GetSamplerDesc(sampler);
+        if (!desc)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing sampler descriptor"};
+        return builder.RegisterSamplerMetadata(sampler, *desc);
+    }
+    inline std::variant<FrameError, BackendUploadSlice>
+    WriteUploadSlice(IRenderBackend &backend, BackendFrameSlot slot, std::span<const std::byte> data, uint64_t alignment = 256)
+    {
+        auto slice = backend.AllocateFrameUpload(slot, data.size(), alignment);
+        if (auto *ok = std::get_if<BackendUploadSlice>(&slice)) {
+            if (!data.empty() && ok->cpuPtr)
+                std::memcpy(ok->cpuPtr, data.data(), data.size());
+        }
+        return slice;
+    }
+    inline ReadbackRequest MakeBufferReadback(BufferHandle buffer, uint64_t size, uint64_t offset = 0, uint64_t requestId = 1) noexcept
+    {
+        ReadbackRequest req{};
+        req.requestId = requestId;
+        req.kind      = ReadbackKind::BUFFER;
+        req.buffer    = buffer;
+        req.offset    = offset;
+        req.size      = size;
+        return req;
+    }
+    inline std::vector<uint8_t> TakeReadbackBytes(IRenderBackend &backend, uint64_t requestId = 1)
+    {
+        auto completed = backend.ConsumeCompletedReadbacks();
+        for (auto &item : completed) {
+            if (item.requestId == requestId) {
+                EXPECT_TRUE(item.succeeded) << item.error.message;
+                return std::move(item.payload);
+            }
+        }
+        ADD_FAILURE() << "Missing completed readback requestId=" << requestId;
+        return {};
+    }
     std::vector<ShaderBindingPolicy> ComputeUniformPolicies(bool dynamic)
     {
         return dynamic ? std::vector<ShaderBindingPolicy>{{0, 1}, {0, 3}} : std::vector<ShaderBindingPolicy>{};
     }
-    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr>
-    CustomStorageReadGraph(Device &device, ShaderPtr writer, ShaderPtr bufferWriter, const ShaderPtr &reader)
+    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle>
+    CustomStorageReadGraph(Device &device, IRenderBackend &backend, ShaderHandle writer, ShaderHandle bufferWriter, const ShaderPtr &reader)
     {
         class Callback final : public FrameCustomPassEncoder {
         public:
-            CounterPtr<ComputePipeline> pipeline;
-            CounterPtr<ResourceGroup>   group;
-            FrameOperationResult        Encode(FrameCustomPassContext &context) const noexcept override
+            Device                                        *device = nullptr;
+            ShaderPtr                                      reader;
+            CounterPtr<ComputePipeline>                    pipeline;
+            mutable std::mutex                             mutex;
+            mutable std::vector<CounterPtr<ResourceGroup>> retainedGroups;
+            FrameOperationResult                           Encode(FrameCustomPassContext &context) const noexcept override
             {
+                if (!device || !reader || !pipeline || context.images.size() < 1 || context.buffers.size() < 2)
+                    return FrameError{FrameErrorCode::INVALID_STATE, "Custom storage-read context incomplete"};
+                CounterPtr<ResourceGroup> group(device->CreateResourceGroup({reader.Get(), 0}));
+                if (!group)
+                    return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Custom storage-read group allocation failed"};
+                auto descriptor = group->CreateEncoder();
+                if (!descriptor || !descriptor->WriteImage(0, context.images[0], ImageLayout::GENERAL, 0) ||
+                    !descriptor->WriteBuffer(1, context.buffers[0], 0, 16, 0) ||
+                    !descriptor->WriteBuffer(2, context.buffers[1], 0, 16, 0) || !descriptor->End())
+                    return FrameError{FrameErrorCode::ENCODE_FAILED, "Custom storage-read descriptor encoding failed"};
                 auto encoder = context.command.CreateComputeEncoder();
                 encoder->BindPipeline(pipeline.Get());
                 encoder->BindResourceGroup(0, group.Get());
                 encoder->Dispatch(4, 1, 1);
+                std::lock_guard lock(mutex);
+                retainedGroups.push_back(std::move(group));
                 return FrameOperationComplete{};
             }
         };
@@ -258,43 +431,35 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         image.descriptor.format = PixelFormat::RGBA8_UNORM;
         image.descriptor.usage  = ImageUsageFlagBit::STORAGE;
         image.final             = ImageLayout::GENERAL;
-        image.image             = ImagePtr(device.CreateImage(image.descriptor));
-        Buffer::Descriptor desc;
-        desc.size          = 16;
-        desc.usage         = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
-        auto output        = BufferPtr(device.CreateBuffer(desc));
-        auto input         = BufferPtr(device.CreateBuffer(desc));
-        desc.usage         = BufferUsageFlagBit::TRANSFER_DST;
-        desc.memory        = MemoryType::GPU_TO_CPU;
-        auto readback      = BufferPtr(device.CreateBuffer(desc));
-        auto callback      = std::make_shared<Callback>();
-        callback->pipeline = CounterPtr<ComputePipeline>(device.CreatePipelineState(ComputePipeline::Descriptor{reader.Get()}));
-        callback->group    = CounterPtr<ResourceGroup>(device.CreateResourceGroup({reader.Get(), 0}));
-        if (!image.image || !input || !output || !readback || !callback->pipeline || !callback->group) {
+        image.image             = CreateBackendImage(backend, image.descriptor);
+        auto output             = CreateBackendBuffer(backend, 16, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC);
+        auto input              = CreateBackendBuffer(backend, 16, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC);
+        auto readback           = CreateBackendBuffer(backend, 16, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+        auto callback           = std::make_shared<Callback>();
+        callback->device        = &device;
+        callback->reader        = reader;
+        callback->pipeline      = CounterPtr<ComputePipeline>(device.CreatePipelineState(ComputePipeline::Descriptor{reader.Get()}));
+        if (!image.image.IsValid() || !input.IsValid() || !output.IsValid() || !readback.IsValid() || !callback->pipeline) {
             ADD_FAILURE() << "Custom storage-read allocation failed";
             return {};
         }
-        auto descriptor = callback->group->CreateEncoder();
-        if (!descriptor || !descriptor->WriteImage(0, image.image.Get(), ImageLayout::GENERAL, 0) ||
-            !descriptor->WriteBuffer(1, output.Get(), 0, 16, 0) || !descriptor->WriteBuffer(2, input.Get(), 0, 16, 0) || !descriptor->End()) {
-            ADD_FAILURE() << "Custom storage-read descriptor encoding failed";
-            return {};
-        }
         FrameGraphBuilder builder;
-        const auto        source  = std::get<GraphImageHandle>(builder.Import(std::move(image)));
-        const auto        storage = std::get<GraphBufferHandle>(builder.Import(output, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
-        const auto target      = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        const auto inputHandle = std::get<GraphBufferHandle>(builder.Import(input, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, backend, writer)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, backend, bufferWriter)));
+        const auto source  = std::get<GraphImageHandle>(builder.Import(std::move(image)));
+        const auto storage = std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, output, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        const auto target = std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto inputHandle = std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, input, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         FrameComputePass    writeBuffer;
         ComputeBindingDraft writeBufferBindings;
-        writeBuffer.shader  = std::move(bufferWriter);
+        writeBuffer.shader   = bufferWriter;
         writeBuffer.dispatch = CmdDispatch{4, 1, 1};
         writeBufferBindings.buffers.push_back({0, 0, {inputHandle, 0, 16}, 0, FrameAccessMode::WRITE});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(writeBuffer, std::move(writeBufferBindings))));
         builder.Compute(std::move(writeBuffer));
         FrameComputePass    write;
         ComputeBindingDraft writeBindings;
-        write.shader  = std::move(writer);
+        write.shader   = writer;
         write.dispatch = CmdDispatch{8, 8, 1};
         writeBindings.images.push_back({0, 0, source, {}, FrameAccessMode::WRITE});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(write, std::move(writeBindings))));
@@ -309,42 +474,38 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         builder.Export({target, 0, 16});
         return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), readback};
     }
-    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr> ComputeUniformGraph(Device &device, ShaderPtr shader, bool dynamic)
+    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle>
+    ComputeUniformGraph(IRenderBackend &backend, ShaderHandle shader, bool dynamic)
     {
-        auto create = [&](uint64_t size, MemoryType memory, BufferUsageFlags usage) {
-            Buffer::Descriptor descriptor;
-            descriptor.size   = size;
-            descriptor.memory = memory;
-            descriptor.usage  = usage;
-            return BufferPtr(device.CreateBuffer(descriptor));
-        };
-        auto upload   = create(1024, MemoryType::CPU_TO_GPU, BufferUsageFlagBit::TRANSFER_SRC);
-        auto uniform  = create(1024, MemoryType::GPU_ONLY, BufferUsageFlagBit::UNIFORM | BufferUsageFlagBit::TRANSFER_DST);
-        auto storage  = create(64, MemoryType::GPU_ONLY, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC);
-        auto readback = create(64, MemoryType::GPU_TO_CPU, BufferUsageFlagBit::TRANSFER_DST);
-        if (!upload || !uniform || !storage || !readback) {
+        auto upload   = CreateBackendBuffer(backend, 1024, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+        auto uniform  = CreateBackendBuffer(backend, 1024, BufferUsageFlagBit::UNIFORM | BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_ONLY);
+        auto storage  = CreateBackendBuffer(backend, 64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY);
+        auto readback = CreateBackendBuffer(backend, 64, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+        if (!upload.IsValid() || !uniform.IsValid() || !storage.IsValid() || !readback.IsValid()) {
             ADD_FAILURE() << "Compute uniform buffer allocation failed";
             return {};
         }
         std::array<uint32_t, 256> values{};
-        values[64]   = 11;
-        values[128]  = 7;
-        auto *mapped = upload->Map();
-        if (!mapped) {
-            ADD_FAILURE() << "Compute uniform upload map failed";
+        values[64]  = 11;
+        values[128] = 7;
+        if (std::holds_alternative<FrameError>(backend.WriteHostBuffer(upload, 0, std::as_bytes(std::span{values})))) {
+            ADD_FAILURE() << "Compute uniform upload write failed";
             return {};
         }
-        std::memcpy(mapped, values.data(), sizeof(values));
-        upload->UnMap();
         FrameGraphBuilder builder;
-        const auto source    = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
-        const auto constants = std::get<GraphBufferHandle>(builder.Import(uniform, CopyBufferState::COMMON, CopyBufferState::SHADER_READ, false));
-        const auto output = std::get<GraphBufferHandle>(builder.Import(storage, CopyBufferState::COMMON, CopyBufferState::UNORDERED_ACCESS, false));
-        const auto host   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, backend, shader)));
+        const auto source =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+        const auto constants =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, uniform, CopyBufferState::COMMON, CopyBufferState::SHADER_READ, false));
+        const auto output =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, storage, CopyBufferState::COMMON, CopyBufferState::UNORDERED_ACCESS, false));
+        const auto host =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({source, constants, 0, 0, 1024})));
         FrameComputePass    pass;
         ComputeBindingDraft passBindings;
-        pass.shader  = std::move(shader);
+        pass.shader   = shader;
         pass.dispatch = CmdDispatch{4, 1, 1};
         for (const auto binding : {3u, 1u}) {
             const uint32_t offset = binding == 3 ? 512 : 256;
@@ -355,12 +516,12 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(pass))));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({output, host, 0, 0, 16})));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({host, 0, 16})));
-        return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), std::move(readback)};
+        return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), readback};
     }
-    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr>
-    RepeatedComputeUniformGraph(Device &device, ShaderPtr shader, bool dynamic, bool changeStaticRange = false)
+    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle>
+    RepeatedComputeUniformGraph(IRenderBackend &backend, ShaderHandle shader, bool dynamic, bool changeStaticRange = false)
     {
-        auto [graph, readback] = ComputeUniformGraph(device, std::move(shader), dynamic);
+        auto [graph, readback] = ComputeUniformGraph(backend, shader, dynamic);
         if (!graph)
             return {};
         auto  data        = graph->GetData();
@@ -380,60 +541,45 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
             second.groups[0].group = std::make_shared<const FrameBindingGroup>(std::move(group));
         }
         data.passes.insert(data.passes.begin() + 2, std::move(second));
-        return {std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)), std::move(readback)};
+        return {std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)), readback};
     }
-    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr> RasterStorageGraph(Device &device, bool computeProducer)
+    std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle> RasterStorageGraph(IRenderBackend &backend, bool computeProducer)
     {
-        const auto vs = CompileGpuFunction(device, kGpuRasterStorageSource, ShaderStageFlagBit::VS, "VSMain");
-        const auto fs = CompileGpuFunction(device, kGpuRasterStorageSource, ShaderStageFlagBit::FS, "PSMain");
-        if (!vs || !fs)
-            return {};
-        Shader::Descriptor shaderDesc;
-        shaderDesc.vs             = vs.Get();
-        shaderDesc.ps             = fs.Get();
-        const auto         shader = ShaderPtr(device.CreateShader(shaderDesc));
-        Buffer::Descriptor storageDesc;
-        storageDesc.size           = 64;
-        storageDesc.usage          = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::TRANSFER_DST;
-        const auto         storage = BufferPtr(device.CreateBuffer(storageDesc));
-        Buffer::Descriptor hostDesc{64, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU};
-        const auto         upload = BufferPtr(device.CreateBuffer(hostDesc));
-        hostDesc.size             = 256;
-        hostDesc.usage            = BufferUsageFlagBit::TRANSFER_DST;
-        hostDesc.memory           = MemoryType::GPU_TO_CPU;
-        auto            readback  = BufferPtr(device.CreateBuffer(hostDesc));
+        const auto shader   = CompileGpuGraphicsShader(backend, kGpuRasterStorageSource, "VSMain", "PSMain");
+        const auto storage  = CreateBackendBuffer(backend, 64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::TRANSFER_DST);
+        const auto upload   = CreateBackendBuffer(backend, 64, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+        auto       readback = CreateBackendBuffer(backend, 256, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
         FrameGraphImage target;
         target.descriptor.format = PixelFormat::RGBA8_UNORM;
         target.descriptor.extent = {8, 8, 1};
         target.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-        target.image             = ImagePtr(device.CreateImage(target.descriptor));
-        if (!shader || !storage || !upload || !readback || !target.image)
+        target.image             = CreateBackendImage(backend, target.descriptor);
+        if (!shader.IsValid() || !storage.IsValid() || !upload.IsValid() || !readback.IsValid() || !target.image.IsValid())
             return {};
         std::array<uint32_t, 16> values;
         for (uint32_t i = 0; i < values.size(); ++i)
             values[i] = i + 7;
-        auto *mapped = upload->Map();
-        if (!mapped)
+        if (std::holds_alternative<FrameError>(backend.WriteHostBuffer(upload, 0, std::as_bytes(std::span{values}))))
             return {};
-        std::memcpy(mapped, values.data(), sizeof(values));
-        upload->UnMap();
         FrameGraphBuilder builder;
-        const auto        buffer = std::get<GraphBufferHandle>(builder.Import(storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, backend, shader)));
+        const auto buffer =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         if (computeProducer) {
-            const auto         cs = CompileGpuFunction(device, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
-            Shader::Descriptor computeDesc{};
-            computeDesc.cs = cs.Get();
+            const auto computeShader = CompileGpuComputeShader(backend, kGpuComputeSource, "CSMain");
+            if (!computeShader.IsValid())
+                return {};
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, backend, computeShader)));
             FrameComputePass    compute;
             ComputeBindingDraft computeBindings;
-            compute.shader = cs ? ShaderPtr(device.CreateShader(computeDesc)) : ShaderPtr{};
-            if (!compute.shader)
-                return {};
+            compute.shader   = computeShader;
             compute.dispatch = CmdDispatch{16, 1, 1};
             computeBindings.buffers.push_back({0, 0, {buffer, 0, 64}, 0, FrameAccessMode::WRITE});
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(compute, std::move(computeBindings))));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(compute))));
         } else {
-            const auto source = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto source =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({source, buffer, 0, 0, 64})));
         }
         const auto         color = std::get<GraphImageHandle>(builder.Import(std::move(target)));
@@ -445,16 +591,19 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         draw.attributes.push_back({0, 0, 0, Format::U_RGBA8, "COLOR", 0});
         drawBindings.storage.push_back({0, 0, {buffer, 0, 64}, 0});
         FrameRasterPass raster;
-        raster.color = color;
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(drawBindings))));
+        raster.color   = color;
+        const auto ref = backend.GetShaderReflection(shader);
+        EXPECT_TRUE(ref);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *ref, std::move(drawBindings))));
         raster.draws.push_back(std::move(draw));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
-        const auto      host = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto host =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, backend, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
         BufferImageCopy region;
         region.imageExtent = {8, 8, 1};
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({host, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({host, 0, 256})));
-        return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), std::move(readback)};
+        return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), readback};
     }
     std::weak_ptr<const void> TrackGraphGpuPayload(std::shared_ptr<const FrozenFrameGraph> &graph)
     {
@@ -543,13 +692,13 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         ShaderResolver::Request           vertex, fragment;
         std::vector<RasterDynamicUniform> dynamicUniforms;
     };
-    inline std::variant<FrameError, ShaderPtr> ResolveRasterShader(Device &device, ShaderResolver &resolver, const RasterShaderRequest &request)
+    inline std::variant<FrameError, ShaderHandle>
+    ResolveRasterShader(IRenderBackend &backend, ShaderResolver &resolver, const RasterShaderRequest &request)
     {
-        if (device.GetAPI() != API::VULKAN && device.GetAPI() != API::DX12 && device.GetAPI() != API::METAL)
+        const auto api = backend.GetAPI();
+        if (api != API::VULKAN && api != API::DX12 && api != API::METAL)
             return FrameError{FrameErrorCode::UNSUPPORTED};
-        const auto target = static_cast<uint32_t>(device.GetAPI() == API::VULKAN  ? ShaderTarget::SPIRV
-                                                  : device.GetAPI() == API::METAL ? ShaderTarget::MSL
-                                                                                  : ShaderTarget::DXIL);
+        const auto target = static_cast<uint32_t>(api == API::VULKAN ? ShaderTarget::SPIRV : api == API::METAL ? ShaderTarget::MSL : ShaderTarget::DXIL);
         if (request.vertex.stage != ShaderStageFlagBit::VS || request.fragment.stage != ShaderStageFlagBit::FS || request.vertex.target != target ||
             request.fragment.target != target || request.vertex.entry.empty() || request.fragment.entry.empty() ||
             request.dynamicUniforms.size() > 32)
@@ -561,8 +710,11 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         ShaderReflection reflection;
         reflection.vertexInputs = vertex.reflection.vertexInputs;
         for (const auto *result : {&vertex, &fragment}) {
-            if (!result->reflection.pushConstants.empty())
-                return FrameError{FrameErrorCode::UNSUPPORTED, "Raster push constants are not implemented"};
+            for (const auto &pc : result->reflection.pushConstants) {
+                if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > MAX_PUSH_CONSTANT_BYTES ||
+                    pc.size > MAX_PUSH_CONSTANT_BYTES - pc.offset)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Raster push constant range exceeds 128 bytes or 4-byte alignment"};
+            }
             for (const auto &resource : result->reflection.resources)
                 if (!IsRasterResourceSupported(resource))
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported raster resource"};
@@ -576,10 +728,6 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing or duplicate dynamic UBO binding"};
             found->type = ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
         }
-        const auto vs = CreateShaderFunctionFromResult(device, vertex, ShaderStageFlagBit::VS, request.vertex.entry);
-        const auto fs = CreateShaderFunctionFromResult(device, fragment, ShaderStageFlagBit::FS, request.fragment.entry);
-        if (!vs || !fs || vs->GetDevice() != &device || fs->GetDevice() != &device)
-            return FrameError{FrameErrorCode::COMPILE_FAILED, "Native shader function creation failed"};
         std::string reflectionError;
         if (!ValidateShaderReflection(reflection, reflectionError))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid raster reflection: " + reflectionError};
@@ -590,16 +738,12 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         if (!BuildShaderSpecialization(request.vertex.variant, vertex, specialization, message) ||
             !BuildShaderSpecialization(request.fragment.variant, fragment, specialization, message))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, std::move(message)};
-        Shader::Descriptor descriptor{};
-        descriptor.specialization = &specialization;
-        descriptor.vs             = vs.Get();
-        descriptor.ps             = fs.Get();
-        descriptor.reflection     = &reflection;
+        BackendShaderDesc descriptor{};
+        descriptor.stages = {std::make_shared<const ShaderStageArtifact>(vertex), std::make_shared<const ShaderStageArtifact>(fragment)};
+        descriptor.reflection     = std::move(reflection);
+        descriptor.specialization = std::move(specialization);
         for (const auto &binding : request.dynamicUniforms)
             descriptor.bindingPolicies.push_back({binding.set, binding.binding, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC});
-        ShaderPtr shader(device.CreateShader(descriptor));
-        if (!shader || shader->GetDevice() != &device)
-            return FrameError{FrameErrorCode::COMPILE_FAILED, "Native raster shader creation failed"};
-        return shader;
+        return backend.CreateShader(descriptor);
     }
 } // namespace

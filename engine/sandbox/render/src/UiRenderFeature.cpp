@@ -5,13 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <type_traits>
+#include <utility>
 
 namespace sky::editor {
     using namespace aurora;
     namespace {
-        constexpr uint32_t UI_VERSION   = 2;
         constexpr uint32_t MAX_VERTICES = 65536, MAX_INDICES = 196608, MAX_DRAWS = 4096;
         static_assert(std::is_trivially_copyable_v<RenderUiVertex> && sizeof(RenderUiVertex) == 52 && offsetof(RenderUiVertex, x) == 0 &&
                       offsetof(RenderUiVertex, y) == 4 && offsetof(RenderUiVertex, u) == 8 && offsetof(RenderUiVertex, v) == 12 &&
@@ -45,56 +44,39 @@ namespace sky::editor {
             return {};
         }
 
-        template <typename T>
-        void Append(std::vector<uint8_t> &bytes, const T &value)
+        std::variant<RendererError, const RenderUiSnapshot *> Decode(const FrameExtensionPayload &payload)
         {
-            const auto offset = bytes.size();
-            bytes.resize(offset + sizeof(T));
-            std::memcpy(bytes.data() + offset, &value, sizeof(T));
+            if (payload.outputs.size() != 1 || !payload.bytes.empty() || !payload.snapshot)
+                return RendererError{RendererErrorCode::INVALID_PACKET, "UI payload requires a typed snapshot with empty wire bytes"};
+            const auto *snapshot = CastExtensionSnapshot<RenderUiSnapshot>(payload.snapshot);
+            if (!snapshot)
+                return RendererError{RendererErrorCode::INVALID_PACKET, "UI payload snapshot type mismatch"};
+            if (payload.outputs.front() != snapshot->output)
+                return RendererError{RendererErrorCode::INVALID_PACKET, "UI payload output does not match snapshot output"};
+            if (auto error = ValidateSnapshot(*snapshot))
+                return *error;
+            for (const auto &draw : snapshot->draws) {
+                if (draw.image.product && std::find(payload.resources.begin(), payload.resources.end(), draw.image) == payload.resources.end())
+                    return RendererError{RendererErrorCode::INVALID_PACKET, "UI image reference is missing from payload resources"};
+            }
+            return snapshot;
         }
 
-        std::variant<RendererError, RenderUiSnapshot> Decode(const FrameExtensionPayload &payload)
+        std::variant<RendererError, FrameExtensionPayload> EncodeImpl(Name feature, std::shared_ptr<const RenderUiSnapshot> snapshot)
         {
-            if (payload.outputs.size() != 1 || payload.bytes.size() < 16)
-                return RendererError{RendererErrorCode::INVALID_PACKET, "UI payload header is missing"};
-            std::array<uint32_t, 4> header;
-            std::memcpy(header.data(), payload.bytes.data(), sizeof(header));
-            const uint64_t size = 16 + uint64_t(header[1]) * 52 + uint64_t(header[2]) * 4 + uint64_t(header[3]) * 44;
-            if (header[0] != UI_VERSION || header[1] > MAX_VERTICES || header[2] > MAX_INDICES || header[3] > MAX_DRAWS ||
-                size != payload.bytes.size())
-                return RendererError{RendererErrorCode::INVALID_PACKET, "UI payload size or version is invalid"};
-            size_t     offset = 16;
-            const auto copy   = [&](void *destination, size_t bytes) {
-                if (bytes)
-                    std::memcpy(destination, payload.bytes.data() + offset, bytes);
-                offset += bytes;
-            };
-            const auto       read = [&]<typename T>(T &value) { copy(&value, sizeof(T)); };
-            RenderUiSnapshot snapshot;
-            snapshot.output = payload.outputs.front();
-            snapshot.vertices.resize(header[1]);
-            snapshot.indices.resize(header[2]);
-            snapshot.draws.resize(header[3]);
-            copy(snapshot.vertices.data(), snapshot.vertices.size() * sizeof(RenderUiVertex));
-            copy(snapshot.indices.data(), snapshot.indices.size() * sizeof(uint32_t));
-            for (auto &draw : snapshot.draws) {
-                read(draw.texture.viewport.index);
-                read(draw.texture.viewport.generation);
-                read(draw.texture.revision);
-                read(draw.firstIndex);
-                read(draw.indexCount);
-                read(draw.clip);
-                uint32_t resource = UINT32_MAX;
-                read(resource);
-                if (resource != UINT32_MAX) {
-                    if (resource >= payload.resources.size())
-                        return RendererError{RendererErrorCode::INVALID_PACKET, "UI image reference is missing"};
-                    draw.image = payload.resources[resource];
-                }
-            }
-            if (auto error = ValidateSnapshot(snapshot))
+            if (!snapshot)
+                return RendererError{RendererErrorCode::INVALID_PACKET, "UI snapshot is null"};
+            if (auto error = ValidateSnapshot(*snapshot))
                 return *error;
-            return snapshot;
+            FrameExtensionPayload result;
+            result.feature = feature;
+            result.outputs = {snapshot->output};
+            for (const auto &draw : snapshot->draws) {
+                if (draw.image.product && std::find(result.resources.begin(), result.resources.end(), draw.image) == result.resources.end())
+                    result.resources.push_back(draw.image);
+            }
+            result.snapshot = std::move(snapshot);
+            return result;
         }
 
         class UiRenderFeature final : public IFrameGraphFeature {
@@ -115,16 +97,17 @@ namespace sky::editor {
             }
             void OnRetired() override
             {
-                shader.Reset(nullptr);
-                sampler.Reset(nullptr);
+                shader      = {};
+                sampler     = {};
+                cachedEpoch = 0u;
             }
             FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &payload) override
             {
-                auto decoded = Decode(payload);
+                const auto decoded = Decode(payload);
                 if (const auto *error = std::get_if<RendererError>(&decoded))
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
-                auto       snapshot = std::move(std::get<RenderUiSnapshot>(decoded));
-                const auto output   = context.GetOutput(snapshot.output);
+                const RenderUiSnapshot &snapshot = *std::get<const RenderUiSnapshot *>(decoded);
+                const auto              output   = context.GetOutput(snapshot.output);
                 if (!output)
                     return FrameOperationComplete{};
                 FrameRasterPass pass;
@@ -134,22 +117,33 @@ namespace sky::editor {
                 const auto resolve = [&](const RenderUiDraw &draw) {
                     return draw.image.product ? context.ResolveImage(draw.image) : context.ResolveViewOutput(draw.texture);
                 };
-                std::erase_if(snapshot.draws, [&](const auto &draw) { return !resolve(draw); });
+                std::vector<std::pair<const RenderUiDraw *, GraphImageHandle>> resolvedDraws;
+                resolvedDraws.reserve(snapshot.draws.size());
+                for (const auto &draw : snapshot.draws) {
+                    if (const auto image = resolve(draw))
+                        resolvedDraws.emplace_back(&draw, *image);
+                }
                 const auto render = [&]() -> FrameOperationResult {
                     const auto result = context.Raster(std::move(pass));
                     if (std::holds_alternative<FrameError>(result))
                         return result;
                     return context.Export(output->color);
                 };
-                if (snapshot.draws.empty())
+                if (resolvedDraws.empty())
                     return render();
-                if (!shader) {
+                const uint32_t currentEpoch = context.GetInputs().slot.epoch;
+                if (currentEpoch != cachedEpoch) {
+                    shader      = {};
+                    sampler     = {};
+                    cachedEpoch = currentEpoch;
+                }
+                if (!shader.IsValid()) {
                     auto created = context.CreateShader(code);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
-                    shader = std::move(std::get<ShaderPtr>(created));
+                    shader = std::get<ShaderHandle>(created);
                 }
-                if (!sampler) {
+                if (!sampler.IsValid()) {
                     Sampler::Descriptor desc;
                     desc.magFilter = desc.minFilter = Filter::LINEAR;
                     desc.mipmapMode                 = MipFilter::NEAREST;
@@ -157,31 +151,48 @@ namespace sky::editor {
                     auto created                          = context.CreateSampler(desc);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
-                    sampler = std::move(std::get<SamplerPtr>(created));
+                    sampler = std::get<SamplerHandle>(created);
                 }
+                const auto shaderRefl = context.GetShaderReflection(shader);
+                if (!shaderRefl)
+                    return FrameError{FrameErrorCode::INVALID_STATE, "UI shader reflection is unavailable"};
                 const auto &matrix    = output->logicalToClip;
                 const auto  transform = [&](float x, float y) {
                     return std::array{matrix.v[0] * (x * 2 - 1) + matrix.v[4] * (y * 2 - 1), matrix.v[1] * (x * 2 - 1) + matrix.v[5] * (y * 2 - 1)};
                 };
-                for (auto &vertex : snapshot.vertices) {
-                    const auto position = transform(vertex.x, vertex.y);
-                    vertex.x            = position[0];
-                    vertex.y            = position[1];
+                // Transform into a local staging buffer so the shared immutable RenderUiSnapshot stays bit-identical across retries.
+                std::vector<RenderUiVertex> transformedVertices(snapshot.vertices.size());
+                for (size_t i = 0; i < snapshot.vertices.size(); ++i) {
+                    RenderUiVertex v        = snapshot.vertices[i];
+                    const auto     position = transform(v.x, v.y);
+                    v.x                     = position[0];
+                    v.y                     = position[1];
+                    transformedVertices[i]  = v;
                 }
-                auto vertices = context.Upload(std::as_bytes(std::span(snapshot.vertices)), BufferUsageFlagBit::VERTEX);
+                auto vertices = context.Upload(std::as_bytes(std::span(transformedVertices)), BufferUsageFlagBit::VERTEX);
                 if (const auto *error = std::get_if<FrameError>(&vertices))
                     return *error;
                 auto indices = context.Upload(std::as_bytes(std::span(snapshot.indices)), BufferUsageFlagBit::INDEX);
                 if (const auto *error = std::get_if<FrameError>(&indices))
                     return *error;
-                pass.draws.reserve(snapshot.draws.size());
-                for (const auto &command : snapshot.draws) {
-                    const auto a      = transform(command.clip[0], command.clip[1]), b = transform(command.clip[2], command.clip[3]);
-                    const auto pixelY = [](float y) { return (1 - y) * .5f; };
-                    const auto minX   = static_cast<int32_t>(std::floor((std::min(a[0], b[0]) + 1) * .5f * output->output.extent.width));
-                    const auto minY   = static_cast<int32_t>(std::floor(std::min(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
-                    const auto maxX   = static_cast<int32_t>(std::ceil((std::max(a[0], b[0]) + 1) * .5f * output->output.extent.width));
-                    const auto maxY   = static_cast<int32_t>(std::ceil(std::max(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height));
+                pass.draws.reserve(resolvedDraws.size());
+                for (const auto &[commandPtr, resolvedImage] : resolvedDraws) {
+                    const auto &command = *commandPtr;
+                    const auto  a       = transform(command.clip[0], command.clip[1]);
+                    const auto  b       = transform(command.clip[2], command.clip[3]);
+                    if (!std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(b[0]) || !std::isfinite(b[1]))
+                        continue;
+                    const auto  pixelY  = [](float y) { return (1 - y) * .5f; };
+                    const auto  extentW = static_cast<int32_t>(output->output.extent.width);
+                    const auto  extentH = static_cast<int32_t>(output->output.extent.height);
+                    const auto  minX    = std::clamp(static_cast<int32_t>(std::floor((std::min(a[0], b[0]) + 1) * .5f * output->output.extent.width)),
+                                                     0, extentW);
+                    const auto  minY    = std::clamp(static_cast<int32_t>(std::floor(std::min(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height)),
+                                                     0, extentH);
+                    const auto  maxX    = std::clamp(static_cast<int32_t>(std::ceil((std::max(a[0], b[0]) + 1) * .5f * output->output.extent.width)),
+                                                     0, extentW);
+                    const auto  maxY    = std::clamp(static_cast<int32_t>(std::ceil(std::max(pixelY(a[1]), pixelY(b[1])) * output->output.extent.height)),
+                                                     0, extentH);
                     if (maxX <= minX || maxY <= minY)
                         continue;
                     RasterDraw draw;
@@ -197,9 +208,9 @@ namespace sky::editor {
                     draw.indexed =
                         RasterIndexedDraw{std::get<RasterBufferRange>(indices), IndexType::U32, {command.indexCount, 1, command.firstIndex}};
                     RasterBindingDraft bindings;
-                    bindings.images   = {{3, 0, *resolve(command)}};
+                    bindings.images   = {{3, 0, resolvedImage}};
                     bindings.samplers = {{3, 1, sampler}};
-                    const auto bound  = SetRasterBindings(draw, std::move(bindings));
+                    const auto bound  = SetRasterBindings(draw, *shaderRefl, std::move(bindings));
                     if (const auto *error = std::get_if<FrameError>(&bound))
                         return *error;
                     pass.draws.push_back(std::move(draw));
@@ -210,45 +221,20 @@ namespace sky::editor {
         private:
             Name                name;
             RenderTechniqueData code;
-            ShaderPtr           shader;
-            SamplerPtr          sampler;
+            ShaderHandle        shader;
+            SamplerHandle       sampler;
+            uint32_t            cachedEpoch = 0u;
         };
     } // namespace
 
     std::variant<RendererError, FrameExtensionPayload> EncodeRenderUiSnapshot(Name feature, const RenderUiSnapshot &snapshot)
     {
-        if (auto error = ValidateSnapshot(snapshot))
-            return *error;
-        FrameExtensionPayload result;
-        result.feature      = feature;
-        result.outputs      = {snapshot.output};
-        const auto vertices = std::as_bytes(std::span(snapshot.vertices));
-        const auto indices  = std::as_bytes(std::span(snapshot.indices));
-        result.bytes.reserve(16 + vertices.size() + indices.size() + snapshot.draws.size() * 44);
-        Append(result.bytes, std::array{UI_VERSION, static_cast<uint32_t>(snapshot.vertices.size()), static_cast<uint32_t>(snapshot.indices.size()),
-                                        static_cast<uint32_t>(snapshot.draws.size())});
-        result.bytes.resize(16 + vertices.size() + indices.size());
-        if (!vertices.empty())
-            std::memcpy(result.bytes.data() + 16, vertices.data(), vertices.size());
-        if (!indices.empty())
-            std::memcpy(result.bytes.data() + 16 + vertices.size(), indices.data(), indices.size());
-        for (const auto &draw : snapshot.draws) {
-            Append(result.bytes, draw.texture.viewport.index);
-            Append(result.bytes, draw.texture.viewport.generation);
-            Append(result.bytes, draw.texture.revision);
-            Append(result.bytes, draw.firstIndex);
-            Append(result.bytes, draw.indexCount);
-            Append(result.bytes, draw.clip);
-            uint32_t resource = UINT32_MAX;
-            if (draw.image.product) {
-                const auto found = std::find(result.resources.begin(), result.resources.end(), draw.image);
-                resource         = static_cast<uint32_t>(std::distance(result.resources.begin(), found));
-                if (found == result.resources.end())
-                    result.resources.push_back(draw.image);
-            }
-            Append(result.bytes, resource);
-        }
-        return result;
+        return EncodeImpl(feature, std::make_shared<const RenderUiSnapshot>(snapshot));
+    }
+
+    std::variant<RendererError, FrameExtensionPayload> EncodeRenderUiSnapshot(Name feature, RenderUiSnapshot &&snapshot)
+    {
+        return EncodeImpl(feature, std::make_shared<const RenderUiSnapshot>(std::move(snapshot)));
     }
 
     std::string_view RenderUiShaderSource()

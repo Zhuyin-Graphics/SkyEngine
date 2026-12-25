@@ -2,7 +2,7 @@
 
 - 原生后端遵循根规则及 [Aurora 领域约定](../AGENTS.md) 的 namespace、RHI、同步与 Metal 规则；Aurora 属于 foundation，接口与实现均在 engine/aurora，原生后端保留原 RHI 目录，不迁入 plugins。接口 target 与实现 target 仍分离。
 - `common` 只共享 slot 生命周期、lease 约束的 buffer 范围分配、device transient 对象池/借用绑定、完成错误归并、显式纳管资源的提交边界账本与提交保活；native pass、资源/同步计划、encode DAG 和编码策略由各后端完整实现。
-- 生产图只通过 `DeviceFrameContext` 的 lease 协议执行；compiler 为后端私有组合对象。取槽不 reset fence，Rejected 不等待完成，Indeterminate/查询错误不得提前释放资源。2026-10-27 起旧直接协议改由 `Device::CreateDirectFrameContext` 显式创建独立 `DirectFrameContext`，getter 不切协议/推进 slot，TryBeginFrame 检查 Query/TryReset，EndFrame 检查配对。
+- 生产图只通过 `IRenderBackend` 的 `BackendFrameSlot` 协议执行；compiler 为后端私有组合对象。取槽不 reset fence，Rejected 不等待完成，Indeterminate/查询错误不得提前释放资源。旧直接协议通过 `Device::CreateDirectFrameContext` 显式创建独立 `DirectFrameContext`，getter 不切协议/推进 slot，TryBeginFrame 检查 Query/TryReset，EndFrame 检查配对。
 - 每个 command reset 域只能覆盖已经退休的 slot/worker/recording；生产 descriptor/staging/UBO 也必须消费同一 lease，禁止自行推进 ring。
 - B11 checked SwapChain 与旧直接协议互斥；Vulkan 按能力选择 maintenance1 的 acquire/present fence 路径，或 core swapchain 的逐图像呈现信号量与 acquire 完成证据。兼容路径的帧退休与呈现资源回收分离，resize 延迟回收旧 generation；无后续 acquire 的关闭采用 core WSI 队列排空惯例，不冒充独立 present fence 或显示完成证明。DX12 使用 DO_NOT_WAIT 和 Present 后 queue fence；正常 resize/close 不用全设备 WaitIdle。
 - borrowed output 绑定 exact lease/owner，单 mip/layer/X1、UNDEFINED→PRESENT；不得包装成拥有型 ImagePtr。逐 cell 状态表也禁止普通资源声明 PRESENT。depth attachment layout 可能包含固定功能 resolve，Vulkan 同步需覆盖 COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE。
@@ -38,15 +38,15 @@
 - B10 第九子批统一用 ResolveInitializedImageContents 校验完整范围/矩形并归一化为 texel spans；每 image 合计最多 256 条初始化声明，全图初始区间合并前最多 65,536，死资源也计费。矩形入口只支持 RGBA8 2D 单 sample，UNDEFINED/transient 禁止已有内容；完整采样/LOAD/export 仍检查全部所需 texels。
 - 跨图声明必须来自 owner 已确认安全可用的内容；本子集以前图成功完成后接续为验收边界，不生成全局提交账本。DX12 含任何已知有效 texel 的子资源不得再次 discard；原生 metadata 可用性不扩大逻辑内容。
 
-- B10 第十子批 AvailableFrameBufferBytes 只查询可分配 lease 的对齐后容量，不创建 buffer 或推进游标。分块 uploader 只导入成功完成的前缀，GENERAL 统一边界不能冒充通用状态账本；原有 native recording/dispatcher/scratch 预算继续独立校验。
+- 后端按当前 `BackendFrameSlot` 分页分配上传切片（`IRenderBackend::AllocateFrameUpload`），原有 native recording/dispatcher/scratch 预算继续独立校验；流式上传仅在完成确认后推进状态，GENERAL 统一边界不能冒充通用状态账本。
 
-- B10 第十一子批 FrameGraphBuffer.initializedRanges 只声明字节有效性，最多 256 条，经 ResolveInitializedBufferContents 规范化；全初始化与范围互斥、transient 不携带旧内容。重复导入比较覆盖集合，copy/raster/export 不得跨缺口；byte 内容不改变既有 native buffer 同步粒度或边界状态。
+- FrameGraphBuffer.initializedRanges 只声明字节有效性，最多 256 条，经 ResolveInitializedBufferContents 规范化；全初始化与范围互斥、transient 不携带旧内容。重复导入比较覆盖集合，copy/raster/export 不得跨缺口；byte 内容不改变既有 native buffer 同步粒度或边界状态。
 
-- B10 第十二子批 TrackResource/GetResourceState/UntrackResource 只管理同一 context/graphics queue 的边界（第十四子批支持逐 mip/layer）。资源必须由该 context 独占状态修改；纳管后不允许 legacy、其它 context/queue 或外部直接改写。强 pin 固定精确 backing 身份，默认最多 1024 条，手动 owner 在全部使用回执退休后显式移出；第十三子批的拥有租约条目由安全入口自动退休。
+- `IRenderBackend::TrackBuffer`/`TrackImage`/`GetBufferState`/`GetImageState`/`UntrackBuffer`/`UntrackImage` 只管理同一后端 graphics queue 的持久资源边界（支持逐 mip/layer）。资源必须由该后端独占状态修改；纳管后不允许 legacy、其它后端/queue 或外部直接改写。强 pin 固定精确 backing 身份，默认最多 1024 条，由 `RenderResourceManager` 与 `FrameComposer` 在全部使用回执退休后自动或显式移出。
 - Compile 候选只来自裁剪后使用的非 transient bindings；initial 必须匹配 accepted 状态，native compiler 仍各自生成同步。Accepted 才发布 final/token，completed 按 serial 单调推进；旧 slot 未退休或计划借用存活时不允许移出/重登记。取消/失败/Rejected 不误发布，Indeterminate/完成错误关闭账本并保活至安全 teardown。
-- `complete-weather-initial-release` 将状态账本扩展为分别维护 layout 与 image 的 accepted/completed 有效内容快照；后续 initialized 声明不得超出已知内容，允许保守子集，未知外部内容仍使用显式导入声明。不发布 Resident、不新增 GPU wait。ResourceUploader 自动纳管/退休已在第十三子批接通；单 context 已纳管资源不可走手动 AllocateCommand/FinishRecording，Metal 新入口已接 slot/tracking；不支持的操作仍显式返回错误。
+- 状态账本分别维护 layout 与 image 的 accepted/completed 有效内容快照；后续 initialized 声明不得超出已知内容，允许保守子集，未知外部内容仍使用显式导入声明。不新增 GPU wait；持久化资源纳管/退休由 `RenderResourceManager` 与 `IRenderBackend::SubmitUploadBatch` 协同处理，Metal 新入口已接 slot/tracking；不支持的操作仍显式返回错误。
 
-- TrackOwnedResource 的返回租约不保存 context 指针，账本只弱引用 owner；最后 owner 释放不调用 GPU/context。Track/TryBeginSlot/DiscardUnsubmitted/PollCompleted 在协调线程确认 owner 过期、pending=0 且无计划借用后回收；终态只走安全 teardown。不可 Untrack 活跃的受管租约，不允许为腾容量驱逐 Resident/回退/冻结快照仍拥有的条目。
+- 拥有型资源租约不保存后端裸指针，账本在协调线程确认 owner 过期、pending=0 且无计划借用后安全回收；终态只走安全 teardown。不可 Untrack 活跃的受管资源，不允许为腾容量驱逐常驻/回退/冻结快照仍拥有的条目。
 - uploader backing 的租约随 Resident 版本转交；Compile 前须保留版本/租约，裸 native 指针图不自动持有此 owner。frame accepted 状态才是后续导入依据，backing.state 仅记录上传发布边界；CPU 内容有效性与账本状态仍分离。
 
 - 第十四子批 ImageBoundaryState 共用于图与账本，统一 layout 或完整 layer-major/mip-major 数组；边界和每 cell 内容先校验，原生同步仍由各 backend 构建。Vulkan 最终按相同旧/新状态合并连续 mips，DX12 使用显式 Subresource；无 pass export/未触及 cell 也必须兑现 final。

@@ -7,10 +7,13 @@
 #include "GpuTestSupport.h"
 #include "graph/FrameGraphBuilder.h"
 #include <D3D12Device.h>
+#include <D3D12Image.h>
 #include <algorithm>
 #include <atomic>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <condition_variable>
+#include <core/async/ThreadPool.h>
 #include <core/util/DynamicModule.h>
 #include <d3d12sdklayers.h>
 #include <future>
@@ -179,6 +182,7 @@ namespace {
         }
         static HRESULT Pipeline(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState **out)
         {
+            ++active->graphicsPipelines;
             return active->Fail(Fault::PIPELINE) ? active->compileFailure : active->saved.createGraphicsPipeline(device, desc, out);
         }
         static HRESULT ComputePipeline(ID3D12Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, ID3D12PipelineState **out)
@@ -212,7 +216,7 @@ namespace {
         HRESULT                                             compileFailure = E_OUTOFMEMORY;
         std::atomic_bool                                    injected{false};
         uint32_t concurrent = 0, maximum = 0, begun = 0, finished = 0, held = 0, submits = 0, createdLists = 0, resets = 0;
-        uint32_t                                            computePipelines = 0;
+        uint32_t                                            graphicsPipelines = 0, computePipelines = 0;
         bool     gateBegins = false, delayFirst = false, holdEnd = false, released = false;
         bool     failSignal = false, queryOverride = false, holdIdle = false, idleEntered = false, releaseIdle = false;
         UINT64   queryValue = 0;
@@ -220,14 +224,27 @@ namespace {
 
     class D3D12CustomComputeEncoder final : public FrameCustomPassEncoder {
     public:
-        ComputePipeline     *pipeline = nullptr;
-        ResourceGroup       *group    = nullptr;
-        FrameOperationResult Encode(FrameCustomPassContext &context) const noexcept override
+        Device                                        *device = nullptr;
+        ShaderPtr                                      shader;
+        CounterPtr<ComputePipeline>                    pipeline;
+        mutable std::mutex                             mutex;
+        mutable std::vector<CounterPtr<ResourceGroup>> retainedGroups;
+        FrameOperationResult                           Encode(FrameCustomPassContext &context) const noexcept override
         {
+            if (!device || !shader || !pipeline || context.buffers.empty())
+                return FrameError{FrameErrorCode::INVALID_STATE, "Custom compute context incomplete"};
+            CounterPtr<ResourceGroup> group(device->CreateResourceGroup({shader.Get(), 0}));
+            if (!group)
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Custom compute group allocation failed"};
+            auto descriptor = group->CreateEncoder();
+            if (!descriptor || !descriptor->WriteBuffer(0, context.buffers[0], 0, 64, 0) || !descriptor->End())
+                return FrameError{FrameErrorCode::ENCODE_FAILED, "Custom compute descriptor encoding failed"};
             auto encoder = context.command.CreateComputeEncoder();
-            encoder->BindPipeline(pipeline);
-            encoder->BindResourceGroup(0, group);
+            encoder->BindPipeline(pipeline.Get());
+            encoder->BindResourceGroup(0, group.Get());
             encoder->Dispatch(4, 1, 1);
+            std::lock_guard lock(mutex);
+            retainedGroups.push_back(std::move(group));
             return FrameOperationComplete{};
         }
     };
@@ -244,25 +261,26 @@ namespace {
         void TearDown() override
         {
             context.reset();
+            pool.reset();
             debug.Reset();
             gputest::ReleaseSharedDevice(device);
             device = nullptr;
         }
-        void ResetContext(uint32_t workers, uint32_t slots = 2, uint32_t budget = 32)
+        void ResetContext(uint32_t workers, uint32_t slots = 2, uint32_t budget = 32, uint32_t renderTargets = 256, bool gpuProfiling = false)
         {
-            context.reset(device->CreateFrameContext({slots, workers, 101, budget}));
+            context.reset();
+            pool = workers > 1 ? std::make_unique<ThreadPool>(workers) : nullptr;
+            RenderBackendInit info{};
+            info.inflightFrames       = slots;
+            info.maxRecordingsPerSlot = budget;
+            info.renderTargets        = renderTargets;
+            info.gpuProfiling         = gpuProfiling;
+            context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
         }
-        ShaderPtr ShaderOf(bool green = false)
+        ShaderHandle ShaderOf(bool green = false)
         {
-            const auto vs = CompileGpuFunction(*device, kGpuFullscreenSource, ShaderStageFlagBit::VS, "VSMain");
-            const auto fs = CompileGpuFunction(*device, kGpuFullscreenSource, ShaderStageFlagBit::FS, green ? "Green" : "Red");
-            if (!vs || !fs)
-                return {};
-            Shader::Descriptor descriptor{};
-            descriptor.vs = vs.Get();
-            descriptor.ps = fs.Get();
-            return ShaderPtr(device->CreateShader(descriptor));
+            return CompileGpuGraphicsShader(*context, kGpuFullscreenSource, "VSMain", green ? "Green" : "Red");
         }
         FrameGraphImage ImageOf()
         {
@@ -270,16 +288,13 @@ namespace {
             image.descriptor.format = PixelFormat::RGBA8_UNORM;
             image.descriptor.extent = {8, 8, 1};
             image.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
-            image.image             = ImagePtr(device->CreateImage(image.descriptor));
+            image.image             = CreateBackendImage(*context, image.descriptor);
             return image;
         }
-        BufferPtr BufferOf(bool upload, uint64_t size = 256)
+        BufferHandle BufferOf(bool upload, uint64_t size = 256)
         {
-            Buffer::Descriptor desc;
-            desc.size   = size;
-            desc.memory = upload ? MemoryType::CPU_TO_GPU : MemoryType::GPU_TO_CPU;
-            desc.usage  = upload ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST;
-            return BufferPtr(device->CreateBuffer(desc));
+            return CreateBackendBuffer(*context, size, upload ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST,
+                                       upload ? MemoryType::CPU_TO_GPU : MemoryType::GPU_TO_CPU);
         }
         struct CopyPatch {
             BufferImageCopy region;
@@ -287,7 +302,8 @@ namespace {
         };
         struct CopyRoundTrip {
             std::shared_ptr<const FrozenFrameGraph> graph;
-            BufferPtr                               readback;
+            BufferHandle                            readback;
+            uint64_t                                readbackSize = 0;
             std::vector<uint8_t>                    expected;
         };
         static BufferImageCopy CopyRegion(
@@ -319,15 +335,14 @@ namespace {
                 targetBytes = std::max(targetBytes, end(region));
             sourceBytes += 64;
             targetBytes += 64;
-            const auto source = BufferOf(true, sourceBytes);
-            const auto guards = BufferOf(true, targetBytes);
-            result.readback   = BufferOf(false, targetBytes);
-            ASSERT_TRUE(source);
-            ASSERT_TRUE(guards);
-            ASSERT_TRUE(result.readback);
-            auto *sourceData = source->Map();
-            ASSERT_TRUE(sourceData);
-            std::fill_n(sourceData, sourceBytes, uint8_t{0xA5});
+            const auto source   = BufferOf(true, sourceBytes);
+            const auto guards   = BufferOf(true, targetBytes);
+            result.readback     = BufferOf(false, targetBytes);
+            result.readbackSize = targetBytes;
+            ASSERT_TRUE(source.IsValid());
+            ASSERT_TRUE(guards.IsValid());
+            ASSERT_TRUE(result.readback.IsValid());
+            std::vector<uint8_t> sourceData(sourceBytes, uint8_t{0xA5});
             std::vector<std::vector<uint8_t>> imageBytes(descriptor.mipLevels * descriptor.arrayLayers);
             for (uint32_t layer = 0; layer < descriptor.arrayLayers; ++layer)
                 for (uint32_t level = 0; level < descriptor.mipLevels; ++level)
@@ -345,11 +360,9 @@ namespace {
                             pixels[(uint64_t{y + region.imageOffset.y} * width + x + region.imageOffset.x) * 4 + channel] = value;
                         }
             }
-            source->UnMap();
-            auto *guardData = guards->Map();
-            ASSERT_TRUE(guardData);
-            std::fill_n(guardData, targetBytes, uint8_t{0xCD});
-            guards->UnMap();
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(source, 0, std::as_bytes(std::span{sourceData}))));
+            std::vector<uint8_t> guardData(targetBytes, uint8_t{0xCD});
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(guards, 0, std::as_bytes(std::span{guardData}))));
             result.expected.assign(targetBytes, 0xCD);
             for (const auto &region : reads) {
                 const uint32_t width  = std::max(1u, descriptor.extent.width >> region.subRange.level);
@@ -362,15 +375,16 @@ namespace {
             descriptor.usage  = ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
             FrameGraphImage image;
             image.descriptor = descriptor;
-            image.image      = ImagePtr(device->CreateImage(descriptor));
-            ASSERT_TRUE(image.image);
+            image.image      = CreateBackendImage(*context, descriptor);
+            ASSERT_TRUE(image.image.IsValid());
             FrameGraphBuilder builder;
             const auto        imageHandle = std::get<GraphImageHandle>(builder.Import(image));
-            const auto from = std::get<GraphBufferHandle>(builder.Import(source, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto        from =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, source, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
             const auto guardHandle =
-                std::get<GraphBufferHandle>(builder.Import(guards, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
-            const auto target =
-                std::get<GraphBufferHandle>(builder.Import(result.readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, guards, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto target = std::get<GraphBufferHandle>(
+                ImportBackendBuffer(builder, *context, result.readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{guardHandle, target, 0, 0, targetBytes})));
             for (const auto &patch : uploads)
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
@@ -384,15 +398,13 @@ namespace {
                 FAIL() << error->message;
             result.graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(std::move(frozen));
         }
-        static void ExpectCopyBytes(const CopyRoundTrip &result)
+        static void ExpectCopyBytes(const CopyRoundTrip &result, const std::vector<uint8_t> &bytes)
         {
-            const auto *bytes = result.readback->Map();
-            ASSERT_TRUE(bytes);
-            const auto mismatch = std::mismatch(result.expected.begin(), result.expected.end(), bytes);
+            ASSERT_EQ(bytes.size(), result.expected.size());
+            const auto mismatch = std::mismatch(result.expected.begin(), result.expected.end(), bytes.begin());
             if (mismatch.first != result.expected.end())
                 ADD_FAILURE() << "Byte " << std::distance(result.expected.begin(), mismatch.first) << ": expected " << uint32_t{*mismatch.first}
                               << ", got " << uint32_t{*mismatch.second};
-            result.readback->UnMap();
         }
         static std::vector<const D3D12ImageCopyStep *> ImageCopies(const D3D12CompiledFrame &frame)
         {
@@ -402,20 +414,13 @@ namespace {
                     copies.push_back(copy);
             return copies;
         }
-        BufferPtr StorageBufferOf()
+        BufferHandle StorageBufferOf()
         {
-            Buffer::Descriptor desc;
-            desc.size   = 64;
-            desc.memory = MemoryType::GPU_ONLY;
-            desc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
-            return BufferPtr(device->CreateBuffer(desc));
+            return CreateBackendBuffer(*context, 64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY);
         }
-        ShaderPtr ComputeShaderOf(bool accumulate = false)
+        ShaderHandle ComputeShaderOf(bool accumulate = false)
         {
-            const auto         cs = CompileGpuFunction(*device, kGpuComputeSource, ShaderStageFlagBit::CS, accumulate ? "Accumulate" : "CSMain");
-            Shader::Descriptor descriptor{};
-            descriptor.cs = cs.Get();
-            return cs ? ShaderPtr(device->CreateShader(descriptor)) : ShaderPtr{};
+            return CompileGpuComputeShader(*context, kGpuComputeSource, accumulate ? "Accumulate" : "CSMain");
         }
         FrameGraphImage StorageImageOf()
         {
@@ -423,31 +428,22 @@ namespace {
             image.descriptor.format = PixelFormat::RGBA8_UNORM;
             image.descriptor.extent = {8, 8, 1};
             image.descriptor.usage  = ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_SRC;
-            image.image             = ImagePtr(device->CreateImage(image.descriptor));
+            image.image             = CreateBackendImage(*context, image.descriptor);
             return image;
         }
-        ShaderPtr ComputeImageShaderOf()
+        ShaderHandle ComputeImageShaderOf()
         {
-            const auto         cs = CompileGpuFunction(*device, kGpuComputeImageSource, ShaderStageFlagBit::CS, "CSMain");
-            Shader::Descriptor descriptor{};
-            descriptor.cs = cs.Get();
-            return cs ? ShaderPtr(device->CreateShader(descriptor)) : ShaderPtr{};
+            return CompileGpuComputeShader(*context, kGpuComputeImageSource, "CSMain");
         }
-        ShaderPtr SampleShaderOf()
+        ShaderHandle SampleShaderOf()
         {
-            const auto vs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::VS, "VSMain");
-            const auto fs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::FS, "PSMain");
-            if (!vs || !fs)
-                return {};
-            Shader::Descriptor descriptor{};
-            descriptor.vs = vs.Get();
-            descriptor.ps = fs.Get();
-            return ShaderPtr(device->CreateShader(descriptor));
+            return CompileGpuGraphicsShader(*context, kGpuSampleSource, "VSMain", "PSMain");
         }
-        BufferPtr Readback(FrameGraphBuilder &builder, GraphImageHandle image)
+        BufferHandle Readback(FrameGraphBuilder &builder, GraphImageHandle image)
         {
             auto       buffer = BufferOf(false);
-            const auto target = std::get<GraphBufferHandle>(builder.Import(buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            const auto target =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             BufferImageCopy region{};
             region.subRange.layers = 1;
             region.imageExtent     = {8, 8, 1};
@@ -456,12 +452,14 @@ namespace {
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 256})));
             return buffer;
         }
-        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr> Graph(bool fragmented = true)
+        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle> Graph(bool fragmented = true)
         {
             FrameGraphBuilder builder;
             const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
             const auto        red = ShaderOf(), green = ShaderOf(true);
-            FrameRasterPass   pass;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+            FrameRasterPass pass;
             pass.color           = image;
             const uint32_t count = fragmented ? 65 : 1;
             for (uint32_t i = 0; i < count; ++i)
@@ -477,22 +475,22 @@ namespace {
                 }
             }
             auto buffer = Readback(builder, image);
-            return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), std::move(buffer)};
+            return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), buffer};
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            auto result = context->TryBeginSlot();
-            EXPECT_TRUE(std::holds_alternative<DeviceFrameLease>(result));
-            return std::holds_alternative<DeviceFrameLease>(result) ? std::get<DeviceFrameLease>(result) : DeviceFrameLease{};
+            auto result = context->BeginFrameSlot();
+            EXPECT_TRUE(std::holds_alternative<BackendFrameSlot>(result));
+            return std::holds_alternative<BackendFrameSlot>(result) ? std::get<BackendFrameSlot>(result) : BackendFrameSlot{};
         }
         EncodingTicket Dispatch(std::shared_ptr<const FrozenFrameGraph> graph)
         {
-            auto compiled = context->Compile(Begin(), std::move(graph));
+            auto compiled = context->CompileFrame(Begin(), std::move(graph));
             EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
             if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
                 return {};
             auto plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-            auto result = context->Dispatch(plan);
+            auto result = context->DispatchEncode(plan, pool.get());
             EXPECT_FALSE(plan);
             EXPECT_TRUE(std::holds_alternative<EncodingTicket>(result));
             return std::holds_alternative<EncodingTicket>(result) ? std::get<EncodingTicket>(result) : EncodingTicket{};
@@ -501,10 +499,10 @@ namespace {
         {
             const auto start    = std::chrono::steady_clock::now();
             const auto deadline = start + 5s;
-            auto       result   = context->TryCollect(ticket);
+            auto       result   = context->TryCollectEncode(ticket);
             while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
                 gputest::PollWait(start);
-                result = context->TryCollect(ticket);
+                result = context->TryCollectEncode(ticket);
             }
             return result;
         }
@@ -515,7 +513,7 @@ namespace {
             size_t     completed = 0;
             while (completed < count && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 2> output;
-                const auto                     received = context->PollCompleted(output);
+                const auto                     received = context->PollCompletedFrames(output);
                 for (size_t i = 0; i < received; ++i)
                     EXPECT_EQ(output[i].status, FrameCompletionStatus::COMPLETE);
                 completed += received;
@@ -524,46 +522,70 @@ namespace {
             }
             EXPECT_EQ(completed, count);
         }
-        void Execute(std::shared_ptr<const FrozenFrameGraph> graph, const std::function<void(const D3D12CompiledFrame &)> &inspect = {})
+        std::vector<CompletedReadback> Execute(std::shared_ptr<const FrozenFrameGraph>                    graph,
+                                               const std::function<void(const D3D12CompiledFrame &)>     &inspect   = {},
+                                               std::span<const ReadbackRequest>                           readbacks = {})
         {
-            auto compiled = context->Compile(Begin(), std::move(graph));
-            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+            auto compiled = context->CompileFrame(Begin(), std::move(graph));
+            EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+                << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
+            if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+                return {};
             auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
             if (inspect)
                 inspect(*static_cast<const D3D12CompiledFrame *>(plan.get()));
-            auto dispatched = context->Dispatch(plan);
-            ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+            auto dispatched = context->DispatchEncode(plan, pool.get());
+            EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
+            if (!std::holds_alternative<EncodingTicket>(dispatched))
+                return {};
             auto result = Collect(std::get<EncodingTicket>(dispatched));
-            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(result));
+            EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(result));
+            if (!std::holds_alternative<std::unique_ptr<RecordedFrame>>(result))
+                return {};
             auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(result));
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+            EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, readbacks)));
             Complete();
+            return context->ConsumeCompletedReadbacks();
         }
-        D3D12Device                        *device = nullptr;
-        std::unique_ptr<DeviceFrameContext> context;
-        ComPtr<ID3D12InfoQueue>             debug;
+        static std::vector<uint8_t> ExtractReadback(const std::vector<CompletedReadback> &readbacks, uint64_t requestId = 1)
+        {
+            for (const auto &item : readbacks) {
+                if (item.requestId == requestId) {
+                    EXPECT_TRUE(item.succeeded) << item.error.message;
+                    return item.payload;
+                }
+            }
+            ADD_FAILURE() << "Missing completed readback requestId=" << requestId;
+            return {};
+        }
+        D3D12Device                    *device = nullptr;
+        std::unique_ptr<ThreadPool>     pool;
+        std::unique_ptr<IRenderBackend> context;
+        ComPtr<ID3D12InfoQueue>         debug;
     };
 } // namespace
 
 TEST_F(D3D12FrameCompilerTest, FullscreenGeneratedTriangleReadsBackThroughOwnCompiler)
 {
     FrameGraphBuilder builder;
-    auto              image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-    FrameRasterPass   pass;
+    auto              image  = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    const auto        shader = ShaderOf();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+    FrameRasterPass pass;
     pass.color = image;
-    pass.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {}});
+    pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {}});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Fullscreen(std::move(pass))));
-    auto readback = Readback(builder, image);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-    auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       readback = Readback(builder, image);
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, std::span{&req, 1});
+    const auto pixels   = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 255);
         EXPECT_EQ(pixels[i * 4 + 1], 0);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, IndirectCommandSignaturesRemainAliveAfterCacheEviction)
@@ -571,22 +593,16 @@ TEST_F(D3D12FrameCompilerTest, IndirectCommandSignaturesRemainAliveAfterCacheEvi
     constexpr uint32_t                            signatureCount = 130;
     std::array<CmdDrawLinear, signatureCount + 1> commands;
     commands.fill({3, 1, 0, 5});
-    Buffer::Descriptor descriptor;
-    descriptor.size   = sizeof(commands);
-    descriptor.usage  = BufferUsageFlagBit::INDIRECT;
-    descriptor.memory = MemoryType::CPU_TO_GPU;
-    auto arguments    = BufferPtr(device->CreateBuffer(descriptor));
-    ASSERT_TRUE(arguments);
-    auto *mapped = arguments->Map();
-    ASSERT_TRUE(mapped);
-    std::memcpy(mapped, commands.data(), sizeof(commands));
-    arguments->UnMap();
+    auto arguments = CreateBackendBuffer(*context, sizeof(commands), BufferUsageFlagBit::INDIRECT, MemoryType::CPU_TO_GPU);
+    ASSERT_TRUE(arguments.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(arguments, 0, std::as_bytes(std::span{commands}))));
     FrameGraphBuilder builder;
     const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
     const auto        argumentHandle =
-        std::get<GraphBufferHandle>(builder.Import(arguments, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, arguments, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
     const auto shader = ShaderOf();
-    ASSERT_TRUE(shader);
+    ASSERT_TRUE(shader.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     FrameRasterPass pass;
     pass.color = image;
     for (uint32_t i = 1; i <= signatureCount; ++i) {
@@ -596,17 +612,17 @@ TEST_F(D3D12FrameCompilerTest, IndirectCommandSignaturesRemainAliveAfterCacheEvi
         pass.draws.push_back(std::move(draw));
     }
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-    auto readback = Readback(builder, image);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-    const auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       readback = Readback(builder, image);
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, std::span{&req, 1});
+    const auto pixels   = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 255);
         EXPECT_EQ(pixels[i * 4 + 1], 0);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, InvalidDirectIndirectCommandRejectsSubmission)
@@ -635,31 +651,29 @@ TEST_F(D3D12FrameCompilerTest, DirectAndIndirectComputeStorageBufferWritesReadBa
         FrameGraphBuilder builder;
         auto              storage = StorageBufferOf();
         const auto        source =
-            std::get<GraphBufferHandle>(builder.Import(FrameGraphBuffer{storage, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         auto       readback = BufferOf(false);
-        const auto target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto target =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto computeShader = ComputeShaderOf();
+        ASSERT_TRUE(computeShader.IsValid());
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
         FrameComputePass    compute;
         ComputeBindingDraft computeBindings;
-        compute.shader   = ComputeShaderOf();
+        compute.shader   = computeShader;
         compute.dispatch = CmdDispatch{4, 1, 1};
         if (indirect) {
-            const CmdDispatch  dispatch{4, 1, 1};
-            Buffer::Descriptor argumentDesc;
-            argumentDesc.size   = sizeof(dispatch);
-            argumentDesc.usage  = BufferUsageFlagBit::TRANSFER_SRC;
-            argumentDesc.memory = MemoryType::CPU_TO_GPU;
-            const auto upload   = BufferPtr(device->CreateBuffer(argumentDesc));
-            ASSERT_TRUE(upload);
-            auto *arguments = upload->Map();
-            ASSERT_TRUE(arguments);
-            std::memcpy(arguments, &dispatch, sizeof(dispatch));
-            upload->UnMap();
-            argumentDesc.usage        = BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::INDIRECT;
-            argumentDesc.memory       = MemoryType::GPU_ONLY;
-            const auto argumentBuffer = BufferPtr(device->CreateBuffer(argumentDesc));
-            ASSERT_TRUE(argumentBuffer);
-            const auto from = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
-            const auto to   = std::get<GraphBufferHandle>(builder.Import(argumentBuffer, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+            const CmdDispatch dispatch{4, 1, 1};
+            const auto        upload = CreateBackendBuffer(*context, sizeof(dispatch), BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+            ASSERT_TRUE(upload.IsValid());
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(upload, 0, std::as_bytes(std::span{&dispatch, 1}))));
+            const auto argumentBuffer =
+                CreateBackendBuffer(*context, sizeof(dispatch), BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::INDIRECT, MemoryType::GPU_ONLY);
+            ASSERT_TRUE(argumentBuffer.IsValid());
+            const auto from =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto to =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, argumentBuffer, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{from, to, 0, 0, sizeof(dispatch)})));
             compute.dispatch = ComputeIndirectDispatch{{to, 0, sizeof(dispatch)}};
         }
@@ -668,23 +682,32 @@ TEST_F(D3D12FrameCompilerTest, DirectAndIndirectComputeStorageBufferWritesReadBa
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(compute))));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{source, target, 0, 0, 64})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 64})));
-        Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-        auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-        ASSERT_TRUE(values);
+        const auto req    = MakeBufferReadback(readback, 64);
+        const auto rbs    = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, std::span{&req, 1});
+        const auto bytes  = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 64u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], i + 7);
-        readback->UnMap();
     }
 }
 
 TEST_F(D3D12FrameCompilerTest, ComputeStorageImageIsSampledByRaster)
 {
     FrameGraphBuilder   builder;
-    const auto          source = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
-    const auto          output = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    const auto          source        = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
+    const auto          output        = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    const auto          computeShader = ComputeImageShaderOf();
+    const auto          sampleShader  = SampleShaderOf();
+    const auto          sampler       = CreateBackendSampler(*context);
+    ASSERT_TRUE(computeShader.IsValid() && sampleShader.IsValid() && sampler.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, sampleShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphSampler(builder, *context, sampler)));
     FrameComputePass    compute;
     ComputeBindingDraft computeBindings;
-    compute.shader   = ComputeImageShaderOf();
+    compute.shader   = computeShader;
     compute.dispatch = CmdDispatch{8, 8, 1};
     computeBindings.images.push_back({0, 0, source, {}, FrameAccessMode::WRITE});
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(compute, std::move(computeBindings))));
@@ -693,24 +716,26 @@ TEST_F(D3D12FrameCompilerTest, ComputeStorageImageIsSampledByRaster)
     raster.color = output;
     RasterDraw         draw;
     RasterBindingDraft drawBindings;
-    draw.shader  = SampleShaderOf();
+    draw.shader  = sampleShader;
     draw.command = {3, 1, 0, 0};
     drawBindings.images.push_back({0, 0, source, {}});
-    drawBindings.samplers.push_back({0, 1, SamplerPtr(device->CreateSampler({}))});
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(drawBindings))));
+    drawBindings.samplers.push_back({0, 1, sampler});
+    const auto refl = context->GetShaderReflection(sampleShader);
+    ASSERT_TRUE(refl);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(drawBindings))));
     raster.draws.push_back(std::move(draw));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
-    auto readback = Readback(builder, output);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-    auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       readback = Readback(builder, output);
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, std::span{&req, 1});
+    const auto pixels   = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 0);
         EXPECT_EQ(pixels[i * 4 + 1], 255);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, SharedImageCombinesVertexAndFragmentReadStates)
@@ -728,24 +753,19 @@ Varying VSMain(uint i : SV_VertexID) {
 }
 float4 PSMain(Varying input) : SV_Target { return (input.value + fragmentImage.Load(int3(0,0,0))) * 0.5; }
 )";
-    const auto            vs     = CompileGpuFunction(*device, source, ShaderStageFlagBit::VS, "VSMain");
-    const auto            fs     = CompileGpuFunction(*device, source, ShaderStageFlagBit::FS, "PSMain");
-    ASSERT_TRUE(vs);
-    ASSERT_TRUE(fs);
-    Shader::Descriptor descriptor{};
-    descriptor.vs = vs.Get();
-    descriptor.ps = fs.Get();
-    auto shader   = ShaderPtr(device->CreateShader(descriptor));
-    ASSERT_TRUE(shader);
+    const auto shader        = CompileGpuGraphicsShader(*context, source, "VSMain", "PSMain");
+    const auto computeShader = ComputeImageShaderOf();
+    ASSERT_TRUE(shader.IsValid() && computeShader.IsValid());
 
     FrameGraphBuilder builder;
-    auto              input = StorageImageOf();
-    ASSERT_TRUE(input.image);
-    const auto       native  = static_cast<D3D12Image *>(input.image.Get())->GetNativeHandle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+    auto input = StorageImageOf();
+    ASSERT_TRUE(input.image.IsValid());
     const auto       sampled = std::get<GraphImageHandle>(builder.Import(std::move(input)));
     const auto       output  = std::get<GraphImageHandle>(builder.Import(ImageOf()));
     FrameComputePass compute;
-    compute.shader   = ComputeImageShaderOf();
+    compute.shader   = computeShader;
     compute.dispatch = CmdDispatch{8, 8, 1};
     ComputeBindingDraft computeBindings;
     computeBindings.images.push_back({0, 0, sampled, {}, FrameAccessMode::WRITE});
@@ -755,160 +775,170 @@ float4 PSMain(Varying input) : SV_Target { return (input.value + fragmentImage.L
     FrameRasterPass raster;
     raster.color = output;
     RasterDraw draw;
-    draw.shader  = std::move(shader);
+    draw.shader  = shader;
     draw.command = {3, 1, 0, 0};
     RasterBindingDraft bindings;
     bindings.images.push_back({0, 0, sampled, {}});
     bindings.images.push_back({0, 1, sampled, {}});
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+    const auto refl = context->GetShaderReflection(shader);
+    ASSERT_TRUE(refl);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(bindings))));
     raster.draws.push_back(std::move(draw));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
-    auto readback = Readback(builder, output);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), [&](const D3D12CompiledFrame &plan) {
-        uint32_t transitions = 0;
-        for (const auto &task : plan.encoder->tasks) {
-            if (!std::holds_alternative<D3D12RasterFragment>(task.operation))
-                continue;
-            for (const auto &barrier : task.before) {
-                if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Transition.pResource != native)
+    auto       readback = Readback(builder, output);
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(
+        std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()),
+        [&](const D3D12CompiledFrame &plan) {
+            ASSERT_LT(sampled.index, plan.resources.images.size());
+            const auto *native = static_cast<D3D12Image *>(plan.resources.images[sampled.index].Get())->GetNativeHandle();
+            uint32_t    transitions = 0;
+            for (const auto &task : plan.encoder->tasks) {
+                if (!std::holds_alternative<D3D12RasterFragment>(task.operation))
                     continue;
-                ++transitions;
-                EXPECT_EQ(barrier.Transition.Subresource, 0u);
-                EXPECT_EQ(barrier.Transition.StateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                EXPECT_EQ(barrier.Transition.StateAfter, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                for (const auto &barrier : task.before) {
+                    if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Transition.pResource != native)
+                        continue;
+                    ++transitions;
+                    EXPECT_EQ(barrier.Transition.Subresource, 0u);
+                    EXPECT_EQ(barrier.Transition.StateBefore, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    EXPECT_EQ(barrier.Transition.StateAfter, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
             }
-        }
-        EXPECT_EQ(transitions, 1u);
-    });
-    const auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+            EXPECT_EQ(transitions, 1u);
+        },
+        std::span{&req, 1});
+    const auto pixels = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 0);
         EXPECT_EQ(pixels[i * 4 + 1], 255);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, ComputePipelineCacheReusesAcrossCompilesAndRetainsEvictedPlans)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
-    Shader::Descriptor descriptor{};
-    descriptor.cs              = function.Get();
-    descriptor.bindingPolicies = ComputeUniformPolicies(false);
-    auto shader                = ShaderPtr(device->CreateShader(descriptor));
-    ASSERT_TRUE(shader);
-    auto [graph, readback] = RepeatedComputeUniformGraph(*device, shader, false, false);
+    const auto shader = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain", ComputeUniformPolicies(false));
+    ASSERT_TRUE(shader.IsValid());
+    auto [graph, readback] = RepeatedComputeUniformGraph(*context, shader, false, false);
     ASSERT_TRUE(graph);
-    ASSERT_TRUE(readback);
+    ASSERT_TRUE(readback.IsValid());
     DxProbe                          probe(*device);
     CounterPtr<D3D12ComputePipeline> first;
     for (uint32_t iteration = 0; iteration < 3; ++iteration) {
-        Execute(graph, [&](const D3D12CompiledFrame &plan) {
-            uint32_t dispatches = 0;
-            for (const auto &task : plan.encoder->tasks) {
-                const auto *step = std::get_if<D3D12ComputeStep>(&task.operation);
-                if (!step)
-                    continue;
-                ++dispatches;
-                if (!first && iteration == 0)
-                    first = step->pipeline;
-                if (iteration < 2)
-                    EXPECT_EQ(step->pipeline.Get(), first.Get());
-            }
-            EXPECT_EQ(dispatches, 2u);
-            EXPECT_EQ(probe.computePipelines, iteration < 2 ? 1u : 2u);
-            if (iteration == 1) {
-                first.Reset(nullptr);
-                device->GetFrameComputePipelineCache().Clear();
-            }
-        });
-        const auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-        ASSERT_TRUE(values);
+        const auto req = MakeBufferReadback(readback, 16);
+        const auto rbs = Execute(
+            graph,
+            [&](const D3D12CompiledFrame &plan) {
+                uint32_t dispatches = 0;
+                for (const auto &task : plan.encoder->tasks) {
+                    const auto *step = std::get_if<D3D12ComputeStep>(&task.operation);
+                    if (!step)
+                        continue;
+                    ++dispatches;
+                    if (!first && iteration == 0)
+                        first = step->pipeline;
+                    if (iteration < 2)
+                        EXPECT_EQ(step->pipeline.Get(), first.Get());
+                }
+                EXPECT_EQ(dispatches, 2u);
+                EXPECT_EQ(probe.computePipelines, iteration < 2 ? 1u : 2u);
+                if (iteration == 1) {
+                    first.Reset(nullptr);
+                    device->GetFrameComputePipelineCache().Clear();
+                }
+            },
+            std::span{&req, 1});
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 16u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], 81u + i);
-        readback->UnMap();
     }
 }
 
 TEST_F(D3D12FrameCompilerTest, GpuProducedStorageCombinesVertexAndShaderReadSynchronization)
 {
     for (const bool computeProducer : {false, true}) {
-        auto [graph, readback] = RasterStorageGraph(*device, computeProducer);
+        auto [graph, readback] = RasterStorageGraph(*context, computeProducer);
         ASSERT_TRUE(graph);
-        ASSERT_TRUE(readback);
-        Execute(graph, [&](const D3D12CompiledFrame &plan) {
-            uint32_t combined = 0;
-            for (const auto &task : plan.encoder->tasks) {
-                if (!std::holds_alternative<D3D12RasterFragment>(task.operation))
-                    continue;
-                const auto state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                for (const auto &barrier : task.before)
-                    if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.StateAfter == state) {
-                        ++combined;
-                        EXPECT_EQ(barrier.Transition.StateBefore,
-                                  computeProducer ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST);
-                    }
-            }
-            EXPECT_EQ(combined, 1u);
-        });
-        const auto *pixels = readback->Map();
-        ASSERT_TRUE(pixels);
+        ASSERT_TRUE(readback.IsValid());
+        const auto req = MakeBufferReadback(readback, 256);
+        const auto rbs = Execute(
+            graph,
+            [&](const D3D12CompiledFrame &plan) {
+                uint32_t combined = 0;
+                for (const auto &task : plan.encoder->tasks) {
+                    if (!std::holds_alternative<D3D12RasterFragment>(task.operation))
+                        continue;
+                    const auto state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    for (const auto &barrier : task.before)
+                        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.StateAfter == state) {
+                            ++combined;
+                            EXPECT_EQ(barrier.Transition.StateBefore,
+                                      computeProducer ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST);
+                        }
+                }
+                EXPECT_EQ(combined, 1u);
+            },
+            std::span{&req, 1});
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         for (uint32_t i = 0; i < 64; ++i) {
             EXPECT_EQ(pixels[i * 4], 0);
             EXPECT_EQ(pixels[i * 4 + 1], 255);
             EXPECT_EQ(pixels[i * 4 + 2], 0);
             EXPECT_EQ(pixels[i * 4 + 3], 255);
         }
-        readback->UnMap();
     }
 }
 
 TEST_F(D3D12FrameCompilerTest, BindingGroupsReuseTablesWhileDynamicOffsetsAndBaseRangesStayIndependent)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
     for (uint32_t scenario = 0; scenario < 3; ++scenario) {
-        const bool         dynamic      = scenario == 1;
-        const bool         changedRange = scenario == 2;
-        Shader::Descriptor descriptor{};
-        descriptor.cs              = function.Get();
-        descriptor.bindingPolicies = ComputeUniformPolicies(dynamic);
-        auto shader                = ShaderPtr(device->CreateShader(descriptor));
-        ASSERT_TRUE(shader);
-        auto [graph, readback] = RepeatedComputeUniformGraph(*device, std::move(shader), dynamic, changedRange);
+        const bool dynamic      = scenario == 1;
+        const bool changedRange = scenario == 2;
+        const auto shader       = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain", ComputeUniformPolicies(dynamic));
+        ASSERT_TRUE(shader.IsValid());
+        auto [graph, readback] = RepeatedComputeUniformGraph(*context, shader, dynamic, changedRange);
         ASSERT_TRUE(graph);
-        ASSERT_TRUE(readback);
-        Execute(graph, [&](const D3D12CompiledFrame &plan) {
-            std::vector<const D3D12ComputeStep *> steps;
-            for (const auto &task : plan.encoder->tasks)
-                if (const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation))
-                    steps.push_back(compute);
-            ASSERT_EQ(steps.size(), 2u);
-            ASSERT_EQ(steps[0]->tables.size(), dynamic ? 1u : 2u);
-            ASSERT_EQ(steps[1]->tables.size(), steps[0]->tables.size());
-            EXPECT_EQ(steps[0]->tables.back().descriptor.ptr, steps[1]->tables.back().descriptor.ptr);
-            if (changedRange)
-                EXPECT_NE(steps[0]->tables.front().descriptor.ptr, steps[1]->tables.front().descriptor.ptr);
-            else
-                EXPECT_EQ(steps[0]->tables.front().descriptor.ptr, steps[1]->tables.front().descriptor.ptr);
-            if (dynamic) {
-                ASSERT_EQ(steps[0]->uniforms.size(), 2u);
-                ASSERT_EQ(steps[1]->uniforms.size(), 2u);
-                for (uint32_t i = 0; i < 2; ++i) {
-                    EXPECT_EQ(steps[0]->uniforms[i].root, steps[1]->uniforms[i].root);
-                    EXPECT_NE(steps[0]->uniforms[i].address, steps[1]->uniforms[i].address);
+        ASSERT_TRUE(readback.IsValid());
+        const auto req = MakeBufferReadback(readback, 16);
+        const auto rbs = Execute(
+            graph,
+            [&](const D3D12CompiledFrame &plan) {
+                std::vector<const D3D12ComputeStep *> steps;
+                for (const auto &task : plan.encoder->tasks)
+                    if (const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation))
+                        steps.push_back(compute);
+                ASSERT_EQ(steps.size(), 2u);
+                ASSERT_EQ(steps[0]->tables.size(), dynamic ? 1u : 2u);
+                ASSERT_EQ(steps[1]->tables.size(), steps[0]->tables.size());
+                EXPECT_EQ(steps[0]->tables.back().descriptor.ptr, steps[1]->tables.back().descriptor.ptr);
+                if (changedRange)
+                    EXPECT_NE(steps[0]->tables.front().descriptor.ptr, steps[1]->tables.front().descriptor.ptr);
+                else
+                    EXPECT_EQ(steps[0]->tables.front().descriptor.ptr, steps[1]->tables.front().descriptor.ptr);
+                if (dynamic) {
+                    ASSERT_EQ(steps[0]->uniforms.size(), 2u);
+                    ASSERT_EQ(steps[1]->uniforms.size(), 2u);
+                    for (uint32_t i = 0; i < 2; ++i) {
+                        EXPECT_EQ(steps[0]->uniforms[i].root, steps[1]->uniforms[i].root);
+                        EXPECT_NE(steps[0]->uniforms[i].address, steps[1]->uniforms[i].address);
+                    }
                 }
-            }
-        });
-        const auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-        ASSERT_TRUE(values);
+            },
+            std::span{&req, 1});
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 16u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], (dynamic || changedRange ? 117u : 81u) + i);
-        readback->UnMap();
     }
 }
 
@@ -920,129 +950,145 @@ TEST_F(D3D12FrameCompilerTest, CustomReadsStorageImageAndBuffer)
     desc.cs           = function.Get();
     const auto shader = ShaderPtr(device->CreateShader(desc));
     ASSERT_TRUE(shader);
-    auto [graph, readback] = CustomStorageReadGraph(*device, ComputeImageShaderOf(), ComputeShaderOf(), shader);
+    auto [graph, readback] = CustomStorageReadGraph(*device, *context, ComputeImageShaderOf(), ComputeShaderOf(), shader);
     ASSERT_TRUE(graph);
-    Execute(graph);
-    const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-    ASSERT_TRUE(values);
+    const auto req   = MakeBufferReadback(readback, 16);
+    const auto rbs   = Execute(graph, {}, std::span{&req, 1});
+    const auto bytes = ExtractReadback(rbs);
+    ASSERT_EQ(bytes.size(), 16u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], 262u + i);
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, CustomComputeWritesDeclaredBufferReadBack)
 {
-    auto                        shader = ComputeShaderOf();
+    const auto cs = CompileGpuFunction(*device, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
+    ASSERT_TRUE(cs);
+    Shader::Descriptor shaderDesc{};
+    shaderDesc.cs = cs.Get();
+    ShaderPtr shader(device->CreateShader(shaderDesc));
+    ASSERT_TRUE(shader);
     ComputePipeline::Descriptor pipelineDesc{};
     pipelineDesc.cs = shader.Get();
     CounterPtr<ComputePipeline> pipeline(device->CreatePipelineState(pipelineDesc));
     ASSERT_TRUE(pipeline);
-    ResourceGroup::Descriptor groupDesc{shader.Get(), 0};
-    CounterPtr<ResourceGroup> group(device->CreateResourceGroup(groupDesc));
-    ASSERT_TRUE(group);
-    auto descriptor = group->CreateEncoder();
-    ASSERT_TRUE(descriptor);
 
     FrameGraphBuilder builder;
     auto              storage = StorageBufferOf();
     const auto        declared =
-        std::get<GraphBufferHandle>(builder.Import(FrameGraphBuffer{storage, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
-    ASSERT_TRUE(descriptor->WriteBuffer(0, storage.Get(), 0, 64, 0));
-    ASSERT_TRUE(descriptor->End());
-    auto callback            = std::make_shared<D3D12CustomComputeEncoder>();
-    callback->pipeline       = pipeline.Get();
-    callback->group          = group.Get();
-    auto            readback = BufferOf(false);
-    const auto      target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+    auto callback      = std::make_shared<D3D12CustomComputeEncoder>();
+    callback->device   = device;
+    callback->shader   = shader;
+    callback->pipeline = pipeline;
+    auto       readback = BufferOf(false);
+    const auto target =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     FrameCustomPass custom{"custom compute"};
     custom.encoder = callback;
     custom.buffers.push_back({0, 0, {declared, 0, 64}, 0, FrameAccessMode::WRITE, FrameBufferBindingKind::STORAGE});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Custom(std::move(custom))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{declared, target, 0, 0, 64})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 64})));
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-    auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-    ASSERT_TRUE(values);
+    const auto req   = MakeBufferReadback(readback, 64);
+    const auto rbs   = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, std::span{&req, 1});
+    const auto bytes = ExtractReadback(rbs);
+    ASSERT_EQ(bytes.size(), 64u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], i + 7);
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, ComputeGpuUniformsUseConstantStateAndValidRootParameters)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
     for (const bool dynamic : {false, true}) {
-        Shader::Descriptor descriptor{};
-        descriptor.cs              = function.Get();
-        descriptor.bindingPolicies = ComputeUniformPolicies(dynamic);
-        auto shader                = ShaderPtr(device->CreateShader(descriptor));
-        ASSERT_TRUE(shader);
-        auto [graph, readback] = ComputeUniformGraph(*device, std::move(shader), dynamic);
+        const auto shader = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain", ComputeUniformPolicies(dynamic));
+        ASSERT_TRUE(shader.IsValid());
+        auto [graph, readback] = ComputeUniformGraph(*context, shader, dynamic);
         ASSERT_TRUE(graph);
-        Execute(std::move(graph), [&](const D3D12CompiledFrame &plan) {
-            const auto &task    = plan.encoder->tasks[1];
-            const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation);
-            ASSERT_TRUE(compute);
-            EXPECT_EQ(compute->tables.size(), dynamic ? 1u : 2u);
-            EXPECT_EQ(compute->uniforms.size(), dynamic ? 2u : 0u);
-            for (const auto &table : compute->tables)
-                EXPECT_NE(table.root, UINT32_MAX);
-            EXPECT_TRUE(std::any_of(task.before.begin(), task.before.end(), [](const auto &barrier) {
-                return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
-                       barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-            }));
-        });
-        const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-        ASSERT_TRUE(values);
+        const auto req = MakeBufferReadback(readback, 16);
+        const auto rbs = Execute(
+            std::move(graph),
+            [&](const D3D12CompiledFrame &plan) {
+                const auto &task    = plan.encoder->tasks[1];
+                const auto *compute = std::get_if<D3D12ComputeStep>(&task.operation);
+                ASSERT_TRUE(compute);
+                EXPECT_EQ(compute->tables.size(), dynamic ? 1u : 2u);
+                EXPECT_EQ(compute->uniforms.size(), dynamic ? 2u : 0u);
+                for (const auto &table : compute->tables)
+                    EXPECT_NE(table.root, UINT32_MAX);
+                EXPECT_TRUE(std::any_of(task.before.begin(), task.before.end(), [](const auto &barrier) {
+                    return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                           barrier.Transition.StateAfter == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+                }));
+            },
+            std::span{&req, 1});
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 16u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], 81u + i);
-        readback->UnMap();
     }
 }
 
 TEST_F(D3D12FrameCompilerTest, ConsecutiveComputeUavAccessesSynchronizeBuffersAndImages)
 {
     FrameGraphBuilder builder;
-    const auto storage = std::get<GraphBufferHandle>(builder.Import(StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
-    const auto image   = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
+    const auto        storage =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+    const auto image    = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
+    const auto imgShdr  = ComputeImageShaderOf();
+    ASSERT_TRUE(imgShdr.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, imgShdr)));
     for (const bool accumulate : {false, true}) {
+        const auto bufShdr = ComputeShaderOf(accumulate);
+        ASSERT_TRUE(bufShdr.IsValid());
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, bufShdr)));
         FrameComputePass    pass;
         ComputeBindingDraft passBindings;
-        pass.shader   = ComputeShaderOf(accumulate);
+        pass.shader   = bufShdr;
         pass.dispatch = CmdDispatch{4, 1, 1};
         passBindings.buffers.push_back({0, 0, {storage, 0, 16}, 0, accumulate ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, std::move(passBindings))));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(pass))));
         FrameComputePass    fill;
         ComputeBindingDraft fillBindings;
-        fill.shader   = ComputeImageShaderOf();
+        fill.shader   = imgShdr;
         fill.dispatch = CmdDispatch{8, 8, 1};
         fillBindings.images.push_back({0, 0, image, {}, accumulate ? FrameAccessMode::READ_WRITE : FrameAccessMode::WRITE});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(fill, std::move(fillBindings))));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(fill))));
     }
     auto       readback = BufferOf(false);
-    const auto target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+    const auto target =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({storage, target, 0, 0, 16})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({target, 0, 16})));
-    auto imageReadback = Readback(builder, image);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), [](const D3D12CompiledFrame &plan) {
-        for (const auto index : {2u, 3u}) {
-            const auto &barriers = plan.encoder->tasks[index].before;
-            EXPECT_TRUE(std::any_of(barriers.begin(), barriers.end(),
-                                    [](const auto &barrier) { return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && barrier.UAV.pResource; }));
-        }
-    });
-    const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-    ASSERT_TRUE(values);
+    auto                                   imageReadback = Readback(builder, image);
+    const std::array<ReadbackRequest, 2>   reqs{MakeBufferReadback(readback, 16, 0, 1), MakeBufferReadback(imageReadback, 256, 0, 2)};
+    const auto                             rbs = Execute(
+        std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()),
+        [](const D3D12CompiledFrame &plan) {
+            for (const auto index : {2u, 3u}) {
+                const auto &barriers = plan.encoder->tasks[index].before;
+                EXPECT_TRUE(std::any_of(barriers.begin(), barriers.end(),
+                                        [](const auto &barrier) { return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && barrier.UAV.pResource; }));
+            }
+        },
+        reqs);
+    const auto bytes = ExtractReadback(rbs, 1);
+    ASSERT_EQ(bytes.size(), 16u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], 107u + i);
-    readback->UnMap();
-    const auto *pixels = imageReadback->Map();
-    ASSERT_TRUE(pixels);
+    const auto pixels = ExtractReadback(rbs, 2);
+    ASSERT_EQ(pixels.size(), 256u);
     EXPECT_EQ(pixels[1], 255u);
-    imageReadback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, ComputeRasterInterleavingIsStableAcrossWorkerCounts)
@@ -1054,38 +1100,40 @@ TEST_F(D3D12FrameCompilerTest, ComputeRasterInterleavingIsStableAcrossWorkerCoun
     auto run = [&](uint32_t workers) {
         ResetContext(workers);
         FrameGraphBuilder builder;
-        const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-        FrameRasterPass   raster;
+        const auto        image         = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+        const auto        rasterShader  = ShaderOf();
+        const auto        computeShader = ComputeShaderOf();
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, rasterShader)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+        FrameRasterPass raster;
         raster.color = image;
-        raster.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {}});
+        raster.draws.push_back({rasterShader, {}, {3, 1, 0, 0}, {}});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
         auto       storage = StorageBufferOf();
         const auto source =
-            std::get<GraphBufferHandle>(builder.Import(FrameGraphBuffer{storage, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         FrameComputePass    compute;
         ComputeBindingDraft computeBindings;
-        compute.shader   = ComputeShaderOf();
+        compute.shader   = computeShader;
         compute.dispatch = CmdDispatch{4, 1, 1};
         computeBindings.buffers.push_back({0, 0, {source, 0, 64}, 0, FrameAccessMode::WRITE});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(compute, std::move(computeBindings))));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(compute))));
         auto       imageReadback = Readback(builder, image);
         auto       host          = BufferOf(false);
-        const auto target        = std::get<GraphBufferHandle>(builder.Import(host, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto target =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, host, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{source, target, 0, 0, 64})));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 64})));
-        Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-        Result result;
-        auto  *values = static_cast<const uint32_t *>(static_cast<const void *>(host->Map()));
-        EXPECT_TRUE(values);
-        if (values)
-            std::copy_n(values, 4, result.values.begin());
-        host->UnMap();
-        auto *pixels = imageReadback->Map();
-        EXPECT_TRUE(pixels);
-        if (pixels)
-            std::copy_n(pixels, 4, result.pixel.begin());
-        imageReadback->UnMap();
+        const std::array<ReadbackRequest, 2> reqs{MakeBufferReadback(host, 16, 0, 1), MakeBufferReadback(imageReadback, 4, 0, 2)};
+        const auto                           rbs = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, reqs);
+        Result                               result;
+        const auto                           valBytes = ExtractReadback(rbs, 1);
+        if (valBytes.size() >= sizeof(result.values))
+            std::memcpy(result.values.data(), valBytes.data(), sizeof(result.values));
+        const auto pixBytes = ExtractReadback(rbs, 2);
+        if (pixBytes.size() >= sizeof(result.pixel))
+            std::memcpy(result.pixel.data(), pixBytes.data(), sizeof(result.pixel));
         return result;
     };
     const auto serial   = run(1);
@@ -1104,9 +1152,10 @@ TEST_F(D3D12FrameCompilerTest, SerialAndParallelProduceSameOrderedPixels)
         ResetContext(workers);
         for (uint32_t round = 0; round < 3; ++round) {
             auto [graph, buffer] = Graph();
-            Execute(std::move(graph));
-            auto *pixels = buffer->Map();
-            ASSERT_TRUE(pixels);
+            const auto req       = MakeBufferReadback(buffer, 256);
+            const auto rbs       = Execute(std::move(graph), {}, std::span{&req, 1});
+            const auto pixels    = ExtractReadback(rbs);
+            ASSERT_EQ(pixels.size(), 256u);
             for (uint32_t y = 0; y < 8; ++y)
                 for (uint32_t x = 0; x < 8; ++x) {
                     const auto i = (y * 8 + x) * 4;
@@ -1115,7 +1164,6 @@ TEST_F(D3D12FrameCompilerTest, SerialAndParallelProduceSameOrderedPixels)
                     EXPECT_EQ(pixels[i + 2], 0);
                     EXPECT_EQ(pixels[i + 3], 255);
                 }
-            buffer->UnMap();
         }
     }
 }
@@ -1125,12 +1173,12 @@ TEST_F(D3D12FrameCompilerTest, TightRowsUploadReadbackAndIntermediateLoad)
     FrameGraphBuilder builder;
     const auto        image  = std::get<GraphImageHandle>(builder.Import(ImageOf()));
     auto              upload = BufferOf(true, 260);
-    auto             *pixels = upload->Map();
-    ASSERT_TRUE(pixels);
+    std::array<uint8_t, 260> uploadData{};
     for (uint32_t i = 0; i < 256; ++i)
-        pixels[i + 4] = static_cast<uint8_t>(i);
-    upload->UnMap();
-    const auto      source = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+        uploadData[i + 4] = static_cast<uint8_t>(i);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(upload, 0, std::as_bytes(std::span{uploadData}))));
+    const auto source =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
     BufferImageCopy region{};
     region.bufferOffset    = 4;
     region.subRange.layers = 1;
@@ -1138,33 +1186,31 @@ TEST_F(D3D12FrameCompilerTest, TightRowsUploadReadbackAndIntermediateLoad)
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
         builder.Copy(BufferImageCopyPass{source, image, region, ImageCopyDirection::BUFFER_TO_IMAGE})));
     auto            before = Readback(builder, image);
+    const auto      shader = ShaderOf();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     FrameRasterPass pass;
     pass.color = image;
     pass.load  = LoadOp::LOAD;
-    pass.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {{4, 0}, {4, 8}}});
+    pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {{4, 0}, {4, 8}}});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-    auto after = Readback(builder, image);
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
-    pixels = before->Map();
-    ASSERT_TRUE(pixels);
+    auto                                 after = Readback(builder, image);
+    const std::array<ReadbackRequest, 2> reqs{MakeBufferReadback(before, 256, 0, 1), MakeBufferReadback(after, 256, 0, 2)};
+    const auto                           rbs = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), {}, reqs);
+    const auto                           beforePixels = ExtractReadback(rbs, 1);
+    ASSERT_EQ(beforePixels.size(), 256u);
     for (uint32_t i = 0; i < 256; ++i)
-        EXPECT_EQ(pixels[i], static_cast<uint8_t>(i));
-    before->UnMap();
-    pixels = after->Map();
-    ASSERT_TRUE(pixels);
+        EXPECT_EQ(beforePixels[i], static_cast<uint8_t>(i));
+    const auto afterPixels = ExtractReadback(rbs, 2);
+    ASSERT_EQ(afterPixels.size(), 256u);
     for (uint32_t i = 0; i < 256; ++i) {
         const uint8_t red[4] = {255, 0, 0, 255};
-        EXPECT_EQ(pixels[i], (i / 4) % 8 < 4 ? static_cast<uint8_t>(i) : red[i % 4]);
+        EXPECT_EQ(afterPixels[i], (i / 4) % 8 < 4 ? static_cast<uint8_t>(i) : red[i % 4]);
     }
-    after->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, AlignedFourKUploadAndReadbackNeedNoScratch)
 {
-    DeviceFrameContextInitInfo info{1, 1, 101, 32};
-    info.allocations.scratchBytes = 0;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(1, 1, 32);
     Image::Descriptor descriptor;
     descriptor.extent       = {3840, 2160, 1};
     const auto       region = CopyRegion(3840, 2160, 0, 15360);
@@ -1174,27 +1220,28 @@ TEST_F(D3D12FrameCompilerTest, AlignedFourKUploadAndReadbackNeedNoScratch)
     BuildCopyRoundTrip(result, descriptor, uploads, reads);
     ASSERT_TRUE(result.graph);
     EXPECT_GT(result.expected.size(), 16u * 1024 * 1024);
-    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
-        const auto copies = ImageCopies(frame);
-        ASSERT_EQ(copies.size(), 2u);
-        for (const auto *copy : copies) {
-            EXPECT_TRUE(copy->direct);
-            EXPECT_FALSE(copy->scratch);
-            EXPECT_EQ(copy->footprint.Offset, 0u);
-            EXPECT_EQ(copy->footprint.Footprint.RowPitch, 15360u);
-        }
-        EXPECT_TRUE(copies.front()->upload);
-        EXPECT_FALSE(copies.back()->upload);
-    });
-    ExpectCopyBytes(result);
+    const auto req = MakeBufferReadback(result.readback, result.readbackSize);
+    const auto rbs = Execute(
+        result.graph,
+        [](const D3D12CompiledFrame &frame) {
+            const auto copies = ImageCopies(frame);
+            ASSERT_EQ(copies.size(), 2u);
+            for (const auto *copy : copies) {
+                EXPECT_TRUE(copy->direct);
+                EXPECT_FALSE(copy->scratch);
+                EXPECT_EQ(copy->footprint.Offset, 0u);
+                EXPECT_EQ(copy->footprint.Footprint.RowPitch, 15360u);
+            }
+            EXPECT_TRUE(copies.front()->upload);
+            EXPECT_FALSE(copies.back()->upload);
+        },
+        std::span{&req, 1});
+    ExpectCopyBytes(result, ExtractReadback(rbs));
 }
 
 TEST_F(D3D12FrameCompilerTest, AlignedPaddedPartialSubresourcePreservesImageAndBufferGuards)
 {
-    DeviceFrameContextInitInfo info{1, 1, 101, 32};
-    info.allocations.scratchBytes = 0;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(1, 1, 32);
     Image::Descriptor descriptor;
     descriptor.extent      = {16, 12, 1};
     descriptor.mipLevels   = 2;
@@ -1212,42 +1259,43 @@ TEST_F(D3D12FrameCompilerTest, AlignedPaddedPartialSubresourcePreservesImageAndB
     CopyRoundTrip result;
     BuildCopyRoundTrip(result, descriptor, uploads, reads);
     ASSERT_TRUE(result.graph);
-    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
-        const auto copies = ImageCopies(frame);
-        ASSERT_EQ(copies.size(), 10u);
-        uint32_t partialCopies = 0, readbackCopies = 0;
-        for (const auto *copy : copies) {
-            EXPECT_TRUE(copy->direct);
-            EXPECT_FALSE(copy->scratch);
-            EXPECT_EQ(copy->footprint.Offset, copy->bufferOffset);
-            EXPECT_EQ(copy->footprint.Footprint.RowPitch, copy->bufferRowPitch);
-            EXPECT_NE(copy->bufferOffset, 0u);
-            if (!copy->upload) {
-                ++readbackCopies;
-                EXPECT_EQ(copy->bufferRowPitch, copy->imageBox.left ? 768u : 512u);
-                EXPECT_EQ(copy->bufferOffset, copy->imageBox.left ? 32768u : 512u + copy->subresource * 8192u);
+    const auto req = MakeBufferReadback(result.readback, result.readbackSize);
+    const auto rbs = Execute(
+        result.graph,
+        [](const D3D12CompiledFrame &frame) {
+            const auto copies = ImageCopies(frame);
+            ASSERT_EQ(copies.size(), 10u);
+            uint32_t partialCopies = 0, readbackCopies = 0;
+            for (const auto *copy : copies) {
+                EXPECT_TRUE(copy->direct);
+                EXPECT_FALSE(copy->scratch);
+                EXPECT_EQ(copy->footprint.Offset, copy->bufferOffset);
+                EXPECT_EQ(copy->footprint.Footprint.RowPitch, copy->bufferRowPitch);
+                EXPECT_NE(copy->bufferOffset, 0u);
+                if (!copy->upload) {
+                    ++readbackCopies;
+                    EXPECT_EQ(copy->bufferRowPitch, copy->imageBox.left ? 768u : 512u);
+                    EXPECT_EQ(copy->bufferOffset, copy->imageBox.left ? 32768u : 512u + copy->subresource * 8192u);
+                }
+                if (copy->imageBox.left) {
+                    ++partialCopies;
+                    EXPECT_EQ(copy->subresource, 3u);
+                    EXPECT_EQ(copy->imageBox.left, 2u);
+                    EXPECT_EQ(copy->imageBox.top, 1u);
+                    EXPECT_EQ(copy->imageBox.right, 5u);
+                    EXPECT_EQ(copy->imageBox.bottom, 3u);
+                }
             }
-            if (copy->imageBox.left) {
-                ++partialCopies;
-                EXPECT_EQ(copy->subresource, 3u);
-                EXPECT_EQ(copy->imageBox.left, 2u);
-                EXPECT_EQ(copy->imageBox.top, 1u);
-                EXPECT_EQ(copy->imageBox.right, 5u);
-                EXPECT_EQ(copy->imageBox.bottom, 3u);
-            }
-        }
-        EXPECT_EQ(partialCopies, 2u);
-        EXPECT_EQ(readbackCopies, 5u);
-    });
-    ExpectCopyBytes(result);
+            EXPECT_EQ(partialCopies, 2u);
+            EXPECT_EQ(readbackCopies, 5u);
+        },
+        std::span{&req, 1});
+    ExpectCopyBytes(result, ExtractReadback(rbs));
 }
 
 TEST_F(D3D12FrameCompilerTest, UnalignedUploadAndReadbackPreservePaddingAndGuards)
 {
-    DeviceFrameContextInitInfo info{1, 1, 101, 32};
-    info.allocations.scratchBytes = 4096;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(1, 1, 32);
     Image::Descriptor descriptor;
     descriptor.extent = {8, 8, 1};
     const std::array uploads{CopyPatch{CopyRegion(8, 8, 4, 36), 97}};
@@ -1255,50 +1303,51 @@ TEST_F(D3D12FrameCompilerTest, UnalignedUploadAndReadbackPreservePaddingAndGuard
     CopyRoundTrip    result;
     BuildCopyRoundTrip(result, descriptor, uploads, reads);
     ASSERT_TRUE(result.graph);
-    Execute(result.graph, [](const D3D12CompiledFrame &frame) {
-        const auto copies = ImageCopies(frame);
-        ASSERT_EQ(copies.size(), 2u);
-        for (const auto *copy : copies) {
-            EXPECT_FALSE(copy->direct);
-            EXPECT_TRUE(copy->scratch);
-            EXPECT_EQ(copy->footprint.Footprint.RowPitch, 256u);
-            EXPECT_EQ(copy->rowBytes, 32u);
-        }
-        EXPECT_EQ(copies[0]->footprint.Offset, 0u);
-        EXPECT_EQ(copies[1]->footprint.Offset, 2048u);
-        EXPECT_EQ(copies[0]->bufferOffset, 4u);
-        EXPECT_EQ(copies[1]->bufferOffset, 12u);
-    });
-    ExpectCopyBytes(result);
+    const auto req = MakeBufferReadback(result.readback, result.readbackSize);
+    const auto rbs = Execute(
+        result.graph,
+        [](const D3D12CompiledFrame &frame) {
+            const auto copies = ImageCopies(frame);
+            ASSERT_EQ(copies.size(), 2u);
+            for (const auto *copy : copies) {
+                EXPECT_FALSE(copy->direct);
+                EXPECT_TRUE(copy->scratch);
+                EXPECT_EQ(copy->footprint.Footprint.RowPitch, 256u);
+                EXPECT_EQ(copy->rowBytes, 32u);
+            }
+            EXPECT_EQ(copies[0]->footprint.Offset, 0u);
+            EXPECT_EQ(copies[1]->footprint.Offset, 2048u);
+            EXPECT_EQ(copies[0]->bufferOffset, 4u);
+            EXPECT_EQ(copies[1]->bufferOffset, 12u);
+        },
+        std::span{&req, 1});
+    ExpectCopyBytes(result, ExtractReadback(rbs));
 }
 
 TEST_F(D3D12FrameCompilerTest, UnalignedScratchExhaustionRollsBackBeforeMixedCopyRecovery)
 {
-    DeviceFrameContextInitInfo info{1, 1, 101, 32};
-    info.allocations.scratchBytes = 2048;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(1, 1, 32);
     Image::Descriptor descriptor;
-    descriptor.extent = {8, 8, 1};
-    const std::array reads{CopyRegion(8, 8, 12, 40)};
-    const std::array failingUploads{CopyPatch{CopyRegion(8, 8, 4, 36), 41}};
+    descriptor.extent = {2048, 1280, 1};
+    const std::array reads{CopyRegion(2048, 1280, 12, 8200)};
+    const std::array failingUploads{CopyPatch{CopyRegion(2048, 1280, 4, 8196), 41}};
     CopyRoundTrip    failing;
     BuildCopyRoundTrip(failing, descriptor, failingUploads, reads);
     ASSERT_TRUE(failing.graph);
     DxProbe    probe(*device);
     const auto lease  = Begin();
-    const auto failed = context->Compile(lease, failing.graph);
+    const auto failed = context->CompileFrame(lease, failing.graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
     const auto &error = std::get<FrameError>(failed);
     EXPECT_EQ(error.code, FrameErrorCode::OUT_OF_MEMORY);
-    EXPECT_EQ(error.message, "DX12 image copy scratch allocation failed (requested=1824, used=1824, budget=2048)");
+    EXPECT_EQ(error.message, "DX12 image copy scratch allocation failed (requested=10485760, used=10485760, budget=16777216)");
     EXPECT_EQ(probe.createdLists, 0u);
     EXPECT_EQ(probe.submits, 0u);
-    const std::array retryUploads{CopyPatch{CopyRegion(8, 8, 512, 256), 41}};
+    const std::array retryUploads{CopyPatch{CopyRegion(2048, 1280, 512, 8192), 41}};
     CopyRoundTrip    retry;
     BuildCopyRoundTrip(retry, descriptor, retryUploads, reads);
     ASSERT_TRUE(retry.graph);
-    auto compiled = context->Compile(lease, retry.graph);
+    auto compiled = context->CompileFrame(lease, retry.graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto       plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     const auto copies = ImageCopies(*static_cast<const D3D12CompiledFrame *>(plan.get()));
@@ -1308,23 +1357,21 @@ TEST_F(D3D12FrameCompilerTest, UnalignedScratchExhaustionRollsBackBeforeMixedCop
     EXPECT_FALSE(copies[1]->direct);
     ASSERT_TRUE(copies[1]->scratch);
     EXPECT_EQ(copies[1]->footprint.Offset, 0u);
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    auto       recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const auto req      = MakeBufferReadback(retry.readback, retry.readbackSize);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
     Complete();
     EXPECT_EQ(probe.submits, 1u);
-    ExpectCopyBytes(retry);
+    ExpectCopyBytes(retry, ExtractReadback(context->ConsumeCompletedReadbacks()));
 }
 
 TEST_F(D3D12FrameCompilerTest, OversizedSingleRowPitchRejectsWithoutChangingReadbackAndLeaseRecovers)
 {
-    DeviceFrameContextInitInfo info{1, 1, 101, 32};
-    info.allocations.scratchBytes = 0;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(1, 1, 32);
     Image::Descriptor descriptor;
     descriptor.extent       = {8, 1, 1};
     const auto       region = CopyRegion(8, 1, 0, 256);
@@ -1333,8 +1380,9 @@ TEST_F(D3D12FrameCompilerTest, OversizedSingleRowPitchRejectsWithoutChangingRead
     CopyRoundTrip    original;
     BuildCopyRoundTrip(original, descriptor, uploads, reads);
     ASSERT_TRUE(original.graph);
-    Execute(original.graph);
-    ExpectCopyBytes(original);
+    const auto origReq = MakeBufferReadback(original.readback, original.readbackSize);
+    const auto origRbs = Execute(original.graph, {}, std::span{&origReq, 1});
+    ExpectCopyBytes(original, ExtractReadback(origRbs));
     DxProbe    probe(*device);
     const auto lease = Begin();
     for (const auto direction : {ImageCopyDirection::BUFFER_TO_IMAGE, ImageCopyDirection::IMAGE_TO_BUFFER}) {
@@ -1345,29 +1393,28 @@ TEST_F(D3D12FrameCompilerTest, OversizedSingleRowPitchRejectsWithoutChangingRead
         image.initialized       = true;
         const auto imageHandle  = std::get<GraphImageHandle>(builder.Import(image));
         const auto source       = BufferOf(true, 32);
-        ASSERT_TRUE(source);
-        const auto buffer             = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? source : original.readback;
-        const auto state              = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? CopyBufferState::HOST_WRITE : CopyBufferState::HOST_READ;
-        const auto bufferHandle       = std::get<GraphBufferHandle>(builder.Import(buffer, state, state, true));
+        ASSERT_TRUE(source.IsValid());
+        const auto buffer       = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? source : original.readback;
+        const auto state        = direction == ImageCopyDirection::BUFFER_TO_IMAGE ? CopyBufferState::HOST_WRITE : CopyBufferState::HOST_READ;
+        const auto bufferHandle = std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buffer, state, state, true));
         auto       invalidRegion      = region;
         invalidRegion.bufferRowLength = 1u << 30;
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
             builder.Copy(BufferImageCopyPass{bufferHandle, imageHandle, invalidRegion, direction, true})));
         auto frozen = builder.Freeze();
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-        const auto rejected = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(std::move(frozen)));
+        const auto rejected = context->CompileFrame(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(std::move(frozen)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
         EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::COMPILE_FAILED);
         EXPECT_TRUE(
             std::get<FrameError>(rejected).message.starts_with("pass=0: Image copy row pitch exceeds the supported byte range image=0 graph="));
         EXPECT_EQ(probe.createdLists, 0u);
         EXPECT_EQ(probe.submits, 0u);
-        ExpectCopyBytes(original);
     }
     CopyRoundTrip retry;
     BuildCopyRoundTrip(retry, descriptor, uploads, reads);
     ASSERT_TRUE(retry.graph);
-    auto compiled = context->Compile(lease, retry.graph);
+    auto compiled = context->CompileFrame(lease, retry.graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto       plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     const auto copies = ImageCopies(*static_cast<const D3D12CompiledFrame *>(plan.get()));
@@ -1377,20 +1424,24 @@ TEST_F(D3D12FrameCompilerTest, OversizedSingleRowPitchRejectsWithoutChangingRead
         EXPECT_FALSE(copy->scratch);
         EXPECT_EQ(copy->footprint.Footprint.RowPitch, 256u);
     }
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    auto                                 recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const std::array<ReadbackRequest, 2> reqs{MakeBufferReadback(original.readback, original.readbackSize, 0, 1),
+                                              MakeBufferReadback(retry.readback, retry.readbackSize, 0, 2)};
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, reqs)));
     Complete();
     EXPECT_EQ(probe.submits, 1u);
-    ExpectCopyBytes(original);
-    ExpectCopyBytes(retry);
+    const auto rbs = context->ConsumeCompletedReadbacks();
+    ExpectCopyBytes(original, ExtractReadback(rbs, 1));
+    ExpectCopyBytes(retry, ExtractReadback(rbs, 2));
 }
 
 TEST_F(D3D12FrameCompilerTest, ActualWorkersOverlapAndListsSubmitInPlanOrder)
 {
+    ResetContext(2, 2, 4);
     DxProbe probe(*device);
     probe.gateBegins = true;
     probe.delayFirst = true;
@@ -1411,30 +1462,42 @@ TEST_F(D3D12FrameCompilerTest, ActualWorkersOverlapAndListsSubmitInPlanOrder)
 
 TEST_F(D3D12FrameCompilerTest, LeaseBudgetsRollbackFailedCompilationAndReuseOnlyAfterRetirement)
 {
-    DeviceFrameContextInitInfo info{1, 2, 101, 32};
-    info.allocations.renderTargets = 1;
-    info.allocations.scratchBytes  = 2048;
-    context.reset(device->CreateFrameContext(info));
-    ASSERT_TRUE(context);
+    ResetContext(2, 1, 32, /*renderTargets=*/1);
     DxProbe probe(*device);
     auto    lease = Begin();
-    EXPECT_EQ(std::get<FrameError>(context->Compile(lease, Graph().first)).code, FrameErrorCode::OUT_OF_MEMORY);
+    EXPECT_EQ(std::get<FrameError>(context->CompileFrame(lease, Graph().first)).code, FrameErrorCode::OUT_OF_MEMORY);
     FrameGraphBuilder builder;
-    auto              image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-    FrameRasterPass   pass;
+    FrameGraphImage   bigImage;
+    bigImage.descriptor.format = PixelFormat::RGBA8_UNORM;
+    bigImage.descriptor.extent = {2048, 1280, 1};
+    bigImage.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
+    bigImage.image             = CreateBackendImage(*context, bigImage.descriptor);
+    ASSERT_TRUE(bigImage.image.IsValid());
+    const auto      image = std::get<GraphImageHandle>(builder.Import(std::move(bigImage)));
+    FrameRasterPass pass;
     pass.color = image;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-    auto firstReadback  = Readback(builder, image);
-    auto secondReadback = Readback(builder, image);
-    auto twoCopies      = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    EXPECT_EQ(std::get<FrameError>(context->Compile(lease, twoCopies)).code, FrameErrorCode::OUT_OF_MEMORY);
+    const auto addLargeUnalignedReadback = [&]() {
+        const uint64_t sz  = 12u + 1280ull * 8200ull + 64ull;
+        const auto     buf = BufferOf(false, sz);
+        const auto     h =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto region = CopyRegion(2048, 1280, 12, 8200);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+            builder.Copy(BufferImageCopyPass{h, image, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{h, 12, 8192})));
+    };
+    addLargeUnalignedReadback();
+    addLargeUnalignedReadback();
+    auto twoCopies = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    EXPECT_EQ(std::get<FrameError>(context->CompileFrame(lease, twoCopies)).code, FrameErrorCode::OUT_OF_MEMORY);
     EXPECT_EQ(probe.createdLists, 0u);
     EXPECT_EQ(probe.submits, 0u);
     ID3D12DescriptorHeap *previousHeap    = nullptr;
     Buffer               *previousScratch = nullptr;
     for (uint32_t round = 0; round < 2; ++round) {
         auto [graph, buffer] = Graph(false);
-        auto compiled        = context->Compile(lease, std::move(graph));
+        auto compiled        = context->CompileFrame(lease, std::move(graph));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto        plan    = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         const auto &encoder = *static_cast<D3D12CompiledFrame *>(plan.get())->encoder;
@@ -1446,24 +1509,24 @@ TEST_F(D3D12FrameCompilerTest, LeaseBudgetsRollbackFailedCompilationAndReuseOnly
         }
         previousHeap    = encoder.renderTargets.Get();
         previousScratch = copy.scratch.Get();
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         auto collected = Collect(std::get<EncodingTicket>(dispatched));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-        EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
+        auto       recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        const auto req      = MakeBufferReadback(buffer, 256);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
+        EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
         Complete();
-        const auto *pixels = buffer->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(context->ConsumeCompletedReadbacks());
+        ASSERT_EQ(pixels.size(), 256u);
         for (uint32_t i = 0; i < 64; ++i) {
             EXPECT_EQ(pixels[i * 4], 0u);
             EXPECT_EQ(pixels[i * 4 + 1], 255u);
         }
-        buffer->UnMap();
         lease = Begin();
     }
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_F(D3D12FrameCompilerTest, TwoInflightSlotsKeepTheirAllocatorsAndResources)
@@ -1473,7 +1536,7 @@ TEST_F(D3D12FrameCompilerTest, TwoInflightSlotsKeepTheirAllocatorsAndResources)
     ASSERT_TRUE(SUCCEEDED(device->GetNativeHandle()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
     auto *queue = static_cast<D3D12Queue *>(device->GetQueue(QueueType::GRAPHICS))->GetNativeHandle();
     ASSERT_TRUE(SUCCEEDED(queue->Wait(gate.Get(), 1)));
-    Finally                                  release{[&] {
+    Finally release{[&] {
         gate->Signal(1);
         context.reset();
     }};
@@ -1484,11 +1547,11 @@ TEST_F(D3D12FrameCompilerTest, TwoInflightSlotsKeepTheirAllocatorsAndResources)
         auto collected       = Collect(Dispatch(std::move(graph)));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
         for (const auto &[allocator, owner] : probe.allocators)
             probe.protectedAllocators.insert(allocator);
     }
-    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
     for (const auto &entry : weak)
         EXPECT_FALSE(entry.expired());
     ASSERT_TRUE(SUCCEEDED(gate->Signal(1)));
@@ -1508,28 +1571,27 @@ TEST_F(D3D12FrameCompilerTest, CoarseBatchingAdaptsToTightRecordingBudgetAndLarg
         ResetContext(2, 1, 2);
         DxProbe probe(*device);
         auto [graph, buffer] = Graph();
-        Execute(std::move(graph), [](const D3D12CompiledFrame &plan) {
-            EXPECT_LE(plan.encoder->batches.size(), 2u);
-        });
+        const auto req       = MakeBufferReadback(buffer, 256);
+        const auto rbs       = Execute(
+            std::move(graph),
+            [](const D3D12CompiledFrame &plan) { EXPECT_LE(plan.encoder->batches.size(), 2u); },
+            std::span{&req, 1});
         EXPECT_LE(probe.begun, 2u);
         EXPECT_LE(probe.allocators.size(), 2u);
         EXPECT_EQ(probe.submits, 1u);
-        const auto *pixels = buffer->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         EXPECT_EQ(pixels[0], 0u);
         EXPECT_EQ(pixels[1], 255u);
         EXPECT_EQ(pixels[4 * 4], 255u);
         EXPECT_EQ(pixels[4 * 4 + 1], 0u);
-        buffer->UnMap();
     }
     // Budget=1 falls back to a single inline command list on the coordinator thread.
     {
         ResetContext(2, 1, 1);
         DxProbe probe(*device);
         auto [graph, buffer] = Graph();
-        Execute(std::move(graph), [](const D3D12CompiledFrame &plan) {
-            EXPECT_EQ(plan.encoder->batches.size(), 1u);
-        });
+        Execute(std::move(graph), [](const D3D12CompiledFrame &plan) { EXPECT_EQ(plan.encoder->batches.size(), 1u); });
         EXPECT_EQ(probe.begun, 1u);
         EXPECT_EQ(probe.threads.size(), 1u);
         EXPECT_TRUE(probe.threads.contains(probe.coordinator));
@@ -1541,7 +1603,9 @@ TEST_F(D3D12FrameCompilerTest, CoarseBatchingAdaptsToTightRecordingBudgetAndLarg
         FrameGraphBuilder builder;
         const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
         const auto        red = ShaderOf(), green = ShaderOf(true);
-        FrameRasterPass   heavy;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+        FrameRasterPass heavy;
         heavy.color = image;
         for (uint32_t i = 0; i < 320; ++i)
             heavy.draws.push_back({i == 319 ? green : red, {}, {3, 1, 0, i}, {}});
@@ -1553,20 +1617,23 @@ TEST_F(D3D12FrameCompilerTest, CoarseBatchingAdaptsToTightRecordingBudgetAndLarg
             tiny.draws.push_back({i == 9 ? red : green, {}, {3, 1, 0, 320 + i}, {{4, 0}, {4, 8}}});
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(tiny))));
         }
-        auto readback = Readback(builder, image);
-        Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), [](const D3D12CompiledFrame &plan) {
-            EXPECT_LE(plan.encoder->batches.size(), 4u);
-            EXPECT_GE(plan.encoder->batches.size(), 2u);
-        });
+        auto       readback = Readback(builder, image);
+        const auto req      = MakeBufferReadback(readback, 256);
+        const auto rbs      = Execute(
+            std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()),
+            [](const D3D12CompiledFrame &plan) {
+                EXPECT_LE(plan.encoder->batches.size(), 4u);
+                EXPECT_GE(plan.encoder->batches.size(), 2u);
+            },
+            std::span{&req, 1});
         EXPECT_LE(probe.begun, 4u);
         EXPECT_LE(probe.allocators.size(), 2u);
-        const auto *pixels = readback->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         EXPECT_EQ(pixels[0], 0u);
         EXPECT_EQ(pixels[1], 255u);
         EXPECT_EQ(pixels[4 * 4], 255u);
         EXPECT_EQ(pixels[4 * 4 + 1], 0u);
-        readback->UnMap();
     }
 }
 
@@ -1583,8 +1650,8 @@ TEST_F(D3D12FrameCompilerTest, NativeEncodingFaultsDrainAndRetryIncludingPoisone
         DxProbe probe(*device);
         probe.fault = fault;
         Finally cleanup{[&] { context.reset(); }};
-        auto [graph, buffer]                               = Graph();
-        const std::weak_ptr<const FrozenFrameGraph> weak   = graph;
+        auto [graph, buffer]                             = Graph();
+        const std::weak_ptr<const FrozenFrameGraph> weak = graph;
         const auto                                  ticket = Dispatch(std::move(graph));
         auto                                        result = Collect(ticket);
         ASSERT_TRUE(std::holds_alternative<EncodingFailed>(result));
@@ -1592,8 +1659,8 @@ TEST_F(D3D12FrameCompilerTest, NativeEncodingFaultsDrainAndRetryIncludingPoisone
         EXPECT_EQ(probe.concurrent, 0u);
         EXPECT_EQ(probe.submits, 0u);
         EXPECT_TRUE(weak.expired());
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(ticket)));
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(ticket.frame.lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(ticket.frame.slot)));
         probe.fault          = DxProbe::Fault::NONE;
         auto [retry, output] = Graph();
         Execute(std::move(retry));
@@ -1612,16 +1679,16 @@ TEST_F(D3D12FrameCompilerTest, DeviceLossDominatesEarlierOomAndCancellation)
         probe.Release();
         context.reset();
     }};
-    auto [graph, buffer]                               = Graph();
-    const std::weak_ptr<const FrozenFrameGraph> weak   = graph;
+    auto [graph, buffer]                             = Graph();
+    const std::weak_ptr<const FrozenFrameGraph> weak = graph;
     const auto                                  ticket = Dispatch(std::move(graph));
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.cv.wait_for(lock, 5s, [&] { return probe.held && probe.finished; }));
     }
-    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollect(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollectEncode(ticket)));
     EXPECT_FALSE(weak.expired());
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
     probe.Release();
     auto result = Collect(ticket);
     ASSERT_TRUE(std::holds_alternative<EncodingFailed>(result));
@@ -1629,13 +1696,13 @@ TEST_F(D3D12FrameCompilerTest, DeviceLossDominatesEarlierOomAndCancellation)
     EXPECT_EQ(std::get<EncodingFailed>(result).error.cause.nativeCode, DXGI_ERROR_DEVICE_REMOVED);
     EXPECT_TRUE(weak.expired());
     EXPECT_EQ(probe.submits, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(ticket.frame.lease)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(ticket.frame.slot)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
 }
 
 TEST_F(D3D12FrameCompilerTest, WrongTicketsAndLateCancellationDoNotConsumeAnotherSession)
 {
-    ResetContext(2, 1);
+    ResetContext(2, 1, 4);
     DxProbe probe(*device);
     probe.gateBegins = true;
     probe.holdEnd    = true;
@@ -1645,46 +1712,42 @@ TEST_F(D3D12FrameCompilerTest, WrongTicketsAndLateCancellationDoNotConsumeAnothe
     }};
     auto [graph, buffer] = Graph();
     const auto ticket    = Dispatch(std::move(graph));
-    for (uint32_t field = 0; field < 8; ++field) {
+    for (uint32_t field = 0; field < 6; ++field) {
         auto wrong = ticket;
         if (field == 0)
-            wrong.frame.lease.context.backend = API::VULKAN;
+            ++wrong.frame.slot.slot;
         if (field == 1)
-            ++wrong.frame.lease.context.deviceEpoch;
+            ++wrong.frame.slot.generation;
         if (field == 2)
-            ++wrong.frame.lease.context.contextId;
+            ++wrong.frame.slot.epoch;
         if (field == 3)
-            ++wrong.frame.lease.slot;
-        if (field == 4)
-            ++wrong.frame.lease.generation;
-        if (field == 5)
             ++wrong.frame.graphId;
-        if (field == 6)
+        if (field == 4)
             ++wrong.frame.planId;
-        if (field == 7)
+        if (field == 5)
             ++wrong.sessionId;
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(wrong)));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(wrong)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(wrong)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(wrong)));
     }
     probe.Release();
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.cv.wait_for(lock, 5s, [&] { return probe.finished == 4; }));
     }
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
     EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(Collect(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(ticket.frame.lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(ticket.frame.slot)));
     auto [next, output]   = Graph();
     const auto nextTicket = Dispatch(std::move(next));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(ticket)));
     auto result = Collect(nextTicket);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(result));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(result));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(nextTicket)));
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(nextTicket)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->SubmitFrame(recorded)));
     Complete();
 }
 
@@ -1697,14 +1760,14 @@ TEST_F(D3D12FrameCompilerTest, UncertainSubmissionAndQueryFailureQuarantineUntil
             probe.queryOverride = false;
             context.reset();
         }};
-        auto [graph, buffer]                      = Graph();
-        const std::weak_ptr<const void> weak      = TrackGraphGpuPayload(graph);
-        const auto                      ticket    = Dispatch(std::move(graph));
+        auto [graph, buffer]                    = Graph();
+        const std::weak_ptr<const void> weak    = TrackGraphGpuPayload(graph);
+        const auto                      ticket  = Dispatch(std::move(graph));
         auto                            collected = Collect(ticket);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded    = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
         probe.failSignal = uncertain;
-        auto submitted   = context->Submit(recorded);
+        auto submitted   = context->SubmitFrame(recorded);
         ASSERT_EQ(std::holds_alternative<SubmissionIndeterminate>(submitted), uncertain);
         ASSERT_EQ(std::holds_alternative<SubmissionAccepted>(submitted), !uncertain);
         EXPECT_FALSE(recorded);
@@ -1712,13 +1775,13 @@ TEST_F(D3D12FrameCompilerTest, UncertainSubmissionAndQueryFailureQuarantineUntil
         probe.queryOverride = true;
         probe.queryValue    = 0;
         std::array<FrameCompletion, 1> output;
-        EXPECT_EQ(context->PollCompleted(output), 0u);
+        EXPECT_EQ(context->PollCompletedFrames(output), 0u);
         EXPECT_FALSE(weak.expired());
         probe.queryValue = UINT64_MAX;
-        ASSERT_EQ(context->PollCompleted(output), 1u);
+        ASSERT_EQ(context->PollCompletedFrames(output), 1u);
         EXPECT_EQ(output[0].status, FrameCompletionStatus::DEVICE_LOST);
-        EXPECT_EQ(context->PollCompleted(output), 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
+        EXPECT_EQ(context->PollCompletedFrames(output), 0u);
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
         EXPECT_FALSE(weak.expired());
         probe.queryOverride = false;
         context.reset();
@@ -1780,24 +1843,25 @@ TEST_F(D3D12FrameCompilerTest, CustomDeviceLossSurvivesCommandCloseFailure)
     Finally cleanup{[&] { context.reset(); }};
     probe.fault = DxProbe::Fault::END;
     FrameGraphBuilder builder;
-    const auto      buffer = std::get<GraphBufferHandle>(builder.Import(StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+    const auto        buffer =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
     FrameCustomPass pass;
     pass.encoder = std::make_shared<Callback>();
     pass.buffers.push_back({0, 0, {buffer, 0, 16}, 0, FrameAccessMode::WRITE, FrameBufferBindingKind::STORAGE});
     pass.sideEffect = true;
     builder.Custom(std::move(pass));
     const auto lease    = Begin();
-    auto       compiled = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
+    auto       compiled = context->CompileFrame(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto collected = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<EncodingFailed>(collected));
     EXPECT_EQ(std::get<EncodingFailed>(collected).error.code, FrameErrorCode::DEVICE_LOST);
     EXPECT_TRUE(probe.injected);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
 }
 
 TEST_F(D3D12FrameCompilerTest, CompileFailuresPreserveNativeErrorsAndCloseLostDevice)
@@ -1805,21 +1869,22 @@ TEST_F(D3D12FrameCompilerTest, CompileFailuresPreserveNativeErrorsAndCloseLostDe
     for (auto fault : {DxProbe::Fault::PIPELINE, DxProbe::Fault::TARGETS}) {
         for (HRESULT error : {E_OUTOFMEMORY, DXGI_ERROR_DEVICE_REMOVED}) {
             ResetContext(2, 1);
+            device->GetFramePipelineCache().Clear();
             DxProbe probe(*device);
             probe.fault          = fault;
             probe.compileFailure = error;
             auto [graph, buffer] = Graph(false);
             const auto lease     = Begin();
-            auto       result    = context->Compile(lease, std::move(graph));
+            auto       result    = context->CompileFrame(lease, std::move(graph));
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             EXPECT_EQ(std::get<FrameError>(result).cause.nativeCode, error);
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-            auto next = context->TryBeginSlot();
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+            auto next = context->BeginFrameSlot();
             if (error == DXGI_ERROR_DEVICE_REMOVED)
                 EXPECT_TRUE(std::holds_alternative<FrameError>(next));
             else {
-                ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(next));
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(std::get<DeviceFrameLease>(next))));
+                ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(next));
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(std::get<BackendFrameSlot>(next))));
             }
             context.reset();
         }
@@ -1830,11 +1895,13 @@ TEST_F(D3D12FrameCompilerTest, ComputeCreationPreservesNativeCauseAndAllowsOutOf
 {
     for (const HRESULT failure : {E_OUTOFMEMORY, DXGI_ERROR_DEVICE_REMOVED}) {
         ResetContext(1, 1);
+        device->GetFrameComputePipelineCache().Clear();
         auto shader = ComputeShaderOf();
-        ASSERT_TRUE(shader);
+        ASSERT_TRUE(shader.IsValid());
         FrameGraphBuilder builder;
-        const auto        output = std::get<GraphBufferHandle>(
-            builder.Import(FrameGraphBuffer{StorageBufferOf(), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+        const auto output =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         FrameComputePass compute;
         compute.shader   = shader;
         compute.dispatch = CmdDispatch{4, 1, 1};
@@ -1848,19 +1915,19 @@ TEST_F(D3D12FrameCompilerTest, ComputeCreationPreservesNativeCauseAndAllowsOutOf
         probe.fault          = DxProbe::Fault::COMPUTE_PIPELINE;
         probe.compileFailure = failure;
         const auto lease     = Begin();
-        auto       compiled  = context->Compile(lease, graph);
+        auto       compiled  = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
         const auto &error = std::get<FrameError>(compiled);
         EXPECT_EQ(error.cause.nativeCode, failure);
         EXPECT_EQ(error.cause.code, failure == E_OUTOFMEMORY ? GpuErrorCode::OUT_OF_MEMORY : GpuErrorCode::DEVICE_LOST);
         EXPECT_EQ(probe.computePipelines, 1u);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         if (failure == E_OUTOFMEMORY) {
             Execute(graph);
             EXPECT_EQ(probe.computePipelines, 2u);
         } else {
             EXPECT_EQ(error.code, FrameErrorCode::COMPILE_FAILED);
-            EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
+            EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
         }
     }
 }
@@ -1904,10 +1971,10 @@ TEST_F(D3D12FrameCompilerTest, UnsupportedLocalReadAndForeignResourcesAreExplici
     FrameGraphBuilder builder;
     auto              input = ImageOf();
     input.descriptor.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
-    input.image             = ImagePtr(device->CreateImage(input.descriptor));
-    input.initialized       = true;
-    input.initial           = ImageLayout::COLOR_ATTACHMENT;
-    const auto      image   = std::get<GraphImageHandle>(builder.Import(std::move(input)));
+    input.image       = CreateBackendImage(*context, input.descriptor);
+    input.initialized = true;
+    input.initial     = ImageLayout::COLOR_ATTACHMENT;
+    const auto      image = std::get<GraphImageHandle>(builder.Import(std::move(input)));
     FrameRasterPass pass;
     pass.color            = image;
     pass.load             = LoadOp::LOAD;
@@ -1915,38 +1982,42 @@ TEST_F(D3D12FrameCompilerTest, UnsupportedLocalReadAndForeignResourcesAreExplici
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
     const auto lease  = Begin();
-    auto       result = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
+    auto       result = context->CompileFrame(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
     EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::UNSUPPORTED);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
     auto [graph, output] = Graph(false);
     auto data            = graph->GetData();
-    data.images[0].image = ImagePtr(new Image());
+    data.images[0].image = ImageHandle{0, 1, context->GetDeviceEpoch() + 1};
     const auto next      = Begin();
-    result               = context->Compile(next, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+    result               = context->CompileFrame(next, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
-    EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::INVALID_ARGUMENT);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(next)));
+    EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::STALE_LEASE);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(next)));
 }
 
 TEST_F(D3D12FrameCompilerTest, WrongContextRejectsWithoutConsumingParallelRecording)
 {
+    ResetContext(2, 2, 4);
     DxProbe probe(*device);
-    auto [graph, buffer]                                  = Graph();
-    const std::weak_ptr<const FrozenFrameGraph> weak      = graph;
+    auto [graph, buffer]                             = Graph();
+    const std::weak_ptr<const FrozenFrameGraph> weak = graph;
     const auto                                  ticket    = Dispatch(std::move(graph));
     auto                                        collected = Collect(ticket);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto                                recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    const auto                         *original = recorded.get();
-    std::unique_ptr<DeviceFrameContext> other(device->CreateFrameContext({1, 1, 101, 32}));
+    auto                            recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const auto                     *original = recorded.get();
+    RenderBackendInit               otherInit{};
+    otherInit.inflightFrames       = 1;
+    otherInit.maxRecordingsPerSlot = 32;
+    auto other = CreateTestBackend(*device, otherInit);
     ASSERT_TRUE(other);
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(other->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(other->SubmitFrame(recorded)));
     EXPECT_EQ(recorded.get(), original);
     EXPECT_FALSE(weak.expired());
     EXPECT_EQ(probe.submits, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardUnsubmitted(ticket.frame.lease)));
-    const auto result = context->Submit(recorded);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardFrameSlot(ticket.frame.slot)));
+    const auto result = context->SubmitFrame(recorded);
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(result));
     EXPECT_EQ(std::get<SubmissionAccepted>(result).token.serial, 1u);
     EXPECT_EQ(probe.submits, 1u);
@@ -1960,23 +2031,26 @@ TEST_F(D3D12FrameCompilerTest, DeadRasterIsCulledBeforeNativePipelineCreation)
     auto [graph, buffer]      = Graph(false);
     auto data                 = graph->GetData();
     auto dead                 = std::get<FrameRasterPass>(data.passes.front());
-    dead.draws.front().shader = ShaderPtr(new Shader());
+    dead.draws.front().blend.blendEn = true;
     data.passes.insert(data.passes.begin(), dead);
-    graph               = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
+    graph = std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data));
+    device->GetFramePipelineCache().Clear();
+    DxProbe    probe(*device);
     const auto lease    = Begin();
-    auto       compiled = context->Compile(lease, graph);
+    auto       compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    EXPECT_EQ(probe.graphicsPipelines, 1u);
     auto        plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     const auto *native = static_cast<const D3D12CompiledFrame *>(plan.get());
     ASSERT_EQ(native->encoder->tasks.size(), 2u);
     EXPECT_EQ(native->encoder->tasks[0].logicalPass, 1u);
     EXPECT_EQ(native->encoder->tasks[1].logicalPass, 2u);
-    const auto dispatched = context->Dispatch(plan);
+    const auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto result = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(result));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(result));
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
     Complete();
 }
 
@@ -1997,7 +2071,7 @@ TEST_F(D3D12FrameCompilerTest, ExportWithoutPassStillTransitionsImportedImage)
     image.final       = ImageLayout::COLOR_ATTACHMENT;
     FrameGraphBuilder boundary;
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(boundary.Export(std::get<GraphImageHandle>(boundary.Import(image)))));
-    auto compiled = context->Compile(Begin(), std::get<std::shared_ptr<const FrozenFrameGraph>>(boundary.Freeze()));
+    auto compiled = context->CompileFrame(Begin(), std::get<std::shared_ptr<const FrozenFrameGraph>>(boundary.Freeze()));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto        plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     const auto *native = static_cast<const D3D12CompiledFrame *>(plan.get());
@@ -2005,24 +2079,24 @@ TEST_F(D3D12FrameCompilerTest, ExportWithoutPassStillTransitionsImportedImage)
     ASSERT_EQ(native->encoder->tasks[0].after.size(), 1u);
     EXPECT_EQ(native->encoder->tasks[0].after[0].Transition.StateBefore, D3D12_RESOURCE_STATE_COPY_SOURCE);
     EXPECT_EQ(native->encoder->tasks[0].after[0].Transition.StateAfter, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const auto dispatched = context->Dispatch(plan);
+    const auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recording)));
     Complete();
 
     image.initial = ImageLayout::COLOR_ATTACHMENT;
     image.final   = ImageLayout::TRANSFER_SRC;
     FrameGraphBuilder last;
     auto              buffer = Readback(last, std::get<GraphImageHandle>(last.Import(image)));
-    Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(last.Freeze()));
-    auto *pixels = buffer->Map();
-    ASSERT_TRUE(pixels);
+    const auto        req    = MakeBufferReadback(buffer, 256);
+    const auto        rbs    = Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(last.Freeze()), {}, std::span{&req, 1});
+    const auto        pixels = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 256; ++i)
         EXPECT_EQ(pixels[i], i % 4 >= 2 ? 255 : 0);
-    buffer->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, MsaaRgba16FloatResolveUsesActualFormatAndSplitsAliasedBarriers)
@@ -2049,13 +2123,11 @@ TEST_F(D3D12FrameCompilerTest, MsaaRgba16FloatResolveUsesActualFormatAndSplitsAl
     pass.colorResolve = RasterColorResolve{resolved};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
 
-    Buffer::Descriptor readbackDesc;
-    readbackDesc.size   = 4 * 4 * 8;
-    readbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    readbackDesc.memory = MemoryType::GPU_TO_CPU;
-    auto       readback = BufferPtr(device->CreateBuffer(readbackDesc));
-    ASSERT_TRUE(readback);
-    const auto dst = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+    constexpr uint64_t readbackSize = 4 * 4 * 8;
+    auto               readback     = CreateBackendBuffer(*context, readbackSize, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU);
+    ASSERT_TRUE(readback.IsValid());
+    const auto dst =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     BufferImageCopyPass copy;
     copy.buffer             = dst;
     copy.image              = resolved;
@@ -2063,15 +2135,15 @@ TEST_F(D3D12FrameCompilerTest, MsaaRgba16FloatResolveUsesActualFormatAndSplitsAl
     copy.region.imageExtent = {4, 4, 1};
     copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(copy)));
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, readbackDesc.size})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, readbackSize})));
 
-    auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    const auto lease = Begin();
-    auto compiled    = context->Compile(lease, graph);
+    auto       graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto lease    = Begin();
+    auto       compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    const auto *native = static_cast<const D3D12CompiledFrame *>(plan.get());
-    bool foundResolve  = false;
+    auto        plan         = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    const auto *native       = static_cast<const D3D12CompiledFrame *>(plan.get());
+    bool        foundResolve = false;
     for (const auto &task : native->encoder->tasks) {
         if (const auto *step = std::get_if<D3D12ColorResolveStep>(&task.operation)) {
             EXPECT_EQ(step->format, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -2079,15 +2151,18 @@ TEST_F(D3D12FrameCompilerTest, MsaaRgba16FloatResolveUsesActualFormatAndSplitsAl
         }
     }
     EXPECT_TRUE(foundResolve);
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = Collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    auto       recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const auto req      = MakeBufferReadback(readback, readbackSize);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
     Complete();
-    const auto *halfData = reinterpret_cast<const uint16_t *>(readback->Map());
-    ASSERT_TRUE(halfData);
+    const auto bytes = ExtractReadback(context->ConsumeCompletedReadbacks());
+    ASSERT_EQ(bytes.size(), readbackSize);
+    std::array<uint16_t, 64> halfData{};
+    std::memcpy(halfData.data(), bytes.data(), readbackSize);
     // FP16 encodings: 1.0=0x3C00, 0.5=0x3800, 0.25=0x3400.
     for (uint32_t px = 0; px < 16; ++px) {
         EXPECT_EQ(halfData[px * 4 + 0], 0x3C00u);
@@ -2095,7 +2170,6 @@ TEST_F(D3D12FrameCompilerTest, MsaaRgba16FloatResolveUsesActualFormatAndSplitsAl
         EXPECT_EQ(halfData[px * 4 + 2], 0x3400u);
         EXPECT_EQ(halfData[px * 4 + 3], 0x3C00u);
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, SameLeaseCancelAndRetryResetsWorkerPoolsAndTransientReuse)
@@ -2104,26 +2178,26 @@ TEST_F(D3D12FrameCompilerTest, SameLeaseCancelAndRetryResetsWorkerPoolsAndTransi
     auto [graph, readback] = Graph();
     const auto lease       = Begin();
     for (uint32_t retry = 0; retry < 6; ++retry) {
-        auto compiled = context->Compile(lease, graph);
+        auto compiled = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled)) << retry;
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched)) << retry;
         const auto ticket = std::get<EncodingTicket>(dispatched);
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket))) << retry;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket))) << retry;
         auto collected = Collect(ticket);
         ASSERT_TRUE(std::holds_alternative<EncodingCancelled>(collected)) << retry;
     }
-    const auto runFrame = [&](const DeviceFrameLease &activeLease, const std::shared_ptr<const FrozenFrameGraph> &activeGraph) {
-        auto compiled = context->Compile(activeLease, activeGraph);
+    const auto runFrame = [&](const BackendFrameSlot &activeLease, const std::shared_ptr<const FrozenFrameGraph> &activeGraph) {
+        auto compiled = context->CompileFrame(activeLease, activeGraph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         auto collected = Collect(std::get<EncodingTicket>(dispatched));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
         Complete();
     };
     runFrame(lease, graph);
@@ -2141,8 +2215,9 @@ TEST_F(D3D12FrameCompilerTest, SameLeaseCancelAndRetryResetsWorkerPoolsAndTransi
         clear.clear = {0.f, 1.f, 0.f, 1.f};
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(clear)));
         const auto outBuf = BufferOf(false, 4 * 4 * 4);
-        EXPECT_TRUE(outBuf);
-        const auto dst = std::get<GraphBufferHandle>(builder.Import(outBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        EXPECT_TRUE(outBuf.IsValid());
+        const auto dst =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, outBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
         BufferImageCopyPass copy;
         copy.buffer             = dst;
         copy.image              = img;
@@ -2169,7 +2244,8 @@ TEST_F(D3D12FrameCompilerTest, DontCareRasterThenPartialCopyPreservesRenderedPix
     const auto target = std::get<GraphImageHandle>(builder.CreateTransient(targetDesc));
 
     const auto redShader = ShaderOf(false);
-    ASSERT_TRUE(redShader);
+    ASSERT_TRUE(redShader.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, redShader)));
     FrameRasterPass render;
     render.color      = target;
     render.load       = LoadOp::DONT_CARE;
@@ -2182,17 +2258,17 @@ TEST_F(D3D12FrameCompilerTest, DontCareRasterThenPartialCopyPreservesRenderedPix
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(render))));
 
     const auto patchBuf = BufferOf(true, 256);
-    ASSERT_TRUE(patchBuf);
-    auto *patchBytes = patchBuf->Map();
-    ASSERT_TRUE(patchBytes);
+    ASSERT_TRUE(patchBuf.IsValid());
+    std::array<uint8_t, 256> patchBytes{};
     for (uint32_t i = 0; i < 4; ++i) {
         patchBytes[i * 4 + 0] = 0;
         patchBytes[i * 4 + 1] = 255;
         patchBytes[i * 4 + 2] = 0;
         patchBytes[i * 4 + 3] = 255;
     }
-    patchBuf->UnMap();
-    const auto src = std::get<GraphBufferHandle>(builder.Import(patchBuf, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(patchBuf, 0, std::as_bytes(std::span{patchBytes}))));
+    const auto src =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, patchBuf, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
     BufferImageCopyPass patchCopy;
     patchCopy.buffer             = src;
     patchCopy.image              = target;
@@ -2203,8 +2279,9 @@ TEST_F(D3D12FrameCompilerTest, DontCareRasterThenPartialCopyPreservesRenderedPix
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(patchCopy)));
 
     const auto readback = BufferOf(false, 2 * 2 * 4);
-    ASSERT_TRUE(readback);
-    const auto dst = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+    ASSERT_TRUE(readback.IsValid());
+    const auto dst =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     BufferImageCopyPass readCopy;
     readCopy.buffer             = dst;
     readCopy.image              = target;
@@ -2215,44 +2292,44 @@ TEST_F(D3D12FrameCompilerTest, DontCareRasterThenPartialCopyPreservesRenderedPix
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(readCopy)));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({dst, 0, 2 * 2 * 4})));
 
-    auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph, [](const D3D12CompiledFrame &plan) {
-        ASSERT_GE(plan.encoder->tasks.size(), 2u);
-        // Pass 0 (DONT_CARE) discards once to initialize metadata; Pass 1 (partial copy) must NOT discard again.
-        EXPECT_EQ(plan.encoder->tasks[0].initializeImages.size(), 1u);
-        EXPECT_TRUE(plan.encoder->tasks[1].initializeImages.empty());
-    });
-    const auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto req   = MakeBufferReadback(readback, 2 * 2 * 4);
+    const auto rbs   = Execute(
+        graph,
+        [](const D3D12CompiledFrame &plan) {
+            ASSERT_GE(plan.encoder->tasks.size(), 2u);
+            // Pass 0 (DONT_CARE) discards once to initialize metadata; Pass 1 (partial copy) must NOT discard again.
+            EXPECT_EQ(plan.encoder->tasks[0].initializeImages.size(), 1u);
+            EXPECT_TRUE(plan.encoder->tasks[1].initializeImages.empty());
+        },
+        std::span{&req, 1});
+    const auto pixels = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 16u);
     for (uint32_t px = 0; px < 4; ++px) {
         EXPECT_EQ(pixels[px * 4 + 0], 0u) << px;
         EXPECT_EQ(pixels[px * 4 + 1], 255u) << px;
         EXPECT_EQ(pixels[px * 4 + 2], 0u) << px;
         EXPECT_EQ(pixels[px * 4 + 3], 255u) << px;
     }
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, ComputePassAllowsParallelRasterEncoding)
 {
     ResetContext(2, 2);
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
-    Shader::Descriptor csDesc{};
-    csDesc.cs        = function.Get();
-    auto computeShdr = ShaderPtr(device->CreateShader(csDesc));
-    ASSERT_TRUE(computeShdr);
-    auto [computeGraph, computeReadback] = ComputeUniformGraph(*device, std::move(computeShdr), false);
+    const auto computeShdr = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain");
+    ASSERT_TRUE(computeShdr.IsValid());
+    auto [computeGraph, computeReadback] = ComputeUniformGraph(*context, computeShdr, false);
     ASSERT_TRUE(computeGraph);
-    ASSERT_TRUE(computeReadback);
+    ASSERT_TRUE(computeReadback.IsValid());
 
-    auto data = computeGraph->GetData();
+    auto data   = computeGraph->GetData();
     auto target = ImageOf();
-    ASSERT_TRUE(target.image);
+    ASSERT_TRUE(target.image.IsValid());
     const uint32_t imageIndex = static_cast<uint32_t>(data.images.size());
     data.images.push_back(target);
     const auto rasterShader = ShaderOf(true);
-    ASSERT_TRUE(rasterShader);
+    ASSERT_TRUE(rasterShader.IsValid());
+    data.shaders.push_back(GraphShaderMetadata{rasterShader, context->GetShaderReflection(rasterShader)});
     FrameRasterPass raster;
     raster.color      = {computeGraph->GetId(), imageIndex};
     raster.sideEffect = true;
@@ -2278,52 +2355,46 @@ TEST_F(D3D12FrameCompilerTest, SmallFrameUsesInlineFastPathAndEncodingWakeupFire
     {
         DxProbe probe(*device);
         auto [smallGraph, buffer] = Graph(false);
-        Execute(std::move(smallGraph), [](const D3D12CompiledFrame &plan) {
-            EXPECT_EQ(plan.encoder->batches.size(), 1u);
-        });
+        Execute(std::move(smallGraph), [](const D3D12CompiledFrame &plan) { EXPECT_EQ(plan.encoder->batches.size(), 1u); });
         EXPECT_EQ(probe.begun, 1u);
         EXPECT_EQ(probe.threads.size(), 1u);
         EXPECT_TRUE(probe.threads.contains(probe.coordinator));
     }
-    std::promise<void> woken;
-    auto               wokenFuture = woken.get_future();
+    std::promise<void>   woken;
+    auto                 wokenFuture = woken.get_future();
     std::atomic_uint32_t wakeupCount{0};
-    context->SetEncodingWakeup([&]() {
+    context->SetWakeupCallback([&]() {
         if (wakeupCount.fetch_add(1, std::memory_order_relaxed) == 0)
             woken.set_value();
     });
+    Finally clearWakeup{[&] {
+        if (context)
+            context->SetWakeupCallback({});
+    }};
     auto [heavyGraph, buffer] = Graph(true);
     const auto ticket         = Dispatch(std::move(heavyGraph));
     ASSERT_EQ(wokenFuture.wait_for(5s), std::future_status::ready);
     EXPECT_EQ(wakeupCount.load(), 1u);
-    auto collected = context->TryCollect(ticket);
+    context->SetWakeupCallback({});
+    auto collected = context->TryCollectEncode(ticket);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
     Complete();
 }
 
 TEST_F(D3D12FrameCompilerTest, MrtMixedFormatsIndependentBlendsAndResolveSerialAndParallel)
 {
-    const auto vs  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::VS, "VSMain");
-    const auto fs4 = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt4");
-    const auto fs2 = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt2");
-    ASSERT_TRUE(vs && fs4 && fs2);
-    Shader::Descriptor desc4{};
-    desc4.vs = vs.Get();
-    desc4.ps = fs4.Get();
-    ShaderPtr mrt4Shader(device->CreateShader(desc4));
-    Shader::Descriptor desc2{};
-    desc2.vs = vs.Get();
-    desc2.ps = fs2.Get();
-    ShaderPtr mrt2Shader(device->CreateShader(desc2));
-    ASSERT_TRUE(mrt4Shader && mrt2Shader);
-
     for (const uint32_t workers : {1u, 3u}) {
         SCOPED_TRACE(workers);
-        ResetContext(2, workers, 8);
+        ResetContext(workers, 2, 8);
+        const auto mrt4Shader = CompileGpuGraphicsShader(*context, kGpuMrt4Source, "VSMain", "FSMrt4");
+        const auto mrt2Shader = CompileGpuGraphicsShader(*context, kGpuMrt4Source, "VSMain", "FSMrt2");
+        ASSERT_TRUE(mrt4Shader.IsValid() && mrt2Shader.IsValid());
 
         FrameGraphBuilder builder;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, mrt4Shader)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, mrt2Shader)));
         const auto makeRt = [&](PixelFormat fmt, SampleCount samples = SampleCount::X1) {
             Image::Descriptor d;
             d.format  = fmt;
@@ -2361,10 +2432,10 @@ TEST_F(D3D12FrameCompilerTest, MrtMixedFormatsIndependentBlendsAndResolveSerialA
         }
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(mrtPass))));
 
-        const auto msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
-        const auto msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
-        const auto res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
-        const auto res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto      msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto      msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto      res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto      res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
         FrameRasterPass msaaPass;
         msaaPass.colors = {
             RasterColorAttachment{.image = msaa0, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res0}},
@@ -2375,12 +2446,14 @@ TEST_F(D3D12FrameCompilerTest, MrtMixedFormatsIndependentBlendsAndResolveSerialA
 
         const auto readOnePixel = [&](GraphImageHandle img, uint64_t bytes) {
             auto       buf = BufferOf(false, 512);
-            const auto h   = std::get<GraphBufferHandle>(builder.Import(buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            const auto h =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             BufferImageCopy region{};
             region.imageOffset     = {2, 2, 0};
             region.imageExtent     = {1, 1, 1};
             region.subRange.layers = 1;
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{h, 0, bytes})));
             return buf;
         };
@@ -2391,89 +2464,85 @@ TEST_F(D3D12FrameCompilerTest, MrtMixedFormatsIndependentBlendsAndResolveSerialA
         auto rbMs0 = readOnePixel(res0, 4);
         auto rbMs1 = readOnePixel(res1, 4);
 
-        auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        Execute(std::move(graph), [&](const D3D12CompiledFrame &plan) {
-            EXPECT_FALSE(plan.coordinatorOnly);
-            if (workers > 1)
-                EXPECT_GE(plan.encoder->batches.size(), 2u);
-        });
+        const std::array<ReadbackRequest, 6> reqs{
+            MakeBufferReadback(rb0, 8, 0, 1),   MakeBufferReadback(rb1, 4, 0, 2),   MakeBufferReadback(rb2, 4, 0, 3),
+            MakeBufferReadback(rb3, 1, 0, 4),   MakeBufferReadback(rbMs0, 4, 0, 5), MakeBufferReadback(rbMs1, 4, 0, 6),
+        };
+        auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto rbs   = Execute(
+            std::move(graph),
+            [&](const D3D12CompiledFrame &plan) {
+                EXPECT_FALSE(plan.coordinatorOnly);
+                if (workers > 1)
+                    EXPECT_GE(plan.encoder->batches.size(), 2u);
+            },
+            reqs);
 
-        const auto *p0 = rb0->Map();
-        ASSERT_TRUE(p0);
+        const auto p0 = ExtractReadback(rbs, 1);
+        ASSERT_EQ(p0.size(), 8u);
         uint16_t h0[4]{};
-        std::memcpy(h0, p0, sizeof(h0));
-        rb0->UnMap();
+        std::memcpy(h0, p0.data(), sizeof(h0));
         EXPECT_NEAR(HalfToFloat(h0[0]), 0.80f, 0.02f);
         EXPECT_NEAR(HalfToFloat(h0[1]), 0.0f, 0.001f);
         EXPECT_NEAR(HalfToFloat(h0[2]), 0.0f, 0.001f);
         EXPECT_NEAR(HalfToFloat(h0[3]), 0.0f, 0.001f);
 
-        const auto *p1 = rb1->Map();
-        ASSERT_TRUE(p1);
+        const auto p1 = ExtractReadback(rbs, 2);
+        ASSERT_EQ(p1.size(), 4u);
         float v1 = 0.f;
-        std::memcpy(&v1, p1, sizeof(v1));
-        rb1->UnMap();
+        std::memcpy(&v1, p1.data(), sizeof(v1));
         EXPECT_NEAR(v1, 0.625f, 1e-4f);
 
-        const auto *p2 = rb2->Map();
-        ASSERT_TRUE(p2);
+        const auto p2 = ExtractReadback(rbs, 3);
+        ASSERT_EQ(p2.size(), 4u);
         uint16_t h2[2]{};
-        std::memcpy(h2, p2, sizeof(h2));
-        rb2->UnMap();
+        std::memcpy(h2, p2.data(), sizeof(h2));
         EXPECT_NEAR(HalfToFloat(h2[0]), 0.25f, 0.01f);
         EXPECT_NEAR(HalfToFloat(h2[1]), 0.75f, 0.01f);
 
-        const auto *p3 = rb3->Map();
-        ASSERT_TRUE(p3);
+        const auto p3 = ExtractReadback(rbs, 4);
+        ASSERT_EQ(p3.size(), 1u);
         EXPECT_NEAR(float(p3[0]), 128.f, 2.f);
-        rb3->UnMap();
 
-        const auto *pm0 = rbMs0->Map();
-        ASSERT_TRUE(pm0);
+        const auto pm0 = ExtractReadback(rbs, 5);
+        ASSERT_EQ(pm0.size(), 4u);
         EXPECT_EQ(pm0[0], 255u);
         EXPECT_EQ(pm0[1], 0u);
         EXPECT_EQ(pm0[2], 0u);
-        rbMs0->UnMap();
-        const auto *pm1 = rbMs1->Map();
-        ASSERT_TRUE(pm1);
+
+        const auto pm1 = ExtractReadback(rbs, 6);
+        ASSERT_EQ(pm1.size(), 4u);
         EXPECT_EQ(pm1[0], 0u);
         EXPECT_EQ(pm1[1], 255u);
         EXPECT_EQ(pm1[2], 0u);
-        rbMs1->UnMap();
     }
 }
 
 TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndParallel)
 {
-    const auto vsEq  = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSMain");
-    const auto vsFar = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSFar");
-    const auto fs    = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::FS, "PSMain");
-    ASSERT_TRUE(vsEq && vsFar && fs);
-    Shader::Descriptor dEq{};
-    dEq.vs = vsEq.Get();
-    dEq.ps = fs.Get();
-    ShaderPtr eqShader(device->CreateShader(dEq));
-    Shader::Descriptor dFar{};
-    dFar.vs = vsFar.Get();
-    dFar.ps = fs.Get();
-    ShaderPtr farShader(device->CreateShader(dFar));
-    ASSERT_TRUE(eqShader && farShader);
-
     for (const uint32_t workers : {1u, 3u}) {
         SCOPED_TRACE(workers);
-        ResetContext(2, workers, 8);
+        ResetContext(workers, 2, 8);
+        const auto eqShader  = CompileGpuGraphicsShader(*context, kGpuReadOnlyDepthSource, "VSMain", "PSMain");
+        const auto farShader = CompileGpuGraphicsShader(*context, kGpuReadOnlyDepthSource, "VSFar", "PSMain");
+        ASSERT_TRUE(eqShader.IsValid() && farShader.IsValid());
+        const auto eqRefl  = context->GetShaderReflection(eqShader);
+        const auto farRefl = context->GetShaderReflection(farShader);
+        ASSERT_TRUE(eqRefl && farRefl);
 
         FrameGraphBuilder builder;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, eqShader)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, farShader)));
         Image::Descriptor depthDesc;
-        depthDesc.format = PixelFormat::D32;
-        depthDesc.extent = {8, 8, 1};
-        depthDesc.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+        depthDesc.format    = PixelFormat::D32;
+        depthDesc.extent    = {8, 8, 1};
+        depthDesc.usage     = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
         const auto depthImg = std::get<GraphImageHandle>(builder.CreateTransient(depthDesc));
 
         Image::Descriptor colorDesc;
-        colorDesc.format = PixelFormat::RGBA8_UNORM;
-        colorDesc.extent = {8, 8, 1};
-        colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        colorDesc.format    = PixelFormat::RGBA8_UNORM;
+        colorDesc.extent    = {8, 8, 1};
+        colorDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
         const auto colorImg = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
         const auto deadImg  = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
 
@@ -2495,7 +2564,7 @@ TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndPara
             draw.depth   = {.test = true, .write = false, .compare = CompareOp::EQUAL};
             RasterBindingDraft bindings;
             bindings.images.push_back({0, 0, depthImg, {}});
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *eqRefl, std::move(bindings))));
             pass.draws.push_back(std::move(draw));
         }
         {
@@ -2505,13 +2574,14 @@ TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndPara
             farDraw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS};
             RasterBindingDraft bindings;
             bindings.images.push_back({0, 0, depthImg, {}});
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, std::move(bindings))));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, *farRefl, std::move(bindings))));
             pass.draws.push_back(std::move(farDraw));
         }
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
 
-        auto            readback = BufferOf(false, 512);
-        const auto      rbH      = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        auto       readback = BufferOf(false, 512);
+        const auto rbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
         BufferImageCopy region{};
         region.imageOffset     = {2, 2, 0};
         region.imageExtent     = {1, 1, 1};
@@ -2520,20 +2590,23 @@ TEST_F(D3D12FrameCompilerTest, ReadOnlyDepthCoSamplingAndClearImageSerialAndPara
             builder.Copy(BufferImageCopyPass{rbH, colorImg, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{rbH, 0, 4})));
 
-        auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        Execute(std::move(graph), [&](const D3D12CompiledFrame &plan) {
-            EXPECT_FALSE(plan.coordinatorOnly);
-            if (workers > 1)
-                EXPECT_GE(plan.encoder->batches.size(), 2u);
-        });
+        const auto req   = MakeBufferReadback(readback, 4);
+        auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto rbs   = Execute(
+            std::move(graph),
+            [&](const D3D12CompiledFrame &plan) {
+                EXPECT_FALSE(plan.coordinatorOnly);
+                if (workers > 1)
+                    EXPECT_GE(plan.encoder->batches.size(), 2u);
+            },
+            std::span{&req, 1});
 
-        const auto *px = readback->Map();
-        ASSERT_TRUE(px);
+        const auto px = ExtractReadback(rbs);
+        ASSERT_EQ(px.size(), 4u);
         EXPECT_NEAR(float(px[0]), 128.f, 2.f);
         EXPECT_EQ(px[1], 0u);
         EXPECT_NEAR(float(px[2]), 128.f, 2.f);
         EXPECT_EQ(px[3], 255u);
-        readback->UnMap();
     }
 }
 
@@ -2542,7 +2615,7 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     ResetContext(3, 2, 16);
     const auto red   = ShaderOf(false);
     const auto green = ShaderOf(true);
-    ASSERT_TRUE(red && green);
+    ASSERT_TRUE(red.IsValid() && green.IsValid());
 
     class NoOpCustomEncoder final : public FrameCustomPassEncoder {
     public:
@@ -2553,8 +2626,10 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     };
 
     FrameGraphBuilder builder;
-    const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-    FrameCustomPass   custom;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+    const auto      image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    FrameCustomPass custom;
     custom.name         = "dx12.custom.boundary";
     custom.profileLabel = "dx12.custom";
     custom.encoder      = std::make_shared<NoOpCustomEncoder>();
@@ -2571,7 +2646,7 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
 
     const auto lease    = Begin();
-    auto       compiled = context->Compile(lease, graph);
+    auto       compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto  plan    = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto &d3dPlan = static_cast<const D3D12CompiledFrame &>(*plan);
@@ -2588,29 +2663,30 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     EXPECT_GE(coordBatches, 1u);
     EXPECT_GE(parallelBatches, 2u);
 
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto collect = [&](EncodingTicket ticket) -> FrameCollectResult {
         const auto start    = std::chrono::steady_clock::now();
         const auto deadline = start + 5s;
-        auto       result   = context->TryCollect(ticket);
+        auto       result   = context->TryCollectEncode(ticket);
         while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
             gputest::PollWait(start);
-            result = context->TryCollect(ticket);
+            result = context->TryCollectEncode(ticket);
         }
         return result;
     };
     auto collected = collect(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    auto       recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const auto req      = MakeBufferReadback(readback, 256);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
     std::array<FrameCompletion, 1> completions;
     {
         const auto start    = std::chrono::steady_clock::now();
         const auto deadline = start + 5s;
         size_t     got      = 0;
         while (!got && std::chrono::steady_clock::now() < deadline) {
-            got = context->PollCompleted(completions);
+            got = context->PollCompletedFrames(completions);
             if (!got)
                 gputest::PollWait(start);
         }
@@ -2623,30 +2699,22 @@ TEST_F(D3D12FrameCompilerTest, CustomPassCoexistsWithParallelRasterBatches)
     EXPECT_EQ(completions[0].telemetry.rasterPasses, 1u);
     EXPECT_EQ(completions[0].telemetry.drawCalls, 65u);
 
-    const auto *px = readback->Map();
-    ASSERT_TRUE(px);
+    const auto px = ExtractReadback(context->ConsumeCompletedReadbacks());
+    ASSERT_EQ(px.size(), 256u);
     EXPECT_EQ(px[0], 0u);
     EXPECT_EQ(px[1], 255u);
     EXPECT_EQ(px[2], 0u);
     EXPECT_EQ(px[3], 255u);
-    readback->UnMap();
 }
 
 TEST_F(D3D12FrameCompilerTest, DynamicGpuProfilingToggleAndAllPassTypesTelemetry)
 {
-    DeviceFrameContextInitInfo ctxInfo{};
-    ctxInfo.inflightNum          = 2;
-    ctxInfo.parallelNum          = 2;
-    ctxInfo.deviceEpoch          = 101;
-    ctxInfo.maxRecordingsPerSlot = 8;
-    ctxInfo.gpuProfiling         = false;
-    context.reset(device->CreateFrameContext(ctxInfo));
-    ASSERT_TRUE(context);
+    ResetContext(2, 2, 8, 256, /*gpuProfiling=*/false);
     EXPECT_FALSE(context->IsGpuProfilingEnabled());
 
     const auto computeShader = ComputeShaderOf();
     const auto drawShader    = ShaderOf(true);
-    ASSERT_TRUE(computeShader && drawShader);
+    ASSERT_TRUE(computeShader.IsValid() && drawShader.IsValid());
 
     class NoOpCustomEncoder final : public FrameCustomPassEncoder {
     public:
@@ -2658,13 +2726,18 @@ TEST_F(D3D12FrameCompilerTest, DynamicGpuProfilingToggleAndAllPassTypesTelemetry
 
     const auto buildAllPasses = [&]() {
         FrameGraphBuilder builder;
-        auto              dstBuf = StorageBufferOf();
-        auto              bufRb  = BufferOf(false, 256);
-        auto              rbBuf  = BufferOf(false, 256);
-        const auto        storH  = std::get<GraphBufferHandle>(builder.Import(dstBuf, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
-        const auto        bufRbH = std::get<GraphBufferHandle>(builder.Import(bufRb, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        const auto        rbH    = std::get<GraphBufferHandle>(builder.Import(rbBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        const auto        imgH   = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, drawShader)));
+        auto       dstBuf = StorageBufferOf();
+        auto       bufRb  = BufferOf(false, 256);
+        auto       rbBuf  = BufferOf(false, 256);
+        const auto storH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, dstBuf, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        const auto bufRbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, bufRb, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto rbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, rbBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto imgH = std::get<GraphImageHandle>(builder.Import(ImageOf()));
 
         ClearImagePass clearPass;
         clearPass.image        = imgH;
@@ -2712,28 +2785,28 @@ TEST_F(D3D12FrameCompilerTest, DynamicGpuProfilingToggleAndAllPassTypesTelemetry
 
     const auto run = [&](const std::shared_ptr<const FrozenFrameGraph> &graph) -> FrameCompletion {
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
+        auto       compiled = context->CompileFrame(lease, graph);
         EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
             << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "no-work");
         if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
             return {};
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto start     = std::chrono::steady_clock::now();
         const auto deadline  = start + 5s;
-        auto       collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        auto       collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
         while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
             gputest::PollWait(start);
-            collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+            collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
         }
         EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
         std::array<FrameCompletion, 1> completed;
         const auto                     pollStart = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() < deadline) {
-            if (context->PollCompleted(completed))
+            if (context->PollCompletedFrames(completed))
                 return completed[0];
             gputest::PollWait(pollStart);
         }

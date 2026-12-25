@@ -6,7 +6,9 @@
 #include <framework/window/NativeWindow.h>
 
 namespace sky::editor {
-    EditorRenderer::EditorRenderer() = default;
+    EditorRenderer::EditorRenderer() : host(aurora::MakePlatformRendererHostHooks())
+    {
+    }
 
     EditorRenderer::~EditorRenderer()
     {

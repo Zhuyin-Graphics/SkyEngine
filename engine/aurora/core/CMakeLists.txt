@@ -10,6 +10,8 @@ file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 
 set(RESOURCE_DATA_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/MaterialSchema.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/MeshBuilder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/resource/Skin.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneBloom.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/SceneGi.cpp

@@ -4,7 +4,6 @@
 
 #include "AuroraTestHelper.h"
 
-#include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rdg/DirectFrameContext.h>
 
 using namespace sky;
@@ -15,9 +14,8 @@ TEST_F(AuroraVulkanTest, DirectFrameContextFenceRing)
 {
     auto *device = GetDevice();
 
-    DeviceFrameContextInitInfo info{};
+    DirectFrameContextInitInfo info{};
     info.inflightNum = 2;
-    info.parallelNum = 1;
     std::unique_ptr<DirectFrameContext> ctx(device->CreateDirectFrameContext(info));
     ASSERT_NE(ctx, nullptr);
 

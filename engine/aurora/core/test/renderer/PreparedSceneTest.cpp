@@ -4,12 +4,12 @@
 
 #include "prepare/PreparedScene.h"
 
-#include "resource/ResourceCatalog.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <gtest/gtest.h>
 #include <limits>
+#include <map>
 #include <thread>
 
 using namespace sky;
@@ -40,11 +40,105 @@ namespace {
         view.cameraPosition.x = x;
         return view;
     }
+    struct TestResourceBacking {};
+    struct TestResourceTicket {
+        RenderResourceKey resource;
+    };
+    struct TestFrozenBindings {
+        std::shared_ptr<const std::vector<ResolvedResourceBinding>> cpu;
+    };
+    class TestBindingCatalog {
+    public:
+        explicit TestBindingCatalog(uint64_t epoch) : deviceEpoch(epoch) {}
+        TestResourceTicket Request(const CpuSceneStore &store, ResourceSubscriber sub)
+        {
+            const auto *scene = store.FindScene(sub.entity.scene);
+            if (!scene)
+                return {};
+            const auto *slot = scene->FindEntity(sub.entity.entity);
+            if (!slot)
+                return {};
+            const auto *mesh = scene->registry.Get<SceneMeshComponent>(slot->entity);
+            if (!mesh)
+                return {};
+            const auto &binding = sub.slot == ResourceBindingSlot::MESH ? mesh->mesh : mesh->material;
+            subscribers[{sub.entity.scene.index, sub.entity.scene.generation, sub.entity.entity.index, sub.entity.entity.generation,
+                         static_cast<uint8_t>(sub.slot)}] = {sub, binding.resource};
+            return {binding.resource};
+        }
+        bool IsResident(const RenderResourceKey &key) const
+        {
+            return versions.contains({key.product, key.usageVariant, key.deviceEpoch, key.revision});
+        }
+        std::optional<RendererError> Supply(const TestResourceTicket &ticket, const RenderResourcePayload &payload)
+        {
+            if (payload.resource.deviceEpoch != deviceEpoch || payload.resource != ticket.resource || !IsValidRenderResourceMetadata(payload.metadata)) {
+                return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid resource payload metadata"};
+            }
+            staged[{ticket.resource.product, ticket.resource.usageVariant, ticket.resource.deviceEpoch, ticket.resource.revision}] =
+                std::make_shared<const ResourceVersionData>(ResourceVersionData{payload.resource, payload.format, payload.metadata});
+            return {};
+        }
+        std::optional<RendererError> AdoptResident(const TestResourceTicket &ticket, const RenderResourceKey &key, std::shared_ptr<TestResourceBacking>)
+        {
+            const auto k = std::tuple{key.product, key.usageVariant, key.deviceEpoch, key.revision};
+            const auto it = staged.find(k);
+            if (it == staged.end()) {
+                return RendererError{RendererErrorCode::NOT_READY, "Resource not staged"};
+            }
+            versions[k] = it->second;
+            latest[{key.product, key.usageVariant, key.deviceEpoch}] = it->second;
+            (void)ticket;
+            return {};
+        }
+        TestFrozenBindings Freeze(const CpuSceneStore &store) const
+        {
+            auto out = std::make_shared<std::vector<ResolvedResourceBinding>>();
+            for (const auto &[subKey, entry] : subscribers) {
+                const auto *scene = store.FindScene(entry.first.entity.scene);
+                if (!scene)
+                    continue;
+                const auto *slot = scene->FindEntity(entry.first.entity.entity);
+                if (!slot)
+                    continue;
+                const auto *mesh = scene->registry.Get<SceneMeshComponent>(slot->entity);
+                if (!mesh)
+                    continue;
+                const auto &curBinding = entry.first.slot == ResourceBindingSlot::MESH ? mesh->mesh : mesh->material;
+                if (curBinding.bindingRevision != entry.first.bindingRevision || curBinding.resource != entry.second) {
+                    continue;
+                }
+                const auto k = std::tuple{entry.second.product, entry.second.usageVariant, entry.second.deviceEpoch, entry.second.revision};
+                std::shared_ptr<const ResourceVersionData> selected;
+                if (const auto exact = versions.find(k); exact != versions.end()) {
+                    selected = exact->second;
+                } else if (const auto fallback = latest.find({entry.second.product, entry.second.usageVariant, entry.second.deviceEpoch});
+                           fallback != latest.end()) {
+                    selected = fallback->second;
+                }
+                if (selected) {
+                    out->push_back(ResolvedResourceBinding{entry.first, entry.second, std::move(selected)});
+                }
+            }
+            return {std::move(out)};
+        }
+
+    private:
+        uint64_t deviceEpoch = 1;
+        using SubKey     = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint8_t>;
+        using VersionKey = std::tuple<Uuid, uint64_t, uint64_t, uint64_t>;
+        using LatestKey  = std::tuple<Uuid, uint64_t, uint64_t>;
+        std::map<SubKey, std::pair<ResourceSubscriber, RenderResourceKey>> subscribers;
+        std::map<VersionKey, std::shared_ptr<const ResourceVersionData>>   staged;
+        std::map<VersionKey, std::shared_ptr<const ResourceVersionData>>   versions;
+        std::map<LatestKey, std::shared_ptr<const ResourceVersionData>>    latest;
+    };
+
     class PreparedSceneTest : public testing::Test {
     protected:
         void SetUp() override
         {
-            catalog = std::move(std::get<std::unique_ptr<ResourceCatalog>>(ResourceCatalog::Create({81})));
+            catalog = std::make_unique<TestBindingCatalog>(81);
             Apply({CreateScene{a, {}}, CreateScene{b, {}}, CreateViewport{output, {}}, CreateView{{0, 1}, View()}, CreateView{{1, 1}, View(a, 4)},
                    CreateView{{2, 1}, View(b)}});
         }
@@ -58,20 +152,17 @@ namespace {
             for (auto &retired : result.retirements)
                 ASSERT_TRUE(store.AcknowledgeRetirement(retired));
         }
-        ResourceTicket Request(RenderEntityRef entity, ResourceBindingSlot slot, uint64_t bindingRevision = 1)
+        TestResourceTicket Request(RenderEntityRef entity, ResourceBindingSlot slot, uint64_t bindingRevision = 1)
         {
-            auto r = catalog->Request(store, {entity, slot, bindingRevision, sequence});
-            EXPECT_TRUE(std::holds_alternative<ResourceRequest>(r));
-            return std::holds_alternative<ResourceRequest>(r) ? std::get<ResourceRequest>(r).ticket : ResourceTicket{};
+            return catalog->Request(store, {entity, slot, bindingRevision, sequence});
         }
-        void Ready(const ResourceTicket &ticket, std::optional<AABB> bounds = AABB{Vector3(-0.1f), Vector3(0.1f)}, std::vector<float> lods = {2})
+        void Ready(const TestResourceTicket &ticket, std::optional<AABB> bounds = AABB{Vector3(-0.1f), Vector3(0.1f)}, std::vector<float> lods = {2})
         {
-            const auto status = std::get<ResourceCatalogStatus>(catalog->GetStatus(ticket));
-            if (status.state == RenderResourceState::RESIDENT)
+            if (catalog->IsResident(ticket.resource))
                 return;
             RenderResourcePayload payload{ticket.resource, Name("prepare-test"), std::vector<uint8_t>(16), {bounds, std::move(lods)}};
             ASSERT_FALSE(catalog->Supply(ticket, payload));
-            ASSERT_FALSE(catalog->AdoptResident(ticket, ticket.resource, std::make_shared<ResourceBacking>()));
+            ASSERT_FALSE(catalog->AdoptResident(ticket, ticket.resource, std::make_shared<TestResourceBacking>()));
         }
         void Bind(RenderEntityRef entity)
         {
@@ -141,9 +232,9 @@ namespace {
             const auto *scene = store.FindScene(id.scene);
             return scene->registry.Get<PreparedMesh>(scene->FindEntity(id.entity)->entity)->preparedSequence;
         }
-        CpuSceneStore                    store;
-        std::unique_ptr<ResourceCatalog> catalog;
-        uint64_t                         sequence = 0;
+        CpuSceneStore                       store;
+        std::unique_ptr<TestBindingCatalog> catalog;
+        uint64_t                            sequence = 0;
     };
 } // namespace
 
@@ -327,7 +418,7 @@ TEST_F(PreparedSceneTest, FallbackDefersSubMeshMissingFromPreviousRevision)
                                       {AABB{Vector3(-0.1f), Vector3(0.1f)}, {}, {}, {1u}}};
         EXPECT_EQ(RenderResourceCpuBytes(payload), 16u + sizeof(uint32_t));
         ASSERT_FALSE(catalog->Supply(mTicket, payload));
-        ASSERT_FALSE(catalog->AdoptResident(mTicket, mTicket.resource, std::make_shared<ResourceBacking>()));
+        ASSERT_FALSE(catalog->AdoptResident(mTicket, mTicket.resource, std::make_shared<TestResourceBacking>()));
         Ready(Request({a, {0, 1}}, ResourceBindingSlot::MATERIAL), {}, {});
     }
     auto first = Run();
@@ -350,7 +441,7 @@ TEST_F(PreparedSceneTest, FallbackDefersSubMeshMissingFromPreviousRevision)
     RenderResourcePayload rev2Payload{rev2Ticket.resource, Name("prepare-test"), std::vector<uint8_t>(16),
                                       {AABB{Vector3(-0.1f), Vector3(0.1f)}, {}, {}, {2u}}};
     ASSERT_FALSE(catalog->Supply(rev2Ticket, rev2Payload));
-    ASSERT_FALSE(catalog->AdoptResident(rev2Ticket, rev2Ticket.resource, std::make_shared<ResourceBacking>()));
+    ASSERT_FALSE(catalog->AdoptResident(rev2Ticket, rev2Ticket.resource, std::make_shared<TestResourceBacking>()));
     Apply({});
 
     auto afterUpload = Run();

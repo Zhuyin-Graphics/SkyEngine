@@ -23,8 +23,8 @@ namespace sky::particle {
     };
 
     struct ParticleRenderMesh {
-        Uuid                 id;
-        std::vector<Vector4> vertices; // Non-indexed triangles: 2 float4s per vertex ({pos.xyz, u}, {normal.xyz, v})
+        Uuid                                       id;
+        std::shared_ptr<const std::vector<Vector4>> vertices; // Non-indexed triangles: 2 float4s per vertex ({pos.xyz, u}, {normal.xyz, v})
     };
 
     struct DecodedCpuEmitterRecord {
@@ -78,12 +78,12 @@ namespace sky::particle {
     // Immutable zero-copy per-frame particle snapshot carried on FrameExtensionPayload::snapshot.
     struct ParticleFrameSnapshot final : aurora::SceneExtensionSnapshot<ParticleFrameSnapshot, PARTICLE_FRAME_SNAPSHOT_TYPE> {
         struct RendererEntry {
-            uint32_t             rendererIndex        = 0u;
-            ParticleRendererType type                 = ParticleRendererType::SPRITE;
-            ParticleBlendMode    blend                = ParticleBlendMode::ALPHA;
-            uint32_t             textureResourceIndex = UINT32_MAX;
-            std::vector<Vector4> paramBlock;
-            std::vector<Vector4> meshVertices;
+            uint32_t                                   rendererIndex        = 0u;
+            ParticleRendererType                       type                 = ParticleRendererType::SPRITE;
+            ParticleBlendMode                          blend                = ParticleBlendMode::ALPHA;
+            uint32_t                                   textureResourceIndex = UINT32_MAX;
+            std::vector<Vector4>                       paramBlock;
+            std::shared_ptr<const std::vector<Vector4>> meshVertices;
         };
         struct CpuEntry {
             Uuid                       instanceId;

@@ -67,7 +67,7 @@ namespace sky::aurora {
             return static_cast<MaterialPropertyType>(UINT8_MAX);
     }
 
-    struct MaterialRenderState {
+    struct MaterialAssetRenderState {
         DepthStencil            depthStencil;
         RasterState             rasterState;
         std::vector<BlendState> blendStates;
@@ -78,7 +78,7 @@ namespace sky::aurora {
         Name                              techniqueTag;
         ShaderTechnique                   program;
         std::vector<ShaderParameterAlias> aliases;
-        MaterialRenderState               renderState;
+        MaterialAssetRenderState          renderState;
     };
 
     // Asset tag shells for AssetTraits<T> and CPU-side LOD bounds; GPU storage lives in RenderResourceManager.

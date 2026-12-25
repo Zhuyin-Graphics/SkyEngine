@@ -2,7 +2,7 @@
 
 #include <D3D12CommandPool.h>
 #include <array>
-#include <rdg/D3D12DeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
 
 namespace sky::aurora {
     namespace {

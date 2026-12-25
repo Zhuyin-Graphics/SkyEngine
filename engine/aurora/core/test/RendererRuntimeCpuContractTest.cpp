@@ -1,130 +1,188 @@
+#include "FrameOrchestrator.h"
 #include "RendererRuntime.h"
 #include "graph/FrameFeatureRegistry.h"
 
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/rhi/Instance.h>
+#include <common/MockRenderBackend.h>
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 using namespace sky;
 using namespace sky::aurora;
 
 static_assert(!std::is_aggregate_v<FramePersistentImage>);
-static_assert(!std::is_constructible_v<FramePersistentImage, ImagePtr, std::shared_ptr<const FrameResourceTracking>, FrameContextIdentity>);
+static_assert(!std::is_constructible_v<FramePersistentImage, ImageHandle, std::shared_ptr<const void>, uint32_t>);
 
 namespace {
-    struct CpuCompletionQueueProbe {
-        size_t PollEvents(std::span<CpuCoordinatorEvent> destination)
-        {
-            ++polls;
-            if (destination.empty() || events.empty())
-                return 0;
-            destination[0] = std::move(events.front());
-            events.pop_front();
-            return 1;
+    std::vector<RendererEvent> DrainOrchestratorEvents(FrameOrchestrator &orch)
+    {
+        std::vector<RendererEvent>  out;
+        std::array<RendererEvent, 16> buf;
+        for (;;) {
+            const size_t n = orch.PollEvents(buf);
+            if (n == 0u) {
+                break;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                out.push_back(std::move(buf[i]));
+            }
         }
-        std::deque<CpuCoordinatorEvent> events;
-        size_t                          polls = 0;
-    };
+        return out;
+    }
 
-    struct RendererCompletionSinkProbe {
-        void Push(RendererEvent event)
-        {
-            events.push_back(std::move(event));
+    template <typename Pred>
+    bool WaitUntil(Pred &&pred, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000))
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        std::deque<RendererEvent> events;
-        bool                      failed = false;
-    };
+        return pred();
+    }
 } // namespace
 
-TEST(RendererRuntimeEvents, SuccessfulCpuCompletionsCannotHideStoppedFailure)
+TEST(RendererRuntimeEvents, DeviceLostPublishesFailureBeforeRendererStopped)
 {
-    CpuCompletionQueueProbe cpu;
-    for (const auto sequence : {1U, 2U}) {
-        CpuPacketCompleted completed;
-        completed.application.sequence = sequence;
-        completed.preparationAttempted = true;
-        ASSERT_TRUE(completed.preparation.Succeeded());
-        cpu.events.push_back(std::move(completed));
+    MockRenderBackend     backend;
+    FrameOrchestratorInit init;
+    init.inflightFrames    = 2;
+    init.maxPendingPackets = 4;
+    init.frameWorkers      = 2;
+    init.backgroundWorkers = 1;
+
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
+
+    backend.InjectDeviceLost();
+    auto packet      = std::make_unique<FramePacket>();
+    packet->sequence = 1;
+    packet->commands.emplace_back(CreateScene{{0, 1}, {}});
+    packet->commands.emplace_back(CreateViewport{{0, 1}, {ViewportKind::OFFSCREEN, {4, 4}, PixelFormat::RGBA8_UNORM, 0}});
+    ASSERT_EQ(orch.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
+
+    ASSERT_TRUE(WaitUntil([&] { return orch.GetState() == OrchestratorState::DEVICE_LOST; }));
+    orch.RequestShutdown();
+    orch.Join();
+    ASSERT_EQ(orch.GetState(), OrchestratorState::STOPPED);
+
+    const auto events = DrainOrchestratorEvents(orch);
+    bool       sawFailure = false;
+    bool       sawStopped = false;
+    size_t     failureIdx = 0;
+    size_t     stoppedIdx = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (const auto *f = std::get_if<RendererFailure>(&events[i])) {
+            if (!sawFailure && f->error.code == RendererErrorCode::DEVICE_LOST) {
+                sawFailure = true;
+                failureIdx = i;
+            }
+        } else if (std::holds_alternative<RendererStopped>(events[i])) {
+            sawStopped = true;
+            stoppedIdx = i;
+        }
     }
-    cpu.events.push_back(CpuCoordinatorStopped{RendererError{RendererErrorCode::DEVICE_LOST, "injected terminal failure"}});
-    RendererCompletionSinkProbe sink;
-    sky::aurora::detail::DrainRuntimeCompletions(cpu, sink);
-    ASSERT_EQ(sink.events.size(), 2U);
-    ASSERT_TRUE(std::holds_alternative<RendererFailure>(sink.events[0]));
-    const auto &failure = std::get<RendererFailure>(sink.events[0]);
-    EXPECT_EQ(failure.packetSequence, 0U);
-    EXPECT_EQ(failure.error.code, RendererErrorCode::DEVICE_LOST);
-    EXPECT_EQ(failure.error.message, "injected terminal failure");
-    EXPECT_TRUE(std::holds_alternative<RendererStopped>(sink.events[1]));
-    EXPECT_TRUE(sink.failed);
-    EXPECT_EQ(cpu.polls, 3U);
-    EXPECT_TRUE(cpu.events.empty());
+    EXPECT_TRUE(sawFailure);
+    EXPECT_TRUE(sawStopped);
+    EXPECT_LT(failureIdx, stoppedIdx);
 }
 
 TEST(RendererRuntimeEvents, PacketFailureKeepsItsPriorityAndLaterStoppedRemainsDeliverable)
 {
-    CpuCompletionQueueProbe cpu;
-    CpuPacketCompleted      completed;
-    completed.application.sequence = 7;
-    completed.application.error    = RendererError{RendererErrorCode::INVALID_PACKET, "packet failure"};
-    completed.executionError       = RendererError{RendererErrorCode::DEVICE_LOST, "later failure"};
-    cpu.events.push_back(std::move(completed));
-    cpu.events.push_back(CpuCoordinatorStopped{});
-    RendererCompletionSinkProbe sink;
-    sky::aurora::detail::DrainRuntimeCompletions(cpu, sink);
-    ASSERT_EQ(sink.events.size(), 1U);
-    ASSERT_TRUE(std::holds_alternative<RendererFailure>(sink.events[0]));
-    EXPECT_EQ(std::get<RendererFailure>(sink.events[0]).packetSequence, 7U);
-    EXPECT_EQ(std::get<RendererFailure>(sink.events[0]).error.code, RendererErrorCode::INVALID_PACKET);
-    EXPECT_FALSE(sink.failed);
-    sink.events.clear();
-    sky::aurora::detail::DrainRuntimeCompletions(cpu, sink);
-    ASSERT_EQ(sink.events.size(), 1U);
-    EXPECT_TRUE(std::holds_alternative<RendererStopped>(sink.events[0]));
-    EXPECT_TRUE(cpu.events.empty());
+    MockRenderBackend     backend;
+    FrameOrchestratorInit init;
+    init.inflightFrames    = 2;
+    init.maxPendingPackets = 4;
+    init.frameWorkers      = 2;
+    init.backgroundWorkers = 1;
+
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
+
+    auto bad      = std::make_unique<FramePacket>();
+    bad->sequence = 7;
+    bad->commands.emplace_back(CreateScene{SceneId{0, 0}, {}});
+    ASSERT_EQ(orch.TrySubmit(bad).status, PacketSubmitStatus::ACCEPTED);
+
+    std::vector<RendererEvent> seen;
+    ASSERT_TRUE(WaitUntil([&] {
+        auto batch = DrainOrchestratorEvents(orch);
+        for (auto &ev : batch) {
+            seen.push_back(std::move(ev));
+        }
+        return std::any_of(seen.begin(), seen.end(), [](const RendererEvent &ev) {
+            const auto *f = std::get_if<RendererFailure>(&ev);
+            return f && f->packetSequence == 7u;
+        });
+    }));
+
+    orch.RequestShutdown();
+    orch.Join();
+    const auto tail = DrainOrchestratorEvents(orch);
+    EXPECT_TRUE(std::any_of(tail.begin(), tail.end(), [](const RendererEvent &ev) { return std::holds_alternative<RendererStopped>(ev); }));
 }
 
-TEST(RendererRuntimeEvents, EmptyCpuQueueDoesNotInventAPublicEvent)
+TEST(RendererRuntimeEvents, EmptyOrchestratorQueueDoesNotInventAPublicEvent)
 {
-    CpuCompletionQueueProbe     cpu;
-    RendererCompletionSinkProbe sink;
-    sky::aurora::detail::DrainRuntimeCompletions(cpu, sink);
-    EXPECT_TRUE(sink.events.empty());
-    EXPECT_FALSE(sink.failed);
-    EXPECT_EQ(cpu.polls, 1U);
+    MockRenderBackend     backend;
+    FrameOrchestratorInit init;
+    init.frameWorkers      = 1;
+    init.backgroundWorkers = 1;
+    auto created           = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
+
+    EXPECT_TRUE(DrainOrchestratorEvents(orch).empty());
+    orch.RequestShutdown();
+    orch.Join();
+    const auto tail = DrainOrchestratorEvents(orch);
+    ASSERT_EQ(tail.size(), 1u);
+    EXPECT_TRUE(std::holds_alternative<RendererStopped>(tail[0]));
 }
 
-TEST(RendererRuntimeEvents, RealStoppedCoordinatorDrainsSuccessResultsBeforePublishingStopped)
+TEST(RendererRuntimeEvents, RealStoppedOrchestratorDrainsAcceptedPacketsBeforePublishingStopped)
 {
-    CpuRenderCoordinator cpu;
-    ASSERT_FALSE(cpu.Init({2, 3}));
+    MockRenderBackend     backend;
+    FrameOrchestratorInit init;
+    init.inflightFrames    = 2;
+    init.maxPendingPackets = 4;
+    init.frameWorkers      = 2;
+    init.backgroundWorkers = 1;
+    auto created           = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
+
     for (const auto sequence : {1U, 2U}) {
         auto packet      = std::make_unique<FramePacket>();
         packet->sequence = sequence;
-        ASSERT_EQ(cpu.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
+        ASSERT_EQ(orch.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
     }
-    cpu.RequestShutdown();
-    cpu.Join();
-    ASSERT_EQ(cpu.GetState(), CpuCoordinatorState::STOPPED);
-    RendererCompletionSinkProbe sink;
-    sky::aurora::detail::DrainRuntimeCompletions(cpu, sink);
-    ASSERT_EQ(sink.events.size(), 1U);
-    EXPECT_TRUE(std::holds_alternative<RendererStopped>(sink.events[0]));
-    EXPECT_FALSE(sink.failed);
-    std::array<CpuCoordinatorEvent, 1> remaining;
-    EXPECT_EQ(cpu.PollEvents(remaining), 0U);
+    orch.RequestShutdown();
+    orch.Join();
+    ASSERT_EQ(orch.GetState(), OrchestratorState::STOPPED);
+    const auto events = DrainOrchestratorEvents(orch);
+    ASSERT_FALSE(events.empty());
+    EXPECT_TRUE(std::holds_alternative<RendererStopped>(events.back()));
+    EXPECT_TRUE(DrainOrchestratorEvents(orch).empty());
 }
 
 TEST(RendererConfiguration, UnknownBackendsAreRejectedBeforeBackendAcquisition)

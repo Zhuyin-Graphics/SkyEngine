@@ -115,7 +115,7 @@ namespace sky::aurora {
                                             bool                                         fullscreen);
 
         FrameGraphBuildContext                          &context;
-        DeviceCapability                                 caps;
+        BackendCapabilities                              caps;
         std::optional<FrameError>                        failure;
         SubpassDraft                                     current;
         std::vector<std::pair<AttachmentKey, uint32_t>>  colorSlots;

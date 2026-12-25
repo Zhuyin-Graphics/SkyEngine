@@ -1,4 +1,4 @@
-#include "frame/CpuRenderCoordinator.h"
+#include "prepare/ScenePrepareScheduler.h"
 #include <core/async/ThreadPool.h>
 #include <gtest/gtest.h>
 
@@ -35,15 +35,15 @@ namespace {
         const auto key = SceneAccessOwner(owner);
         desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
                           ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
-                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<SceneMeshComponent>("scene", key, AccessMode::READ),
                           ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
         return desc;
     }
     void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
     {
-        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, SceneMeshComponent>(owner).ForEachDirty(
             [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
-               const RenderMesh &mesh) {
+               const SceneMeshComponent &mesh) {
                 object.world          = transform.world;
                 object.mesh           = mesh.mesh;
                 object.material       = mesh.material;

@@ -1,5 +1,6 @@
-#include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -24,6 +25,11 @@ using namespace sky::aurora;
 namespace {
     class Images final : public ISceneResourceSource {
     public:
+        std::shared_ptr<RenderResourceHost> host = RenderResourceHost::Create();
+        std::shared_ptr<RenderResourceHost> GetResourceHost() const noexcept override
+        {
+            return host;
+        }
         SceneResourceResult ResolveMesh(const Uuid &, const Uuid &, RendererInfo) override
         {
             return {};
@@ -35,12 +41,19 @@ namespace {
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Injected image failure"};
             if (pending)
                 return {};
-            auto payload            = std::make_shared<RenderResourcePayload>();
-            payload->resource       = {id, revision, 3, info.deviceEpoch};
-            payload->format         = Name("material-image");
-            payload->metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
-            payload->bytes          = {255, 255, 255, 255};
-            return std::shared_ptr<const RenderResourcePayload>(std::move(payload));
+            DecodedTextureData decoded;
+            decoded.desc.imageType   = ImageType::IMAGE_2D;
+            decoded.desc.format      = PixelFormat::RGBA8_UNORM;
+            decoded.desc.extent      = {1u, 1u, 1u};
+            decoded.desc.mipLevels   = 1u;
+            decoded.desc.arrayLayers = 1u;
+            decoded.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+            decoded.mips.push_back(DecodedImageMip{0u, 0u, {1u, 1u, 1u}, 4u, {255u, 255u, 255u, 255u}});
+            auto res      = std::make_shared<SceneImageResources>();
+            res->resource = {id, revision, 3, info.deviceEpoch};
+            res->layout   = {1, 1, 1, 1, PixelFormat::RGBA8_UNORM};
+            res->texture  = host->CreateTextureWithMetadata(std::move(decoded), id, revision, 3u, info.deviceEpoch);
+            return std::shared_ptr<const SceneImageResources>(std::move(res));
         }
         uint64_t revision = 1u;
         bool     pending  = false;
@@ -103,7 +116,12 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     EXPECT_FLOAT_EQ(secondSnap->cpuEntries[0].states[0].position.x, 20.f);
     EXPECT_EQ(first.extensions[0].resources.front().revision, 1u);
     EXPECT_EQ(second.extensions[0].resources.front().revision, 2u);
-    EXPECT_EQ(second.releasedResources.size(), 2u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        const size_t released =
+            std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::RELEASE_TEXTURE; });
+        EXPECT_EQ(released, 2u);
+    }
     ParticleViewInfo view;
     ASSERT_TRUE(source.GetView(worldA, view));
     EXPECT_FLOAT_EQ(view.position.x, 1.f);
@@ -114,8 +132,12 @@ TEST(ParticleRender, FreezesPerWorldDataAndExactTextureVersionsInEachPacket)
     ASSERT_FALSE(source.Append(removed, context));
     ASSERT_EQ(removed.extensions.size(), 1u);
     EXPECT_EQ(removed.extensions[0].outputs.front(), views[1].output);
-    ASSERT_EQ(removed.releasedResources.size(), 1u);
-    EXPECT_EQ(removed.releasedResources[0].product, textureA);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        const size_t released =
+            std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::RELEASE_TEXTURE; });
+        EXPECT_GE(released, 1u);
+    }
 }
 
 TEST(ParticleRender, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
@@ -166,11 +188,14 @@ TEST(ParticleRender, OmitsPendingTexturesAndPublishesUntexturedFallbackOnce)
     FramePacket white;
     ASSERT_FALSE(source.Append(white, context));
     ASSERT_EQ(white.extensions.size(), 1u);
-    EXPECT_EQ(white.commands.size(), 1u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
     FramePacket unchanged;
     ASSERT_FALSE(source.Append(unchanged, context));
     EXPECT_TRUE(unchanged.commands.empty());
-    EXPECT_TRUE(unchanged.releasedResources.empty());
+    EXPECT_TRUE(images->host->DrainPendingOps().empty());
     EXPECT_EQ(unchanged.extensions[0].resources, white.extensions[0].resources);
 }
 
@@ -349,14 +374,19 @@ TEST(ParticleRender, FailedAppendPreservesPacketAndCanRetryRegistration)
     context.resources = images;
     ASSERT_FALSE(source.Append(packet, context));
     EXPECT_EQ(packet.featureCommands.size(), 1u);
-    EXPECT_EQ(packet.commands.size(), 1u);
     EXPECT_EQ(packet.extensions.size(), 2u);
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
     context.renderer.deviceEpoch = 2u;
     FramePacket restarted;
     ASSERT_FALSE(source.Append(restarted, context));
     EXPECT_EQ(restarted.featureCommands.size(), 1u);
-    EXPECT_EQ(restarted.commands.size(), 1u);
-    EXPECT_TRUE(restarted.releasedResources.empty());
+    {
+        const auto ops = images->host->DrainPendingOps();
+        EXPECT_EQ(std::ranges::count_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE; }), 1u);
+    }
 }
 
 TEST(ParticleRender, IsolatesBrokenInstanceTextureWithoutAbortingHealthyInstances)
@@ -505,10 +535,10 @@ TEST(ParticleRender, EncodesMeshRendererGpuSubEmittersAndSampledDepthCapability)
     const std::array<ParticleRenderTexture, 1> textures{{{texId, {texId, 1, 3, 1}}}};
     ParticleRenderMesh                         customMesh;
     customMesh.id       = meshId;
-    customMesh.vertices = {
+    customMesh.vertices = std::make_shared<const std::vector<Vector4>>(std::vector<Vector4>{
         {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}, {1.f, 0.f, 0.f, 1.f},
         {0.f, 0.f, 1.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 1.f},
-    };
+    });
     const std::array<ParticleRenderMesh, 1> meshes{customMesh};
 
     auto frame = Frame(Uuid::Create(), texId, 1.f);

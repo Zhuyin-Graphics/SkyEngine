@@ -2,15 +2,14 @@
 
 namespace sky::aurora {
 
-    FrameOperationResult TsaaStage::BuildMotionAndReactiveMask(FrameGraphBuildContext             &context,
-                                                               const PreparedViewData             &view,
-                                                               SceneTsaaRenderer::Session         &session,
-                                                               SceneBlackboard                    &blackboard,
-                                                               DrawBindingContext                 &drawBindings,
-                                                               std::span<const ResolvedRasterDraw> temporalDraws)
+    FrameOperationResult TsaaStage::BuildMotionAndReactiveMask(FrameGraphBuildContext            &context,
+                                                               const PreparedViewData            &view,
+                                                               SceneTsaaRenderer::Session        &session,
+                                                               SceneBlackboard                   &blackboard,
+                                                               DrawBindingContext                &drawBindings,
+                                                               std::span<const PipelineSceneDraw> temporalDraws)
     {
-        auto motion = renderer.Motion(context, view, session, blackboard.sceneDepth, temporalDraws, &drawBindings.SkinningCache(),
-                                      &drawBindings.MaterialSchemaCache(), &drawBindings.InstanceCache());
+        auto motion = renderer.Motion(context, view, session, blackboard.sceneDepth, temporalDraws, drawBindings);
         if (const auto *error = std::get_if<FrameError>(&motion)) {
             return *error;
         }

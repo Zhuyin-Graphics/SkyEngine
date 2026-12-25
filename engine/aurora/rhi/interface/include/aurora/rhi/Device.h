@@ -5,6 +5,8 @@
 #pragma once
 
 #include <aurora/backend/BindlessTypes.h>
+#include <aurora/backend/IRenderBackend.h>
+#include <aurora/rdg/DirectFrameContext.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/CommandBuffer.h>
@@ -22,7 +24,6 @@
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/SubmitInfo.h>
 #include <aurora/rhi/SwapChain.h>
-#include <core/async/ThreadPool.h>
 
 #include <cstdint>
 #include <memory>
@@ -31,10 +32,6 @@
 #include <vector>
 
 namespace sky::aurora {
-
-    class DeviceFrameContext;
-    class DirectFrameContext;
-    struct DeviceFrameContextInitInfo;
 
     enum class TransientHeapClass : uint8_t {
         BUFFER = 0,
@@ -136,8 +133,9 @@ namespace sky::aurora {
 
         virtual PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const = 0;
 
-        virtual DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) = 0;
-        virtual DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) = 0;
+        virtual std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) = 0;
+        virtual DirectFrameContext *CreateDirectFrameContext(const DirectFrameContextInitInfo &info = {}) = 0;
 
         // Optional placement heap hooks for cross-descriptor transient memory aliasing.
         virtual TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &) const

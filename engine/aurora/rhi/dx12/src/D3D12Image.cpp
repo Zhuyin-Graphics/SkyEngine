@@ -2,9 +2,10 @@
 // Created on 2026/04/02.
 //
 
+#include <D3D12Image.h>
+
 #include <D3D12Conversion.h>
 #include <D3D12Device.h>
-#include <D3D12Image.h>
 #include <core/logger/Logger.h>
 
 static const char *TAG = "AuroraDX12";
@@ -13,6 +14,21 @@ namespace sky::aurora {
     const Device *D3D12Image::GetDevice() const noexcept
     {
         return &device;
+    }
+
+    D3D12_RESOURCE_STATES D3D12Image::GetTrackedState(uint32_t subresource) const noexcept
+    {
+        if (!trackedStates || subresource >= trackedStateCount) {
+            return D3D12_RESOURCE_STATE_COMMON;
+        }
+        return static_cast<D3D12_RESOURCE_STATES>(trackedStates[subresource].load(std::memory_order_acquire));
+    }
+
+    void D3D12Image::SetTrackedState(uint32_t subresource, D3D12_RESOURCE_STATES state) noexcept
+    {
+        if (trackedStates && subresource < trackedStateCount) {
+            trackedStates[subresource].store(static_cast<uint32_t>(state), std::memory_order_release);
+        }
     }
 
     D3D12Image::D3D12Image(D3D12Device &dev) : device(dev)
@@ -87,6 +103,11 @@ namespace sky::aurora {
             return false;
         }
         allocation.Attach(pAlloc);
+        trackedStateCount = std::max(1u, mipLevels) * std::max(1u, arrayLayers);
+        trackedStates     = std::make_unique<std::atomic<uint32_t>[]>(trackedStateCount);
+        for (uint32_t i = 0; i < trackedStateCount; ++i) {
+            trackedStates[i].store(static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON), std::memory_order_relaxed);
+        }
 
 #if SKY_ENABLE_RESOURCE_NAME
         if (desc.name != nullptr && resource) {

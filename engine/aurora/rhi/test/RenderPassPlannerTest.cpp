@@ -59,8 +59,11 @@ namespace {
         GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &) override { return nullptr; }
         ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &) override { return nullptr; }
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat) const override { return {}; }
-        DeviceFrameContext     *CreateFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
-        DirectFrameContext     *CreateDirectFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>> CreateRenderBackend(const RenderBackendInit &) override
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
+        DirectFrameContext     *CreateDirectFrameContext(const DirectFrameContextInitInfo &) override { return nullptr; }
         Queue                  *GetQueue(QueueType) override { return nullptr; }
         CommandPool            *CreateCommandPool(QueueType) override { return nullptr; }
         bool                    OnInit(const DeviceInit &) override { return true; }
@@ -101,15 +104,16 @@ namespace {
         return img;
     }
 
-    FrameGraphImage MakeImportedColor(DummyTbdrDevice &dev, PixelFormat fmt, uint32_t w, uint32_t h, ImageUsageFlags extra = {})
+    FrameGraphImage MakeImportedColor(DummyTbdrDevice &, PixelFormat fmt, uint32_t w, uint32_t h, ImageUsageFlags extra = {})
     {
+        static uint32_t nextImageIndex = 1;
         Image::Descriptor desc;
         desc.format = fmt;
         desc.extent = {w, h, 1};
         desc.usage  = ImageUsageFlagBit::RENDER_TARGET | extra;
         desc.memory = MemoryType::GPU_ONLY;
         FrameGraphImage img;
-        img.image       = ImagePtr(dev.CreateImage(desc));
+        img.image       = ImageHandle{nextImageIndex++, 1, 1};
         img.descriptor  = desc;
         img.initial     = ImageLayout::UNDEFINED;
         img.final       = ImageLayout::TRANSFER_SRC;
@@ -117,8 +121,9 @@ namespace {
         return img;
     }
 
-    ShaderPtr MakeDeferredInputShader(std::initializer_list<uint32_t> slots)
+    std::pair<ShaderHandle, ShaderReflection> MakeDeferredInputShader(FrameGraphData &data, std::initializer_list<uint32_t> slots)
     {
+        static uint32_t nextShaderIndex = 1;
         ShaderReflection refl;
         refl.complete     = true;
         refl.kind         = ShaderReflectionKind::PROGRAM;
@@ -141,7 +146,9 @@ namespace {
             refl.nativeBindings.push_back({1, binding, ShaderStageFlagBit::FS, binding, ShaderNativeCategory::DESCRIPTOR, 1, 1});
             ++binding;
         }
-        return ShaderPtr(new DummyInputShader(std::move(refl)));
+        const ShaderHandle handle{nextShaderIndex++, 1, 1};
+        data.shaders.push_back({handle, std::make_shared<const ShaderReflection>(refl)});
+        return {handle, std::move(refl)};
     }
 } // namespace
 
@@ -150,10 +157,10 @@ TEST(RenderPassPlannerTest, ClustersIndependentPassOutOfDeferredChainAndDerivesM
     DummyTbdrDevice device;
     FrameGraphData  data;
     // Buffers 0 & 1 for an intervening independent BufferCopyPass.
-    Buffer::Descriptor srcDesc{256, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY};
-    Buffer::Descriptor dstDesc{256, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_ONLY};
-    data.buffers.push_back({BufferPtr(device.CreateBuffer(srcDesc)), 256, CopyBufferState::COPY_SOURCE, CopyBufferState::COPY_SOURCE, true});
-    data.buffers.push_back({BufferPtr(device.CreateBuffer(dstDesc)), 256, CopyBufferState::COMMON, CopyBufferState::COPY_DESTINATION, false});
+    data.buffers.push_back({BufferHandle{1, 1, 1}, BufferUsageFlagBit::TRANSFER_SRC, 256, CopyBufferState::COPY_SOURCE, CopyBufferState::COPY_SOURCE,
+                            true});
+    data.buffers.push_back({BufferHandle{2, 1, 1}, BufferUsageFlagBit::TRANSFER_DST, 256, CopyBufferState::COMMON, CopyBufferState::COPY_DESTINATION,
+                            false});
 
     // Images: 0=Albedo (transient), 1=Normal (transient), 2=Depth (transient), 3=SceneColor (imported export).
     data.images.push_back(MakeTransientColor(PixelFormat::RGBA8_UNORM, 128, 128));
@@ -189,14 +196,15 @@ TEST(RenderPassPlannerTest, ClustersIndependentPassOutOfDeferredChainAndDerivesM
             {1, GraphImageHandle{kGraphId, 1}, {}},
         };
         RasterDraw draw;
-        draw.shader              = MakeDeferredInputShader({0, 1});
-        draw.command.vertexCount = 3;
+        auto [shaderHandle, shaderRefl] = MakeDeferredInputShader(data, {0, 1});
+        draw.shader                     = shaderHandle;
+        draw.command.vertexCount        = 3;
         RasterBindingDraft draft;
         draft.inputAttachments = {
             {1, 0, GraphImageHandle{kGraphId, 0}, {}},
             {1, 1, GraphImageHandle{kGraphId, 1}, {}},
         };
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, shaderRefl, std::move(draft))));
         lighting.draws.push_back(std::move(draw));
         data.passes.push_back(std::move(lighting));
     }
@@ -254,7 +262,14 @@ TEST(RenderPassPlannerTest, ClustersIndependentPassOutOfDeferredChainAndDerivesM
     FrameTransientPool         pool(device, {.objects = 16, .bytes = 1024 * 1024, .aliasingMode = TransientAliasingMode::OBJECT});
     FrameTransientAcquireHints hints{plan.scheduledBufferLifetimes, plan.scheduledImageLifetimes, plan.memorylessImages,
                                      plan.transientInputAttachmentImages};
-    auto acquired = pool.Acquire(graph.GetData(), analysis, 1, &hints);
+    ResolvedFrameGraphHandles resolved;
+    resolved.buffers.resize(graph.GetData().buffers.size());
+    resolved.buffers[0] = BufferPtr(device.CreateBuffer({256, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY}));
+    resolved.buffers[1] = BufferPtr(device.CreateBuffer({256, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_ONLY}));
+    resolved.images.resize(graph.GetData().images.size());
+    resolved.images[3] = ImagePtr(device.CreateImage(graph.GetData().images[3].descriptor));
+    device.dramAllocations = 0;
+    auto acquired = pool.Acquire(graph.GetData(), analysis, 1, &hints, &resolved);
     ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(acquired));
     const auto &bindings = std::get<FrameResourceBindings>(acquired);
     EXPECT_EQ(bindings.transientPhysicalBytes, 0u);
@@ -607,12 +622,15 @@ TEST(RenderPassPlannerTest, RejectsMergeWhenEarlierSubpassSampledIncomingDepthAt
             refl.declarations.push_back(res);
             refl.nativeBindings.push_back({1, 0, ShaderStageFlagBit::FS, 0, ShaderNativeCategory::DESCRIPTOR, 1, 1});
 
+            const ShaderHandle depthSampleShader{100 + (readOnlyDepth ? 1u : 0u), 1, 1};
+            data.shaders.push_back({depthSampleShader, std::make_shared<const ShaderReflection>(refl)});
+
             RasterDraw draw;
-            draw.shader              = ShaderPtr(new DummyInputShader(std::move(refl)));
+            draw.shader              = depthSampleShader;
             draw.command.vertexCount = 3;
             RasterBindingDraft draft;
             draft.images.push_back({1u, 0u, GraphImageHandle{kGraphId, 1}, {}});
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(draft))));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, refl, std::move(draft))));
 
             FrameRasterPass p1;
             p1.colors = {{GraphImageHandle{kGraphId, 0}, LoadOp::LOAD, StoreOp::STORE}};

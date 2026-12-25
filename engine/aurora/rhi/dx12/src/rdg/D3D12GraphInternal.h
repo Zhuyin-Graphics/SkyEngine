@@ -91,24 +91,26 @@ namespace sky::aurora {
         };
         using D3D12BindingCache = std::map<const FrameBindingGroup *, std::vector<D3D12DescriptorTable>, FrameBindingGroupLess>;
 
-        std::variant<FrameError, D3D12ResolvedBindings> ResolveD3D12Bindings(D3D12Device                  &device,
-                                                                             D3D12DeviceFrameContext      &context,
-                                                                             const DeviceFrameLease       &lease,
-                                                                             D3D12Shader                  *shader,
-                                                                             const FrameBindingGroups     &groups,
-                                                                             std::span<D3D12Buffer *const> buffers,
-                                                                             std::span<D3D12Image *const>  images,
-                                                                             D3D12FrameEncoder            &encoder,
-                                                                             D3D12BindingCache            &cache);
+        std::variant<FrameError, D3D12ResolvedBindings> ResolveD3D12Bindings(D3D12Device                     &device,
+                                                                             D3D12RenderBackend              &backend,
+                                                                             BackendFrameSlot                 slot,
+                                                                             const ResolvedFrameGraphHandles &resolved,
+                                                                             D3D12Shader                     *shader,
+                                                                             const FrameBindingGroups        &groups,
+                                                                             std::span<D3D12Buffer *const>    buffers,
+                                                                             std::span<D3D12Image *const>     images,
+                                                                             D3D12FrameEncoder               &encoder,
+                                                                             D3D12BindingCache               &cache);
 
-        std::variant<FrameError, D3D12ComputeStep> ResolveD3D12Compute(D3D12Device                  &device,
-                                                                       D3D12DeviceFrameContext      &context,
-                                                                       const DeviceFrameLease       &lease,
-                                                                       const FrameComputePass       &pass,
-                                                                       std::span<D3D12Buffer *const> buffers,
-                                                                       std::span<D3D12Image *const>  images,
-                                                                       D3D12FrameEncoder            &encoder,
-                                                                       D3D12BindingCache            &cache);
+        std::variant<FrameError, D3D12ComputeStep> ResolveD3D12Compute(D3D12Device                     &device,
+                                                                       D3D12RenderBackend              &backend,
+                                                                       BackendFrameSlot                 slot,
+                                                                       const ResolvedFrameGraphHandles &resolved,
+                                                                       const FrameComputePass          &pass,
+                                                                       std::span<D3D12Buffer *const>    buffers,
+                                                                       std::span<D3D12Image *const>     images,
+                                                                       D3D12FrameEncoder               &encoder,
+                                                                       D3D12BindingCache               &cache);
 
         struct ReadOnlyDepthTarget {
             uint32_t logical     = UINT32_MAX;
@@ -118,12 +120,13 @@ namespace sky::aurora {
 
         class D3D12CompileState final {
         public:
-            D3D12CompileState(D3D12Device              &device,
-                              D3D12DeviceFrameContext  &context,
-                              const DeviceFrameLease   &lease,
-                              const FrameGraphData     &data,
-                              const FrameGraphAnalysis &analysis)
-                : device(device), context(context), lease(lease), data(data), analysis(analysis)
+            D3D12CompileState(D3D12Device                     &device,
+                              D3D12RenderBackend              &backend,
+                              BackendFrameSlot                 slot,
+                              const ResolvedFrameGraphHandles &resolved,
+                              const FrameGraphData            &data,
+                              const FrameGraphAnalysis        &analysis)
+                : device(device), backend(backend), slot(slot), resolvedHandles(resolved), data(data), analysis(analysis)
             {
             }
 
@@ -187,8 +190,9 @@ namespace sky::aurora {
             D3D12CompileResult        Finish(std::shared_ptr<const FrozenFrameGraph> graph);
 
             D3D12Device                                    &device;
-            D3D12DeviceFrameContext                        &context;
-            const DeviceFrameLease                         &lease;
+            D3D12RenderBackend                             &backend;
+            BackendFrameSlot                                slot;
+            const ResolvedFrameGraphHandles                &resolvedHandles;
             const FrameGraphData                           &data;
             const FrameGraphAnalysis                       &analysis;
             std::unique_ptr<D3D12CompiledFrame>             plan         = std::make_unique<D3D12CompiledFrame>();

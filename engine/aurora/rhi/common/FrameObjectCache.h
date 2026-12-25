@@ -6,11 +6,14 @@
 
 #include <cstdint>
 #include <functional>
-#include <string_view>
 #include <list>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 
 namespace sky::aurora {
     namespace detail {
@@ -142,7 +145,6 @@ namespace sky::aurora {
                          uint32_t                    subpass           = 0,
                          bool                        useDescriptorHeap = false,
                          std::span<const BlendState> resolvedBlends    = {})
-            : shader(source.shader)
         {
             valid = GraphicsPipelineKey::TryBuild(source, format, epoch, scope, subpass, key, useDescriptorHeap, resolvedBlends);
         }
@@ -155,8 +157,6 @@ namespace sky::aurora {
             return !valid || key == other.key;
         }
 
-        // Retains the owning shader so pointer addresses cannot ABA-alias while cached.
-        ShaderPtr           shader;
         GraphicsPipelineKey key;
         bool                valid = false;
     };
@@ -169,19 +169,17 @@ namespace sky::aurora {
     using FramePipelineCache = FrameObjectCache<FramePipelineKey, CounterPtr<GraphicsPipeline>, FramePipelineKeyHash>;
 
     struct FrameComputePipelineKey {
-        ShaderPtr shader;
-        uint64_t  epoch             = 0;
-        bool      useDescriptorHeap = false;
+        ShaderHandle shader;
+        uint64_t     epoch             = 0;
+        bool         useDescriptorHeap = false;
 
-        bool operator==(const FrameComputePipelineKey &other) const
-        {
-            return shader.Get() == other.shader.Get() && epoch == other.epoch && useDescriptorHeap == other.useDescriptorHeap;
-        }
+        bool operator==(const FrameComputePipelineKey &other) const = default;
     };
     struct FrameComputePipelineKeyHash {
         size_t operator()(const FrameComputePipelineKey &key) const noexcept
         {
-            const uint64_t mixed = detail::MixHash64(key.epoch, reinterpret_cast<uintptr_t>(key.shader.Get()));
+            uint64_t mixed = detail::MixHash64(key.epoch, (static_cast<uint64_t>(key.shader.generation) << 32u) | key.shader.index);
+            mixed          = detail::MixHash64(mixed, key.shader.epoch);
             return static_cast<size_t>(detail::MixHash64(mixed, key.useDescriptorHeap ? 1ull : 0ull));
         }
     };

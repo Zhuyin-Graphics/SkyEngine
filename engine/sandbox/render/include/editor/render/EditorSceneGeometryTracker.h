@@ -41,6 +41,10 @@ namespace sky::editor {
     {
         if (!part.surface.SupportsGeometry())
             return false;
+        if (!resources.meshes.empty()) {
+            const uint32_t subCount = std::max<uint32_t>(1u, resources.lod0SubMeshCount);
+            return part.meshHandle.IsValid() && part.part < subCount;
+        }
         const auto payload =
             std::ranges::find_if(resources.payloads, [&](const auto &value) { return value && value->resource == part.mesh.resource; });
         if (payload == resources.payloads.end() || !(*payload)->mesh || (*payload)->mesh->lods.empty())
@@ -62,6 +66,9 @@ namespace sky::editor {
     // Editor-owned observer maintaining incremental CPU picking/highlight snapshots from RenderSceneBridge.
     class EditorSceneGeometryTracker final : public aurora::ISceneBridgeObserver {
     public:
+        EditorSceneGeometryTracker() = default;
+        ~EditorSceneGeometryTracker() override;
+
         void SetEnabled(aurora::RenderSceneBridge *bridge, bool enabled);
         void Reset();
 
@@ -81,6 +88,8 @@ namespace sky::editor {
 
     private:
         SceneGeometryInstance MakeInstance(aurora::SceneActorGeometryRecord record);
+        void                  UpdateCpuGeometrySubscriptions();
+        void                  ReleaseCpuGeometrySubscriptions();
 
         bool                                         enabled                = false;
         uint64_t                                     geometryRevision       = 0;
@@ -90,6 +99,7 @@ namespace sky::editor {
         std::shared_ptr<const SceneGeometrySnapshot> snapshot;
         std::map<Uuid, uint32_t>                     snapshotIndex;
         std::map<Uuid, uint64_t>                     instanceGenerations;
+        std::vector<aurora::RenderMesh>              subscribedMeshes;
 
         // Per-sync transient state populated between Begin/End callbacks.
         uint64_t                                             pendingSourceRevision = 0;

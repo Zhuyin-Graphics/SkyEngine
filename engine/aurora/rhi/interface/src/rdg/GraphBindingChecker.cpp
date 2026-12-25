@@ -44,12 +44,12 @@ namespace sky::aurora {
         return view;
     }
 
-    std::vector<uint32_t> ResolveComputeDynamicOffsets(const FrameComputePass &pass, uint32_t set)
+    std::vector<uint32_t> ResolveComputeDynamicOffsets(const FrameComputePass &pass, const ShaderReflection &reflection, uint32_t set)
     {
         const auto                                   bindings = ResolveComputeBindings(pass);
         const FrameBindingLookup<FrameBufferBinding> buffers(bindings.buffers);
         std::vector<std::pair<uint32_t, uint32_t>>   ordered;
-        for (const auto &resource : pass.shader->GetReflection().resources) {
+        for (const auto &resource : reflection.resources) {
             if (resource.set != set ||
                 (resource.type != ShaderResourceType::UNIFORM_BUFFER_DYNAMIC && resource.type != ShaderResourceType::STORAGE_BUFFER_DYNAMIC))
                 continue;
@@ -177,7 +177,7 @@ namespace sky::aurora {
         std::optional<FrameError>
         ValidateComputeBindings(const FrameComputePass &pass, const ShaderReflection &reflection, const ComputeBindingDraft &bindings)
         {
-            if (!pass.shader)
+            if (!pass.shader.IsValid())
                 return MakeCompileError("Compute pass requires a shader");
             if (const auto *indirect = std::get_if<ComputeIndirectDispatch>(&pass.dispatch)) {
                 const auto &arguments = indirect->arguments;
@@ -206,7 +206,7 @@ namespace sky::aurora {
                 switch (resource.type) {
                 case ShaderResourceType::SAMPLER: {
                     const auto *found = samplers.Find(resource.set, resource.binding);
-                    if (!found || !found->sampler || resource.sampler != ShaderSamplerType::REGULAR)
+                    if (!found || !found->sampler.IsValid() || resource.sampler != ShaderSamplerType::REGULAR)
                         return MakeCompileError("Missing compute sampler binding");
                     break;
                 }
@@ -345,7 +345,7 @@ namespace sky::aurora {
 
     std::optional<FrameError> ValidateRasterBindings(const RasterDraw &draw, const ShaderReflection &reflection) noexcept
     {
-        if (const auto error = ValidateBindingGroups(draw.shader.Get(), draw.groups))
+        if (const auto error = ValidateBindingGroups(draw.shader, draw.groups))
             return *error;
         const auto bindings = ResolveRasterBindings(draw);
         return rdg_detail::ValidateRasterBindingsImpl(draw, reflection, bindings);
@@ -356,8 +356,8 @@ namespace sky::aurora {
         auto blend = [](const BlendState &s) {
             return std::tuple{s.blendEn, s.writeMask, s.srcColor, s.dstColor, s.srcAlpha, s.dstAlpha, s.colorBlendOp, s.alphaBlendOp};
         };
-        if (a.shader.Get() != b.shader.Get())
-            return std::less<const Shader *>{}(a.shader.Get(), b.shader.Get());
+        if (a.shader != b.shader)
+            return a.shader < b.shader;
         if (blend(a.blend) != blend(b.blend))
             return blend(a.blend) < blend(b.blend);
         if (a.blendStates.size() != b.blendStates.size())

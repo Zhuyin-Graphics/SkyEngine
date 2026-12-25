@@ -23,8 +23,7 @@ namespace sky::aurora {
             const GraphImageHandle activeDepth =
                 blackboard.stableDepth.graph != 0 ? blackboard.stableDepth : blackboard.sceneDepth;
             return renderer.Render(context, blackboard.target, blackboard.stableViewProjection, activeDepth, view.view.depthMode,
-                                   blackboard.highlightStyle, blackboard.selectedDraws, &drawBindings.SkinningCache(),
-                                   &drawBindings.InstanceCache());
+                                   blackboard.highlightStyle, blackboard.selectedDraws, &drawBindings);
         }
 
         void Reset()

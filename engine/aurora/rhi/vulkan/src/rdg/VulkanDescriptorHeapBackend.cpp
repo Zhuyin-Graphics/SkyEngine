@@ -8,7 +8,7 @@
 #include <VulkanSampler.h>
 #include <VulkanShader.h>
 #include <aurora/rdg/FrameBindingLookup.h>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
 
 #include <algorithm>
 #include <array>
@@ -50,8 +50,8 @@ namespace sky::aurora {
             }
 
             std::variant<FrameError, VulkanFrameBindings>
-            ResolveBindings(VulkanDeviceFrameContext                   &context,
-                            const DeviceFrameLease                     &lease,
+            ResolveBindings(VulkanRenderBackend                        &backend,
+                            BackendFrameSlot                            slot,
                             VulkanGraphResources                       &resources,
                             VulkanShader                               &shader,
                             const FrameBindingGroups                   &groups,
@@ -81,8 +81,6 @@ namespace sky::aurora {
                 std::vector<VkDeviceAddressRangeEXT>     addrRanges;
                 std::vector<VkResourceDescriptorInfoEXT> resInfos;
                 std::vector<VkHostAddressRangeEXT>       resDsts;
-                std::vector<VkSamplerCreateInfo>         smpInfos;
-                std::vector<VkHostAddressRangeEXT>       smpDsts;
 
                 uint32_t totalMaxResources = 0u;
                 uint32_t totalMaxSamplers  = 0u;
@@ -98,14 +96,11 @@ namespace sky::aurora {
                 addrRanges.reserve(totalMaxResources);
                 resInfos.reserve(totalMaxResources);
                 resDsts.reserve(totalMaxResources);
-                smpInfos.reserve(totalMaxSamplers);
-                smpDsts.reserve(totalMaxSamplers);
 
                 // Deduplicate identical physical-set binding groups per compiled frame, matching DescriptorSet caching.
                 std::array<bool, MAX_SHADER_SETS>                                            setNeedsWrite{};
                 std::array<VulkanGraphResources::HeapSetCacheKey, MAX_SHADER_SETS>           setCacheKeys{};
                 std::array<uint8_t *, MAX_SHADER_SETS>                                       setResMapped{};
-                std::array<uint8_t *, MAX_SHADER_SETS>                                       setSmpMapped{};
 
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     const uint32_t resCount = mappingPlan.setCounts[set].resources;
@@ -157,21 +152,49 @@ namespace sky::aurora {
                         continue;
                     }
 
-                    auto sliceRes = context.AllocateDescriptorHeapSlice(lease, resCount, smpCount);
-                    if (const auto *err = std::get_if<FrameError>(&sliceRes)) {
-                        return *err;
+                    if (resCount > 0u) {
+                        auto sliceRes = backend.AllocateDescriptorHeapSlice(slot, resCount, 0u);
+                        if (const auto *err = std::get_if<FrameError>(&sliceRes)) {
+                            return *err;
+                        }
+                        const auto slice                  = std::get<VulkanDescriptorHeapSlice>(sliceRes);
+                        result.heapPush.resourceBase[set] = slice.resourceBase;
+                        setResMapped[set]                 = slice.resourceMapped;
                     }
-                    const auto slice                  = std::get<VulkanDescriptorHeapSlice>(sliceRes);
-                    result.heapPush.resourceBase[set] = slice.resourceBase;
-                    result.heapPush.samplerBase[set]  = slice.samplerBase;
-                    setNeedsWrite[set]                = true;
-                    setCacheKeys[set]                 = std::move(key);
-                    setResMapped[set]                 = slice.resourceMapped;
-                    setSmpMapped[set]                 = slice.samplerMapped;
+                    if (smpCount > 0u) {
+                        std::vector<VkSamplerCreateInfo> setSamplers(smpCount);
+                        std::vector<bool>                filled(smpCount, false);
+                        for (const auto &mapSlot : mappingPlan.slots) {
+                            if (mapSlot.physicalSet != set || !mapSlot.isSampler) {
+                                continue;
+                            }
+                            if (mapSlot.count != 1u || mapSlot.localSlot >= smpCount) {
+                                return FrameError{FrameErrorCode::UNSUPPORTED, "Graph descriptor arrays are not supported"};
+                            }
+                            const auto found =
+                                std::ranges::find_if(groupData.samplers, [&](const auto &v) { return v.binding == mapSlot.logicalBinding; });
+                            Sampler *rawSmp = found == groupData.samplers.end() ? nullptr : resources.FindSampler(found->sampler);
+                            if (!rawSmp || rawSmp->GetDevice() != &device) {
+                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing or foreign logical sampler"};
+                            }
+                            setSamplers[mapSlot.localSlot] = static_cast<const VulkanSampler *>(rawSmp)->GetNativeCreateInfo();
+                            filled[mapSlot.localSlot]      = true;
+                        }
+                        if (std::ranges::any_of(filled, [](bool ok) { return !ok; })) {
+                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Incomplete Vulkan descriptor heap sampler set"};
+                        }
+                        auto smpBaseRes = backend.AcquireDescriptorHeapSamplerTable(slot, setSamplers);
+                        if (const auto *err = std::get_if<FrameError>(&smpBaseRes)) {
+                            return *err;
+                        }
+                        result.heapPush.samplerBase[set] = std::get<uint32_t>(smpBaseRes);
+                    }
+                    setNeedsWrite[set] = true;
+                    setCacheKeys[set]  = std::move(key);
                 }
 
                 for (const auto &slot : mappingPlan.slots) {
-                    if (!setNeedsWrite[slot.physicalSet]) {
+                    if (!setNeedsWrite[slot.physicalSet] || slot.isSampler) {
                         continue;
                     }
                     if (slot.count != 1u) {
@@ -182,19 +205,6 @@ namespace sky::aurora {
                     }
                     const auto &use       = groups[slot.logicalSet];
                     const auto &groupData = use.group->GetData();
-
-                    if (slot.isSampler) {
-                        const auto found = std::ranges::find_if(groupData.samplers, [&](const auto &v) { return v.binding == slot.logicalBinding; });
-                        if (found == groupData.samplers.end() || !found->sampler || found->sampler->GetDevice() != &device) {
-                            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing or foreign logical sampler"};
-                        }
-                        const auto    *vkSmp = static_cast<const VulkanSampler *>(found->sampler.Get());
-                        const uint32_t index = result.heapPush.samplerBase[slot.physicalSet] + slot.localSlot;
-                        smpInfos.push_back(vkSmp->GetNativeCreateInfo());
-                        smpDsts.push_back({setSmpMapped[slot.physicalSet] + uint64_t(index) * metrics.samplerStride,
-                                           static_cast<size_t>(metrics.samplerDescriptorSize)});
-                        continue;
-                    }
 
                     const bool uniform =
                         slot.type == ShaderResourceType::UNIFORM_BUFFER || slot.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
@@ -279,13 +289,6 @@ namespace sky::aurora {
                         return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
                     }
                 }
-                if (!smpInfos.empty()) {
-                    const VkResult status = fn.vkWriteSamplerDescriptorsEXT(device.GetNativeHandle(), static_cast<uint32_t>(smpInfos.size()),
-                                                                            smpInfos.data(), smpDsts.data());
-                    if (status != VK_SUCCESS) {
-                        return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
-                    }
-                }
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     if (setNeedsWrite[set]) {
                         resources.heapSetCache.emplace(
@@ -295,8 +298,8 @@ namespace sky::aurora {
                 }
                 return result;
 #else
-                (void)context;
-                (void)lease;
+                (void)backend;
+                (void)slot;
                 (void)resources;
                 (void)shader;
                 (void)groups;

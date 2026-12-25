@@ -101,7 +101,8 @@ class ShaderHeaderExportTest(unittest.TestCase):
         self.assertEqual(error, '')
         exported = {name.rsplit('/', 1)[-1]: text for _, name, text in exports}
         self.assertIn('[AuroraResource(2, 0, "aurora/pipeline/MaterialBlock.h")]', exported['MaterialBlock.h'])
-        self.assertIn('[AuroraResource(3, 1, "aurora/pipeline/SceneSurfaceBatch.h")]', exported['SceneSurfaceBatch.h'])
+        self.assertIn('[AuroraResource(3, 0, "aurora/pipeline/SceneObjectBatch.h")]', exported['SceneObjectBatch.h'])
+        self.assertIn('[[vk::binding(0, 3)]] StructuredBuffer<float4> gSceneObjects', exported['SceneObjectBatch.h'])
         self.assertIn('[[vk::binding(3, 3)]] StructuredBuffer<float4> gSkinningPalette', exported['SkinningBatch.h'])
         for declaration in ('SelectionMaskPass', 'SelectionOutlinePass'):
             selection = next(text for _, name, text in exports if name.endswith('/' + declaration + '.h'))

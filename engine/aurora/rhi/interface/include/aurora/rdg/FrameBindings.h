@@ -34,10 +34,11 @@ namespace sky::aurora {
         bool operator()(const FrameBindingGroup *, const FrameBindingGroup *) const noexcept;
     };
 
-    FrameOperationResult                            SetRasterBindings(RasterDraw &, RasterBindingDraft);
-    std::variant<FrameError, FrameBindingGroupUse>  FreezeRasterBindingGroup(ShaderPtr, uint32_t set, RasterBindingDraft);
-    FrameOperationResult                            SetComputeBindings(FrameComputePass &, ComputeBindingDraft);
-    std::optional<FrameError> ValidateBindingGroups(const Shader *, const FrameBindingGroups &) noexcept;
+    FrameOperationResult SetRasterBindings(RasterDraw &, const ShaderReflection &, RasterBindingDraft);
+    std::variant<FrameError, FrameBindingGroupUse>
+                              FreezeRasterBindingGroup(ShaderHandle, const ShaderReflection &, uint32_t set, RasterBindingDraft);
+    FrameOperationResult      SetComputeBindings(FrameComputePass &, ComputeBindingDraft);
+    std::optional<FrameError> ValidateBindingGroups(ShaderHandle, const FrameBindingGroups &) noexcept;
     // Resolved values are compilation-local; validate group shape before using them.
     RasterBindingDraft  ResolveRasterBindings(const RasterDraw &);
     ComputeBindingDraft ResolveComputeBindings(const FrameComputePass &);
@@ -45,6 +46,6 @@ namespace sky::aurora {
     // Requires successful graph analysis. RGBA32F sampling is conservative across overlapping active stages;
     // reflection does not yet identify individual image/sampler pairs.
     std::optional<FrameError>
-    ValidateFrameFormatFeatures(const FrameGraphData &, const FrameGraphAnalysis &, const std::function<PixelFormatFeatureFlags(PixelFormat)> &);
+    ValidateFrameFormatFeatures(const FrameGraphData &, const FrameGraphAnalysis &, const std::function<PixelFormatFeatureFlags(PixelFormat)> &) noexcept;
 
 } // namespace sky::aurora

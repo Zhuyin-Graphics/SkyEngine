@@ -2,7 +2,7 @@
 // Created on 2026/12/22.
 //
 
-#include <aurora/adaptor/ShaderCacheHost.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
@@ -191,7 +191,7 @@ namespace {
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override { return OnPrepare(context); }
         FrameOperationResult OnPrepare(FrameFeaturePrepareContext &context) override
         {
-            if (shader) {
+            if (shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             auto files = std::make_shared<ShaderFileSystem>();
@@ -226,7 +226,7 @@ float4 FSMain(VSOut i) : SV_Target {
             if (const auto *err = std::get_if<FrameError>(&created)) {
                 return *err;
             }
-            shader = std::get<ShaderPtr>(std::move(created));
+            shader = std::get<ShaderHandle>(std::move(created));
             return FrameOperationComplete{};
         }
 
@@ -244,7 +244,7 @@ float4 FSMain(VSOut i) : SV_Target {
                                           const SceneStageViewContext &stage,
                                           const FrameExtensionPayload &) override
         {
-            if (!shader) {
+            if (!shader.IsValid()) {
                 return FrameOperationComplete{};
             }
             RasterDraw draw;
@@ -263,7 +263,7 @@ float4 FSMain(VSOut i) : SV_Target {
         void OnRetired() override { shader = {}; }
 
     private:
-        ShaderPtr shader;
+        ShaderHandle shader;
     };
 
     class VegetationNativeTestEnvironment final : public ::testing::Environment {
@@ -276,7 +276,7 @@ float4 FSMain(VSOut i) : SV_Target {
             previous = ShaderCompilerFactory::Get().GetCompiler();
             ShaderCompilerFactory::Get().Register(&compiler);
             platformInitialized = Platform::Get()->GetImpl() == nullptr && Platform::Get()->Init({});
-            ConfigureHostDevelopmentShaderCache();
+            ConfigureShaderCacheHost({}, Platform::Get()->GetImpl() ? Platform::Get()->GetCachePath() : std::string{});
             NativeFileSystem bundle{FilePath(VEGETATION_TEST_BUNDLE)};
             auto             loaded = LoadShaderResources(bundle, API::VULKAN, ShaderResourceMode::DEVELOPMENT);
             ASSERT_TRUE(std::holds_alternative<ShaderResources>(loaded)) << std::get<std::string>(loaded);

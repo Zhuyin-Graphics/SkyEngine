@@ -3,6 +3,7 @@
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
+#include <aurora/renderer/SceneEntityIdAllocator.h>
 #include <deque>
 #include <editor/core/asset/AssetPreviewProvider.h>
 #include <editor/render/EditorSceneGeometryTracker.h>
@@ -33,14 +34,21 @@ namespace sky::editor {
 
     private:
         struct Session {
-            AssetPreviewScene                          input;
-            AssetPreviewHandle                         handle;
-            Uuid                                       groundMesh, groundMaterial;
-            aurora::RenderSceneProxy                   scene;
-            EditorSceneGeometryTracker                 geometry;
-            std::unique_ptr<aurora::RenderSceneBridge> bridge;
-            std::unique_ptr<Actor>                     ground, keyLight, fillLight;
-            aurora::ViewportId                         output;
+            AssetPreviewScene                               input;
+            AssetPreviewHandle                              handle;
+            Uuid                                            groundMesh, groundMaterial;
+            aurora::RenderSceneProxy                        scene;
+            EditorSceneGeometryTracker                      geometry;
+            std::shared_ptr<aurora::SceneEntityIdAllocator> entityIds;
+            WorldPtr                                        studioWorld;
+            std::unique_ptr<aurora::RenderSceneBridge>      bridge;
+            std::unique_ptr<aurora::RenderSceneBridge>      studioBridge;
+            Actor                                          *ground    = nullptr;
+            Actor                                          *keyLight  = nullptr;
+            Actor                                          *fillLight = nullptr;
+            std::unique_ptr<Actor>                          detachedKeyLight;
+            std::unique_ptr<Actor>                          detachedFillLight;
+            aurora::ViewportId                              output;
             aurora::ViewId                             view;
             uint32_t                                   texture = 0;
             aurora::Extent2D                           submitted;

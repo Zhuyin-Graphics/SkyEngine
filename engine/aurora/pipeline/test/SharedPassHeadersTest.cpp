@@ -7,9 +7,9 @@
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "PbrMaterialBlock.h"
-#include "SceneBatch.h"
 #include "SceneCopyPass.h"
 #include "SceneDecalPass.h"
+#include "SceneObjectBatch.h"
 #include "SsrPass.h"
 #include "WaterMaterialBlock.h"
 #include "SceneEnvironmentPass.h"
@@ -17,7 +17,6 @@
 #include "SceneGiTracePass.h"
 #include "SceneLightingPass.h"
 #include "SceneSkyProbePass.h"
-#include "SceneSurfaceBatch.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
 #include "ShaderSourcesFixture.h"
@@ -113,9 +112,9 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "OpaquePass.h",
          .schema     = shared::GetOpaquePassReflection(),
          .expression = "mul(gOpaquePass.viewProjection, gOpaquePass.cameraPosition)"},
-        {.header     = "SceneBatch.h",
-         .schema     = shared::GetSceneBatchReflection(),
-         .expression = "mul(gSceneBatch.world, mul(gSceneBatch.world, float4(1, 1, 1, 1)))"},
+        {.header     = "SceneObjectBatch.h",
+         .schema     = shared::GetSceneObjectBatchReflection(),
+         .expression = "gSceneObjects[uint(uv.x) % 10]"},
         {.header     = "TextureToScreenPass.h",
          .schema     = shared::GetTextureToScreenPassReflection(),
          .expression = "gSourceTexture.Sample(gSourceSampler, uv) * gTextureToScreen.Misc"},
@@ -128,7 +127,6 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
              "gSceneEnvironment.environment + gSceneEnvironment.medium[uint(uv.x) % 16] + gDiffuseIrradiance.Sample(gEnvironmentSampler, uv) + "
              "gSpecularEnvironment.Sample(gEnvironmentSampler, uv) + gBrdfIntegration.Sample(gBrdfSampler, uv) + gMediumTransmittance.Load(int3(0, "
              "0, 0)) + gCloudOpticalDepth.Load(int3(0, 0, 0))"},
-        {.header = "SceneSurfaceBatch.h", .schema = shared::GetSceneSurfaceBatchReflection(), .expression = "gSceneSurface.surface"},
         {.header = "SkinningBatch.h", .schema = shared::GetSkinningBatchReflection(), .expression = "gSkinningPalette[uint(uv.x) % 8]"},
         {.header = "InstanceBatch.h", .schema = shared::GetInstanceBatchReflection(), .expression = "gInstanceTransforms[uint(uv.x) % 8]"},
         {.header     = "PreviousInstanceBatch.h",

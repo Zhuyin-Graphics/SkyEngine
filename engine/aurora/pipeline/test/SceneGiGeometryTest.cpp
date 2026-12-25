@@ -4,6 +4,7 @@
 #include "MaterialBlock.h"
 #include "SceneGiGeometry.h"
 #include <aurora/pipeline/SceneMaterialContract.h>
+#include <aurora/renderer/MaterialBinder.h>
 #include <chrono>
 #include <core/shapes/RayQuery.h>
 #include <core/shapes/TriangleMesh.h>
@@ -63,12 +64,29 @@ namespace {
         mutable uint32_t                           resolved = 0;
         SceneGeometryResult                        Resolve(std::span<const PreparedDrawPacket> draws) const override
         {
+            SceneSurfaceFacts facts{};
+            if (material && !material->techniques.empty()) {
+                const auto &tech = material->techniques.front();
+                MaterialSet2Layout layout;
+                std::string        error;
+                if (BuildMaterialSet2Layout(tech.program.reflection, layout, error)) {
+                    MaterialOverrideInput defaults;
+                    for (const auto &v : tech.parameters.values) {
+                        defaults.fields.emplace_back(v.name, v.value);
+                    }
+                    auto packed = MaterialBinder::PackDefaultBlob(layout, defaults);
+                    if (const auto *blob = std::get_if<MaterialParamBlob>(&packed)) {
+                        const MaterialRenderState state{tech.program.blend, tech.program.depth, tech.program.cullMode};
+                        facts = MaterialBinder::ExtractSurfaceFacts(layout, *blob, state, 1u);
+                    }
+                }
+            }
             std::vector<ResolvedSceneGeometry> result;
             for (const auto &draw : draws) {
                 ++resolved;
                 if (draw.mesh.resource.usageVariant >= meshes.size())
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Unknown fixture mesh"};
-                result.push_back({draw, meshes[draw.mesh.resource.usageVariant], material});
+                result.push_back({draw, meshes[draw.mesh.resource.usageVariant], material, facts});
             }
             return result;
         }

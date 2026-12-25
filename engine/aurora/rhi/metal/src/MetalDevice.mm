@@ -19,8 +19,10 @@
 
 #include "MetalBindlessTable.h"
 #include "MetalBlitHelper.h"
+#include <algorithm>
 #include <common/FrameTransientPool.h>
-#include <rdg/MetalDeviceFrameContext.h>
+#include <rdg/MetalRenderBackend.h>
+#include <thread>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -169,15 +171,23 @@ namespace sky::aurora {
             if (@available(macOS 10.15, iOS 13.0, *))
                 capability.supportsTransientHeapAliasing = true;
             // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
-            feature.meshShader = [mtlDevice supportsFamily:MTLGPUFamilyApple7] || [mtlDevice supportsFamily:MTLGPUFamilyMac2];
+            feature.meshShader = SupportsMetalFamily7OrMac2(mtlDevice);
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
-            feature.framebufferFetch                     = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                feature.framebufferFetch = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            } else {
+                feature.framebufferFetch = false;
+            }
             capability.supportsMemoryless                = feature.framebufferFetch;
             capability.supportsTileLocalRead             = feature.framebufferFetch;
             capability.supportsDepthTileLocalRead        = false;
             capability.tileLocalReadRequiresAlignedSlots = true;
             if (feature.framebufferFetch) {
-                capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                if (@available(macOS 10.15, iOS 13.0, *)) {
+                    capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                } else {
+                    capability.maxTileColorBytesPerPixel = 32u;
+                }
             } else {
                 capability.maxTileColorBytesPerPixel = 0u;
             }
@@ -382,12 +392,16 @@ namespace sky::aurora {
         return result;
     }
 
-    DeviceFrameContext *MetalDevice::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> MetalDevice::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<MetalDeviceFrameContext>(this, info);
+        auto backend = std::make_unique<MetalRenderBackend>(*this);
+        if (!backend->InitBase(init)) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize MetalRenderBackend"};
+        }
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
-    DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
+    DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DirectFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info);
     }

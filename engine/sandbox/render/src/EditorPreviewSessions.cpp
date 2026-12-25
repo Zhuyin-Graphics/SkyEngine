@@ -137,13 +137,17 @@ namespace sky::editor {
         session->input   = std::move(input);
         session->groundMesh     = groundMesh;
         session->groundMaterial = groundMaterial;
-        session->handle  = {Uuid::Create(), generation};
-        session->output  = output;
-        session->view    = {nextScene++, 1};
-        session->texture = texture;
-        session->bridge  = std::make_unique<RenderSceneBridge>(info, resources);
+        session->handle       = {Uuid::Create(), generation};
+        session->output       = output;
+        session->view         = {nextScene++, 1};
+        session->texture      = texture;
+        session->entityIds    = std::make_shared<SceneEntityIdAllocator>();
+        session->studioWorld  = World::CreateWorld();
+        session->bridge       = std::make_unique<RenderSceneBridge>(info, resources, session->entityIds);
         session->geometry.SetEnabled(session->bridge.get(), true);
         session->bridge->SetWorld(session->input.world.Get());
+        session->studioBridge = std::make_unique<RenderSceneBridge>(info, resources, session->entityIds);
+        session->studioBridge->SetWorld(session->studioWorld.Get());
         const auto handle = session->handle;
         sessions.push_back(std::move(session));
         return handle;
@@ -169,6 +173,8 @@ namespace sky::editor {
             result.diagnostic = session.error;
         } else if (!session.bridge->GetIssues().empty()) {
             result.diagnostic = session.bridge->GetIssues().front().message;
+        } else if (session.studioBridge && !session.studioBridge->GetIssues().empty()) {
+            result.diagnostic = session.studioBridge->GetIssues().front().message;
         }
         if (const auto snapshot = session.geometry.Snapshot()) {
             for (const auto &instance : snapshot->instances) {
@@ -225,18 +231,27 @@ namespace sky::editor {
             if (session.retiring)
                 continue;
             if (session.closing) {
-                session.retiring = true;
                 if (!session.created) {
+                    session.retiring     = true;
                     session.sceneRetired = session.viewRetired = session.outputRetired = true;
                     continue;
                 }
                 session.bridge->SetWorld(nullptr);
                 if (const auto error = session.bridge->Append(packet, session.scene.GetSceneId(), session.output))
                     return error;
+                if (session.studioBridge) {
+                    session.studioBridge->SetWorld(nullptr);
+                    if (const auto error = session.studioBridge->Append(packet, session.scene.GetSceneId(), ViewportId{}))
+                        return error;
+                }
+                const size_t cmdBeforeDestroy = packet.commands.size();
                 packet.commands.push_back(DestroyView{session.view});
                 packet.commands.push_back(DestroyViewport{session.output});
-                if (const auto error = session.scene.Destroy(packet))
+                if (const auto error = session.scene.Destroy(packet)) {
+                    packet.commands.resize(cmdBeforeDestroy);
                     return error;
+                }
+                session.retiring = true;
                 continue;
             }
             const Extent2D extent{session.input.width, session.input.height};
@@ -256,6 +271,7 @@ namespace sky::editor {
                     packet.commands.push_back(CreateView{session.view, view});
                     session.created         = true;
                     session.createdSequence = packet.sequence;
+                    session.sceneRetired = session.viewRetired = session.outputRetired = false;
                 } else {
                     if (resized) {
                         packet.commands.push_back(ResizeViewport{session.output, extent, ++session.outputRevision});
@@ -270,28 +286,45 @@ namespace sky::editor {
             if (session.input.showGround && !session.ground && session.error.empty()) {
                 const auto bounds = session.input.subjectBounds ? session.input.subjectBounds : session.geometry.SubjectBounds();
                 if (bounds) {
-                    session.ground = CreateGround(*bounds, session.groundMesh, session.groundMaterial);
-                    if (!session.ground)
+                    auto actor = CreateGround(*bounds, session.groundMesh, session.groundMaterial);
+                    if (!actor) {
                         session.error = "Could not create the preview ground from the subject bounds";
+                    } else {
+                        session.ground = session.studioWorld->AttachToWorld(std::move(actor));
+                    }
                 }
             }
-            std::array<Actor *, 3> stage{};
-            size_t                 count = 0;
-            if (session.ground)
-                stage[count++] = session.ground.get();
-            if ((session.ground || !session.input.world->GetActors().empty()) && !HasSceneLight(*session.input.world) && session.error.empty()) {
+            const bool wantStudioLights =
+                (session.ground != nullptr || !session.input.world->GetActors().empty()) && !HasSceneLight(*session.input.world) && session.error.empty();
+            if (wantStudioLights) {
                 if (!session.keyLight) {
-                    session.keyLight  = CreateLight(Quaternion(-.55f, {0, 1, 0}) * Quaternion(-.65f, {1, 0, 0}), 1.25f, true);
-                    session.fillLight = CreateLight(Quaternion(2.2f, {0, 1, 0}) * Quaternion(-.25f, {1, 0, 0}), .65f, false);
+                    if (!session.detachedKeyLight) {
+                        session.detachedKeyLight  = CreateLight(Quaternion(-.55f, {0, 1, 0}) * Quaternion(-.65f, {1, 0, 0}), 1.25f, true);
+                        session.detachedFillLight = CreateLight(Quaternion(2.2f, {0, 1, 0}) * Quaternion(-.25f, {1, 0, 0}), .65f, false);
+                    }
+                    if (session.detachedKeyLight && session.detachedFillLight) {
+                        session.keyLight  = session.studioWorld->AttachToWorld(std::move(session.detachedKeyLight));
+                        session.fillLight = session.studioWorld->AttachToWorld(std::move(session.detachedFillLight));
+                    } else {
+                        session.error = "Could not create the preview lights";
+                    }
                 }
-                if (session.keyLight && session.fillLight) {
-                    stage[count++] = session.keyLight.get();
-                    stage[count++] = session.fillLight.get();
-                } else
-                    session.error = "Could not create the preview lights";
+            } else if (session.keyLight || session.fillLight) {
+                if (session.keyLight) {
+                    session.detachedKeyLight = session.studioWorld->DetachFromWorld(session.keyLight);
+                    session.keyLight         = nullptr;
+                }
+                if (session.fillLight) {
+                    session.detachedFillLight = session.studioWorld->DetachFromWorld(session.fillLight);
+                    session.fillLight         = nullptr;
+                }
             }
-            if (const auto error = session.bridge->Append(packet, scene, session.output, std::span(stage).first(count)))
+            if (const auto error = session.bridge->Append(packet, scene, session.output))
                 return error;
+            if (session.studioBridge) {
+                if (const auto error = session.studioBridge->Append(packet, scene, ViewportId{}))
+                    return error;
+            }
         }
         RetireClosed();
         return {};
@@ -305,7 +338,7 @@ namespace sky::editor {
     void EditorPreviewSessions::RetireClosed()
     {
         std::erase_if(sessions, [&](const auto &session) {
-            if (!session->sceneRetired || !session->viewRetired || !session->outputRetired)
+            if ((!session->closing && !session->retiring) || !session->sceneRetired || !session->viewRetired || !session->outputRetired)
                 return false;
             retired.push_back(session->handle);
             if (retired.size() > 64)
@@ -315,14 +348,37 @@ namespace sky::editor {
     }
     void EditorPreviewSessions::OnEvent(const RendererEvent &event)
     {
+        if (std::holds_alternative<RendererStopped>(event)) {
+            for (auto &session : sessions) {
+                session->scene.OnEvent(event);
+                session->bridge->OnEvent(event);
+                if (session->studioBridge) {
+                    session->studioBridge->OnEvent(event);
+                }
+            }
+            OnRendererStopped();
+            return;
+        }
         if (const auto *completed = std::get_if<FrameCompleted>(&event))
             completedSequence = std::max(completedSequence, completed->sequence);
         for (auto &session : sessions) {
             const auto scene = SceneId{session->view.index, session->view.generation};
             session->scene.OnEvent(event);
             session->bridge->OnEvent(event);
-            if (const auto *destroyed = std::get_if<SceneDestroyed>(&event); destroyed && destroyed->scene == scene)
+            if (session->studioBridge) {
+                session->studioBridge->OnEvent(event);
+            }
+            if (const auto *destroyed = std::get_if<SceneDestroyed>(&event); destroyed && destroyed->scene == scene) {
                 session->sceneRetired = true;
+                if (!session->closing && !session->retiring) {
+                    session->created         = false;
+                    session->createdSequence = 0u;
+                    session->submitted       = {};
+                    if (session->entityIds) {
+                        session->entityIds->Reset();
+                    }
+                }
+            }
             if (const auto *destroyed = std::get_if<ViewDestroyed>(&event); destroyed && destroyed->view == session->view)
                 session->viewRetired = true;
             if (const auto *destroyed = std::get_if<ViewportDestroyed>(&event); destroyed && destroyed->viewport == session->output)
@@ -340,7 +396,15 @@ namespace sky::editor {
         for (auto &session : sessions) {
             if (session->bridge) {
                 session->bridge->SetObserver(nullptr);
+                session->bridge->SetWorld(nullptr);
             }
+            if (session->studioBridge) {
+                session->studioBridge->SetWorld(nullptr);
+            }
+            if (session->entityIds) {
+                session->entityIds->Reset();
+            }
+            session->created = false;
             textures.ReleaseView(session->texture);
             retired.push_back(session->handle);
         }

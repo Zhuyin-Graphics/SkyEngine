@@ -7,32 +7,33 @@
 #include <algorithm>
 
 namespace sky::aurora {
-    std::optional<FrameError> FrameGraphServices::ValidateParameterResources(ShaderPtr                              owner,
+    std::optional<FrameError> FrameGraphServices::ValidateParameterResources(ShaderHandle                           owner,
+                                                                             const ShaderReflection                &reflection,
+                                                                             const ShaderParameterTable            &parameters,
                                                                              uint32_t                               set,
                                                                              const ShaderParameterTransactionState &state,
                                                                              const RasterBindingDraft              &resources,
                                                                              FrameBindingGroupUse                  *outGroup)
     {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
-        if (!owner || set >= MAX_SHADER_SETS)
+        if (!owner.IsValid() || set >= MAX_SHADER_SETS)
             return invalid("Invalid parameter group set");
-        const auto &shader = *owner;
         std::string error;
-        if (!ValidateShaderParameterState(shader, set, state, error))
+        if (!ValidateShaderParameterState(reflection, parameters, set, state, error))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, std::move(error)};
         if (resources.uniforms.size() > 32 || resources.storage.size() > 32 ||
             resources.images.size() + resources.inputAttachments.size() > 32 || resources.samplers.size() > 32)
             return invalid("Parameter resource count exceeds the group binding limit");
         ShaderReflection target;
-        target.pushConstants = shader.GetReflection().pushConstants;
-        for (const auto &resource : shader.GetReflection().resources)
+        target.pushConstants = reflection.pushConstants;
+        for (const auto &resource : reflection.resources)
             if (resource.set == set) {
                 if (!IsRasterResourceSupported(resource))
                     return FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported parameter resource shape"};
                 if (state.resources.contains({resource.binding, 0}))
                     target.resources.push_back(resource);
             }
-        for (const auto &block : shader.GetReflection().blocks)
+        for (const auto &block : reflection.blocks)
             if (block.set == set) {
                 if (!block.size || block.size > 65536)
                     return invalid("Parameter block exceeds the supported uniform range");
@@ -50,35 +51,38 @@ namespace sky::aurora {
         if (!std::ranges::all_of(resources.uniforms, validBuffer) || !std::ranges::all_of(resources.storage, validBuffer) ||
             std::ranges::any_of(resources.images, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
             std::ranges::any_of(resources.inputAttachments, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
-            std::ranges::any_of(resources.samplers, [&](const auto &value) {
-                return !value.sampler || (shader.GetDevice() && value.sampler->GetDevice() != shader.GetDevice());
-            }))
+            std::ranges::any_of(resources.samplers,
+                                [&](const auto &value) { return !value.sampler.IsValid() || value.sampler.epoch != owner.epoch; }))
             return invalid("Parameter resources contain an invalid range, handle or sampler owner");
         RasterDraw candidate;
-        candidate.shader = std::move(owner);
-        const auto bound = SetRasterBindings(candidate, resources);
-        if (const auto *error = std::get_if<FrameError>(&bound))
-            return *error;
-        if (auto error = ValidateRasterBindings(candidate, target)) {
-            if (error->code == FrameErrorCode::COMPILE_FAILED)
-                error->code = FrameErrorCode::INVALID_ARGUMENT;
-            return error;
+        candidate.shader = owner;
+        const auto bound = SetRasterBindings(candidate, reflection, resources);
+        if (const auto *err = std::get_if<FrameError>(&bound))
+            return *err;
+        if (auto err = ValidateRasterBindings(candidate, target)) {
+            if (err->code == FrameErrorCode::COMPILE_FAILED)
+                err->code = FrameErrorCode::INVALID_ARGUMENT;
+            return err;
         }
         if (outGroup)
             *outGroup = std::move(candidate.groups[set]);
         return {};
     }
 
-    std::variant<FrameError, FrameBindingGroupUse> FrameGraphServices::MaterializeParameters(ShaderPtr                              shader,
+    std::variant<FrameError, FrameBindingGroupUse> FrameGraphServices::MaterializeParameters(ShaderHandle                           shader,
                                                                                              uint32_t                               set,
                                                                                              const ShaderParameterTransactionState &state,
                                                                                              RasterBindingDraft                     resources)
     {
-        if (!shader || set >= MAX_SHADER_SETS)
+        if (!shader.IsValid() || set >= MAX_SHADER_SETS)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Parameter group requires a shader and valid set"};
-        if (auto error = ValidateParameterResources(shader, set, state, resources))
+        const auto reflection = GetShaderReflection(shader);
+        const auto parameters = GetShaderParameterTable(shader);
+        if (!reflection || !parameters)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader reflection or parameter table is unavailable"};
+        if (auto error = ValidateParameterResources(shader, *reflection, *parameters, set, state, resources))
             return *error;
-        ShaderParameterTransaction                   update(*shader, set, state);
+        ShaderParameterTransaction                   update(*reflection, *parameters, set, state);
         std::shared_ptr<const ShaderParameterPacket> packet;
         if (!update.Finalize(packet))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, update.GetError()};
@@ -89,19 +93,22 @@ namespace sky::aurora {
             resources.uniforms.push_back(std::get<RasterUniformBinding>(allocated));
         }
         RasterDraw staged;
-        staged.shader = std::move(shader);
-        auto bound    = SetRasterBindings(staged, std::move(resources));
+        staged.shader = shader;
+        auto bound    = SetRasterBindings(staged, *reflection, std::move(resources));
         if (const auto *error = std::get_if<FrameError>(&bound))
             return *error;
         return std::move(staged.groups[set]);
     }
 
     std::variant<FrameError, FrameBindingGroupUse>
-    FrameGraphServices::InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources)
+    FrameGraphServices::InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources)
     {
         const auto invalid = [](const char *message) { return FrameError{FrameErrorCode::INVALID_ARGUMENT, message}; };
-        if (!shader || set >= MAX_SHADER_SETS)
+        if (!shader.IsValid() || set >= MAX_SHADER_SETS)
             return invalid("Binding group requires a shader and valid set");
+        const auto reflection = GetShaderReflection(shader);
+        if (!reflection)
+            return invalid("Shader reflection is unavailable");
         if (resources.uniforms.size() > 32 || resources.storage.size() > 32 ||
             resources.images.size() + resources.inputAttachments.size() > 32 || resources.samplers.size() > 32)
             return invalid("Parameter resource count exceeds the group binding limit");
@@ -113,12 +120,12 @@ namespace sky::aurora {
             return value.range.buffer.graph && value.range.buffer.index != UINT32_MAX && value.range.size &&
                    value.range.offset <= UINT64_MAX - value.range.size && value.dynamicOffset <= UINT64_MAX - value.range.offset - value.range.size;
         };
-        const auto *device = shader->GetDevice();
         if (!std::ranges::all_of(resources.uniforms, validBuffer) || !std::ranges::all_of(resources.storage, validBuffer) ||
             std::ranges::any_of(resources.images, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
             std::ranges::any_of(resources.inputAttachments, [](const auto &value) { return !value.image.graph || value.image.index == UINT32_MAX; }) ||
-            std::ranges::any_of(resources.samplers, [&](const auto &value) { return !value.sampler || (device && value.sampler->GetDevice() != device); }))
+            std::ranges::any_of(resources.samplers,
+                                [&](const auto &value) { return !value.sampler.IsValid() || value.sampler.epoch != shader.epoch; }))
             return invalid("Parameter resources contain an invalid range, handle or sampler owner");
-        return FreezeRasterBindingGroup(std::move(shader), set, std::move(resources));
+        return FreezeRasterBindingGroup(shader, *reflection, set, std::move(resources));
     }
 } // namespace sky::aurora

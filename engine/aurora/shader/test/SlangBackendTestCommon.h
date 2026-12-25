@@ -13,7 +13,7 @@
 #include <core/archive/BinaryData.h>
 
 #include <array>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <chrono>
 #include <cstring>
@@ -177,11 +177,18 @@ struct Vertex { float4 position : SV_Position; float color : TEXCOORD0; };
 [shader("fragment")] float4 Main(Vertex input) : SV_Target {
     return float4(input.color, float(kValue + 4) * 0.1, 0, 1);
 })"};
-        std::array<ShaderPtr, 2>                          shaders;
+        RenderBackendInit backendInit{};
+        backendInit.inflightFrames = 1;
+        auto createdBackend        = device->CreateRenderBackend(backendInit);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(createdBackend));
+        auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(createdBackend));
+        ASSERT_TRUE(backend);
+
+        std::array<ShaderHandle, 2>                       shaders;
         std::array<std::array<ShaderCompileResult, 2>, 2> artifacts;
         for (size_t selection = 0; selection < 2; ++selection) {
-            ShaderSpecialization             specialization;
-            std::array<ShaderFunctionPtr, 2> functions;
+            ShaderSpecialization                   specialization;
+            std::array<ShaderStageArtifactPtr, 2>  stageArtifacts;
             for (size_t stage = 0; stage < 2; ++stage) {
                 const Name          key(stage == 0 ? "VERTEX_VALUE" : "FRAGMENT_VALUE");
                 const auto          type         = stage == 0 ? ShaderVariantType::UINT32 : ShaderVariantType::INT32;
@@ -205,15 +212,15 @@ struct Vertex { float4 position : SV_Position; float color : TEXCOORD0; };
                 ASSERT_TRUE(compiler.Compile(desc, artifact)) << artifact.errorInfo;
                 std::string error;
                 ASSERT_TRUE(BuildShaderSpecialization(&values, artifact, specialization, error)) << error;
-                functions[stage] = device->CreateShaderFunction(MakeShaderFuncDesc(desc.stage, artifact));
-                ASSERT_TRUE(functions[stage]);
+                stageArtifacts[stage] = std::make_shared<const ShaderStageArtifact>(artifact);
             }
-            Shader::Descriptor desc;
-            desc.vs             = functions[0].Get();
-            desc.ps             = functions[1].Get();
-            desc.specialization = &specialization;
-            shaders[selection]  = device->CreateShader(desc);
-            ASSERT_TRUE(shaders[selection]);
+            BackendShaderDesc desc{};
+            desc.stages         = {stageArtifacts[0], stageArtifacts[1]};
+            desc.specialization = specialization;
+            auto shRes          = backend->CreateShader(desc);
+            ASSERT_TRUE(std::holds_alternative<ShaderHandle>(shRes));
+            shaders[selection] = std::get<ShaderHandle>(shRes);
+            ASSERT_TRUE(shaders[selection].IsValid());
         }
         for (size_t stage = 0; stage < 2; ++stage)
             EXPECT_EQ(artifacts[0][stage].data == artifacts[1][stage].data, target != ShaderTarget::DXIL);
@@ -221,18 +228,26 @@ struct Vertex { float4 position : SV_Position; float color : TEXCOORD0; };
         imageDesc.format = PixelFormat::RGBA8_UNORM;
         imageDesc.extent = {128, 4, 1};
         imageDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-        ImagePtr image(device->CreateImage(imageDesc));
-        ASSERT_TRUE(image);
-        Buffer::Descriptor bufferDesc;
-        bufferDesc.size   = 128 * 4 * 4;
-        bufferDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-        bufferDesc.memory = target == ShaderTarget::DXIL ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-        BufferPtr readback(device->CreateBuffer(bufferDesc));
-        ASSERT_TRUE(readback);
+        BackendImageDesc bImgDesc{};
+        bImgDesc.format = imageDesc.format;
+        bImgDesc.extent = imageDesc.extent;
+        bImgDesc.usage  = imageDesc.usage;
+        auto imgRes     = backend->CreateImage(bImgDesc);
+        ASSERT_TRUE(std::holds_alternative<ImageHandle>(imgRes));
+        const auto image = std::get<ImageHandle>(imgRes);
+        BackendBufferDesc bBufDesc{};
+        bBufDesc.size   = 128 * 4 * 4;
+        bBufDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+        bBufDesc.memory = target == ShaderTarget::DXIL ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+        auto bufRes     = backend->CreateBuffer(bBufDesc);
+        ASSERT_TRUE(std::holds_alternative<BufferHandle>(bufRes));
+        const auto readback = std::get<BufferHandle>(bufRes);
         FrameGraphData data;
-        data.buffers.push_back({readback, bufferDesc.size, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false});
+        for (const auto &sh : shaders)
+            data.shaders.push_back({sh, backend->GetShaderReflection(sh)});
+        data.buffers.push_back({readback, bBufDesc.usage, bBufDesc.size, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false});
         FrameGraphImage output;
-        output.image      = FrameImageReference(image);
+        output.image      = image;
         output.descriptor = imageDesc;
         output.initial    = ImageLayout::UNDEFINED;
         output.final      = ImageLayout::TRANSFER_SRC;
@@ -254,40 +269,41 @@ struct Vertex { float4 position : SV_Position; float color : TEXCOORD0; };
         copy.region.imageExtent     = imageDesc.extent;
         copy.region.subRange.layers = 1;
         data.passes.emplace_back(copy);
-        data.exports.push_back({{1, 0}, 0, bufferDesc.size});
-        auto                                graph = std::make_shared<const FrozenFrameGraph>(1, std::move(data));
-        std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
-        ASSERT_TRUE(context);
-        const auto begun = context->TryBeginSlot();
-        ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
-        auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), graph);
+        data.exports.push_back({{1, 0}, 0, bBufDesc.size});
+        auto       graph = std::make_shared<const FrozenFrameGraph>(1, std::move(data));
+        const auto begun = backend->BeginFrameSlot();
+        ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+        auto compiled = backend->CompileFrame(std::get<BackendFrameSlot>(begun), graph);
         if (const auto *error = std::get_if<FrameError>(&compiled))
             FAIL() << error->message << " code=" << static_cast<uint32_t>(error->code);
         auto       plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        const auto dispatched = context->Dispatch(plan);
+        const auto dispatched = backend->DispatchEncode(plan);
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-        auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+        auto collected = backend->TryCollectEncode(std::get<EncodingTicket>(dispatched));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        auto                  recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+        const ReadbackRequest rbReq{1u, ReadbackKind::BUFFER, readback, {}, 0u, bBufDesc.size};
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(backend->SubmitFrame(recorded, {}, {&rbReq, 1})));
         bool       completed = false;
         const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!completed && std::chrono::steady_clock::now() < deadline) {
             std::array<FrameCompletion, 1> completion{};
-            if (context->PollCompleted(completion) != 0)
+            if (backend->PollCompletedFrames(completion) != 0)
                 completed = completion[0].status == FrameCompletionStatus::COMPLETE;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         ASSERT_TRUE(completed);
-        const auto *pixels = readback->Map();
-        ASSERT_TRUE(pixels);
+        const auto readbacks = backend->ConsumeCompletedReadbacks();
+        ASSERT_EQ(readbacks.size(), 1u);
+        ASSERT_TRUE(readbacks[0].succeeded);
+        ASSERT_EQ(readbacks[0].payload.size(), bBufDesc.size);
+        const auto &pixels = readbacks[0].payload;
         for (uint32_t index = 0; index < 2; ++index) {
             const auto offset = (2 * 128 + index * 64 + 32) * 4;
             EXPECT_NEAR(pixels[offset], index == 0 ? 51.f : 178.5f, 1);
             EXPECT_NEAR(pixels[offset + 1], index == 0 ? 25.5f : 204.f, 1);
             EXPECT_EQ(pixels[offset + 3], 255u);
         }
-        readback->UnMap();
     }
 
 } // namespace sky::aurora::test

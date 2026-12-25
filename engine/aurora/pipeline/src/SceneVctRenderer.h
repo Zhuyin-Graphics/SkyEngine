@@ -28,7 +28,7 @@ namespace sky::aurora {
     public:
         static constexpr size_t LEVEL_COUNT = 7;
         struct Programs {
-            ShaderPtr voxelize, relight, filter, pack;
+            ShaderHandle voxelize, relight, filter, pack;
         };
         bool HasContentChanges(const SceneGiSettings &, const std::shared_ptr<const SceneGiGeometry> &, const shared::SceneGiParams &) const;
         bool NeedsUpdate(const SceneGiSettings &, const std::shared_ptr<const SceneGiGeometry> &, const shared::SceneGiParams &) const;

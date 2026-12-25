@@ -5,7 +5,7 @@
 #include <weather/adaptor/EnvironmentRenderSource.h>
 
 #include <aurora/adaptor/components/DirectLightComponent.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <core/archive/StreamArchive.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/JsonArchive.h>

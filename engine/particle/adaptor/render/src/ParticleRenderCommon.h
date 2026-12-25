@@ -53,15 +53,15 @@ namespace sky::particle {
                                                                const char                         *shaderPath,
                                                                const char                         *missingSourcesMsg,
                                                                bool                                needReactive,
-                                                               aurora::ShaderPtr                  &mainShader,
-                                                               aurora::ShaderPtr                  &reactiveShader,
+                                                               aurora::ShaderHandle               &mainShader,
+                                                               aurora::ShaderHandle               &reactiveShader,
                                                                aurora::API                        &shaderBackend,
                                                                uint64_t                           &shaderEpoch,
                                                                OnBeforeCommit                    &&onBeforeCommit)
     {
         const auto info       = context.GetRendererInfo();
         const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && mainShader && (!needReactive || reactiveShader)) {
+        if (sameDevice && mainShader.IsValid() && (!needReactive || reactiveShader.IsValid())) {
             return aurora::FrameOperationComplete{};
         }
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources) {
@@ -72,8 +72,8 @@ namespace sky::particle {
         technique.vertex   = {.relativePath = shaderPath, .entry = "VSMain"};
         technique.fragment = {.relativePath = shaderPath, .entry = "FSMain"};
 
-        auto preparedShader = sameDevice ? mainShader : aurora::ShaderPtr{};
-        if (!preparedShader) {
+        auto preparedShader = sameDevice ? mainShader : aurora::ShaderHandle{};
+        if (!preparedShader.IsValid()) {
             const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled)) {
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
@@ -82,11 +82,11 @@ namespace sky::particle {
             if (const auto *error = std::get_if<aurora::FrameError>(&shader)) {
                 return *error;
             }
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
+            preparedShader = std::get<aurora::ShaderHandle>(shader);
         }
 
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (needReactive && !nextReactive) {
+        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderHandle{};
+        if (needReactive && !nextReactive.IsValid()) {
             technique.fragment.entry   = "FSReactive";
             const auto reactiveProgram = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram)) {
@@ -96,7 +96,7 @@ namespace sky::particle {
             if (const auto *error = std::get_if<aurora::FrameError>(&reactive)) {
                 return *error;
             }
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
+            nextReactive = std::get<aurora::ShaderHandle>(reactive);
         }
 
         const auto extra = onBeforeCommit(sameDevice);
@@ -104,8 +104,8 @@ namespace sky::particle {
             return *error;
         }
 
-        mainShader     = std::move(preparedShader);
-        reactiveShader = std::move(nextReactive);
+        mainShader     = preparedShader;
+        reactiveShader = nextReactive;
         shaderBackend  = info.backend;
         shaderEpoch    = info.deviceEpoch;
         return aurora::FrameOperationComplete{};

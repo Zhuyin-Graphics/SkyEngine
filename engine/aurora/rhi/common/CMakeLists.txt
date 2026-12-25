@@ -1,4 +1,6 @@
 add_library(Aurora.FrameBackend.Static STATIC
+    BackendSlotTable.h
+    BackendValidationUtils.h
     FrameContext.cpp
     FrameContext.h
     FrameEncodingDispatcher.h
@@ -14,6 +16,8 @@ add_library(Aurora.FrameBackend.Static STATIC
     MockRenderBackend.h
     RenderPassPlanner.cpp
     RenderPassPlanner.h
+    RhiRenderBackendBase.cpp
+    RhiRenderBackendBase.h
     SerialRetirementQueue.cpp
     SerialRetirementQueue.h
     TransientHeapPlanner.cpp

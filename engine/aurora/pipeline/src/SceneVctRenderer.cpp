@@ -221,7 +221,7 @@ namespace sky::aurora {
         if (NeedsUpdate(settings, geometry, params) || !initialized) {
             const bool compatible = initialized && committed.geometry && SameVolume(settings, committed.settings);
             const auto regions    = BuildSceneVctRegions(settings, compatible ? committed.geometry.get() : nullptr, *geometry);
-            const auto raster     = [&](const ShaderPtr &program, std::optional<GraphImageHandle> source, GraphImageHandle target,
+            const auto raster     = [&](ShaderHandle program, std::optional<GraphImageHandle> source, GraphImageHandle target,
                                     uint32_t resolution, std::span<const Rect2D> rectangles, LoadOp load, const char *label) -> FrameOperationResult {
                 PassResourceBindings giSet0(shared::GetSceneGiPassReflection());
                 params.vct.z = float(resolution);
@@ -320,7 +320,8 @@ namespace sky::aurora {
             pending = {context.GetInputs().prepared->packetSequence, settings, params, std::move(geometry)};
             if (const char *diagnostics = std::getenv("SKY_GI_DIAGNOSTICS"); diagnostics && std::strcmp(diagnostics, "1") == 0)
                 LOG_I("SceneGi", "VCT_UPDATE sequence=%llu resolution=%u voxel_cells=%u total_cells=%u rectangles=%zu full=%u relight_cells=%u",
-                      pending.sequence, n, regions.voxels, n * n * n, regions.rectangles.size(), regions.full ? 1u : 0u, n * n * n);
+                      static_cast<unsigned long long>(pending.sequence), n, regions.voxels, n * n * n, regions.rectangles.size(),
+                      regions.full ? 1u : 0u, n * n * n);
         }
 
         if (const auto result = context.Export(voxel.image); std::holds_alternative<FrameError>(result))

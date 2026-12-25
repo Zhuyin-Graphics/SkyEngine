@@ -86,10 +86,10 @@ namespace sky::aurora {
         static constexpr uint32_t MAX_BINDINGS   = MAX_VERTEX_BINDINGS;
         static constexpr uint32_t MAX_ATTRIBUTES = 16;
 
-        uint64_t                                          epoch               = 0;
-        uint64_t                                          scope               = 0;
-        uint64_t                                          shaderId            = 0;
-        uint32_t                                          subpass             = 0;
+        uint64_t                                          epoch                = 0;
+        uint64_t                                          scope                = 0;
+        ShaderHandle                                      shader;
+        uint32_t                                          subpass              = 0;
         uint32_t                                          viewMask            = 0;
         uint32_t                                          cullMode            = 0;
         uint8_t                                           numColors           = 0;
@@ -120,7 +120,7 @@ namespace sky::aurora {
             out                      = {};
             out.epoch                = epoch;
             out.scope                = scope;
-            out.shaderId             = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(source.shader.Get()));
+            out.shader               = source.shader;
             out.subpass              = subpass;
             out.viewMask             = format.viewMask;
             out.cullMode             = source.cullMode.value;
@@ -136,7 +136,8 @@ namespace sky::aurora {
             uint64_t h = detail::kPipelineKeyFnvOffset;
             h          = detail::Fnv1aU64(h, out.epoch);
             h          = detail::Fnv1aU64(h, out.scope);
-            h          = detail::Fnv1aU64(h, out.shaderId);
+            h          = detail::Fnv1aU64(h, (uint64_t(out.shader.generation) << 32u) | out.shader.index);
+            h          = detail::Fnv1aU64(h, out.shader.epoch);
             h          = detail::Fnv1aU64(h, (uint64_t(out.subpass) << 32u) | out.viewMask);
             h          = detail::Fnv1aU64(h, (uint64_t(out.cullMode) << 32u) | (uint64_t(out.numColors) << 24u) |
                                                 (uint64_t(out.depthStencil) << 16u) | (uint64_t(out.sampleCount) << 8u) |
@@ -184,7 +185,7 @@ namespace sky::aurora {
 
         bool operator==(const GraphicsPipelineKey &other) const noexcept
         {
-            if (hash != other.hash || epoch != other.epoch || scope != other.scope || shaderId != other.shaderId ||
+            if (hash != other.hash || epoch != other.epoch || scope != other.scope || shader != other.shader ||
                 subpass != other.subpass || viewMask != other.viewMask || cullMode != other.cullMode || numColors != other.numColors ||
                 depthStencil != other.depthStencil || sampleCount != other.sampleCount || depthFlags != other.depthFlags ||
                 vertexBindingCount != other.vertexBindingCount || vertexAttributeCount != other.vertexAttributeCount ||

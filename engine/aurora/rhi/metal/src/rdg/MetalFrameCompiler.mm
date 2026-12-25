@@ -50,8 +50,9 @@ namespace sky::aurora {
 
         ShaderTextureType InspectMetalTextureType(id<MTLTexture> texture, PixelFormat format) noexcept
         {
-            ShaderTextureType actual{};
-            switch (texture.textureType) {
+            ShaderTextureType    actual{};
+            const MTLTextureType type = texture.textureType;
+            switch (type) {
             case MTLTextureType1D: actual.dimension = ShaderTextureDimension::D1; break;
             case MTLTextureType1DArray:
                 actual.dimension = ShaderTextureDimension::D1;
@@ -66,18 +67,21 @@ namespace sky::aurora {
                 actual.dimension    = ShaderTextureDimension::D2;
                 actual.multisampled = true;
                 break;
-            case MTLTextureType2DMultisampleArray:
-                actual.dimension    = ShaderTextureDimension::D2;
-                actual.arrayed      = true;
-                actual.multisampled = true;
-                break;
             case MTLTextureTypeCube: actual.dimension = ShaderTextureDimension::CUBE; break;
             case MTLTextureTypeCubeArray:
                 actual.dimension = ShaderTextureDimension::CUBE;
                 actual.arrayed   = true;
                 break;
             case MTLTextureType3D: actual.dimension = ShaderTextureDimension::D3; break;
-            default: break;
+            default:
+                if (@available(macOS 10.14, iOS 14.0, *)) {
+                    if (type == MTLTextureType2DMultisampleArray) {
+                        actual.dimension    = ShaderTextureDimension::D2;
+                        actual.arrayed      = true;
+                        actual.multisampled = true;
+                    }
+                }
+                break;
             }
             actual.scalarType = InferPixelFormatScalarType(format);
             return actual;
@@ -141,12 +145,16 @@ namespace sky::aurora {
             return {};
         }
 
-        std::optional<FrameError> ValidateComputeInputs(MetalDevice &device, const FrameComputePass &pass, const FrameResourceBindings &bindings)
+        std::optional<FrameError> ValidateComputeInputs(MetalDevice                     &device,
+                                                        const FrameComputePass          &pass,
+                                                        const FrameResourceBindings     &bindings,
+                                                        const ResolvedFrameGraphHandles &resolved)
         {
             const auto passBindings = ResolveComputeBindings(pass);
-            if (!pass.shader || pass.shader->GetDevice() != &device)
+            auto      *rawShader    = resolved.FindShader(pass.shader);
+            if (!rawShader || rawShader->GetDevice() != &device)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute shader owner mismatch");
-            const auto *shader = static_cast<const MetalShader *>(pass.shader.Get());
+            const auto *shader = static_cast<const MetalShader *>(rawShader);
             if (!shader->GetComputeFunction() || shader->GetComputeFunction()->GetStage() != ShaderStageFlagBit::CS || shader->GetVertexFunction() ||
                 shader->GetFragmentFunction())
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Compute pass requires a compute-only shader");
@@ -214,6 +222,7 @@ namespace sky::aurora {
         MaterializeRasterDirectGroup(MetalDevice                           &device,
                                      const FrameGraphData                  &data,
                                      const FrameResourceBindings           &bindings,
+                                     const ResolvedFrameGraphHandles       &resolved,
                                      const FrameBindingGroup               &logical,
                                      std::vector<CounterPtr<MetalImage>>   &views,
                                      std::vector<CounterPtr<MetalSampler>> &pinnedSamplers,
@@ -223,9 +232,10 @@ namespace sky::aurora {
             if (const auto cached = groupCache.find(&logical); cached != groupCache.end())
                 return &cached->second;
             const auto &groupData = logical.GetData();
-            if (!groupData.layoutOwner || groupData.layoutOwner->GetDevice() != &device)
+            auto       *rawShader = resolved.FindShader(groupData.layoutOwner);
+            if (!rawShader || rawShader->GetDevice() != &device)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster group shader owner mismatch");
-            const auto *shader  = static_cast<const MetalShader *>(groupData.layoutOwner.Get());
+            const auto *shader  = static_cast<const MetalShader *>(rawShader);
             const auto *setPlan = shader->GetResourceSetPlan(groupData.set);
             if (!setPlan)
                 return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster group has no linked resource set");
@@ -340,11 +350,11 @@ namespace sky::aurora {
                             materialized.table->textures.push_back({st, slot->second, sampled});
                     }
                 } else if (res.type == ShaderResourceType::SAMPLER) {
-                    const auto found = smpMap.find(res.binding);
-                    if (found == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !found->second->sampler ||
-                        found->second->sampler->GetDevice() != &device)
+                    const auto found      = smpMap.find(res.binding);
+                    auto      *rawSampler = found != smpMap.end() ? resolved.FindSampler(found->second->sampler) : nullptr;
+                    if (found == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !rawSampler || rawSampler->GetDevice() != &device)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal raster sampler binding");
-                    auto *smp = static_cast<MetalSampler *>(found->second->sampler.Get());
+                    auto *smp = static_cast<MetalSampler *>(rawSampler);
                     if (!smp->GetNativeHandle())
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal sampler has no native state");
                     pinnedSamplers.emplace_back(smp);
@@ -376,6 +386,7 @@ namespace sky::aurora {
         std::optional<FrameError> ResolveDraws(MetalDevice                                       &device,
                                                const FrameGraphData                              &data,
                                                const FrameResourceBindings                       &bindings,
+                                               const ResolvedFrameGraphHandles                   &resolved,
                                                const FrameRasterPass                             &raster,
                                                const AttachmentFormat                            &unionFormat,
                                                uint32_t                                           activeColorMask,
@@ -401,12 +412,15 @@ namespace sky::aurora {
             }
             for (const auto &source : raster.draws) {
                 const auto sourceBindings = ResolveRasterBindings(source);
-                if (!source.shader || source.shader->GetDevice() != &device)
+                auto      *rawShader      = resolved.FindShader(source.shader);
+                if (!rawShader || rawShader->GetDevice() != &device)
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster shader owner mismatch");
-                const auto *mtlShader = static_cast<const MetalShader *>(source.shader.Get());
-                for (const auto &sampler : sourceBindings.samplers)
-                    if (!sampler.sampler || sampler.sampler->GetDevice() != &device)
+                const auto *mtlShader = static_cast<const MetalShader *>(rawShader);
+                for (const auto &sampler : sourceBindings.samplers) {
+                    auto *rawSampler = resolved.FindSampler(sampler.sampler);
+                    if (!rawSampler || rawSampler->GetDevice() != &device)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster sampler owner mismatch");
+                }
                 const auto alignment = device.GetCapability().minUniformBufferOffsetAlignment;
                 for (const auto &uniform : sourceBindings.uniforms)
                     if (!alignment || uniform.range.offset % alignment || uniform.dynamicOffset % alignment)
@@ -452,7 +466,7 @@ namespace sky::aurora {
                 } else if (subpassDepthReadOnly) {
                     state.depthStencil.depthWrite = false;
                 }
-                GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), unionFormat};
+                GraphicsPipeline::Descriptor pipelineDesc{&state, rawShader, unionFormat};
                 auto                         pipeline = pipelines.Acquire(
                     FramePipelineKey{source, unionFormat, epoch, scopeKey, 0, false, state.blendStates},
                     [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
@@ -466,8 +480,8 @@ namespace sky::aurora {
                 draw.pipeline = std::move(std::get<CounterPtr<GraphicsPipeline>>(pipeline));
 
                 auto groupFor = [&](uint32_t set) -> std::optional<FrameError> {
-                    auto compiled = MaterializeRasterDirectGroup(device, data, bindings, *source.groups[set].group, views, pinnedSamplers, groupCache,
-                                                                 sampledDepthCopies);
+                    auto compiled = MaterializeRasterDirectGroup(device, data, bindings, resolved, *source.groups[set].group, views, pinnedSamplers,
+                                                                 groupCache, sampledDepthCopies);
                     if (const auto *error = std::get_if<FrameError>(&compiled))
                         return *error;
                     const auto &materialized = *std::get<const CachedMetalDirectGroup *>(compiled);
@@ -475,7 +489,7 @@ namespace sky::aurora {
                         if (refreshedCopies.insert(refresh.destination).second)
                             steps.emplace_back(refresh);
                     std::vector<std::pair<uint32_t, uint32_t>> offsets;
-                    for (const auto &resource : source.shader->GetReflection().resources) {
+                    for (const auto &resource : mtlShader->GetReflection().resources) {
                         if (resource.set != set)
                             continue;
                         if (resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC)
@@ -524,13 +538,14 @@ namespace sky::aurora {
 
         class MetalPassCompiler final {
         public:
-            MetalPassCompiler(MetalDevice                 *device,
-                              const FrameGraphData        &data,
-                              const FrameGraphAnalysis    &analysis,
-                              const FrameResourceBindings &bindings,
-                              MetalFrameEncoder           &plan,
-                              uint64_t                     epoch)
-                : device(device), data(data), analysis(analysis), bindings(bindings), plan(plan), epoch(epoch)
+            MetalPassCompiler(MetalDevice                     *device,
+                              const FrameGraphData            &data,
+                              const FrameGraphAnalysis        &analysis,
+                              const FrameResourceBindings     &bindings,
+                              const ResolvedFrameGraphHandles &resolved,
+                              MetalFrameEncoder               &plan,
+                              uint64_t                         epoch)
+                : device(device), data(data), analysis(analysis), bindings(bindings), resolved(resolved), plan(plan), epoch(epoch)
             {
             }
             void SetCurrentPass(uint32_t passIndex) noexcept
@@ -687,7 +702,7 @@ namespace sky::aurora {
                         if (loc < sub.colorAttachmentSources.size())
                             colorSourceIndices[u] = sub.colorAttachmentSources[loc];
                     }
-                    if (auto error = ResolveDraws(*device, data, bindings, raster, unionFormat, activeColorMask, colorSourceIndices,
+                    if (auto error = ResolveDraws(*device, data, bindings, resolved, raster, unionFormat, activeColorMask, colorSourceIndices,
                                                   sub.depthAttachment != UINT32_MAX, sub.depthReadOnly, plan.views, plan.pinnedSamplers, plan.steps,
                                                   step.draws, device->GetFramePipelineCache(), groupCache, sampledDepthCopies, refreshedCopies, epoch))
                         return error;
@@ -702,9 +717,10 @@ namespace sky::aurora {
             std::optional<FrameError> Compile(const FrameComputePass &compute)
             {
                 const auto computeBindings = ResolveComputeBindings(compute);
-                if (const auto error = ValidateComputeInputs(*device, compute, bindings))
+                if (const auto error = ValidateComputeInputs(*device, compute, bindings, resolved))
                     return *error;
-                const auto *mtlShader = static_cast<const MetalShader *>(compute.shader.Get());
+                auto       *rawShader = resolved.FindShader(compute.shader);
+                const auto *mtlShader = static_cast<const MetalShader *>(rawShader);
                 MetalComputeStep step;
                 step.pushConstants    = compute.pushConstants;
                 step.pushConstantSlot = mtlShader->GetPushConstantSlot(2);
@@ -718,7 +734,7 @@ namespace sky::aurora {
                     step.indirectBuffer   = static_cast<MetalBuffer *>(bindings.buffers[arguments.buffer.index].Get());
                     step.indirectOffset   = arguments.offset;
                 }
-                ComputePipeline::Descriptor pipelineDesc{compute.shader.Get()};
+                ComputePipeline::Descriptor pipelineDesc{rawShader};
                 auto                        cachedPipeline = device->GetFrameComputePipelineCache().Acquire(
                     FrameComputePipelineKey{compute.shader, epoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                         CounterPtr<ComputePipeline> created(device->CreatePipelineState(pipelineDesc));
@@ -731,7 +747,7 @@ namespace sky::aurora {
                 step.pipeline                                           = std::move(std::get<CounterPtr<ComputePipeline>>(cachedPipeline));
                 const auto                              *pipeline       = static_cast<const MetalComputePipeline *>(step.pipeline.Get());
                 const auto                               nativePipeline = (__bridge id<MTLComputePipelineState>)pipeline->GetNativeHandle();
-                const auto                              &reflection     = compute.shader->GetReflection();
+                const auto                              &reflection     = mtlShader->GetReflection();
                 const FrameBindingLookup<ShaderResource> resourceBindings(reflection.resources);
                 uint64_t                                 threads = 1;
                 for (const auto size : reflection.threadGroupSize) {
@@ -761,7 +777,7 @@ namespace sky::aurora {
                     const auto *logical = compute.groups[set].group.get();
                     if (!logical)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal compute binding group");
-                    auto dynOffsets = ResolveComputeDynamicOffsets(compute, set);
+                    auto dynOffsets = ResolveComputeDynamicOffsets(compute, reflection, set);
                     if (const auto found = groupCache.find(logical); found != groupCache.end()) {
                         if (auto error = ValidateDynamicOffsets(found->second, dynOffsets))
                             return error;
@@ -823,10 +839,10 @@ namespace sky::aurora {
                             auto       *base     = static_cast<MetalImage *>(bindings.images[binding.image.index].Get());
                             const auto &desc     = data.images[binding.image.index].descriptor;
                             const bool  storage  = res.type == ShaderResourceType::STORAGE_IMAGE;
-                            const auto  resolved = ResolveFrameImageView(binding, desc, storage);
-                            if (const auto *error = std::get_if<FrameError>(&resolved))
+                            const auto  resolvedView = ResolveFrameImageView(binding, desc, storage);
+                            if (const auto *error = std::get_if<FrameError>(&resolvedView))
                                 return *error;
-                            const auto &range = std::get<RasterImageView>(resolved);
+                            const auto &range = std::get<RasterImageView>(resolvedView);
                             auto       *view =
                                 (range.baseMip || range.mipCount != desc.mipLevels || range.baseLayer || range.layerCount != desc.arrayLayers ||
                                  (range.type == ImageViewType::VIEW_2D_ARRAY && desc.arrayLayers == 1))
@@ -839,11 +855,12 @@ namespace sky::aurora {
                             if (const auto slot = slots.texture.find(res.binding); slot != slots.texture.end())
                                 materialized.table->textures.push_back({2u, slot->second, view});
                         } else if (res.type == ShaderResourceType::SAMPLER) {
-                            const auto foundSmp = smpMap.find(res.binding);
-                            if (foundSmp == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !foundSmp->second->sampler ||
-                                foundSmp->second->sampler->GetDevice() != device)
+                            const auto foundSmp   = smpMap.find(res.binding);
+                            auto      *rawSampler = foundSmp != smpMap.end() ? resolved.FindSampler(foundSmp->second->sampler) : nullptr;
+                            if (foundSmp == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !rawSampler ||
+                                rawSampler->GetDevice() != device)
                                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal compute sampler binding");
-                            auto *smp = static_cast<MetalSampler *>(foundSmp->second->sampler.Get());
+                            auto *smp = static_cast<MetalSampler *>(rawSampler);
                             if (!smp->GetNativeHandle())
                                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler has no native state");
                             plan.pinnedSamplers.emplace_back(smp);
@@ -883,18 +900,20 @@ namespace sky::aurora {
             }
 
         private:
-            MetalDevice                 *device;
-            const FrameGraphData        &data;
-            const FrameGraphAnalysis    &analysis;
-            const FrameResourceBindings &bindings;
-            MetalFrameEncoder           &plan;
-            const uint64_t               epoch;
-            uint32_t                     currentPass = UINT32_MAX;
-            MetalBindingCache            groupCache;
+            MetalDevice                     *device;
+            const FrameGraphData            &data;
+            const FrameGraphAnalysis        &analysis;
+            const FrameResourceBindings     &bindings;
+            const ResolvedFrameGraphHandles &resolved;
+            MetalFrameEncoder               &plan;
+            const uint64_t                   epoch;
+            uint32_t                         currentPass = UINT32_MAX;
+            MetalBindingCache                groupCache;
         };
     } // namespace
 
-    MetalCompileResult MetalFrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph, uint64_t epoch)
+    MetalCompileResult
+    MetalFrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph, uint64_t epoch, const ResolvedFrameGraphHandles &resolved)
     {
         auto analysis = AnalyzeFrameGraph(*graph);
         if (auto *error = std::get_if<FrameError>(&analysis))
@@ -928,7 +947,7 @@ namespace sky::aurora {
 
         FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
                                          rpPlan.transientInputAttachmentImages};
-        auto acquired = device.GetTransientPool().Acquire(data, semantic, epoch, &hints);
+        auto acquired = device.GetTransientPool().Acquire(data, semantic, epoch, &hints, &resolved);
         if (auto *error = std::get_if<FrameError>(&acquired))
             return *error;
         auto bindings = std::move(std::get<FrameResourceBindings>(acquired));
@@ -990,7 +1009,7 @@ namespace sky::aurora {
         plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
         plan->elidedStoreOps       = rpPlan.elidedStoreOps;
         plan->encoder              = std::make_unique<MetalFrameEncoder>();
-        MetalPassCompiler     compiler(&device, data, semantic, bindings, *plan->encoder, epoch);
+        MetalPassCompiler     compiler(&device, data, semantic, bindings, resolved, *plan->encoder, epoch);
         std::vector<uint32_t> bufferRootFirstStep(data.buffers.size(), UINT32_MAX), bufferRootLastStep(data.buffers.size(), UINT32_MAX);
         std::vector<uint32_t> imageRootFirstStep(data.images.size(), UINT32_MAX), imageRootLastStep(data.images.size(), UINT32_MAX);
         auto                  recordStepSpan = [&](uint32_t logicalPass, uint32_t firstStep, uint32_t lastStep) {
@@ -1118,7 +1137,17 @@ namespace sky::aurora {
                     break;
                 }
                 id<MTLRenderCommandEncoder> nativeEnc     = (__bridge id<MTLRenderCommandEncoder>)encoder->GetNativeHandle();
-                if (const auto *bindless = device.GetBindlessTable()) {
+                if (const auto *bindless = device.GetBindlessTable(); bindless && bindless->GetCapability() != BindlessCapability::NONE) {
+                    if (void *resHandle = bindless->GetResourceTableBuffer(); resHandle != nullptr) {
+                        id<MTLBuffer> resBuf = (__bridge id<MTLBuffer>)resHandle;
+                        [nativeEnc setVertexBuffer:resBuf offset:0 atIndex:METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT];
+                        [nativeEnc setFragmentBuffer:resBuf offset:0 atIndex:METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT];
+                    }
+                    if (void *smpHandle = bindless->GetSamplerTableBuffer(); smpHandle != nullptr) {
+                        id<MTLBuffer> smpBuf = (__bridge id<MTLBuffer>)smpHandle;
+                        [nativeEnc setVertexBuffer:smpBuf offset:0 atIndex:METAL_BINDLESS_VS_SAMPLER_BUFFER_SLOT];
+                        [nativeEnc setFragmentBuffer:smpBuf offset:0 atIndex:METAL_BINDLESS_FS_CS_SAMPLER_BUFFER_SLOT];
+                    }
                     void    *excluded[MAX_COLOR_ATTACHMENTS * 4 + 4]{};
                     uint32_t excludedCount = 0u;
                     auto     addExcluded   = [&](Image *img) {
@@ -1236,7 +1265,13 @@ namespace sky::aurora {
             } else if (const auto *compute = std::get_if<MetalComputeStep>(&step)) {
                 auto                         encoder   = std::make_unique<MetalComputeEncoder>(device, command);
                 id<MTLComputeCommandEncoder> nativeEnc = (__bridge id<MTLComputeCommandEncoder>)encoder->GetNativeHandle();
-                if (const auto *bindless = device.GetBindlessTable()) {
+                if (const auto *bindless = device.GetBindlessTable(); bindless && bindless->GetCapability() != BindlessCapability::NONE) {
+                    if (void *resHandle = bindless->GetResourceTableBuffer(); resHandle != nullptr) {
+                        [nativeEnc setBuffer:(__bridge id<MTLBuffer>)resHandle offset:0 atIndex:METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT];
+                    }
+                    if (void *smpHandle = bindless->GetSamplerTableBuffer(); smpHandle != nullptr) {
+                        [nativeEnc setBuffer:(__bridge id<MTLBuffer>)smpHandle offset:0 atIndex:METAL_BINDLESS_FS_CS_SAMPLER_BUFFER_SLOT];
+                    }
                     bindless->EncodeResidency((__bridge void *)nativeEnc, false);
                 }
                 encoder->BindPipeline(compute->pipeline.Get());

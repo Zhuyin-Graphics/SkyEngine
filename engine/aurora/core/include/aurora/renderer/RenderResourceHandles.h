@@ -2,6 +2,7 @@
 
 #include <aurora/backend/BackendTypes.h>
 #include <aurora/backend/BindlessTypes.h>
+#include <core/math/Vector3.h>
 #include <core/util/Uuid.h>
 
 #include <compare>
@@ -60,20 +61,91 @@ namespace sky::aurora {
         END,
     };
 
-    struct MaterialParamTextureSlot {
-        uint32_t            binding  = 0;
+    struct MaterialParamTextureBinding {
+        uint32_t            binding               = 0;
         TextureResHandle    texture;
-        FallbackTextureKind fallback = FallbackTextureKind::WHITE;
-        SamplerHandle       sampler;
+        FallbackTextureKind fallback              = FallbackTextureKind::WHITE;
+        uint32_t            bindlessUniformOffset = UINT32_MAX;
 
-        bool operator==(const MaterialParamTextureSlot &) const = default;
+        bool operator==(const MaterialParamTextureBinding &) const = default;
+    };
+
+    struct MaterialParamSamplerBinding {
+        uint32_t      binding               = 0;
+        SamplerHandle sampler;
+        uint32_t      bindlessUniformOffset = UINT32_MAX;
+
+        bool operator==(const MaterialParamSamplerBinding &) const = default;
     };
 
     // Pre-packed Set-2 material instance payload built off-coordinator on RenderBackgroundPool.
     struct MaterialParamBlob {
-        std::vector<uint8_t>                  uniformBytes;
-        std::vector<MaterialParamTextureSlot> textures;
-        uint64_t                              contentHash = 0;
+        uint64_t                                 layoutFingerprint = 0;
+        uint64_t                                 contentHash       = 0;
+        std::vector<uint8_t>                     uniformBytes;
+        std::vector<MaterialParamTextureBinding> textures;
+        std::vector<MaterialParamSamplerBinding> samplers;
+
+        bool operator==(const MaterialParamBlob &) const = default;
+    };
+
+#ifdef OPAQUE
+#undef OPAQUE
+#endif
+#ifdef TRANSPARENT
+#undef TRANSPARENT
+#endif
+    enum class SceneSurfaceCoverage : uint8_t { OPAQUE, MASKED, TRANSPARENT, END };
+    enum class SceneSurfaceCull : uint8_t { NONE, BACK, FRONT, END };
+
+    struct SceneSurfaceFacts {
+        uint64_t             revision           = 0;
+        bool                 positionsPreserved = false;
+        bool                 standardDepth      = false;
+        bool                 counterClockwise   = true;
+        bool                 opaquePickable     = false;
+        bool                 giEligible         = false;
+        SceneSurfaceCoverage coverage           = SceneSurfaceCoverage::OPAQUE;
+        SceneSurfaceCull     cull               = SceneSurfaceCull::BACK;
+        Vector3              giDiffuse{0.f, 0.f, 0.f};
+        Vector3              giEmissive{0.f, 0.f, 0.f};
+
+        bool operator==(const SceneSurfaceFacts &) const = default;
+
+        static SceneSurfaceFacts StaticOpaque(uint64_t revision = 1) noexcept
+        {
+            return SceneSurfaceFacts{
+                .revision           = revision,
+                .positionsPreserved = true,
+                .standardDepth      = true,
+                .counterClockwise   = true,
+                .opaquePickable     = true,
+                .giEligible         = false,
+                .coverage           = SceneSurfaceCoverage::OPAQUE,
+                .cull               = SceneSurfaceCull::NONE,
+            };
+        }
+
+        bool SupportsGeometry() const noexcept
+        {
+            return revision != 0 && positionsPreserved && standardDepth && coverage == SceneSurfaceCoverage::OPAQUE;
+        }
+    };
+
+    inline constexpr uint32_t kMaterialParamSliceAlignment = 256u;
+
+    struct MaterialParamSlice {
+        BufferHandle buffer;
+        uint32_t     offset    = 0;
+        uint32_t     size      = 0;
+        uint32_t     pageIndex = UINT32_MAX;
+
+        constexpr bool IsValid() const noexcept
+        {
+            return buffer.IsValid() && size > 0;
+        }
+
+        bool operator==(const MaterialParamSlice &) const = default;
     };
 
     struct UnifiedGeometryPoolConfig {
@@ -113,6 +185,8 @@ namespace sky::aurora {
         uint64_t geometryPoolUsedBytes     = 0;
         uint64_t evictedCount              = 0;
         uint64_t hotReloadCount            = 0;
+        uint32_t materialParamPages        = 0;
+        uint64_t materialParamBytesUploaded = 0;
     };
 
     // Thread-safe host-side handle allocator; retired slots never wrap past UINT32_MAX generation.

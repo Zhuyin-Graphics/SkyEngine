@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <framework/application/ModuleManager.h>
 #include <framework/world/TransformComponent.h>
 #include <gtest/gtest.h>
@@ -308,6 +308,10 @@ TEST_F(PreviewSessions, GroundFitsFirstSubjectBoundsOnceAndKeepsAuthoredLighting
         EXPECT_NE(update.id, created.front().id);
     EXPECT_EQ(world->GetActors().size(), 2u);
     EXPECT_EQ(std::get<AssetPreviewStatus>(host.Status(handle)).bounds.size(), 1u);
+    FramePacket steady;
+    steady.sequence = 4;
+    ASSERT_FALSE(host.Append(steady));
+    EXPECT_TRUE(Commands<CreateRenderEntity>(steady).empty());
 }
 
 TEST_F(PreviewSessions, GroundDefaultsCanArriveAfterSessionsExist)

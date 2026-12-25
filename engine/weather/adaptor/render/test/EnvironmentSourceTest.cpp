@@ -15,7 +15,7 @@
 #include <aurora/adaptor/AuroraReflection.h>
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <content/assets/WorldAsset.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/World.h>

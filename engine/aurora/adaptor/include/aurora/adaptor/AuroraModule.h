@@ -4,11 +4,11 @@
 
 #pragma once
 
-#include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/ISceneProducer.h>
 #include <aurora/adaptor/renderer/RenderHostDriver.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
 #include <aurora/shader/ShaderFileSystem.h>

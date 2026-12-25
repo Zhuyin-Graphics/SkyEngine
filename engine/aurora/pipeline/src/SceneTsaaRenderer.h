@@ -5,19 +5,18 @@
 #pragma once
 
 #include "TsaaPass.h"
+#include "stages/DrawBindingContext.h"
 #include <aurora/pipeline/SceneTsaa.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <map>
 #include <memory>
 #include <tuple>
-#include <unordered_map>
 
 namespace sky {
     class IFileSystem;
 }
 namespace sky::aurora {
     struct ShaderResources;
-    class SceneMaterialReflectionCache;
     class SceneTsaaRenderer {
         struct Storage;
         struct Version;
@@ -40,16 +39,16 @@ namespace sky::aurora {
                                                 const SceneTsaaSettings &,
                                                 PixelFormat,
                                                 RenderExposureMode);
-        using SkinningUploadCache = std::unordered_map<const RenderSkinningData *, RasterBufferRange>;
-        using InstanceUploadCache = std::unordered_map<const RenderInstanceData *, RasterBufferRange>;
-        FrameOperationResult Motion(FrameGraphBuildContext &,
-                                    const PreparedViewData &,
-                                    Session &,
-                                    GraphImageHandle                    depth,
-                                    std::span<const ResolvedRasterDraw> opaque,
-                                    SkinningUploadCache                *skinningCache       = nullptr,
-                                    SceneMaterialReflectionCache       *materialSchemaCache = nullptr,
-                                    InstanceUploadCache                *instanceCache       = nullptr);
+        ViewObjectMotionInfo LookupObjectMotion(const Session                                   &session,
+                                                const PreparedObjectData                        &obj,
+                                                const std::shared_ptr<const RenderSkinningData> &skin,
+                                                const std::shared_ptr<const RenderInstanceData> &instances) const;
+        FrameOperationResult Motion(FrameGraphBuildContext            &context,
+                                    const PreparedViewData            &view,
+                                    Session                           &session,
+                                    GraphImageHandle                   depth,
+                                    std::span<const PipelineSceneDraw> opaque,
+                                    DrawBindingContext                &drawBindings);
         std::variant<FrameError, GraphImageHandle> Resolve(FrameGraphBuildContext &,
                                                            Session &,
                                                            GraphImageHandle color,
@@ -75,7 +74,7 @@ namespace sky::aurora {
         struct Storage {
             FramePersistentImage color, depth;
             ViewKey              owner;
-            FrameContextIdentity context;
+            uint32_t             deviceEpoch = 0;
             Extent2D             extent;
             PixelFormat          format;
             uint64_t             bytes = 0;
@@ -104,10 +103,10 @@ namespace sky::aurora {
         std::map<std::pair<uint64_t, ViewKey>, std::shared_ptr<Version>> pending;
         std::map<ViewKey, uint64_t>                                      published;
         std::vector<std::shared_ptr<Storage>>                            pool;
-        ShaderPtr                                                        resolve, sharpen, debug, statistics;
-        SamplerPtr                                                       pointClampSampler;
+        ShaderHandle                                                     resolve, sharpen, debug, statistics;
+        SamplerHandle                                                    pointClampSampler;
         RendererInfo                                                     info;
-        std::optional<FrameContextIdentity>                              activeContext;
+        std::optional<uint32_t>                                          activeEpoch;
         uint64_t                                                         poolBytes = 0;
         // Logical allocation peaks survive frame failure, reclamation and Reset for this renderer's lifetime.
         uint64_t                  historyBytesHighWater = 0, historySlotsHighWater = 0, snapshotBytesHighWater = 0;

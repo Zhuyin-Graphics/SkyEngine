@@ -1,5 +1,4 @@
 #include "graph/FrameGraphBuilder.h"
-#include <aurora/rdg/DeviceFrameContext.h>
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <common/FrameObjectCache.h>
@@ -18,21 +17,24 @@ using namespace sky;
 using namespace sky::aurora;
 
 namespace {
-    class ContentBuffer final : public Buffer {
-    public:
-        uint64_t GetSize() const override
-        {
-            return 64;
-        }
-    };
-    class AnalysisComputeShader final : public Shader {
-    public:
-        ShaderReflection        reflection;
-        const ShaderReflection &GetReflection() const override
-        {
-            return reflection;
-        }
-    };
+    constexpr BufferUsageFlags kAllTestBufferUsage = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::UNIFORM |
+                                                     BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX;
+
+    BufferHandle TestBufferHandle(uint32_t id)
+    {
+        return BufferHandle{id, 1, 1};
+    }
+
+    ImageHandle TestImageHandle(uint32_t id)
+    {
+        return ImageHandle{id, 1, 1};
+    }
+
+    ShaderHandle TestShaderHandle(uint32_t id)
+    {
+        return ShaderHandle{id, 1, 1};
+    }
+
     class AnalysisCustomEncoder final : public FrameCustomPassEncoder {
     public:
         FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
@@ -40,9 +42,10 @@ namespace {
             return FrameOperationComplete{};
         }
     };
-    ShaderPtr AnalysisShader(ShaderResourceType type, uint32_t binding = 0)
+
+    std::shared_ptr<ShaderReflection> MakeAnalysisReflection(ShaderResourceType type, uint32_t binding = 0)
     {
-        auto          *shader = new AnalysisComputeShader();
+        auto           refl = std::make_shared<ShaderReflection>();
         ShaderResource resource;
         resource.type    = type;
         resource.binding = binding;
@@ -53,20 +56,29 @@ namespace {
             resource.elementStride = 16;
         }
         resource.texture.dimension = ShaderTextureDimension::D2;
-        shader->reflection.resources.push_back(resource);
-        return ShaderPtr(shader);
+        refl->resources.push_back(resource);
+        return refl;
     }
+
+    ShaderHandle RegisterTestShader(FrameGraphData &data, std::shared_ptr<const ShaderReflection> refl)
+    {
+        const ShaderHandle handle = TestShaderHandle(static_cast<uint32_t>(data.shaders.size()) + 1);
+        data.shaders.push_back({handle, std::move(refl)});
+        return handle;
+    }
+
     FrameGraphData ComputeBufferData()
     {
         FrameGraphData   data;
         FrameGraphBuffer buffer;
-        buffer.buffer = BufferPtr(new ContentBuffer());
+        buffer.buffer = TestBufferHandle(1);
+        buffer.usage  = kAllTestBufferUsage;
         buffer.size   = 64;
         buffer.initializedRanges.push_back({16, 16});
         data.buffers.push_back(std::move(buffer));
         FrameComputePass    pass;
         ComputeBindingDraft passBindings;
-        pass.shader = AnalysisShader(ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+        pass.shader = RegisterTestShader(data, MakeAnalysisReflection(ShaderResourceType::UNIFORM_BUFFER_DYNAMIC));
         passBindings.buffers.push_back({0, 0, {{1, 0}, 0, 16}, 16, FrameAccessMode::READ});
         pass.sideEffect = true;
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, passBindings)));
@@ -94,7 +106,8 @@ TEST(FrameComputeAnalysis, DynamicOffsetsDriveBoundsContentsAndProducerLiveness)
     data = ComputeBufferData();
     data.buffers[0].initializedRanges.clear();
     FrameGraphBuffer source;
-    source.buffer      = BufferPtr(new ContentBuffer());
+    source.buffer      = TestBufferHandle(2);
+    source.usage       = kAllTestBufferUsage;
     source.size        = 64;
     source.initialized = true;
     data.buffers.push_back(std::move(source));
@@ -108,7 +121,7 @@ TEST(FrameComputeAnalysis, ShaderBoundariesAndInvalidAccessAreValidated)
 {
     for (const auto state : {CopyBufferState::SHADER_READ, CopyBufferState::UNORDERED_ACCESS}) {
         FrameGraphBuilder builder;
-        auto              imported = builder.Import(BufferPtr(new ContentBuffer()), state, state, true);
+        auto              imported = builder.Import(TestBufferHandle(1), 64, kAllTestBufferUsage, state, state, true);
         ASSERT_TRUE(std::holds_alternative<GraphBufferHandle>(imported));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({std::get<GraphBufferHandle>(imported), 0, 16})));
         const auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
@@ -156,37 +169,38 @@ TEST(FrameComputeAnalysis, DeclarationErrorsPrecedeCullingButDeadReadsDoNotRequi
 
 TEST(FrameComputeAnalysis, SparseBindingLookupKeepsDeclarationOrderAndDynamicOffsetOrder)
 {
-    auto               *shader = new AnalysisComputeShader();
+    auto                refl = std::make_shared<ShaderReflection>();
     FrameComputePass    pass;
     ComputeBindingDraft passBindings;
-    pass.shader = ShaderPtr(shader);
+    pass.shader = TestShaderHandle(10);
     ShaderResource storage;
-    storage.type                 = ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
-    storage.set                  = 2;
-    storage.binding              = 9;
-    ShaderResource uniform       = storage;
-    uniform.type                 = ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
-    uniform.binding              = 1;
-    shader->reflection.resources = {storage, uniform};
+    storage.type         = ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
+    storage.set          = 2;
+    storage.binding      = 9;
+    ShaderResource uniform = storage;
+    uniform.type           = ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
+    uniform.binding        = 1;
+    refl->resources        = {storage, uniform};
     passBindings.buffers = {{.set = 2, .binding = 9, .range = {.buffer = {.graph = 1, .index = 0}, .offset = 0, .size = 16}, .dynamicOffset = 48},
                             {.set = 2, .binding = 1, .range = {.buffer = {.graph = 1, .index = 0}, .offset = 0, .size = 16}, .dynamicOffset = 16}};
-    const FrameBindingLookup<ShaderResource> resources(shader->reflection.resources);
+    const FrameBindingLookup<ShaderResource> resources(refl->resources);
     EXPECT_FALSE(resources.HasSet(0));
     EXPECT_FALSE(resources.HasSet(1));
     EXPECT_TRUE(resources.HasSet(2));
-    EXPECT_EQ(resources.Find(2, 1), &shader->reflection.resources[1]);
+    EXPECT_EQ(resources.Find(2, 1), &refl->resources[1]);
     EXPECT_EQ(resources.Find(2, 8), nullptr);
     EXPECT_EQ(resources.Find(UINT32_MAX, UINT32_MAX), nullptr);
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, passBindings)));
-    EXPECT_EQ(ResolveComputeDynamicOffsets(pass, 2), (std::vector<uint32_t>{16, 48}));
+    EXPECT_EQ(ResolveComputeDynamicOffsets(pass, *refl, 2), (std::vector<uint32_t>{16, 48}));
     EXPECT_EQ(passBindings.buffers[0].binding, 9u);
     EXPECT_EQ(passBindings.buffers[1].binding, 1u);
 
     const std::vector<ShaderResource>        duplicate{storage, storage};
     const FrameBindingLookup<ShaderResource> duplicates(duplicate);
     EXPECT_EQ(duplicates.Find(2, 9), &duplicate.front());
-    shader->reflection.resources = duplicate;
-    auto data                    = ComputeBufferData();
+    refl->resources = duplicate;
+    auto data       = ComputeBufferData();
+    pass.shader     = RegisterTestShader(data, refl);
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, passBindings)));
     data.passes[0] = std::move(pass);
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, std::move(data)))));
@@ -221,7 +235,7 @@ TEST(FrameComputeAnalysis, StorageImageWritesDefineOnlyTheirSelectedMip)
 {
     FrameGraphData  data;
     FrameGraphImage image;
-    image.image                = ImagePtr(new Image());
+    image.image                = TestImageHandle(1);
     image.descriptor.extent    = {4, 4, 1};
     image.descriptor.format    = PixelFormat::RGBA8_UNORM;
     image.descriptor.usage     = ImageUsageFlagBit::STORAGE;
@@ -229,7 +243,7 @@ TEST(FrameComputeAnalysis, StorageImageWritesDefineOnlyTheirSelectedMip)
     data.images.push_back(std::move(image));
     FrameComputePass    pass;
     ComputeBindingDraft passBindings;
-    pass.shader = AnalysisShader(ShaderResourceType::STORAGE_IMAGE);
+    pass.shader = RegisterTestShader(data, MakeAnalysisReflection(ShaderResourceType::STORAGE_IMAGE));
     passBindings.images.push_back({0, 0, {1, 0}, {}, FrameAccessMode::WRITE});
     pass.sideEffect = true;
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(pass, passBindings)));
@@ -255,7 +269,7 @@ TEST(FrameComputeAnalysis, CustomStorageReadsRequireContentsAndPreserveTheirProd
 {
     FrameGraphData  data;
     FrameGraphImage image;
-    image.image             = ImagePtr(new Image());
+    image.image             = TestImageHandle(1);
     image.descriptor.extent = {4, 4, 1};
     image.descriptor.format = PixelFormat::RGBA8_UNORM;
     image.descriptor.usage  = ImageUsageFlagBit::STORAGE;
@@ -268,7 +282,7 @@ TEST(FrameComputeAnalysis, CustomStorageReadsRequireContentsAndPreserveTheirProd
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
     FrameComputePass    write;
     ComputeBindingDraft writeBindings;
-    write.shader = AnalysisShader(ShaderResourceType::STORAGE_IMAGE);
+    write.shader = RegisterTestShader(data, MakeAnalysisReflection(ShaderResourceType::STORAGE_IMAGE));
     writeBindings.images.push_back({0, 0, {1, 0}, {}, FrameAccessMode::WRITE});
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(write, writeBindings)));
     data.passes.insert(data.passes.begin(), write);
@@ -302,7 +316,7 @@ TEST(FrameComputeAnalysis, CustomStorageImagesRequireSingleSampleButAllowMultipl
             FrameGraphData  data;
             FrameGraphImage image;
             if (!transient)
-                image.image = ImagePtr(new Image());
+                image.image = TestImageHandle(1);
             image.transient            = transient;
             image.final                = ImageLayout::GENERAL;
             image.descriptor.extent    = {4, 4, 1};
@@ -365,7 +379,7 @@ TEST(FrameComputeAnalysis, CustomBufferKindsAndReadContentsAreIndependent)
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
     FrameComputePass    write;
     ComputeBindingDraft writeBindings;
-    write.shader = AnalysisShader(ShaderResourceType::STORAGE_BUFFER);
+    write.shader = RegisterTestShader(data, MakeAnalysisReflection(ShaderResourceType::STORAGE_BUFFER));
     writeBindings.buffers.push_back({0, 0, {{1, 0}, 16, 16}, 0, FrameAccessMode::WRITE});
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(write, writeBindings)));
     data.passes.insert(data.passes.begin(), write);
@@ -392,6 +406,7 @@ TEST(FrameComputeAnalysis, CustomBufferKindsAndReadContentsAreIndependent)
     data.buffers[0].buffer = {};
     data.buffers[0].initializedRanges.clear();
     data.buffers[0].transient = Buffer::Descriptor{64, BufferUsageFlagBit::UNIFORM, MemoryType::GPU_ONLY};
+    write.shader              = RegisterTestShader(data, MakeAnalysisReflection(ShaderResourceType::STORAGE_BUFFER));
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(write, writeBindings)));
     data.passes[0] = write;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
@@ -419,16 +434,16 @@ TEST(FrameRasterAnalysis, DepthOnlyContentsAndSampledScalarContract)
     FrameRasterPass sample;
     sample.color = {1, 1};
     RasterDraw     draw;
-    auto          *shader = new AnalysisComputeShader();
+    auto           refl = std::make_shared<ShaderReflection>();
     ShaderResource resource;
     resource.type    = ShaderResourceType::SAMPLED_IMAGE;
     resource.texture = {ShaderTextureDimension::D2, ShaderScalarType::FLOAT, 1, false, false};
-    shader->reflection.resources.push_back(resource);
-    draw.shader              = ShaderPtr(shader);
+    refl->resources.push_back(resource);
+    draw.shader              = RegisterTestShader(data, refl);
     draw.command.vertexCount = 3;
     RasterBindingDraft drawBindings;
     drawBindings.images = {{0, 0, {1, 0}, {ImageViewType::VIEW_2D, 0, 1, 0, 1}}};
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(drawBindings))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(drawBindings))));
     sample.draws.push_back(draw);
     data.passes.emplace_back(sample);
     data.imageExports.push_back({1, 1});
@@ -436,16 +451,16 @@ TEST(FrameRasterAnalysis, DepthOnlyContentsAndSampledScalarContract)
     auto       result  = analyze();
     ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(result));
     EXPECT_EQ(std::get<FrameGraphAnalysis>(result).livePasses, (std::vector<uint32_t>{0, 1}));
-    shader->reflection.resources[0].texture.components = 4;
+    refl->resources[0].texture.components = 4;
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
-    shader->reflection.resources[0].texture.components     = 1;
+    refl->resources[0].texture.components = 1;
     std::get<FrameRasterPass>(data.passes[0]).depth->store = StoreOp::DONT_CARE;
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
     data.passes[0]                         = write;
     auto &changed                          = std::get<FrameRasterPass>(data.passes[1]).draws[0];
     auto  changedBindings                  = ResolveRasterBindings(changed);
     changedBindings.images[0].view.baseMip = 1;
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(changed, std::move(changedBindings))));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(changed, *refl, std::move(changedBindings))));
     EXPECT_TRUE(std::holds_alternative<FrameError>(analyze()));
     data.passes[1] = sample;
     // Fetching a writable depth attachment is disallowed.
@@ -470,22 +485,22 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
         data.buffers[0].initialized = true;
         FrameComputePass    pass;
         ComputeBindingDraft passBindings;
-        auto               *shader = new AnalysisComputeShader();
+        auto                refl = std::make_shared<ShaderReflection>();
         ShaderResource      uniform;
         uniform.type = ShaderResourceType::UNIFORM_BUFFER;
         ShaderResource storage;
-        storage.type                 = ShaderResourceType::STORAGE_BUFFER;
-        storage.binding              = 1;
-        storage.access               = ShaderResourceAccess::READ_ONLY;
-        storage.bufferKind           = ShaderBufferKind::STRUCTURED;
-        storage.elementStride        = 16;
-        shader->reflection.resources = {uniform, storage};
-        pass.shader                  = ShaderPtr(shader);
-        pass.sideEffect              = true;
-        passBindings.buffers         = {{0, 0, {{1, 0}, 0, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM},
-                                        {0, 1, {{1, 0}, 32, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE,
-                                         ShaderResourceAccess::READ_ONLY, ShaderBufferKind::STRUCTURED, 16}};
-        auto assign                  = [&] {
+        storage.type          = ShaderResourceType::STORAGE_BUFFER;
+        storage.binding       = 1;
+        storage.access        = ShaderResourceAccess::READ_ONLY;
+        storage.bufferKind    = ShaderBufferKind::STRUCTURED;
+        storage.elementStride = 16;
+        refl->resources       = {uniform, storage};
+        pass.shader           = RegisterTestShader(data, refl);
+        pass.sideEffect       = true;
+        passBindings.buffers  = {{0, 0, {{1, 0}, 0, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM},
+                                 {0, 1, {{1, 0}, 32, 16}, 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE,
+                                  ShaderResourceAccess::READ_ONLY, ShaderBufferKind::STRUCTURED, 16}};
+        auto assign           = [&] {
             if (custom) {
                 FrameCustomPass callback;
                 callback.encoder    = std::make_shared<AnalysisCustomEncoder>();
@@ -500,26 +515,26 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
         };
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
-        shader->reflection.resources[1].access = ShaderResourceAccess::READ_WRITE;
+        refl->resources[1].access              = ShaderResourceAccess::READ_WRITE;
         passBindings.buffers[1].resourceAccess = ShaderResourceAccess::READ_WRITE;
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
         std::reverse(passBindings.buffers.begin(), passBindings.buffers.end());
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
-        passBindings.buffers[1].kind                  = FrameBufferBindingKind::STORAGE;
-        passBindings.buffers[1].resourceAccess        = ShaderResourceAccess::READ_WRITE;
-        passBindings.buffers[1].bufferKind            = ShaderBufferKind::STRUCTURED;
-        passBindings.buffers[1].elementStride         = 16;
-        shader->reflection.resources[0].type          = ShaderResourceType::STORAGE_BUFFER;
-        shader->reflection.resources[0].access        = ShaderResourceAccess::READ_WRITE;
-        shader->reflection.resources[0].bufferKind    = ShaderBufferKind::STRUCTURED;
-        shader->reflection.resources[0].elementStride = 16;
+        passBindings.buffers[1].kind           = FrameBufferBindingKind::STORAGE;
+        passBindings.buffers[1].resourceAccess = ShaderResourceAccess::READ_WRITE;
+        passBindings.buffers[1].bufferKind     = ShaderBufferKind::STRUCTURED;
+        passBindings.buffers[1].elementStride  = 16;
+        refl->resources[0].type                = ShaderResourceType::STORAGE_BUFFER;
+        refl->resources[0].access              = ShaderResourceAccess::READ_WRITE;
+        refl->resources[0].bufferKind          = ShaderBufferKind::STRUCTURED;
+        refl->resources[0].elementStride       = 16;
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
 
         FrameGraphImage image;
-        image.image                = ImagePtr(new Image());
+        image.image                = TestImageHandle(1);
         image.descriptor.extent    = {4, 4, 1};
         image.descriptor.format    = PixelFormat::RGBA8_UNORM;
         image.descriptor.mipLevels = 2;
@@ -528,9 +543,9 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
         image.initialized           = true;
         data.images.push_back(image);
         passBindings.buffers.clear();
-        shader->reflection.resources[0].type = ShaderResourceType::SAMPLED_IMAGE;
-        shader->reflection.resources[1].type = ShaderResourceType::STORAGE_IMAGE;
-        for (auto &resource : shader->reflection.resources)
+        refl->resources[0].type = ShaderResourceType::SAMPLED_IMAGE;
+        refl->resources[1].type = ShaderResourceType::STORAGE_IMAGE;
+        for (auto &resource : refl->resources)
             resource.texture.dimension = ShaderTextureDimension::D2;
         RasterImageView view;
         view.mipCount       = 1;
@@ -541,9 +556,9 @@ TEST(FrameComputeAnalysis, ConflictingKindsAreRejectedAtNativeStateGranularity)
         passBindings.images[1].view.baseMip = 1;
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
-        passBindings.images[0].kind          = FrameImageBindingKind::STORAGE;
-        shader->reflection.resources[0].type = ShaderResourceType::STORAGE_IMAGE;
-        passBindings.images[1].view.baseMip  = 0;
+        passBindings.images[0].kind         = FrameImageBindingKind::STORAGE;
+        refl->resources[0].type             = ShaderResourceType::STORAGE_IMAGE;
+        passBindings.images[1].view.baseMip = 0;
         assign();
         EXPECT_TRUE(std::holds_alternative<FrameGraphAnalysis>(AnalyzeFrameGraph(FrozenFrameGraph(1, data))));
     }
@@ -645,7 +660,7 @@ TEST(FrameBuildLifetime, CacheEvictionPreservesBorrowersAndDoesNotCacheFailures)
 
 TEST(FrameGraphImports, BufferByteRangesNormalizeAndDeduplicatePhysicalImports)
 {
-    FrameGraphBuffer input{BufferPtr(new ContentBuffer()), 64};
+    FrameGraphBuffer input{TestBufferHandle(1), kAllTestBufferUsage, 64};
     input.initializedRanges = {{16, 16}, {0, 8}, {8, 12}, {48, 16}};
     FrameGraphBuilder builder;
     const auto        first = builder.Import(input);
@@ -670,7 +685,7 @@ TEST(FrameGraphImports, BufferByteRangesNormalizeAndDeduplicatePhysicalImports)
     auto full              = input;
     full.initializedRanges = {{0, 32}, {32, 32}};
     FrameGraphBuilder other;
-    const auto        whole = other.Import(full.buffer, full.initial, full.final, true);
+    const auto        whole = other.Import(full.buffer, full.size, full.usage, full.initial, full.final, true);
     EXPECT_EQ(std::get<GraphBufferHandle>(other.Import(full)), std::get<GraphBufferHandle>(whole));
     const auto frozen = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
     EXPECT_EQ(frozen->GetData().buffers.size(), 1u);
@@ -679,7 +694,7 @@ TEST(FrameGraphImports, BufferByteRangesNormalizeAndDeduplicatePhysicalImports)
 
 TEST(FrameGraphImports, BufferInitialRangesRejectOverflowContradictionsAndExcessDeclarations)
 {
-    FrameGraphBuffer input{BufferPtr(new ContentBuffer()), 64};
+    FrameGraphBuffer input{TestBufferHandle(1), kAllTestBufferUsage, 64};
     for (uint32_t fault = 0; fault < 9; ++fault) {
         auto invalid              = input;
         invalid.initializedRanges = {{0, 4}};
@@ -719,12 +734,12 @@ TEST(FrameGraphImports, BufferByteHolesRejectCopyImageVertexIndexUniformAndExpor
 {
     for (uint32_t kind = 0; kind < 6; ++kind) {
         FrameGraphData   data;
-        FrameGraphBuffer input{BufferPtr(new ContentBuffer()), 64};
+        FrameGraphBuffer input{TestBufferHandle(1), kAllTestBufferUsage, 64};
         input.initializedRanges = {{0, 16}, {17, 47}};
         data.buffers.push_back(input);
-        data.buffers.push_back({BufferPtr(new ContentBuffer()), 64});
+        data.buffers.push_back({TestBufferHandle(2), kAllTestBufferUsage, 64});
         FrameGraphImage target;
-        target.image             = ImagePtr(new Image());
+        target.image             = TestImageHandle(1);
         target.descriptor.extent = {2, 2, 1};
         target.descriptor.format = PixelFormat::RGBA8_UNORM;
         target.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
@@ -744,8 +759,9 @@ TEST(FrameGraphImports, BufferByteHolesRejectCopyImageVertexIndexUniformAndExpor
             data.exports.push_back({{1, 0}, 0, 64});
         } else {
             RasterDraw draw;
-            draw.shader  = kind == 4 ? AnalysisShader(ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) : ShaderPtr(new Shader());
-            draw.command = {3, 1, 0, 0};
+            const auto refl = kind == 4 ? MakeAnalysisReflection(ShaderResourceType::UNIFORM_BUFFER_DYNAMIC) : std::make_shared<ShaderReflection>();
+            draw.shader     = RegisterTestShader(data, refl);
+            draw.command    = {3, 1, 0, 0};
             if (kind == 2)
                 draw.vertices.push_back({{{1, 0}, 0, 24}, 8});
             else if (kind == 3)
@@ -753,7 +769,7 @@ TEST(FrameGraphImports, BufferByteHolesRejectCopyImageVertexIndexUniformAndExpor
             else {
                 RasterBindingDraft bindings;
                 bindings.uniforms.push_back({0, 0, {{1, 0}, 0, 16}, 8});
-                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(bindings))));
             }
             FrameRasterPass raster;
             raster.color      = {1, 0};
@@ -772,11 +788,11 @@ TEST(FrameGraphImports, BufferByteHolesRejectCopyImageVertexIndexUniformAndExpor
 TEST(FrameGraphImports, PartialByteImportsDoNotKeepDeadWritersOrDefineTransientAliases)
 {
     FrameGraphData data;
-    data.buffers.push_back({BufferPtr(new ContentBuffer()), 64});
+    data.buffers.push_back({TestBufferHandle(1), kAllTestBufferUsage, 64});
     data.buffers.back().initializedRanges = {{0, 32}};
-    data.buffers.push_back({BufferPtr(new ContentBuffer()), 64});
-    data.buffers.push_back({BufferPtr(new ContentBuffer()), 64});
-    data.buffers.push_back({BufferPtr(new ContentBuffer()), 64, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true});
+    data.buffers.push_back({TestBufferHandle(2), kAllTestBufferUsage, 64});
+    data.buffers.push_back({TestBufferHandle(3), kAllTestBufferUsage, 64});
+    data.buffers.push_back({TestBufferHandle(4), kAllTestBufferUsage, 64, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true});
     data.passes.push_back(BufferCopyPass{{1, 1}, {1, 0}, 0, 32, 32});
     data.passes.push_back(BufferCopyPass{{1, 3}, {1, 0}, 32, 32, 32});
     data.passes.push_back(BufferCopyPass{{1, 0}, {1, 2}, 0, 0, 64, true});

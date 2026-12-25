@@ -1,4 +1,4 @@
-#include "frame/CpuRenderCoordinator.h"
+#include "prepare/ScenePrepareScheduler.h"
 #include "prepare/FrozenPrepareExecutor.h"
 #include <gtest/gtest.h>
 
@@ -41,16 +41,16 @@ namespace {
         const auto key = SceneAccessOwner(owner);
         desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
                           ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
-                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<SceneMeshComponent>("scene", key, AccessMode::READ),
                           ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
         return desc;
     }
 
     void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
     {
-        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, SceneMeshComponent>(owner).ForEachDirty(
             [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
-               const RenderMesh &mesh) {
+               const SceneMeshComponent &mesh) {
                 object.world          = transform.world;
                 object.mesh           = mesh.mesh;
                 object.material       = mesh.material;
@@ -418,39 +418,38 @@ TEST(RenderObjectPrepare, CoordinatorPreparesSharedSceneOnceAndViewsReadPublishe
     }
     std::atomic_uint32_t prepares = 0;
     std::atomic_uint32_t views    = 0;
-    CpuRenderCoordinator coordinator;
-    ASSERT_FALSE(coordinator.Init({1, 1}, [&](const FrozenCpuFrame &frame) {
-        CpuPrepareProgram program;
-        for (auto id : frame.Scenes()) {
-            program.systems.push_back(DescribeMeshPrepare(id.index + 1, id));
+    CpuSceneStore        store;
+    ASSERT_TRUE(store.Apply(*packet).Succeeded());
+    auto frame = store.Freeze();
+    ASSERT_TRUE(frame);
+    auto created = ScenePrepareScheduler::Create(ScenePrepareInit{1});
+    ASSERT_TRUE(created.scheduler);
+    CpuPrepareProgram program;
+    for (auto id : frame->Scenes()) {
+        program.systems.push_back(DescribeMeshPrepare(id.index + 1, id));
+    }
+    for (const auto &view : frame->Views()) {
+        auto desc  = Access(100 + view.view.id.index, AccessMode::READ, view.view.desc.scene);
+        desc.after = {view.view.desc.scene.index + 1};
+        program.systems.push_back(std::move(desc));
+    }
+    program.kernel = [&](const FrozenPrepareContext &context) {
+        if (context.Id() < 100) {
+            ++prepares;
+            PrepareMeshObjects(context, {static_cast<uint32_t>(context.Id() - 1), 1});
+        } else {
+            ++views;
+            auto id = context.Views()[context.Id() - 100].view.desc.scene;
+            context.Read<PreparedMesh>(id).ForEach([&](auto, const auto &data) {
+                EXPECT_TRUE(data.valid);
+                EXPECT_EQ(data.value.world.v[12], id == scene ? 4 : 16);
+            });
         }
-        for (const auto &view : frame.Views()) {
-            auto desc  = Access(100 + view.view.id.index, AccessMode::READ, view.view.desc.scene);
-            desc.after = {view.view.desc.scene.index + 1};
-            program.systems.push_back(std::move(desc));
-        }
-        program.kernel = [&](const FrozenPrepareContext &context) {
-            if (context.Id() < 100) {
-                ++prepares;
-                PrepareMeshObjects(context, {static_cast<uint32_t>(context.Id() - 1), 1});
-            } else {
-                ++views;
-                auto id = context.Views()[context.Id() - 100].view.desc.scene;
-                context.Read<PreparedMesh>(id).ForEach([&](auto, const auto &data) {
-                    EXPECT_TRUE(data.valid);
-                    EXPECT_EQ(data.value.world.v[12], id == scene ? 4 : 16);
-                });
-            }
-        };
-        return program;
-    }));
-    ASSERT_EQ(coordinator.TrySubmit(packet).status, PacketSubmitStatus::ACCEPTED);
-    coordinator.RequestShutdown();
-    coordinator.Join();
-    std::array<CpuCoordinatorEvent, 2> events;
-    ASSERT_EQ(coordinator.PollEvents(events), 2u);
-    EXPECT_TRUE(std::get<CpuPacketCompleted>(events[0]).Succeeded());
-    EXPECT_FALSE(std::get<CpuCoordinatorStopped>(events[1]).error);
+    };
+    const auto submitted = created.scheduler->Submit(*frame, std::move(program.systems), std::move(program.kernel));
+    ASSERT_TRUE(submitted.Accepted());
+    const auto result = submitted.group->Wait();
+    ASSERT_TRUE(result.Succeeded());
     EXPECT_EQ(prepares.load(), 2u);
     EXPECT_EQ(views.load(), 3u);
 }

@@ -8,8 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/shader/IShaderCompiler.h>
@@ -146,7 +146,10 @@ namespace sky::editor {
             return false;
         }
         shaderResources  = std::move(std::get<ShaderResources>(resources));
-        auto sceneSource = CreateSceneAssetSource(shaderResources, {}, {}, SceneMaterialCompilation::Asynchronous);
+        auto sceneSource = std::make_shared<AssetResourceFeeder>(host.Get()->GetResourceHost(), shaderResources,
+                                                                 std::function<AssetPtr(const Uuid &)>{},
+                                                                 std::shared_ptr<const SceneMaterialCapabilitySource>{},
+                                                                 SceneMaterialCompilation::Asynchronous);
         if (!sceneSource) {
             Fail({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene asset source creation failed"});
             Shutdown();
@@ -156,13 +159,13 @@ namespace sky::editor {
         sceneEntityIds->Reset();
         sceneBridge = std::make_unique<RenderSceneBridge>(host.Get()->GetInfo(), sceneResources, sceneEntityIds);
         sceneGeometry.SetEnabled(sceneBridge.get(), viewportPickingEnabled);
-        textures = std::make_unique<UiSnapshotProducer>(host.Get()->GetInfo().deviceEpoch);
+        textures = std::make_unique<UiSnapshotProducer>(host.Get()->GetInfo().deviceEpoch, host.Get()->GetResourceHost());
         if (AssetPreviewProviderRegistry::Get()->GetProvider()) {
             Fail({RendererErrorCode::NOT_READY, "An editor preview host is already registered"});
             Shutdown();
             return false;
         }
-        // Main viewport and asset previews share a single SceneAssetSource cache and compiler pool.
+        // Main viewport and asset previews share a single AssetResourceFeeder cache and compiler pool.
         previewSessions = std::make_unique<EditorPreviewSessions>(host.Get()->GetInfo(), sceneResources, *textures, [this] {
             if (nextViewportId == UINT32_MAX || surfaces.size() + previewSessions->Count() >= 63)
                 return ViewportId{};
@@ -364,7 +367,7 @@ namespace sky::editor {
                     for (const auto &surface : surfaces)
                         if (surface->output->OnFailure(*failure))
                             LOG_W("EditorRender", "Viewport %u unavailable: %s", failure->viewport.index, failure->error.message.c_str());
-                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
+                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED)
                     LOG_W("EditorRender", "Resource unavailable: %s", failure->error.message.c_str());
                 if (const auto *destroyed = std::get_if<ViewportDestroyed>(&event)) {
                     std::erase_if(surfaces, [&](const auto &surface) {

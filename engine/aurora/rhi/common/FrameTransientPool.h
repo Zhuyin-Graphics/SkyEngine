@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rdg/FrozenFrameGraph.h>
+#include <common/FrameContext.h>
 #include <common/TransientHeapPlanner.h>
 #include <mutex>
 #include <unordered_map>
@@ -15,8 +16,8 @@ namespace sky::aurora {
     struct FrameResourceBindings {
         // One lease pins all backing in this plan through GPU retirement; bindings are destroyed first.
         std::shared_ptr<const void> transientLease;
-        std::vector<BufferPtr>      buffers;
-        std::vector<FrameImageReference> images;
+        std::vector<BufferPtr>         buffers;
+        std::vector<FrameImageBacking> images;
         // Canonical logical indices identify physical objects; native state is tracked once per backing.
         std::vector<uint32_t>                         bufferBacking, imageBacking;
         // Retained per-subresource native state for pooled transient images (e.g., D3D12_RESOURCE_STATES).
@@ -28,8 +29,9 @@ namespace sky::aurora {
         std::vector<uint8_t>             memorylessImages;
         std::vector<Image::Descriptor>   effectiveImageDescriptors;
         std::vector<HeapAliasDependency> heapAliasDependencies;
-        std::vector<CounterPtr<RefObject>> objects;
-        std::shared_ptr<const void>        payload;
+        std::vector<CounterPtr<RefObject>>       objects;
+        std::vector<std::shared_ptr<const void>> pins;
+        std::shared_ptr<const void>              payload;
         // Per-frame transient memory telemetry captured at Acquire time.
         uint64_t              transientLogicalBytes  = 0;
         uint64_t              transientPhysicalBytes = 0;
@@ -79,10 +81,11 @@ namespace sky::aurora {
         }
         ~FrameTransientPool() { Reset(); }
         // Called only with the matching successful semantic analysis; this allocates backing, not native access plans.
-        std::variant<FrameError, FrameResourceBindings> Acquire(const FrameGraphData &,
-                                                                const FrameGraphAnalysis &,
+        std::variant<FrameError, FrameResourceBindings> Acquire(const FrameGraphData             &data,
+                                                                const FrameGraphAnalysis         &analysis,
                                                                 uint64_t                          deviceEpoch,
-                                                                const FrameTransientAcquireHints *hints = nullptr);
+                                                                const FrameTransientAcquireHints *hints    = nullptr,
+                                                                const ResolvedFrameGraphHandles  *resolved = nullptr);
         FrameTransientPoolStats                         GetStats() const;
         bool                                            SetAliasingMode(TransientAliasingMode mode) noexcept;
         TransientAliasingMode                           GetAliasingMode() const noexcept;

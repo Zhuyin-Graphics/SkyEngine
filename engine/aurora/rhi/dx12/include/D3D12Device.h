@@ -14,6 +14,7 @@
 
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
+#include <core/async/ThreadPool.h>
 
 #include <D3D12MemAlloc.h>
 #include <array>
@@ -67,8 +68,9 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+                            CreateRenderBackend(const RenderBackendInit &init = {}) override;
+        DirectFrameContext *CreateDirectFrameContext(const DirectFrameContextInitInfo &info = {}) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
@@ -105,6 +107,14 @@ namespace sky::aurora {
         D3D12DescriptorAllocator *GetDescriptorAllocator() const
         {
             return descriptorAllocator.get();
+        }
+        D3D12BindlessTable *GetBindlessTable() const noexcept
+        {
+            return bindlessTable.get();
+        }
+        const DXGI_ADAPTER_DESC1 &GetAdapterDesc() const noexcept
+        {
+            return adapterDesc;
         }
         IDXGIFactory4 *GetDXGIFactory() const;
 

@@ -3,11 +3,23 @@
 //
 #include <weather/adaptor/CelestialLightComponent.h>
 
-#include <aurora/adaptor/components/DirectLightComponent.h>
+#include <framework/serialization/SerializationContext.h>
+#include <framework/world/Component.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/World.h>
 #include <weather/adaptor/EnvironmentFrameEvaluator.h>
 namespace sky::weather {
+    namespace {
+        Uuid ResolveDirectLightComponentTypeId()
+        {
+            if (auto *ctx = SerializationContext::Get()) {
+                if (const auto *node = ctx->FindType("DirectLightComponent"); node && node->info) {
+                    return node->info->registeredId;
+                }
+            }
+            return MakeComponentTypeId("DirectLightComponent");
+        }
+    } // namespace
     bool CelestialLightRegistry::Attach(const Uuid &world, const Uuid &actor, const CelestialLightComponent &component)
     {
         for (const auto &[key, binding] : bindings)
@@ -79,9 +91,10 @@ namespace sky::weather {
     }
     bool CelestialLightComponent::TryAttachToWorld(std::string &error)
     {
-        auto *actor = GetActor();
-        auto *world = actor ? actor->GetWorld() : nullptr;
-        if (!world || !actor->GetComponent<aurora::DirectLightComponent>()) {
+        auto      *actor          = GetActor();
+        auto      *world          = actor ? actor->GetWorld() : nullptr;
+        const Uuid directLightId  = ResolveDirectLightComponentTypeId();
+        if (!world || !directLightId || !actor->GetComponent(directLightId)) {
             error = "Celestial binding requires a directional light on the same actor";
             return false;
         }
@@ -97,7 +110,8 @@ namespace sky::weather {
     }
     bool CelestialLightComponent::CanRemoveSibling(const Uuid &type, std::string &error) const
     {
-        if (type == TypeInfoObj<aurora::DirectLightComponent>::Get()->RtInfo()->registeredId) {
+        const Uuid directLightId = ResolveDirectLightComponentTypeId();
+        if (directLightId && type == directLightId) {
             error = "Remove the celestial binding before removing its directional light";
             return false;
         }

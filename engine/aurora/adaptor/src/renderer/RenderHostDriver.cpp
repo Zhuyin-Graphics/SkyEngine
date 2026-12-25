@@ -1,15 +1,52 @@
 #include <aurora/adaptor/renderer/RenderHostDriver.h>
 
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/shader/ShaderCacheService.h>
+#include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
+#include <framework/platform/PlatformBase.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
 namespace sky::aurora {
+
+    void ParseShaderCacheHostArgs(const sky::StartArguments &args, ShaderCacheHostConfig &out)
+    {
+        ParseShaderCacheHostArgs(std::span<const char *const>(args.args.data(), args.args.size()), out);
+    }
+
+    bool ConfigureHostDevelopmentShaderCache(const ShaderCacheHostConfig &config, ShaderCacheOptions options)
+    {
+        std::string platformCachePath;
+        if (Platform::Get()->GetImpl() != nullptr) {
+            platformCachePath = Platform::Get()->GetCachePath();
+        }
+        return ConfigureShaderCacheHost(config, platformCachePath, options);
+    }
+
+    RendererHostHooks MakePlatformRendererHostHooks()
+    {
+        return RendererHostHooks{
+            .onPublish = [](IRenderer &renderer) { Interface<IRenderer>::Get()->Register(renderer); },
+            .onUnpublish =
+                [](IRenderer &renderer) {
+                    auto *service = Interface<IRenderer>::Get();
+                    if (service->GetApi() == &renderer) {
+                        service->UnRegister();
+                    }
+                },
+            .pumpEvents =
+                []() {
+                    if (Platform::Get()->GetImpl() != nullptr) {
+                        bool exit = false;
+                        Platform::Get()->PoolEvent(exit, EventPollMode::NON_BLOCKING);
+                    }
+                },
+        };
+    }
 
     RenderHostDriver::RenderHostDriver(uint32_t maxInFlightPackets) : maxInFlight(maxInFlightPackets)
     {

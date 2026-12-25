@@ -1,7 +1,7 @@
 //
 // Created on 2026/11/10.
 //
-#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>

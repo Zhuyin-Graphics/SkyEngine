@@ -29,16 +29,16 @@ namespace sky::particle {
 
     private:
         struct PrimitiveBuffer {
-            aurora::BufferPtr       buffer;
+            aurora::BufferHandle    buffer;
             std::vector<Vector4>    cpuVertices;
             uint32_t                vertexCount = 0u;
             bool                    committed   = false;
             std::optional<uint64_t> uploadRecordedSeq;
         };
 
-        aurora::ShaderPtr                                                                     meshShader;
-        aurora::ShaderPtr                                                                     reactiveShader;
-        aurora::SamplerPtr                                                                    meshSampler;
+        aurora::ShaderHandle                                                                  meshShader;
+        aurora::ShaderHandle                                                                  reactiveShader;
+        aurora::SamplerHandle                                                                 meshSampler;
         std::array<PrimitiveBuffer, static_cast<size_t>(ParticleMeshPrimitive::END)>          primitives;
         aurora::API                                                                           shaderBackend = aurora::API::DEFAULT;
         uint64_t                                                                              shaderEpoch   = 0u;

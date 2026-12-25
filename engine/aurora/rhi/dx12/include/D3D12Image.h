@@ -8,7 +8,9 @@
 #include <aurora/rhi/Image.h>
 
 #include <D3D12MemAlloc.h>
+#include <atomic>
 #include <d3d12.h>
+#include <memory>
 #include <wrl/client.h>
 
 namespace sky::aurora {
@@ -62,6 +64,9 @@ namespace sky::aurora {
         void CreateRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range) const;
         void CreateDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const ImageSubRange &range, bool readOnly = false) const;
 
+        D3D12_RESOURCE_STATES GetTrackedState(uint32_t subresource) const noexcept;
+        void                  SetTrackedState(uint32_t subresource, D3D12_RESOURCE_STATES state) noexcept;
+
     private:
         Descriptor                  descriptor;
         D3D12Device                &device;
@@ -75,6 +80,8 @@ namespace sky::aurora {
         uint32_t                    arrayLayers = 1;
         uint32_t                    depth       = 1;
         SampleCount                 samples     = SampleCount::X1;
+        std::unique_ptr<std::atomic<uint32_t>[]> trackedStates;
+        uint32_t                                 trackedStateCount = 0;
     };
 
 } // namespace sky::aurora

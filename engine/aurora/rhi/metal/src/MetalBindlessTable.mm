@@ -267,55 +267,61 @@ namespace sky::aurora {
             }
             return false;
         };
-        // Small inline deduplication for resident MTLHeaps; writable heap resources still require useResource:usage:.
-        void    *seenHeaps[32]{};
-        uint32_t seenHeapCount = 0u;
-        auto     recordHeap    = [&](void *heap) -> bool {
-            for (uint32_t i = 0; i < seenHeapCount; ++i) {
-                if (seenHeaps[i] == heap) {
-                    return false;
-                }
-            }
-            if (seenHeapCount < 32u) {
-                seenHeaps[seenHeapCount++] = heap;
-            }
-            return true;
-        };
+        std::vector<__unsafe_unretained id<MTLHeap>>     heaps;
+        std::vector<__unsafe_unretained id<MTLResource>> readResources;
+        std::vector<__unsafe_unretained id<MTLResource>> readWriteResources;
+        readResources.reserve(slots.LiveResourceCount());
 
-        if (isRenderEncoder) {
-            id<MTLRenderCommandEncoder> enc    = (__bridge id<MTLRenderCommandEncoder>)nativeEncoder;
-            const MTLRenderStages       stages = MTLRenderStageVertex | MTLRenderStageFragment;
-            for (const auto &entry : residentSlots) {
-                if (!entry.alive || entry.resource == nullptr || isExcluded(entry.resource)) {
+        for (const auto &entry : residentSlots) {
+            if (!entry.alive || entry.resource == nullptr || isExcluded(entry.resource)) {
+                continue;
+            }
+            if (entry.heap != nullptr) {
+                __unsafe_unretained id<MTLHeap> mtlHeap = (__bridge id<MTLHeap>)entry.heap;
+                if (std::find(heaps.begin(), heaps.end(), mtlHeap) == heaps.end()) {
+                    heaps.push_back(mtlHeap);
+                }
+                if (!entry.writable) {
                     continue;
                 }
-                if (entry.heap != nullptr) {
-                    if (recordHeap(entry.heap)) {
-                        [enc useHeap:(__bridge id<MTLHeap>)entry.heap stages:stages];
-                    }
-                    if (!entry.writable) {
-                        continue;
-                    }
+            }
+            __unsafe_unretained id<MTLResource> mtlRes = (__bridge id<MTLResource>)entry.resource;
+            if (entry.writable) {
+                readWriteResources.push_back(mtlRes);
+            } else {
+                readResources.push_back(mtlRes);
+            }
+        }
+
+        if (isRenderEncoder) {
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                id<MTLRenderCommandEncoder> enc    = (__bridge id<MTLRenderCommandEncoder>)nativeEncoder;
+                const MTLRenderStages       stages = MTLRenderStageVertex | MTLRenderStageFragment;
+                if (!heaps.empty()) {
+                    [enc useHeaps:heaps.data() count:heaps.size() stages:stages];
                 }
-                const MTLResourceUsage usage = entry.writable ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
-                [enc useResource:(__bridge id<MTLResource>)entry.resource usage:usage stages:stages];
+                if (!readResources.empty()) {
+                    [enc useResources:readResources.data() count:readResources.size() usage:MTLResourceUsageRead stages:stages];
+                }
+                if (!readWriteResources.empty()) {
+                    [enc useResources:readWriteResources.data()
+                                count:readWriteResources.size()
+                                usage:(MTLResourceUsageRead | MTLResourceUsageWrite)
+                               stages:stages];
+                }
             }
         } else {
             id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)nativeEncoder;
-            for (const auto &entry : residentSlots) {
-                if (!entry.alive || entry.resource == nullptr || isExcluded(entry.resource)) {
-                    continue;
-                }
-                if (entry.heap != nullptr) {
-                    if (recordHeap(entry.heap)) {
-                        [enc useHeap:(__bridge id<MTLHeap>)entry.heap];
-                    }
-                    if (!entry.writable) {
-                        continue;
-                    }
-                }
-                const MTLResourceUsage usage = entry.writable ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
-                [enc useResource:(__bridge id<MTLResource>)entry.resource usage:usage];
+            if (!heaps.empty()) {
+                [enc useHeaps:heaps.data() count:heaps.size()];
+            }
+            if (!readResources.empty()) {
+                [enc useResources:readResources.data() count:readResources.size() usage:MTLResourceUsageRead];
+            }
+            if (!readWriteResources.empty()) {
+                [enc useResources:readWriteResources.data()
+                            count:readWriteResources.size()
+                            usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
             }
         }
     }

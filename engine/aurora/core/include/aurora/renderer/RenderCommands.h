@@ -6,6 +6,7 @@
 #include <aurora/renderer/RendererTypes.h>
 #include <aurora/resource/Skin.h>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -74,20 +75,57 @@ namespace sky::aurora {
                (v.maxDrawDistance == 0.f || v.minDrawDistance < v.maxDrawDistance);
     }
 
+    struct RenderMeshLodEntry {
+        RenderResourceBinding     mesh;
+        RenderResourceBinding     material;
+        uint32_t                  subMesh             = 0;
+        uint32_t                  lodIndex            = 0;
+        float                     screenSizeThreshold = 0.f;
+        MeshResHandle             meshHandle;
+        MaterialInstanceResHandle materialHandle;
+
+        bool operator==(const RenderMeshLodEntry &other) const
+        {
+            return mesh.resource == other.mesh.resource && mesh.bindingRevision == other.mesh.bindingRevision &&
+                   material.resource == other.material.resource && material.bindingRevision == other.material.bindingRevision &&
+                   subMesh == other.subMesh && lodIndex == other.lodIndex && screenSizeThreshold == other.screenSizeThreshold &&
+                   meshHandle == other.meshHandle && materialHandle == other.materialHandle;
+        }
+    };
+
     struct RenderMeshDesc {
-        RenderResourceBinding mesh;
-        RenderResourceBinding material;
-        uint32_t              subMesh       = 0;
-        bool                  castShadow    = false;
-        bool                  receiveShadow = false;
+        RenderResourceBinding           mesh;
+        RenderResourceBinding           material;
+        uint32_t                        subMesh       = 0;
+        bool                            castShadow    = false;
+        bool                            receiveShadow = false;
+        MeshResHandle                   meshHandle;
+        MaterialInstanceResHandle       materialHandle;
+        std::vector<RenderMeshLodEntry> lodChain;
 
         bool operator==(const RenderMeshDesc &other) const
         {
             return mesh.resource == other.mesh.resource && mesh.bindingRevision == other.mesh.bindingRevision &&
                    material.resource == other.material.resource && material.bindingRevision == other.material.bindingRevision &&
-                   subMesh == other.subMesh && castShadow == other.castShadow && receiveShadow == other.receiveShadow;
+                   subMesh == other.subMesh && castShadow == other.castShadow && receiveShadow == other.receiveShadow &&
+                   meshHandle == other.meshHandle && materialHandle == other.materialHandle && lodChain == other.lodChain;
         }
     };
+
+    inline bool IsValidRenderMesh(const RenderMeshDesc &m)
+    {
+        if (m.lodChain.size() > 16u) {
+            return false;
+        }
+        float prevThreshold = std::numeric_limits<float>::infinity();
+        for (const auto &entry : m.lodChain) {
+            if (!std::isfinite(entry.screenSizeThreshold) || entry.screenSizeThreshold < 0.f || entry.screenSizeThreshold > prevThreshold) {
+                return false;
+            }
+            prevThreshold = entry.screenSizeThreshold;
+        }
+        return true;
+    }
 
     inline bool IsValidRenderTransform(const Matrix4 &m)
     {
@@ -156,6 +194,8 @@ namespace sky::aurora {
     inline bool IsValidCreateRenderEntity(const CreateRenderEntity &cmd)
     {
         if (!IsValidRenderTransform(cmd.world) || !IsValidRenderVisibility(cmd.visibility))
+            return false;
+        if (cmd.mesh && !IsValidRenderMesh(*cmd.mesh))
             return false;
         if (cmd.light && !IsValidRenderLight(*cmd.light))
             return false;
@@ -240,9 +280,6 @@ namespace sky::aurora {
     struct DestroyViewport {
         ViewportId id;
     };
-    struct ResourceCpuReady {
-        RenderResourcePayload payload;
-    };
 
     // Encoded resources use logical IDs/revisions, never RHI pointers.
     struct FrameExtensionPayload {
@@ -311,8 +348,7 @@ namespace sky::aurora {
                                        DestroyView,
                                        CreateViewport,
                                        ResizeViewport,
-                                       DestroyViewport,
-                                       ResourceCpuReady>;
+                                       DestroyViewport>;
 
     struct FramePacket {
         // Nonzero and strictly increasing per renderer; accepted packets/commands apply FIFO.
@@ -323,9 +359,7 @@ namespace sky::aurora {
         std::vector<RenderCommand>         commands;
         std::vector<FrameExtensionPayload> extensions;
         std::vector<RenderFeatureCommand>  featureCommands;
-        // Drop standalone ownership; queued frames and uploads retain their exact versions.
-        std::vector<RenderResourceKey> releasedResources;
-        std::vector<ViewportId>        readbacks; // Owned offscreen pixels are delivered after this frame's GPU completion.
+        std::vector<ViewportId>            readbacks; // Owned offscreen pixels are delivered after this frame's GPU completion.
 
         FramePacket()                               = default;
         FramePacket(FramePacket &&)                 = default;

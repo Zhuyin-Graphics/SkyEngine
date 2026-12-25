@@ -2,61 +2,73 @@
 // Created on 2026/12/06.
 //
 
-#include "MotionBatch.h"
 #include "MotionPass.h"
 #include "PreviousSkin.h"
-#include "SceneBatch.h"
+#include "SceneObjectBatch.h"
 #include "SceneTsaaRenderer.h"
 #include "ShaderArtifactTest.h"
 #include "ShaderSourcesFixture.h"
 #include "SkinningBatch.h"
+#include "stages/DrawBindingContext.h"
 #include <algorithm>
 #include <cstring>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <string_view>
+#include <unordered_map>
 
 using namespace sky;
 using namespace sky::aurora;
 
 namespace {
-    class TsaaLifecycleShader final : public Shader {
-    public:
-        bool Init(std::string &error, ShaderReflection schema = shared::GetTsaaPassReflection())
-        {
-            reflection              = std::move(schema);
-            reflection.kind         = ShaderReflectionKind::PROGRAM;
-            reflection.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
-            reflection.complete     = true;
-            reflection.stages       = ShaderStageFlagBit::FS;
-            for (auto &resource : reflection.resources) {
-                resource.stages           = ShaderStageFlagBit::FS;
-                resource.declarationOwner = "test/tsaa-lifecycle";
-                reflection.nativeBindings.push_back({resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding,
-                                                     ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
-            }
-            reflection.declarations   = reflection.resources;
-            reflection.declaredBlocks = reflection.blocks;
-            return BuildShaderParameterTable(reflection, 1, {}, parameters, error);
-        }
-        const ShaderReflection &GetReflection() const override
-        {
-            return reflection;
-        }
-
-    private:
-        ShaderReflection reflection;
+    struct TsaaShaderRecord {
+        std::shared_ptr<ShaderReflection>     reflection;
+        std::shared_ptr<ShaderParameterTable> parameters;
     };
+
+    bool BuildTsaaShaderRecord(ShaderReflection schema, TsaaShaderRecord &out, std::string &error)
+    {
+        schema.kind         = ShaderReflectionKind::PROGRAM;
+        schema.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+        schema.complete     = true;
+        schema.stages       = ShaderStageFlagBit::FS;
+        for (const auto &pc : schema.pushConstants) {
+            schema.stages |= pc.stageFlags;
+        }
+        for (auto &resource : schema.resources) {
+            resource.stages           = ShaderStageFlagBit::FS;
+            resource.declarationOwner = "test/tsaa-lifecycle";
+            schema.nativeBindings.push_back({resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding,
+                                             ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
+        }
+        schema.declarations   = schema.resources;
+        schema.declaredBlocks = schema.blocks;
+        auto params           = std::make_shared<ShaderParameterTable>();
+        if (!BuildShaderParameterTable(schema, 1, {}, *params, error))
+            return false;
+        out.reflection = std::make_shared<ShaderReflection>(std::move(schema));
+        out.parameters = std::move(params);
+        return true;
+    }
 
     class TsaaLifecycleContext final : public FrameGraphBuildContext, public FrameFeaturePrepareContext {
     public:
         TsaaLifecycleContext()
         {
             inputs.prepared = frame;
-            inputs.lease    = {{API::VULKAN, 1, 1}, 0, 1};
+            inputs.slot     = {0, 1, 1};
             target.output   = {{0, 1}, 1, {32, 24}, PixelFormat::RGBA8_UNORM};
             target.color    = {1, 0};
+        }
+        ShaderHandle RegisterShader(ShaderReflection schema, std::string &error)
+        {
+            TsaaShaderRecord rec;
+            if (!BuildTsaaShaderRecord(std::move(schema), rec, error))
+                return {};
+            const ShaderHandle handle{nextShaderId++, 1, 1};
+            shaders.emplace(handle, std::move(rec));
+            return handle;
         }
         RendererInfo GetRendererInfo() const override
         {
@@ -78,19 +90,30 @@ namespace {
         {
             return {};
         }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &) override
+        std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &) override
         {
             if (observeStatistics) {
-                auto       *value = new TsaaLifecycleShader;
-                ShaderPtr   shader(value);
                 std::string error;
-                if (!value->Init(error))
+                const auto  handle = RegisterShader(shared::GetTsaaPassReflection(), error);
+                if (!handle.IsValid())
                     return FrameError{FrameErrorCode::COMPILE_FAILED, std::move(error)};
-                return shader;
+                return handle;
             }
-            return ShaderPtr(new Shader);
+            const ShaderHandle handle{nextShaderId++, 1, 1};
+            shaders.emplace(handle, TsaaShaderRecord{std::make_shared<ShaderReflection>(), std::make_shared<ShaderParameterTable>()});
+            return handle;
         }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override
+        std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.reflection;
+        }
+        std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.parameters;
+        }
+        std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &) override
         {
             return Unexpected();
         }
@@ -98,6 +121,11 @@ namespace {
         {
             if (observeMotion) {
                 uploads.emplace_back(bytes.begin(), bytes.end());
+                if (uploads.size() == 1u && (bytes.size() % sizeof(SceneObjectGpuData)) == 0u) {
+                    const size_t count = bytes.size() / sizeof(SceneObjectGpuData);
+                    uploadedObjects.resize(count);
+                    std::memcpy(uploadedObjects.data(), bytes.data(), bytes.size());
+                }
                 return RasterBufferRange{{1, nextHandle++}, 0, bytes.size()};
             }
             return Unexpected();
@@ -106,22 +134,40 @@ namespace {
         WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte> bytes, ShaderResourceType) override
         {
             if (observeStatistics || observeMotion) {
-                if (set == shared::MotionBatchBindings::gMotionBatch.set && binding == shared::MotionBatchBindings::gMotionBatch.binding) {
-                    if (bytes.size() != sizeof(shared::MotionBatchParams))
-                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unexpected motion batch size"};
-                    shared::MotionBatchParams value;
-                    std::memcpy(&value, bytes.data(), bytes.size());
-                    motionBatches.push_back(value);
-                }
                 return RasterUniformBinding{set, binding, {{1, nextHandle++}, 0, bytes.size()}, 0};
             }
             return Unexpected();
         }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(Name tag, Rect2D, PreparedDrawList, const ShaderVariant *) override
+        uint64_t GetGraphId() const noexcept override
         {
-            if (observeMotion && tag == Name("motion"))
-                return motionDraws;
-            return Unexpected();
+            return 1u;
+        }
+        uint32_t GetDeviceEpoch() const noexcept override
+        {
+            return 1u;
+        }
+        std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle, bool) const noexcept override
+        {
+            return uint16_t{1u};
+        }
+        std::variant<FrameError, ResolvedMaterialBinding>
+        ResolveMaterialBinding(MaterialInstanceResHandle handle, Name tag, uint16_t, bool, const ShaderVariant *) override
+        {
+            if (!observeMotion || tag != Name("motion"))
+                return Unexpected();
+            const auto it = motionBindingsByInstance.find(handle.index);
+            if (it == motionBindingsByInstance.end())
+                return ResolvedMaterialBinding{};
+            return it->second;
+        }
+        std::variant<FrameError, ResolvedMeshDraw> ResolveMeshDraw(MeshResHandle handle, uint32_t, uint32_t, ShaderHandle, uint32_t) override
+        {
+            if (!observeMotion)
+                return Unexpected();
+            ResolvedMeshDraw mesh;
+            mesh.indexed.command.indexCount    = handle.index + 3u;
+            mesh.indexed.command.instanceCount = 1u;
+            return mesh;
         }
         std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &) override
         {
@@ -205,12 +251,14 @@ namespace {
         size_t                                   failAllocation    = 0;
         bool                                     observeStatistics = false;
         bool                                     observeMotion     = false;
-        uint32_t                                 nextHandle        = 1;
-        std::vector<FrameImageStatisticsRequest> statistics;
-        std::vector<FrameRasterPass>             passes;
-        std::vector<ResolvedRasterDraw>          motionDraws;
-        std::vector<shared::MotionBatchParams>   motionBatches;
-        std::vector<std::vector<std::byte>>      uploads;
+        uint32_t                                           nextHandle   = 1;
+        uint32_t                                           nextShaderId = 1;
+        std::unordered_map<ShaderHandle, TsaaShaderRecord, BackendHandleHash<ShaderHandleTag>> shaders;
+        std::vector<FrameImageStatisticsRequest>           statistics;
+        std::vector<FrameRasterPass>                                   passes;
+        std::unordered_map<uint32_t, ResolvedMaterialBinding>          motionBindingsByInstance;
+        std::vector<SceneObjectGpuData>                                uploadedObjects;
+        std::vector<std::vector<std::byte>>                            uploads;
     };
 
     class SceneTsaaLifecycleTest : public testing::Test {
@@ -301,35 +349,92 @@ namespace {
             for (uint32_t i = 0; i < count; ++i)
                 view.draws[i].entity = {{0, 1}, {i, 1}};
         }
-        ShaderPtr MotionShader(bool skinned = false)
+        void SyncPreparedFromDraws(bool includeMotionItems = true)
+        {
+            view.preparedObjects.clear();
+            view.preparedDraws.clear();
+            for (uint32_t i = 0; i < static_cast<uint32_t>(view.draws.size()); ++i) {
+                const auto &pkt = view.draws[i];
+                PreparedObjectData obj;
+                obj.entity           = pkt.entity;
+                obj.world            = pkt.world;
+                obj.worldBounds      = pkt.worldBounds;
+                obj.temporalReset    = pkt.temporalReset;
+                obj.meshResource     = pkt.mesh.resource;
+                obj.materialResource = pkt.material.resource;
+                obj.subMesh          = pkt.subMesh;
+                view.preparedObjects.push_back(obj);
+
+                if (includeMotionItems) {
+                    PreparedDrawItem item;
+                    item.entityIndex      = pkt.entity.entity.index;
+                    item.entityGeneration = pkt.entity.entity.generation;
+                    item.mesh             = MeshResHandle{i, 1u};
+                    item.material         = MaterialInstanceResHandle{i, 1u};
+                    item.subMeshIndex     = pkt.subMesh;
+                    item.lodIndex         = pkt.lod;
+                    item.objectIndex      = i;
+                    item.auxIndex         = pkt.skinning != UINT32_MAX ? pkt.skinning : pkt.instances;
+                    item.drawFlags        = (pkt.skinning != UINT32_MAX ? PREPARED_DRAW_SKINNED : 0u) |
+                                     (pkt.instances != UINT32_MAX ? PREPARED_DRAW_INSTANCED : 0u) | PREPARED_DRAW_DEPTH_WRITE;
+                    view.preparedDraws.push_back(item);
+                }
+            }
+        }
+        ShaderHandle MotionShader(bool skinned = false)
         {
             ShaderReflection reflection;
-            for (const auto *schema : {&shared::GetMotionPassReflection(), &shared::GetSceneBatchReflection(), &shared::GetMotionBatchReflection(),
+            for (const auto *schema : {&shared::GetMotionPassReflection(), &shared::GetSceneObjectBatchReflection(),
                                        &shared::GetSkinningBatchReflection(), &shared::GetPreviousSkinReflection()}) {
                 if (!skinned && (schema == &shared::GetSkinningBatchReflection() || schema == &shared::GetPreviousSkinReflection()))
                     continue;
                 reflection.resources.insert(reflection.resources.end(), schema->resources.begin(), schema->resources.end());
                 reflection.blocks.insert(reflection.blocks.end(), schema->blocks.begin(), schema->blocks.end());
             }
-            auto       *shader = new TsaaLifecycleShader;
-            ShaderPtr   result(shader);
+            PushConstantRange pc;
+            pc.offset     = 0u;
+            pc.size       = sizeof(SceneDrawPushConstants);
+            pc.stageFlags = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+            reflection.pushConstants.push_back(pc);
             std::string error;
-            if (!shader->Init(error, std::move(reflection))) {
+            const auto  result = context.RegisterShader(std::move(reflection), error);
+            if (!result.IsValid()) {
                 ADD_FAILURE() << error;
                 return {};
             }
             return result;
         }
-        ResolvedRasterDraw MotionDraw(uint32_t index, const ShaderPtr &shader)
+        PipelineSceneDraw MotionDraw(uint32_t index, ShaderHandle shader)
         {
-            ResolvedRasterDraw draw;
-            draw.entity                   = view.draws[index].entity;
-            draw.subMesh                  = view.draws[index].subMesh;
-            draw.world                    = view.draws[index].world;
-            draw.draw.shader              = shader;
-            draw.draw.command.vertexCount = index + 3;
-            draw.draw.depth               = {.test = true, .write = true, .compare = CompareOp::LESS};
+            PipelineSceneDraw draw;
+            draw.entity                          = view.draws[index].entity;
+            draw.world                           = view.draws[index].world;
+            draw.item.entityIndex                = draw.entity.entity.index;
+            draw.item.entityGeneration           = draw.entity.entity.generation;
+            draw.item.mesh                       = MeshResHandle{index, 1u};
+            draw.item.material                   = MaterialInstanceResHandle{index, 1u};
+            draw.item.subMeshIndex               = view.draws[index].subMesh;
+            draw.item.lodIndex                   = view.draws[index].lod;
+            draw.item.objectIndex                = index;
+            draw.item.auxIndex                   = view.draws[index].skinning;
+            draw.item.drawFlags                  = (view.draws[index].skinning != UINT32_MAX ? PREPARED_DRAW_SKINNED : 0u) | PREPARED_DRAW_DEPTH_WRITE;
+            draw.material.shader                 = shader;
+            draw.material.renderState.depth      = {.test = true, .write = true, .compare = CompareOp::LESS};
+            draw.mesh.indexed.command.indexCount = index + 3u;
+            draw.mesh.indexed.command.instanceCount = 1u;
+            if (view.draws[index].skinning != UINT32_MAX && view.skinning) {
+                draw.skinning = view.skinning->at(view.draws[index].skinning);
+            }
             return draw;
+        }
+        static SceneDrawPushConstants DecodePush(const RasterDraw &draw)
+        {
+            SceneDrawPushConstants push{};
+            EXPECT_EQ(draw.pushConstants.size, sizeof(SceneDrawPushConstants));
+            if (draw.pushConstants.size >= sizeof(SceneDrawPushConstants)) {
+                std::memcpy(&push, draw.pushConstants.data.data(), sizeof(SceneDrawPushConstants));
+            }
+            return push;
         }
         test::TestShaderCompiler compiler;
         IShaderCompiler         *previousCompiler = nullptr;
@@ -511,20 +616,30 @@ TEST_F(SceneTsaaLifecycleTest, MotionMatchesReorderedEntitiesAndOverwritesAllMet
     Accept(1);
     context.observeMotion = true;
     const auto shader     = MotionShader();
-    ASSERT_TRUE(shader);
-    std::vector<ResolvedRasterDraw> opaque;
+    ASSERT_TRUE(shader.IsValid());
+    std::vector<PipelineSceneDraw> opaque;
     for (uint32_t index = 0; index < 3; ++index) {
         view.draws[index].world.v[12] += 10;
         opaque.push_back(MotionDraw(index, shader));
     }
+    SyncPreparedFromDraws();
+    // Reorder preparedDraws to verify motion matching works regardless of draw order.
+    std::vector<PreparedDrawItem> reordered;
     for (const uint32_t index : {2u, 0u, 1u}) {
-        auto draw                 = opaque[index];
-        draw.draw.blend.blendEn   = true;
-        draw.draw.blend.writeMask = 1;
-        context.motionDraws.push_back(std::move(draw));
+        reordered.push_back(view.preparedDraws[index]);
+        ResolvedMaterialBinding mb;
+        mb.shader                      = shader;
+        mb.renderState.blend.blendEn   = true;
+        mb.renderState.blend.writeMask = 1;
+        mb.renderState.depth           = {.test = true, .write = true, .compare = CompareOp::LESS};
+        context.motionBindingsByInstance[index] = mb;
     }
+    view.preparedDraws = std::move(reordered);
+
+    DrawBindingContext drawBindings;
+    drawBindings.BeginView(context.inputs.slot, 1u, 1u);
     auto       session = Begin(2);
-    const auto result  = renderer.Motion(context, view, session, {1, 99}, opaque);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, opaque, drawBindings);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result))
         << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "");
     EXPECT_FALSE(session.unknownMotion);
@@ -532,17 +647,20 @@ TEST_F(SceneTsaaLifecycleTest, MotionMatchesReorderedEntitiesAndOverwritesAllMet
     ASSERT_TRUE(context.passes.front().depth);
     EXPECT_TRUE(context.passes.front().depth->readOnly);
     ASSERT_EQ(context.passes.front().draws.size(), 3u);
-    ASSERT_EQ(context.motionBatches.size(), 3u);
+    ASSERT_EQ(context.uploadedObjects.size(), 3u);
     for (uint32_t index = 0; index < 3; ++index) {
         const auto &draw = context.passes.front().draws[index];
-        EXPECT_EQ(draw.command.vertexCount, index + 3);
+        ASSERT_TRUE(draw.indexed.has_value());
+        EXPECT_EQ(draw.indexed->command.indexCount, index + 3u);
         EXPECT_FALSE(draw.blend.blendEn);
         EXPECT_EQ(draw.blend.writeMask, 0xFu);
         EXPECT_TRUE(draw.depth.test);
         EXPECT_FALSE(draw.depth.write);
         EXPECT_EQ(draw.depth.compare, CompareOp::EQUAL);
-        EXPECT_FLOAT_EQ(context.motionBatches[index].valid.x, 1);
-        EXPECT_FLOAT_EQ(context.motionBatches[index].previousWorld.v[12], float(index + 1));
+        const auto push = DecodePush(draw);
+        EXPECT_NE(push.flags & kDrawPushFlagMotionValid, 0u);
+        ASSERT_LT(push.objectIndex, context.uploadedObjects.size());
+        EXPECT_FLOAT_EQ(context.uploadedObjects[push.objectIndex].prevWorld.v[12], float(index + 1));
     }
 }
 
@@ -552,18 +670,25 @@ TEST_F(SceneTsaaLifecycleTest, MissingBlendedOrDepthlessMotionFallsBackAndDuplic
     Accept(1);
     context.observeMotion = true;
     const auto shader     = MotionShader();
-    ASSERT_TRUE(shader);
-    std::vector<ResolvedRasterDraw> opaque;
+    ASSERT_TRUE(shader.IsValid());
+    std::vector<PipelineSceneDraw> opaque;
     for (uint32_t index = 0; index < 4; ++index) {
         opaque.push_back(MotionDraw(index, shader));
-        context.motionDraws.push_back(opaque.back());
+        ResolvedMaterialBinding mb;
+        mb.shader            = shader;
+        mb.renderState.depth = {.test = true, .write = true, .compare = CompareOp::LESS};
+        context.motionBindingsByInstance[index] = mb;
     }
-    context.motionDraws.front().entity.scene.generation++;
-    opaque[1].draw.blend.blendEn = true;
-    opaque[2].draw.depth.test    = false;
-    opaque[3].draw.depth.write   = false;
-    auto       session           = Begin(2);
-    const auto result            = renderer.Motion(context, view, session, {1, 99}, opaque);
+    SyncPreparedFromDraws();
+    // Omit motion technique for object 0 so it is missing from motion draws.
+    context.motionBindingsByInstance.erase(0u);
+    opaque[1].material.renderState.blend.blendEn = true;
+    opaque[2].material.renderState.depth.test    = false;
+    opaque[3].material.renderState.depth.write   = false;
+    DrawBindingContext drawBindings;
+    drawBindings.BeginView(context.inputs.slot, 1u, 1u);
+    auto       session = Begin(2);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, opaque, drawBindings);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result));
     EXPECT_TRUE(session.unknownMotion);
     ASSERT_EQ(context.passes.size(), 1u);
@@ -571,9 +696,10 @@ TEST_F(SceneTsaaLifecycleTest, MissingBlendedOrDepthlessMotionFallsBackAndDuplic
     renderer.OnFrameDiscarded(2);
     session = {};
 
-    context.motionDraws.push_back(context.motionDraws.back());
+    view.preparedDraws.push_back(view.preparedDraws.back());
+    drawBindings.BeginView(context.inputs.slot, 2u, 1u);
     auto       retry     = Begin(3);
-    const auto duplicate = renderer.Motion(context, view, retry, {1, 99}, opaque);
+    const auto duplicate = renderer.Motion(context, view, retry, {1, 99}, opaque, drawBindings);
     ASSERT_TRUE(std::holds_alternative<FrameError>(duplicate));
     EXPECT_EQ(std::get<FrameError>(duplicate).code, FrameErrorCode::INVALID_ARGUMENT);
 }
@@ -622,18 +748,27 @@ TEST_F(SceneTsaaLifecycleTest, MotionRejectsChangedObjectCompatibilityAndUsesThe
         change();
         context.observeMotion = true;
         const auto shader     = MotionShader(view.draws.front().skinning != UINT32_MAX);
-        ASSERT_TRUE(shader);
-        const auto draw     = MotionDraw(0, shader);
-        context.motionDraws = {draw};
-        auto       session  = Begin(3);
-        const auto result   = renderer.Motion(context, view, session, {1, 99}, std::span{&draw, 1});
+        ASSERT_TRUE(shader.IsValid());
+        SyncPreparedFromDraws();
+        const auto              draw = MotionDraw(0, shader);
+        ResolvedMaterialBinding mb;
+        mb.shader                          = shader;
+        mb.renderState.depth               = {.test = true, .write = true, .compare = CompareOp::LESS};
+        context.motionBindingsByInstance[0] = mb;
+        DrawBindingContext drawBindings;
+        drawBindings.BeginView(context.inputs.slot, 3u, 1u);
+        auto       session = Begin(3);
+        const auto result  = renderer.Motion(context, view, session, {1, 99}, std::span{&draw, 1}, drawBindings);
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result))
             << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "");
-        ASSERT_EQ(context.motionBatches.size(), 1u);
+        ASSERT_EQ(context.passes.size(), 1u);
+        ASSERT_EQ(context.passes.front().draws.size(), 1u);
+        const auto push       = DecodePush(context.passes.front().draws.front());
         const bool compatible = std::string_view(name) == "unchanged";
-        EXPECT_FLOAT_EQ(context.motionBatches.front().valid.x, compatible ? 1.f : 0.f);
+        EXPECT_EQ((push.flags & kDrawPushFlagMotionValid) != 0u, compatible);
         if (view.draws.front().skinning != UINT32_MAX) {
-            ASSERT_EQ(context.uploads.size(), compatible ? 2u : 1u);
+            // Uploads: [0]=gSceneObjects, [1]=gSkinningPalette, [2]=gPreviousPalette.
+            ASSERT_EQ(context.uploads.size(), 3u);
             const auto &previous = compatible ? oldPose : view.skinning->front();
             EXPECT_EQ(context.uploads.back().size(), previous->matrices.size() * sizeof(Matrix4));
             EXPECT_EQ(std::memcmp(context.uploads.back().data(), previous->matrices.data(), context.uploads.back().size()), 0);
@@ -659,33 +794,36 @@ TEST_F(SceneTsaaLifecycleTest, MotionReusesSkinningUploadCacheAcrossDrawsAndPass
     view.skinning         = std::make_shared<std::vector<std::shared_ptr<const RenderSkinningData>>>(1, currentPose);
     context.observeMotion = true;
     const auto shader     = MotionShader(true);
-    ASSERT_TRUE(shader);
-    std::vector<ResolvedRasterDraw> draws;
-    for (uint32_t i = 0; i < 3; ++i)
+    ASSERT_TRUE(shader.IsValid());
+    SyncPreparedFromDraws();
+    std::vector<PipelineSceneDraw> draws;
+    for (uint32_t i = 0; i < 3; ++i) {
         draws.push_back(MotionDraw(i, shader));
-    context.motionDraws = draws;
+        ResolvedMaterialBinding mb;
+        mb.shader                          = shader;
+        mb.renderState.depth               = {.test = true, .write = true, .compare = CompareOp::LESS};
+        context.motionBindingsByInstance[i] = mb;
+    }
 
-    SceneTsaaRenderer::SkinningUploadCache cache;
-    const RasterBufferRange                preUploaded{{1, 77}, 64, currentPose->matrices.size() * sizeof(Matrix4)};
-    cache.emplace(currentPose.get(), preUploaded);
+    DrawBindingContext drawBindings;
+    drawBindings.BeginView(context.inputs.slot, 2u, 1u);
     auto       session = Begin(2);
-    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws, &cache);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws, drawBindings);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result));
-    // Current pose hits pre-populated cache; previous pose is uploaded once and reused across all 3 draws.
-    EXPECT_EQ(context.uploads.size(), 1u);
-    EXPECT_EQ(cache.size(), 2u);
+    // Single SceneDynamicBatchUploader flush deduplicates current and previous skinning across all 3 draws:
+    // [0]=gSceneObjects (3 objs), [1]=gSkinningPalette (1 unique), [2]=gPreviousPalette (1 unique).
+    EXPECT_EQ(context.uploads.size(), 3u);
+    EXPECT_EQ(drawBindings.ViewBatchUpload().uniqueSkinUploads, 2u);
     ASSERT_EQ(context.passes.size(), 1u);
     ASSERT_EQ(context.passes.front().draws.size(), 3u);
     EXPECT_TRUE(context.passes.front().depth.has_value());
     EXPECT_TRUE(context.passes.front().depth->readOnly);
-    const auto cachedPrev = cache.at(oldPose.get());
     for (const auto &boundDraw : context.passes.front().draws) {
         const auto &resolved = ResolveRasterBindings(boundDraw);
-        ASSERT_EQ(resolved.storage.size(), 2u);
-        EXPECT_EQ(resolved.storage[0].range.buffer, preUploaded.buffer);
-        EXPECT_EQ(resolved.storage[0].range.offset, preUploaded.offset);
-        EXPECT_EQ(resolved.storage[1].range.buffer, cachedPrev.buffer);
-        EXPECT_EQ(resolved.storage[1].range.offset, cachedPrev.offset);
+        ASSERT_EQ(resolved.storage.size(), 3u);
+        EXPECT_EQ(resolved.storage[0].range.buffer, drawBindings.ViewBatchUpload().objectsRange.buffer);
+        EXPECT_EQ(resolved.storage[1].range.buffer, drawBindings.ViewBatchUpload().skinningRange.buffer);
+        EXPECT_EQ(resolved.storage[2].range.buffer, drawBindings.ViewBatchUpload().prevSkinningRange.buffer);
     }
     renderer.OnFrameDiscarded(2);
 }
@@ -708,11 +846,11 @@ TEST_F(SceneTsaaLifecycleTest, CompatibilityChangesSeedThenRecover)
              ++context.target.output.viewport.generation;
          }},
         {"surface generation", [&] { ++context.target.output.surfaceRevision; }},
-        {"context generation", [&] { ++context.inputs.lease.context.contextId; }},
+        {"slot epoch", [&] { ++context.inputs.slot.epoch; }},
         {"device generation",
          [&] {
              ++context.info.deviceEpoch;
-             ++context.inputs.lease.context.deviceEpoch;
+             ++context.inputs.slot.epoch;
          }},
     };
     for (const auto &[name, change] : changes) {
@@ -1093,25 +1231,33 @@ TEST_F(SceneTsaaLifecycleTest, MultiSubMeshEntityTracksSubMeshesIndependently)
 
     context.observeMotion = true;
     const auto shader     = MotionShader(false);
-    ASSERT_TRUE(shader);
-    std::vector<ResolvedRasterDraw> draws;
+    ASSERT_TRUE(shader.IsValid());
+    SyncPreparedFromDraws();
+    std::vector<PipelineSceneDraw> draws;
     for (uint32_t sub = 0; sub < 2; ++sub) {
         auto d  = MotionDraw(sub, shader);
         d.world = view.draws[sub].world;
         draws.push_back(std::move(d));
+        ResolvedMaterialBinding mb;
+        mb.shader                            = shader;
+        mb.renderState.depth                 = {.test = true, .write = true, .compare = CompareOp::LESS};
+        context.motionBindingsByInstance[sub] = mb;
     }
-    context.motionDraws = draws;
 
+    DrawBindingContext drawBindings;
+    drawBindings.BeginView(context.inputs.slot, 2u, 1u);
     auto       session = Begin(2);
-    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws);
+    const auto result  = renderer.Motion(context, view, session, {1, 99}, draws, drawBindings);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(result))
         << (std::holds_alternative<FrameError>(result) ? std::get<FrameError>(result).message : "");
     ASSERT_EQ(context.passes.size(), 1u);
-    EXPECT_EQ(context.passes.front().draws.size(), 2u);
-    ASSERT_EQ(context.motionBatches.size(), 2u);
-    EXPECT_FLOAT_EQ(context.motionBatches[0].valid.x, 1.f);
-    EXPECT_FLOAT_EQ(context.motionBatches[1].valid.x, 1.f);
-    EXPECT_FLOAT_EQ(context.motionBatches[0].previousWorld.v[12], 0.f);
-    EXPECT_FLOAT_EQ(context.motionBatches[1].previousWorld.v[12], 5.f);
+    ASSERT_EQ(context.passes.front().draws.size(), 2u);
+    ASSERT_EQ(context.uploadedObjects.size(), 2u);
+    const auto push0 = DecodePush(context.passes.front().draws[0]);
+    const auto push1 = DecodePush(context.passes.front().draws[1]);
+    EXPECT_NE(push0.flags & kDrawPushFlagMotionValid, 0u);
+    EXPECT_NE(push1.flags & kDrawPushFlagMotionValid, 0u);
+    EXPECT_FLOAT_EQ(context.uploadedObjects[push0.objectIndex].prevWorld.v[12], 0.f);
+    EXPECT_FLOAT_EQ(context.uploadedObjects[push1.objectIndex].prevWorld.v[12], 5.f);
     renderer.OnFrameDiscarded(2);
 }

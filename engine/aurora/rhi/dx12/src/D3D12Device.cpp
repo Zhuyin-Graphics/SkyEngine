@@ -17,9 +17,11 @@
 #include <D3D12Semaphore.h>
 #include <D3D12ShaderFunction.h>
 #include <D3D12SwapChain.h>
+#include <algorithm>
 #include <common/FrameTransientPool.h>
 #include <core/logger/Logger.h>
-#include <rdg/D3D12DeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
+#include <thread>
 
 static const char    *TAG  = "AuroraDX12";
 static const wchar_t *TAGW = L"AuroraDX12";
@@ -122,7 +124,11 @@ namespace sky::aurora {
                              opts.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
         feature.descriptorHeap = hasSm66 && hasTier;
         if (feature.descriptorHeap && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
-            (void)bindlessTable->Init(4096u, 256u);
+            constexpr uint32_t kMaxBindlessResources  = 4096u;
+            constexpr uint32_t kMaxBindlessSamplers   = 128u;
+            constexpr uint32_t kTransientResources    = 131072u;
+            const uint32_t     kTransientSamplers     = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - kMaxBindlessSamplers;
+            (void)bindlessTable->Init(kMaxBindlessResources, kMaxBindlessSamplers, kTransientResources, kTransientSamplers);
         }
         capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
         capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
@@ -245,12 +251,15 @@ namespace sky::aurora {
         return pool;
     }
 
-    DeviceFrameContext *D3D12Device::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> D3D12Device::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<D3D12DeviceFrameContext>(this, info);
+        auto backend = std::make_unique<D3D12RenderBackend>(*this);
+        if (!backend->InitBase(init))
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize D3D12RenderBackend"};
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
-    DirectFrameContext *D3D12Device::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
+    DirectFrameContext *D3D12Device::CreateDirectFrameContext(const DirectFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info, [this](uint32_t slot) { descriptorAllocator->BeginFrame(slot); });
     }

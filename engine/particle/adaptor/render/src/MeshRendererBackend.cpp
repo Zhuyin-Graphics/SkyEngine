@@ -20,9 +20,9 @@ namespace sky::particle {
             context, files, "particle/ParticleMeshRender.slang", "Particle mesh shader sources are unavailable", needReactive, meshShader,
             reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
                 if (!sameDevice) {
-                    meshSampler = nullptr;
+                    meshSampler = {};
                     for (auto &p : primitives) {
-                        p.buffer    = nullptr;
+                        p.buffer    = {};
                         p.committed = false;
                         p.uploadRecordedSeq.reset();
                     }
@@ -33,7 +33,7 @@ namespace sky::particle {
                         continue;
                     }
                     auto &slot = primitives[i];
-                    if (slot.buffer) {
+                    if (slot.buffer.IsValid()) {
                         continue;
                     }
                     slot.cpuVertices = BuildPrimitiveMeshVertices(prim);
@@ -46,7 +46,7 @@ namespace sky::particle {
                     if (const auto *err = std::get_if<aurora::FrameError>(&created)) {
                         return *err;
                     }
-                    slot.buffer    = std::get<aurora::BufferPtr>(std::move(created));
+                    slot.buffer    = std::get<aurora::BufferHandle>(created);
                     slot.committed = false;
                     slot.uploadRecordedSeq.reset();
                 }
@@ -62,7 +62,7 @@ namespace sky::particle {
                                                                  aurora::FrameRasterPass               &colorPass,
                                                                  aurora::FrameRasterPass               &reactivePass)
     {
-        if (!meshShader || (stage.temporalResponse.graph && !reactiveShader))
+        if (!meshShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle mesh shader is not prepared"};
         if (renderer.textureResourceIndex >= payload.resources.size())
             return aurora::FrameOperationComplete{};
@@ -80,13 +80,13 @@ namespace sky::particle {
         if (!target)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle mesh output target unavailable"};
 
-        if (!meshSampler) {
+        if (!meshSampler.IsValid()) {
             aurora::Sampler::Descriptor sampler;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::REPEAT;
             const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            meshSampler = std::get<aurora::SamplerPtr>(created);
+            meshSampler = std::get<aurora::SamplerHandle>(created);
         }
 
         GpuMeshRenderParams meshCfg;
@@ -114,7 +114,7 @@ namespace sky::particle {
                                        : ParticleMeshPrimitive::CUBE;
             const size_t primIdx = static_cast<size_t>(prim);
             auto        &slot    = primitives[primIdx];
-            if (!slot.buffer || slot.vertexCount == 0u)
+            if (!slot.buffer.IsValid() || slot.vertexCount == 0u)
                 return aurora::FrameOperationComplete{};
             const auto initState = slot.committed ? aurora::CopyBufferState::SHADER_READ : aurora::CopyBufferState::COMMON;
             const auto imp       = context.ImportBuffer(slot.buffer, initState, aurora::CopyBufferState::SHADER_READ, slot.committed);
@@ -250,11 +250,11 @@ namespace sky::particle {
 
     void MeshRendererBackend::OnRetired()
     {
-        meshShader     = nullptr;
-        reactiveShader = nullptr;
-        meshSampler    = nullptr;
+        meshShader     = {};
+        reactiveShader = {};
+        meshSampler    = {};
         for (auto &p : primitives) {
-            p.buffer    = nullptr;
+            p.buffer    = {};
             p.committed = false;
             p.uploadRecordedSeq.reset();
         }

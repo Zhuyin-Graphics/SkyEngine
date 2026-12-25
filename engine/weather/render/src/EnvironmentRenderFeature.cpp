@@ -87,7 +87,7 @@ namespace sky::weather {
         const auto   info       = context.GetRendererInfo();
         const size_t required   = shaders.size();
         const bool   sameDevice = backend == info.backend && epoch == info.deviceEpoch;
-        if (sameDevice && std::all_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return bool(shader); }))
+        if (sameDevice && std::all_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return shader.IsValid(); }))
             return aurora::FrameOperationComplete{};
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader sources are unavailable"};
@@ -95,7 +95,7 @@ namespace sky::weather {
         static_assert(entries.size() == static_cast<uint32_t>(Program::END));
         auto prepared = sameDevice ? shaders : decltype(shaders){};
         for (size_t i = 0; i < required; ++i) {
-            if (prepared[i])
+            if (prepared[i].IsValid())
                 continue;
             aurora::ShaderTechnique technique;
             technique.vertex   = {.relativePath = "weather/Environment.slang", .entry = "VSMain"};
@@ -106,7 +106,7 @@ namespace sky::weather {
             auto created = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            prepared[i] = std::get<aurora::ShaderPtr>(created);
+            prepared[i] = std::get<aurora::ShaderHandle>(created);
         }
         shaders = std::move(prepared);
         backend = info.backend;
@@ -144,8 +144,8 @@ namespace sky::weather {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, error->message};
         const auto target   = context.GetOutput(stage.view.view.output);
         const auto required = stage.temporalResponse.graph ? shaders.size() : static_cast<size_t>(Program::REACTIVE);
-        if (std::any_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return !shader; }) || !target || !stage.depth.graph ||
-            !stage.extent.width || !stage.extent.height)
+        if (std::any_of(shaders.begin(), shaders.begin() + required, [](const auto &shader) { return !shader.IsValid(); }) || !target ||
+            !stage.depth.graph || !stage.extent.width || !stage.extent.height)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Environment shader or scene attachments are unavailable"};
         const auto *bb             = aurora::BlackboardFromStageContext(stage);
         const auto  mediumOpt      = bb ? bb->medium : std::optional<aurora::SceneHeightFog>{};

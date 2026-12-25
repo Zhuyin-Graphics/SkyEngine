@@ -249,7 +249,7 @@ TEST(RenderResourceManagerTest, MultiThreadedDecodePackPrepareReadsAndZeroLeakSh
             [i, boundTex](BackgroundWorkerContext &) -> std::variant<FrameError, MaterialParamBlob> {
                 MaterialParamBlob blob;
                 blob.uniformBytes.assign(32u, static_cast<uint8_t>((i + 1u) & 0xFFu));
-                blob.textures.push_back(MaterialParamTextureSlot{1u, boundTex, FallbackTextureKind::WHITE, {}});
+                blob.textures.push_back(MaterialParamTextureBinding{1u, boundTex, FallbackTextureKind::WHITE, UINT32_MAX});
                 return blob;
             })));
     }
@@ -431,7 +431,9 @@ TEST(RenderResourceManagerTest, AtomicHotReloadRetiresOldBySerialAndPreservesPri
         mgr.RegisterMaterialTemplate(tmpl, Uuid::CreateWithSeed(50), 1, sh0, {MaterialVariantShaderEntry{Name("opaque"), 0, false, sh1}})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.RequestMaterialInstancePack(
         inst, Uuid::CreateWithSeed(51), 1, tmpl, [](BackgroundWorkerContext &) -> std::variant<FrameError, MaterialParamBlob> {
-            return MaterialParamBlob{{1, 2, 3, 4}, {}, 0};
+            MaterialParamBlob blob;
+            blob.uniformBytes = {1, 2, 3, 4};
+            return blob;
         })));
     DrainAllBackgroundWork(threads, mgr, backend, serial);
     EXPECT_EQ(mgr.ResolveMaterialShader(inst, Name("opaque")), sh1);

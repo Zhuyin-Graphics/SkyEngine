@@ -8,7 +8,7 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
@@ -144,10 +144,11 @@ TEST_P(EditorHostNativeTest, B14SceneUiAndToolWindowRetireOnOneRenderer)
         paint.AddRoundedRect({8, 8, 64, 48}, 0xFF00FF00, 8);
         paint.AddTexturedQuad({64, 8, float(w), float(h)}, {0, 0, 1, 1}, 1, 0xFFFFFFFF);
     });
-    bool populated = false;
+    bool            populated = false;
+    HostResourceSet ownedResources;
     editor.SetSceneSource([&](FramePacket &packet, SceneId scene) {
         if (!populated) {
-            AddHostMesh(packet, scene, renderer->GetInfo());
+            AddHostMesh(packet, scene, *renderer, ownedResources);
             populated = true;
         }
         packet.readbacks.push_back({0, 1});
@@ -187,38 +188,41 @@ TEST_P(EditorHostNativeTest, SelectionOutlineUsesSceneDepthAndClearsWithoutChang
     editor.SetSceneExtent({160, 120});
     uint32_t                     mode      = 0;
     bool                         populated = false;
+    HostResourceSet              ownedResources;
     std::map<uint64_t, uint32_t> modes;
     std::vector<uint8_t>         baseline, outlined, cleared, stale;
     editor.SetSceneSource([&](FramePacket &packet, SceneId scene) {
         if (!populated) {
-            auto           mesh = HostMesh(renderer->GetInfo());
-            const float    positions[]{-.5f, -.5f, 0, -.5f, .5f, 0, .5f, -.5f, 0, .5f, .5f, 0};
-            const uint16_t indices[]{0, 1, 2, 2, 1, 3};
-            mesh.bytes.resize(60);
-            std::memcpy(mesh.bytes.data(), positions, sizeof(positions));
-            std::memcpy(mesh.bytes.data() + 48, indices, sizeof(indices));
-            mesh.metadata.bounds = AABB{{-.5f, -.5f, 0}, {.5f, .5f, 0}};
-            mesh.mesh            = RenderMeshData{{{0, 48, 12}}, {{0, 0, 0, Format::F_RGB32, "POSITION", 0}}, {{48, 12, IndexType::U16, {6}}}};
-            auto material        = HostMaterial(renderer->GetInfo());
-            material.material->techniques.front().program = CompileHostRaster(
+            auto                    host    = renderer->GetResourceHost();
+            const RenderResourceKey meshKey = {Uuid::CreateWithSeed(1201), 1, 1, renderer->GetInfo().deviceEpoch};
+            const RenderResourceKey matKey  = {Uuid::CreateWithSeed(1202), 1, 1, renderer->GetInfo().deviceEpoch};
+            const std::array<Vector3, 4> positions = {
+                Vector3{-.5f, -.5f, 0.f}, Vector3{-.5f, .5f, 0.f}, Vector3{.5f, -.5f, 0.f}, Vector3{.5f, .5f, 0.f}};
+            const std::array<uint16_t, 6> indices = {0, 1, 2, 2, 1, 3};
+            auto                          built   = MeshBuilder().SetPositions(positions).SetIndices(indices).Build();
+            ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+            auto meshProxy = PublishMesh(*host, meshKey, std::get<MeshGeometryData>(std::move(built)), ownedResources);
+            auto matData   = HostMaterialData(renderer->GetInfo());
+            matData.techniques.front().program = CompileHostRaster(
                 renderer->GetInfo(),
-                "#include <aurora/pipeline/OpaquePass.slangh>\n#include <aurora/pipeline/SceneBatch.slangh>\n"
-                "float4 VSMain(float3 p:POSITION):SV_Position { return mul(gOpaquePass.viewProjection,mul(gSceneBatch.world,float4(p,1))); }\n"
+                "#include <aurora/pipeline/OpaquePass.slangh>\n#include <aurora/materials/DrawPushConstants.slangh>\n"
+                "float4 VSMain(float3 p:POSITION):SV_Position { return mul(gOpaquePass.viewProjection,mul(LoadSceneObjectWorld(gDrawPush.objectIndex),float4(p,1))); }\n"
                 "float4 FSMain():SV_Target { return float4(.1,.1,.1,1); }");
-            material.material->techniques.front().program.depth = {.test = true, .write = true};
-            material.material->techniques.front().parameters    = {};
+            matData.techniques.front().program.depth = {.test = true, .write = true};
+            matData.techniques.front().parameters    = {};
+            auto           matProxy = PublishMaterial(*host, matKey, std::move(matData), ownedResources);
             RenderMeshDesc meshDesc;
-            meshDesc.mesh     = {mesh.resource, 1};
-            meshDesc.material = {material.resource, 1};
-            auto selectedWorld = RenderIdentityMatrix();
-            selectedWorld.v[14] = .6f;
+            meshDesc.mesh           = {meshKey, 1};
+            meshDesc.material       = {matKey, 1};
+            meshDesc.meshHandle     = meshProxy.GetHandle();
+            meshDesc.materialHandle = matProxy.GetDefaultInstance().GetHandle();
+            auto selectedWorld      = RenderIdentityMatrix();
+            selectedWorld.v[14]     = .6f;
             packet.commands.push_back(CreateRenderEntity{{scene, {0, 1}}, selectedWorld, {}, meshDesc});
-            auto blockerWorld = selectedWorld;
+            auto blockerWorld  = selectedWorld;
             blockerWorld.v[12] = -.5f;
             blockerWorld.v[14] = .3f;
             packet.commands.push_back(CreateRenderEntity{{scene, {1, 1}}, blockerWorld, {}, meshDesc});
-            packet.commands.push_back(ResourceCpuReady{std::move(mesh)});
-            packet.commands.push_back(ResourceCpuReady{std::move(material)});
             populated = true;
         }
         if (mode == 1 || mode == 3) {
@@ -351,7 +355,8 @@ void EditorHostNativeTest::CheckProductionPicking(bool tsaa)
     std::string shaderError;
     ASSERT_TRUE(files->LoadBundles(*shaderRoot, "", &shaderError)) << shaderError;
     auto resources = CreateTestSceneAssetSource(
-        files, [authored](const Uuid &id) -> AssetPtr { return id == authored->GetUuid() ? authored : AssetPtr{}; }, {}, capabilities);
+        files, [authored](const Uuid &id) -> AssetPtr { return id == authored->GetUuid() ? authored : AssetPtr{}; }, {}, capabilities,
+        SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
     const auto initialResource = resources->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), authoredId, renderer->GetInfo());
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(initialResource));
     const auto initialOwned = std::get<std::shared_ptr<const SceneMeshResources>>(initialResource);

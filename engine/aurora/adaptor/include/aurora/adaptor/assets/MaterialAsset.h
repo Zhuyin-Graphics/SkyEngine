@@ -98,7 +98,7 @@ namespace sky::aurora {
             s.alphaBlendOp = static_cast<BlendOp>(alphaBlendOp);
         }
 
-        inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialRenderState &rs)
+        inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialAssetRenderState &rs)
         {
             // DepthStencil (field-wise: the structs carry padding / bools and
             // must not be raw-copied).
@@ -134,7 +134,7 @@ namespace sky::aurora {
             ar.SaveValue(rs.alphaToCoverage);
         }
 
-        inline void LoadRenderState(BinaryInputArchive &ar, MaterialRenderState &rs)
+        inline void LoadRenderState(BinaryInputArchive &ar, MaterialAssetRenderState &rs)
         {
             uint32_t compareOp = 0;
             ar.LoadValue(rs.depthStencil.depthTest);
@@ -313,7 +313,7 @@ namespace sky::aurora {
         std::string                       tag;
         ShaderTechnique                   program;
         std::vector<ShaderParameterAlias> aliases;
-        MaterialRenderState               renderState;
+        MaterialAssetRenderState          renderState;
 
         void Save(BinaryOutputArchive &ar) const
         {

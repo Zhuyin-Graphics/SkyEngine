@@ -136,8 +136,11 @@ namespace {
         GraphicsPipeline       *CreatePipelineState(const GraphicsPipeline::Descriptor &) override { return nullptr; }
         ComputePipeline        *CreatePipelineState(const ComputePipeline::Descriptor &) override { return nullptr; }
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat) const override { return {}; }
-        DeviceFrameContext     *CreateFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
-        DirectFrameContext     *CreateDirectFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>> CreateRenderBackend(const RenderBackendInit &) override
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
+        DirectFrameContext     *CreateDirectFrameContext(const DirectFrameContextInitInfo &) override { return nullptr; }
         Queue                  *GetQueue(QueueType) override { return nullptr; }
         CommandPool            *CreateCommandPool(QueueType) override { return nullptr; }
 
@@ -213,8 +216,8 @@ TEST(GraphIntervalSetTest, InsertRemoveCoverAndCoalesce)
 
 TEST(GraphicsPipelineKeyTest, ZeroHeapKeyDistinguishesAllImmutableStatesAndRejectsOverflow)
 {
-    auto shaderA = ShaderPtr(new DummyShader());
-    auto shaderB = ShaderPtr(new DummyShader());
+    const ShaderHandle shaderA{0, 1, 1};
+    const ShaderHandle shaderB{1, 1, 1};
 
     RasterDraw draw;
     draw.shader   = shaderA;

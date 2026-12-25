@@ -3,26 +3,28 @@
 #include <algorithm>
 #include <common/FrameEncodingDispatcher.h>
 #include <limits>
-#include <rdg/D3D12DeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
 
 namespace sky::aurora::d3d12_rdg {
-    std::variant<FrameError, D3D12ComputeStep> ResolveD3D12Compute(D3D12Device                  &device,
-                                                                   D3D12DeviceFrameContext      &context,
-                                                                   const DeviceFrameLease       &lease,
-                                                                   const FrameComputePass       &pass,
-                                                                   std::span<D3D12Buffer *const> buffers,
-                                                                   std::span<D3D12Image *const>  images,
-                                                                   D3D12FrameEncoder            &encoder,
-                                                                   D3D12BindingCache            &cache)
+    std::variant<FrameError, D3D12ComputeStep> ResolveD3D12Compute(D3D12Device                     &device,
+                                                                   D3D12RenderBackend              &backend,
+                                                                   BackendFrameSlot                 slot,
+                                                                   const ResolvedFrameGraphHandles &resolved,
+                                                                   const FrameComputePass          &pass,
+                                                                   std::span<D3D12Buffer *const>    buffers,
+                                                                   std::span<D3D12Image *const>     images,
+                                                                   D3D12FrameEncoder               &encoder,
+                                                                   D3D12BindingCache               &cache)
     {
         const auto *direct = std::get_if<CmdDispatch>(&pass.dispatch);
         if (direct &&
             (direct->x > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION || direct->y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
              direct->z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Compute dispatch exceeds device limits"};
-        if (!pass.shader || pass.shader->GetDevice() != &device)
+        Shader *rawShader = resolved.FindShader(pass.shader);
+        if (!rawShader || rawShader->GetDevice() != &device)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Compute shader belongs to another device"};
-        auto *shader = static_cast<D3D12Shader *>(pass.shader.Get());
+        auto *shader = static_cast<D3D12Shader *>(rawShader);
         if (shader->IsGraphics())
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Compute pass requires a compute-only shader"};
         D3D12ComputeStep step;
@@ -40,7 +42,7 @@ namespace sky::aurora::d3d12_rdg {
             step.indirectSignature = std::get<ComPtr<ID3D12CommandSignature>>(std::move(signature));
         }
         auto pipeline = device.GetFrameComputePipelineCache().Acquire(
-            FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
+            FrameComputePipelineKey{pass.shader, slot.epoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                 CounterPtr<D3D12ComputePipeline> created(new D3D12ComputePipeline(device));
                 if (!created->Init(ComputePipeline::Descriptor{shader})) {
                     if (FAILED(created->GetCreateResult()))
@@ -52,12 +54,12 @@ namespace sky::aurora::d3d12_rdg {
         if (const auto *error = std::get_if<FrameError>(&pipeline))
             return *error;
         step.pipeline.Reset(static_cast<D3D12ComputePipeline *>(std::get<CounterPtr<ComputePipeline>>(pipeline).Get()));
-        auto bindings = ResolveD3D12Bindings(device, context, lease, shader, pass.groups, buffers, images, encoder, cache);
+        auto bindings = ResolveD3D12Bindings(device, backend, slot, resolved, shader, pass.groups, buffers, images, encoder, cache);
         if (const auto *error = std::get_if<FrameError>(&bindings))
             return *error;
-        auto resolved              = std::get<D3D12ResolvedBindings>(std::move(bindings));
-        step.tables                = std::move(resolved.tables);
-        step.uniforms              = std::move(resolved.uniforms);
+        auto resolvedBindings      = std::get<D3D12ResolvedBindings>(std::move(bindings));
+        step.tables                = std::move(resolvedBindings.tables);
+        step.uniforms              = std::move(resolvedBindings.uniforms);
         step.pushConstants         = pass.pushConstants;
         if (const auto *root = shader->GetRootSignature()) {
             step.pushConstantRootParam = root->GetPushConstantRootParam();
@@ -148,10 +150,10 @@ namespace sky::aurora::d3d12_rdg {
             step.footprint.Offset             = step.bufferOffset;
             step.footprint.Footprint.RowPitch = static_cast<UINT>(step.bufferRowPitch);
         } else {
-            auto allocation = context.AllocateCopyScratch(lease, bytes);
+            auto allocation = backend.AllocateCopyScratch(slot, bytes);
             if (auto *error = std::get_if<FrameError>(&allocation))
                 return std::move(*error);
-            auto &slice           = std::get<FrameBufferSlice>(allocation);
+            auto &slice           = std::get<RhiRenderBackendBase::ScratchSlice>(allocation);
             step.scratch          = std::move(slice.buffer);
             step.footprint.Offset = slice.offset;
             task.before.push_back(Transition(static_cast<D3D12Buffer *>(step.scratch.Get())->GetNativeHandle(),
@@ -171,7 +173,7 @@ namespace sky::aurora::d3d12_rdg {
         task.profileCopy = !compute.profileLabel.empty();
         if (const auto error = PrepareInputs(index, task))
             return *error;
-        auto resolved = ResolveD3D12Compute(device, context, lease, compute, buffers, images, *encoder, bindingGroups);
+        auto resolved = ResolveD3D12Compute(device, backend, slot, resolvedHandles, compute, buffers, images, *encoder, bindingGroups);
         if (auto *error = std::get_if<FrameError>(&resolved))
             return std::move(*error);
         task.operation = std::move(std::get<D3D12ComputeStep>(resolved));
@@ -306,9 +308,10 @@ namespace sky::aurora::d3d12_rdg {
         auto less = [](const RasterDraw *a, const RasterDraw *b) { return RasterPipelineLess(*a, *b); };
         std::map<const RasterDraw *, CounterPtr<D3D12GraphicsPipeline>, decltype(less)> pipelines(less);
         for (const auto &draw : pass.draws) {
-            if (!draw.shader || draw.shader->GetDevice() != &device)
+            Shader *rawShader = resolvedHandles.FindShader(draw.shader);
+            if (!rawShader || rawShader->GetDevice() != &device)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-            auto *shader = static_cast<D3D12Shader *>(draw.shader.Get());
+            auto *shader = static_cast<D3D12Shader *>(rawShader);
             if (!shader->IsGraphics())
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             for (uint32_t i = 0; i < colors.count; ++i) {
@@ -333,7 +336,7 @@ namespace sky::aurora::d3d12_rdg {
             auto &pipeline           = pipelines[&draw];
             if (!pipeline) {
                 auto cached = device.GetFramePipelineCache().Acquire(
-                    FramePipelineKey{draw, desc.format, lease.context.deviceEpoch, 0, 0, false, state.blendStates},
+                    FramePipelineKey{draw, desc.format, slot.epoch, 0, 0, false, state.blendStates},
                     [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                         CounterPtr<D3D12GraphicsPipeline> created(new D3D12GraphicsPipeline(device));
                         if (!created->Init(desc))
@@ -414,8 +417,8 @@ namespace sky::aurora::d3d12_rdg {
             return error;
         const auto scopeIndex    = static_cast<uint32_t>(encoder->scopes.size());
         const auto count         = static_cast<uint32_t>(scope.draws.size());
-        const auto workers       = context.GetParallelWorkerCount();
-        const auto maxRecordings = context.GetMaxRecordings();
+        const auto workers       = backend.GetPlannedParallelWorkers();
+        const auto maxRecordings = backend.GetMaxRecordings();
         const auto chunkSize     = (workers <= 1 || plan->coordinatorOnly || maxRecordings <= 1 || count <= kMinDrawsPerParallelChunk)
                                        ? count
                                        : AdaptiveDrawChunkSize(count, workers, maxRecordings);
@@ -497,8 +500,8 @@ namespace sky::aurora::d3d12_rdg {
         }
         encoder->tasks.back().after = std::move(final);
         const auto totalTasks       = static_cast<uint32_t>(encoder->tasks.size());
-        const auto workers          = context.GetParallelWorkerCount();
-        const auto maxRecordings    = context.GetMaxRecordings();
+        const auto workers          = backend.GetPlannedParallelWorkers();
+        const auto maxRecordings    = backend.GetMaxRecordings();
         const auto taskWeight       = [](const D3D12EncodeTask &task) noexcept -> uint32_t {
             if (const auto *raster = std::get_if<D3D12RasterFragment>(&task.operation))
                 return std::max<uint32_t>(1u, raster->drawCount);

@@ -160,7 +160,7 @@ namespace sky::aurora {
         explicit MetalFrameCompiler(MetalDevice &device) : device(device)
         {
         }
-        MetalCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>, uint64_t epoch);
+        MetalCompileResult Compile(std::shared_ptr<const FrozenFrameGraph> graph, uint64_t epoch, const ResolvedFrameGraphHandles &resolved);
 
     private:
         MetalDevice &device;

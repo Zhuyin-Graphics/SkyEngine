@@ -3,10 +3,8 @@
 //
 
 #include "LauncherSceneTestHelper.h"
-#include "RendererShutdown.h"
 #include "ShaderArtifactTestHelper.h"
 #include <algorithm>
-#include <aurora/renderer/ISkeletalRigSource.h>
 #include <array>
 #include <aurora/adaptor/AuroraModule.h>
 #include <aurora/adaptor/components/CameraComponent.h>
@@ -15,8 +13,9 @@
 #include <aurora/adaptor/renderer/RenderHostDriver.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/ISkeletalRigSource.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <chrono>
 #include <cstring>
@@ -141,18 +140,17 @@ namespace {
 
 TEST(RendererHostDrain, PausedNativePumpNeverWaitsForAnOSMessageToObserveCompletion)
 {
-    HostTrace                  trace;
-    HostRenderer               renderer(trace);
-    std::vector<EventPollMode> polls;
-    sky::aurora::detail::DrainRenderer(renderer, [&](EventPollMode mode) {
+    HostTrace    trace;
+    HostRenderer renderer(trace);
+    uint32_t     pumps = 0;
+    sky::aurora::DrainRenderer(renderer, [&]() {
         EXPECT_EQ(renderer.GetState(), RendererState::STOPPING);
-        EXPECT_EQ(mode, EventPollMode::NON_BLOCKING);
-        polls.push_back(mode);
+        ++pumps;
     });
     EXPECT_EQ(renderer.GetState(), RendererState::STOPPED);
     EXPECT_EQ(trace.polls, 2U);
     EXPECT_EQ(trace.stops, 1U);
-    ASSERT_EQ(polls.size(), 1U);
+    EXPECT_EQ(pumps, 1U);
 }
 
 TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
@@ -162,7 +160,7 @@ TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
     renderer.state = RendererState::STOPPED;
     renderer.terminalEvents.push_back(RendererFailure{17, {RendererErrorCode::DEVICE_LOST, "injected stopped renderer failure"}});
     renderer.terminalEvents.push_back(RendererStopped{});
-    sky::aurora::detail::DrainRenderer(renderer, [](EventPollMode) { ADD_FAILURE() << "terminal event drain must not pump native events"; });
+    sky::aurora::DrainRenderer(renderer, []() { ADD_FAILURE() << "terminal event drain must not pump native events"; });
     EXPECT_EQ(renderer.GetState(), RendererState::STOPPED);
     EXPECT_EQ(trace.stops, 1U);
     EXPECT_EQ(trace.polls, 0U);
@@ -173,7 +171,7 @@ TEST(RendererHostDrain, AlreadyStoppedStillDrainsQueuedFailureAndStoppedEvents)
 TEST(RendererHost, PublishesOneOwnerAndDrainsBeforeUnregistering)
 {
     HostProvider provider;
-    RendererHost owner, duplicate;
+    RendererHost owner(MakePlatformRendererHostHooks()), duplicate(MakePlatformRendererHostHooks());
     ASSERT_FALSE(owner.Init(provider, {}));
     EXPECT_EQ(Interface<IRenderer>::Get()->GetApi(), owner.Get());
     EXPECT_TRUE(duplicate.Init(provider, {}));
@@ -193,7 +191,7 @@ TEST(RendererHost, FailedCreationLeavesNoPublishedOrPartiallyOwnedRenderer)
 {
     HostProvider provider;
     provider.fail = true;
-    RendererHost host;
+    RendererHost host(MakePlatformRendererHostHooks());
     const auto   error = host.Init(provider, {});
     ASSERT_TRUE(error);
     EXPECT_EQ(error->code, RendererErrorCode::OUT_OF_MEMORY);

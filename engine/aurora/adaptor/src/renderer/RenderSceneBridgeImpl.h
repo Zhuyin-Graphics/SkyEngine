@@ -40,8 +40,21 @@ namespace sky::aurora {
                 return false;
             if (!a)
                 return true;
-            return a->mesh.resource == b->mesh.resource && a->material.resource == b->material.resource && a->subMesh == b->subMesh &&
-                   a->castShadow == b->castShadow && a->receiveShadow == b->receiveShadow;
+            if (a->mesh.resource != b->mesh.resource || a->material.resource != b->material.resource || a->meshHandle != b->meshHandle ||
+                a->materialHandle != b->materialHandle || a->subMesh != b->subMesh || a->castShadow != b->castShadow ||
+                a->receiveShadow != b->receiveShadow || a->lodChain.size() != b->lodChain.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a->lodChain.size(); ++i) {
+                const auto &la = a->lodChain[i];
+                const auto &lb = b->lodChain[i];
+                if (la.mesh.resource != lb.mesh.resource || la.material.resource != lb.material.resource || la.meshHandle != lb.meshHandle ||
+                    la.materialHandle != lb.materialHandle || la.subMesh != lb.subMesh || la.lodIndex != lb.lodIndex ||
+                    la.screenSizeThreshold != lb.screenSizeThreshold) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         inline Matrix4 ActorWorldMatrix(Actor &actor)
@@ -118,20 +131,16 @@ namespace sky::aurora {
         };
 
         struct ActorEvalResult {
-            std::vector<Key>                      emittedKeys;
-            std::set<ResourceId>                  emittedResources;
-            std::vector<SceneActorGeometryRecord> emittedGeometry;
-            bool                                  keepDirty = false;
+            std::vector<Key>                                       emittedKeys;
+            std::vector<std::shared_ptr<const SceneMeshResources>> retainedResources;
+            std::vector<SceneActorGeometryRecord>                  emittedGeometry;
+            bool                                                   keepDirty = false;
         };
 
         Impl(RendererInfo value, std::shared_ptr<ISceneResourceSource> source, std::shared_ptr<SceneEntityIdAllocator> allocator);
         ~Impl();
 
         void RetireSlot(uint32_t index);
-        void DecrementResourceRef(const ResourceId &res);
-        void ReplaceResourceSet(std::set<ResourceId> &current, std::set<ResourceId> next);
-        void ReplaceActorResources(const Uuid &actorId, std::set<ResourceId> next);
-        void ReplaceEnvironmentResources(std::set<ResourceId> next);
         void Remove(const Uuid &actor, const Uuid *component = nullptr);
 
         void OnActorAttached(Actor *actor) override;
@@ -141,13 +150,12 @@ namespace sky::aurora {
         void                         Bind(World *next);
         std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const Key &key, CreateRenderEntity next);
         void                         FlushPendingDestroys(FramePacket &packet);
-        void                         FlushZeroRefResources(FramePacket &packet);
-        std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors);
+        std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output);
 
         // Defined in RenderSceneBridgeActorEval.cpp.
         std::shared_ptr<const SceneMeshResources>
         ResolveSkeletal(Actor &actor, const Uuid &type, const SkeletalMeshComponentData &config, const Matrix4 &matrix, CreateRenderEntity &state);
-        void EvaluateActor(Actor &actor, bool inWorld, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out);
+        void EvaluateActor(Actor &actor, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out);
         void EvaluateEnvironment(FramePacket &packet, ViewportId output);
 
         RendererInfo                                                               info;
@@ -168,19 +176,15 @@ namespace sky::aurora {
         std::vector<uint32_t>                                                      freeSlots;
         std::unordered_map<uint32_t, uint32_t>                                     entityIndexToSlot;
         std::vector<uint32_t>                                                      pendingDestroySlots;
-        std::map<ResourceId, RenderResourceKey>                                    published;
         std::map<Uuid, std::vector<Key>>                                           actorKeys;
-        std::map<Uuid, std::set<ResourceId>>                                       actorResources;
-        std::set<ResourceId>                                                       environmentResources;
-        std::map<ResourceId, uint32_t>                                             resourceRefCounts;
-        std::set<ResourceId>                                                       zeroRefResources;
+        std::map<Uuid, std::vector<std::shared_ptr<const SceneMeshResources>>>     actorMeshResources;
+        std::vector<std::shared_ptr<const SceneImageResources>>                    retainedEnvironmentImages;
         std::set<Uuid>                                                             dirtyActors;
         std::set<Uuid>                                                             detachedActors;
         std::set<Uuid>                                                             skeletalActors;
         std::set<Uuid>                                                             directLightActors;
         std::set<Uuid>                                                             environmentActors;
         bool                                                                       fullSyncNeeded             = true;
-        bool                                                                       lastHasExtraActors         = false;
         bool                                                                       lastHadObserver            = false;
         bool                                                                       lastHadLightProvider       = false;
         uint64_t                                                                   lastSyncedResourceRevision = 0;

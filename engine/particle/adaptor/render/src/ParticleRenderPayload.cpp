@@ -239,9 +239,10 @@ namespace sky::particle {
             if (renderers.size() > MAX_PARTICLE_RENDERERS)
                 return false;
             for (const auto &r : renderers) {
+                const size_t meshSize = r.meshVertices ? r.meshVertices->size() : 0u;
                 if (static_cast<uint32_t>(r.type) >= static_cast<uint32_t>(ParticleRendererType::END) ||
                     static_cast<uint32_t>(r.blend) >= static_cast<uint32_t>(ParticleBlendMode::END) || r.paramBlock.size() > 64u ||
-                    r.meshVertices.size() > MAX_MESH_VEC4_COUNT || (r.meshVertices.size() % 6u) != 0u)
+                    meshSize > MAX_MESH_VEC4_COUNT || (meshSize % 6u) != 0u)
                     return false;
                 if (r.textureResourceIndex != UINT32_MAX && r.textureResourceIndex >= resourceCount)
                     return false;
@@ -250,9 +251,11 @@ namespace sky::particle {
                         if (!IsFiniteVec4(v))
                             return false;
                     }
-                    for (const auto &v : r.meshVertices) {
-                        if (!IsFiniteVec4(v))
-                            return false;
+                    if (r.meshVertices) {
+                        for (const auto &v : *r.meshVertices) {
+                            if (!IsFiniteVec4(v))
+                                return false;
+                        }
                     }
                 }
             }
@@ -271,7 +274,7 @@ namespace sky::particle {
                 r.blend                = entry.blend;
                 r.textureResourceIndex = entry.textureResourceIndex;
                 r.paramBlockBytes      = std::as_bytes(std::span{entry.paramBlock});
-                r.meshVertexBytes      = std::as_bytes(std::span{entry.meshVertices});
+                r.meshVertexBytes      = entry.meshVertices ? std::as_bytes(std::span{*entry.meshVertices}) : std::span<const std::byte>{};
                 out.push_back(r);
             }
         }
@@ -639,9 +642,10 @@ namespace sky::particle {
             if (!meshId)
                 return {};
             const auto it = std::find_if(meshes.begin(), meshes.end(), [&](const auto &m) { return m.id == meshId; });
-            if (it == meshes.end() || it->vertices.empty() || (it->vertices.size() % 6u) != 0u || it->vertices.size() > MAX_MESH_VEC4_COUNT)
+            if (it == meshes.end() || !it->vertices || it->vertices->empty() || (it->vertices->size() % 6u) != 0u ||
+                it->vertices->size() > MAX_MESH_VEC4_COUNT)
                 return {};
-            return it->vertices;
+            return *it->vertices;
         };
 
         struct EncodedRendererEntry {
@@ -828,11 +832,12 @@ namespace sky::particle {
             return true;
         };
 
-        const auto resolveMeshVertices = [&](const Uuid &meshId) -> std::span<const Vector4> {
+        const auto resolveMeshVertices = [&](const Uuid &meshId) -> std::shared_ptr<const std::vector<Vector4>> {
             if (!meshId)
                 return {};
             const auto it = std::find_if(meshes.begin(), meshes.end(), [&](const auto &m) { return m.id == meshId; });
-            if (it == meshes.end() || it->vertices.empty() || (it->vertices.size() % 6u) != 0u || it->vertices.size() > MAX_MESH_VEC4_COUNT)
+            if (it == meshes.end() || !it->vertices || it->vertices->empty() || (it->vertices->size() % 6u) != 0u ||
+                it->vertices->size() > MAX_MESH_VEC4_COUNT)
                 return {};
             return it->vertices;
         };
@@ -855,8 +860,7 @@ namespace sky::particle {
                 entry.textureResourceIndex = texIdx;
                 entry.paramBlock           = std::move(r.paramBlock);
                 if (r.type == ParticleRendererType::MESH && r.mesh) {
-                    const auto mVerts = resolveMeshVertices(r.mesh);
-                    entry.meshVertices.assign(mVerts.begin(), mVerts.end());
+                    entry.meshVertices = resolveMeshVertices(r.mesh);
                 }
                 out.push_back(std::move(entry));
             }

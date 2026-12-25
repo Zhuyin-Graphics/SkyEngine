@@ -5,7 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneEntityIdAllocator.h>
+#include <aurora/renderer/SceneEntityIdAllocator.h>
 #include <core/environment/Singleton.h>
 #include <memory>
 #include <string>
@@ -48,13 +48,25 @@ namespace sky::editor {
 
     private:
         struct Entry {
-            std::shared_ptr<ISceneOverlay> overlay;
-            std::string                    id;
-            aurora::SceneId                scene;
-            aurora::RenderEntityId         entity;
-            bool                           retiring = false;
+            uint64_t                                        token = 0;
+            std::shared_ptr<ISceneOverlay>                  overlay;
+            std::string                                     id;
+            aurora::SceneId                                 scene;
+            aurora::RenderEntityId                          entity;
+            std::shared_ptr<aurora::SceneEntityIdAllocator> allocator;
+            bool                                            entityCreated = false;
+            bool                                            retiring      = false;
         };
+        struct PendingRelease {
+            aurora::SceneId                                 scene;
+            aurora::RenderEntityId                          entity;
+            std::shared_ptr<aurora::SceneEntityIdAllocator> allocator;
+        };
+        Entry                                          *FindEntry(uint64_t token);
+        void                                            ReleaseEntry(Entry &entry, bool deferIfCreated);
+        uint64_t                                        nextToken = 1;
         std::vector<Entry>                              entries;
+        std::vector<PendingRelease>                     pendingReleases;
         std::shared_ptr<aurora::SceneEntityIdAllocator> fallbackAllocator = std::make_shared<aurora::SceneEntityIdAllocator>();
     };
 

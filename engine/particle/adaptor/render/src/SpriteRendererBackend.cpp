@@ -18,8 +18,8 @@ namespace sky::particle {
             context, files, "particle/ParticleSpriteRender.slang", "Particle shader sources are unavailable", needReactive, spriteShader,
             reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
                 if (!sameDevice) {
-                    spriteSampler = nullptr;
-                    depthSampler  = nullptr;
+                    spriteSampler = {};
+                    depthSampler  = {};
                 }
                 return aurora::FrameOperationComplete{};
             });
@@ -33,7 +33,7 @@ namespace sky::particle {
                                                                    aurora::FrameRasterPass               &colorPass,
                                                                    aurora::FrameRasterPass               &reactivePass)
     {
-        if (!spriteShader || (stage.temporalResponse.graph && !reactiveShader))
+        if (!spriteShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle sprite shader is not prepared"};
         if (renderer.textureResourceIndex >= payload.resources.size())
             return aurora::FrameOperationComplete{};
@@ -48,15 +48,15 @@ namespace sky::particle {
         if (!target)
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_ARGUMENT, "Particle output target unavailable"};
 
-        if (!spriteSampler) {
+        if (!spriteSampler.IsValid()) {
             aurora::Sampler::Descriptor sampler;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
             const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            spriteSampler = std::get<aurora::SamplerPtr>(created);
+            spriteSampler = std::get<aurora::SamplerHandle>(created);
         }
-        if (!depthSampler) {
+        if (!depthSampler.IsValid()) {
             aurora::Sampler::Descriptor sampler;
             sampler.minFilter    = sampler.magFilter = aurora::Filter::NEAREST;
             sampler.mipmapMode   = aurora::MipFilter::NEAREST;
@@ -64,7 +64,7 @@ namespace sky::particle {
             const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            depthSampler = std::get<aurora::SamplerPtr>(created);
+            depthSampler = std::get<aurora::SamplerHandle>(created);
         }
 
         GpuSpriteRenderParams spriteCfg;
@@ -199,10 +199,10 @@ namespace sky::particle {
 
     void SpriteRendererBackend::OnRetired()
     {
-        spriteShader   = nullptr;
-        reactiveShader = nullptr;
-        spriteSampler  = nullptr;
-        depthSampler   = nullptr;
+        spriteShader   = {};
+        reactiveShader = {};
+        spriteSampler  = {};
+        depthSampler   = {};
         shaderBackend  = aurora::API::DEFAULT;
         shaderEpoch    = 0u;
     }

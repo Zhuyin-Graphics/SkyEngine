@@ -1,10 +1,10 @@
-#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
 #include <particle/ParticleGpuContract.h>
 #include <particle/ParticleView.h>
-#include <particle/render/ParticleRenderFeature.h>
+#include <particle/render/ParticleRenderSource.h>
 
 #include <memory>
 

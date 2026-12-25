@@ -4,14 +4,7 @@
 
 #include "SceneTsaaRenderer.h"
 #include "GlobalBlock.h"
-#include "InstanceBatch.h"
-#include "MotionBatch.h"
 #include "MotionPass.h"
-#include "PreviousInstanceBatch.h"
-#include "PreviousSkin.h"
-#include "SceneBatch.h"
-#include "SceneMaterialBindings.h"
-#include "SkinningBatch.h"
 #include <algorithm>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <aurora/shader/ShaderTechnique.h>
@@ -43,16 +36,16 @@ namespace sky::aurora {
     } // namespace
     FrameOperationResult SceneTsaaRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
-        const auto next     = context.GetRendererInfo();
-        const auto identity = context.GetInputs().lease.context;
-        if (activeContext && (*activeContext != identity || info.deviceEpoch != next.deviceEpoch || info.backend != next.backend))
+        const auto     next        = context.GetRendererInfo();
+        const uint32_t active      = context.GetInputs().slot.epoch ? context.GetInputs().slot.epoch : static_cast<uint32_t>(next.deviceEpoch);
+        if (activeEpoch && (*activeEpoch != active || info.deviceEpoch != next.deviceEpoch || info.backend != next.backend))
             Reset();
-        activeContext                                         = identity;
-        info                                                  = next;
-        const std::pair<ShaderPtr *, const char *> programs[] = {
+        activeEpoch                                              = active;
+        info                                                     = next;
+        const std::pair<ShaderHandle *, const char *> programs[] = {
             {&resolve, "FSResolve"}, {&sharpen, "FSSharpen"}, {&debug, "FSDebug"}, {&statistics, "FSStatistics"}};
         for (const auto &[destination, entry] : programs) {
-            if (*destination)
+            if (destination->IsValid())
                 continue;
             const ShaderTechnique technique{{"aurora/pipeline/Tsaa.slang", "VSMain"}, {"aurora/pipeline/Tsaa.slang", entry}};
             auto                  compiled = CompileShaderTechnique(shaders, info.backend, technique);
@@ -61,7 +54,7 @@ namespace sky::aurora {
             auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            *destination = std::get<ShaderPtr>(created);
+            *destination = std::get<ShaderHandle>(created);
         }
         return FrameOperationComplete{};
     }
@@ -73,9 +66,10 @@ namespace sky::aurora {
         const uint64_t stride = format == PixelFormat::RGBA32_SFLOAT ? 20 : 12;
         if (!pixels || pixels > MAX_HISTORY_BYTES / stride)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY, "TSAA view exceeds its history budget"};
+        const uint32_t epoch = context.GetInputs().slot.epoch;
         for (const auto &slot : pool)
             if (slot.use_count() == 1 && !slot->Borrowed() && slot->extent.width == extent.width && slot->extent.height == extent.height &&
-                slot->format == format && slot->context == context.GetInputs().lease.context && slot->owner == owner)
+                slot->format == format && slot->deviceEpoch == epoch && slot->owner == owner)
                 return slot;
         ReclaimUnusedStorage();
         const uint64_t bytes    = pixels * stride;
@@ -90,14 +84,14 @@ namespace sky::aurora {
         auto depth            = context.CreatePersistentImage(ImageDesc(extent, PixelFormat::R32_SFLOAT));
         if (const auto *error = std::get_if<FrameError>(&depth))
             return *error;
-        auto slot     = std::make_shared<Storage>();
-        slot->color   = std::move(std::get<FramePersistentImage>(color));
-        slot->depth   = std::move(std::get<FramePersistentImage>(depth));
-        slot->owner   = owner;
-        slot->context = context.GetInputs().lease.context;
-        slot->extent  = extent;
-        slot->format  = format;
-        slot->bytes   = bytes;
+        auto slot         = std::make_shared<Storage>();
+        slot->color       = std::move(std::get<FramePersistentImage>(color));
+        slot->depth       = std::move(std::get<FramePersistentImage>(depth));
+        slot->owner       = owner;
+        slot->deviceEpoch = epoch;
+        slot->extent      = extent;
+        slot->format      = format;
+        slot->bytes       = bytes;
         pool.push_back(slot);
         poolBytes += bytes;
         historyBytesHighWater = std::max(historyBytesHighWater, poolBytes);
@@ -127,7 +121,7 @@ namespace sky::aurora {
                 const bool matchesAccepted =
                     found != accepted.end() && found->second->storage->extent.width == slot->extent.width &&
                     found->second->storage->extent.height == slot->extent.height && found->second->storage->format == slot->format;
-                const bool staleContext = activeContext && slot->context != *activeContext;
+                const bool staleContext = activeEpoch && slot->deviceEpoch != *activeEpoch;
                 if (staleContext || (!hasPending && !matchesAccepted)) {
                     poolBytes -= slot->bytes;
                     it = pool.erase(it);
@@ -145,7 +139,7 @@ namespace sky::aurora {
                                                                                   PixelFormat              format,
                                                                                   RenderExposureMode       units)
     {
-        if (!resolve || !debug || !sharpen || !statistics)
+        if (!resolve.IsValid() || !debug.IsValid() || !sharpen.IsValid() || !statistics.IsValid())
             return FrameError{FrameErrorCode::INVALID_STATE, "TSAA programs have not been prepared"};
         ReclaimDeadStorage();
         if (auto error = ValidateSceneTsaa(settings))
@@ -164,7 +158,8 @@ namespace sky::aurora {
                 snapshotBytes += version->snapshotBytes;
         }
         views.insert({view.id.index, view.id.generation});
-        if (view.draws.size() > MAX_OBJECTS || views.size() > MAX_VIEWS)
+        const size_t drawCount = !view.draws.empty() ? view.draws.size() : view.preparedDraws.size();
+        if (drawCount > MAX_OBJECTS || views.size() > MAX_VIEWS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY, "TSAA view or object history capacity exceeded"};
         const uint64_t sequence = context.GetInputs().prepared->packetSequence;
         const ViewKey  key{view.id.index, view.id.generation};
@@ -238,7 +233,7 @@ namespace sky::aurora {
         const bool validInverse       = std::ranges::all_of(inverseView.v, [](float value) { return std::isfinite(value); });
         session.params.cameraPosition = validInverse ? Vector4{inverseView.v[12], inverseView.v[13], inverseView.v[14], 1}
                                                      : Vector4{view.view.cameraPosition.x, view.view.cameraPosition.y, view.view.cameraPosition.z, 1};
-        for (const auto &packet : view.draws) {
+        const auto recordObject = [&](const PreparedDrawPacket &packet) -> std::optional<FrameError> {
             Object   object{packet};
             uint64_t objectBytes = sizeof(Object) + sizeof(ObjectKey) + 4 * sizeof(void *);
             if (packet.skinning != UINT32_MAX) {
@@ -267,6 +262,31 @@ namespace sky::aurora {
             snapshotBytes += objectBytes;
             version->snapshotBytes += objectBytes;
             snapshotBytesHighWater = std::max(snapshotBytesHighWater, snapshotBytes);
+            return {};
+        };
+        if (!view.draws.empty()) {
+            for (const auto &packet : view.draws) {
+                if (const auto error = recordObject(packet))
+                    return *error;
+            }
+        } else {
+            for (const auto &item : view.preparedDraws) {
+                if (item.objectIndex >= view.preparedObjects.size())
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA draw item object index is out of range"};
+                const auto        &obj = view.preparedObjects[item.objectIndex];
+                PreparedDrawPacket packet;
+                packet.entity            = obj.entity;
+                packet.world             = obj.world;
+                packet.mesh.resource     = obj.meshResource;
+                packet.material.resource = obj.materialResource;
+                packet.subMesh           = item.subMeshIndex;
+                packet.lod               = item.lodIndex;
+                packet.temporalReset     = obj.temporalReset;
+                packet.skinning          = (item.drawFlags & PREPARED_DRAW_SKINNED) != 0u ? item.auxIndex : UINT32_MAX;
+                packet.instances         = (item.drawFlags & PREPARED_DRAW_INSTANCED) != 0u ? item.auxIndex : UINT32_MAX;
+                if (const auto error = recordObject(packet))
+                    return *error;
+            }
         }
         auto allocation = Allocate(context, key, target.output.extent, format);
         if (const auto *error = std::get_if<FrameError>(&allocation))
@@ -277,53 +297,74 @@ namespace sky::aurora {
         return session;
     }
 
-    FrameOperationResult SceneTsaaRenderer::Motion(FrameGraphBuildContext             &context,
-                                                   const PreparedViewData             &view,
-                                                   Session                            &session,
-                                                   GraphImageHandle                    depth,
-                                                   std::span<const ResolvedRasterDraw> opaque,
-                                                   SkinningUploadCache                *skinningCache,
-                                                   SceneMaterialReflectionCache       *materialSchemaCache,
-                                                   InstanceUploadCache                *instanceCache)
+    ViewObjectMotionInfo SceneTsaaRenderer::LookupObjectMotion(const Session                                   &session,
+                                                               const PreparedObjectData                        &obj,
+                                                               const std::shared_ptr<const RenderSkinningData> &skin,
+                                                               const std::shared_ptr<const RenderInstanceData> &instances) const
     {
-        SkinningUploadCache          localSkinningCache;
-        SkinningUploadCache         &skinningUploads = skinningCache ? *skinningCache : localSkinningCache;
-        InstanceUploadCache          localInstanceCache;
-        InstanceUploadCache         &instanceUploads = instanceCache ? *instanceCache : localInstanceCache;
-        SceneMaterialReflectionCache localSchemaCache;
-        SceneMaterialReflectionCache &schemaCache = materialSchemaCache ? *materialSchemaCache : localSchemaCache;
-        const auto                   uploadSkin   = [&](const RenderSkinningData *data) -> std::variant<FrameError, RasterBufferRange> {
-            if (const auto found = skinningUploads.find(data); found != skinningUploads.end())
-                return found->second;
-            auto uploaded = context.Upload(std::as_bytes(std::span{data->matrices}), BufferUsageFlagBit::STORAGE);
-            if (const auto *error = std::get_if<FrameError>(&uploaded))
+        ViewObjectMotionInfo result;
+        result.prevWorld = obj.world;
+        if (!session.current || !session.previous) {
+            return result;
+        }
+        const ObjectKey key{obj.entity.scene.index, obj.entity.scene.generation, obj.entity.entity.index, obj.entity.entity.generation, obj.subMesh};
+        const auto      nowIt  = session.current->objects.find(key);
+        const auto      prevIt = session.previous->objects.find(key);
+        if (nowIt == session.current->objects.end() || prevIt == session.previous->objects.end()) {
+            return result;
+        }
+        const Object &object = nowIt->second;
+        const Object &old    = prevIt->second;
+        bool          valid  = old.draw.mesh.resource == object.draw.mesh.resource &&
+                     old.draw.material.resource == object.draw.material.resource && old.draw.lod == object.draw.lod &&
+                     old.draw.subMesh == object.draw.subMesh && old.draw.temporalReset == object.draw.temporalReset &&
+                     bool(old.skin) == bool(skin) && bool(old.instances) == bool(instances);
+        if (valid && skin) {
+            valid = old.skin->binding == skin->binding && old.skin->worldEpoch == skin->worldEpoch &&
+                    old.skin->instanceGeneration == skin->instanceGeneration && old.skin->matrices.size() == skin->matrices.size();
+        }
+        if (valid && instances) {
+            valid = old.instances->transforms.size() == instances->transforms.size();
+        }
+        if (valid) {
+            result.valid         = true;
+            result.prevWorld     = old.draw.world;
+            result.prevSkin      = old.skin;
+            result.prevInstances = old.instances;
+        }
+        return result;
+    }
+
+    FrameOperationResult SceneTsaaRenderer::Motion(FrameGraphBuildContext            &context,
+                                                   const PreparedViewData            &view,
+                                                   Session                           &session,
+                                                   GraphImageHandle                   depth,
+                                                   std::span<const PipelineSceneDraw> opaque,
+                                                   DrawBindingContext                &drawBindings)
+    {
+        if (!drawBindings.HasViewBatch()) {
+            auto prep = drawBindings.PrepareViewBatch(
+                context, view,
+                [this, &session](const PreparedObjectData &obj, const std::shared_ptr<const RenderSkinningData> &skin,
+                                 const std::shared_ptr<const RenderInstanceData> &instances) {
+                    return LookupObjectMotion(session, obj, skin, instances);
+                });
+            if (const auto *error = std::get_if<FrameError>(&prep))
                 return *error;
-            const auto range = std::get<RasterBufferRange>(uploaded);
-            skinningUploads.emplace(data, range);
-            return range;
-        };
-        const auto uploadInstances = [&](const RenderInstanceData *data) -> std::variant<FrameError, RasterBufferRange> {
-            if (const auto found = instanceUploads.find(data); found != instanceUploads.end())
-                return found->second;
-            auto uploaded = context.Upload(std::as_bytes(std::span{data->transforms}), BufferUsageFlagBit::STORAGE);
-            if (const auto *error = std::get_if<FrameError>(&uploaded))
-                return *error;
-            const auto range = std::get<RasterBufferRange>(uploaded);
-            instanceUploads.emplace(data, range);
-            return range;
-        };
+        }
         auto image = context.CreateImage(ImageDesc(session.current->storage->extent, PixelFormat::RGBA32_SFLOAT));
         if (const auto *error = std::get_if<FrameError>(&image))
             return *error;
         session.motion = std::get<GraphImageHandle>(image);
-        auto resolved  = context.ResolveDraws(Name("motion"), {{0, 0}, session.current->storage->extent});
+        auto resolved  = drawBindings.ResolveDraws(context, view, PreparedDrawList::VISIBLE, Name("motion"), {{0, 0}, session.current->storage->extent});
         if (const auto *error = std::get_if<FrameError>(&resolved))
             return *error;
-        auto      &draws    = std::get<std::vector<ResolvedRasterDraw>>(resolved);
-        const auto identity = [](const ResolvedRasterDraw &draw) {
-            return std::tuple{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index, draw.entity.entity.generation, draw.subMesh};
+        auto      &draws    = std::get<std::vector<PipelineSceneDraw>>(resolved);
+        const auto identity = [](const PipelineSceneDraw &draw) {
+            return ObjectKey{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index, draw.entity.entity.generation,
+                             draw.item.subMeshIndex};
         };
-        std::map<decltype(identity(ResolvedRasterDraw{})), ResolvedRasterDraw *> motionDraws;
+        std::map<ObjectKey, PipelineSceneDraw *> motionDraws;
         for (auto &draw : draws)
             if (!motionDraws.emplace(identity(draw), &draw).second)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate TSAA motion draw identity"};
@@ -341,15 +382,10 @@ namespace sky::aurora {
                                   global.UniformData(shared::GlobalBlockBindings::gGlobal,
                                                      shared::GlobalParams{{float(frame.timeSeconds), frame.deltaSeconds, 0, 0}})}))
             return *error;
-        const bool motionUsesPointSampler = std::ranges::any_of(draws, [](const ResolvedRasterDraw &d) {
-            const auto &resources = d.draw.shader->GetReflection().resources;
-            return std::ranges::any_of(resources, [](const auto &res) {
-                return res.set == shared::GlobalBlockBindings::gPointClampSampler.set &&
-                       res.binding == shared::GlobalBlockBindings::gPointClampSampler.binding;
-            });
-        });
+        const bool motionUsesPointSampler = DrawBindingContext::AnyDrawUsesSlot(
+            context, draws, shared::GlobalBlockBindings::gPointClampSampler.set, shared::GlobalBlockBindings::gPointClampSampler.binding);
         if (motionUsesPointSampler) {
-            if (!pointClampSampler) {
+            if (!pointClampSampler.IsValid()) {
                 Sampler::Descriptor desc;
                 desc.minFilter    = desc.magFilter = Filter::NEAREST;
                 desc.mipmapMode   = MipFilter::NEAREST;
@@ -357,135 +393,75 @@ namespace sky::aurora {
                 const auto created                                        = context.CreateSampler(desc);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                pointClampSampler = std::get<SamplerPtr>(created);
+                pointClampSampler = std::get<SamplerHandle>(created);
             }
             if (const auto bound = global.Sampler(shared::GlobalBlockBindings::gPointClampSampler, pointClampSampler);
                 std::holds_alternative<FrameError>(bound))
                 return bound;
         }
         struct HoistedPassSets {
-            const Shader        *shader = nullptr;
-            FrameBindingGroupUse set0, set1;
+            ShaderHandle         shader;
+            FrameBindingGroupUse set0, set1, set3;
         };
-        struct HoistedMaterialSet {
-            const Shader        *shader = nullptr;
-            RenderResourceKey    materialResource;
-            FrameBindingGroupUse set2;
-        };
-        std::vector<HoistedPassSets>    hoistedSets;
-        std::vector<HoistedMaterialSet> hoistedMaterials;
-        constexpr uint32_t              kInvariantSetMask = (1u << 0) | (1u << 1);
-        constexpr uint32_t              kMaterialSetMask  = 1u << 2;
-        constexpr uint32_t              kPerDrawSetMask   = 1u << 3;
-        const PassResourceBindings     *invariantGroups[]{&params, &global};
+        std::vector<HoistedPassSets> hoistedSets;
+        constexpr uint32_t           kInvariantSetMask = (1u << 0) | (1u << 1);
+        const PassResourceBindings  *invariantGroups[]{&params, &global};
         pass.draws.reserve(opaque.size());
 
         for (const auto &source : opaque) {
             const auto found = motionDraws.find(identity(source));
-            if (found == motionDraws.end() || !source.draw.depth.test || !source.draw.depth.write || source.draw.blend.blendEn) {
+            if (found == motionDraws.end() || !source.material.renderState.depth.test || !source.material.renderState.depth.write ||
+                source.material.renderState.blend.blendEn) {
                 session.unknownMotion = true;
                 continue;
             }
-            auto &motion = *found->second;
-            auto &draw   = motion.draw;
-            // Motion metadata must replace every channel, regardless of the material technique's blend state.
-            draw.blend = {};
-            draw.depth = {.test = true, .write = false, .compare = CompareOp::EQUAL};
-            const ObjectKey key{source.entity.scene.index, source.entity.scene.generation, source.entity.entity.index,
-                                source.entity.entity.generation, source.subMesh};
-            const auto      now = session.current->objects.find(key);
-            if (now == session.current->objects.end())
+            const auto &motion = *found->second;
+            const auto  key    = identity(source);
+            if (!session.current->objects.contains(key))
                 return FrameError{FrameErrorCode::INVALID_STATE, "TSAA draw has no current snapshot"};
-            const Object *old = nullptr;
-            if (session.previous) {
-                const auto previous = session.previous->objects.find(key);
-                if (previous != session.previous->objects.end())
-                    old = &previous->second;
-            }
-            const auto &object = now->second;
-            bool        valid  = old && old->draw.mesh.resource == object.draw.mesh.resource &&
-                         old->draw.material.resource == object.draw.material.resource && old->draw.lod == object.draw.lod &&
-                         old->draw.subMesh == object.draw.subMesh && old->draw.temporalReset == object.draw.temporalReset &&
-                         bool(old->skin) == bool(object.skin) && bool(old->instances) == bool(object.instances);
-            if (valid && object.skin)
-                valid = old->skin->binding == object.skin->binding && old->skin->worldEpoch == object.skin->worldEpoch &&
-                        old->skin->instanceGeneration == object.skin->instanceGeneration &&
-                        old->skin->matrices.size() == object.skin->matrices.size();
-            if (valid && object.instances)
-                valid = old->instances->transforms.size() == object.instances->transforms.size();
-            auto hoistedIt = std::ranges::find(hoistedSets, draw.shader.Get(), &HoistedPassSets::shader);
+
+            const ShaderHandle shader  = motion.material.shader;
+            const auto         reflPtr = context.GetShaderReflection(shader);
+            if (!reflPtr)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "TSAA motion shader reflection is unavailable"};
+
+            auto hoistedIt = std::ranges::find(hoistedSets, shader, &HoistedPassSets::shader);
             if (hoistedIt == hoistedSets.end()) {
                 FrameBindingGroups groups{};
-                if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kInvariantSetMask, invariantGroups, groups)}))
+                if (auto error = Failure({PassResourceBindings::ApplySets(context, shader, kInvariantSetMask, invariantGroups, groups)}))
                     return *error;
-                hoistedSets.push_back({draw.shader.Get(), std::move(groups[0]), std::move(groups[1])});
+                auto set3Res = drawBindings.GetOrBuildSet3Group(context, shader);
+                if (const auto *error = std::get_if<FrameError>(&set3Res))
+                    return *error;
+                hoistedSets.push_back({shader, std::move(groups[0]), std::move(groups[1]), std::get<FrameBindingGroupUse>(std::move(set3Res))});
                 hoistedIt = hoistedSets.end() - 1;
             }
-            FrameBindingGroupUse set2{};
-            const bool cacheableMaterial = static_cast<bool>(motion.materialResource.product) && motion.materialResource.revision != 0u;
-            bool       foundMaterial     = false;
-            if (cacheableMaterial) {
-                const auto matIt = std::ranges::find_if(hoistedMaterials, [&](const HoistedMaterialSet &entry) {
-                    return entry.shader == draw.shader.Get() && entry.materialResource == motion.materialResource;
-                });
-                if (matIt != hoistedMaterials.end()) {
-                    set2          = matIt->set2;
-                    foundMaterial = true;
-                }
-            }
-            if (!foundMaterial) {
-                auto schema = SceneMaterialSchemaRef(*draw.shader, motion.material, schemaCache);
-                if (const auto *error = std::get_if<FrameError>(&schema))
-                    return *error;
-                PassResourceBindings material(*std::get<const ShaderReflection *>(schema));
-                if (auto error = Failure({BindSceneMaterial(context, motion.material, material)}))
-                    return *error;
-                const PassResourceBindings *matGroups[]{&material};
-                FrameBindingGroups          groups{};
-                if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kMaterialSetMask, matGroups, groups)}))
-                    return *error;
-                set2 = std::move(groups[2]);
-                if (cacheableMaterial) {
-                    hoistedMaterials.push_back({draw.shader.Get(), motion.materialResource, set2});
-                }
-            }
-            PassResourceBindings batch(shared::GetSceneBatchReflection()), previous(shared::GetMotionBatchReflection()),
-                skin(shared::GetSkinningBatchReflection()), oldSkin(shared::GetPreviousSkinReflection()),
-                inst(shared::GetInstanceBatchReflection()), oldInst(shared::GetPreviousInstanceBatchReflection());
-            if (auto error = Failure({batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world}),
-                                      previous.UniformData(shared::MotionBatchBindings::gMotionBatch,
-                                                           shared::MotionBatchParams{valid ? old->draw.world : source.world, {valid ? 1.f : 0.f, 0, 0, 0}})}))
-                return *error;
-            if (object.skin) {
-                auto current = uploadSkin(object.skin.get());
-                if (const auto *error = std::get_if<FrameError>(&current))
-                    return *error;
-                auto previousPalette = uploadSkin(valid ? old->skin.get() : object.skin.get());
-                if (const auto *error = std::get_if<FrameError>(&previousPalette))
-                    return *error;
-                if (auto error =
-                        Failure({skin.Storage(shared::SkinningBatchBindings::gSkinningPalette, std::get<RasterBufferRange>(current)),
-                                 oldSkin.Storage(shared::PreviousSkinBindings::gPreviousPalette, std::get<RasterBufferRange>(previousPalette))}))
-                    return *error;
-            }
-            if (object.instances) {
-                auto current = uploadInstances(object.instances.get());
-                if (const auto *error = std::get_if<FrameError>(&current))
-                    return *error;
-                auto previousInst = uploadInstances(valid ? old->instances.get() : object.instances.get());
-                if (const auto *error = std::get_if<FrameError>(&previousInst))
-                    return *error;
-                if (auto error = Failure(
-                        {inst.Storage(shared::InstanceBatchBindings::gInstanceTransforms, std::get<RasterBufferRange>(current)),
-                         oldInst.Storage(shared::PreviousInstanceBatchBindings::gPreviousInstanceTransforms, std::get<RasterBufferRange>(previousInst))}))
-                    return *error;
-            }
+
+            RasterDraw draw = DrawBindingContext::MakeBaseRasterDraw(motion);
+            // Motion metadata must replace every channel, regardless of the material technique's blend state.
+            draw.blend     = {};
+            draw.depth     = {.test = true, .write = false, .compare = CompareOp::EQUAL};
             draw.groups[0] = hoistedIt->set0;
             draw.groups[1] = hoistedIt->set1;
-            draw.groups[2] = std::move(set2);
-            const PassResourceBindings *perDrawGroups[]{&batch, &previous, &skin, &oldSkin, &inst, &oldInst};
-            if (auto error = Failure({PassResourceBindings::ApplySets(context, draw.shader, kPerDrawSetMask, perDrawGroups, draw.groups)}))
-                return *error;
+            draw.groups[2] = motion.set2Group;
+            draw.groups[3] = hoistedIt->set3;
+
+            const uint32_t objIdx      = motion.item.objectIndex;
+            const bool     motionValid = drawBindings.GetObjectMotionValid(objIdx);
+            uint32_t       pushFlags   = 0u;
+            if (motionValid)
+                pushFlags |= kDrawPushFlagMotionValid;
+            if (motion.skinning)
+                pushFlags |= kDrawPushFlagSkinned;
+            if (motion.instances)
+                pushFlags |= kDrawPushFlagInstanced;
+            const SceneDrawPushConstants push{
+                .objectIndex         = objIdx,
+                .materialParamOffset = motion.material.paramOffset,
+                .auxOffset           = drawBindings.GetObjectAuxOffset(objIdx),
+                .flags               = pushFlags,
+            };
+            DrawBindingContext::FillDrawPushConstants(draw, *reflPtr, push);
             pass.draws.push_back(std::move(draw));
         }
         return context.Raster(std::move(pass));
@@ -526,7 +502,7 @@ namespace sky::aurora {
             historyDepth = std::get<GraphImageHandle>(z);
         }
         session.params.options.y = unknownResponse || session.unknownMotion ? 1.f : 0.f;
-        const auto fullscreenMrt = [&](ShaderPtr shader, std::initializer_list<RasterColorAttachment> targets, GraphImageHandle current,
+        const auto fullscreenMrt = [&](ShaderHandle shader, std::initializer_list<RasterColorAttachment> targets, GraphImageHandle current,
                                        const char *label) -> FrameOperationResult {
             using B = shared::TsaaPassBindings;
             PassResourceBindings bindings(shared::GetTsaaPassReflection());
@@ -535,7 +511,7 @@ namespace sky::aurora {
                                       bindings.Image(B::gHistoryDepth, historyDepth), bindings.Image(B::gReactive, reactive)}))
                 return *error;
             RasterDraw draw;
-            draw.shader              = std::move(shader);
+            draw.shader              = shader;
             draw.command.vertexCount = 3;
             draw.scissor.extent      = {uint32_t(session.params.extentJitter.x), uint32_t(session.params.extentJitter.y)};
             const PassResourceBindings *groups[]{&bindings};
@@ -555,8 +531,8 @@ namespace sky::aurora {
             pass.draws.push_back(std::move(draw));
             return context.Fullscreen(std::move(pass));
         };
-        const auto fullscreen = [&](ShaderPtr shader, GraphImageHandle target, GraphImageHandle current, const char *label) {
-            return fullscreenMrt(std::move(shader), {RasterColorAttachment{.image = target}}, current, label);
+        const auto fullscreen = [&](ShaderHandle shader, GraphImageHandle target, GraphImageHandle current, const char *label) {
+            return fullscreenMrt(shader, {RasterColorAttachment{.image = target}}, current, label);
         };
         auto result = fullscreenMrt(resolve,
                                     {RasterColorAttachment{.image = std::get<GraphImageHandle>(output)},
@@ -668,7 +644,7 @@ namespace sky::aurora {
         statistics        = {};
         pointClampSampler = {};
         info              = {};
-        activeContext.reset();
+        activeEpoch.reset();
     }
     void SceneTsaaRenderer::OnSceneDestroyed(SceneId scene)
     {

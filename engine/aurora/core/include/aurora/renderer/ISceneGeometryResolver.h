@@ -17,6 +17,7 @@ namespace sky::aurora {
         PreparedDrawPacket                        instance;
         std::shared_ptr<const TriangleMesh>       geometry;
         std::shared_ptr<const RenderMaterialData> material;
+        SceneSurfaceFacts                         surfaceFacts;
     };
     using SceneGeometryResult = std::variant<RendererError, std::vector<ResolvedSceneGeometry>>;
 

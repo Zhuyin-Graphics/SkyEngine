@@ -108,18 +108,15 @@ namespace sky::aurora {
         };
 
         if (shadowPlan) {
-            auto resolved = context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = {.width = resolution, .height = resolution}},
-                                                 PreparedDrawList::SHADOW_CASTERS, &pipelineValues);
+            auto resolved = drawBindings.ResolveDraws(context, view, PreparedDrawList::SHADOW_CASTERS, Name("shadow"),
+                                                      {.offset = {.x = 0, .y = 0}, .extent = {.width = resolution, .height = resolution}},
+                                                      &pipelineValues);
             if (const auto *error = std::get_if<FrameError>(&resolved)) {
                 return *error;
             }
-            const auto                                          &baseCasters = std::get<std::vector<ResolvedRasterDraw>>(resolved);
-            std::vector<uint32_t>                                cascadeIndices;
+            const auto           &baseCasters = std::get<std::vector<PipelineSceneDraw>>(resolved);
+            std::vector<uint32_t> cascadeIndices;
             cascadeIndices.reserve(baseCasters.size());
-            std::vector<DrawBindingContext::HoistedMaterialSet>     hoistedMaterials;
-            std::vector<DrawBindingContext::PerDrawSet3Plan>        set3Plans;
-            std::vector<DrawBindingContext::CachedShadowCasterSets> cachedCasterSets(baseCasters.size());
-            std::vector<std::byte>                                  encodeScratch;
             for (uint32_t c = 0; c < kCascadeCount; ++c) {
                 cascadeIndices.clear();
                 if (c < shadowPlan->cascadeCount && shadowPlan->cascades[c].hasCasters) {
@@ -139,8 +136,8 @@ namespace sky::aurora {
                 FrameRasterPass shadow;
                 shadow.depth        = RasterDepthAttachment{.image = shadowHandle, .view = {.mip = 0, .layer = c}};
                 shadow.profileLabel = "scene.shadow.csm";
-                if (const auto result = drawBindings.BindShadowDraws(context, baseCasters, cascadeIndices, shadowPlan->cascades[c].projection, true,
-                                                                     hoistedMaterials, set3Plans, cachedCasterSets, encodeScratch, shadow.draws);
+                if (const auto result =
+                        drawBindings.BindShadowDraws(context, baseCasters, cascadeIndices, shadowPlan->cascades[c].projection, true, shadow.draws);
                     std::holds_alternative<FrameError>(result)) {
                     return result;
                 }
@@ -156,7 +153,7 @@ namespace sky::aurora {
             }
         }
 
-        if (!shadowSampler) {
+        if (!shadowSampler.IsValid()) {
             Sampler::Descriptor sampler;
             sampler.minFilter = sampler.magFilter = Filter::NEAREST;
             sampler.mipmapMode                    = MipFilter::NEAREST;
@@ -165,7 +162,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            shadowSampler = std::get<SamplerPtr>(created);
+            shadowSampler = std::get<SamplerHandle>(created);
         }
         if (const auto written = lightingBindings.UniformData(shared::SceneLightingPassBindings::gSceneLighting, params);
             std::holds_alternative<FrameError>(written)) {
@@ -202,7 +199,7 @@ namespace sky::aurora {
 
     void ShadowAndLightingStage::Reset()
     {
-        shadowSampler.Reset(nullptr);
+        shadowSampler = {};
         environmentRenderer.Reset();
     }
 

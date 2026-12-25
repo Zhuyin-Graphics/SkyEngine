@@ -19,11 +19,11 @@ namespace sky::aurora {
             return FrameOperationComplete{};
         }
         for (const auto &td : transparentDraws) {
-            if (td.draw.depth.write && !td.draw.depth.test) {
+            if (td.material.renderState.depth.write && !td.material.renderState.depth.test) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent draw with depth write requires depth test"};
             }
-            if (td.draw.depth.write &&
-                DrawBindingContext::ShaderDeclaresSlot(*td.draw.shader, shared::TransparentPassBindings::gSceneDepth.set,
+            if (td.material.renderState.depth.write &&
+                DrawBindingContext::ShaderDeclaresSlot(context, td.material.shader, shared::TransparentPassBindings::gSceneDepth.set,
                                                        shared::TransparentPassBindings::gSceneDepth.binding)) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Transparent draw cannot write depth while sampling gSceneDepth"};
             }
@@ -46,27 +46,27 @@ namespace sky::aurora {
             return built;
         }
 
-        SamplerPtr colorSampler;
-        if (DrawBindingContext::AnyDrawUsesSlot(transparentDraws, shared::TransparentPassBindings::gSceneColorSampler.set,
+        SamplerHandle colorSampler;
+        if (DrawBindingContext::AnyDrawUsesSlot(context, transparentDraws, shared::TransparentPassBindings::gSceneColorSampler.set,
                                                 shared::TransparentPassBindings::gSceneColorSampler.binding)) {
             const auto colorSamplerResult = renderer.EnsureColorSampler(context);
             if (const auto *error = std::get_if<FrameError>(&colorSamplerResult)) {
                 return *error;
             }
-            colorSampler = std::get<SamplerPtr>(colorSamplerResult);
+            colorSampler = std::get<SamplerHandle>(colorSamplerResult);
         }
 
         // Split consecutive runs on depth-write vs read-only boundaries so depth writes are never stripped.
         for (size_t begin = 0; begin < transparentDraws.size();) {
-            const bool runWritesDepth = transparentDraws[begin].draw.depth.write;
+            const bool runWritesDepth = transparentDraws[begin].material.renderState.depth.write;
             size_t     end            = begin + 1;
-            while (end < transparentDraws.size() && transparentDraws[end].draw.depth.write == runWritesDepth) {
+            while (end < transparentDraws.size() && transparentDraws[end].material.renderState.depth.write == runWritesDepth) {
                 ++end;
             }
-            const std::span<ResolvedRasterDraw> run(transparentDraws.data() + begin, end - begin);
-            bool                                runUsesDepthAttachment = false;
+            const std::span<const PipelineSceneDraw> run(transparentDraws.data() + begin, end - begin);
+            bool                                     runUsesDepthAttachment = false;
             for (const auto &td : run) {
-                runUsesDepthAttachment |= td.draw.depth.test || td.draw.depth.write;
+                runUsesDepthAttachment |= td.material.renderState.depth.test || td.material.renderState.depth.write;
             }
 
             FrameRasterPass transparentPass;

@@ -1,986 +1,183 @@
 #include "FrameOrchestrator.h"
 
-#include "graph/FrameGraphBuilder.h"
+#include "frame/ViewportMapping.h"
+#include <aurora/renderer/IRenderStageContributor.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <set>
 
 namespace sky::aurora {
+    namespace {
 
-    // =========================================================================
-    // RuntimeFrameOrchestrator (Live GPU Coordinator Runtime)
-    // =========================================================================
+        RendererError MapFrameError(const FrameError &error)
+        {
+            const auto code = error.code == FrameErrorCode::DEVICE_LOST || error.cause.code == GpuErrorCode::DEVICE_LOST
+                                  ? RendererErrorCode::DEVICE_LOST
+                              : error.code == FrameErrorCode::OUT_OF_MEMORY ? RendererErrorCode::OUT_OF_MEMORY
+                                                                            : RendererErrorCode::INTERNAL_ERROR;
+            return {code, (error.message.empty() ? "Renderer frame operation failed" : error.message) + " (frame=" +
+                              std::to_string(static_cast<uint32_t>(error.code)) + ", native=" + std::to_string(error.cause.nativeCode) + ")"};
+        }
 
-    RuntimeFrameOrchestrator::RuntimeFrameOrchestrator(RendererInitInfo init, Instance &instance, std::shared_ptr<RuntimeEvents> events)
-        : init(init), events(events), deviceSession(init, instance, std::move(events))
-    {
-    }
+        double ElapsedMs(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end) noexcept
+        {
+            return std::chrono::duration<double, std::milli>(end - start).count();
+        }
 
-    void RuntimeFrameOrchestrator::SetWakeup(std::function<void()> wakeup)
-    {
-        wakeCoordinator = std::move(wakeup);
-    }
+        class FeaturePrepareContextImpl final : public FrameFeaturePrepareContext {
+        public:
+            FeaturePrepareContextImpl(IRenderBackend         &backend,
+                                      RendererInfo            info,
+                                      const FrameBuildInputs &inputs,
+                                      FeatureResourceTracker &tracker,
+                                      SerialRetirementQueue  &retirementQueue,
+                                      uint64_t                retireAfterSerial,
+                                      bool                    frameInFlight)
+                : backend(backend),
+                  info(info),
+                  inputs(inputs),
+                  tracker(tracker),
+                  retirementQueue(retirementQueue),
+                  retireAfterSerial(retireAfterSerial),
+                  frameInFlight(frameInFlight)
+            {
+            }
 
-    bool RuntimeFrameOrchestrator::HasInFlightWork() const
-    {
-        return !pending.empty() || !encoding.empty() || !submissions.empty() || !retirements.empty() ||
-               deviceSession.HasClosingOutputs() || HasUploads() || retirementQueue.PendingCount() > 0;
-    }
+            void SetActiveOwner(RenderFeatureId ownerId) noexcept
+            {
+                tracker.SetActiveOwner(ownerId);
+            }
 
-    std::optional<RendererError> RuntimeFrameOrchestrator::Initialize()
-    {
-        if (auto error = deviceSession.Initialize([this]() {
-                {
-                    std::lock_guard lock(backpressureMutex);
-                    ++backpressureEpoch;
+            RendererInfo GetRendererInfo() const override
+            {
+                return info;
+            }
+            const FrameBuildInputs &GetInputs() const override
+            {
+                return inputs;
+            }
+            std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &source) override
+            {
+                auto created = CreateFrameShader(backend, source);
+                if (const auto *handle = std::get_if<ShaderHandle>(&created)) {
+                    tracker.TrackShader(*handle);
                 }
-                backpressureCv.notify_all();
-                if (wakeCoordinator) {
-                    wakeCoordinator();
+                return created;
+            }
+            FrameOperationResult DestroyShader(ShaderHandle handle) override
+            {
+                if (!handle.IsValid() || handle.epoch != backend.GetDeviceEpoch()) {
+                    return backend.DestroyShader(handle);
                 }
-            })) {
-            return error;
-        }
-        auto created = ResourceCatalog::Create({events->info.deviceEpoch, init.maxPendingResourceBytes});
-        if (const auto *error = std::get_if<RendererError>(&created)) {
-            return *error;
-        }
-        catalog = std::move(std::get<std::unique_ptr<ResourceCatalog>>(created));
+                tracker.UntrackShader(handle);
+                if (frameInFlight) {
+                    if (!backend.GetShaderReflection(handle)) {
+                        return backend.DestroyShader(handle);
+                    }
+                    IRenderBackend *raw = &backend;
+                    retirementQueue.Enqueue(retireAfterSerial, [raw, handle]() { (void)raw->DestroyShader(handle); });
+                    return FrameOperationComplete{};
+                }
+                return backend.DestroyShader(handle);
+            }
+            std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+            {
+                return backend.GetShaderReflection(handle);
+            }
+            std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+            {
+                return backend.GetShaderParameterTable(handle);
+            }
+            std::variant<FrameError, BufferHandle> CreatePersistentBuffer(const Buffer::Descriptor &desc) override
+            {
+                if (!desc.size || !desc.usage) {
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Persistent buffer requires size and usage"};
+                }
+                BackendBufferDesc bdesc{};
+                bdesc.size   = desc.size;
+                bdesc.usage  = desc.usage;
+                bdesc.memory = desc.memory;
+                auto created = backend.CreateBuffer(bdesc);
+                if (const auto *handle = std::get_if<BufferHandle>(&created)) {
+                    tracker.TrackBuffer(*handle);
+                }
+                return created;
+            }
+            FrameOperationResult DestroyPersistentBuffer(BufferHandle handle) override
+            {
+                if (!handle.IsValid() || handle.epoch != backend.GetDeviceEpoch()) {
+                    return backend.DestroyBuffer(handle);
+                }
+                tracker.UntrackBuffer(handle);
+                if (frameInFlight) {
+                    if (!backend.GetBufferDesc(handle)) {
+                        return backend.DestroyBuffer(handle);
+                    }
+                    IRenderBackend *raw = &backend;
+                    retirementQueue.Enqueue(retireAfterSerial, [raw, handle]() { (void)raw->DestroyBuffer(handle); });
+                    return FrameOperationComplete{};
+                }
+                return backend.DestroyBuffer(handle);
+            }
+            FrameOperationResult WritePersistentBuffer(BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
+            {
+                return backend.WriteHostBuffer(handle, offset, data);
+            }
+            std::optional<BackendBufferDesc> GetBufferDesc(BufferHandle handle) const noexcept override
+            {
+                return backend.GetBufferDesc(handle);
+            }
 
-        ResourceUploadLimits limits;
-        limits.bytesPerFrame        = init.maxUploadBytesPerFrame;
-        limits.inflightBytes        = init.maxUploadBytesPerFrame * init.inflightFrames;
-        limits.pendingBatches       = init.inflightFrames;
-        limits.pendingResourceBytes = init.maxPendingResourceBytes;
-        auto uploaded               = ResourceUploader::Create(*deviceSession.GetDevice(), *deviceSession.GetContext(), *catalog, limits);
-        if (const auto *error = std::get_if<FrameError>(&uploaded)) {
-            return MapFrameError(*error);
-        }
-        uploader     = std::move(std::get<std::unique_ptr<ResourceUploader>>(uploaded));
-        graphSession = std::make_unique<FrameGraphSession>(deviceSession, *catalog, *uploader, tickets);
-        return {};
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::Validate(const FramePacket &packet) const
-    {
-        if (auto error = features.Validate(packet)) {
-            return error;
-        }
-        uint64_t   bytes    = 0;
-        const auto validKey = [&](const RenderResourceKey &key) {
-            return key.product && key.revision && key.deviceEpoch == events->info.deviceEpoch;
+        private:
+            IRenderBackend         &backend;
+            RendererInfo            info;
+            const FrameBuildInputs &inputs;
+            FeatureResourceTracker &tracker;
+            SerialRetirementQueue  &retirementQueue;
+            uint64_t                retireAfterSerial = 0u;
+            bool                    frameInFlight     = false;
         };
-        if (packet.releasedResources.size() > 4096 || !std::all_of(packet.releasedResources.begin(), packet.releasedResources.end(), validKey)) {
-            return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid released resource versions"};
-        }
-        for (const auto &payload : packet.extensions) {
-            if (!std::all_of(payload.resources.begin(), payload.resources.end(), validKey)) {
-                return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid feature resource versions"};
-            }
-        }
-        if (packet.commands.size() > 65536 || packet.readbacks.size() > 16) {
-            return RendererError{RendererErrorCode::INVALID_PACKET, "Packet command budget exceeded"};
-        }
-        for (const auto &command : packet.commands) {
-            const auto *ready = std::get_if<ResourceCpuReady>(&command);
-            if (!ready) {
-                continue;
-            }
-            const auto &payload = ready->payload;
-            if (payload.resource.deviceEpoch != events->info.deviceEpoch || !payload.resource.product || !payload.resource.revision ||
-                payload.format.Empty() || (!payload.material && payload.bytes.empty()) || payload.bytes.size() % 4 ||
-                !IsValidRenderResourceMetadata(payload.metadata) || (payload.mesh && payload.material) ||
-                (payload.metadata.image && (payload.mesh || payload.material))) {
-                return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid owned renderer resource payload"};
-            }
-            const auto payloadBytes = RenderResourceCpuBytes(payload);
-            if (payloadBytes > init.maxPendingResourceBytes - bytes) {
-                return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Packet resource budget exceeded"};
-            }
-            bytes += payloadBytes;
-            if (payload.metadata.image) {
-                const auto &image = *payload.metadata.image;
-                if (RenderImageByteSize(image) != payload.bytes.size() || image.arrayLayers > UINT16_MAX ||
-                    uint64_t(image.mipLevels) * image.arrayLayers > 1024 || image.width > INT32_MAX / 4 || image.height > INT32_MAX) {
-                    return RendererError{RendererErrorCode::INVALID_PACKET, "Image payload exceeds supported upload layout"};
-                }
-            }
-            if (payload.mesh && (payload.mesh->streams.empty() || payload.mesh->attributes.empty() ||
-                                 payload.mesh->lods.size() != payload.metadata.lodDistances.size() + 1)) {
-                return RendererError{RendererErrorCode::INVALID_PACKET, "Mesh layout and LOD metadata disagree"};
-            }
-            if (payload.mesh) {
-                const auto validRange = [&](uint64_t offset, uint64_t size) {
-                    return size && offset <= payload.bytes.size() && size <= payload.bytes.size() - offset;
-                };
-                for (const auto &stream : payload.mesh->streams) {
-                    if (!validRange(stream.offset, stream.size) || !stream.stride || stream.size < stream.stride) {
-                        return RendererError{RendererErrorCode::INVALID_PACKET, "Mesh stream exceeds its owned bytes"};
-                    }
-                }
-                for (const auto &lod : payload.mesh->lods) {
-                    if (!validRange(lod.offset, lod.size)) {
-                        return RendererError{RendererErrorCode::INVALID_PACKET, "Mesh LOD exceeds its owned bytes"};
-                    }
-                }
-            }
-            if (payload.material) {
-                if (payload.material->techniques.empty()) {
-                    return RendererError{RendererErrorCode::INVALID_PACKET, "Material requires explicit techniques"};
-                }
-                std::set<Name> tags;
-                for (const auto &technique : payload.material->techniques) {
-                    if (technique.tag.Empty() || !tags.insert(technique.tag).second) {
-                        return RendererError{RendererErrorCode::INVALID_PACKET, "Material requires unique nonempty Tags"};
-                    }
-                    const auto validate = [&](const RenderTechniqueData &program) -> std::optional<RendererError> {
-                        if (program.compute || program.backend != deviceSession.GetDevice()->GetAPI() || !program.vertex || !program.fragment) {
-                            return RendererError{RendererErrorCode::INVALID_PACKET, "Material requires graphics code for the backend"};
-                        }
-                        if (const auto error = ValidateFrameShader(program)) {
-                            return RendererError{RendererErrorCode::INVALID_PACKET, error->message};
-                        }
-                        std::string error;
-                        if (!ValidateRenderMaterialParameters(program, technique.parameters, payload.resource.deviceEpoch, error)) {
-                            return RendererError{RendererErrorCode::INVALID_PACKET, std::move(error)};
-                        }
-                        return {};
-                    };
-                    if (const auto error = validate(technique.program)) {
-                        return error;
-                    }
-                    std::set<std::tuple<bool, uint16_t, std::map<Name, uint32_t>>> selections;
-                    for (const auto &variant : technique.variants) {
-                        if (RenderMaterialInterfaceFingerprint(variant.program, 2) != RenderMaterialInterfaceFingerprint(technique.program, 2)) {
-                            return RendererError{RendererErrorCode::INVALID_PACKET,
-                                                 "Material declaration changes across Pipeline or Vertex variants"};
-                        }
-                        std::map<Name, uint32_t> pipeline;
-                        for (const auto &entry : variant.pipeline.entries) {
-                            if (entry.key.Empty() || !pipeline.emplace(entry.key, entry.value).second) {
-                                return RendererError{RendererErrorCode::INVALID_PACKET, "Material variant has duplicate or empty Pipeline keys"};
-                            }
-                        }
-                        if (!selections.emplace(variant.skinned, variant.vertexMask, std::move(pipeline)).second) {
-                            return RendererError{RendererErrorCode::INVALID_PACKET, "Material has duplicate variant selections"};
-                        }
-                        if (const auto error = validate(variant.program)) {
-                            return error;
-                        }
-                    }
-                }
-            }
-        }
-        return {};
-    }
 
-    std::optional<RendererError> RuntimeFrameOrchestrator::Applied(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied)
+    } // namespace
+
+    FrameOrchestrator::FrameOrchestrator(IRenderBackend &backendIn, const FrameOrchestratorInit &initIn)
+        : backend(backendIn),
+          init(initIn),
+          backendAnchor(std::make_shared<BackendLifetimeAnchor>(&backendIn)),
+          resourceHost(RenderResourceHost::Create()),
+          headlessSlotBusy(std::max<uint32_t>(1u, initIn.inflightFrames), false)
     {
-        const auto applyStart = RuntimeClock::now();
-        ApplyPacketEffects(store, packet, applied);
-        SynchronizeSceneResources(store, packet.sequence, applied.changedScenes);
-        SupplyCpuResources(packet);
-        FreezePrepareResources(store);
-        for (const auto &key : packet.releasedResources) {
-            catalog->Release(key);
+        if (init.prepareWorkers == 0u) {
+            init.prepareWorkers = init.frameWorkers;
         }
-        RefreshResources(store);
-        deviceSession.SnapshotOutputs(store, terminal);
-        pendingCpuTelemetry         = {};
-        pendingCpuTelemetry.applyMs = ElapsedMs(applyStart, RuntimeClock::now());
-        return terminal;
-    }
-
-    CpuPrepareBuildResult RuntimeFrameOrchestrator::Build(const FrozenCpuFrame &frame)
-    {
-        pendingPrepareStart = RuntimeClock::now();
-        for (const auto &input : frame.Views()) {
-            const auto clip = input.view.desc.projection * input.view.desc.view;
-            if (!std::all_of(std::begin(clip.v), std::end(clip.v), [](float value) { return std::isfinite(value); })) {
-                const auto id = input.view.desc.scene;
-                if (std::find(pausedScenes.begin(), pausedScenes.end(), id) == pausedScenes.end()) {
-                    pausedScenes.push_back(id);
-                    events->Push(ScenePrepareFailed{id, frame.Sequence(), {RendererErrorCode::INVALID_ARGUMENT, "View projection overflows"}});
-                }
-            }
-        }
-        std::vector<ViewportId> geometryOutputs, conservativeOutputs;
-        for (const auto &payload : pendingExtensions) {
-            if (payload.requireSceneGeometry) {
-                geometryOutputs.insert(geometryOutputs.end(), payload.outputs.begin(), payload.outputs.end());
-            }
-            if (payload.conservativeRasterVisibility) {
-                conservativeOutputs.insert(conservativeOutputs.end(), payload.outputs.begin(), payload.outputs.end());
-            }
-        }
-        size_t rowsPerChunk = 1024;
-        if (init.prepareWorkers > 1) {
-            size_t maxSceneEntities = 0;
-            for (const SceneId scene : frame.Scenes()) {
-                maxSceneEntities = std::max(maxSceneEntities, frame.SceneEntityCount(scene));
-            }
-            const size_t targetChunks = size_t(init.prepareWorkers) * 2;
-            const size_t adaptive     = (maxSceneEntities + targetChunks - 1) / targetChunks;
-            rowsPerChunk              = std::clamp<size_t>(adaptive, 64, 512);
-        }
-        auto built = BuildPreparedSceneProgram(frame, prepareResources.cpu, rowsPerChunk, pausedScenes, geometryOutputs, conservativeOutputs);
-        if (const auto *error = std::get_if<RendererError>(&built)) {
-            return *error;
-        }
-        scenePreparation                     = std::move(std::get<PreparedSceneProgram>(built));
-        scenePreparation->frame.extensions   = std::move(pendingExtensions);
-        scenePreparation->frame.timeSeconds  = pendingTime;
-        scenePreparation->frame.deltaSeconds = pendingDelta;
-        return std::move(scenePreparation->work);
-    }
-
-    bool RuntimeFrameOrchestrator::RecoverPrepareFailure(const CpuPacketCompleted &result)
-    {
-        if (!scenePreparation || result.preparation.cancelled) {
-            return false;
-        }
-        bool isolated = false;
-        for (const auto &node : result.preparation.nodes) {
-            if (node.state != PrepareNodeState::FAILED) {
-                continue;
-            }
-            SceneId id;
-            for (const auto &[system, scene] : scenePreparation->sceneSystems) {
-                if (system == node.system) {
-                    id = scene;
-                }
-            }
-            for (const auto &[system, viewIndex] : scenePreparation->viewSystems) {
-                if (system == node.system) {
-                    id = scenePreparation->frame.views[viewIndex].view.scene;
-                }
-            }
-            if (!id.IsValid()) {
-                return false;
-            }
-            if (std::find(pausedScenes.begin(), pausedScenes.end(), id) == pausedScenes.end()) {
-                pausedScenes.push_back(id);
-            }
-            events->Push(ScenePrepareFailed{id, result.application.sequence, {RendererErrorCode::INTERNAL_ERROR, node.diagnostic}});
-            isolated = true;
-        }
-        return isolated;
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::Prepared(CpuSceneStore &store, const CpuPacketCompleted &result)
-    {
-        if (!scenePreparation || !result.preparation.Succeeded()) {
-            scenePreparation.reset();
-            prepareResources = {};
-            return {};
-        }
-        auto collected = CollectPreparedScene(*scenePreparation, result.preparation);
-        scenePreparation.reset();
-        if (const auto *error = std::get_if<RendererError>(&collected)) {
-            return *error;
-        }
-        pendingCpuTelemetry.prepareMs             = ElapsedMs(pendingPrepareStart, RuntimeClock::now());
-        pendingCpuTelemetry.prepareChunks         = result.preparation.parallelChunks;
-        pendingCpuTelemetry.prepareSerialFallback = result.preparation.serialFallback;
-        while (pending.size() >= init.maxPendingPackets) {
-            uint64_t seen = 0;
-            {
-                std::lock_guard lock(backpressureMutex);
-                seen = backpressureEpoch;
-            }
-            if (auto error = Pump(store)) {
-                terminal = std::move(error);
-                events->Push(RendererFailure{result.application.sequence, *terminal});
-                prepareResources = {};
-                return {};
-            }
-            if (pending.size() < init.maxPendingPackets || stopping) {
-                break;
-            }
-            std::unique_lock lock(backpressureMutex);
-            backpressureCv.wait_for(lock, std::chrono::milliseconds(1), [&] { return backpressureEpoch != seen || stopping; });
-        }
-        QueuePreparedFrame(std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected)));
-        if (auto error = Pump(store)) {
-            terminal = std::move(error);
-        }
-        return {};
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::Pump(CpuSceneStore &store)
-    {
-        if (!uploader || !deviceSession.GetScheduler()) {
-            return {};
-        }
-        PollSubmissions();
-        deviceSession.PumpOutputs(terminal);
-        if (!terminal) {
-            SubmitEncodedFrames();
-        }
-        RefreshResources(store);
-        if (terminal) {
-            return terminal;
-        }
-        if (auto error = StartPendingFrame()) {
-            return error;
-        }
-        Retire(store);
-        for (const auto id : features.CollectRetired()) {
-            events->Push(RenderFeatureRetired{id});
-        }
-        return terminal;
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::Shutdown(CpuSceneStore &store)
-    {
-        stopping            = true;
-        bool outputsClosing = false;
-        auto *scheduler     = deviceSession.GetScheduler();
-        auto *context       = deviceSession.GetContext();
-
-        while (scheduler && !terminal) {
-            if (!outputsClosing && pending.empty() && encoding.empty() && submissions.empty()) {
-                scheduler->RequestShutdown();
-                outputsClosing = true;
-            }
-            if (outputsClosing && scheduler->Empty()) {
-                break;
-            }
-            uint64_t seen = 0;
-            {
-                std::lock_guard lock(backpressureMutex);
-                seen = backpressureEpoch;
-            }
-            if (auto error = Pump(store)) {
-                terminal = std::move(error);
-                break;
-            }
-            if (outputsClosing && scheduler->Empty()) {
-                break;
-            }
-            std::unique_lock lock(backpressureMutex);
-            backpressureCv.wait_for(lock, std::chrono::milliseconds(1), [&] { return backpressureEpoch != seen; });
-        }
-        if (scheduler && !outputsClosing) {
-            scheduler->RequestShutdown();
-        }
-        if (terminal) {
-            events->failed = true;
-            for (const auto &frame : pending) {
-                if (frame.inputs.prepared->packetSequence) {
-                    events->Push(RendererFailure{frame.inputs.prepared->packetSequence, *terminal});
-                }
-            }
-            for (const auto &frame : encoding) {
-                const auto cancelled = context->Cancel(frame.ticket);
-                if (const auto *error = std::get_if<FrameError>(&cancelled)) {
-                    RecordTerminal(*error);
-                }
-            }
-            while (!encoding.empty()) {
-                auto    &frame     = encoding.front();
-                uint64_t seen      = 0;
-                {
-                    std::lock_guard lock(backpressureMutex);
-                    seen = backpressureEpoch;
-                }
-                auto collected = context->TryCollect(frame.ticket);
-                if (std::holds_alternative<FramePending>(collected)) {
-                    std::unique_lock lock(backpressureMutex);
-                    backpressureCv.wait_for(lock, std::chrono::milliseconds(1), [&] { return backpressureEpoch != seen; });
-                    continue;
-                }
-                std::optional<RendererError> frameError;
-                if (const auto *failed = std::get_if<EncodingFailed>(&collected)) {
-                    frameError = MapFrameError(failed->error);
-                    RecordTerminal(failed->error);
-                } else if (const auto *error = std::get_if<FrameError>(&collected)) {
-                    frameError = MapFrameError(*error);
-                    RecordTerminal(*error);
-                }
-                if (auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&collected)) {
-                    recording->reset();
-                }
-                for (const auto &feature : frame.features) {
-                    feature.lease->registration.feature->OnFrameDiscarded(frame.sequence);
-                }
-                if (frame.sequence) {
-                    events->Push(RendererFailure{frame.sequence, frameError.value_or(*terminal)});
-                }
-                Abandon(frame);
-                encoding.erase(encoding.begin());
-            }
-            for (const auto &[serial, frame] : submissions) {
-                if (frame.sequence) {
-                    events->Push(RendererFailure{frame.sequence, *terminal});
-                }
-            }
-        }
-        deviceSession.WaitIdle();
-        (void)retirementQueue.FlushAll();
-        pending.clear();
-        encoding.clear();
-        submissions.clear();
-        prepareResources = {};
-        scenePreparation.reset();
-        deviceSession.ClearOutputs();
-        materials.clear();
-        meshes.clear();
-        sceneGeometry.Clear();
-        graphSession.reset();
-        uploader.reset();
-        if (catalog) {
-            for (const auto &[key, ticket] : tickets) {
-                const auto status = catalog->GetStatus(ticket);
-                if (const auto *value = std::get_if<ResourceCatalogStatus>(&status);
-                    value && value->state != RenderResourceState::RESIDENT && value->state != RenderResourceState::FAILED &&
-                    value->state != RenderResourceState::CANCELLED) {
-                    catalog->Fail(ticket, terminal.value_or(RendererError{RendererErrorCode::NOT_READY, "Renderer stopped before resource completion"}));
-                }
-            }
-            PublishResources();
-        }
-        catalog.reset();
-        // Destroy scheduler and DeviceFrameContext before retiring features so retained feature leases drop before VkDevice teardown.
-        deviceSession.ShutdownContextAndScheduler();
-        features.Shutdown();
-        for (const auto id : features.CollectRetired()) {
-            events->Push(RenderFeatureRetired{id});
-        }
-        deviceSession.ShutdownDevice();
-        for (const auto &retired : retirements) {
-            Acknowledge(store, retired.id);
-        }
-        retirements.clear();
-        return terminal;
-    }
-
-    void RuntimeFrameOrchestrator::ApplyPacketEffects(CpuSceneStore &store, FramePacket &packet, const PacketApplyResult &applied)
-    {
-        features.Apply(packet);
-        pendingExtensions  = std::move(packet.extensions);
-        pendingTime        = packet.timeSeconds;
-        pendingDelta       = packet.deltaSeconds;
-        events->Push(PacketApplied{packet.sequence});
-        requestedReadbacks = packet.readbacks;
-        for (const auto changed : applied.changedScenes) {
-            std::erase(pausedScenes, changed);
-        }
-        for (const auto &retired : applied.retirements) {
-            retirements.push_back({retired, packet.sequence});
-            if (const auto *id = std::get_if<ViewportId>(&retired)) {
-                deviceSession.OnViewportRetired(*id, terminal);
-            }
-        }
-        for (size_t index = 0; index < packet.commands.size(); ++index) {
-            if (std::any_of(applied.skipped.begin(), applied.skipped.end(),
-                            [&](const auto &skip) { return skip.source == CommandSource::PACKET && skip.commandIndex == index; })) {
-                continue;
-            }
-            std::visit(
-                [&](const auto &command) {
-                    using T = std::decay_t<decltype(command)>;
-                    if constexpr (std::is_same_v<T, CreateViewport> || std::is_same_v<T, ResizeViewport>) {
-                        if (const auto *viewport = store.FindViewport(command.id)) {
-                            deviceSession.UpdateOutput(*viewport, terminal);
-                        }
-                    } else if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
-                        if (const auto *view = store.FindView(command.id)) {
-                            std::erase(pausedScenes, view->desc.scene);
-                        }
-                    }
-                },
-                packet.commands[index]);
+        if (init.encodeWorkers == 0u) {
+            init.encodeWorkers = init.frameWorkers;
         }
     }
 
-    void RuntimeFrameOrchestrator::SynchronizeSceneResources(CpuSceneStore &store, uint64_t sequence, std::span<const SceneId> changedScenes)
-    {
-        auto resourceScenes = store.SelectPrepareInputs().scenes;
-        for (const auto id : changedScenes) {
-            if (std::find(resourceScenes.begin(), resourceScenes.end(), id) == resourceScenes.end()) {
-                resourceScenes.push_back(id);
-            }
-        }
-        for (const auto id : resourceScenes) {
-            store.ForEachMeshEntity(id, [&](RenderEntityId extId, const RenderMesh &mesh) {
-                for (const auto slot : {ResourceBindingSlot::MESH, ResourceBindingSlot::MATERIAL}) {
-                    const auto &binding = slot == ResourceBindingSlot::MESH ? mesh.mesh : mesh.material;
-                    if (!binding.resource.product) {
-                        continue;
-                    }
-                    const auto requested = catalog->Request(store, {{id, extId}, slot, binding.bindingRevision, sequence});
-                    if (const auto *request = std::get_if<ResourceRequest>(&requested)) {
-                        tickets[MakeResourceKey(request->ticket.resource)] = request->ticket;
-                    } else {
-                        events->Push(ResourceStateChanged{binding.resource, RenderResourceState::FAILED, 0, std::get<RendererError>(requested)});
-                    }
-                }
-            });
-        }
-    }
-
-    void RuntimeFrameOrchestrator::SupplyCpuResources(FramePacket &packet)
-    {
-        for (auto &command : packet.commands) {
-            auto *ready = std::get_if<ResourceCpuReady>(&command);
-            if (!ready) {
-                continue;
-            }
-            auto      &payload   = ready->payload;
-            const auto key       = payload.resource;
-            const auto requested = catalog->Request(key, true);
-            if (const auto *error = std::get_if<RendererError>(&requested)) {
-                events->Push(ResourceStateChanged{key, RenderResourceState::FAILED, 0, *error});
-                continue;
-            }
-            const auto request           = std::get<ResourceRequest>(requested);
-            tickets[MakeResourceKey(key)] = request.ticket;
-            if (!request.needsCpuData) {
-                if (sceneGeometry.NeedsRetry(key)) {
-                    sceneGeometry.Store(std::make_shared<const RenderResourcePayload>(std::move(payload)), init.maxPendingResourceBytes);
-                }
-                continue;
-            }
-            const bool material = payload.material.has_value();
-            if (auto error = CacheRaster(payload)) {
-                catalog->Fail(request.ticket, *error);
-            } else if (auto error = catalog->Supply(request.ticket, payload)) {
-                catalog->Fail(request.ticket, *error);
-            } else {
-                sceneGeometry.Store(catalog->BorrowPayload(request.ticket), init.maxPendingResourceBytes);
-                if (material) {
-                    if (auto error = catalog->AdoptResident(request.ticket, key, std::make_shared<const ResourceBacking>(ResourceBufferBacking{}))) {
-                        catalog->Fail(request.ticket, *error);
-                    }
-                }
-            }
-        }
-    }
-
-    void RuntimeFrameOrchestrator::FreezePrepareResources(CpuSceneStore &store)
-    {
-        std::erase_if(pausedScenes, [&](SceneId id) { return !store.FindScene(id); });
-        std::vector<RenderResourceKey> external;
-        for (const auto &payload : pendingExtensions) {
-            external.insert(external.end(), payload.resources.begin(), payload.resources.end());
-        }
-        prepareResources         = catalog->Freeze(store, true, external);
-        const auto originalCount = external.size();
-        for (const auto &pin : prepareResources.pins) {
-            const auto material = materials.find(MakeResourceKey(pin->cpu->resource));
-            if (material == materials.end()) {
-                continue;
-            }
-            for (const auto &[tag, technique] : material->second.techniques) {
-                for (const auto &image : technique.parameters.images) {
-                    ShaderParameterHandle handle;
-                    if (technique.shader->GetParameterTable().Resolve(image.name, 2, handle) == ShaderParameterLookup::READY &&
-                        std::find(external.begin(), external.end(), image.resource) == external.end()) {
-                        external.push_back(image.resource);
-                    }
-                }
-            }
-        }
-        if (external.size() != originalCount) {
-            prepareResources = catalog->Freeze(store, true, external);
-        }
-        externalDependencies = std::move(external);
-    }
-
-    void RuntimeFrameOrchestrator::QueuePreparedFrame(std::shared_ptr<const PreparedFrame> prepared)
-    {
-        PreparedRenderFrame frame;
-        frame.inputs.prepared = std::move(prepared);
-        frame.resources       = std::move(prepareResources);
-        if (std::ranges::any_of(frame.inputs.prepared->extensions, [](const auto &payload) { return payload.requireSceneGeometry; })) {
-            frame.inputs.sceneGeometry = sceneGeometry.Freeze(frame.resources);
-        }
-        frame.outputs         = deviceSession.TakeSnapshots();
-        frame.readbacks       = std::move(requestedReadbacks);
-        frame.outputVersions  = deviceSession.GetOutputs();
-        frame.features        = features.Snapshot();
-        frame.sceneExtensions = features.SnapshotExtensions();
-        frame.cpuTelemetry    = pendingCpuTelemetry;
-        pendingCpuTelemetry   = {};
-        for (const auto &pin : frame.resources.pins) {
-            const auto key = MakeResourceKey(pin->cpu->resource);
-            if (const auto found = meshes.find(key); found != meshes.end()) {
-                frame.meshes.push_back(found->second);
-            }
-            if (const auto found = materials.find(key); found != materials.end()) {
-                frame.materials.push_back(found->second);
-            }
-        }
-        pending.push_back(std::move(frame));
-    }
-
-    void RuntimeFrameOrchestrator::PollSubmissions()
-    {
-        std::array<FrameCompletion, 16> completions;
-        const auto                      completed = uploader->PollCompleted(completions);
-        deviceSession.GetScheduler()->OnCompleted(std::span(completions).first(completed));
-        uint64_t maxCompletedSerial = 0;
-        for (const auto &completion : std::span(completions).first(completed)) {
-            maxCompletedSerial = std::max(maxCompletedSerial, completion.token.serial);
-            const auto found   = submissions.find(completion.token.serial);
-            if (completion.status != FrameCompletionStatus::COMPLETE) {
-                terminal = MapFrameError(completion.error);
-                if (found != submissions.end() && found->second.sequence) {
-                    events->Push(RendererFailure{found->second.sequence, *terminal});
-                }
-            } else if (found != submissions.end() && found->second.sequence) {
-                bool                              readbackFailed = false;
-                std::vector<FrameImageStatistics> statistics;
-                for (auto &entry : found->second.statistics) {
-                    const auto *mapped = entry.buffer->Map();
-                    if (!mapped) {
-                        readbackFailed = true;
-                        continue;
-                    }
-                    const auto *bytes = mapped;
-                    for (uint64_t offset = 0; offset < entry.buffer->GetSize(); offset += 4) {
-                        ++entry.statistics.bins[bytes[offset]];
-                        for (size_t channel = 0; channel < 4; ++channel) {
-                            entry.statistics.channelSums[channel] += bytes[offset + channel];
-                        }
-                    }
-                    entry.buffer->UnMap();
-                    statistics.push_back(std::move(entry.statistics));
-                }
-                for (const auto &readback : found->second.readbacks) {
-                    const auto *mapped = readback.buffer->Map();
-                    if (!mapped) {
-                        readbackFailed = true;
-                        continue;
-                    }
-                    ViewportReadback result{found->second.sequence, readback.viewport, readback.extent, readback.format, {}};
-                    result.bytes.assign(mapped, mapped + readback.buffer->GetSize());
-                    readback.buffer->UnMap();
-                    events->Push(std::move(result));
-                }
-                if (readbackFailed) {
-                    events->Push(RendererFailure{found->second.sequence, {RendererErrorCode::INTERNAL_ERROR, "Readback mapping failed"}});
-                } else {
-                    FrameGraphTelemetry telemetry   = completion.telemetry;
-                    const auto         &cpu         = found->second.cpuTelemetry;
-                    telemetry.prepareWorkers        = init.prepareWorkers;
-                    telemetry.encodeWorkers         = init.encodeWorkers;
-                    telemetry.prepareChunks         = cpu.prepareChunks;
-                    telemetry.prepareSerialFallback = cpu.prepareSerialFallback;
-                    telemetry.applyMs               = cpu.applyMs;
-                    telemetry.prepareMs             = cpu.prepareMs;
-                    telemetry.buildGraphMs          = cpu.buildGraphMs;
-                    telemetry.compileMs             = cpu.compileMs;
-                    telemetry.encodeWaitMs          = cpu.encodeWaitMs;
-                    telemetry.submitMs              = cpu.submitMs;
-                    telemetry.totalCpuMs            = cpu.applyMs + cpu.prepareMs + cpu.buildGraphMs + cpu.compileMs + cpu.encodeWaitMs + cpu.submitMs;
-                    telemetry.uploadPages           = cpu.uploadPages;
-                    telemetry.uploadCopyPasses      = cpu.uploadCopyPasses;
-                    telemetry.uploadBytes           = cpu.uploadBytes;
-                    events->Push(FrameCompleted{found->second.sequence, completion.token.serial, completion.gpuProfile, std::move(statistics),
-                                                telemetry});
-                }
-            }
-            if (found != submissions.end()) {
-                submissions.erase(found);
-            }
-        }
-        if (maxCompletedSerial > 0) {
-            (void)retirementQueue.Reclaim(maxCompletedSerial);
-        }
-    }
-
-    void RuntimeFrameOrchestrator::SubmitEncodedFrames()
-    {
-        auto *context   = deviceSession.GetContext();
-        auto *scheduler = deviceSession.GetScheduler();
-        // Submit strictly in FIFO packetSequence order; never let frame N+1 overtake frame N.
-        while (!encoding.empty()) {
-            auto &front  = encoding.front();
-            auto  result = context->TryCollect(front.ticket);
-            if (std::holds_alternative<FramePending>(result)) {
-                break;
-            }
-            if (auto *recording = std::get_if<std::unique_ptr<RecordedFrame>>(&result)) {
-                const auto collectedTime        = RuntimeClock::now();
-                front.cpuTelemetry.encodeWaitMs = ElapsedMs(front.dispatchTime, collectedTime);
-                auto submitted                  = scheduler->Submit(*recording, front.upload ? uploader.get() : nullptr, front.upload);
-                front.cpuTelemetry.submitMs     = ElapsedMs(collectedTime, RuntimeClock::now());
-                if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
-                    for (const auto &feature : front.features) {
-                        feature.lease->registration.feature->OnFrameSubmitted(front.sequence);
-                    }
-                    submissions[accepted->token.serial] = {front.sequence, std::move(front.readbacks), std::move(front.statistics),
-                                                           front.cpuTelemetry};
-                    for (const auto &output : front.offscreen) {
-                        output->initialized = true;
-                    }
-                } else if (const auto *uncertain = std::get_if<SubmissionIndeterminate>(&submitted)) {
-                    for (const auto &feature : front.features) {
-                        feature.lease->registration.feature->OnFrameDiscarded(front.sequence);
-                    }
-                    terminal = MapFrameError(uncertain->error);
-                    events->Push(RendererFailure{front.sequence, *terminal});
-                } else {
-                    const auto error = std::get<SubmissionRejected>(submitted).error;
-                    recording->reset();
-                    Discard(front, error);
-                }
-            } else {
-                const auto *failed = std::get_if<EncodingFailed>(&result);
-                const auto *error  = std::get_if<FrameError>(&result);
-                Discard(front, failed ? failed->error : error ? *error : FrameError{FrameErrorCode::ENCODE_FAILED});
-            }
-            encoding.erase(encoding.begin());
-            if (terminal) {
-                break;
-            }
-        }
-    }
-
-    void RuntimeFrameOrchestrator::RefreshResources(CpuSceneStore &store)
-    {
-        PublishResources();
-        if (catalog->Prune(store, externalDependencies)) {
-            PublishResources();
-        }
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::StartPendingFrame()
-    {
-        if (encoding.empty()) {
-            deviceSession.SyncRuntimeSwitches();
-            if (!pending.empty()) {
-                auto begun = deviceSession.GetContext()->TryBeginSlot();
-                if (const auto *error = std::get_if<FrameError>(&begun)) {
-                    return MapFrameError(*error);
-                }
-                if (const auto *lease = std::get_if<DeviceFrameLease>(&begun)) {
-                    auto frame = std::move(pending.front());
-                    pending.pop_front();
-                    frame.inputs.lease = *lease;
-                    graphSession->BuildAndDispatch(std::move(frame), encoding, terminal,
-                                                   [this](const EncodingFrame &f, const FrameError &e) { Discard(f, e); });
-                }
-            } else if (!stopping && HasUploads()) {
-                PreparedRenderFrame frame;
-                frame.inputs.prepared = std::make_shared<const PreparedFrame>();
-                pending.push_back(std::move(frame));
-            }
-        }
-        return {};
-    }
-
-    std::optional<RendererError> RuntimeFrameOrchestrator::CacheRaster(const RenderResourcePayload &payload)
-    {
-        const auto key = MakeResourceKey(payload.resource);
-        if (payload.mesh) {
-            meshes[key] = {payload.resource, payload.mesh->streams, payload.mesh->attributes, payload.mesh->lods};
-        }
-        if (payload.material) {
-            PreparedMaterialTechniques material;
-            material.resource = payload.resource;
-            const auto add    = [&](const RenderTechniqueData &source, const ShaderVariant &pipeline, bool skinned, bool pipelineAgnostic,
-                                 uint16_t vertexMask, Name tag, const RenderMaterialParameters &parameters) -> std::optional<RendererError> {
-                auto created = CreateFrameShader(*deviceSession.GetDevice(), source);
-                if (const auto *error = std::get_if<FrameError>(&created)) {
-                    return MapFrameError(*error);
-                }
-                PreparedMaterialLayout layout;
-                layout.resource         = payload.resource;
-                layout.shader           = std::move(std::get<ShaderPtr>(created));
-                layout.pipeline         = pipeline;
-                layout.skinned          = skinned;
-                layout.pipelineAgnostic = pipelineAgnostic;
-                layout.vertexMask       = vertexMask;
-                layout.blend            = source.blend;
-                layout.depth            = source.depth;
-                layout.cullMode         = source.cullMode;
-                layout.parameters       = parameters;
-                material.techniques.emplace_back(tag, std::move(layout));
-                return {};
-            };
-            for (const auto &technique : payload.material->techniques) {
-                if (!technique.variants.empty()) {
-                    for (const auto &variant : technique.variants) {
-                        if (const auto error = add(variant.program, variant.pipeline, variant.skinned, false, variant.vertexMask, technique.tag,
-                                                   technique.parameters)) {
-                            return error;
-                        }
-                    }
-                } else if (const auto error = add(technique.program, {}, false, true, 0, technique.tag, technique.parameters)) {
-                    return error;
-                }
-            }
-            materials[key] = std::move(material);
-        }
-        return {};
-    }
-
-    bool RuntimeFrameOrchestrator::HasUploads() const
-    {
-        if (!catalog) {
-            return false;
-        }
-        for (const auto &[key, ticket] : tickets) {
-            const auto status = catalog->GetStatus(ticket);
-            if (const auto *current = std::get_if<ResourceCatalogStatus>(&status); current && current->state == RenderResourceState::CPU_READY) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void RuntimeFrameOrchestrator::PublishResources()
-    {
-        for (auto it = tickets.begin(); it != tickets.end();) {
-            const auto  status  = catalog->GetStatus(it->second);
-            const auto *current = std::get_if<ResourceCatalogStatus>(&status);
-            if (!current) {
-                resourceStates.erase(it->first);
-                materials.erase(it->first);
-                meshes.erase(it->first);
-                sceneGeometry.Erase(it->second.resource);
-                it = tickets.erase(it);
-                continue;
-            }
-            const auto found = resourceStates.find(it->first);
-            if (found == resourceStates.end() || found->second != current->state) {
-                events->Push(ResourceStateChanged{it->second.resource, current->state, current->submission.serial, current->error});
-                resourceStates[it->first] = current->state;
-            }
-            if (current->state == RenderResourceState::FAILED || current->state == RenderResourceState::CANCELLED) {
-                materials.erase(it->first);
-                meshes.erase(it->first);
-                sceneGeometry.Erase(it->second.resource);
-            }
-            ++it;
-        }
-    }
-
-    void RuntimeFrameOrchestrator::Acknowledge(CpuSceneStore &store, const CpuRetirement &retired)
-    {
-        if (!store.AcknowledgeRetirement(retired)) {
-            return;
-        }
-        std::visit(
-            [&](auto id) {
-                using T = decltype(id);
-                if constexpr (std::is_same_v<T, SceneId>) {
-                    for (const auto &feature : features.Snapshot(true)) {
-                        feature.lease->registration.feature->OnSceneDestroyed(id);
-                    }
-                    events->Push(SceneDestroyed{id});
-                } else if constexpr (std::is_same_v<T, RenderEntityRef>) {
-                    events->Push(EntityDestroyed{id});
-                } else if constexpr (std::is_same_v<T, ViewId>) {
-                    for (const auto &feature : features.Snapshot(true)) {
-                        feature.lease->registration.feature->OnViewDestroyed(id);
-                    }
-                    events->Push(ViewDestroyed{id});
-                } else {
-                    events->Push(ViewportDestroyed{id});
-                }
-            },
-            retired);
-    }
-
-    void RuntimeFrameOrchestrator::Retire(CpuSceneStore &store)
-    {
-        for (auto it = retirements.begin(); it != retirements.end();) {
-            const auto older = [&](uint64_t sequence) { return sequence && sequence < it->sequence; };
-            if (std::any_of(pending.begin(), pending.end(), [&](const auto &frame) { return older(frame.inputs.prepared->packetSequence); }) ||
-                std::any_of(encoding.begin(), encoding.end(), [&](const auto &frame) { return older(frame.sequence); }) ||
-                std::any_of(submissions.begin(), submissions.end(), [&](const auto &frame) { return older(frame.second.sequence); })) {
-                ++it;
-                continue;
-            }
-            if (const auto *id = std::get_if<ViewportId>(&it->id)) {
-                if (deviceSession.IsViewportClosing(*id)) {
-                    ++it;
-                    continue;
-                }
-                deviceSession.CompleteViewportClose(*id);
-            }
-            Acknowledge(store, it->id);
-            it = retirements.erase(it);
-        }
-    }
-
-    void RuntimeFrameOrchestrator::Discard(const EncodingFrame &frame, const FrameError &error)
-    {
-        for (const auto &feature : frame.features) {
-            feature.lease->registration.feature->OnFrameDiscarded(frame.sequence);
-        }
-        if (frame.sequence) {
-            events->Push(RendererFailure{frame.sequence, MapFrameError(error)});
-        }
-        Abandon(frame);
-        if (error.code == FrameErrorCode::DEVICE_LOST || error.cause.code == GpuErrorCode::DEVICE_LOST) {
-            terminal = MapFrameError(error);
-        }
-    }
-
-    void RuntimeFrameOrchestrator::Abandon(const EncodingFrame &frame)
-    {
-        deviceSession.GetScheduler()->Abandon(frame.lease);
-        if (frame.upload) {
-            const auto discarded = uploader->Discard(frame.upload);
-            if (const auto *failure = std::get_if<FrameError>(&discarded)) {
-                RecordTerminal(*failure);
-            }
-        }
-        const auto discarded = deviceSession.GetContext()->DiscardUnsubmitted(frame.lease);
-        if (const auto *failure = std::get_if<FrameError>(&discarded)) {
-            RecordTerminal(*failure);
-        }
-    }
-
-    void RuntimeFrameOrchestrator::RecordTerminal(const FrameError &error)
-    {
-        auto failure = MapFrameError(error);
-        if (!terminal || (terminal->code != RendererErrorCode::DEVICE_LOST && failure.code == RendererErrorCode::DEVICE_LOST)) {
-            terminal = std::move(failure);
-        }
-    }
-
-    // =========================================================================
-    // BackendFrameOrchestrator (Event-Driven IRenderBackend / Mock Reactor)
-    // =========================================================================
-
-    BackendFrameOrchestrator::BackendFrameOrchestrator(IRenderBackend &backend, const BackendOrchestratorInit &init)
-        : backend(backend), init(init), frameSlotBusy(std::max<uint32_t>(1u, init.inflightFrames), false)
-    {
-    }
-
-    std::variant<RendererError, std::unique_ptr<BackendFrameOrchestrator>>
-    BackendFrameOrchestrator::Create(IRenderBackend &backend, const BackendOrchestratorInit &init)
+    std::variant<RendererError, std::unique_ptr<FrameOrchestrator>>
+    FrameOrchestrator::Create(IRenderBackend &backend, const FrameOrchestratorInit &init)
     {
         if (init.inflightFrames == 0u || init.maxInflightEncodes == 0u || init.maxPendingPackets == 0u || init.frameWorkers == 0u ||
             init.backgroundWorkers == 0u) {
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "BackendFrameOrchestrator capacities and workers must be nonzero"};
+            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "FrameOrchestrator capacities and workers must be nonzero"};
         }
-        auto orchestrator = std::unique_ptr<BackendFrameOrchestrator>(new BackendFrameOrchestrator(backend, init));
+        auto orchestrator = std::unique_ptr<FrameOrchestrator>(new FrameOrchestrator(backend, init));
         if (auto error = orchestrator->Start()) {
             return *error;
         }
         return orchestrator;
     }
 
-    BackendFrameOrchestrator::~BackendFrameOrchestrator()
+    FrameOrchestrator::~FrameOrchestrator()
     {
         RequestShutdown();
         Join();
     }
 
-    std::optional<RendererError> BackendFrameOrchestrator::Start()
+    std::optional<RendererError> FrameOrchestrator::Start()
     {
-        if (!packetQueue.Init(init.maxPendingPackets)) {
-            return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid orchestrator packet queue capacity"};
-        }
         auto createdThreads = RenderThreadSystem::Create({.frameWorkers = init.frameWorkers, .backgroundWorkers = init.backgroundWorkers});
         if (const auto *error = std::get_if<RendererError>(&createdThreads)) {
             return *error;
@@ -988,13 +185,36 @@ namespace sky::aurora {
         threads = std::move(std::get<std::unique_ptr<RenderThreadSystem>>(createdThreads));
 
         ScenePrepareInit prepInit;
-        prepInit.workers      = init.frameWorkers;
-        prepInit.externalPool = &threads->FramePool();
-        auto prepCreated      = ScenePrepareScheduler::Create(prepInit);
+        prepInit.workers          = std::max<uint32_t>(1u, init.prepareWorkers);
+        prepInit.maxParallelNodes = std::max<uint32_t>(256u, prepInit.workers * 256u);
+        prepInit.maxOutputRecords = 262144;
+        prepInit.maxOutputBytes     = 64ull * 1024 * 1024;
+        prepInit.externalPool       = &threads->FramePool();
+        prepInit.acquireWorkerArena = [](ThreadContext &ctx, uint32_t parity) -> FrameGraphArena * {
+            return &static_cast<FrameWorkerContext &>(ctx).PrepareArena(parity);
+        };
+        auto prepCreated = ScenePrepareScheduler::Create(prepInit);
         if (!prepCreated.scheduler) {
             return prepCreated.error.value_or(RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to initialize prepare scheduler"});
         }
         prepareScheduler = std::move(prepCreated.scheduler);
+
+        const auto activeAliasing = backend.GetTransientAliasingMode();
+        const bool activeProfile  = backend.IsGpuProfilingEnabled();
+        bool       canProfile     = activeProfile;
+        if (!activeProfile) {
+            if (backend.SetGpuProfilingEnabled(true)) {
+                canProfile = backend.IsGpuProfilingEnabled();
+                (void)backend.SetGpuProfilingEnabled(false);
+            }
+        }
+        baseInfo             = RendererInfo{backend.GetAPI(),   static_cast<uint64_t>(backend.GetDeviceEpoch()), init.inflightFrames,
+                                            init.prepareWorkers, init.encodeWorkers,                              activeAliasing};
+        supportsGpuProfiling = canProfile;
+        desiredGpuProfiling.store(activeProfile, std::memory_order_release);
+        gpuProfilingActive.store(activeProfile, std::memory_order_release);
+        desiredAliasingMode.store(static_cast<uint8_t>(activeAliasing), std::memory_order_release);
+        aliasingModeActive.store(static_cast<uint8_t>(activeAliasing), std::memory_order_release);
 
         coordinatorThread = std::thread([this]() { RunLoop(); });
         {
@@ -1008,20 +228,42 @@ namespace sky::aurora {
         return {};
     }
 
-    PacketSubmitResult BackendFrameOrchestrator::TrySubmit(std::unique_ptr<FramePacket> &packet)
+    PacketSubmitResult FrameOrchestrator::TrySubmit(std::unique_ptr<FramePacket> &packet)
     {
         const auto cur = state.load(std::memory_order_acquire);
         if (cur != OrchestratorState::RUNNING) {
-            return {PacketSubmitStatus::REJECTED, {RendererErrorCode::NOT_READY, "BackendFrameOrchestrator is not running"}};
+            return {PacketSubmitStatus::REJECTED, {RendererErrorCode::NOT_READY, "FrameOrchestrator is not running"}};
         }
-        auto result = packetQueue.TrySubmit(packet);
-        if (result.status == PacketSubmitStatus::ACCEPTED) {
-            threads->Wakeup().Wake(CoordinatorWakeBit::PACKET_ARRIVED);
+        if (!packet) {
+            return {PacketSubmitStatus::REJECTED, {RendererErrorCode::INVALID_PACKET, "FramePacket is null"}};
         }
-        return result;
+        if (packet->sequence == 0u || !std::isfinite(packet->timeSeconds) || !std::isfinite(packet->deltaSeconds) || packet->deltaSeconds < 0.f) {
+            return {PacketSubmitStatus::REJECTED, {RendererErrorCode::INVALID_PACKET, "FramePacket has invalid sequence or timing"}};
+        }
+
+        {
+            std::lock_guard lock(queueMutex);
+            if (queueClosed) {
+                return {PacketSubmitStatus::REJECTED, {RendererErrorCode::NOT_READY, "FrameOrchestrator is shutting down"}};
+            }
+            if (packet->sequence <= lastAcceptedSequence) {
+                return {PacketSubmitStatus::REJECTED, {RendererErrorCode::INVALID_PACKET, "FramePacket sequence must strictly increase"}};
+            }
+            if (pendingPackets.size() >= init.maxPendingPackets ||
+                (init.maxOutstandingPackets != 0u && outstandingPackets.load(std::memory_order_acquire) >= init.maxOutstandingPackets)) {
+                // Preserve caller's packet AND RenderResourceHost pending ops intact on BUSY.
+                return {PacketSubmitStatus::BUSY, {}};
+            }
+            lastAcceptedSequence = packet->sequence;
+            outstandingPackets.fetch_add(1u, std::memory_order_acq_rel);
+            auto drainedOps = resourceHost ? resourceHost->DrainPendingOps() : std::vector<ResourceOp>{};
+            pendingPackets.push_back(QueuedPacket{std::move(packet), std::move(drainedOps)});
+        }
+        threads->Wakeup().Wake(CoordinatorWakeBit::PACKET_ARRIVED);
+        return {PacketSubmitStatus::ACCEPTED, {}};
     }
 
-    size_t BackendFrameOrchestrator::PollEvents(std::span<RendererEvent> destination)
+    size_t FrameOrchestrator::PollEvents(std::span<RendererEvent> destination)
     {
         if (destination.empty()) {
             return 0u;
@@ -1029,69 +271,179 @@ namespace sky::aurora {
         std::lock_guard lock(eventMutex);
         size_t          count = 0;
         while (count < destination.size() && !eventQueue.empty()) {
-            destination[count++] = std::move(eventQueue.front());
+            auto &front = eventQueue.front();
+            if (std::holds_alternative<FrameCompleted>(front)) {
+                uint32_t cur = outstandingPackets.load(std::memory_order_acquire);
+                while (cur > 0u && !outstandingPackets.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {
+                }
+            } else if (const auto *fail = std::get_if<RendererFailure>(&front); fail && fail->packetSequence != 0u) {
+                uint32_t cur = outstandingPackets.load(std::memory_order_acquire);
+                while (cur > 0u && !outstandingPackets.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {
+                }
+            }
+            destination[count++] = std::move(front);
             eventQueue.pop_front();
         }
         return count;
     }
 
-    OrchestratorState BackendFrameOrchestrator::GetState() const noexcept
+    OrchestratorState FrameOrchestrator::GetState() const noexcept
     {
         return state.load(std::memory_order_acquire);
     }
 
-    bool BackendFrameOrchestrator::RequestCancelPrepare()
+    RendererInfo FrameOrchestrator::GetInfo() const noexcept
     {
-        std::lock_guard lock(prepareCancelMutex);
-        if (!activePrepareToken || activePrepareToken->Poll().result.state != CompletionState::PENDING) {
-            return false;
-        }
-        activePrepareToken->RequestCancel();
-        return true;
+        RendererInfo info          = baseInfo;
+        info.transientAliasingMode = static_cast<TransientAliasingMode>(aliasingModeActive.load(std::memory_order_acquire));
+        return info;
     }
 
-    void BackendFrameOrchestrator::RequestShutdown()
+    std::shared_ptr<RenderResourceHost> FrameOrchestrator::GetResourceHost() const noexcept
+    {
+        return resourceHost;
+    }
+
+    bool FrameOrchestrator::RequestCancelPrepare()
+    {
+        std::lock_guard lock(prepareCancelMutex);
+        if (activePrepareToken && activePrepareToken->Poll().result.state == CompletionState::PENDING) {
+            activePrepareToken->RequestCancel();
+            return true;
+        }
+        if (prepareInFlight) {
+            cancelPendingPrepare = true;
+            return true;
+        }
+        return false;
+    }
+
+    void FrameOrchestrator::RequestShutdown()
     {
         shutdownRequested.store(true, std::memory_order_release);
-        packetQueue.Close();
+        {
+            std::lock_guard lock(queueMutex);
+            queueClosed = true;
+        }
         if (threads) {
             threads->Wakeup().Wake(CoordinatorWakeBit::SHUTDOWN);
         }
     }
 
-    void BackendFrameOrchestrator::Join()
+    void FrameOrchestrator::Join()
     {
         if (coordinatorThread.joinable()) {
             coordinatorThread.join();
         }
     }
 
-    BackendOrchestratorTelemetry BackendFrameOrchestrator::GetTelemetry() const noexcept
+    bool FrameOrchestrator::SetGpuProfilingEnabled(bool enabled) noexcept
     {
-        return BackendOrchestratorTelemetry{
+        if (enabled && !supportsGpuProfiling) {
+            return false;
+        }
+        desiredGpuProfiling.store(enabled, std::memory_order_release);
+        if (threads) {
+            threads->Wakeup().Wake(CoordinatorWakeBit::CONTROL_CHANGED);
+        }
+        return true;
+    }
+
+    bool FrameOrchestrator::IsGpuProfilingEnabled() const noexcept
+    {
+        return desiredGpuProfiling.load(std::memory_order_acquire);
+    }
+
+    bool FrameOrchestrator::SetTransientAliasingMode(TransientAliasingMode mode) noexcept
+    {
+        if (!IsValidTransientAliasingMode(mode)) {
+            return false;
+        }
+        desiredAliasingMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
+        if (threads) {
+            threads->Wakeup().Wake(CoordinatorWakeBit::CONTROL_CHANGED);
+        }
+        return true;
+    }
+
+    TransientAliasingMode FrameOrchestrator::GetTransientAliasingMode() const noexcept
+    {
+        return static_cast<TransientAliasingMode>(desiredAliasingMode.load(std::memory_order_acquire));
+    }
+
+    FrameOrchestratorTelemetry FrameOrchestrator::GetTelemetry() const noexcept
+    {
+        return FrameOrchestratorTelemetry{
             submittedFrameCount.load(std::memory_order_acquire),
             completedFrameCount.load(std::memory_order_acquire),
             overlappedPrepareCount.load(std::memory_order_acquire),
             threads ? threads->Wakeup().WakeCount() : 0u,
-            retirementQueue.TotalReclaimed(),
+            retiredCount.load(std::memory_order_acquire),
         };
     }
 
-    RenderThreadSystem *BackendFrameOrchestrator::GetThreadSystem() noexcept
+    RenderThreadSystem *FrameOrchestrator::GetThreadSystem() noexcept
     {
         return threads.get();
     }
 
-    void BackendFrameOrchestrator::PushEvent(RendererEvent event)
+    void FrameOrchestrator::SyncRuntimeSwitches()
     {
+        const bool wantProfile = desiredGpuProfiling.load(std::memory_order_acquire);
+        if (wantProfile != backend.IsGpuProfilingEnabled()) {
+            (void)backend.SetGpuProfilingEnabled(wantProfile);
+            gpuProfilingActive.store(backend.IsGpuProfilingEnabled(), std::memory_order_release);
+        }
+        const auto wantAliasing = static_cast<TransientAliasingMode>(desiredAliasingMode.load(std::memory_order_acquire));
+        if (wantAliasing != backend.GetTransientAliasingMode()) {
+            (void)backend.SetTransientAliasingMode(wantAliasing);
+            aliasingModeActive.store(static_cast<uint8_t>(backend.GetTransientAliasingMode()), std::memory_order_release);
+        }
+    }
+
+    std::optional<RendererError> FrameOrchestrator::ValidatePacketOnCoordinator(const FramePacket &packet) const
+    {
+        if (auto error = features.Validate(packet)) {
+            return error;
+        }
+        const auto validKey = [&](const RenderResourceKey &key) {
+            return key.product && key.revision && key.deviceEpoch == baseInfo.deviceEpoch;
+        };
+        for (const auto &payload : packet.extensions) {
+            if (!std::all_of(payload.resources.begin(), payload.resources.end(), validKey)) {
+                return RendererError{RendererErrorCode::INVALID_PACKET, "Invalid feature resource versions"};
+            }
+        }
+        if (packet.commands.size() > 65536 || packet.readbacks.size() > 16) {
+            return RendererError{RendererErrorCode::INVALID_PACKET, "Packet command budget exceeded"};
+        }
+        return {};
+    }
+
+    void FrameOrchestrator::PushEvent(RendererEvent event)
+    {
+        if (const auto *fail = std::get_if<RendererFailure>(&event); fail != nullptr && fail->packetSequence != 0u) {
+            lastFailureEventSequence = std::max(lastFailureEventSequence, fail->packetSequence);
+        }
         std::lock_guard lock(eventMutex);
+        if (const auto *resource = std::get_if<ResourceStateChanged>(&event)) {
+            for (auto &pending : eventQueue) {
+                if (auto *old = std::get_if<ResourceStateChanged>(&pending); old && old->resource == resource->resource) {
+                    pending = std::move(event);
+                    return;
+                }
+            }
+        }
         eventQueue.push_back(std::move(event));
     }
 
-    void BackendFrameOrchestrator::TransitionDeviceLost(uint64_t sequence, const RendererError &error)
+    void FrameOrchestrator::TransitionDeviceLost(uint64_t sequence, const RendererError &error)
     {
         if (!terminalError) {
             terminalError = error;
+        }
+        if (resourceHost) {
+            resourceHost->Close();
         }
         if (resourceManager) {
             resourceManager->OnDeviceLost();
@@ -1100,7 +452,375 @@ namespace sky::aurora {
         PushEvent(RendererFailure{sequence, error});
     }
 
-    bool BackendFrameOrchestrator::HasOlderInflightFrames(uint64_t sequence) const noexcept
+    void FrameOrchestrator::ReportSurfaceError(ViewportId viewport, PresentationStatus status, GpuError cause, uint64_t packetSequence)
+    {
+        if (status != PresentationStatus::FAILED && status != PresentationStatus::SURFACE_LOST && cause.code != GpuErrorCode::DEVICE_LOST) {
+            return;
+        }
+        const auto code    = cause.code == GpuErrorCode::DEVICE_LOST   ? RendererErrorCode::DEVICE_LOST
+                             : cause.code == GpuErrorCode::UNSUPPORTED ? RendererErrorCode::UNSUPPORTED
+                                                                       : RendererErrorCode::NOT_READY;
+        const bool replace = (status == PresentationStatus::SURFACE_LOST);
+        const char *message = code == RendererErrorCode::UNSUPPORTED ? "Viewport presentation is unsupported" : "Viewport is unavailable";
+        RendererError error{code, std::string(message) + " (native=" + std::to_string(cause.nativeCode) + ")"};
+        const auto    reported = failedOutputs.find(viewport.index);
+        if (reported == failedOutputs.end() || reported->second != replace) {
+            PushEvent(ViewportFailed{viewport, error, replace});
+            failedOutputs[viewport.index] = replace;
+        }
+        if (error.code == RendererErrorCode::DEVICE_LOST) {
+            TransitionDeviceLost(packetSequence, error);
+        } else if (error.code == RendererErrorCode::UNSUPPORTED && !terminalError) {
+            terminalError = error;
+        }
+    }
+
+    void FrameOrchestrator::UpdateOutput(const CpuViewportState &viewport, uint64_t packetSequence)
+    {
+        if (terminalError || state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+            return;
+        }
+        const auto existing = outputs.find(viewport.id.index);
+        if (existing != outputs.end() && existing->second->cpu.id == viewport.id) {
+            if (existing->second->cpu.revision != viewport.revision) {
+                if (viewport.desc.kind == ViewportKind::NATIVE_WINDOW) {
+                    const SurfaceHandle existingSurface = existing->second->surface;
+                    auto                next            = std::make_shared<OutputState>();
+                    next->cpu                           = viewport;
+                    next->surface                       = existingSurface;
+                    next->requestedExtent               = viewport.desc.extent;
+                    next->resizePending                 = existingSurface.IsValid();
+                    if (!existingSurface.IsValid() && viewport.desc.extent.width > 0 && viewport.desc.extent.height > 0) {
+                        BackendSurfaceDesc sdesc{};
+                        sdesc.windowHandle    = reinterpret_cast<void *>(viewport.desc.nativeWindow);
+                        sdesc.width           = viewport.desc.extent.width;
+                        sdesc.height          = viewport.desc.extent.height;
+                        sdesc.preferredFormat = viewport.desc.format;
+                        auto created          = backend.CreateSurface(sdesc);
+                        if (const auto *h = std::get_if<SurfaceHandle>(&created)) {
+                            next->surface = *h;
+                        } else if (const auto *err = std::get_if<FrameError>(&created)) {
+                            if (err->code == FrameErrorCode::DEVICE_LOST) {
+                                TransitionDeviceLost(packetSequence, MapFrameError(*err));
+                            } else {
+                                ReportSurfaceError(viewport.id, PresentationStatus::FAILED,
+                                                   err->cause.code != GpuErrorCode::NONE ? err->cause : GpuError{GpuErrorCode::OUT_OF_MEMORY});
+                            }
+                        }
+                    }
+                    existing->second = std::move(next);
+                } else {
+                    if (existing->second->image.IsValid()) {
+                        PendingRetirement item;
+                        item.sequence = packetSequence;
+                        item.image    = existing->second->image;
+                        pendingRetirements.push_back(std::move(item));
+                    }
+                    auto next = std::make_shared<OutputState>();
+                    next->cpu = viewport;
+                    if (viewport.desc.extent.width > 0 && viewport.desc.extent.height > 0) {
+                        next->descriptor.imageType = ImageType::IMAGE_2D;
+                        next->descriptor.format    = viewport.desc.format;
+                        next->descriptor.extent    = {viewport.desc.extent.width, viewport.desc.extent.height, 1u};
+                        next->descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::SAMPLED;
+                        BackendImageDesc bdesc{};
+                        bdesc.imageType = next->descriptor.imageType;
+                        bdesc.format    = next->descriptor.format;
+                        bdesc.extent    = next->descriptor.extent;
+                        bdesc.usage     = next->descriptor.usage;
+                        auto created    = backend.CreateImage(bdesc);
+                        if (const auto *h = std::get_if<ImageHandle>(&created)) {
+                            next->image = *h;
+                        } else if (const auto *err = std::get_if<FrameError>(&created); err && err->code == FrameErrorCode::DEVICE_LOST) {
+                            TransitionDeviceLost(packetSequence, MapFrameError(*err));
+                        }
+                    }
+                    existing->second = std::move(next);
+                }
+            }
+            return;
+        }
+
+        auto output = std::make_shared<OutputState>();
+        output->cpu = viewport;
+        if (viewport.desc.kind == ViewportKind::NATIVE_WINDOW) {
+            if (viewport.desc.extent.width > 0 && viewport.desc.extent.height > 0) {
+                BackendSurfaceDesc sdesc{};
+                sdesc.windowHandle    = reinterpret_cast<void *>(viewport.desc.nativeWindow);
+                sdesc.width           = viewport.desc.extent.width;
+                sdesc.height          = viewport.desc.extent.height;
+                sdesc.preferredFormat = viewport.desc.format;
+                auto created          = backend.CreateSurface(sdesc);
+                if (const auto *err = std::get_if<FrameError>(&created)) {
+                    if (err->code == FrameErrorCode::DEVICE_LOST) {
+                        TransitionDeviceLost(packetSequence, MapFrameError(*err));
+                    } else {
+                        ReportSurfaceError(viewport.id, PresentationStatus::FAILED,
+                                           err->cause.code != GpuErrorCode::NONE ? err->cause : GpuError{GpuErrorCode::OUT_OF_MEMORY});
+                    }
+                    return;
+                }
+                output->surface = std::get<SurfaceHandle>(created);
+            }
+        } else if (viewport.desc.extent.width > 0 && viewport.desc.extent.height > 0) {
+            output->descriptor.imageType = ImageType::IMAGE_2D;
+            output->descriptor.format    = viewport.desc.format;
+            output->descriptor.extent    = {viewport.desc.extent.width, viewport.desc.extent.height, 1u};
+            output->descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::SAMPLED;
+            BackendImageDesc bdesc{};
+            bdesc.imageType = output->descriptor.imageType;
+            bdesc.format    = output->descriptor.format;
+            bdesc.extent    = output->descriptor.extent;
+            bdesc.usage     = output->descriptor.usage;
+            auto created    = backend.CreateImage(bdesc);
+            if (const auto *h = std::get_if<ImageHandle>(&created)) {
+                output->image = *h;
+            } else if (const auto *err = std::get_if<FrameError>(&created); err && err->code == FrameErrorCode::DEVICE_LOST) {
+                TransitionDeviceLost(packetSequence, MapFrameError(*err));
+            }
+        }
+        outputs[viewport.id.index] = std::move(output);
+    }
+
+    bool FrameOrchestrator::IsSurfaceBusy(SurfaceHandle surface) const noexcept
+    {
+        if (!surface.IsValid()) {
+            return false;
+        }
+        if (activePrepare) {
+            for (const auto &snap : activePrepare->surfaceSnapshots) {
+                if (snap.surface == surface) {
+                    return true;
+                }
+            }
+        }
+        for (const auto &prep : readyPrepared) {
+            for (const auto &snap : prep.surfaceSnapshots) {
+                if (snap.surface == surface) {
+                    return true;
+                }
+            }
+        }
+        for (const auto &enc : encodingQueue) {
+            for (const auto &present : enc->presents) {
+                if (present.surface == surface) {
+                    return true;
+                }
+            }
+        }
+        for (const auto &gpu : inflightGpu) {
+            if (std::find(gpu.surfaces.begin(), gpu.surfaces.end(), surface) != gpu.surfaces.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void FrameOrchestrator::PumpOutputs(uint64_t packetSequence)
+    {
+        for (auto &[index, output] : outputs) {
+            if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+                return;
+            }
+            if (output->cpu.desc.kind != ViewportKind::NATIVE_WINDOW || !output->surface.IsValid() || !output->resizePending) {
+                continue;
+            }
+            if (IsSurfaceBusy(output->surface)) {
+                continue;
+            }
+            const auto ext = output->requestedExtent;
+            if (!ext.width || !ext.height) {
+                output->resizePending = false;
+                continue;
+            }
+            const auto res = backend.ResizeSurface(output->surface, ext.width, ext.height);
+            if (std::holds_alternative<FrameOperationComplete>(res)) {
+                output->resizePending = false;
+            } else {
+                const auto &err = std::get<FrameError>(res);
+                if (err.code == FrameErrorCode::DEVICE_LOST) {
+                    TransitionDeviceLost(packetSequence, MapFrameError(err));
+                    return;
+                } else if (err.code != FrameErrorCode::INVALID_STATE || err.cause.code != GpuErrorCode::NONE) {
+                    output->resizePending = false;
+                    ReportSurfaceError(output->cpu.id, PresentationStatus::FAILED, err.cause, packetSequence);
+                }
+            }
+        }
+        for (auto it = closingSurfaces.begin(); it != closingSurfaces.end();) {
+            if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+                return;
+            }
+            if (IsSurfaceBusy(it->second)) {
+                ++it;
+                continue;
+            }
+            const auto res = backend.DestroySurface(it->second);
+            if (std::holds_alternative<FrameOperationComplete>(res)) {
+                closedSurfaces.insert(it->first);
+                it = closingSurfaces.erase(it);
+                retiredCount.fetch_add(1u, std::memory_order_release);
+            } else {
+                const auto &err = std::get<FrameError>(res);
+                if (err.code == FrameErrorCode::INVALID_STATE && err.cause.code == GpuErrorCode::NONE) {
+                    ++it;
+                } else {
+                    if (err.code == FrameErrorCode::DEVICE_LOST) {
+                        TransitionDeviceLost(packetSequence, MapFrameError(err));
+                    }
+                    closedSurfaces.insert(it->first);
+                    it = closingSurfaces.erase(it);
+                }
+            }
+        }
+    }
+
+    void FrameOrchestrator::SnapshotOutputs(uint64_t packetSequence)
+    {
+        latestSurfaceSnapshots.clear();
+        for (const auto view : sceneStore.SelectPrepareInputs().views) {
+            if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+                return;
+            }
+            const auto *v = sceneStore.FindView(view);
+            if (!v) {
+                continue;
+            }
+            if (const auto *viewport = sceneStore.FindViewport(v->desc.output); viewport && !outputs.contains(viewport->id.index)) {
+                UpdateOutput(*viewport, packetSequence);
+            }
+        }
+        if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+            return;
+        }
+        PumpOutputs(packetSequence);
+        for (const auto &[index, output] : outputs) {
+            if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+                return;
+            }
+            if (output->cpu.desc.kind != ViewportKind::NATIVE_WINDOW || !output->surface.IsValid()) {
+                continue;
+            }
+            if (!output->cpu.desc.extent.width || !output->cpu.desc.extent.height) {
+                sceneStore.SetViewportSurface(output->cpu.id, {});
+                continue;
+            }
+            auto queried = backend.QuerySurface(output->surface);
+            if (queried.status == PresentationStatus::OUT_OF_DATE) {
+                output->requestedExtent = queried.configuration.extent.width && queried.configuration.extent.height ? queried.configuration.extent
+                                                                                                                    : output->cpu.desc.extent;
+                output->resizePending   = true;
+                if (!IsSurfaceBusy(output->surface) && output->requestedExtent.width && output->requestedExtent.height) {
+                    const auto res = backend.ResizeSurface(output->surface, output->requestedExtent.width, output->requestedExtent.height);
+                    if (std::holds_alternative<FrameOperationComplete>(res)) {
+                        output->resizePending = false;
+                        queried               = backend.QuerySurface(output->surface);
+                    } else {
+                        const auto &err = std::get<FrameError>(res);
+                        if (err.code == FrameErrorCode::DEVICE_LOST) {
+                            TransitionDeviceLost(packetSequence, MapFrameError(err));
+                            return;
+                        } else if (err.code != FrameErrorCode::INVALID_STATE || err.cause.code != GpuErrorCode::NONE) {
+                            output->resizePending = false;
+                            ReportSurfaceError(output->cpu.id, PresentationStatus::FAILED, err.cause, packetSequence);
+                        }
+                    }
+                }
+            }
+            if (queried.status == PresentationStatus::READY) {
+                failedOutputs.erase(output->cpu.id.index);
+                SurfaceSnapshot snap{};
+                snap.viewport        = output->cpu.id;
+                snap.surface         = output->surface;
+                snap.revision        = output->cpu.revision;
+                snap.extent          = queried.configuration.extent;
+                snap.transform       = queried.configuration.transform;
+                snap.surfaceRevision = queried.configuration.revision;
+                snap.format          = queried.configuration.format;
+                latestSurfaceSnapshots.push_back(snap);
+                sceneStore.SetViewportSurface(output->cpu.id, {ViewportMapping{snap.extent, snap.transform}.LogicalExtent(), snap.format,
+                                                               snap.transform, snap.surfaceRevision});
+            } else if (queried.status == PresentationStatus::OUT_OF_DATE) {
+                sceneStore.SetViewportSurface(output->cpu.id, {});
+            } else {
+                sceneStore.SetViewportSurface(output->cpu.id, {});
+                ReportSurfaceError(output->cpu.id, queried.status, queried.error, packetSequence);
+            }
+        }
+    }
+
+    bool FrameOrchestrator::RetireFeatureResources(RenderFeatureId id, uint64_t retireAfterSerial)
+    {
+        std::vector<ShaderHandle> shaders;
+        std::vector<BufferHandle> buffers;
+        featureResources.TakeOwnerResources(id, shaders, buffers);
+        IRenderBackend *raw = &backend;
+        for (const auto sh : shaders) {
+            retirementQueue.Enqueue(retireAfterSerial, [raw, sh]() { (void)raw->DestroyShader(sh); });
+        }
+        for (const auto buf : buffers) {
+            retirementQueue.Enqueue(retireAfterSerial, [raw, buf]() { (void)raw->DestroyBuffer(buf); });
+        }
+        return !shaders.empty() || !buffers.empty();
+    }
+
+    bool FrameOrchestrator::RetireAllFeatureResources(uint64_t retireAfterSerial)
+    {
+        std::vector<ShaderHandle> shaders;
+        std::vector<BufferHandle> buffers;
+        featureResources.TakeAllResources(shaders, buffers);
+        IRenderBackend *raw = &backend;
+        for (const auto sh : shaders) {
+            retirementQueue.Enqueue(retireAfterSerial, [raw, sh]() { (void)raw->DestroyShader(sh); });
+        }
+        for (const auto buf : buffers) {
+            retirementQueue.Enqueue(retireAfterSerial, [raw, buf]() { (void)raw->DestroyBuffer(buf); });
+        }
+        return !shaders.empty() || !buffers.empty();
+    }
+
+    bool FrameOrchestrator::IsViewportClosing(ViewportId id) const noexcept
+    {
+        const auto key = std::pair{id.index, id.generation};
+        return closingSurfaces.contains(key) && !closedSurfaces.contains(key);
+    }
+
+    void FrameOrchestrator::CompleteViewportClose(ViewportId id)
+    {
+        const auto key = std::pair{id.index, id.generation};
+        closingSurfaces.erase(key);
+        closedSurfaces.erase(key);
+    }
+
+    bool FrameOrchestrator::AcknowledgeRetirement(const CpuRetirement &retired)
+    {
+        if (!sceneStore.AcknowledgeRetirement(retired)) {
+            return false;
+        }
+        std::visit(
+            [&](auto id) {
+                using T = decltype(id);
+                if constexpr (std::is_same_v<T, SceneId>) {
+                    for (const auto &feature : features.Snapshot(true)) {
+                        feature.lease->registration.feature->OnSceneDestroyed(id);
+                    }
+                    PushEvent(SceneDestroyed{id});
+                } else if constexpr (std::is_same_v<T, RenderEntityRef>) {
+                    PushEvent(EntityDestroyed{id});
+                } else if constexpr (std::is_same_v<T, ViewId>) {
+                    for (const auto &feature : features.Snapshot(true)) {
+                        feature.lease->registration.feature->OnViewDestroyed(id);
+                    }
+                    PushEvent(ViewDestroyed{id});
+                } else {
+                    PushEvent(ViewportDestroyed{id});
+                }
+            },
+            retired);
+        return true;
+    }
+
+    bool FrameOrchestrator::HasOlderInflightFrames(uint64_t sequence) const noexcept
     {
         const auto older = [sequence](uint64_t seq) { return seq != 0u && seq < sequence; };
         if (activePrepare && older(activePrepare->sequence)) {
@@ -1124,29 +844,30 @@ namespace sky::aurora {
         return false;
     }
 
-    void BackendFrameOrchestrator::ProcessPendingRetirements(uint64_t completedSerial)
+    void FrameOrchestrator::ProcessPendingRetirements(uint64_t completedSerial)
     {
-        for (auto it = pendingSurfaceResizes.begin(); it != pendingSurfaceResizes.end();) {
-            if (HasOlderInflightFrames(it->sequence)) {
-                ++it;
-                continue;
-            }
-            if (const auto surfIt = nativeSurfaces.find(it->id.index);
-                surfIt != nativeSurfaces.end() && surfIt->second.id == it->id && surfIt->second.surface == it->surface &&
-                it->surface.IsValid() && it->extent.width > 0 && it->extent.height > 0) {
-                const auto resized = backend.ResizeSurface(it->surface, it->extent.width, it->extent.height);
-                if (const auto *err = std::get_if<FrameError>(&resized); err && err->code == FrameErrorCode::DEVICE_LOST) {
-                    TransitionDeviceLost(it->sequence, MapFrameError(*err));
-                }
-            }
-            it = pendingSurfaceResizes.erase(it);
-        }
-
+        PumpOutputs();
         bool enqueuedAny = false;
         for (auto it = pendingRetirements.begin(); it != pendingRetirements.end();) {
             if (HasOlderInflightFrames(it->sequence)) {
                 ++it;
                 continue;
+            }
+            if (const auto *vpId = it->id ? std::get_if<ViewportId>(&*it->id) : nullptr) {
+                if (IsViewportClosing(*vpId)) {
+                    ++it;
+                    continue;
+                }
+            }
+            if (it->id) {
+                // CpuSceneStore cannot acknowledge retirements while frozen by an active Prepare.
+                if (activePrepare || !AcknowledgeRetirement(*it->id)) {
+                    ++it;
+                    continue;
+                }
+            }
+            if (const auto *vpId = it->id ? std::get_if<ViewportId>(&*it->id) : nullptr) {
+                CompleteViewportClose(*vpId);
             }
             IRenderBackend *raw = &backend;
             if (it->image.IsValid()) {
@@ -1159,22 +880,11 @@ namespace sky::aurora {
                 retirementQueue.Enqueue(completedSerial, [raw, surf]() { (void)raw->DestroySurface(surf); });
                 enqueuedAny = true;
             }
-            if (it->id) {
-                if (const auto *vp = std::get_if<ViewportId>(&*it->id)) {
-                    (void)sceneStore.AcknowledgeRetirement(*vp);
-                    PushEvent(ViewportDestroyed{*vp});
-                } else if (const auto *sceneId = std::get_if<SceneId>(&*it->id)) {
-                    (void)sceneStore.AcknowledgeRetirement(*sceneId);
-                    PushEvent(SceneDestroyed{*sceneId});
-                } else if (const auto *entityId = std::get_if<RenderEntityRef>(&*it->id)) {
-                    (void)sceneStore.AcknowledgeRetirement(*entityId);
-                    PushEvent(EntityDestroyed{*entityId});
-                } else if (const auto *viewId = std::get_if<ViewId>(&*it->id)) {
-                    (void)sceneStore.AcknowledgeRetirement(*viewId);
-                    PushEvent(ViewDestroyed{*viewId});
-                }
-            }
             it = pendingRetirements.erase(it);
+        }
+        for (const auto retiredId : features.CollectRetired()) {
+            enqueuedAny |= RetireFeatureResources(retiredId, lastSubmittedSerial);
+            PushEvent(RenderFeatureRetired{retiredId});
         }
         if (enqueuedAny) {
             const uint32_t reclaimed = retirementQueue.Reclaim(completedSerial);
@@ -1184,7 +894,7 @@ namespace sky::aurora {
         }
     }
 
-    void BackendFrameOrchestrator::ApplyViewportCommands(const FramePacket &packet, const PacketApplyResult &applied)
+    void FrameOrchestrator::ApplyViewportCommands(const FramePacket &packet, const PacketApplyResult &applied)
     {
         std::vector<ViewportId> retiredViewports;
         for (size_t i = 0; i < packet.commands.size(); ++i) {
@@ -1195,96 +905,22 @@ namespace sky::aurora {
             std::visit(
                 [&](const auto &cmd) {
                     using T = std::decay_t<decltype(cmd)>;
-                    if constexpr (std::is_same_v<T, CreateViewport>) {
-                        if (cmd.desc.kind == ViewportKind::OFFSCREEN) {
-                            ImageHandle img;
-                            if (cmd.desc.extent.width > 0 && cmd.desc.extent.height > 0) {
-                                BackendImageDesc desc;
-                                desc.imageType = ImageType::IMAGE_2D;
-                                desc.format    = cmd.desc.format;
-                                desc.extent    = {cmd.desc.extent.width, cmd.desc.extent.height, 1u};
-                                desc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::SAMPLED;
-                                auto created   = backend.CreateImage(desc);
-                                if (const auto *h = std::get_if<ImageHandle>(&created)) {
-                                    img = *h;
-                                } else if (const auto *err = std::get_if<FrameError>(&created); err && err->code == FrameErrorCode::DEVICE_LOST) {
-                                    TransitionDeviceLost(packet.sequence, MapFrameError(*err));
-                                }
-                            }
-                            offscreenTargets[cmd.id.index] = {cmd.id, cmd.desc.extent, cmd.desc.format, img, 0};
-                        } else if (cmd.desc.kind == ViewportKind::NATIVE_WINDOW) {
-                            SurfaceHandle surf;
-                            if (cmd.desc.extent.width > 0 && cmd.desc.extent.height > 0) {
-                                BackendSurfaceDesc sdesc;
-                                sdesc.windowHandle    = reinterpret_cast<void *>(cmd.desc.nativeWindow);
-                                sdesc.width           = cmd.desc.extent.width;
-                                sdesc.height          = cmd.desc.extent.height;
-                                sdesc.preferredFormat = cmd.desc.format;
-                                auto created          = backend.CreateSurface(sdesc);
-                                if (const auto *h = std::get_if<SurfaceHandle>(&created)) {
-                                    surf = *h;
-                                } else if (const auto *err = std::get_if<FrameError>(&created); err && err->code == FrameErrorCode::DEVICE_LOST) {
-                                    TransitionDeviceLost(packet.sequence, MapFrameError(*err));
-                                }
-                            }
-                            nativeSurfaces[cmd.id.index] = {cmd.id, cmd.desc.extent, cmd.desc.nativeWindow, cmd.desc.format, surf, 0};
-                        }
-                    } else if constexpr (std::is_same_v<T, ResizeViewport>) {
-                        if (const auto it = offscreenTargets.find(cmd.id.index); it != offscreenTargets.end() && it->second.id == cmd.id) {
-                            if (it->second.image.IsValid()) {
-                                PendingRetirement item;
-                                item.sequence = packet.sequence;
-                                item.image    = it->second.image;
-                                pendingRetirements.push_back(std::move(item));
-                            }
-                            it->second.image  = {};
-                            it->second.extent = cmd.extent;
-                            if (cmd.extent.width > 0 && cmd.extent.height > 0) {
-                                BackendImageDesc desc;
-                                desc.imageType = ImageType::IMAGE_2D;
-                                desc.format    = it->second.format;
-                                desc.extent    = {cmd.extent.width, cmd.extent.height, 1u};
-                                desc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::SAMPLED;
-                                auto created   = backend.CreateImage(desc);
-                                if (const auto *img = std::get_if<ImageHandle>(&created)) {
-                                    it->second.image = *img;
-                                } else if (const auto *err = std::get_if<FrameError>(&created); err && err->code == FrameErrorCode::DEVICE_LOST) {
-                                    TransitionDeviceLost(packet.sequence, MapFrameError(*err));
-                                }
-                            }
-                        } else if (const auto itN = nativeSurfaces.find(cmd.id.index); itN != nativeSurfaces.end() && itN->second.id == cmd.id) {
-                            itN->second.extent = cmd.extent;
-                            if (cmd.extent.width > 0 && cmd.extent.height > 0) {
-                                if (itN->second.surface.IsValid()) {
-                                    pendingSurfaceResizes.push_back(
-                                        PendingSurfaceResize{packet.sequence, cmd.id, itN->second.surface, cmd.extent});
-                                } else {
-                                    BackendSurfaceDesc sdesc;
-                                    sdesc.windowHandle    = reinterpret_cast<void *>(itN->second.nativeWindow);
-                                    sdesc.width           = cmd.extent.width;
-                                    sdesc.height          = cmd.extent.height;
-                                    sdesc.preferredFormat = itN->second.format;
-                                    auto created          = backend.CreateSurface(sdesc);
-                                    if (const auto *h = std::get_if<SurfaceHandle>(&created)) {
-                                        itN->second.surface = *h;
-                                    } else if (const auto *err = std::get_if<FrameError>(&created);
-                                               err && err->code == FrameErrorCode::DEVICE_LOST) {
-                                        TransitionDeviceLost(packet.sequence, MapFrameError(*err));
-                                    }
-                                }
-                            }
+                    if constexpr (std::is_same_v<T, CreateViewport> || std::is_same_v<T, ResizeViewport>) {
+                        if (const auto *vp = sceneStore.FindViewport(cmd.id)) {
+                            UpdateOutput(*vp, packet.sequence);
                         }
                     } else if constexpr (std::is_same_v<T, DestroyViewport>) {
+                        failedOutputs.erase(cmd.id.index);
                         PendingRetirement item;
                         item.sequence = packet.sequence;
                         item.id       = cmd.id;
-                        if (const auto it = offscreenTargets.find(cmd.id.index); it != offscreenTargets.end() && it->second.id == cmd.id) {
-                            item.image = it->second.image;
-                            offscreenTargets.erase(it);
-                        }
-                        if (const auto it = nativeSurfaces.find(cmd.id.index); it != nativeSurfaces.end() && it->second.id == cmd.id) {
-                            item.surface = it->second.surface;
-                            nativeSurfaces.erase(it);
+                        if (const auto it = outputs.find(cmd.id.index); it != outputs.end() && it->second->cpu.id == cmd.id) {
+                            if (it->second->cpu.desc.kind == ViewportKind::NATIVE_WINDOW && it->second->surface.IsValid()) {
+                                closingSurfaces[{cmd.id.index, cmd.id.generation}] = it->second->surface;
+                            } else if (it->second->image.IsValid()) {
+                                item.image = it->second->image;
+                            }
+                            outputs.erase(it);
                         }
                         pendingRetirements.push_back(std::move(item));
                         retiredViewports.push_back(cmd.id);
@@ -1302,13 +938,14 @@ namespace sky::aurora {
             item.sequence = packet.sequence;
             item.id       = retired;
             if (const auto *vp = std::get_if<ViewportId>(&retired)) {
-                if (const auto it = offscreenTargets.find(vp->index); it != offscreenTargets.end() && it->second.id == *vp) {
-                    item.image = it->second.image;
-                    offscreenTargets.erase(it);
-                }
-                if (const auto it = nativeSurfaces.find(vp->index); it != nativeSurfaces.end() && it->second.id == *vp) {
-                    item.surface = it->second.surface;
-                    nativeSurfaces.erase(it);
+                failedOutputs.erase(vp->index);
+                if (const auto it = outputs.find(vp->index); it != outputs.end() && it->second->cpu.id == *vp) {
+                    if (it->second->cpu.desc.kind == ViewportKind::NATIVE_WINDOW && it->second->surface.IsValid()) {
+                        closingSurfaces[{vp->index, vp->generation}] = it->second->surface;
+                    } else if (it->second->image.IsValid()) {
+                        item.image = it->second->image;
+                    }
+                    outputs.erase(it);
                 }
             }
             pendingRetirements.push_back(std::move(item));
@@ -1316,48 +953,182 @@ namespace sky::aurora {
         ProcessPendingRetirements(backend.PollCompletedSerial());
     }
 
-    void BackendFrameOrchestrator::DrainAsyncAndGpuCompletions()
+    std::shared_ptr<const std::vector<ResolvedResourceBinding>> FrameOrchestrator::ResolveSceneResourceBindings(uint64_t sequence)
     {
-        // Poll completed serial before consuming readbacks and buffer unmatched completions across ticks.
-        const uint64_t completedSerial    = backend.PollCompletedSerial();
-        auto           completedReadbacks = backend.ConsumeCompletedReadbacks();
-        for (auto &rb : completedReadbacks) {
+        auto resolved = std::make_shared<std::vector<ResolvedResourceBinding>>();
+        if (!resourceManager) {
+            return resolved;
+        }
+        const auto getOrCacheVersion = [&](const RenderResourceKey &key, Name format,
+                                           const RenderResourceMetadata &meta) -> std::shared_ptr<const ResourceVersionData> {
+            const VersionCacheKey ck{key.product, key.usageVariant, key.deviceEpoch, key.revision};
+            if (const auto it = versionCache.find(ck); it != versionCache.end()) {
+                if (it->second->format == format && it->second->metadata.bounds.has_value() == meta.bounds.has_value() &&
+                    it->second->metadata.lodDistances == meta.lodDistances && it->second->metadata.lodSectionCounts == meta.lodSectionCounts &&
+                    (!meta.bounds || (it->second->metadata.bounds->min == meta.bounds->min && it->second->metadata.bounds->max == meta.bounds->max))) {
+                    return it->second;
+                }
+            }
+            auto entry       = std::make_shared<ResourceVersionData>(ResourceVersionData{key, format, meta});
+            versionCache[ck] = entry;
+            return entry;
+        };
+
+        const auto selection = sceneStore.SelectPrepareInputs();
+        for (const auto sceneId : selection.scenes) {
+            sceneStore.ForEachMeshEntity(sceneId, [&](RenderEntityId extId, const SceneMeshComponent &mesh) {
+                const RenderEntityRef entity{sceneId, extId};
+                if (const auto residentMesh = resourceManager->FindResidentMesh(mesh.mesh.resource)) {
+                    resolved->push_back(ResolvedResourceBinding{
+                        ResourceSubscriber{entity, ResourceBindingSlot::MESH, mesh.mesh.bindingRevision, sequence},
+                        mesh.mesh.resource,
+                        getOrCacheVersion(residentMesh->first, Name("runtime-mesh"), residentMesh->second),
+                    });
+                }
+                if (mesh.material.resource.product) {
+                    if (const auto residentMat = resourceManager->FindResidentMaterialKey(mesh.material.resource)) {
+                        resolved->push_back(ResolvedResourceBinding{
+                            ResourceSubscriber{entity, ResourceBindingSlot::MATERIAL, mesh.material.bindingRevision, sequence},
+                            mesh.material.resource,
+                            getOrCacheVersion(*residentMat, Name("runtime-material"), {}),
+                        });
+                    }
+                }
+            });
+        }
+        return resolved;
+    }
+
+    void FrameOrchestrator::CompleteGpuFrame(InflightGpuFrame frame, const FrameCompletion *completion)
+    {
+        if (frame.headlessSlot != UINT32_MAX && frame.headlessSlot < headlessSlotBusy.size()) {
+            headlessSlotBusy[frame.headlessSlot] = false;
+        }
+        if (completion && completion->status != FrameCompletionStatus::COMPLETE) {
+            const auto err = MapFrameError(completion->error);
+            if (completion->status == FrameCompletionStatus::DEVICE_LOST || err.code == RendererErrorCode::DEVICE_LOST) {
+                TransitionDeviceLost(frame.sequence, err);
+            } else {
+                PushEvent(RendererFailure{frame.sequence, err});
+            }
+            return;
+        }
+
+        bool                              readbackFailed = false;
+        std::vector<FrameImageStatistics> statistics;
+        for (auto &entry : frame.statistics) {
+            const auto rbIt = bufferedReadbacks.find(entry.readbackId);
+            if (rbIt == bufferedReadbacks.end() || !rbIt->second.succeeded || rbIt->second.payload.size() < entry.bytes) {
+                readbackFailed = true;
+                if (rbIt != bufferedReadbacks.end()) {
+                    bufferedReadbacks.erase(rbIt);
+                }
+                continue;
+            }
+            const auto &bytes = rbIt->second.payload;
+            for (uint64_t offset = 0; offset + 4 <= entry.bytes; offset += 4) {
+                ++entry.statistics.bins[bytes[offset]];
+                for (size_t channel = 0; channel < 4; ++channel) {
+                    entry.statistics.channelSums[channel] += bytes[offset + channel];
+                }
+            }
+            bufferedReadbacks.erase(rbIt);
+            statistics.push_back(std::move(entry.statistics));
+        }
+
+        for (const auto &readback : frame.readbacks) {
+            const auto rbIt = bufferedReadbacks.find(readback.requestId);
+            if (rbIt == bufferedReadbacks.end() || !rbIt->second.succeeded) {
+                readbackFailed = true;
+                if (rbIt != bufferedReadbacks.end()) {
+                    bufferedReadbacks.erase(rbIt);
+                }
+                continue;
+            }
+            PushEvent(ViewportReadback{frame.sequence, readback.viewport, readback.extent, readback.format, std::move(rbIt->second.payload)});
+            bufferedReadbacks.erase(rbIt);
+        }
+
+        completedFrameCount.fetch_add(1u, std::memory_order_release);
+        if (readbackFailed) {
+            PushEvent(RendererFailure{frame.sequence, {RendererErrorCode::INTERNAL_ERROR, "Readback completion failed"}});
+            return;
+        }
+
+        FrameGraphTelemetry telemetry   = completion ? completion->telemetry : FrameGraphTelemetry{};
+        const auto         &cpu         = frame.cpuTelemetry;
+        telemetry.prepareWorkers        = init.prepareWorkers;
+        telemetry.encodeWorkers         = init.encodeWorkers;
+        telemetry.prepareChunks         = cpu.prepareChunks;
+        telemetry.prepareSerialFallback = cpu.prepareSerialFallback;
+        telemetry.applyMs               = cpu.applyMs;
+        telemetry.prepareMs             = cpu.prepareMs;
+        telemetry.buildGraphMs          = cpu.buildGraphMs;
+        telemetry.compileMs             = cpu.compileMs;
+        telemetry.encodeWaitMs          = cpu.encodeWaitMs;
+        telemetry.submitMs              = cpu.submitMs;
+        telemetry.totalCpuMs            = cpu.applyMs + cpu.prepareMs + cpu.buildGraphMs + cpu.compileMs + cpu.encodeWaitMs + cpu.submitMs;
+        telemetry.uploadPages           = cpu.uploadPages;
+        telemetry.uploadCopyPasses      = cpu.uploadCopyPasses;
+        telemetry.uploadBytes           = cpu.uploadBytes;
+        telemetry.aliasingMode          = backend.GetTransientAliasingMode();
+        PushEvent(FrameCompleted{frame.sequence, frame.serial, completion ? completion->gpuProfile : FrameGpuProfileResult{}, std::move(statistics),
+                                 telemetry});
+    }
+
+    void FrameOrchestrator::DrainAsyncAndGpuCompletions()
+    {
+        std::array<FrameCompletion, 16> polled;
+        const size_t                    polledCount = backend.PollCompletedFrames(polled);
+        const uint64_t                  completedSerial = backend.PollCompletedSerial();
+        for (auto &rb : backend.ConsumeCompletedReadbacks()) {
             bufferedReadbacks[rb.requestId] = std::move(rb);
         }
+
         if (!activePrepare && resourceManager && !resourceManager->IsDeviceLost()) {
             const auto res = resourceManager->BeginFrameBoundary(lastSubmittedSerial, completedSerial);
             if (const auto *err = std::get_if<FrameError>(&res); err && err->code == FrameErrorCode::DEVICE_LOST) {
                 TransitionDeviceLost(0, MapFrameError(*err));
             }
+            for (auto &ev : resourceManager->DrainStateEvents()) {
+                PushEvent(std::move(ev));
+            }
         }
-        // Reclaim retired GPU resources before announcing FrameCompleted so callers observe deterministic cleanup.
+
         const uint32_t reclaimed = retirementQueue.Reclaim(completedSerial);
         if (reclaimed > 0u) {
             retiredCount.fetch_add(reclaimed, std::memory_order_release);
         }
-        while (!inflightGpu.empty() && inflightGpu.front().serial <= completedSerial) {
-            auto frame = std::move(inflightGpu.front());
-            inflightGpu.pop_front();
-            frameSlotBusy[frame.slot] = false;
-            for (const auto &[reqId, vpId] : frame.readbackViewports) {
-                if (const auto rbIt = bufferedReadbacks.find(reqId); rbIt != bufferedReadbacks.end()) {
-                    const auto &rb   = rbIt->second;
-                    const auto &meta = frame.readbackMeta[reqId];
-                    if (rb.succeeded) {
-                        PushEvent(ViewportReadback{frame.sequence, vpId, meta.first, meta.second, rb.payload});
-                    } else {
-                        PushEvent(RendererFailure{frame.sequence, MapFrameError(rb.error)});
-                    }
-                    bufferedReadbacks.erase(rbIt);
+
+        // Complete submitted real frames reported by PollCompletedFrames.
+        for (size_t i = 0; i < polledCount; ++i) {
+            const auto &comp = polled[i];
+            slotWaitBlocked  = false;
+            const auto it    = std::find_if(inflightGpu.begin(), inflightGpu.end(),
+                                            [&](const InflightGpuFrame &f) { return f.useRealSubmit && f.serial == comp.token.serial; });
+            if (it != inflightGpu.end()) {
+                auto frame = std::move(*it);
+                inflightGpu.erase(it);
+                CompleteGpuFrame(std::move(frame), &comp);
+            } else if (comp.status != FrameCompletionStatus::COMPLETE) {
+                const auto err = MapFrameError(comp.error);
+                if (comp.status == FrameCompletionStatus::DEVICE_LOST || err.code == RendererErrorCode::DEVICE_LOST) {
+                    TransitionDeviceLost(0u, err);
                 }
             }
-            completedFrameCount.fetch_add(1u, std::memory_order_release);
-            PushEvent(FrameCompleted{frame.sequence, frame.serial, {}, {}, {}});
         }
+
+        // Complete headless ExecuteFrame submissions tracked by PollCompletedSerial.
+        while (!inflightGpu.empty() && !inflightGpu.front().useRealSubmit && inflightGpu.front().serial <= completedSerial) {
+            auto frame = std::move(inflightGpu.front());
+            inflightGpu.pop_front();
+            CompleteGpuFrame(std::move(frame), nullptr);
+        }
+
         ProcessPendingRetirements(completedSerial);
     }
 
-    void BackendFrameOrchestrator::FinalizeCompletedPrepare()
+    void FrameOrchestrator::FinalizeCompletedPrepare()
     {
         if (!activePrepare || !activePrepare->done->load(std::memory_order_acquire)) {
             return;
@@ -1366,6 +1137,8 @@ namespace sky::aurora {
         {
             std::lock_guard lock(prepareCancelMutex);
             activePrepareToken.reset();
+            prepareInFlight      = false;
+            cancelPendingPrepare = false;
         }
         const auto &result = prep->group->Wait();
         prep->frozen.reset();
@@ -1373,11 +1146,42 @@ namespace sky::aurora {
         if (resourceManager) {
             resourceManager->EndPrepareReadScope();
         }
+        ProcessPendingRetirements(backend.PollCompletedSerial());
+        prep->cpuTelemetry.prepareMs             = ElapsedMs(prep->prepareStart, Clock::now());
+        prep->cpuTelemetry.prepareChunks         = result.parallelChunks;
+        prep->cpuTelemetry.prepareSerialFallback = result.serialFallback;
+
         if (result.cancelled) {
             PushEvent(RendererFailure{prep->sequence, {RendererErrorCode::INTERNAL_ERROR, "Prepare cancelled"}});
             return;
         }
         if (!result.Succeeded()) {
+            for (const auto &node : result.nodes) {
+                if (node.state != PrepareNodeState::FAILED) {
+                    continue;
+                }
+                SceneId failedScene{};
+                for (const auto &[sysId, sId] : prep->program.sceneSystems) {
+                    if (sysId == node.system) {
+                        failedScene = sId;
+                        break;
+                    }
+                }
+                if (!failedScene.IsValid()) {
+                    for (const auto &[sysId, viewIdx] : prep->program.viewSystems) {
+                        if (sysId == node.system && viewIdx < prep->program.frame.views.size()) {
+                            failedScene = prep->program.frame.views[viewIdx].view.scene;
+                            break;
+                        }
+                    }
+                }
+                if (failedScene.IsValid()) {
+                    if (std::find(pausedScenes.begin(), pausedScenes.end(), failedScene) == pausedScenes.end()) {
+                        pausedScenes.push_back(failedScene);
+                    }
+                    PushEvent(ScenePrepareFailed{failedScene, prep->sequence, {RendererErrorCode::INTERNAL_ERROR, node.diagnostic}});
+                }
+            }
             PushEvent(RendererFailure{prep->sequence, {RendererErrorCode::INTERNAL_ERROR, result.error}});
             return;
         }
@@ -1386,137 +1190,719 @@ namespace sky::aurora {
             PushEvent(RendererFailure{prep->sequence, *err});
             return;
         }
-        readyPrepared.push_back(PreparedWork{prep->sequence, std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected)),
-                                             std::move(prep->readbackTargets)});
+        auto preparedFrame            = std::move(std::get<std::shared_ptr<const PreparedFrame>>(collected));
+        auto mutablePrepared          = std::make_shared<PreparedFrame>(*preparedFrame);
+        mutablePrepared->timeSeconds  = prep->timeSeconds;
+        mutablePrepared->deltaSeconds = prep->deltaSeconds;
+        mutablePrepared->extensions   = std::move(prep->extensions);
+
+        std::shared_ptr<const ISceneGeometryResolver> sceneGeometry;
+        const bool needSceneGeo = std::any_of(mutablePrepared->extensions.begin(), mutablePrepared->extensions.end(),
+                                              [](const auto &p) { return p.requireSceneGeometry; });
+        if (needSceneGeo && resourceManager) {
+            sceneGeometry = resourceManager->CreateSceneGeometryResolverSnapshot();
+        }
+
+        readyPrepared.push_back(PreparedWork{
+            prep->sequence,
+            prep->timeSeconds,
+            prep->deltaSeconds,
+            std::move(mutablePrepared),
+            std::move(prep->surfaceSnapshots),
+            std::move(prep->readbacks),
+            std::move(prep->outputVersions),
+            std::move(prep->features),
+            std::move(prep->sceneExtensions),
+            std::move(sceneGeometry),
+            prep->cpuTelemetry,
+        });
     }
 
-    void BackendFrameOrchestrator::TrySubmitReadyEncodes()
+    void FrameOrchestrator::DiscardEncodingWork(const EncodingWork &work, const FrameError &error)
+    {
+        for (const auto &feature : work.features) {
+            feature.lease->registration.feature->OnFrameDiscarded(work.sequence);
+        }
+        for (const auto &present : work.presents) {
+            (void)backend.AbandonSurface(present.surface, present.acquireSerial);
+        }
+        if (work.slot.IsValid()) {
+            const auto discarded = backend.DiscardFrameSlot(work.slot);
+            if (const auto *err = std::get_if<FrameError>(&discarded); err && err->code == FrameErrorCode::DEVICE_LOST) {
+                TransitionDeviceLost(work.sequence, MapFrameError(*err));
+                return;
+            }
+            slotWaitBlocked = false;
+        }
+        if (error.code == FrameErrorCode::DEVICE_LOST || error.cause.code == GpuErrorCode::DEVICE_LOST) {
+            TransitionDeviceLost(work.sequence, MapFrameError(error));
+        } else {
+            PushEvent(RendererFailure{work.sequence, MapFrameError(error)});
+        }
+    }
+
+    void FrameOrchestrator::TrySubmitReadyEncodes()
     {
         // Enforce strict ascending packetSequence GPU submission order.
-        while (!encodingQueue.empty() && encodingQueue.front()->done.load(std::memory_order_acquire)) {
+        while (!encodingQueue.empty()) {
+            auto &front = encodingQueue.front();
+            if (!front->useRealSubmit) {
+                if (!front->headlessDone.load(std::memory_order_acquire)) {
+                    break;
+                }
+                auto work = std::move(encodingQueue.front());
+                encodingQueue.pop_front();
+                if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+                    if (work->headlessSlot < headlessSlotBusy.size()) {
+                        headlessSlotBusy[work->headlessSlot] = false;
+                    }
+                    if (terminalError) {
+                        PushEvent(RendererFailure{work->sequence, *terminalError});
+                    }
+                    continue;
+                }
+                if (work->encodeError) {
+                    if (work->headlessSlot < headlessSlotBusy.size()) {
+                        headlessSlotBusy[work->headlessSlot] = false;
+                    }
+                    PushEvent(RendererFailure{work->sequence, MapFrameError(*work->encodeError)});
+                    continue;
+                }
+                auto submitted = backend.ExecuteFrame(work->headlessGraph, work->readbackRequests);
+                if (const auto *err = std::get_if<FrameError>(&submitted)) {
+                    if (work->headlessSlot < headlessSlotBusy.size()) {
+                        headlessSlotBusy[work->headlessSlot] = false;
+                    }
+                    if (err->code == FrameErrorCode::DEVICE_LOST) {
+                        TransitionDeviceLost(work->sequence, MapFrameError(*err));
+                    } else {
+                        PushEvent(RendererFailure{work->sequence, MapFrameError(*err)});
+                    }
+                    continue;
+                }
+                const uint64_t serial = std::get<uint64_t>(submitted);
+                lastSubmittedSerial   = serial;
+                submittedFrameCount.fetch_add(1u, std::memory_order_release);
+                inflightGpu.push_back(InflightGpuFrame{
+                    work->sequence,
+                    serial,
+                    false,
+                    work->headlessSlot,
+                    std::move(work->readbacks),
+                    {},
+                    work->cpuTelemetry,
+                    {},
+                });
+                continue;
+            }
+
+            // Real CompileFrame + DispatchEncode + SubmitFrame path.
+            auto collected = backend.TryCollectEncode(front->ticket);
+            if (std::holds_alternative<FramePending>(collected)) {
+                front->polledPending = true;
+                break;
+            }
             auto work = std::move(encodingQueue.front());
             encodingQueue.pop_front();
             if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
-                frameSlotBusy[work->slot] = false;
-                if (terminalError) {
-                    PushEvent(RendererFailure{work->sequence, *terminalError});
+                if (auto *rec = std::get_if<std::unique_ptr<RecordedFrame>>(&collected)) {
+                    rec->reset();
                 }
+                DiscardEncodingWork(*work, FrameError{FrameErrorCode::INVALID_STATE, "Orchestrator is not running"});
                 continue;
             }
-            if (work->encodeError) {
-                frameSlotBusy[work->slot] = false;
-                PushEvent(RendererFailure{work->sequence, MapFrameError(*work->encodeError)});
+            if (auto *err = std::get_if<FrameError>(&collected)) {
+                DiscardEncodingWork(*work, *err);
                 continue;
             }
-            auto submitted = backend.ExecuteFrame(work->graph, work->readbackRequests);
-            if (const auto *err = std::get_if<FrameError>(&submitted)) {
-                frameSlotBusy[work->slot] = false;
-                if (err->code == FrameErrorCode::DEVICE_LOST) {
-                    TransitionDeviceLost(work->sequence, MapFrameError(*err));
-                } else {
-                    PushEvent(RendererFailure{work->sequence, MapFrameError(*err)});
-                }
+            if (auto *failed = std::get_if<EncodingFailed>(&collected)) {
+                DiscardEncodingWork(*work, failed->error);
                 continue;
             }
-            const uint64_t serial = std::get<uint64_t>(submitted);
-            lastSubmittedSerial   = serial;
-            submittedFrameCount.fetch_add(1u, std::memory_order_release);
-            for (const auto &[reqId, vpId] : work->readbackViewports) {
-                if (const auto it = offscreenTargets.find(vpId.index); it != offscreenTargets.end() && it->second.id == vpId) {
-                    it->second.lastSubmittedSerial = serial;
-                }
+            if (std::holds_alternative<EncodingCancelled>(collected)) {
+                DiscardEncodingWork(*work, FrameError{FrameErrorCode::ENCODE_FAILED, "Frame encoding cancelled"});
+                continue;
             }
-            inflightGpu.push_back(
-                InflightGpuFrame{work->sequence, serial, work->slot, std::move(work->readbackViewports), std::move(work->readbackMeta)});
+            auto      &recording     = std::get<std::unique_ptr<RecordedFrame>>(collected);
+            const auto collectedTime = Clock::now();
+            work->cpuTelemetry.encodeWaitMs = ElapsedMs(work->dispatchTime, collectedTime);
+            auto submitted                  = backend.SubmitFrame(recording, work->presents, work->readbackRequests);
+            work->cpuTelemetry.submitMs     = ElapsedMs(collectedTime, Clock::now());
+            if (const auto *accepted = std::get_if<SubmissionAccepted>(&submitted)) {
+                lastSubmittedSerial = accepted->token.serial;
+                submittedFrameCount.fetch_add(1u, std::memory_order_release);
+                if (resourceManager) {
+                    resourceManager->PinActiveFrameResources(accepted->token.serial);
+                }
+                for (const auto &feature : work->features) {
+                    feature.lease->registration.feature->OnFrameSubmitted(work->sequence);
+                }
+                for (const auto &output : work->offscreenOutputs) {
+                    output->initialized         = true;
+                    output->lastSubmittedSerial = accepted->token.serial;
+                }
+                std::vector<SurfaceHandle> submittedSurfaces;
+                submittedSurfaces.reserve(work->presents.size());
+                for (const auto &present : work->presents) {
+                    submittedSurfaces.push_back(present.surface);
+                }
+                inflightGpu.push_back(InflightGpuFrame{
+                    work->sequence,
+                    accepted->token.serial,
+                    true,
+                    UINT32_MAX,
+                    std::move(work->readbacks),
+                    std::move(work->statistics),
+                    work->cpuTelemetry,
+                    std::move(work->retainedOwners),
+                    std::move(submittedSurfaces),
+                });
+            } else if (const auto *uncertain = std::get_if<SubmissionIndeterminate>(&submitted)) {
+                for (const auto &feature : work->features) {
+                    feature.lease->registration.feature->OnFrameDiscarded(work->sequence);
+                }
+                TransitionDeviceLost(work->sequence, MapFrameError(uncertain->error));
+            } else {
+                const auto err = std::get<SubmissionRejected>(submitted).error;
+                recording.reset();
+                DiscardEncodingWork(*work, err);
+            }
         }
     }
 
-    void BackendFrameOrchestrator::TryComposeAndDispatchEncode()
+    void FrameOrchestrator::ComposeProductionFrame(PreparedWork work, BackendFrameSlot slot)
+    {
+        const auto           buildStart = Clock::now();
+        FrameGraphBuilder    builder;
+        std::vector<AcquiredSurface> acquiredSurfaces;
+        auto                 enc = std::make_shared<EncodingWork>();
+        enc->sequence            = work.sequence;
+        enc->useRealSubmit       = true;
+        enc->slot                = slot;
+        enc->features            = work.features;
+        enc->cpuTelemetry        = work.cpuTelemetry;
+
+        const auto fail = [&](const FrameError &error) {
+            for (const auto &surf : acquiredSurfaces) {
+                (void)backend.AbandonSurface(surf.snapshot.surface, surf.acquired.acquireSerial);
+            }
+            acquiredSurfaces.clear();
+            builder.Reset();
+            DiscardEncodingWork(*enc, error);
+        };
+
+        FrameBuildInputs inputs{};
+        inputs.slot          = slot;
+        inputs.prepared      = work.prepared;
+        inputs.sceneGeometry = work.sceneGeometry;
+
+        const bool     frameInFlight = !inflightGpu.empty() || !encodingQueue.empty() || lastSubmittedSerial > backend.PollCompletedSerial();
+        const uint64_t retireSerial  = frameInFlight ? lastSubmittedSerial : 0u;
+
+        // 1. Prepare active scene extensions and frame features.
+        {
+            FeaturePrepareContextImpl preparation(backend, GetInfo(), inputs, featureResources, retirementQueue, retireSerial, frameInFlight);
+            std::erase_if(work.features, [](const auto &f) { return !f.CanBuild(); });
+            std::erase_if(work.sceneExtensions, [](const auto &e) { return !e.CanBuild(); });
+            for (const auto &use : work.sceneExtensions) {
+                const auto &ext        = use.lease->registration.extension;
+                const bool  hasPayload = std::any_of(inputs.prepared->extensions.begin(), inputs.prepared->extensions.end(),
+                                                     [&](const auto &payload) { return payload.feature == ext->GetName(); });
+                auto       *contributor = ext->AsStageContributor();
+                const bool  wantsWithoutPayload =
+                    !hasPayload && contributor != nullptr &&
+                    std::any_of(inputs.prepared->views.begin(), inputs.prepared->views.end(),
+                                [&](const auto &v) { return contributor->WantsBuildWithoutPayload(v.view.output); });
+                if (!hasPayload && !wantsWithoutPayload) {
+                    continue;
+                }
+                preparation.SetActiveOwner(use.lease->registration.id);
+                if (contributor != nullptr) {
+                    if (const auto res = contributor->OnPrepare(preparation); std::holds_alternative<FrameError>(res)) {
+                        fail(std::get<FrameError>(res));
+                        return;
+                    }
+                } else if (const auto res = ext->Prepare(preparation); std::holds_alternative<FrameError>(res)) {
+                    fail(std::get<FrameError>(res));
+                    return;
+                }
+                inputs.sceneExtensions.push_back({use.lease->scene->registration.name, ext});
+            }
+            for (const auto &feature : work.features) {
+                preparation.SetActiveOwner(feature.lease->registration.id);
+                if (const auto res = feature.lease->registration.feature->Prepare(preparation); std::holds_alternative<FrameError>(res)) {
+                    fail(std::get<FrameError>(res));
+                    return;
+                }
+            }
+        }
+
+        // 2. Acquire needed native window surfaces (skipping unavailable / zero-extent windows cleanly).
+        const auto needsOutput = [&](ViewportId id) {
+            const auto enabled = [&](Name name) {
+                return std::any_of(work.features.begin(), work.features.end(),
+                                   [&](const auto &feature) { return feature.lease->registration.name == name; });
+            };
+            return std::any_of(inputs.prepared->views.begin(), inputs.prepared->views.end(), [&](const auto &v) { return v.view.output == id; }) ||
+                   std::any_of(inputs.prepared->extensions.begin(), inputs.prepared->extensions.end(), [&](const auto &payload) {
+                       return enabled(payload.feature) && std::find(payload.outputs.begin(), payload.outputs.end(), id) != payload.outputs.end();
+                   });
+        };
+
+        std::erase_if(work.features, [](const auto &f) { return !f.CanBuild(); });
+        std::erase_if(work.sceneExtensions, [](const auto &e) { return !e.CanBuild(); });
+        std::erase_if(inputs.sceneExtensions, [&](const auto &entry) {
+            return std::none_of(work.sceneExtensions.begin(), work.sceneExtensions.end(),
+                                [&](const auto &use) { return use.lease->registration.extension == entry.extension; });
+        });
+        std::erase_if(work.surfaceSnapshots, [&](const auto &snap) { return !needsOutput(snap.viewport); });
+
+        for (const auto &snap : work.surfaceSnapshots) {
+            if (!snap.surface.IsValid()) {
+                continue;
+            }
+            const auto acquired = backend.AcquireSurface(snap.surface);
+            if (acquired.status == PresentationStatus::READY && acquired.acquired.image.IsValid() && acquired.acquired.acquireSerial != 0) {
+                const auto &acq = acquired.acquired;
+                if (acq.extent.width == snap.extent.width && acq.extent.height == snap.extent.height && acq.format == snap.format &&
+                    acq.transform == snap.transform && acq.revision == snap.surfaceRevision) {
+                    acquiredSurfaces.push_back({snap, acq});
+                } else {
+                    (void)backend.AbandonSurface(snap.surface, acq.acquireSerial);
+                }
+            } else if (acquired.status == PresentationStatus::FAILED || acquired.status == PresentationStatus::SURFACE_LOST ||
+                       acquired.error.code == GpuErrorCode::DEVICE_LOST) {
+                ReportSurfaceError(snap.viewport, acquired.status, acquired.error);
+                if (acquired.error.code == GpuErrorCode::DEVICE_LOST) {
+                    fail(FrameError{FrameErrorCode::DEVICE_LOST, "Surface acquire observed device lost", acquired.error});
+                    return;
+                }
+            }
+        }
+
+        // 3. Create FrameComposer backed directly by RenderResourceManager (lazy handle-based imports).
+        FrameComposer composer(backend, builder, inputs, &samplerCache, backendAnchor, resourceManager.get(), &featureResources, &retirementQueue,
+                               retireSerial, frameInFlight);
+
+        // 5. Import frame outputs (native surfaces and offscreen targets).
+        for (const auto &[index, version] : work.outputVersions) {
+            auto &output = *version;
+            if (!needsOutput(output.cpu.id)) {
+                continue;
+            }
+            FrameGraphImage  image{};
+            Extent2D         extent          = output.cpu.desc.extent;
+            SurfaceTransform transform       = SurfaceTransform::IDENTITY;
+            uint64_t         surfaceRevision = 0;
+            if (output.cpu.desc.kind == ViewportKind::NATIVE_WINDOW) {
+                const auto borrowed = std::find_if(acquiredSurfaces.begin(), acquiredSurfaces.end(),
+                                                   [&](const auto &item) { return item.snapshot.viewport == output.cpu.id; });
+                if (borrowed == acquiredSurfaces.end()) {
+                    continue;
+                }
+                image.image                = borrowed->acquired.image;
+                image.surface              = borrowed->snapshot.surface;
+                image.surfaceAcquireSerial = borrowed->acquired.acquireSerial;
+                image.descriptor.imageType = ImageType::IMAGE_2D;
+                image.descriptor.format    = borrowed->acquired.format;
+                image.descriptor.extent    = {borrowed->acquired.extent.width, borrowed->acquired.extent.height, 1};
+                image.descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
+                image.initial              = ImageLayout::UNDEFINED;
+                image.final                = ImageLayout::PRESENT;
+                image.initialized          = false;
+                extent                     = borrowed->acquired.extent;
+                transform                  = borrowed->acquired.transform;
+                surfaceRevision            = borrowed->acquired.revision;
+            } else {
+                if (!extent.width || !extent.height || !output.image.IsValid()) {
+                    continue;
+                }
+                image.image       = output.image;
+                image.descriptor  = output.descriptor;
+                image.initial     = output.initialized ? ImageLayout::GENERAL : ImageLayout::UNDEFINED;
+                image.final       = ImageLayout::GENERAL;
+                image.initialized = output.initialized;
+            }
+            const auto format   = image.descriptor.format;
+            const auto imported = builder.Import(std::move(image));
+            if (const auto *error = std::get_if<FrameError>(&imported)) {
+                fail(*error);
+                return;
+            }
+            const FrameOutputInfo outputInfo{output.cpu.id, surfaceRevision, extent, format};
+            inputs.outputs.push_back(outputInfo);
+            composer.AddOutput({outputInfo, std::get<GraphImageHandle>(imported), output.cpu.revision, transform, false},
+                               output.cpu.desc.kind == ViewportKind::OFFSCREEN);
+        }
+
+        // 6. Execute registered feature BuildView and BuildFrame passes.
+        enc->features = work.features;
+        for (const auto &sourceView : inputs.prepared->views) {
+            const auto target = composer.GetOutput(sourceView.view.output);
+            if (!target) {
+                continue;
+            }
+            const auto itemUnavailable = [&](const PreparedDrawItem &item) {
+                if (!resourceManager) {
+                    return true;
+                }
+                const auto *meshSlot = resourceManager->FindMeshReadOnly(item.mesh);
+                const auto *matSlot  = resourceManager->FindMaterialInstanceReadOnly(item.material);
+                return !meshSlot || !meshSlot->vertexBuffer.IsValid() || !matSlot || matSlot->state == ResidencyState::EVICTING;
+            };
+            const bool needsFilter = std::any_of(sourceView.preparedDraws.begin(), sourceView.preparedDraws.end(), itemUnavailable) ||
+                                     std::any_of(sourceView.preparedShadowCasters.begin(), sourceView.preparedShadowCasters.end(), itemUnavailable);
+            std::optional<PreparedViewData> filteredCopy;
+            const PreparedViewData         *activeView = &sourceView;
+            if (needsFilter) {
+                filteredCopy.emplace(sourceView);
+                std::erase_if(filteredCopy->preparedDraws, itemUnavailable);
+                std::erase_if(filteredCopy->preparedShadowCasters, itemUnavailable);
+                activeView = &*filteredCopy;
+            }
+            for (const auto &feature : work.features) {
+                composer.SetActiveFeatureOwner(feature.lease->registration.id);
+                if (const auto built = feature.lease->registration.feature->BuildView(composer, *activeView);
+                    std::holds_alternative<FrameError>(built)) {
+                    fail(std::get<FrameError>(built));
+                    return;
+                }
+            }
+        }
+        for (const auto &payload : inputs.prepared->extensions) {
+            const auto feature = std::find_if(work.features.begin(), work.features.end(),
+                                              [&](const auto &entry) { return entry.lease->registration.name == payload.feature; });
+            if (feature == work.features.end()) {
+                continue;
+            }
+            composer.SetActiveFeatureOwner(feature->lease->registration.id);
+            if (const auto built = feature->lease->registration.feature->BuildFrame(composer, payload); std::holds_alternative<FrameError>(built)) {
+                fail(std::get<FrameError>(built));
+                return;
+            }
+        }
+
+        // 7. Finalize outputs, collect presents, abandon unused surfaces, append stats & readbacks.
+        std::map<uint32_t, GraphImageHandle> renderedImages;
+        for (const auto &[index, version] : work.outputVersions) {
+            const auto target = composer.GetOutput(version->cpu.id);
+            if (target && target->exportRequested) {
+                renderedImages[index] = target->color;
+                if (version->cpu.desc.kind == ViewportKind::OFFSCREEN) {
+                    enc->offscreenOutputs.push_back(version);
+                } else if (version->cpu.desc.kind == ViewportKind::NATIVE_WINDOW) {
+                    const auto acquired = std::find_if(acquiredSurfaces.begin(), acquiredSurfaces.end(),
+                                                       [&](const auto &item) { return item.snapshot.viewport == version->cpu.id; });
+                    if (acquired != acquiredSurfaces.end()) {
+                        enc->presents.push_back({acquired->snapshot.surface, acquired->acquired.acquireSerial});
+                    }
+                }
+            } else if (version->cpu.desc.kind == ViewportKind::NATIVE_WINDOW) {
+                const auto acquired = std::find_if(acquiredSurfaces.begin(), acquiredSurfaces.end(),
+                                                   [&](const auto &item) { return item.snapshot.viewport == version->cpu.id; });
+                if (acquired != acquiredSurfaces.end()) {
+                    (void)backend.AbandonSurface(acquired->snapshot.surface, acquired->acquired.acquireSerial);
+                }
+            }
+        }
+        acquiredSurfaces.clear();
+
+        if (!work.features.empty() || !work.sceneExtensions.empty()) {
+            auto owners = std::make_shared<const FeatureOwners>(FeatureOwners{std::move(work.features), std::move(work.sceneExtensions)});
+            enc->retainedOwners = owners;
+            if (const auto retained = builder.KeepAlive(std::move(owners)); std::holds_alternative<FrameError>(retained)) {
+                fail(std::get<FrameError>(retained));
+                return;
+            }
+        }
+
+        enc->statistics                    = composer.TakeImageStatistics();
+        const auto uploadStats             = composer.GetUploadTelemetry();
+        enc->cpuTelemetry.uploadPages      = uploadStats.pages;
+        enc->cpuTelemetry.uploadCopyPasses = uploadStats.copyPasses;
+        enc->cpuTelemetry.uploadBytes      = uploadStats.bytes;
+
+        uint64_t readbackBytes = 0;
+        for (auto &stat : enc->statistics) {
+            readbackBytes += stat.bytes;
+        }
+        if (readbackBytes > init.maxPendingResourceBytes) {
+            fail(FrameError{FrameErrorCode::OUT_OF_MEMORY, "Statistics exceed the frame readback budget"});
+            return;
+        }
+        for (auto &stat : enc->statistics) {
+            const uint64_t reqId = nextReadbackId++;
+            stat.readbackId      = reqId;
+            ReadbackRequest req{};
+            req.requestId = reqId;
+            req.kind      = ReadbackKind::BUFFER;
+            req.buffer    = stat.buffer;
+            req.offset    = 0;
+            req.size      = stat.bytes;
+            enc->readbackRequests.push_back(req);
+        }
+        for (const auto id : work.readbacks) {
+            const auto found = work.outputVersions.find(id.index);
+            if (found == work.outputVersions.end() || found->second->cpu.id != id || found->second->cpu.desc.kind != ViewportKind::OFFSCREEN ||
+                !renderedImages.contains(id.index) || !found->second->image.IsValid() ||
+                (found->second->cpu.desc.format != PixelFormat::RGBA8_UNORM && found->second->cpu.desc.format != PixelFormat::RGBA8_SRGB)) {
+                fail(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Readback requires a rendered RGBA8 offscreen viewport"});
+                return;
+            }
+            const auto     extent = found->second->cpu.desc.extent;
+            const uint64_t pixels = uint64_t(extent.width) * extent.height;
+            if (pixels > (init.maxPendingResourceBytes - readbackBytes) / 4) {
+                fail(FrameError{FrameErrorCode::OUT_OF_MEMORY, "Readback byte budget exceeded"});
+                return;
+            }
+            readbackBytes += pixels * 4;
+            const uint64_t  reqId = nextReadbackId++;
+            ReadbackRequest req{};
+            req.requestId = reqId;
+            req.kind      = ReadbackKind::IMAGE;
+            req.image     = found->second->image;
+            req.extent    = {extent.width, extent.height, 1};
+            req.subRange  = {0, 1, 0, 1, AspectFlagBit::COLOR_BIT};
+            enc->readbackRequests.push_back(req);
+            enc->readbacks.push_back({reqId, id, extent, found->second->cpu.desc.format});
+        }
+
+        enc->cpuTelemetry.buildGraphMs = ElapsedMs(buildStart, Clock::now());
+
+        // 8. Freeze, compile, and dispatch parallel encoding on RenderFramePool.
+        auto frozen = builder.Freeze();
+        if (const auto *err = std::get_if<FrameError>(&frozen)) {
+            fail(*err);
+            return;
+        }
+        const auto compileStart   = Clock::now();
+        auto       compiled       = backend.CompileFrame(slot, std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen)));
+        enc->cpuTelemetry.compileMs = ElapsedMs(compileStart, Clock::now());
+        if (std::holds_alternative<FrameNoWork>(compiled)) {
+            for (const auto &feature : enc->features) {
+                feature.lease->registration.feature->OnFrameDiscarded(enc->sequence);
+            }
+            builder.Reset();
+            for (const auto &present : enc->presents) {
+                (void)backend.AbandonSurface(present.surface, present.acquireSerial);
+            }
+            enc->presents.clear();
+            const auto discarded = backend.DiscardFrameSlot(slot);
+            if (const auto *err = std::get_if<FrameError>(&discarded); err && err->code == FrameErrorCode::DEVICE_LOST) {
+                TransitionDeviceLost(enc->sequence, MapFrameError(*err));
+                return;
+            }
+            slotWaitBlocked = false;
+            FrameGraphTelemetry telemetry{};
+            telemetry.prepareWorkers        = init.prepareWorkers;
+            telemetry.encodeWorkers         = init.encodeWorkers;
+            telemetry.prepareChunks         = enc->cpuTelemetry.prepareChunks;
+            telemetry.prepareSerialFallback = enc->cpuTelemetry.prepareSerialFallback;
+            telemetry.applyMs               = enc->cpuTelemetry.applyMs;
+            telemetry.prepareMs             = enc->cpuTelemetry.prepareMs;
+            telemetry.buildGraphMs          = enc->cpuTelemetry.buildGraphMs;
+            telemetry.compileMs             = enc->cpuTelemetry.compileMs;
+            telemetry.totalCpuMs            = telemetry.applyMs + telemetry.prepareMs + telemetry.buildGraphMs + telemetry.compileMs;
+            telemetry.aliasingMode          = backend.GetTransientAliasingMode();
+            completedFrameCount.fetch_add(1u, std::memory_order_release);
+            PushEvent(FrameCompleted{enc->sequence, 0u, {}, {}, telemetry});
+            return;
+        }
+        if (const auto *err = std::get_if<FrameError>(&compiled)) {
+            fail(*err);
+            return;
+        }
+        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        auto dispatched = backend.DispatchEncode(plan, &threads->FramePool());
+        if (const auto *err = std::get_if<FrameError>(&dispatched)) {
+            plan.reset();
+            fail(*err);
+            return;
+        }
+        enc->dispatchTime = Clock::now();
+        enc->ticket       = std::get<EncodingTicket>(dispatched);
+        encodingQueue.push_back(std::move(enc));
+    }
+
+    void FrameOrchestrator::TryComposeAndDispatchEncode()
     {
         while (state.load(std::memory_order_acquire) == OrchestratorState::RUNNING && !readyPrepared.empty() &&
                encodingQueue.size() < init.maxInflightEncodes) {
-            uint32_t freeSlot = UINT32_MAX;
-            for (uint32_t i = 0; i < static_cast<uint32_t>(frameSlotBusy.size()); ++i) {
-                if (!frameSlotBusy[i]) {
-                    freeSlot = i;
-                    break;
-                }
-            }
-            if (freeSlot == UINT32_MAX) {
+            const bool useProductionPipeline = !readyPrepared.front().features.empty() || !init.allowHeadlessEmptySubmit;
+            if (useProductionPipeline && !encodingQueue.empty()) {
+                // Production features hold single-frame pending history between BuildView and OnFrameSubmitted/Discarded.
                 break;
             }
-
-            auto work = std::move(readyPrepared.front());
-            readyPrepared.pop_front();
-
-            // Build FrozenFrameGraph; minimized 0x0 native windows are skipped without blocking offscreen views/readbacks.
-            FrameGraphBuilder builder;
-            auto              enc = std::make_shared<EncodingSlotWork>();
-            enc->sequence         = work.sequence;
-            enc->slot             = freeSlot;
-            for (const auto &target : work.readbackTargets) {
-                if (target.image.IsValid() && target.extent.width > 0 && target.extent.height > 0) {
-                    const uint64_t  reqId = nextReadbackId++;
-                    ReadbackRequest req;
-                    req.requestId              = reqId;
-                    req.kind                   = ReadbackKind::IMAGE;
-                    req.image                  = target.image;
-                    req.extent                 = {target.extent.width, target.extent.height, 1u};
-                    req.subRange               = {0, 1, 0, 1, AspectFlagBit::COLOR_BIT};
-                    enc->readbackRequests.push_back(req);
-                    enc->readbackViewports[reqId] = target.viewport;
-                    enc->readbackMeta[reqId]      = {target.extent, target.format};
+            if (!useProductionPipeline) {
+                uint32_t freeSlot = UINT32_MAX;
+                for (uint32_t i = 0; i < static_cast<uint32_t>(headlessSlotBusy.size()); ++i) {
+                    if (!headlessSlotBusy[i]) {
+                        freeSlot = i;
+                        break;
+                    }
                 }
-            }
-            auto frozen = builder.Freeze();
-            if (const auto *err = std::get_if<FrameError>(&frozen)) {
-                PushEvent(RendererFailure{work.sequence, MapFrameError(*err)});
+                if (freeSlot == UINT32_MAX) {
+                    break;
+                }
+                auto work = std::move(readyPrepared.front());
+                readyPrepared.pop_front();
+
+                FrameGraphBuilder builder;
+                auto              enc = std::make_shared<EncodingWork>();
+                enc->sequence         = work.sequence;
+                enc->useRealSubmit    = false;
+                enc->headlessSlot     = freeSlot;
+                enc->cpuTelemetry     = work.cpuTelemetry;
+                for (const auto vpId : work.readbacks) {
+                    if (const auto it = work.outputVersions.find(vpId.index);
+                        it != work.outputVersions.end() && it->second->cpu.id == vpId && it->second->cpu.desc.kind == ViewportKind::OFFSCREEN &&
+                        it->second->image.IsValid() && it->second->cpu.desc.extent.width > 0 && it->second->cpu.desc.extent.height > 0) {
+                        const uint64_t  reqId = nextReadbackId++;
+                        ReadbackRequest req{};
+                        req.requestId = reqId;
+                        req.kind      = ReadbackKind::IMAGE;
+                        req.image     = it->second->image;
+                        req.extent    = {it->second->cpu.desc.extent.width, it->second->cpu.desc.extent.height, 1u};
+                        req.subRange  = {0, 1, 0, 1, AspectFlagBit::COLOR_BIT};
+                        enc->readbackRequests.push_back(req);
+                        enc->readbacks.push_back({reqId, vpId, it->second->cpu.desc.extent, it->second->cpu.desc.format});
+                    }
+                }
+                auto frozen = builder.Freeze();
+                if (const auto *err = std::get_if<FrameError>(&frozen)) {
+                    PushEvent(RendererFailure{work.sequence, MapFrameError(*err)});
+                    continue;
+                }
+                enc->headlessGraph         = std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
+                headlessSlotBusy[freeSlot] = true;
+                encodingQueue.push_back(enc);
+
+                struct EncodeTaskBox {
+                    FrameOrchestrator            *owner = nullptr;
+                    std::shared_ptr<EncodingWork> slotWork;
+                };
+                auto *box = new EncodeTaskBox{this, enc};
+                threads->FramePool().Schedule([box](ThreadContext &) {
+                    if (box->owner->init.onEncodeTask) {
+                        box->owner->init.onEncodeTask(box->slotWork->sequence, box->slotWork->headlessSlot);
+                    }
+                    box->slotWork->headlessDone.store(true, std::memory_order_release);
+                    box->owner->threads->Wakeup().Wake(CoordinatorWakeBit::ENCODE_DONE);
+                    delete box;
+                });
                 continue;
             }
-            enc->graph              = std::move(std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen));
-            frameSlotBusy[freeSlot] = true;
-            encodingQueue.push_back(enc);
 
-            // Dispatch async encoding onto RenderFramePool (overlapping with Prepare(N+1)!).
-            struct EncodeTaskBox {
-                BackendFrameOrchestrator         *owner = nullptr;
-                std::shared_ptr<EncodingSlotWork> slotWork;
-            };
-            auto *box     = new EncodeTaskBox{this, enc};
-            threads->FramePool().Schedule([box](ThreadContext &) {
-                if (box->owner->init.onEncodeTask) {
-                    box->owner->init.onEncodeTask(box->slotWork->sequence, box->slotWork->slot);
+            // Production path: lease BackendFrameSlot from IRenderBackend.
+            auto slotRes = backend.BeginFrameSlot();
+            if (std::holds_alternative<FrameBusy>(slotRes)) {
+                slotWaitBlocked = true;
+                break;
+            }
+            slotWaitBlocked = false;
+            if (const auto *err = std::get_if<FrameError>(&slotRes)) {
+                auto dropped = std::move(readyPrepared.front());
+                readyPrepared.pop_front();
+                if (err->code == FrameErrorCode::DEVICE_LOST) {
+                    TransitionDeviceLost(dropped.sequence, MapFrameError(*err));
+                } else {
+                    PushEvent(RendererFailure{dropped.sequence, MapFrameError(*err)});
                 }
-                box->slotWork->done.store(true, std::memory_order_release);
-                box->owner->threads->Wakeup().Wake(CoordinatorWakeBit::ENCODE_DONE);
-                delete box;
-            });
+                continue;
+            }
+            auto work = std::move(readyPrepared.front());
+            readyPrepared.pop_front();
+            ComposeProductionFrame(std::move(work), std::get<BackendFrameSlot>(slotRes));
         }
     }
 
-    void BackendFrameOrchestrator::TryApplyAndDispatchPrepare()
+    void FrameOrchestrator::TryApplyAndDispatchPrepare()
     {
         if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING || activePrepare ||
             readyPrepared.size() >= init.maxPendingPackets) {
             return;
         }
-        auto packet = packetQueue.TryPop();
-        if (!packet) {
+        QueuedPacket queued;
+        {
+            std::lock_guard lock(queueMutex);
+            if (pendingPackets.empty()) {
+                return;
+            }
+            queued = std::move(pendingPackets.front());
+            pendingPackets.pop_front();
+        }
+        auto          &packet     = *queued.packet;
+        const uint64_t seq        = packet.sequence;
+        const auto     applyStart = Clock::now();
+
+        if (!queued.resourceOps.empty() && resourceManager) {
+            const auto res = resourceManager->ApplyResourceOps(queued.resourceOps, lastSubmittedSerial);
+            for (auto &ev : resourceManager->DrainStateEvents()) {
+                PushEvent(std::move(ev));
+            }
+            if (const auto *err = std::get_if<FrameError>(&res)) {
+                if (err->code == FrameErrorCode::DEVICE_LOST) {
+                    TransitionDeviceLost(seq, MapFrameError(*err));
+                    return;
+                }
+                if (err->code == FrameErrorCode::INVALID_ARGUMENT) {
+                    PushEvent(RendererFailure{seq, RendererError{RendererErrorCode::INVALID_PACKET, err->message}});
+                    return;
+                }
+                PushEvent(RendererFailure{seq, MapFrameError(*err)});
+                return;
+            }
+        }
+
+        if (const auto err = ValidatePacketOnCoordinator(packet)) {
+            PushEvent(RendererFailure{seq, *err});
             return;
         }
-        const uint64_t seq = packet->sequence;
-        auto           applied = sceneStore.Apply(*packet, nullptr, false);
+
+        auto applied = sceneStore.Apply(packet, nullptr, true);
         if (!applied.Succeeded()) {
             PushEvent(RendererFailure{seq, applied.error.value_or(RendererError{RendererErrorCode::INVALID_PACKET, "Packet apply failed"})});
             return;
         }
+        features.Apply(packet);
         PushEvent(PacketApplied{seq});
-        ApplyViewportCommands(*packet, applied);
+
+        for (const auto changed : applied.changedScenes) {
+            std::erase(pausedScenes, changed);
+        }
+        for (size_t i = 0; i < packet.commands.size(); ++i) {
+            if (std::any_of(applied.skipped.begin(), applied.skipped.end(),
+                            [&](const auto &s) { return s.source == CommandSource::PACKET && s.commandIndex == i; })) {
+                continue;
+            }
+            std::visit(
+                [&](const auto &cmd) {
+                    using T = std::decay_t<decltype(cmd)>;
+                    if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
+                        if (const auto *v = sceneStore.FindView(cmd.id)) {
+                            std::erase(pausedScenes, v->desc.scene);
+                        }
+                    }
+                },
+                packet.commands[i]);
+        }
+        std::erase_if(pausedScenes, [&](SceneId id) { return !sceneStore.FindScene(id); });
+
+        ApplyViewportCommands(packet, applied);
         if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+            if (lastFailureEventSequence != seq) {
+                PushEvent(RendererFailure{seq, terminalError.value_or(RendererError{RendererErrorCode::DEVICE_LOST, "Device lost during viewport update"})});
+            }
+            return;
+        }
+        SnapshotOutputs(seq);
+        if (state.load(std::memory_order_acquire) != OrchestratorState::RUNNING) {
+            if (lastFailureEventSequence != seq) {
+                PushEvent(RendererFailure{seq, terminalError.value_or(RendererError{RendererErrorCode::DEVICE_LOST, "Device lost during output snapshot"})});
+            }
             return;
         }
 
-        // Track when Prepare(N+1) starts while Encode(N) is actively running!
         if (!encodingQueue.empty()) {
             overlappedPrepareCount.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -1525,13 +1911,35 @@ namespace sky::aurora {
         nextPrepareParity ^= 1u;
         threads->ResetPrepareArena(parity);
 
-        auto frozen = sceneStore.Freeze();
+        std::vector<ViewportId> geometryOutputs;
+        std::vector<ViewportId> conservativeOutputs;
+        for (const auto &ext : packet.extensions) {
+            if (ext.requireSceneGeometry) {
+                geometryOutputs.insert(geometryOutputs.end(), ext.outputs.begin(), ext.outputs.end());
+            }
+            if (ext.conservativeRasterVisibility) {
+                conservativeOutputs.insert(conservativeOutputs.end(), ext.outputs.begin(), ext.outputs.end());
+            }
+        }
+
+        auto resolvedResources = ResolveSceneResourceBindings(seq);
+        auto frozen            = sceneStore.Freeze();
         if (!frozen) {
             PushEvent(RendererFailure{seq, {RendererErrorCode::NOT_READY, "Scene store failed to freeze"}});
             return;
         }
-        auto emptyResources = std::make_shared<const std::vector<ResolvedResourceBinding>>();
-        auto built          = BuildPreparedSceneProgram(*frozen, emptyResources, 64u);
+        for (const auto &input : frozen->Views()) {
+            const auto clip = input.view.desc.projection * input.view.desc.view;
+            if (!std::all_of(std::begin(clip.v), std::end(clip.v), [](float value) { return std::isfinite(value); })) {
+                const auto id = input.view.desc.scene;
+                if (std::find(pausedScenes.begin(), pausedScenes.end(), id) == pausedScenes.end()) {
+                    pausedScenes.push_back(id);
+                    PushEvent(ScenePrepareFailed{id, seq, {RendererErrorCode::INVALID_ARGUMENT, "View projection overflows"}});
+                }
+            }
+        }
+        auto built = BuildPreparedSceneProgram(*frozen, std::move(resolvedResources), 64u, pausedScenes, geometryOutputs, conservativeOutputs,
+                                               resourceManager.get());
         if (const auto *err = std::get_if<RendererError>(&built)) {
             frozen.reset();
             sceneStore.WaitUntilUnfrozen();
@@ -1539,18 +1947,21 @@ namespace sky::aurora {
             return;
         }
 
-        auto prep      = std::make_unique<ActivePrepare>();
-        prep->sequence = seq;
-        prep->parity   = parity;
-        prep->frozen   = std::move(frozen);
-        prep->program  = std::move(std::get<PreparedSceneProgram>(built));
-        for (const auto vpId : packet->readbacks) {
-            if (const auto it = offscreenTargets.find(vpId.index);
-                it != offscreenTargets.end() && it->second.id == vpId && it->second.image.IsValid() && it->second.extent.width > 0 &&
-                it->second.extent.height > 0) {
-                prep->readbackTargets.push_back(ReadbackTargetSnapshot{vpId, it->second.image, it->second.extent, it->second.format});
-            }
-        }
+        auto prep               = std::make_unique<ActivePrepare>();
+        prep->sequence          = seq;
+        prep->parity            = parity;
+        prep->timeSeconds       = packet.timeSeconds;
+        prep->deltaSeconds      = packet.deltaSeconds;
+        prep->extensions        = std::move(packet.extensions);
+        prep->readbacks         = std::move(packet.readbacks);
+        prep->surfaceSnapshots  = latestSurfaceSnapshots;
+        prep->outputVersions    = outputs;
+        prep->features          = features.Snapshot(false);
+        prep->sceneExtensions   = features.SnapshotExtensions();
+        prep->frozen            = std::move(frozen);
+        prep->program           = std::move(std::get<PreparedSceneProgram>(built));
+        prep->cpuTelemetry.applyMs = ElapsedMs(applyStart, Clock::now());
+        prep->prepareStart      = Clock::now();
 
         auto kernel = std::move(prep->program.work.kernel);
         if (init.onPrepareTask) {
@@ -1566,15 +1977,26 @@ namespace sky::aurora {
         if (resourceManager) {
             resourceManager->BeginPrepareReadScope();
         }
-        auto               doneFlag = prep->done;
-        CoordinatorWakeup *wakeup   = &threads->Wakeup();
+        {
+            std::lock_guard lock(prepareCancelMutex);
+            prepareInFlight      = true;
+            cancelPendingPrepare = false;
+        }
+        auto               doneFlag  = prep->done;
+        CoordinatorWakeup *wakeup    = &threads->Wakeup();
         auto               submitted = prepareScheduler->Submit(
             *prep->frozen, prep->program.work.systems, std::move(kernel), prep->program.work.partitions, prep->program.work.outputs,
             [doneFlag = std::move(doneFlag), wakeup]() {
                 doneFlag->store(true, std::memory_order_release);
                 wakeup->Wake(CoordinatorWakeBit::PREPARE_DONE);
-            });
+            },
+            parity);
         if (!submitted.Accepted()) {
+            {
+                std::lock_guard lock(prepareCancelMutex);
+                prepareInFlight      = false;
+                cancelPendingPrepare = false;
+            }
             prep->frozen.reset();
             sceneStore.WaitUntilUnfrozen();
             if (resourceManager) {
@@ -1588,48 +2010,123 @@ namespace sky::aurora {
         {
             std::lock_guard lock(prepareCancelMutex);
             activePrepareToken = prep->group->GetCompletion();
+            if (cancelPendingPrepare && activePrepareToken) {
+                activePrepareToken->RequestCancel();
+                cancelPendingPrepare = false;
+            }
         }
         activePrepare = std::move(prep);
     }
 
-    void BackendFrameOrchestrator::ShutdownCoordinator()
+    void FrameOrchestrator::ShutdownCoordinator()
     {
         state.store(OrchestratorState::DRAINING, std::memory_order_release);
-        // Drain any active Prepare / Encode tasks first.
+        if (resourceHost) {
+            resourceHost->Close();
+        }
+        std::deque<QueuedPacket> droppedPackets;
+        {
+            std::lock_guard lock(queueMutex);
+            queueClosed = true;
+            droppedPackets.swap(pendingPackets);
+        }
+        if (terminalError) {
+            for (const auto &queued : droppedPackets) {
+                if (queued.packet) {
+                    PushEvent(RendererFailure{queued.packet->sequence, *terminalError});
+                }
+            }
+        }
+        droppedPackets.clear();
+
+        // Drain active Prepare and cancel/drain active Encodes cleanly.
         while (activePrepare || !encodingQueue.empty()) {
             FinalizeCompletedPrepare();
             for (auto it = encodingQueue.begin(); it != encodingQueue.end();) {
-                if ((*it)->done.load(std::memory_order_acquire)) {
-                    frameSlotBusy[(*it)->slot] = false;
-                    it                         = encodingQueue.erase(it);
+                if (!(*it)->useRealSubmit) {
+                    if ((*it)->headlessDone.load(std::memory_order_acquire)) {
+                        if ((*it)->headlessSlot < headlessSlotBusy.size()) {
+                            headlessSlotBusy[(*it)->headlessSlot] = false;
+                        }
+                        if (terminalError) {
+                            PushEvent(RendererFailure{(*it)->sequence, *terminalError});
+                        }
+                        it = encodingQueue.erase(it);
+                    } else {
+                        ++it;
+                    }
                 } else {
-                    ++it;
+                    (void)backend.CancelEncode((*it)->ticket);
+                    auto res = backend.TryCollectEncode((*it)->ticket);
+                    if (std::holds_alternative<FramePending>(res)) {
+                        ++it;
+                    } else {
+                        if (auto *rec = std::get_if<std::unique_ptr<RecordedFrame>>(&res)) {
+                            rec->reset();
+                        }
+                        for (const auto &present : (*it)->presents) {
+                            (void)backend.AbandonSurface(present.surface, present.acquireSerial);
+                        }
+                        if ((*it)->slot.IsValid()) {
+                            (void)backend.DiscardFrameSlot((*it)->slot);
+                        }
+                        for (const auto &feature : (*it)->features) {
+                            feature.lease->registration.feature->OnFrameDiscarded((*it)->sequence);
+                        }
+                        if (terminalError) {
+                            PushEvent(RendererFailure{(*it)->sequence, *terminalError});
+                        }
+                        it = encodingQueue.erase(it);
+                    }
                 }
             }
             if (activePrepare || !encodingQueue.empty()) {
-                (void)threads->Wakeup().Wait();
+                (void)threads->Wakeup().WaitFor(std::chrono::milliseconds(1));
+            }
+        }
+        if (terminalError) {
+            for (const auto &work : readyPrepared) {
+                PushEvent(RendererFailure{work.sequence, *terminalError});
             }
         }
         readyPrepared.clear();
+
         backend.WaitIdle();
         DrainAsyncAndGpuCompletions();
+        backend.WaitIdle();
         inflightGpu.clear();
         bufferedReadbacks.clear();
-        pendingSurfaceResizes.clear();
         ProcessPendingRetirements(backend.PollCompletedSerial());
 
-        for (const auto &[idx, target] : offscreenTargets) {
-            if (target.image.IsValid()) {
-                (void)backend.DestroyImage(target.image);
+        // Destroy all remaining viewport outputs & closing surfaces.
+        for (const auto &[idx, output] : outputs) {
+            if (output->image.IsValid()) {
+                (void)backend.DestroyImage(output->image);
+            }
+            if (output->surface.IsValid()) {
+                (void)backend.DestroySurface(output->surface);
             }
         }
-        offscreenTargets.clear();
-        for (const auto &[idx, target] : nativeSurfaces) {
-            if (target.surface.IsValid()) {
-                (void)backend.DestroySurface(target.surface);
+        outputs.clear();
+        for (const auto &[key, surf] : closingSurfaces) {
+            if (surf.IsValid()) {
+                (void)backend.DestroySurface(surf);
             }
         }
-        nativeSurfaces.clear();
+        closingSurfaces.clear();
+        closedSurfaces.clear();
+        latestSurfaceSnapshots.clear();
+        versionCache.clear();
+
+        features.Shutdown();
+        for (const auto retiredId : features.CollectRetired()) {
+            (void)RetireFeatureResources(retiredId, lastSubmittedSerial);
+            PushEvent(RenderFeatureRetired{retiredId});
+        }
+        (void)RetireAllFeatureResources(lastSubmittedSerial);
+        const uint32_t flushedFeatures = retirementQueue.FlushAll();
+        retiredCount.fetch_add(flushedFeatures, std::memory_order_relaxed);
+        samplerCache.Clear();
         backend.SetWakeupCallback({});
 
         if (resourceManager) {
@@ -1638,13 +2135,16 @@ namespace sky::aurora {
         }
         const uint32_t flushed = retirementQueue.FlushAll();
         retiredCount.fetch_add(flushed, std::memory_order_relaxed);
+        if (backendAnchor) {
+            backendAnchor->Detach();
+        }
         prepareScheduler.reset();
         threads->Shutdown();
         state.store(OrchestratorState::STOPPED, std::memory_order_release);
         PushEvent(RendererStopped{});
     }
 
-    void BackendFrameOrchestrator::RunLoop()
+    void FrameOrchestrator::RunLoop()
     {
         auto mgrCreated = RenderResourceManager::Create(backend, *threads, retirementQueue, init.resourceBudget);
         if (const auto *err = std::get_if<FrameError>(&mgrCreated)) {
@@ -1658,6 +2158,7 @@ namespace sky::aurora {
             return;
         }
         resourceManager = std::move(std::get<std::unique_ptr<RenderResourceManager>>(mgrCreated));
+        resourceManager->SetResourceHost(resourceHost);
         backend.SetWakeupCallback([this]() { threads->Wakeup().Wake(CoordinatorWakeBit::GPU_COMPLETED); });
         state.store(OrchestratorState::RUNNING, std::memory_order_release);
         {
@@ -1667,27 +2168,56 @@ namespace sky::aurora {
         startCv.notify_one();
 
         for (;;) {
+            SyncRuntimeSwitches();
             FinalizeCompletedPrepare();
             DrainAsyncAndGpuCompletions();
             TrySubmitReadyEncodes();
             TryComposeAndDispatchEncode();
             TryApplyAndDispatchPrepare();
 
-            if (shutdownRequested.load(std::memory_order_acquire)) {
-                break;
+            bool hasPendingPackets = false;
+            {
+                std::lock_guard lock(queueMutex);
+                hasPendingPackets = !pendingPackets.empty();
+            }
+            const bool running = (state.load(std::memory_order_acquire) == OrchestratorState::RUNNING);
+
+            if (shutdownRequested.load(std::memory_order_acquire) || (init.autoShutdownOnDeviceLost && !running)) {
+                // Drain accepted packets cleanly while healthy; exit immediately on terminal error or once drained.
+                if (!running || (!hasPendingPackets && !activePrepare && readyPrepared.empty() && encodingQueue.empty())) {
+                    break;
+                }
+                if (slotWaitBlocked) {
+                    backend.WaitIdle();
+                    DrainAsyncAndGpuCompletions();
+                    slotWaitBlocked = false;
+                }
             }
 
-            // Re-check once more in case non-blocking work completed during this pass; otherwise sleep with 0 idle wakeups!
-            const bool running          = (state.load(std::memory_order_acquire) == OrchestratorState::RUNNING);
-            const bool hasFreeFrameSlot = std::any_of(frameSlotBusy.begin(), frameSlotBusy.end(), [](bool busy) { return !busy; });
-            const bool canAdvanceNow    = (activePrepare && activePrepare->done->load(std::memory_order_acquire)) ||
-                                          (!encodingQueue.empty() && encodingQueue.front()->done.load(std::memory_order_acquire)) ||
-                                          (!inflightGpu.empty() && inflightGpu.front().serial <= backend.PollCompletedSerial()) ||
-                                          (threads->AsyncCompletions().PendingCount() > 0 && !activePrepare) ||
-                                          (running && !activePrepare && readyPrepared.size() < init.maxPendingPackets && !packetQueue.Empty()) ||
-                                          (running && !readyPrepared.empty() && encodingQueue.size() < init.maxInflightEncodes && hasFreeFrameSlot);
+            const bool hasFreeHeadless   = std::any_of(headlessSlotBusy.begin(), headlessSlotBusy.end(), [](bool busy) { return !busy; });
+            const bool nextIsProduction  = !readyPrepared.empty() && (!readyPrepared.front().features.empty() || !init.allowHeadlessEmptySubmit);
+            const bool canComposeNow     = running && !readyPrepared.empty() && encodingQueue.size() < init.maxInflightEncodes &&
+                                           (nextIsProduction ? (encodingQueue.empty() && !slotWaitBlocked) : hasFreeHeadless);
+            const bool encodeReadyToPoll = !encodingQueue.empty() &&
+                                           (encodingQueue.front()->useRealSubmit ? !encodingQueue.front()->polledPending
+                                                                                 : encodingQueue.front()->headlessDone.load(std::memory_order_acquire));
+            const bool gpuReadyToPoll    = !inflightGpu.empty() && !inflightGpu.front().useRealSubmit &&
+                                           inflightGpu.front().serial <= backend.PollCompletedSerial();
+            const bool canAdvanceNow     = (activePrepare && activePrepare->done->load(std::memory_order_acquire)) || encodeReadyToPoll ||
+                                           gpuReadyToPoll || (threads->AsyncCompletions().PendingCount() > 0 && !activePrepare) ||
+                                           (running && !activePrepare && readyPrepared.size() < init.maxPendingPackets && hasPendingPackets) ||
+                                           canComposeNow;
             if (!canAdvanceNow) {
-                (void)threads->Wakeup().Wait();
+                // Keep idle sleep completely unbounded (zero idle wakeups); poll while real GPU frames or retiring surfaces are pending.
+                const bool hasRealGpuWork = std::any_of(inflightGpu.begin(), inflightGpu.end(), [](const InflightGpuFrame &f) { return f.useRealSubmit; });
+                if (hasRealGpuWork || !closingSurfaces.empty() || !pendingRetirements.empty()) {
+                    (void)threads->Wakeup().WaitFor(std::chrono::milliseconds(1));
+                } else {
+                    (void)threads->Wakeup().Wait();
+                }
+                if (!encodingQueue.empty()) {
+                    encodingQueue.front()->polledPending = false;
+                }
             }
         }
         ShutdownCoordinator();

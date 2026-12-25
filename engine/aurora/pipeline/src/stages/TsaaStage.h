@@ -36,12 +36,20 @@ namespace sky::aurora {
             renderer.Disable(sequence, view);
         }
 
-        FrameOperationResult BuildMotionAndReactiveMask(FrameGraphBuildContext             &context,
-                                                        const PreparedViewData             &view,
-                                                        SceneTsaaRenderer::Session         &session,
-                                                        SceneBlackboard                    &blackboard,
-                                                        DrawBindingContext                 &drawBindings,
-                                                        std::span<const ResolvedRasterDraw> temporalDraws);
+        ViewObjectMotionInfo LookupObjectMotion(const SceneTsaaRenderer::Session                &session,
+                                                const PreparedObjectData                        &obj,
+                                                const std::shared_ptr<const RenderSkinningData> &skin,
+                                                const std::shared_ptr<const RenderInstanceData> &instances) const
+        {
+            return renderer.LookupObjectMotion(session, obj, skin, instances);
+        }
+
+        FrameOperationResult BuildMotionAndReactiveMask(FrameGraphBuildContext            &context,
+                                                        const PreparedViewData            &view,
+                                                        SceneTsaaRenderer::Session        &session,
+                                                        SceneBlackboard                   &blackboard,
+                                                        DrawBindingContext                &drawBindings,
+                                                        std::span<const PipelineSceneDraw> temporalDraws);
 
         FrameOperationResult Resolve(FrameGraphBuildContext     &context,
                                      SceneTsaaRenderer::Session &session,

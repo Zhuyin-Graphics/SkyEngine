@@ -4,57 +4,71 @@
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
 #include <gtest/gtest.h>
+#include <unordered_map>
 
 using namespace sky::aurora;
 
 namespace {
-    class ExternalShader final : public Shader {
-    public:
-        explicit ExternalShader(const ShaderReflection &value) : reflection(value)
-        {
-            reflection.kind           = ShaderReflectionKind::PROGRAM;
-            reflection.bindingModel   = ShaderBindingModel::VULKAN_DESCRIPTORS;
-            reflection.complete       = true;
-            reflection.stages         = ShaderStageFlagBit::FS;
-            reflection.declarations   = reflection.resources;
-            reflection.declaredBlocks = reflection.blocks;
-            for (auto &resource : reflection.resources) {
-                resource.stages           = ShaderStageFlagBit::FS;
-                resource.declarationOwner = "test/external-pass";
-                reflection.nativeBindings.push_back({resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding,
-                                                     ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
-            }
-            for (auto &resource : reflection.declarations)
-                resource.declarationOwner = "test/external-pass";
-            std::string error;
-            BuildShaderParameterTable(reflection, 1, {}, parameters, error);
-        }
-        const ShaderReflection &GetReflection() const override
-        {
-            return reflection;
-        }
-
-    private:
-        ShaderReflection reflection;
+    struct ExternalShaderRecord {
+        std::shared_ptr<ShaderReflection>     reflection;
+        std::shared_ptr<ShaderParameterTable> parameters;
     };
+
+    ExternalShaderRecord MakeExternalShaderRecord(const ShaderReflection &value)
+    {
+        auto refl            = std::make_shared<ShaderReflection>(value);
+        refl->kind           = ShaderReflectionKind::PROGRAM;
+        refl->bindingModel   = ShaderBindingModel::VULKAN_DESCRIPTORS;
+        refl->complete       = true;
+        refl->stages         = ShaderStageFlagBit::FS;
+        refl->declarations   = refl->resources;
+        refl->declaredBlocks = refl->blocks;
+        for (auto &resource : refl->resources) {
+            resource.stages           = ShaderStageFlagBit::FS;
+            resource.declarationOwner = "test/external-pass";
+            refl->nativeBindings.push_back({resource.set, resource.binding, ShaderStageFlagBit::FS, resource.binding,
+                                            ShaderNativeCategory::DESCRIPTOR, resource.set, resource.count});
+        }
+        for (auto &resource : refl->declarations)
+            resource.declarationOwner = "test/external-pass";
+        auto        params = std::make_shared<ShaderParameterTable>();
+        std::string error;
+        BuildShaderParameterTable(*refl, 1, {}, *params, error);
+        return {std::move(refl), std::move(params)};
+    }
+
     class ExternalPassServices final : public FrameGraphServices {
     public:
+        ShaderHandle RegisterShader(const ShaderReflection &value)
+        {
+            const ShaderHandle handle{nextShaderId++, 1, 1};
+            shaders.emplace(handle, MakeExternalShaderRecord(value));
+            return handle;
+        }
         const FrameBuildInputs &GetInputs() const override { return inputs; }
         std::optional<FrameRenderTarget> GetOutput(ViewportId) const override { return {}; }
         std::optional<GraphImageHandle> ResolveViewOutput(ViewOutputRef) const override { return {}; }
         std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &) const override { return {}; }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
+        std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
+        std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.reflection;
+        }
+        std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.parameters;
+        }
+        std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
         std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t = 0) override { return FrameError{FrameErrorCode::UNSUPPORTED}; }
         std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType) override
         {
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(sky::Name, Rect2D, PreparedDrawList, const ShaderVariant *) override
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameBuildInputs inputs;
+        FrameBuildInputs                                                                         inputs;
+        uint32_t                                                                                 nextShaderId = 1;
+        std::unordered_map<ShaderHandle, ExternalShaderRecord, BackendHandleHash<ShaderHandleTag>> shaders;
     };
 } // namespace
 
@@ -66,7 +80,7 @@ TEST(ExternalPass, IndependentLayoutsAndNamesLinkWithoutBuiltinPipeline)
     ExternalPassServices services;
     for (const auto *schema : {&test_pipeline::first::GetToonPassReflection(), &test_pipeline::second::GetToonPassReflection()}) {
         RasterDraw draw;
-        draw.shader = new ExternalShader(*schema);
+        draw.shader = services.RegisterShader(*schema);
         PassResourceBindings bindings(*schema);
         for (const auto &block : schema->blocks) {
             ASSERT_TRUE(

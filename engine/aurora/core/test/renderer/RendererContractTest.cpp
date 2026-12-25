@@ -1,5 +1,5 @@
 // Linking implementation libraries would invalidate this public-contract boundary test.
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderer.h>
@@ -14,11 +14,13 @@ static_assert(!std::is_convertible_v<ViewId, ViewportId>);
 static_assert(!std::is_convertible_v<SceneId, RenderEntityId>);
 static_assert(!std::is_copy_constructible_v<FramePacket>);
 static_assert(std::is_nothrow_move_constructible_v<FramePacket>);
+static_assert(!std::is_copy_constructible_v<BackendCompiledFrame>);
+static_assert(!std::is_copy_constructible_v<RecordedFrame>);
 static_assert(!std::is_copy_constructible_v<FrameCompileResult>);
 static_assert(!std::is_copy_constructible_v<FrameCollectResult>);
 static_assert(std::is_abstract_v<IRenderer>);
 static_assert(std::is_abstract_v<IRendererProvider>);
-static_assert(std::is_abstract_v<DeviceFrameContext>);
+static_assert(std::is_abstract_v<IRenderBackend>);
 static_assert(std::is_abstract_v<FrameGraphDeclarations>);
 static_assert(std::is_abstract_v<FrameGraphServices>);
 static_assert(std::is_base_of_v<FrameGraphDeclarations, FrameGraphBuildContext>);
@@ -48,9 +50,9 @@ PacketSubmitResult SubmitPacket(IRenderer &renderer, std::unique_ptr<FramePacket
     return renderer.TrySubmit(packet);
 }
 
-FrameCompileResult CompileGraph(DeviceFrameContext &context, const DeviceFrameLease &lease, std::shared_ptr<const FrozenFrameGraph> graph)
+FrameCompileResult CompileGraph(IRenderBackend &backend, const BackendFrameSlot &slot, std::shared_ptr<const FrozenFrameGraph> graph)
 {
-    return context.Compile(lease, std::move(graph));
+    return backend.CompileFrame(slot, std::move(graph));
 }
 
 int main()
@@ -59,8 +61,8 @@ int main()
     PreparedFrame        prepared;
     FrameBuildInputs     inputs;
     RendererCreateResult create;
-    FrameCompileResult   compile;
-    FrameCollectResult   collect;
+    BackendFrameSlot     slot;
+    (void)slot;
 
     RenderResourceHandlePool pool;
     const auto               tex = pool.AllocateTexture();

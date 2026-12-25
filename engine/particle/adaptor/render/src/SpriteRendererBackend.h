@@ -21,10 +21,10 @@ namespace sky::particle {
         void                         OnRetired() override;
 
     private:
-        aurora::ShaderPtr  spriteShader;
-        aurora::ShaderPtr  reactiveShader;
-        aurora::SamplerPtr spriteSampler;
-        aurora::SamplerPtr depthSampler;
+        aurora::ShaderHandle  spriteShader;
+        aurora::ShaderHandle  reactiveShader;
+        aurora::SamplerHandle spriteSampler;
+        aurora::SamplerHandle depthSampler;
         aurora::API        shaderBackend = aurora::API::DEFAULT;
         uint64_t           shaderEpoch   = 0u;
     };

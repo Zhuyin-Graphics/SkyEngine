@@ -1,21 +1,23 @@
 #include "D3D12GraphInternal.h"
 
+#include "D3D12BindlessTable.h"
 #include <D3D12Sampler.h>
 #include <algorithm>
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <common/RenderPassPlanner.h>
-#include <rdg/D3D12DeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
 
 namespace sky::aurora::d3d12_rdg {
-    std::variant<FrameError, D3D12ResolvedBindings> ResolveD3D12Bindings(D3D12Device                  &device,
-                                                                         D3D12DeviceFrameContext      &context,
-                                                                         const DeviceFrameLease       &lease,
-                                                                         D3D12Shader                  *shader,
-                                                                         const FrameBindingGroups     &groups,
-                                                                         std::span<D3D12Buffer *const> buffers,
-                                                                         std::span<D3D12Image *const>  images,
-                                                                         D3D12FrameEncoder            &encoder,
-                                                                         D3D12BindingCache            &cache)
+    std::variant<FrameError, D3D12ResolvedBindings> ResolveD3D12Bindings(D3D12Device                     &device,
+                                                                         D3D12RenderBackend              &backend,
+                                                                         BackendFrameSlot                 slot,
+                                                                         const ResolvedFrameGraphHandles &resolved,
+                                                                         D3D12Shader                     *shader,
+                                                                         const FrameBindingGroups        &groups,
+                                                                         std::span<D3D12Buffer *const>    buffers,
+                                                                         std::span<D3D12Image *const>     images,
+                                                                         D3D12FrameEncoder               &encoder,
+                                                                         D3D12BindingCache               &cache)
     {
         FrameComputePass proxy;
         proxy.groups                                                = groups;
@@ -41,7 +43,7 @@ namespace sky::aurora::d3d12_rdg {
                 std::count_if(passBindings.samplers.begin(), passBindings.samplers.end(), [&](const auto &b) { return b.set == set; }));
             D3D12_CPU_DESCRIPTOR_HANDLE descriptor{};
             if (materialize && count) {
-                auto allocated = context.AllocateDescriptors(lease, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<uint32_t>(count));
+                auto allocated = backend.AllocateDescriptors(slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<uint32_t>(count));
                 if (auto *error = std::get_if<FrameError>(&allocated))
                     return std::move(*error);
                 auto &range       = std::get<D3D12FrameDescriptors>(allocated);
@@ -52,31 +54,34 @@ namespace sky::aurora::d3d12_rdg {
                         snapshot.push_back({table.root, range.gpu});
                 }
             }
-            D3D12_CPU_DESCRIPTOR_HANDLE samplerDescriptor{};
             if (materialize && samplerCount) {
-                auto allocated = context.AllocateDescriptors(lease, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, samplerCount);
-                if (auto *error = std::get_if<FrameError>(&allocated))
-                    return std::move(*error);
-                auto &range       = std::get<D3D12FrameDescriptors>(allocated);
-                encoder.samplers  = range.heap;
-                samplerDescriptor = range.cpu;
-                for (const auto &table : root->GetDescriptorTables(set)) {
-                    if (table.sampler)
-                        snapshot.push_back({table.root, range.gpu});
+                std::vector<D3D12_SAMPLER_DESC> samplerDescs;
+                samplerDescs.reserve(samplerCount);
+                for (const auto &resource : shader->GetReflection().resources) {
+                    if (resource.set != set || resource.type != ShaderResourceType::SAMPLER)
+                        continue;
+                    const auto *binding = samplersLookup.Find(set, resource.binding);
+                    Sampler    *rawSmp  = binding ? resolved.FindSampler(binding->sampler) : nullptr;
+                    if (!rawSmp || rawSmp->GetDevice() != &device)
+                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid or foreign sampler handle"};
+                    samplerDescs.push_back(static_cast<const D3D12Sampler *>(rawSmp)->GetNativeDesc());
+                }
+                if (!samplerDescs.empty()) {
+                    auto allocated = backend.AcquireSamplerTable(slot, samplerDescs);
+                    if (auto *error = std::get_if<FrameError>(&allocated))
+                        return std::move(*error);
+                    auto &range      = std::get<D3D12SamplerTableAllocation>(allocated);
+                    encoder.samplers = range.heap;
+                    for (const auto &table : root->GetDescriptorTables(set)) {
+                        if (table.sampler)
+                            snapshot.push_back({table.root, range.gpu});
+                    }
                 }
             }
             for (const auto &resource : shader->GetReflection().resources) {
                 if (resource.set != set)
                     continue;
                 if (resource.type == ShaderResourceType::SAMPLER) {
-                    if (!materialize)
-                        continue;
-                    const auto *binding = samplersLookup.Find(set, resource.binding);
-                    if (!binding || !binding->sampler || binding->sampler->GetDevice() != &device)
-                        return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid compute sampler"};
-                    const auto &desc = static_cast<const D3D12Sampler *>(binding->sampler.Get())->GetNativeDesc();
-                    device.GetNativeHandle()->CreateSampler(&desc, samplerDescriptor);
-                    samplerDescriptor.ptr += device.GetNativeHandle()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                     continue;
                 }
                 if (resource.type == ShaderResourceType::SAMPLED_IMAGE || resource.type == ShaderResourceType::STORAGE_IMAGE) {
@@ -250,7 +255,7 @@ namespace sky::aurora::d3d12_rdg {
         const auto                &rpPlan = std::get<RenderPassPlan>(planned);
         FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
                                          rpPlan.transientInputAttachmentImages};
-        auto allocated = device.GetTransientPool().Acquire(data, analysis, lease.context.deviceEpoch, &hints);
+        auto allocated = device.GetTransientPool().Acquire(data, analysis, slot.epoch, &hints, &resolvedHandles);
         if (auto *error = std::get_if<FrameError>(&allocated))
             return std::move(*error);
         plan->resources               = std::move(std::get<FrameResourceBindings>(allocated));
@@ -261,6 +266,11 @@ namespace sky::aurora::d3d12_rdg {
         plan->encoder                 = std::make_unique<D3D12FrameEncoder>();
         encoder                       = plan->encoder.get();
         encoder->requiresDepthResolve = depthResolve;
+        // Pre-bind unified shader-visible resource and sampler heaps so bindless-only passes always see both heaps.
+        if (const auto *bindless = device.GetBindlessTable(); bindless && bindless->GetCapability() == BindlessCapability::INDEX_HEAP) {
+            encoder->resources = bindless->GetResourceHeap();
+            encoder->samplers  = bindless->GetSamplerHeap();
+        }
         buffers.resize(data.buffers.size());
         images.resize(data.images.size());
         heaps.resize(data.buffers.size());
@@ -298,7 +308,7 @@ namespace sky::aurora::d3d12_rdg {
             }
         }
         if (targets) {
-            auto allocation = context.AllocateDescriptors(lease, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets);
+            auto allocation = backend.AllocateDescriptors(slot, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets);
             if (auto *error = std::get_if<FrameError>(&allocation))
                 return std::move(*error);
             auto &range            = std::get<D3D12FrameDescriptors>(allocation);
@@ -306,7 +316,7 @@ namespace sky::aurora::d3d12_rdg {
             nextTarget             = range.cpu;
         }
         if (depthTargets) {
-            auto allocation = context.AllocateDescriptors(lease, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, depthTargets);
+            auto allocation = backend.AllocateDescriptors(slot, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, depthTargets);
             if (auto *error = std::get_if<FrameError>(&allocation))
                 return std::move(*error);
             auto &range           = std::get<D3D12FrameDescriptors>(allocation);
@@ -632,7 +642,7 @@ namespace sky::aurora::d3d12_rdg {
 
     std::optional<FrameError> D3D12CompileState::CompileRasterBindings(const RasterDraw &draw, D3D12Shader *shader, D3D12GraphDraw &native)
     {
-        auto bindings = ResolveD3D12Bindings(device, context, lease, shader, draw.groups, buffers, images, *encoder, bindingGroups);
+        auto bindings = ResolveD3D12Bindings(device, backend, slot, resolvedHandles, shader, draw.groups, buffers, images, *encoder, bindingGroups);
         if (const auto *error = std::get_if<FrameError>(&bindings))
             return *error;
         auto resolved = std::get<D3D12ResolvedBindings>(std::move(bindings));

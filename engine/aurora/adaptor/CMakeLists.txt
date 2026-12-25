@@ -31,6 +31,7 @@ sky_add_library(TARGET Aurora.Adaptor.Static STATIC
         include
     LINK_LIBS
         Aurora.Assets.Static
+        Aurora.WorldBridge.Interface
         Aurora.Core.Static
         Aurora.Pipeline.Static
         Aurora.RHI.Static

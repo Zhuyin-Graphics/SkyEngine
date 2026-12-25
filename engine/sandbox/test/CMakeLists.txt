@@ -53,6 +53,7 @@ sky_add_test(TARGET EditorRenderTest
         EditorSceneGeometryTrackerTest.cpp
         CpuViewportPickerTest.cpp
         UiSnapshotProducerTest.cpp
+        Stage4EditorSnapshotsPreviewOverlayTest.cpp
         main.cpp
     INCS
         ${CMAKE_CURRENT_SOURCE_DIR}/../render/src

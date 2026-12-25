@@ -19,13 +19,13 @@ using namespace sky::editor;
 namespace {
     class UiBuildCapture final : public FrameGraphBuildContext {
     public:
-        explicit UiBuildCapture(API backend)
+        explicit UiBuildCapture(API backend) : backendApi(backend)
         {
-            inputs.lease.context.backend = backend;
-            target.output.viewport       = {0, 1};
-            target.output.extent         = {256, 128};
-            target.color                 = {1, 0};
-            target.logicalToClip.v[5]    = -1;
+            inputs.slot               = {0, 1, 1};
+            target.output.viewport    = {0, 1};
+            target.output.extent      = {256, 128};
+            target.color              = {1, 0};
+            target.logicalToClip.v[5] = -1;
         }
         const FrameBuildInputs &GetInputs() const override
         {
@@ -43,15 +43,24 @@ namespace {
         {
             return GraphImageHandle{1, 1};
         }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &code) override
+        std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &code) override
         {
             // This CPU capture varies coordinate conventions without creating a native shader.
             EXPECT_EQ(code.backend, API::METAL);
-            return ShaderPtr(new Shader);
+            shaderReflection = std::make_shared<ShaderReflection>(code.reflection);
+            return ShaderHandle{1, 1, 1};
         }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &) override
+        std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle) const noexcept override
         {
-            return SamplerPtr(new Sampler);
+            return shaderReflection;
+        }
+        std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &) override
+        {
+            return SamplerHandle{1, 1, 1};
+        }
+        std::optional<BackendSamplerDesc> GetSamplerDesc(SamplerHandle) const noexcept override
+        {
+            return BackendSamplerDesc{};
         }
         std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t = 0) override
         {
@@ -64,11 +73,6 @@ namespace {
         std::variant<FrameError, RasterUniformBinding> WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType) override
         {
             ADD_FAILURE() << "UI pass has no uniform buffers";
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>> ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *) override
-        {
-            ADD_FAILURE() << "UI pass has no scene extraction";
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
         std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &) override
@@ -117,7 +121,9 @@ namespace {
             ADD_FAILURE() << "UI pass has no compute work";
             return FrameError{FrameErrorCode::UNSUPPORTED};
         }
-        FrameBuildInputs             inputs;
+        API                                     backendApi = API::VULKAN;
+        std::shared_ptr<const ShaderReflection> shaderReflection;
+        FrameBuildInputs                        inputs;
         FrameRenderTarget            target;
         std::vector<RenderUiVertex>  vertices;
         std::vector<FrameRasterPass> rasters;
@@ -148,6 +154,12 @@ TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRo
         snapshot.draws.push_back({.firstIndex = 0, .indexCount = 3, .clip = clip, .image = white});
     const auto encoded = EncodeRenderUiSnapshot(Name("ui.clip"), snapshot);
     ASSERT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
+    const auto &encodedPayload = std::get<FrameExtensionPayload>(encoded);
+    EXPECT_TRUE(encodedPayload.bytes.empty());
+    const auto *typedSnapshot = CastExtensionSnapshot<RenderUiSnapshot>(encodedPayload.snapshot);
+    ASSERT_NE(typedSnapshot, nullptr);
+    const auto originalVertices = typedSnapshot->vertices;
+    const auto originalDraws    = typedSnapshot->draws;
     constexpr std::string_view     source = R"MSL(
         #include <metal_stdlib>
         using namespace metal;
@@ -206,6 +218,9 @@ TEST(UiRenderFeature, MetalDx12AndVulkanKeepTopAndBottomClipsInTheSamePhysicalRo
         }
         ASSERT_EQ(context.vertices.size(), 3u);
         EXPECT_EQ(context.vertices.front().y, 1.f);
+        ASSERT_EQ(typedSnapshot->vertices.size(), originalVertices.size());
+        EXPECT_EQ(std::memcmp(typedSnapshot->vertices.data(), originalVertices.data(), originalVertices.size() * sizeof(RenderUiVertex)), 0);
+        EXPECT_EQ(typedSnapshot->draws.size(), originalDraws.size());
         UiBuildCapture   emptyContext(backend);
         RenderUiSnapshot emptySnapshot;
         emptySnapshot.output    = emptyContext.target.output.viewport;

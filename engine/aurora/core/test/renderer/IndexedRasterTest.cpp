@@ -12,9 +12,12 @@
 #include <aurora/renderer/PassResourceBindings.h>
 
 #include "graph/FrameGraphBuilder.h"
-#include "graph/PreparedRaster.h"
 #include "prepare/PreparedScene.h"
-#include "resource/ResourceUploader.h"
+#include "resource/RenderResourceManager.h"
+#include "RenderThreadSystem.h"
+#include <aurora/pipeline/MaterialBindingCache.h>
+#include <aurora/pipeline/SceneDynamicBatchUploader.h>
+#include <aurora/renderer/RenderResourceHost.h>
 #include <D3D12Device.h>
 #include <VulkanInstance.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
@@ -23,27 +26,6 @@
 #include <d3d12sdklayers.h>
 
 namespace {
-    std::variant<FrameError, PreparedRasterView> ResolveTestRaster(Device                                 &device,
-                                                                   DeviceFrameContext                     &context,
-                                                                   const DeviceFrameLease                 &lease,
-                                                                   FrameGraphBuilder                      &builder,
-                                                                   const PreparedViewData                 &view,
-                                                                   const FrozenResourceCatalog            &resources,
-                                                                   std::span<const PreparedMeshLayout>     meshes,
-                                                                   std::span<const PreparedMaterialLayout> materials,
-                                                                   Rect2D                                  scissor)
-    {
-        std::vector<PreparedMaterialTechniques> techniques;
-        for (const auto &material : materials)
-            techniques.push_back({material.resource, {{Name("opaque"), material}}});
-        auto indexed = BuildPreparedRasterIndex(resources, meshes, techniques);
-        if (const auto *error = std::get_if<FrameError>(&indexed))
-            return *error;
-        return ResolvePreparedRaster(device, context, lease, builder, view.view.scene, view.draws,
-                                     view.skinning ? std::span{*view.skinning} : std::span<const std::shared_ptr<const RenderSkinningData>>{},
-                                     std::get<PreparedRasterIndex>(indexed), Name("opaque"), scissor);
-    }
-    constexpr uint64_t epoch                           = 127;
     HRESULT (*depthClose)(ID3D12GraphicsCommandList *) = nullptr;
     uint32_t depthCloseCalls                           = 0;
     HRESULT  FailSecondDepthClose(ID3D12GraphicsCommandList *command)
@@ -52,8 +34,8 @@ namespace {
     }
     struct Probe {
         std::shared_ptr<const FrozenFrameGraph> graph;
-        BufferPtr                               readback;
-        ResourceUploadBatch                     upload;
+        BufferHandle                            readback;
+        uint64_t                                readbackSize = 256;
     };
     struct PipelineProbe {
         explicit PipelineProbe(Device &device)
@@ -140,62 +122,82 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.deviceEpoch = epoch;
-            info.parallelNum = 3;
+            workerCount = 3;
             ResetContext();
-            shaders[0] = ShaderOf(false);
-            shaders[1] = ShaderOf(true);
-            ASSERT_TRUE(shaders[0] && shaders[1]);
         }
         void TearDown() override
         {
-            uploader.reset();
-            catalog.reset();
+            ShutdownResources();
             context.reset();
+            pool.reset();
             shaders = {};
             debug.Reset();
             gputest::ReleaseSharedDevice(device);
             device = nullptr;
         }
+        void ShutdownResources()
+        {
+            ownedMeshes.clear();
+            if (resourceHost) {
+                resourceHost->Close();
+                resourceHost.reset();
+            }
+            if (resourceManager) {
+                resourceManager->Shutdown();
+                resourceManager.reset();
+            }
+            resourceThreads.reset();
+        }
         void ResetContext()
         {
+            ShutdownResources();
             context.reset();
-            context.reset(device->CreateFrameContext(info));
+            pool.reset();
+            if (workerCount > 1)
+                pool = std::make_unique<ThreadPool>(workerCount);
+            context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
+            shaders[0] = ShaderOf(false);
+            shaders[1] = ShaderOf(true);
+            ASSERT_TRUE(shaders[0].IsValid() && shaders[1].IsValid());
         }
-        ShaderPtr ShaderOf(bool alternate)
+        void InitResourceManager()
+        {
+            ShutdownResources();
+            auto threads = RenderThreadSystem::Create({.frameWorkers = 1, .backgroundWorkers = 1});
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threads));
+            resourceThreads = std::move(std::get<std::unique_ptr<RenderThreadSystem>>(threads));
+            auto created    = RenderResourceManager::Create(*context, *resourceThreads, retirementQueue);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(created));
+            resourceManager = std::move(std::get<std::unique_ptr<RenderResourceManager>>(created));
+            resourceHost    = RenderResourceHost::Create();
+            resourceManager->SetResourceHost(resourceHost);
+        }
+        ShaderHandle ShaderOf(bool alternate)
         {
             const auto source = std::string(alternate ? "#define MATERIAL_BINDING 1\n" : "#define MATERIAL_BINDING 0\n") + kGpuIndexedSource;
-            const auto vs     = CompileGpuFunction(*device, source, ShaderStageFlagBit::VS, "VSMain");
-            const auto fs     = CompileGpuFunction(*device, source, ShaderStageFlagBit::FS, "FSMain");
-            if (!vs || !fs)
-                return {};
-            Shader::Descriptor descriptor{};
-            descriptor.vs              = vs.Get();
-            descriptor.ps              = fs.Get();
-            descriptor.bindingPolicies = {{0, 0}, {2, 0}};
-            return ShaderPtr(device->CreateShader(descriptor));
+            return CompileGpuGraphicsShader(*context, source, "VSMain", "FSMain", {{0, 0}, {2, 0}});
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            auto result = context->TryBeginSlot();
-            EXPECT_TRUE(std::holds_alternative<DeviceFrameLease>(result));
-            auto *lease = std::get_if<DeviceFrameLease>(&result);
-            return lease ? *lease : DeviceFrameLease{};
+            auto result = context->BeginFrameSlot();
+            EXPECT_TRUE(std::holds_alternative<BackendFrameSlot>(result));
+            auto *lease = std::get_if<BackendFrameSlot>(&result);
+            return lease ? *lease : BackendFrameSlot{};
         }
-        GraphBufferHandle Import(FrameGraphBuilder &builder, BufferPtr buffer, CopyBufferState state, bool initialized)
+        GraphBufferHandle Import(FrameGraphBuilder &builder, BufferHandle buffer, CopyBufferState state, bool initialized)
         {
-            auto result = builder.Import(buffer, state, state, initialized);
+            auto result = ImportBackendBuffer(builder, *context, buffer, state, state, initialized);
             EXPECT_TRUE(std::holds_alternative<GraphBufferHandle>(result));
             auto *handle = std::get_if<GraphBufferHandle>(&result);
             return handle ? *handle : GraphBufferHandle{};
         }
-        FrameBufferSlice Uniform(const DeviceFrameLease &lease, std::array<float, 4> values)
+        BackendUploadSlice Uniform(const BackendFrameSlot &lease, std::array<float, 4> values)
         {
-            auto result = context->WriteFrameBuffer(lease, FrameBufferKind::UNIFORM, std::as_bytes(std::span{values}));
-            EXPECT_TRUE(std::holds_alternative<FrameBufferSlice>(result));
-            auto *slice = std::get_if<FrameBufferSlice>(&result);
-            return slice ? *slice : FrameBufferSlice{};
+            auto result = WriteUploadSlice(*context, lease, std::as_bytes(std::span{values}), 256);
+            EXPECT_TRUE(std::holds_alternative<BackendUploadSlice>(result));
+            auto *slice = std::get_if<BackendUploadSlice>(&result);
+            return slice ? *slice : BackendUploadSlice{};
         }
         GraphImageHandle ImageOf(FrameGraphBuilder &builder, bool depth)
         {
@@ -205,17 +207,19 @@ namespace {
             image.descriptor.usage =
                 depth ? ImageUsageFlags(ImageUsageFlagBit::DEPTH_STENCIL) : ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
             image.final = depth ? ImageLayout::DEPTH_STENCIL_ATTACHMENT : ImageLayout::TRANSFER_SRC;
-            image.image = ImagePtr(device->CreateImage(image.descriptor));
-            EXPECT_TRUE(image.image);
+            image.image = CreateBackendImage(*context, image.descriptor);
+            EXPECT_TRUE(image.image.IsValid());
             auto result = builder.Import(std::move(image));
             EXPECT_TRUE(std::holds_alternative<GraphImageHandle>(result));
             auto *handle = std::get_if<GraphImageHandle>(&result);
             return handle ? *handle : GraphImageHandle{};
         }
-        Probe MakeGraph(const DeviceFrameLease &lease, IndexType type = IndexType::U16, uint32_t count = 70, bool upload = false, bool split = false)
+        Probe MakeGraph(const BackendFrameSlot &lease, IndexType type = IndexType::U16, uint32_t count = 70, bool split = false)
         {
-            Probe                result;
-            FrameGraphBuilder    builder;
+            Probe             result;
+            FrameGraphBuilder builder;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[0])));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[1])));
             std::vector<uint8_t> geometry(128);
             const float          positions[] = {-1, -1, -1, 3, 3, -1};
             const float          colors[]    = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
@@ -225,38 +229,13 @@ namespace {
             std::memcpy(geometry.data() + 32, colors, sizeof(colors));
             std::memcpy(geometry.data() + 80, indices16, sizeof(indices16));
             std::memcpy(geometry.data() + 96, indices32, sizeof(indices32));
-            GraphBufferHandle mesh;
-            if (upload) {
-                const SceneId           scene{0, 1};
-                const RenderEntityRef   entity{scene, {0, 1}};
-                const RenderResourceKey key{Uuid::CreateWithSeed(127), 1, 1, epoch};
-                RenderMeshDesc        meshDesc;
-                meshDesc.mesh = {key, 1};
-                CpuSceneStore store;
-                FramePacket   packet;
-                packet.sequence = 1;
-                packet.commands = {CreateScene{scene, {}}, CreateRenderEntity{entity, RenderIdentityMatrix(), {}, meshDesc}};
-                EXPECT_TRUE(store.Apply(packet).Succeeded());
-                catalog  = std::move(std::get<std::unique_ptr<ResourceCatalog>>(ResourceCatalog::Create({epoch})));
-                uploader = std::move(std::get<std::unique_ptr<ResourceUploader>>(ResourceUploader::Create(*device, *context, *catalog)));
-                const auto            requested = catalog->Request(store, {entity, ResourceBindingSlot::MESH, 1, 1}, false);
-                const auto            ticket    = std::get<ResourceRequest>(requested).ticket;
-                RenderResourcePayload payload{key, Name("indexed-mesh-v1"), std::move(geometry), {}};
-                EXPECT_FALSE(catalog->Supply(ticket, payload));
-                auto prepared = uploader->Prepare(lease, builder, std::span{&ticket, 1});
-                EXPECT_TRUE(std::holds_alternative<ResourceUploadBatch>(prepared));
-                result.upload = std::move(std::get<ResourceUploadBatch>(prepared));
-                mesh          = std::get<GraphBufferHandle>(uploader->ResolveInGraph(result.upload.id, ticket, builder));
-            } else {
-                auto               written = context->WriteFrameBuffer(lease, FrameBufferKind::STAGING, std::as_bytes(std::span{geometry}), 4);
-                auto              &slice   = std::get<FrameBufferSlice>(written);
-                auto               source  = Import(builder, slice.buffer, CopyBufferState::HOST_WRITE, true);
-                Buffer::Descriptor desc;
-                desc.size  = geometry.size();
-                desc.usage = BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX;
-                mesh       = Import(builder, BufferPtr(device->CreateBuffer(desc)), CopyBufferState::COMMON, false);
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({source, mesh, slice.offset, 0, desc.size})));
-            }
+            auto  written = WriteUploadSlice(*context, lease, std::as_bytes(std::span{geometry}), 4);
+            auto &slice   = std::get<BackendUploadSlice>(written);
+            auto  source  = Import(builder, slice.buffer, CopyBufferState::HOST_WRITE, true);
+            auto  meshBuf = CreateBackendBuffer(*context, geometry.size(),
+                                                BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX);
+            auto  mesh    = Import(builder, meshBuf, CopyBufferState::COMMON, false);
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({source, mesh, slice.offset, 0, geometry.size()})));
             const auto      left     = Uniform(lease, {0, 0, .2f, 0});
             const auto      right    = Uniform(lease, {0, 0, .6f, 0});
             const auto      middle   = Uniform(lease, {0, 0, .4f, 0});
@@ -293,65 +272,68 @@ namespace {
                     pass.load        = LoadOp::LOAD;
                     pass.depth->load = LoadOp::LOAD;
                 }
-                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+                const auto refl = context->GetShaderReflection(draw.shader);
+                EXPECT_TRUE(refl != nullptr);
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(bindings))));
                 pass.draws.push_back(std::move(draw));
             }
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-            Buffer::Descriptor readback;
-            readback.size          = 8 * 8 * 4;
-            readback.usage         = BufferUsageFlagBit::TRANSFER_DST;
-            readback.memory        = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-            result.readback        = BufferPtr(device->CreateBuffer(readback));
+            const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+            result.readbackSize    = 8 * 8 * 4;
+            result.readback        = CreateBackendBuffer(*context, result.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
             const auto      output = Import(builder, result.readback, CopyBufferState::HOST_READ, false);
             BufferImageCopy region;
             region.imageExtent = {8, 8, 1};
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({output, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, readback.size})));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, result.readbackSize})));
             result.graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
             return result;
         }
-        std::unique_ptr<RecordedFrame> Record(const DeviceFrameLease &lease, const Probe &probe)
+        std::unique_ptr<RecordedFrame> Record(const BackendFrameSlot &lease, const Probe &probe)
         {
-            auto  compiled = context->Compile(lease, probe.graph);
+            auto  compiled = context->CompileFrame(lease, probe.graph);
             auto *plan     = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled);
             if (!plan) {
                 if (auto *error = std::get_if<FrameError>(&compiled))
                     ADD_FAILURE() << static_cast<int>(error->code) << " " << error->message << " " << error->cause.nativeCode;
                 return {};
             }
-            EXPECT_TRUE(
-                std::holds_alternative<FrameError>(context->WriteFrameBuffer(lease, FrameBufferKind::UNIFORM, std::as_bytes(std::span("frozen")))));
+            EXPECT_TRUE(std::holds_alternative<FrameError>(context->AllocateFrameUpload(lease, 6, 256)));
             if (afterCompile)
                 afterCompile();
-            auto dispatch = context->Dispatch(*plan);
+            auto dispatch = context->DispatchEncode(*plan, pool.get());
             EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatch));
             if (!std::holds_alternative<EncodingTicket>(dispatch))
                 return {};
             const auto ticket    = std::get<EncodingTicket>(dispatch);
-            auto       collected = context->TryCollect(ticket);
+            auto       collected = context->TryCollectEncode(ticket);
             const auto start     = std::chrono::steady_clock::now();
             const auto deadline  = start + 5s;
             while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
                 gputest::PollWait(start);
-                collected = context->TryCollect(ticket);
+                collected = context->TryCollectEncode(ticket);
             }
             EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
             auto *recorded = std::get_if<std::unique_ptr<RecordedFrame>>(&collected);
             return recorded ? std::move(*recorded) : nullptr;
         }
+        FrameSubmitResult SubmitWithReadback(std::unique_ptr<RecordedFrame> &recording, const Probe &probe, uint64_t requestId = 1)
+        {
+            const std::array<ReadbackRequest, 1> readbacks{MakeBufferReadback(probe.readback, probe.readbackSize, 0, requestId)};
+            return context->SubmitFrame(recording, {}, readbacks);
+        }
         void Complete(uint32_t expected)
         {
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
             std::array<FrameCompletion, 4> completed;
-            const auto                     count = uploader ? uploader->PollCompleted(completed) : context->PollCompleted(completed);
+            const auto                     count = context->PollCompletedFrames(completed);
             ASSERT_EQ(count, expected);
             for (uint32_t i = 0; i < count; ++i)
                 EXPECT_EQ(completed[i].status, FrameCompletionStatus::COMPLETE);
         }
-        void Pixels(const Probe &probe, bool blueRight = true)
+        void CheckPixels(std::span<const uint8_t> bytes, bool blueRight = true)
         {
-            auto *bytes = probe.readback->Map();
-            ASSERT_TRUE(bytes);
+            ASSERT_GE(bytes.size(), 256u);
             for (uint32_t y = 0; y < 8; ++y)
                 for (uint32_t x = 0; x < 8; ++x) {
                     const uint32_t offset = (y * 8 + x) * 4;
@@ -360,23 +342,32 @@ namespace {
                     EXPECT_EQ(bytes[offset + 2], x >= 4 && blueRight ? 255 : 0);
                     EXPECT_EQ(bytes[offset + 3], 255);
                 }
-            probe.readback->UnMap();
         }
-        Device                             *device = nullptr;
-        DeviceFrameContextInitInfo          info;
-        std::unique_ptr<DeviceFrameContext> context;
-        std::array<ShaderPtr, 2>            shaders;
-        ComPtr<ID3D12InfoQueue>             debug;
-        std::unique_ptr<ResourceCatalog>    catalog;
-        std::unique_ptr<ResourceUploader>   uploader;
-        std::function<void()>               afterCompile;
+        void Pixels(bool blueRight = true, uint64_t requestId = 1)
+        {
+            const auto bytes = TakeReadbackBytes(*context, requestId);
+            CheckPixels(bytes, blueRight);
+        }
+        Device                           *device      = nullptr;
+        RenderBackendInit                 info;
+        uint32_t                          workerCount = 3;
+        std::unique_ptr<ThreadPool>       pool;
+        std::unique_ptr<IRenderBackend>   context;
+        std::array<ShaderHandle, 2>       shaders;
+        ComPtr<ID3D12InfoQueue>                debug;
+        SerialRetirementQueue                  retirementQueue;
+        std::unique_ptr<RenderThreadSystem>    resourceThreads;
+        std::unique_ptr<RenderResourceManager> resourceManager;
+        std::shared_ptr<RenderResourceHost>    resourceHost;
+        std::vector<RenderMesh>                ownedMeshes;
+        std::function<void()>                  afterCompile;
     };
 } // namespace
 
 TEST_P(IndexedRaster, MultiStreamIndexTypesAndViewsMatchSerialAndParallel)
 {
     for (auto workers : {1u, 3u}) {
-        info.parallelNum = workers;
+        workerCount = workers;
         ResetContext();
         std::array<Probe, 2> probes;
         for (uint32_t i = 0; i < probes.size(); ++i) {
@@ -387,11 +378,15 @@ TEST_P(IndexedRaster, MultiStreamIndexTypesAndViewsMatchSerialAndParallel)
             EXPECT_EQ(std::get<FrameGraphAnalysis>(analyzed).livePasses.size(), 3u);
             auto recording = Record(lease, probes[i]);
             ASSERT_TRUE(recording);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probes[i], i + 1)));
         }
         Complete(2);
-        for (const auto &probe : probes)
-            Pixels(probe);
+        const auto readbacks = context->ConsumeCompletedReadbacks();
+        ASSERT_EQ(readbacks.size(), 2u);
+        for (const auto &rb : readbacks) {
+            EXPECT_TRUE(rb.succeeded);
+            CheckPixels(rb.payload);
+        }
     }
 }
 
@@ -400,7 +395,6 @@ TEST_P(IndexedRaster, PipelineCacheReusesAcrossFramesAndSeparatesStateAndEpoch)
     PipelineProbe native(*device);
     for (uint32_t frame = 0; frame < 4; ++frame) {
         if (frame == 3) {
-            ++info.deviceEpoch;
             ResetContext();
         }
         native.frozen    = false;
@@ -415,9 +409,9 @@ TEST_P(IndexedRaster, PipelineCacheReusesAcrossFramesAndSeparatesStateAndEpoch)
         auto recording = Record(lease, probe);
         ASSERT_TRUE(recording);
         EXPECT_EQ(native.pipelines.load(), frame < 2 ? 2u : frame == 2 ? 3u : 5u);
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
         Complete(1);
-        Pixels(probe);
+        Pixels();
         EXPECT_EQ(native.lateWrites.load(), 0u);
     }
 }
@@ -425,22 +419,22 @@ TEST_P(IndexedRaster, PipelineCacheReusesAcrossFramesAndSeparatesStateAndEpoch)
 TEST_P(IndexedRaster, DepthLoadAcrossScopesPreservesOcclusion)
 {
     const auto lease     = Begin();
-    auto       probe     = MakeGraph(lease, IndexType::U16, 70, false, true);
+    auto       probe     = MakeGraph(lease, IndexType::U16, 70, true);
     auto       recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe);
+    Pixels();
 }
 
 TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
 {
-    info.inflightNum = 1;
+    info.inflightFrames = 1;
     std::array<std::vector<uint8_t>, 2> serialPixels;
     uint32_t                            supported = 0;
     for (auto samples : {SampleCount::X2, SampleCount::X4, SampleCount::X8}) {
         for (auto workers : {1u, 3u}) {
-            info.parallelNum = workers;
+            workerCount = workers;
             ResetContext();
             std::array<uint32_t, 2> passed{};
             for (uint32_t mode = 0; mode < 2; ++mode) {
@@ -530,12 +524,12 @@ TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
                             *out = {};
                             return S_OK;
                         };
-                        auto unsupported = context->Compile(lease, probe.graph);
+                        auto unsupported = context->CompileFrame(lease, probe.graph);
                         fn               = saved;
                         ASSERT_TRUE(std::holds_alternative<FrameError>(unsupported));
                         EXPECT_EQ(std::get<FrameError>(unsupported).code, FrameErrorCode::UNSUPPORTED);
                         fn.options2 = [](ID3D12Device *, D3D12_FEATURE_DATA_D3D12_OPTIONS2 *) -> HRESULT { return E_OUTOFMEMORY; };
-                        auto failed = context->Compile(lease, probe.graph);
+                        auto failed = context->CompileFrame(lease, probe.graph);
                         fn          = saved;
                         ASSERT_TRUE(std::holds_alternative<FrameError>(failed));
                         EXPECT_EQ(std::get<FrameError>(failed).cause.nativeCode, static_cast<int64_t>(E_OUTOFMEMORY));
@@ -546,7 +540,7 @@ TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
                         };
                         fn.createList1 = [](ID3D12Device *, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator *,
                                             ID3D12GraphicsCommandList1 **) -> HRESULT { return E_NOINTERFACE; };
-                        unsupported    = context->Compile(lease, probe.graph);
+                        unsupported    = context->CompileFrame(lease, probe.graph);
                         fn             = saved;
                         ASSERT_TRUE(std::holds_alternative<FrameError>(unsupported));
                         EXPECT_EQ(std::get<FrameError>(unsupported).code, FrameErrorCode::UNSUPPORTED);
@@ -560,16 +554,16 @@ TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
                             static_cast<VkPhysicalDeviceDepthStencilResolveProperties *>(out->pNext)->supportedDepthResolveModes =
                                 VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
                         };
-                        auto unsupported                  = context->Compile(lease, probe.graph);
+                        auto unsupported                  = context->CompileFrame(lease, probe.graph);
                         fn.vkGetPhysicalDeviceProperties2 = saved;
                         ASSERT_TRUE(std::holds_alternative<FrameError>(unsupported));
                         EXPECT_EQ(std::get<FrameError>(unsupported).code, FrameErrorCode::UNSUPPORTED);
                         EXPECT_EQ(native.GetTransientPool().GetStats().allocations, before);
                     }
                 }
-                auto compiled = context->Compile(lease, probe.graph);
+                auto compiled = context->CompileFrame(lease, probe.graph);
                 if (const auto *error = std::get_if<FrameError>(&compiled); error && error->code == FrameErrorCode::UNSUPPORTED) {
-                    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+                    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
                     continue;
                 }
                 ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
@@ -580,36 +574,34 @@ TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
                     depthClose          = fn.closeList;
                     depthCloseCalls     = 0;
                     fn.closeList        = FailSecondDepthClose;
-                    auto failedDispatch = context->Dispatch(plan);
+                    auto failedDispatch = context->DispatchEncode(plan, pool.get());
                     fn.closeList        = depthClose;
                     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(failedDispatch));
-                    auto failed = context->TryCollect(std::get<EncodingTicket>(failedDispatch));
+                    auto failed = context->TryCollectEncode(std::get<EncodingTicket>(failedDispatch));
                     ASSERT_TRUE(std::holds_alternative<EncodingFailed>(failed));
                     EXPECT_EQ(std::get<EncodingFailed>(failed).error.cause.nativeCode, static_cast<int64_t>(E_FAIL));
-                    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+                    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
                     lease    = Begin();
-                    compiled = context->Compile(lease, probe.graph);
+                    compiled = context->CompileFrame(lease, probe.graph);
                     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
                     plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
                 }
-                auto dispatched = context->Dispatch(plan);
+                auto dispatched = context->DispatchEncode(plan, pool.get());
                 ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
                 auto       ticket    = std::get<EncodingTicket>(dispatched);
-                auto       collected = context->TryCollect(ticket);
+                auto       collected = context->TryCollectEncode(ticket);
                 const auto start     = std::chrono::steady_clock::now();
                 const auto deadline  = start + 5s;
                 while (std::holds_alternative<FramePending>(collected) && std::chrono::steady_clock::now() < deadline) {
                     gputest::PollWait(start);
-                    collected = context->TryCollect(ticket);
+                    collected = context->TryCollectEncode(ticket);
                 }
                 ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
                 auto recording = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-                ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+                ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
                 Complete(1);
-                auto *bytes = probe.readback->Map();
-                ASSERT_TRUE(bytes);
-                std::vector<uint8_t> pixels(bytes, bytes + 256);
-                probe.readback->UnMap();
+                const auto pixels = TakeReadbackBytes(*context);
+                ASSERT_EQ(pixels.size(), 256u);
                 for (uint32_t i = 0; i < 64; ++i) {
                     EXPECT_EQ(pixels[i * 4], 0);
                     EXPECT_EQ(pixels[i * 4 + 1], 0);
@@ -642,24 +634,88 @@ TEST_P(IndexedRaster, DepthClippingMatchesWithDepthTestDisabled)
     probe.graph               = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
     auto recording            = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe, false);
+    Pixels(false);
 }
 
 TEST_P(IndexedRaster, FirstResourceUploadFeedsIndexedDrawBeforeResident)
 {
-    const auto lease     = Begin();
-    auto       probe     = MakeGraph(lease, IndexType::U16, 3, true);
-    auto       recording = Record(lease, probe);
+    InitResourceManager();
+    const uint64_t               epoch = context->GetDeviceEpoch();
+    const std::array<Vector3, 3> positions{Vector3{-1.f, -1.f, 0.f}, Vector3{-1.f, 3.f, 0.f}, Vector3{3.f, -1.f, 0.f}};
+    const std::array<Vector4, 3> colors{Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}, Vector4{1, 1, 1, 1}};
+    const std::array<uint16_t, 3> indices{0, 1, 2};
+    auto built = MeshBuilder().SetPositions(positions).SetColors(colors).SetIndices(indices).Build();
+    ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+    auto meshProxy = resourceHost->CreateMeshWithMetadata(
+        std::get<MeshGeometryData>(std::move(built)), Uuid::CreateWithSeed(127), 1u, 1u, epoch);
+    ownedMeshes.push_back(meshProxy);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->ApplyResourceOps(resourceHost->DrainPendingOps(), 0)));
+    context->WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->BeginFrameBoundary(1, context->PollCompletedSerial())));
+    const auto *slot = resourceManager->FindMeshReadOnly(meshProxy.GetHandle());
+    ASSERT_NE(slot, nullptr);
+    EXPECT_EQ(slot->state, ResidencyState::RESIDENT);
+    ASSERT_TRUE(slot->vertexBuffer.IsValid());
+    ASSERT_TRUE(slot->indexBuffer.IsValid());
+
+    const auto        lease = Begin();
+    FrameGraphBuilder builder;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[0])));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shaders[1])));
+    const auto vbuf     = Import(builder, slot->vertexBuffer, CopyBufferState::COMMON, true);
+    const auto ibuf     = Import(builder, slot->indexBuffer, CopyBufferState::COMMON, true);
+    const auto left     = Uniform(lease, {0, 0, .2f, 0});
+    const auto right    = Uniform(lease, {0, 0, .6f, 0});
+    const auto middle   = Uniform(lease, {0, 0, .4f, 0});
+    const auto red      = Uniform(lease, {1, 0, 0, 1});
+    const auto green    = Uniform(lease, {0, 1, 0, 1});
+    const auto blue     = Uniform(lease, {0, 0, 1, 1});
+    const auto scale    = Uniform(lease, {1, 1, 0, 0});
+    const auto uniforms = Import(builder, left.buffer, CopyBufferState::HOST_WRITE, true);
+    FrameRasterPass pass;
+    pass.color       = ImageOf(builder, false);
+    pass.depth       = RasterDepthAttachment{ImageOf(builder, true)};
+    const auto color = pass.color;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const bool  alternate = i % 2;
+        const auto &view      = i == 0 ? left : i == 1 ? right : middle;
+        const auto &tint      = i == 0 ? red : i == 1 ? green : blue;
+        RasterDraw  draw;
+        draw.shader     = shaders[alternate];
+        ASSERT_FALSE(slot->renderMeshData.streams.empty());
+        draw.vertices   = {{{vbuf, slot->vertexBufferOffset, slot->vertexBufferSize}, slot->renderMeshData.streams.front().stride}};
+        draw.attributes = {{0, 0, 0, Format::F_RG32, "POSITION", 0}, {1, 0, 12, Format::F_RGBA32, "COLOR", 0}};
+        draw.indexed    = RasterIndexedDraw{{ibuf, slot->indexBufferOffset, slot->indexBufferSize}, IndexType::U16, {3, 1, 0, 0, 0}};
+        RasterBindingDraft bindings;
+        bindings.uniforms = {{2, 0, {uniforms, 0, scale.size}, static_cast<uint32_t>(scale.offset)},
+                             {0, 0, {uniforms, 0, view.size}, static_cast<uint32_t>(view.offset)},
+                             {1, alternate ? 1u : 0u, {uniforms, tint.offset, tint.size}, 0}};
+        draw.depth        = {true, true, CompareOp::LESS};
+        if (i < 2)
+            draw.scissor = {{static_cast<int32_t>(i * 4), 0}, {4, 8}};
+        const auto refl = context->GetShaderReflection(draw.shader);
+        ASSERT_TRUE(refl != nullptr);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(bindings))));
+        pass.draws.push_back(std::move(draw));
+    }
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
+    const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    Probe      probe;
+    probe.readbackSize     = 8 * 8 * 4;
+    probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+    const auto      output = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
+    BufferImageCopy region;
+    region.imageExtent = {8, 8, 1};
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({output, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({output, 0, probe.readbackSize})));
+    probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    auto recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    const auto ticket = probe.upload.admitted.front();
-    EXPECT_EQ(std::get<ResourceCatalogStatus>(catalog->GetStatus(ticket)).state, RenderResourceState::UPLOAD_QUEUED);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(uploader->Submit(probe.upload.id, recording)));
-    EXPECT_EQ(std::get<ResourceCatalogStatus>(catalog->GetStatus(ticket)).state, RenderResourceState::UPLOAD_SUBMITTED);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    EXPECT_EQ(std::get<ResourceCatalogStatus>(catalog->GetStatus(ticket)).state, RenderResourceState::RESIDENT);
-    Pixels(probe);
+    Pixels();
 }
 
 TEST_P(IndexedRaster, InvalidRangesBindingsAndDepthAreRejected)
@@ -688,26 +744,28 @@ TEST_P(IndexedRaster, InvalidRangesBindingsAndDepthAreRejected)
         case 10: uniform(1).dynamicOffset = 256; break;
         case 11: data.passes.erase(data.passes.begin()); break;
         }
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+        const auto refl = context->GetShaderReflection(draw.shader);
+        ASSERT_TRUE(refl != nullptr);
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(bindings))));
         auto graph = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(lease, graph))) << fault;
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->CompileFrame(lease, graph))) << fault;
     }
     auto recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe);
+    Pixels();
 }
 
 TEST_P(IndexedRaster, DescriptorBudgetFailureRollsBackForSameLeaseRetry)
 {
-    info.allocations.resourceDescriptors = 3;
-    info.allocations.descriptorSets      = 3;
+    info.resourceDescriptors = 3;
+    info.descriptorSets      = 3;
     ResetContext();
     const auto lease = Begin();
     auto       probe = MakeGraph(lease, IndexType::U16, 4);
     for (uint32_t retry = 0; retry < 2; ++retry) {
-        auto result = context->Compile(lease, probe.graph);
+        auto result = context->CompileFrame(lease, probe.graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).code, FrameErrorCode::OUT_OF_MEMORY);
     }
@@ -717,7 +775,7 @@ TEST_P(IndexedRaster, DescriptorBudgetFailureRollsBackForSameLeaseRetry)
     probe.graph    = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
     auto recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recording)));
     Complete(1);
 }
 
@@ -742,21 +800,21 @@ TEST_P(IndexedRaster, SlangResolverBuildsProgramBeforeGraphFreeze)
     request.fragment.entry      = "FSMain";
     request.fragment.stage      = ShaderStageFlagBit::FS;
     request.dynamicUniforms     = {{0, 0}, {2, 0}};
-    auto resolved               = ResolveRasterShader(*device, resolver, request);
+    auto resolved               = ResolveRasterShader(*context, resolver, request);
     if (auto *error = std::get_if<FrameError>(&resolved))
         FAIL() << error->message;
-    shaders[0]           = std::get<ShaderPtr>(resolved);
+    shaders[0]           = std::get<ShaderHandle>(resolved);
     const auto lease     = Begin();
     auto       probe     = MakeGraph(lease, IndexType::U32, 3);
     auto       recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe);
+    Pixels();
     request.dynamicUniforms.push_back({0, 0});
-    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveRasterShader(*device, resolver, request)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveRasterShader(*context, resolver, request)));
     request.vertex.stage = ShaderStageFlagBit::FS;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveRasterShader(*device, resolver, request)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveRasterShader(*context, resolver, request)));
 }
 
 TEST_P(IndexedRaster, PipelinesAreSharedAndWorkersDoNotResolveBindings)
@@ -780,9 +838,9 @@ TEST_P(IndexedRaster, PipelinesAreSharedAndWorkersDoNotResolveBindings)
     ASSERT_TRUE(recording);
     EXPECT_EQ(native.lateWrites.load(), 0u);
     EXPECT_EQ(native.pipelines.load(), 2u);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe);
+    Pixels();
 }
 
 TEST_P(IndexedRaster, SparseShaderSetsKeepTheirActualSetNumbers)
@@ -814,47 +872,75 @@ TEST_P(IndexedRaster, SparseShaderSetsKeepTheirActualSetNumbers)
     request.fragment.entry      = "FSMain";
     request.fragment.stage      = ShaderStageFlagBit::FS;
     request.dynamicUniforms     = {{2, 0}};
-    auto resolved               = ResolveRasterShader(*device, resolver, request);
+    auto resolved               = ResolveRasterShader(*context, resolver, request);
     if (auto *error = std::get_if<FrameError>(&resolved))
         FAIL() << error->message;
+    const auto resolvedShader = std::get<ShaderHandle>(resolved);
+    const auto resolvedRefl   = context->GetShaderReflection(resolvedShader);
+    ASSERT_TRUE(resolvedRefl != nullptr);
     const auto lease = Begin();
     auto       probe = MakeGraph(lease, IndexType::U16, 2);
     auto       data  = probe.graph->GetData();
+    data.shaders.push_back({resolvedShader, resolvedRefl});
     for (auto &draw : std::get<FrameRasterPass>(data.passes[1]).draws) {
-        draw.shader         = std::get<ShaderPtr>(resolved);
+        draw.shader         = resolvedShader;
         auto       bindings = ResolveRasterBindings(draw);
         const auto tint     = *std::ranges::find_if(bindings.uniforms, [](const auto &value) { return value.set == 1; });
         bindings.uniforms   = {{2, 0, {tint.range.buffer, 0, tint.range.size}, static_cast<uint32_t>(tint.range.offset)}};
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *resolvedRefl, std::move(bindings))));
         draw.depth = {};
     }
     probe.graph    = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
     auto recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe, false);
+    Pixels(false);
 }
 
 TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
 {
-    const auto materialSource = HostMaterial({device->GetAPI(), epoch});
-    auto       resolved       = CreateFrameShader(*device, materialSource.material->techniques.front().program);
-    ASSERT_TRUE(std::holds_alternative<ShaderPtr>(resolved));
-    const auto              shader = std::get<ShaderPtr>(resolved);
-    const SceneId           scene{0, 1};
-    const ViewportId        viewport{0, 1};
+    const uint64_t epoch          = context->GetDeviceEpoch();
+    auto           materialSource = HostMaterialData({device->GetAPI(), epoch});
+    const SceneId  scene{0, 1};
+    const ViewportId viewport{0, 1};
     const RenderResourceKey mesh{Uuid::CreateWithSeed(751), 1, 1, epoch};
     const RenderResourceKey red{Uuid::CreateWithSeed(752), 1, 1, epoch}, blue{Uuid::CreateWithSeed(753), 1, 1, epoch};
-    CpuSceneStore           store;
-    FramePacket             packet;
+
+    InitResourceManager();
+    const std::array<Vector3, 4>  positions{Vector3{-0.8f, -0.8f, 0}, Vector3{-0.8f, 0.8f, 0}, Vector3{0.8f, -0.8f, 0}, Vector3{0.8f, 0.8f, 0}};
+    const std::array<uint32_t, 6> indices{0, 1, 2, 2, 1, 3};
+    auto built = MeshBuilder().SetPositions(positions).SetIndices(indices).AddLod(indices, 0.5f).Build();
+    ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+    auto meshProxy = resourceHost->CreateMeshWithMetadata(
+        std::get<MeshGeometryData>(std::move(built)), mesh.product, mesh.revision, mesh.usageVariant, mesh.deviceEpoch, {2.f});
+    ownedMeshes.push_back(meshProxy);
+
+    auto redMatProxy = resourceHost->CreateMaterialWithData(
+        std::make_shared<RenderMaterialData>(materialSource), red.product, red.revision, red.usageVariant, red.deviceEpoch);
+    auto redInstProxy = redMatProxy.GetDefaultInstance();
+    auto blueMatData  = materialSource;
+    blueMatData.techniques.front().parameters.values[0].value = MakeShaderData(Vector4{0.f, 0.f, 1.f, 1.f});
+    auto blueInstProxy = resourceHost->CreateMaterialInstanceWithData(
+        redMatProxy, std::make_shared<RenderMaterialData>(std::move(blueMatData)), blue.product, blue.revision, blue.usageVariant, blue.deviceEpoch);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->ApplyResourceOps(resourceHost->DrainPendingOps(), 0)));
+    context->WaitIdle();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(resourceManager->BeginFrameBoundary(1, context->PollCompletedSerial())));
+    const auto *meshSlot = resourceManager->FindMeshReadOnly(meshProxy.GetHandle());
+    ASSERT_NE(meshSlot, nullptr);
+    ASSERT_EQ(meshSlot->state, ResidencyState::RESIDENT);
+
+    CpuSceneStore store;
+    FramePacket   packet;
     packet.sequence = 1;
     packet.commands = {CreateScene{scene, {}}, CreateViewport{viewport, {}}};
     for (uint32_t i = 0; i != 2; ++i) {
         RenderMeshDesc meshDesc;
-        meshDesc.mesh     = {mesh, 1};
-        meshDesc.material = {i ? blue : red, 1};
-        auto world        = RenderIdentityMatrix();
+        meshDesc.mesh           = {mesh, 1};
+        meshDesc.material       = {i ? blue : red, 1};
+        meshDesc.meshHandle     = meshProxy.GetHandle();
+        meshDesc.materialHandle = i ? blueInstProxy.GetHandle() : redInstProxy.GetHandle();
+        auto world              = RenderIdentityMatrix();
         world.v[0] = world.v[5] = 2.5f;
         world.v[12]             = i * 8.0f;
         world.v[14]             = 0.5f;
@@ -868,38 +954,7 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         packet.commands.emplace_back(CreateView{{i, 1}, view});
     }
     ASSERT_TRUE(store.Apply(packet).Succeeded());
-    catalog  = std::move(std::get<std::unique_ptr<ResourceCatalog>>(ResourceCatalog::Create({epoch})));
-    uploader = std::move(std::get<std::unique_ptr<ResourceUploader>>(ResourceUploader::Create(*device, *context, *catalog)));
-    std::vector<ResourceTicket> tickets;
-    for (uint32_t i = 0; i != 2; ++i) {
-        for (const auto slot : {ResourceBindingSlot::MESH, ResourceBindingSlot::MATERIAL}) {
-            auto result = std::get<ResourceRequest>(catalog->Request(store, {{scene, {i, 1}}, slot, 1, 1}));
-            if (!result.needsCpuData)
-                continue;
-            tickets.push_back(result.ticket);
-            RenderResourcePayload payload{result.ticket.resource, Name("prepared-v1"), std::vector<uint8_t>(72), {}};
-            if (slot == ResourceBindingSlot::MESH) {
-                const float    positions[] = {-0.8f, -0.8f, 0, -0.8f, 0.8f, 0, 0.8f, -0.8f, 0, 0.8f, 0.8f, 0};
-                const uint16_t indices[]   = {0, 1, 2, 2, 1, 3};
-                std::memcpy(payload.bytes.data(), positions, sizeof(positions));
-                std::memcpy(payload.bytes.data() + 48, indices, sizeof(indices));
-                std::memcpy(payload.bytes.data() + 60, indices, sizeof(indices));
-                payload.metadata = {AABB{{-.8f, -.8f, 0}, {.8f, .8f, 0}}, {2}};
-            }
-            ASSERT_FALSE(catalog->Supply(result.ticket, payload));
-        }
-    }
-    {
-        const auto        lease = Begin();
-        FrameGraphBuilder builder;
-        auto              batch = std::get<ResourceUploadBatch>(uploader->Prepare(lease, builder, tickets));
-        Probe             probe;
-        probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        auto recording = Record(lease, probe);
-        ASSERT_TRUE(recording);
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(uploader->Submit(batch.id, recording)));
-        Complete(1);
-    }
+
     FramePacket update;
     update.sequence = 2;
     for (uint32_t i = 0; i != 2; ++i) {
@@ -909,11 +964,20 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
         update.commands.emplace_back(SetRenderMesh{{scene, {i, 1}}, entityMesh, 1});
     }
     ASSERT_TRUE(store.Apply(update).Succeeded());
-    for (uint32_t i = 0; i != 2; ++i)
-        ASSERT_TRUE(std::holds_alternative<ResourceRequest>(catalog->Request(store, {{scene, {i, 1}}, ResourceBindingSlot::MESH, 2, 2})));
-    auto resources = catalog->Freeze(store);
+    auto bindings = std::make_shared<std::vector<ResolvedResourceBinding>>();
+    auto meshVer  = std::make_shared<ResourceVersionData>();
+    meshVer->resource = mesh;
+    meshVer->metadata = {AABB{{-.8f, -.8f, 0}, {.8f, .8f, 0}}, {2.f}};
+    for (uint32_t i = 0; i != 2; ++i) {
+        auto desiredMesh     = mesh;
+        desiredMesh.revision = 2;
+        bindings->push_back({{{scene, {i, 1}}, ResourceBindingSlot::MESH, 2, 2}, desiredMesh, meshVer});
+        auto matVer      = std::make_shared<ResourceVersionData>();
+        matVer->resource = i ? blue : red;
+        bindings->push_back({{{scene, {i, 1}}, ResourceBindingSlot::MATERIAL, 1, 1}, i ? blue : red, matVer});
+    }
     auto frame     = store.Freeze();
-    auto program   = std::get<PreparedSceneProgram>(BuildPreparedSceneProgram(*frame, resources.cpu, 1));
+    auto program   = std::get<PreparedSceneProgram>(BuildPreparedSceneProgram(*frame, bindings, 1, {}, {}, {}, resourceManager.get()));
     auto scheduler = ScenePrepareScheduler::Create({3});
     auto submitted =
         scheduler.scheduler->Submit(*frame, program.work.systems, std::move(program.work.kernel), program.work.partitions, program.work.outputs);
@@ -921,98 +985,118 @@ TEST_P(IndexedRaster, PreparedSceneViewsResolveExactFallbackAndDrawOwnedPackets)
     auto prepared = std::get<std::shared_ptr<const PreparedFrame>>(CollectPreparedScene(program, submitted.group->Wait()));
     frame.reset();
     ASSERT_FALSE(store.IsFrozen());
-    std::array<PreparedMeshLayout, 1> meshes;
-    meshes[0] = {mesh, {{0, 48, 12}}, {{0, 0, 0, Format::F_RGB32, "POSITION", 0}}, {{48, 12, IndexType::U16, {6}}, {60, 12, IndexType::U16, {6}}}};
-    std::array<PreparedMaterialLayout, 2> materials;
-    for (uint32_t i = 0; i != 2; ++i) {
-        auto &material                         = materials[i];
-        material.resource                      = i ? blue : red;
-        material.shader                        = shader;
-        material.vertexMask                    = RenderVertexMask(meshes[0].streams, meshes[0].attributes).mask;
-        const std::array<float, 4>        tint = i ? std::array<float, 4>{0, 0, 1, 1} : std::array<float, 4>{1, 0, 0, 1};
-        const shared::MaterialBlockParams batch{{tint[0], tint[1], tint[2], tint[3]}, {.5f, 0, 0, 0}};
-        material.parameters.set    = shared::MaterialBlockBindings::gMaterial.set;
-        material.parameters.values = {{Name("gMaterial.tint"), MakeShaderData(batch.tint)},
-                                      {Name("gMaterial.surface"), MakeShaderData(batch.surface)}};
-    }
+
     const auto        lease = Begin();
     FrameGraphBuilder builder;
-    FrameRasterPass   pass;
-    pass.color                   = ImageOf(builder, false);
-    const auto color             = pass.color;
-    auto       retained          = std::make_shared<std::vector<PreparedRasterView>>();
-    auto       wrongMaterials    = materials;
-    wrongMaterials[0].vertexMask = 0;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(
-        ResolveTestRaster(*device, *context, lease, builder, prepared->views[0], resources, meshes, wrongMaterials, {})));
-    auto wrongMeshes                 = meshes;
-    wrongMeshes[0].resource.revision = 2;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(
-        ResolveTestRaster(*device, *context, lease, builder, prepared->views[0], resources, wrongMeshes, materials, {})));
-    wrongMeshes                      = meshes;
-    wrongMeshes[0].streams[0].offset = UINT64_MAX;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(
-        ResolveTestRaster(*device, *context, lease, builder, prepared->views[0], resources, wrongMeshes, materials, {})));
-    wrongMeshes                 = meshes;
-    wrongMeshes[0].lods[0].size = UINT64_MAX;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(
-        ResolveTestRaster(*device, *context, lease, builder, prepared->views[0], resources, wrongMeshes, materials, {})));
+    FrameBuildInputs  inputs;
+    inputs.slot     = lease;
+    inputs.prepared = prepared;
+    FrameComposer        composer(*context, builder, inputs, nullptr, nullptr, resourceManager.get());
+    MaterialBindingCache materialCache;
+    materialCache.BeginFrame(composer.GetGraphId(), composer.GetDeviceEpoch());
+
+    // Invalid handles and out-of-range LODs must fail explicitly.
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.ResolveMaterialBinding({}, Name("opaque"), 1u, false)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(composer.ResolveMeshDraw(meshProxy.GetHandle(), 99u, 0u, ShaderHandle{})));
+
+    FrameRasterPass pass;
+    pass.color       = ImageOf(builder, false);
+    const auto color = pass.color;
+
+    SceneDynamicBatchUploader batchUploader;
+    batchUploader.BeginFrame(composer.GetGraphId());
+    std::vector<uint32_t> viewObjIndices;
     for (uint32_t i = 0; i != 2; ++i) {
-        ASSERT_EQ(prepared->views[i].draws.size(), 1u);
-        EXPECT_EQ(prepared->views[i].draws[0].mesh.resource, mesh);
-        EXPECT_EQ(prepared->views[i].draws[0].lod, i);
-        auto raster =
-            ResolveTestRaster(*device, *context, lease, builder, prepared->views[i], resources, meshes, materials, {{int32_t(i * 4), 0}, {4, 8}});
-        if (auto *error = std::get_if<FrameError>(&raster))
-            FAIL() << error->message;
-        retained->push_back(std::move(std::get<PreparedRasterView>(raster)));
-        auto &item = retained->back().draws[0];
-        EXPECT_EQ(item.draw.indexed->range.offset, i ? 60u : 48u);
-        EXPECT_TRUE(ResolveRasterBindings(item.draw).uniforms.empty());
+        ASSERT_EQ(prepared->views[i].preparedDraws.size(), 1u);
+        const auto &item = prepared->views[i].preparedDraws[0];
+        EXPECT_EQ(item.lodIndex, i);
+        const auto &obj = prepared->views[i].preparedObjects[item.objectIndex];
+        SceneObjectGpuData gpuObj;
+        gpuObj.world     = obj.world;
+        gpuObj.prevWorld = obj.world;
+        gpuObj.entityId  = obj.entity.entity.index;
+        viewObjIndices.push_back(batchUploader.AppendObject(gpuObj));
+    }
+    auto uploadedBatch = batchUploader.Flush(composer);
+    ASSERT_TRUE(std::holds_alternative<SceneDynamicBatchUploadResult>(uploadedBatch));
+    const auto &batchUpload = std::get<SceneDynamicBatchUploadResult>(uploadedBatch);
+
+    for (uint32_t i = 0; i != 2; ++i) {
+        const auto &item  = prepared->views[i].preparedDraws[0];
+        const auto  vmask = composer.ResolveMeshVertexMask(item.mesh, false);
+        ASSERT_TRUE(vmask.has_value());
+        auto matRes = composer.ResolveMaterialBinding(item.material, Name("opaque"), *vmask, false);
+        ASSERT_TRUE(std::holds_alternative<ResolvedMaterialBinding>(matRes))
+            << (std::holds_alternative<FrameError>(matRes) ? std::get<FrameError>(matRes).message : "");
+        const auto &mat = std::get<ResolvedMaterialBinding>(matRes);
+        ASSERT_TRUE(mat.shader.IsValid());
+
+        auto meshRes = composer.ResolveMeshDraw(item.mesh, item.lodIndex, item.subMeshIndex, mat.shader);
+        ASSERT_TRUE(std::holds_alternative<ResolvedMeshDraw>(meshRes));
+        const auto &meshDraw = std::get<ResolvedMeshDraw>(meshRes);
+        EXPECT_EQ(meshDraw.indexed.range.offset, meshSlot->indexBufferOffset + meshSlot->renderMeshData.lods[i].offset);
+
+        const MaterialBindingQuery query{
+            .shader             = mat.shader,
+            .instance           = item.material,
+            .instanceVersion    = mat.instanceVersion,
+            .templateVersion    = mat.templateVersion,
+            .textureVersionHash = mat.textureVersionHash,
+            .usesBindless       = mat.usesBindless,
+            .paramBuffer        = mat.paramBuffer,
+            .paramOffset        = mat.paramOffset,
+            .paramSize          = mat.paramSize,
+            .uniformBinding     = mat.uniformBinding,
+            .textures           = mat.textures,
+            .samplers           = mat.samplers,
+        };
+        auto set2Res = materialCache.Resolve(composer, query);
+        ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(set2Res));
+        auto set3Res = batchUploader.BuildSet3Group(composer, mat.shader, batchUpload);
+        ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(set3Res));
+
         const auto                    &view = prepared->views[i].view;
         const shared::OpaquePassParams params{view.projection * view.view, {view.cameraPosition.x, view.cameraPosition.y, view.cameraPosition.z, 1}};
-        const shared::SceneBatchParams batch{item.world};
-        ASSERT_EQ(item.material.values.size(), 2u);
-        FrameBuildInputs inputs;
-        inputs.lease = lease;
-        FrameComposer        composer(*device, *context, builder, inputs);
-        PassResourceBindings passValues(shared::GetOpaquePassReflection());
-        PassResourceBindings batchValues(shared::GetSceneBatchReflection());
-        PassResourceBindings shaderValues(shared::GetMaterialBlockReflection());
+        PassResourceBindings           passValues(shared::GetOpaquePassReflection());
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(passValues.UniformData(shared::OpaquePassBindings::gOpaquePass, params)));
+
+        RasterDraw draw;
+        draw.shader     = mat.shader;
+        draw.vertices   = meshDraw.vertices;
+        draw.attributes = meshDraw.attributes;
+        draw.indexed    = meshDraw.indexed;
+        draw.scissor    = {{int32_t(i * 4), 0}, {4, 8}};
+        const PassResourceBindings *set1Groups[]{&passValues};
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
-            batchValues.UniformData(shared::SceneBatchBindings::gSceneBatch, batch, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC)));
-        for (const auto &value : item.material.values)
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(shaderValues.Data(value.name, value.value)));
-        const PassResourceBindings *groups[]{&passValues, &batchValues, &shaderValues};
-        const auto                  applied = PassResourceBindings::Apply(composer, item.draw, groups);
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(applied));
-        pass.draws.push_back(std::move(item.draw));
+            PassResourceBindings::ApplySets(composer, draw.shader, 1u << 1, set1Groups, draw.groups)));
+        draw.groups[2] = std::get<FrameBindingGroupUse>(set2Res);
+        draw.groups[3] = std::get<FrameBindingGroupUse>(set3Res);
+
+        const SceneDrawPushConstants push{.objectIndex = viewObjIndices[i], .materialParamOffset = mat.paramOffset, .auxOffset = 0u, .flags = 0u};
+        const auto                   refl = composer.GetShaderReflection(draw.shader);
+        ASSERT_TRUE(refl != nullptr && !refl->pushConstants.empty());
+        draw.pushConstants.stages = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+        draw.pushConstants.size   = static_cast<uint32_t>(sizeof(SceneDrawPushConstants));
+        std::memcpy(draw.pushConstants.data.data(), &push, sizeof(SceneDrawPushConstants));
+        pass.draws.push_back(std::move(draw));
     }
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.KeepAlive(retained)));
-    Buffer::Descriptor desc;
-    desc.size   = 256;
-    desc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    desc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-    Probe probe;
-    probe.readback         = BufferPtr(device->CreateBuffer(desc));
+    const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    Probe      probe;
+    probe.readbackSize     = 256;
+    probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
     const auto      target = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
     BufferImageCopy region;
     region.imageExtent = {8, 8, 1};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({target, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({target, 0, 256})));
     probe.graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    resources   = {};
     prepared.reset();
-    retained.reset();
-    uploader.reset();
-    catalog.reset();
     auto recording = Record(lease, probe);
     ASSERT_TRUE(recording);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
-    Pixels(probe);
+    Pixels();
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, IndexedRaster, testing::Values(0u, 1u, 2u));
@@ -1021,18 +1105,18 @@ TEST_P(IndexedRaster, SelectedColorAndDepthMipLayersMatchExtentsAndParallelDraws
 {
     for (const auto workers : {1u, 3u}) {
         for (const auto layers : {1u, 2u}) {
-            info.parallelNum = workers;
+            workerCount = workers;
             ResetContext();
             const auto lease = Begin();
-            auto       probe = MakeGraph(lease, IndexType::U16, 70, false, true);
+            auto       probe = MakeGraph(lease, IndexType::U16, 70, true);
             auto       data  = probe.graph->GetData();
             for (auto &image : data.images) {
                 const bool depth             = image.descriptor.format == PixelFormat::D32;
                 image.descriptor.extent      = depth ? Extent3D{32, 32, 1} : Extent3D{16, 16, 1};
                 image.descriptor.mipLevels   = depth ? 3 : 2;
                 image.descriptor.arrayLayers = layers;
-                image.image                  = ImagePtr(device->CreateImage(image.descriptor));
-                ASSERT_TRUE(image.image);
+                image.image                  = CreateBackendImage(*context, image.descriptor);
+                ASSERT_TRUE(image.image.IsValid());
             }
             for (auto &operation : data.passes) {
                 if (auto *pass = std::get_if<FrameRasterPass>(&operation)) {
@@ -1057,9 +1141,9 @@ TEST_P(IndexedRaster, SelectedColorAndDepthMipLayersMatchExtentsAndParallelDraws
             probe.graph    = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
             auto recording = Record(lease, probe);
             ASSERT_TRUE(recording);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
             Complete(1);
-            Pixels(probe);
+            Pixels();
         }
     }
 }
@@ -1068,10 +1152,10 @@ TEST_P(IndexedRaster, MultisamplePipelineAndResolveFollowLastParallelFragment)
 {
     for (const auto workers : {1u, 3u})
         for (const auto layers : {1u, 2u}) {
-            info.parallelNum = workers;
+            workerCount = workers;
             ResetContext();
             const auto lease              = Begin();
-            auto       probe              = MakeGraph(lease, IndexType::U16, 70, false, true);
+            auto       probe              = MakeGraph(lease, IndexType::U16, 70, true);
             auto       data               = probe.graph->GetData();
             auto      &source             = data.images[0];
             source.image                  = {};
@@ -1086,8 +1170,8 @@ TEST_P(IndexedRaster, MultisamplePipelineAndResolveFollowLastParallelFragment)
             resolved.descriptor.mipLevels   = 2;
             resolved.descriptor.arrayLayers = layers;
             resolved.descriptor.usage       = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-            resolved.image                  = ImagePtr(device->CreateImage(resolved.descriptor));
-            ASSERT_TRUE(resolved.image);
+            resolved.image                  = CreateBackendImage(*context, resolved.descriptor);
+            ASSERT_TRUE(resolved.image.IsValid());
             const GraphImageHandle target{probe.graph->GetId(), static_cast<uint32_t>(data.images.size())};
             data.images.push_back(std::move(resolved));
             for (auto &operation : data.passes) {
@@ -1109,16 +1193,14 @@ TEST_P(IndexedRaster, MultisamplePipelineAndResolveFollowLastParallelFragment)
                 }
             }
             if (layers == 2) {
-                auto               copy   = std::get<BufferImageCopyPass>(data.passes.back());
-                auto              &output = data.buffers[copy.buffer.index];
-                Buffer::Descriptor desc;
-                desc.size      = 512;
-                desc.usage     = BufferUsageFlagBit::TRANSFER_DST;
-                desc.memory    = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-                probe.readback = BufferPtr(device->CreateBuffer(desc));
-                ASSERT_TRUE(probe.readback);
+                auto       copy        = std::get<BufferImageCopyPass>(data.passes.back());
+                auto      &output      = data.buffers[copy.buffer.index];
+                const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+                probe.readbackSize     = 512;
+                probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+                ASSERT_TRUE(probe.readback.IsValid());
                 output.buffer                  = probe.readback;
-                output.size                    = desc.size;
+                output.size                    = probe.readbackSize;
                 copy.region.subRange.baseLayer = 0;
                 copy.region.bufferOffset       = 256;
                 data.passes.emplace_back(copy);
@@ -1127,12 +1209,12 @@ TEST_P(IndexedRaster, MultisamplePipelineAndResolveFollowLastParallelFragment)
             probe.graph    = std::make_shared<const FrozenFrameGraph>(probe.graph->GetId(), std::move(data));
             auto recording = Record(lease, probe);
             ASSERT_TRUE(recording);
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
             Complete(1);
-            Pixels(probe);
+            const auto bytes = TakeReadbackBytes(*context);
+            ASSERT_EQ(bytes.size(), probe.readbackSize);
+            CheckPixels(bytes);
             if (layers == 2) {
-                const auto *bytes = probe.readback->Map();
-                ASSERT_TRUE(bytes);
                 for (uint32_t y = 0; y < 8; ++y)
                     for (uint32_t x = 0; x < 8; ++x) {
                         const auto offset = 256 + (y * 8 + x) * 4;
@@ -1141,7 +1223,6 @@ TEST_P(IndexedRaster, MultisamplePipelineAndResolveFollowLastParallelFragment)
                         EXPECT_EQ(bytes[offset + 2], 0);
                         EXPECT_EQ(bytes[offset + 3], 255);
                     }
-                probe.readback->UnMap();
             }
         }
 }
@@ -1153,10 +1234,10 @@ TEST_P(IndexedRaster, MultisampleDepthLoadAndLayerSelectionMatchSerialAndParalle
             for (const auto workers : {1u, 3u})
                 for (const auto layers : {1u, 2u}) {
                     SCOPED_TRACE(testing::Message() << resolveEachPass << "/" << static_cast<uint32_t>(samples) << "/" << workers << "/" << layers);
-                    info.parallelNum = workers;
+                    workerCount = workers;
                     ResetContext();
                     const auto lease = Begin();
-                    auto       probe = MakeGraph(lease, IndexType::U16, 70, false, true);
+                    auto       probe = MakeGraph(lease, IndexType::U16, 70, true);
                     auto       data  = probe.graph->GetData();
                     for (uint32_t i = 0; i < 2; ++i) {
                         auto &image                  = data.images[i];
@@ -1173,8 +1254,8 @@ TEST_P(IndexedRaster, MultisampleDepthLoadAndLayerSelectionMatchSerialAndParalle
                     resolved.descriptor.mipLevels   = 2;
                     resolved.descriptor.arrayLayers = layers;
                     resolved.descriptor.usage       = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-                    resolved.image                  = ImagePtr(device->CreateImage(resolved.descriptor));
-                    ASSERT_TRUE(resolved.image);
+                    resolved.image                  = CreateBackendImage(*context, resolved.descriptor);
+                    ASSERT_TRUE(resolved.image.IsValid());
                     const GraphImageHandle target{probe.graph->GetId(), static_cast<uint32_t>(data.images.size())};
                     data.images.push_back(std::move(resolved));
                     for (auto &operation : data.passes) {
@@ -1215,9 +1296,9 @@ TEST_P(IndexedRaster, MultisampleDepthLoadAndLayerSelectionMatchSerialAndParalle
                     auto recording = Record(lease, probe);
                     afterCompile   = {};
                     ASSERT_TRUE(recording);
-                    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+                    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
                     Complete(1);
-                    Pixels(probe);
+                    Pixels();
                     EXPECT_LE(pipelines.pipelines.load(), 4u);
                     EXPECT_EQ(pipelines.lateWrites.load(), 0u);
                 }
@@ -1256,15 +1337,17 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
     request.fragment            = request.vertex;
     request.fragment.entry      = "FSMain";
     request.fragment.stage      = ShaderStageFlagBit::FS;
-    const auto created          = ResolveRasterShader(*device, resolver, request);
+    const auto created          = ResolveRasterShader(*context, resolver, request);
     if (const auto *error = std::get_if<FrameError>(&created)) {
         FAIL() << error->message;
     }
-    const auto shader = std::get<ShaderPtr>(created);
-    ASSERT_EQ(shader->GetReflection().resources.size(), 1u);
-    EXPECT_EQ(shader->GetReflection().resources[0].elementStride, 16u);
-    EXPECT_EQ(shader->GetReflection().resources[0].bufferKind, ShaderBufferKind::STRUCTURED);
-    EXPECT_EQ(shader->GetReflection().resources[0].access, ShaderResourceAccess::READ_ONLY);
+    const auto shader = std::get<ShaderHandle>(created);
+    const auto refl   = context->GetShaderReflection(shader);
+    ASSERT_TRUE(refl != nullptr);
+    ASSERT_EQ(refl->resources.size(), 1u);
+    EXPECT_EQ(refl->resources[0].elementStride, 16u);
+    EXPECT_EQ(refl->resources[0].bufferKind, ShaderBufferKind::STRUCTURED);
+    EXPECT_EQ(refl->resources[0].access, ShaderResourceAccess::READ_ONLY);
     struct Vertex {
         Vector3                position;
         Vector3                unusedNormal{0, 0, 1};
@@ -1272,12 +1355,13 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
         Vector4                weights{.25f, .75f, 0, 0};
     };
     const std::array<Vertex, 6> vertices{{{{-1, -1, .5f}}, {{1, -1, .5f}}, {{-1, 1, .5f}}, {{-1, 1, .5f}}, {{1, -1, .5f}}, {{1, 1, .5f}}}};
-    const auto                  make = [&](DeviceFrameLease lease, bool flipped) {
+    const auto                  make = [&](BackendFrameSlot lease, bool flipped) {
         Probe             probe;
         FrameGraphBuilder builder;
-        FrameBuildInputs  inputs;
-        inputs.lease = lease;
-        FrameComposer composer(*device, *context, builder, inputs);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+        FrameBuildInputs inputs;
+        inputs.slot = lease;
+        FrameComposer composer(*context, builder, inputs);
         const auto    vertexData = composer.Upload(std::as_bytes(std::span{vertices}), BufferUsageFlagBit::VERTEX);
         EXPECT_TRUE(std::holds_alternative<RasterBufferRange>(vertexData));
         if (!std::holds_alternative<RasterBufferRange>(vertexData)) {
@@ -1308,16 +1392,18 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
             draw.scissor    = {{0, 0}, {8, 8}};
             draw.vertices   = {{std::get<RasterBufferRange>(vertexData), sizeof(Vertex)}};
             draw.attributes = {{0, 0, offsetof(Vertex, position), Format::F_RGB32, "POSITION", 0},
-                               {1, 0, offsetof(Vertex, unusedNormal), Format::F_RGB32, "NORMAL", 0},
-                               {2, 0, offsetof(Vertex, joints), Format::U_RGBA8, "JOINTS", 0},
-                               {3, 0, offsetof(Vertex, weights), Format::F_RGBA32, "WEIGHTS", 0}};
-            auto resolved   = ResolveVertexInputs(draw.attributes, shader->GetReflection());
-            EXPECT_TRUE(std::holds_alternative<std::vector<RasterVertexAttribute>>(resolved));
-            if (const auto *error = std::get_if<FrameError>(&resolved)) {
-                ADD_FAILURE() << error->message;
-                return probe;
+                               {1, 0, offsetof(Vertex, joints), Format::U_RGBA8, "JOINTS", 0},
+                               {2, 0, offsetof(Vertex, weights), Format::F_RGBA32, "WEIGHTS", 0}};
+            if (!refl->pushConstants.empty()) {
+                const SceneDrawPushConstants push{};
+                ShaderStageFlags             stages{};
+                for (const auto &pc : refl->pushConstants) {
+                    stages |= pc.stageFlags;
+                }
+                draw.pushConstants.stages = stages.value != 0u ? stages : ShaderStageFlags(ShaderStageFlagBit::VS);
+                draw.pushConstants.size   = static_cast<uint32_t>(sizeof(SceneDrawPushConstants));
+                std::memcpy(draw.pushConstants.data.data(), &push, sizeof(SceneDrawPushConstants));
             }
-            draw.attributes = std::move(std::get<std::vector<RasterVertexAttribute>>(resolved));
             PassResourceBindings bindings(shared::GetSkinningBatchReflection());
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(bindings.Storage(shared::SkinningBatchBindings::gSkinningPalette, range)));
             const PassResourceBindings *groups[]{&bindings};
@@ -1330,16 +1416,14 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
             pass.draws.push_back(std::move(draw));
         }
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-        Buffer::Descriptor readback;
-        readback.size                = 8 * 8 * 4;
-        readback.usage               = BufferUsageFlagBit::TRANSFER_DST;
-        readback.memory              = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-        probe.readback               = BufferPtr(device->CreateBuffer(readback));
+        const auto readbackMem       = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+        probe.readbackSize           = 8 * 8 * 4;
+        probe.readback               = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
         const auto      outputBuffer = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
         BufferImageCopy region;
         region.imageExtent = {8, 8, 1};
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({outputBuffer, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({outputBuffer, 0, readback.size})));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({outputBuffer, 0, probe.readbackSize})));
         const auto frozen = builder.Freeze();
         EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
         if (const auto *graph = std::get_if<std::shared_ptr<const FrozenFrameGraph>>(&frozen)) {
@@ -1352,21 +1436,23 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
     ASSERT_NE(first.graph, nullptr);
     auto firstRecording = Record(firstLease, first);
     ASSERT_NE(firstRecording, nullptr);
-    const std::array<Matrix4, 2> overwrite{Matrix4::Identity(), Matrix4::Identity()};
-    EXPECT_TRUE(
-        std::holds_alternative<FrameError>(context->WriteFrameBuffer(firstLease, FrameBufferKind::STORAGE, std::as_bytes(std::span{overwrite}), 64)));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(firstRecording)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->AllocateFrameUpload(firstLease, sizeof(Matrix4) * 2, 64)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(firstRecording, first, 1)));
     const auto secondLease = Begin();
     const auto second      = make(secondLease, true);
     ASSERT_NE(second.graph, nullptr);
     auto secondRecording = Record(secondLease, second);
     ASSERT_NE(secondRecording, nullptr);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(secondRecording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(secondRecording, second, 2)));
     Complete(2);
+    const auto readbacks = context->ConsumeCompletedReadbacks();
+    ASSERT_EQ(readbacks.size(), 2u);
     for (uint32_t frame = 0; frame < 2; ++frame) {
-        const auto &probe  = frame ? second : first;
-        auto       *pixels = probe.readback->Map();
-        ASSERT_NE(pixels, nullptr);
+        const auto it = std::ranges::find_if(readbacks, [&](const CompletedReadback &r) { return r.requestId == frame + 1; });
+        ASSERT_NE(it, readbacks.end());
+        ASSERT_TRUE(it->succeeded);
+        ASSERT_EQ(it->payload.size(), 256u);
+        const auto &pixels = it->payload;
         for (uint32_t y = 0; y < 8; ++y) {
             for (uint32_t x = 0; x < 8; ++x) {
                 const auto offset = (y * 8 + x) * 4;
@@ -1376,7 +1462,6 @@ TEST_P(IndexedRaster, SkeletalStorageUsesIntegerSlotsExactRangesAndTwoInflightPo
                 EXPECT_EQ(pixels[offset + 3], 255);
             }
         }
-        probe.readback->UnMap();
     }
 }
 
@@ -1414,18 +1499,13 @@ float4 FSMain(VSOut input) : SV_Target
     return input.color;
 }
 )";
-    const auto vs = CompileGpuFunction(*device, kYUpSource, ShaderStageFlagBit::VS, "VSMain");
-    const auto fs = CompileGpuFunction(*device, kYUpSource, ShaderStageFlagBit::FS, "FSMain");
-    ASSERT_TRUE(vs && fs);
-    Shader::Descriptor shaderDesc{};
-    shaderDesc.vs = vs.Get();
-    shaderDesc.ps = fs.Get();
-    ShaderPtr shader(device->CreateShader(shaderDesc));
-    ASSERT_TRUE(shader);
+    const auto shader = CompileGpuGraphicsShader(*context, kYUpSource, "VSMain", "FSMain");
+    ASSERT_TRUE(shader.IsValid());
 
     const auto        lease = Begin();
     Probe             probe;
     FrameGraphBuilder builder;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     Image::Descriptor colorDesc{};
     colorDesc.format   = PixelFormat::RGBA8_UNORM;
     colorDesc.extent   = {8, 8, 1};
@@ -1446,27 +1526,25 @@ float4 FSMain(VSOut input) : SV_Target
     pass.draws.push_back(std::move(draw));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
 
-    Buffer::Descriptor readbackDesc{};
-    readbackDesc.size   = 8 * 8 * 4;
-    readbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    readbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-    probe.readback      = BufferPtr(device->CreateBuffer(readbackDesc));
-    ASSERT_TRUE(probe.readback);
+    const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    probe.readbackSize     = 8 * 8 * 4;
+    probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+    ASSERT_TRUE(probe.readback.IsValid());
     const auto      outputBuffer = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
     BufferImageCopy region{};
     region.imageExtent = {8, 8, 1};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({outputBuffer, color, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({outputBuffer, 0, readbackDesc.size})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({outputBuffer, 0, probe.readbackSize})));
     const auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
     auto recording = Record(lease, probe);
     ASSERT_NE(recording, nullptr);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(SubmitWithReadback(recording, probe)));
     Complete(1);
 
-    auto *pixels = probe.readback->Map();
-    ASSERT_NE(pixels, nullptr);
+    const auto pixels = TakeReadbackBytes(*context);
+    ASSERT_EQ(pixels.size(), 256u);
     // Row 2, col 4 is inside the +Y upper-half CCW green triangle.
     const size_t topCenter = (2u * 8u + 4u) * 4u;
     EXPECT_EQ(pixels[topCenter + 0], 0u);
@@ -1479,7 +1557,6 @@ float4 FSMain(VSOut input) : SV_Target
     EXPECT_EQ(pixels[bottomCenter + 1], 0u);
     EXPECT_EQ(pixels[bottomCenter + 2], 0u);
     EXPECT_EQ(pixels[bottomCenter + 3], 255u);
-    probe.readback->UnMap();
 }
 
 TEST_P(IndexedRaster, PushConstantsExecuteIdenticallyAcrossRasterAndCompute)
@@ -1542,21 +1619,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 }
 )";
 
-    const auto vs = CompileGpuFunction(*device, kRasterPushSource, ShaderStageFlagBit::VS, "VSMain");
-    const auto fs = CompileGpuFunction(*device, kRasterPushSource, ShaderStageFlagBit::FS, "FSMain");
-    const auto cs = CompileGpuFunction(*device, kComputePushSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(vs && fs && cs);
-
-    Shader::Descriptor gfxDesc{};
-    gfxDesc.vs = vs.Get();
-    gfxDesc.ps = fs.Get();
-    ShaderPtr gfxShader(device->CreateShader(gfxDesc));
-    ASSERT_TRUE(gfxShader);
-
-    Shader::Descriptor cmpDesc{};
-    cmpDesc.cs = cs.Get();
-    ShaderPtr cmpShader(device->CreateShader(cmpDesc));
-    ASSERT_TRUE(cmpShader);
+    const auto gfxShader = CompileGpuGraphicsShader(*context, kRasterPushSource, "VSMain", "FSMain");
+    const auto cmpShader = CompileGpuComputeShader(*context, kComputePushSource, "CSMain");
+    ASSERT_TRUE(gfxShader.IsValid() && cmpShader.IsValid());
 
     struct DrawPushData {
         float    color[4];
@@ -1571,6 +1636,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     const auto        lease = Begin();
     Probe             probe;
     FrameGraphBuilder builder;
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, gfxShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, cmpShader)));
 
     Image::Descriptor colorDesc{};
     colorDesc.format  = PixelFormat::RGBA8_UNORM;
@@ -1632,19 +1699,13 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     std::memcpy(computePass.pushConstants.data.data(), &expectedCompute, sizeof(expectedCompute));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(computePass))));
 
-    Buffer::Descriptor imgReadbackDesc{};
-    imgReadbackDesc.size   = 8 * 4 * 4;
-    imgReadbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    imgReadbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-    probe.readback         = BufferPtr(device->CreateBuffer(imgReadbackDesc));
-    ASSERT_TRUE(probe.readback);
+    const auto readbackMem = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
+    probe.readbackSize     = 8 * 4 * 4;
+    probe.readback         = CreateBackendBuffer(*context, probe.readbackSize, BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+    ASSERT_TRUE(probe.readback.IsValid());
 
-    Buffer::Descriptor cmpReadbackDesc{};
-    cmpReadbackDesc.size   = sizeof(ComputePushData);
-    cmpReadbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    cmpReadbackDesc.memory = GetParam() == 2 ? MemoryType::GPU_TO_CPU : MemoryType::CPU_ONLY;
-    BufferPtr cmpReadback(device->CreateBuffer(cmpReadbackDesc));
-    ASSERT_TRUE(cmpReadback);
+    const auto cmpReadback = CreateBackendBuffer(*context, sizeof(ComputePushData), BufferUsageFlagBit::TRANSFER_DST, readbackMem);
+    ASSERT_TRUE(cmpReadback.IsValid());
 
     const auto imgOutHandle = Import(builder, probe.readback, CopyBufferState::HOST_READ, false);
     const auto cmpOutHandle = Import(builder, cmpReadback, CopyBufferState::HOST_READ, false);
@@ -1657,19 +1718,32 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     copyOut.destination = cmpOutHandle;
     copyOut.size        = sizeof(ComputePushData);
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(std::move(copyOut))));
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({imgOutHandle, 0, imgReadbackDesc.size})));
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({cmpOutHandle, 0, cmpReadbackDesc.size})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({imgOutHandle, 0, probe.readbackSize})));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({cmpOutHandle, 0, sizeof(ComputePushData)})));
 
     const auto frozen = builder.Freeze();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const FrozenFrameGraph>>(frozen));
     probe.graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(frozen);
     auto recording = Record(lease, probe);
     ASSERT_NE(recording, nullptr);
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recording)));
+    const std::array<ReadbackRequest, 2> readbacks{
+        MakeBufferReadback(probe.readback, probe.readbackSize, 0, 1),
+        MakeBufferReadback(cmpReadback, sizeof(ComputePushData), 0, 2),
+    };
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recording, {}, readbacks)));
     Complete(1);
 
-    auto *pixels = probe.readback->Map();
-    ASSERT_NE(pixels, nullptr);
+    const auto completedReadbacks = context->ConsumeCompletedReadbacks();
+    ASSERT_EQ(completedReadbacks.size(), 2u);
+    const auto imgIt = std::ranges::find_if(completedReadbacks, [](const CompletedReadback &r) { return r.requestId == 1; });
+    const auto cmpIt = std::ranges::find_if(completedReadbacks, [](const CompletedReadback &r) { return r.requestId == 2; });
+    ASSERT_NE(imgIt, completedReadbacks.end());
+    ASSERT_NE(cmpIt, completedReadbacks.end());
+    ASSERT_TRUE(imgIt->succeeded && cmpIt->succeeded);
+    ASSERT_EQ(imgIt->payload.size(), probe.readbackSize);
+    ASSERT_EQ(cmpIt->payload.size(), sizeof(ComputePushData));
+
+    const auto  &pixels  = imgIt->payload;
     const size_t leftPx  = (2u * 8u + 1u) * 4u;
     const size_t rightPx = (2u * 8u + 6u) * 4u;
     EXPECT_NEAR(pixels[leftPx + 0], 255, 1);
@@ -1680,13 +1754,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     EXPECT_NEAR(pixels[rightPx + 1], 128, 1);
     EXPECT_NEAR(pixels[rightPx + 2], 255, 1);
     EXPECT_EQ(pixels[rightPx + 3], 255);
-    probe.readback->UnMap();
 
-    auto *cmpBytes = cmpReadback->Map();
-    ASSERT_NE(cmpBytes, nullptr);
     ComputePushData actualCompute{};
-    std::memcpy(&actualCompute, cmpBytes, sizeof(actualCompute));
-    cmpReadback->UnMap();
+    std::memcpy(&actualCompute, cmpIt->payload.data(), sizeof(actualCompute));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(actualCompute.payload[i], expectedCompute.payload[i]) << "lane=" << i;
 }

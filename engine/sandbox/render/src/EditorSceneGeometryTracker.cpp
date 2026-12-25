@@ -70,9 +70,57 @@ namespace sky::editor {
         }
     } // namespace
 
+    EditorSceneGeometryTracker::~EditorSceneGeometryTracker()
+    {
+        ReleaseCpuGeometrySubscriptions();
+    }
+
+    void EditorSceneGeometryTracker::ReleaseCpuGeometrySubscriptions()
+    {
+        for (auto &mesh : subscribedMeshes) {
+            if (mesh.IsValid()) {
+                (void)mesh.UnsubscribeCpuGeometry();
+            }
+        }
+        subscribedMeshes.clear();
+    }
+
+    void EditorSceneGeometryTracker::UpdateCpuGeometrySubscriptions()
+    {
+        std::vector<aurora::RenderMesh> desired;
+        if (enabled && snapshot) {
+            for (const auto &inst : snapshot->instances) {
+                if (inst.state != SceneGeometryState::READY || !inst.resources) {
+                    continue;
+                }
+                for (const auto &mesh : inst.resources->meshes) {
+                    if (!mesh.IsValid()) {
+                        continue;
+                    }
+                    if (std::ranges::none_of(desired, [&](const auto &existing) { return existing.GetHandle() == mesh.GetHandle(); })) {
+                        desired.push_back(mesh);
+                    }
+                }
+            }
+        }
+        for (auto &mesh : desired) {
+            if (std::ranges::none_of(subscribedMeshes, [&](const auto &existing) { return existing.GetHandle() == mesh.GetHandle(); })) {
+                (void)mesh.SubscribeCpuGeometry();
+            }
+        }
+        for (auto &oldMesh : subscribedMeshes) {
+            if (oldMesh.IsValid() &&
+                std::ranges::none_of(desired, [&](const auto &kept) { return kept.GetHandle() == oldMesh.GetHandle(); })) {
+                (void)oldMesh.UnsubscribeCpuGeometry();
+            }
+        }
+        subscribedMeshes = std::move(desired);
+    }
+
     void EditorSceneGeometryTracker::SetEnabled(aurora::RenderSceneBridge *bridge, bool value)
     {
         enabled = value;
+        ReleaseCpuGeometrySubscriptions();
         snapshot.reset();
         snapshotIndex.clear();
         pendingFull.reset();
@@ -86,6 +134,7 @@ namespace sky::editor {
 
     void EditorSceneGeometryTracker::Reset()
     {
+        ReleaseCpuGeometrySubscriptions();
         snapshot.reset();
         snapshotIndex.clear();
         instanceGenerations.clear();
@@ -231,6 +280,7 @@ namespace sky::editor {
             geometry->version     = ++snapshotVersion;
             snapshot              = std::move(geometry);
             snapshotIndex         = std::move(nextIndex);
+            UpdateCpuGeometrySubscriptions();
         }
     }
 
@@ -344,6 +394,7 @@ namespace sky::editor {
                 }
             }
             snapshot = std::move(nextSnapshot);
+            UpdateCpuGeometrySubscriptions();
         }
         pendingUpdated.clear();
         pendingRemoved.clear();

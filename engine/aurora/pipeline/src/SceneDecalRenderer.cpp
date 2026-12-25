@@ -16,21 +16,7 @@
 
 namespace sky::aurora {
     namespace {
-        constexpr uint32_t DECAL_MAGIC = 0x53444331; // "SDC1"
-
-        struct DecalHeader {
-            uint32_t magic = DECAL_MAGIC;
-            uint32_t count = 0;
-        };
-
-        struct WireDecal {
-            float    world[16]{};
-            float    baseColor[4]{};
-            float    surface[4]{};
-            uint32_t sortOrder = 0;
-            uint32_t pattern   = 0;
-        };
-        static_assert(sizeof(WireDecal) == 26 * sizeof(uint32_t));
+        constexpr size_t kMaxSceneDecals = 4096u;
 
         bool IsValidDecal(const SceneDecalDesc &d) noexcept
         {
@@ -104,70 +90,30 @@ namespace sky::aurora {
     FrameExtensionPayload SceneDecalInput(Name feature, ViewportId output, std::span<const SceneDecalDesc> decals)
     {
         FrameExtensionPayload result;
-        result.feature = feature;
-        result.outputs = {output};
-        const DecalHeader header{DECAL_MAGIC, static_cast<uint32_t>(decals.size())};
-        result.bytes.resize(sizeof(DecalHeader) + decals.size() * sizeof(WireDecal));
-        std::memcpy(result.bytes.data(), &header, sizeof(header));
-        for (size_t i = 0; i < decals.size(); ++i) {
-            WireDecal wire;
-            std::memcpy(wire.world, decals[i].world.v, sizeof(wire.world));
-            std::memcpy(wire.baseColor, decals[i].baseColor.v, sizeof(wire.baseColor));
-            std::memcpy(wire.surface, decals[i].surface.v, sizeof(wire.surface));
-            wire.sortOrder = decals[i].sortOrder;
-            wire.pattern   = static_cast<uint32_t>(decals[i].pattern);
-            std::memcpy(result.bytes.data() + sizeof(header) + i * sizeof(WireDecal), &wire, sizeof(wire));
-        }
+        result.feature  = feature;
+        result.outputs  = {output};
+        auto snap       = std::make_shared<SceneDecalSnapshot>();
+        snap->decals.assign(decals.begin(), decals.end());
+        result.snapshot = std::move(snap);
         return result;
     }
 
     bool IsSceneDecalInput(const FrameExtensionPayload &input)
     {
-        if (CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot) != nullptr) {
-            return true;
-        }
-        uint32_t magic = 0;
-        if (input.bytes.size() >= sizeof(magic)) {
-            std::memcpy(&magic, input.bytes.data(), sizeof(magic));
-        }
-        return magic == DECAL_MAGIC;
+        return CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot) != nullptr;
     }
 
     std::optional<RendererError> ValidateSceneDecalInput(const FrameExtensionPayload &input)
     {
         const auto invalid = [] { return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene decal input"}; };
-        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty()) {
+        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty() || !input.bytes.empty()) {
             return invalid();
         }
-        if (const auto *snap = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot)) {
-            for (const auto &desc : snap->decals) {
-                if (!IsValidDecal(desc)) {
-                    return invalid();
-                }
-            }
-            return {};
-        }
-        if (input.bytes.size() < sizeof(DecalHeader)) {
+        const auto *snap = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot);
+        if (!snap || snap->decals.size() > kMaxSceneDecals) {
             return invalid();
         }
-        DecalHeader header;
-        std::memcpy(&header, input.bytes.data(), sizeof(header));
-        const uint64_t expectedBytes = sizeof(DecalHeader) + static_cast<uint64_t>(header.count) * sizeof(WireDecal);
-        if (header.magic != DECAL_MAGIC || input.bytes.size() != expectedBytes) {
-            return invalid();
-        }
-        for (uint32_t i = 0; i < header.count; ++i) {
-            WireDecal wire;
-            std::memcpy(&wire, input.bytes.data() + sizeof(header) + static_cast<size_t>(i) * sizeof(WireDecal), sizeof(wire));
-            if (wire.pattern >= static_cast<uint32_t>(SceneDecalPattern::END)) {
-                return invalid();
-            }
-            SceneDecalDesc desc;
-            std::memcpy(desc.world.v, wire.world, sizeof(wire.world));
-            std::memcpy(desc.baseColor.v, wire.baseColor, sizeof(wire.baseColor));
-            std::memcpy(desc.surface.v, wire.surface, sizeof(wire.surface));
-            desc.sortOrder = wire.sortOrder;
-            desc.pattern   = static_cast<SceneDecalPattern>(wire.pattern);
+        for (const auto &desc : snap->decals) {
             if (!IsValidDecal(desc)) {
                 return invalid();
             }
@@ -193,32 +139,15 @@ namespace sky::aurora {
             if (found) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate scene decal inputs"};
             }
-            found = true;
-            if (const auto *snap = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot)) {
-                result = snap->decals;
-                continue;
-            }
-            DecalHeader header;
-            std::memcpy(&header, input.bytes.data(), sizeof(header));
-            result.reserve(header.count);
-            for (uint32_t i = 0; i < header.count; ++i) {
-                WireDecal wire;
-                std::memcpy(&wire, input.bytes.data() + sizeof(header) + static_cast<size_t>(i) * sizeof(WireDecal), sizeof(wire));
-                SceneDecalDesc desc;
-                std::memcpy(desc.world.v, wire.world, sizeof(wire.world));
-                std::memcpy(desc.baseColor.v, wire.baseColor, sizeof(wire.baseColor));
-                std::memcpy(desc.surface.v, wire.surface, sizeof(wire.surface));
-                desc.sortOrder = wire.sortOrder;
-                desc.pattern   = static_cast<SceneDecalPattern>(wire.pattern);
-                result.push_back(desc);
-            }
+            found  = true;
+            result = CastExtensionSnapshot<SceneDecalSnapshot>(input.snapshot)->decals;
         }
         return result;
     }
 
     FrameOperationResult SceneDecalRenderer::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
-        if (decalShader) {
+        if (decalShader.IsValid()) {
             return FrameOperationComplete{};
         }
         const ShaderTechnique technique{.vertex   = {.relativePath = "aurora/pipeline/Decal.slang", .entry = "VSMain"},
@@ -231,7 +160,7 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&created)) {
             return *error;
         }
-        decalShader = std::get<ShaderPtr>(created);
+        decalShader = std::get<ShaderHandle>(created);
         return FrameOperationComplete{};
     }
 
@@ -246,7 +175,10 @@ namespace sky::aurora {
         if (decals.empty()) {
             return FrameOperationComplete{};
         }
-        if (!decalShader) {
+        if (decals.size() > kMaxSceneDecals) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scene decal count exceeds supported limit"};
+        }
+        if (!decalShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Decal shader was not prepared before graph construction"};
         }
         Matrix4 invVp;
@@ -325,7 +257,7 @@ namespace sky::aurora {
 
     void SceneDecalRenderer::Reset()
     {
-        decalShader.Reset(nullptr);
+        decalShader = {};
     }
 
 } // namespace sky::aurora

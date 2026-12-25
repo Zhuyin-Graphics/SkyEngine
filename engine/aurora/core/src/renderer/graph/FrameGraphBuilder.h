@@ -31,9 +31,16 @@ namespace sky::aurora {
         }
         FrameGraphBuilder(const FrameGraphBuilder &)                                     = delete;
         FrameGraphBuilder                          &operator=(const FrameGraphBuilder &) = delete;
-        std::variant<FrameError, GraphBufferHandle> Import(BufferPtr, CopyBufferState initial, CopyBufferState final, bool initialized) noexcept;
+        std::variant<FrameError, GraphBufferHandle> Import(BufferHandle     buffer,
+                                                           uint64_t         size,
+                                                           BufferUsageFlags usage,
+                                                           CopyBufferState  initial,
+                                                           CopyBufferState  final,
+                                                           bool             initialized) noexcept;
         std::variant<FrameError, GraphBufferHandle> Import(FrameGraphBuffer buffer) noexcept;
         std::variant<FrameError, GraphImageHandle>  Import(FrameGraphImage image) noexcept;
+        FrameOperationResult                        RegisterShaderMetadata(ShaderHandle handle, std::shared_ptr<const ShaderReflection> reflection) noexcept;
+        FrameOperationResult                        RegisterSamplerMetadata(SamplerHandle handle, const BackendSamplerDesc &descriptor) noexcept;
         std::variant<FrameError, GraphBufferHandle> CreateTransient(Buffer::Descriptor descriptor) noexcept;
         std::variant<FrameError, GraphImageHandle>  CreateTransient(Image::Descriptor descriptor) noexcept;
         FrameOperationResult                        Copy(BufferCopyPass pass) noexcept;
@@ -60,17 +67,34 @@ namespace sky::aurora {
         std::variant<FrameError, std::shared_ptr<const FrozenFrameGraph>> Freeze() noexcept;
 
     private:
-        FrameOperationResult                  Add(FrameGraphPass pass) noexcept;
+        struct SurfaceAcquireKey {
+            SurfaceHandle surface;
+            uint64_t      acquireSerial = 0;
+            bool          operator==(const SurfaceAcquireKey &) const noexcept = default;
+        };
+        struct SurfaceAcquireKeyHash {
+            size_t operator()(const SurfaceAcquireKey &k) const noexcept
+            {
+                const size_t h1 = BackendHandleHash<SurfaceHandleTag>{}(k.surface);
+                const size_t h2 = std::hash<uint64_t>{}(k.acquireSerial);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+            }
+        };
+
+        FrameOperationResult Add(FrameGraphPass pass) noexcept;
 #if SKY_ENABLE_RESOURCE_NAME
-        const char                           *InternName(const char *name);
+        const char                              *InternName(const char *name);
         std::shared_ptr<std::deque<std::string>> debugNames;
 #endif
-        uint64_t                              id     = 0;
-        bool                                  sealed = false;
-        FrameGraphData                        data;
-        std::unordered_map<const Buffer *, uint32_t> importedBufferIndices;
-        std::unordered_map<const Image *, uint32_t>  importedImageIndices;
-        std::weak_ptr<const FrozenFrameGraph> retired;
-        std::vector<std::shared_ptr<const void>> retained;
+        uint64_t                                                                    id     = 0;
+        bool                                                                        sealed = false;
+        FrameGraphData                                                              data;
+        std::unordered_map<BufferHandle, uint32_t, BackendHandleHash<BufferHandleTag>>    importedBufferIndices;
+        std::unordered_map<ImageHandle, uint32_t, BackendHandleHash<ImageHandleTag>>      importedImageIndices;
+        std::unordered_map<SurfaceAcquireKey, uint32_t, SurfaceAcquireKeyHash>            importedSurfaceIndices;
+        std::unordered_map<ShaderHandle, uint32_t, BackendHandleHash<ShaderHandleTag>>    shaderMetaIndices;
+        std::unordered_map<SamplerHandle, uint32_t, BackendHandleHash<SamplerHandleTag>>  samplerMetaIndices;
+        std::weak_ptr<const FrozenFrameGraph>                                       retired;
+        std::vector<std::shared_ptr<const void>>                                    retained;
     };
 } // namespace sky::aurora

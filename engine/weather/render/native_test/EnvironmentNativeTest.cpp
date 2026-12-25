@@ -8,8 +8,8 @@
 #include "TsaaPass.h"
 #include <algorithm>
 #include <array>
-#include <aurora/adaptor/ShaderCacheHost.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/pipeline/SceneBlackboard.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
@@ -58,7 +58,7 @@ namespace {
             previous = ShaderCompilerFactory::Get().GetCompiler();
             ShaderCompilerFactory::Get().Register(&compiler);
             platformInitialized = Platform::Get()->GetImpl() == nullptr && Platform::Get()->Init({});
-            ConfigureHostDevelopmentShaderCache();
+            ConfigureShaderCacheHost({}, Platform::Get()->GetImpl() ? Platform::Get()->GetCachePath() : std::string{});
             NativeFileSystem bundle{FilePath(WEATHER_TEST_BUNDLE)};
             for (const API api : {API::VULKAN, API::DX12, API::METAL}) {
                 auto loaded = LoadShaderResources(bundle, api, ShaderResourceMode::DEVELOPMENT);
@@ -117,7 +117,7 @@ namespace {
         }
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
         {
-            if (shader)
+            if (shader.IsValid())
                 return FrameOperationComplete{};
             backend            = context.GetRendererInfo().backend;
             const auto program = CompileHostRaster(context.GetRendererInfo(), R"(
@@ -137,13 +137,13 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             auto created = context.CreateShader(program);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            shader = std::get<ShaderPtr>(created);
+            shader = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
         FrameOperationResult Build(FrameGraphBuildContext &context, const SceneRenderStageContext &stage, const FrameExtensionPayload &) override
         {
             const auto target = context.GetOutput(stage.view.view.output);
-            if (!target || !shader)
+            if (!target || !shader.IsValid())
                 return FrameError{FrameErrorCode::INVALID_STATE, "Stable sky probe output unavailable"};
             auto flip = RenderIdentityMatrix();
             flip.v[5] = -1;
@@ -172,8 +172,8 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         }
 
     private:
-        API       backend = API::DEFAULT;
-        ShaderPtr shader;
+        API          backend = API::DEFAULT;
+        ShaderHandle shader;
     };
 
     struct MediumLightingProbeInput {
@@ -212,7 +212,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         }
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context) override
         {
-            if (shader)
+            if (shader.IsValid())
                 return FrameOperationComplete{};
             const auto program = CompileHostRaster(context.GetRendererInfo(), R"(
 #include <aurora/pipeline/SceneSkyProbePass.slangh>
@@ -305,7 +305,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
             auto created = context.CreateShader(program);
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            shader = std::get<ShaderPtr>(created);
+            shader = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
         FrameOperationResult
@@ -356,7 +356,7 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
         }
 
     private:
-        ShaderPtr shader;
+        ShaderHandle shader;
     };
 
     double ExposedLinearFromReinhardByte(uint8_t value)
@@ -501,6 +501,9 @@ protected:
             EXPECT_TRUE(Until([&] { return Find<RendererStopped>(); }));
             renderer.reset();
         }
+        groundMaterialProxy   = {};
+        geometryMaterialProxy = {};
+        ownedResources.Clear();
         provider.reset();
         Instance::Destroy();
     }
@@ -542,15 +545,18 @@ protected:
         viewCamera.cameraPosition = {0, height, 0};
     }
 
-    RenderResourcePayload BuildGroundMesh() const
+    MeshGeometryData BuildGroundMesh() const
     {
-        auto                   mesh = HostMesh(renderer->GetInfo());
         std::array<Vector3, 4> vertices;
         for (uint32_t i = 0; i < vertices.size(); ++i)
             vertices[i] = Vector3{i >= 2 ? 1.f : -1.f, i % 2 ? 1.f : -1.f, 0.f};
-        std::memcpy(mesh.bytes.data(), vertices.data(), sizeof(vertices));
-        mesh.metadata.bounds.reset();
-        return mesh;
+        const std::array<uint16_t, 6> indices{0, 1, 2, 2, 1, 3};
+        auto                          built = MeshBuilder().SetPositions(vertices).SetIndices(indices).Build();
+        EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+        auto geom = std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
+        // Infinite ground shader projects a clip-space quad; keep finite wide bounds so landscape cameras never frustum-cull it.
+        geom.bounds = AABB{Vector3{-1e7f, -1e7f, -1e7f}, Vector3{1e7f, 1e7f, 1e7f}};
+        return geom;
     }
 
     void AddInfiniteGround(FramePacket &packet)
@@ -618,21 +624,23 @@ FragmentOut FSMain(VertexOut input) {
         auto program = CompileHostRaster(renderer->GetInfo(), source);
         ASSERT_TRUE(program.vertex && program.fragment);
         program.depth = {true, true, CompareOp::LESS_OR_EQUAL};
-        RenderResourcePayload material;
-        material.resource = {Uuid::CreateWithSeed(1302), 1, 1, renderer->GetInfo().deviceEpoch};
-        material.format   = Name("runtime-material");
-        material.material = TestSceneMaterial(std::move(program), groundTint);
-        groundParameters  = {groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
-        groundLastTint    = groundTint;
-        material.material->techniques.front().parameters.values[1].value = MakeShaderData(groundParameters);
+        auto                    host    = renderer->GetResourceHost();
+        ASSERT_TRUE(host);
+        const RenderResourceKey meshKey = {Uuid::CreateWithSeed(1201), 1, 1, renderer->GetInfo().deviceEpoch};
+        groundMaterialKey               = {Uuid::CreateWithSeed(1302), 1, 1, renderer->GetInfo().deviceEpoch};
+        groundMaterialData              = TestSceneMaterial(std::move(program), groundTint);
+        groundParameters                = {groundGrid ? 0.02f : 0.f, groundSkyRadiance.x, groundSkyRadiance.y, groundSkyRadiance.z};
+        groundLastTint                  = groundTint;
+        groundMaterialData.techniques.front().parameters.values[1].value = MakeShaderData(groundParameters);
+        auto meshProxy      = PublishMesh(*host, meshKey, std::move(mesh), ownedResources);
+        groundMaterialProxy = PublishMaterial(*host, groundMaterialKey, groundMaterialData, ownedResources);
         RenderMeshDesc entityMesh;
-        entityMesh.mesh     = {mesh.resource, 1};
-        entityMesh.material = {material.resource, 1};
+        entityMesh.mesh           = {meshKey, 1};
+        entityMesh.material       = {groundMaterialKey, 1};
+        entityMesh.meshHandle     = meshProxy.GetHandle();
+        entityMesh.materialHandle = groundMaterialProxy.GetDefaultInstance().GetHandle();
         packet.commands.push_back(CreateRenderEntity{{{0, 1}, {1, 1}}, RenderIdentityMatrix(), {}, entityMesh});
-        groundMesh     = entityMesh;
-        groundMaterial = material;
-        packet.commands.push_back(ResourceCpuReady{std::move(mesh)});
-        packet.commands.push_back(ResourceCpuReady{std::move(material)});
+        groundMesh = entityMesh;
     }
 
     void UpdateGroundLighting(FramePacket &packet, const EnvironmentSettings &settings, bool create)
@@ -665,15 +673,18 @@ FragmentOut FSMain(VertexOut input) {
         const bool tintChanged = groundTint.x != groundLastTint.x || groundTint.y != groundLastTint.y || groundTint.z != groundLastTint.z ||
                                  groundTint.w != groundLastTint.w;
         if (!create && (paramsChanged || tintChanged)) {
-            packet.releasedResources.push_back(groundMaterial.resource);
-            groundMaterial.resource.revision                                       = packet.sequence;
-            groundParameters                                                       = parameters;
-            groundLastTint                                                         = groundTint;
-            groundMaterial.material->techniques.front().parameters.values[0].value = MakeShaderData(groundTint);
-            groundMaterial.material->techniques.front().parameters.values[1].value = MakeShaderData(parameters);
-            groundMesh.material                                                    = {groundMaterial.resource, packet.sequence};
+            groundMaterialKey.revision                                       = packet.sequence;
+            groundParameters                                                 = parameters;
+            groundLastTint                                                   = groundTint;
+            groundMaterialData.techniques.front().parameters.values[0].value = MakeShaderData(groundTint);
+            groundMaterialData.techniques.front().parameters.values[1].value = MakeShaderData(parameters);
+            auto host                                                        = renderer->GetResourceHost();
+            ASSERT_TRUE(host);
+            const auto hr = host->HotReloadMaterial(
+                groundMaterialProxy, std::make_shared<const RenderMaterialData>(groundMaterialData), packet.sequence);
+            ASSERT_FALSE(std::holds_alternative<FrameError>(hr));
+            groundMesh.material = {groundMaterialKey, packet.sequence};
             packet.commands.push_back(SetRenderMesh{{{0, 1}, {1, 1}}, groundMesh, packet.sequence});
-            packet.commands.push_back(ResourceCpuReady{groundMaterial});
         }
     }
 
@@ -684,16 +695,19 @@ FragmentOut FSMain(VertexOut input) {
         const bool colorChanged = geometryColor.x != geometryLastColor.x || geometryColor.y != geometryLastColor.y ||
                                   geometryColor.z != geometryLastColor.z || geometryColor.w != geometryLastColor.w;
         if (colorChanged) {
-            packet.releasedResources.push_back(geometryMaterial.resource);
-            geometryMaterial.resource.revision                                       = packet.sequence;
-            geometryLastColor                                                        = geometryColor;
-            geometryMaterial.material->techniques.front().parameters.values[0].value = MakeShaderData(geometryColor);
-            geometryMesh.material                                                    = {geometryMaterial.resource, packet.sequence};
-            thinForegroundMesh.material                                              = {geometryMaterial.resource, packet.sequence};
+            geometryMaterialKey.revision                                       = packet.sequence;
+            geometryLastColor                                                  = geometryColor;
+            geometryMaterialData.techniques.front().parameters.values[0].value = MakeShaderData(geometryColor);
+            auto host                                                          = renderer->GetResourceHost();
+            ASSERT_TRUE(host);
+            const auto hr = host->HotReloadMaterial(
+                geometryMaterialProxy, std::make_shared<const RenderMaterialData>(geometryMaterialData), packet.sequence);
+            ASSERT_FALSE(std::holds_alternative<FrameError>(hr));
+            geometryMesh.material       = {geometryMaterialKey, packet.sequence};
+            thinForegroundMesh.material = {geometryMaterialKey, packet.sequence};
             packet.commands.push_back(SetRenderMesh{{{0, 1}, {0, 1}}, geometryMesh, packet.sequence * 2});
             if (thinGeometryCreated)
                 packet.commands.push_back(SetRenderMesh{{{0, 1}, {1, 1}}, thinForegroundMesh, packet.sequence * 2});
-            packet.commands.push_back(ResourceCpuReady{geometryMaterial});
         }
         const float targetDepth = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
         auto        world       = RenderIdentityMatrix();
@@ -800,20 +814,27 @@ FragmentOut FSMain(VertexOut input) {
             packet->readbacks.push_back({1, 1});
         }
         if (geometry) {
-            auto mesh = HostMesh(renderer->GetInfo()), material = HostMaterial(renderer->GetInfo());
-            material.material->techniques.front().parameters.values.front().value = MakeShaderData(geometryColor);
-            material.material->techniques.front().program.depth                   = {true, true, CompareOp::LESS_OR_EQUAL};
+            auto host = renderer->GetResourceHost();
+            ASSERT_TRUE(host);
+            const RenderResourceKey meshKey = {Uuid::CreateWithSeed(1201), 1, 1, renderer->GetInfo().deviceEpoch};
+            geometryMaterialKey             = {Uuid::CreateWithSeed(1202), 1, 1, renderer->GetInfo().deviceEpoch};
+            geometryMaterialData            = HostMaterialData(renderer->GetInfo());
+            geometryMaterialData.techniques.front().parameters.values.front().value = MakeShaderData(geometryColor);
+            geometryMaterialData.techniques.front().program.depth                   = {true, true, CompareOp::LESS_OR_EQUAL};
+            auto meshProxy        = PublishMesh(*host, meshKey, HostMeshGeometry(), ownedResources);
+            geometryMaterialProxy = PublishMaterial(*host, geometryMaterialKey, geometryMaterialData, ownedResources);
             RenderMeshDesc entityMesh;
-            entityMesh.mesh     = {mesh.resource, 1};
-            entityMesh.material = {material.resource, 1};
-            auto world          = RenderIdentityMatrix();
-            world.v[12]         = geometryVisible ? 0.f : 100.f;
-            world.v[14]         = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
+            entityMesh.mesh           = {meshKey, 1};
+            entityMesh.material       = {geometryMaterialKey, 1};
+            entityMesh.meshHandle     = meshProxy.GetHandle();
+            entityMesh.materialHandle = geometryMaterialProxy.GetDefaultInstance().GetHandle();
+            auto world                = RenderIdentityMatrix();
+            world.v[12]               = geometryVisible ? 0.f : 100.f;
+            world.v[14]               = geometryDepth.value_or(thinGeometry ? 0.9f : 0.5f);
             packet->commands.push_back(CreateRenderEntity{{{0, 1}, {0, 1}}, world, {}, entityMesh});
             geometryCreated   = true;
             geometryWorld     = world;
             geometryMesh      = entityMesh;
-            geometryMaterial  = material;
             geometryLastColor = geometryColor;
             if (thinGeometry || createThinGeometry) {
                 auto thinWorld  = world;
@@ -825,31 +846,44 @@ FragmentOut FSMain(VertexOut input) {
                 thinForegroundWorld = thinWorld;
                 thinForegroundMesh  = entityMesh;
             }
-            packet->commands.push_back(ResourceCpuReady{std::move(mesh)});
-            packet->commands.push_back(ResourceCpuReady{std::move(material)});
         }
 #if WEATHER_TEST_PARTICLE
         if (particleBlend >= 0) {
             auto sprite = std::make_shared<particle::ParticleRenderFeature>(resources);
             packet->featureCommands.push_back(RegisterSceneExtension{{9, 1}, {63, 1}, sprite});
-            RenderResourcePayload white;
-            white.resource       = {Uuid::Create(), 1, 3, renderer->GetInfo().deviceEpoch};
-            white.format         = Name("material-image");
-            white.metadata.image = {1, 1, 1, 1, RenderImageFormat::RGBA8_UNORM};
-            white.bytes          = {255, 255, 255, 255};
+            const RenderResourceKey texKey{Uuid::Create(), 1, 3, renderer->GetInfo().deviceEpoch};
+            DecodedTextureData      texData;
+            texData.desc.format      = PixelFormat::RGBA8_UNORM;
+            texData.desc.mipLevels   = 1u;
+            texData.desc.arrayLayers = 1u;
+            texData.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+            DecodedImageMip mip;
+            mip.mipLevel   = 0u;
+            mip.arrayLayer = 0u;
             if (precipitationAtlas) {
-                white.metadata.image = {16, 8, 1, 1, RenderImageFormat::RGBA8_UNORM};
-                white.bytes.resize(16 * 8 * 4);
+                texData.desc.extent = {16u, 8u, 1u};
+                mip.extent          = {16u, 8u, 1u};
+                mip.rowPitch        = 16u * 4u;
+                mip.bytes.resize(16u * 8u * 4u);
                 for (uint32_t y = 0; y < 8; ++y)
                     for (uint32_t x = 0; x < 16; ++x) {
                         const int    dx = int(x % 8) * 2 - 7, dy = int(y) * 2 - 7;
                         const bool   covered = x < 8 ? x == 3 || x == 4 : dx * dx + dy * dy <= 40;
                         const size_t offset  = (y * 16 + x) * 4;
-                        white.bytes[offset] = white.bytes[offset + 1] = white.bytes[offset + 2] = 255;
-                        white.bytes[offset + 3]                                                 = covered ? 255 : 0;
+                        mip.bytes[offset] = mip.bytes[offset + 1] = mip.bytes[offset + 2] = 255;
+                        mip.bytes[offset + 3]                                             = covered ? 255 : 0;
                     }
+            } else {
+                texData.desc.extent = {1u, 1u, 1u};
+                mip.extent          = {1u, 1u, 1u};
+                mip.rowPitch        = 4u;
+                mip.bytes           = {255, 255, 255, 255};
             }
-            particle::ParticleRenderTexture texture{{}, white.resource};
+            texData.mips.push_back(std::move(mip));
+            auto host = renderer->GetResourceHost();
+            ASSERT_TRUE(host);
+            (void)PublishTexture(*host, texKey, std::move(texData), ownedResources);
+            particle::ParticleRenderTexture texture{{}, texKey};
             particle::ParticleRenderFrame   frame;
             frame.world              = Uuid::Create();
             frame.revision           = 1u;
@@ -879,7 +913,6 @@ FragmentOut FSMain(VertexOut input) {
                     packet->extensions.push_back(std::move(reference));
                 }
             }
-            packet->commands.push_back(ResourceCpuReady{std::move(white)});
         }
 #endif
         auto submit = renderer->TrySubmit(packet);
@@ -1208,14 +1241,19 @@ FragmentOut FSMain(VertexOut input) {
     RenderExposureMode    exposureMode      = RenderExposureMode::RELATIVE_STOPS;
     float                 lensTransmittance = 0.65f;
     RenderToneMapMode     toneMap           = RenderToneMapMode::REINHARD;
-    Vector3               groundSkyRadiance{};
-    Vector4               groundParameters{};
-    Vector4               groundLastTint{};
-    RenderResourcePayload groundMaterial;
-    RenderMeshDesc        groundMesh;
-    bool                  geometryCreated     = false;
-    bool                  thinGeometryCreated = false;
-    RenderResourcePayload geometryMaterial;
+    Vector3            groundSkyRadiance{};
+    Vector4            groundParameters{};
+    Vector4            groundLastTint{};
+    RenderResourceKey  groundMaterialKey{};
+    RenderMaterialData groundMaterialData;
+    RenderMaterial     groundMaterialProxy;
+    RenderMeshDesc     groundMesh;
+    bool               geometryCreated     = false;
+    bool               thinGeometryCreated = false;
+    RenderResourceKey  geometryMaterialKey{};
+    RenderMaterialData geometryMaterialData;
+    RenderMaterial     geometryMaterialProxy;
+    HostResourceSet    ownedResources;
     Matrix4               geometryWorld       = RenderIdentityMatrix();
     RenderMeshDesc        geometryMesh;
     Matrix4               thinForegroundWorld = RenderIdentityMatrix();
@@ -3458,20 +3496,20 @@ TEST_F(EnvironmentPhysicsNativeTest, GroundClippingAndReferenceFill)
     settings.celestial.moonIntensity                           = 0.f;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(32, 48, {55, 55, 55});
-    const auto initialMaterialVersion = groundMaterial.resource.revision;
+    const auto initialMaterialVersion = groundMaterialKey.revision;
     settings.celestial.hour           = 0.f;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(32, 48, {9, 9, 9});
-    EXPECT_EQ(groundMaterial.resource.revision, initialMaterialVersion);
+    EXPECT_EQ(groundMaterialKey.revision, initialMaterialVersion);
     groundSkyRadiance = {};
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(32, 48, {0, 0, 0});
-    const auto changedMaterialVersion = groundMaterial.resource.revision;
+    const auto changedMaterialVersion = groundMaterialKey.revision;
     EXPECT_GT(changedMaterialVersion, initialMaterialVersion);
     settings.celestial.moonIntensity = 3.14159265f;
     ASSERT_NO_FATAL_FAILURE(RenderNext(settings, true, elapsed));
     Pixel(32, 48, {46, 46, 46});
-    EXPECT_EQ(groundMaterial.resource.revision, changedMaterialVersion);
+    EXPECT_EQ(groundMaterialKey.revision, changedMaterialVersion);
 }
 
 TEST_F(EnvironmentPhysicsNativeTest, CloudShadowedAirAvoidsCoherentBands)

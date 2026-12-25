@@ -14,6 +14,25 @@
 
 namespace sky::aurora {
 
+    struct PipelineSceneDraw {
+        PreparedDrawItem                          item;
+        RenderEntityRef                           entity;
+        Matrix4                                   world = RenderIdentityMatrix();
+        std::optional<AABB>                       worldBounds;
+        RenderResourceKey                         meshResource;
+        RenderResourceKey                         materialResource;
+        uint64_t                                  temporalReset = 0;
+        std::shared_ptr<const RenderSkinningData> skinning;
+        std::shared_ptr<const RenderInstanceData> instances;
+        ResolvedMaterialBinding                   material;
+        ResolvedMeshDraw                          mesh;
+        FrameBindingGroupUse                      set2Group;
+        Rect2D                                    scissor;
+        uint32_t                                  instanceCount    = 1u;
+        uint32_t                                  sceneObjectIndex = UINT32_MAX;
+        uint32_t                                  auxOffset        = 0u;
+    };
+
     // Per-view transient blackboard owned by SceneRenderPipeline during a single BuildView pass.
     struct SceneBlackboard {
         FrameRenderTarget            target{};
@@ -60,9 +79,9 @@ namespace sky::aurora {
         std::vector<SceneDecalDesc>   decals;
         SceneHighlightStyle           highlightStyle{};
 
-        std::vector<ResolvedRasterDraw> opaqueDraws;
-        std::vector<ResolvedRasterDraw> transparentDraws;
-        std::vector<ResolvedRasterDraw> selectedDraws;
+        std::vector<PipelineSceneDraw> opaqueDraws;
+        std::vector<PipelineSceneDraw> transparentDraws;
+        std::vector<PipelineSceneDraw> selectedDraws;
 
         template <class T>
         void SetSlot(SceneExtensionTypeId typeId, std::shared_ptr<T> value)

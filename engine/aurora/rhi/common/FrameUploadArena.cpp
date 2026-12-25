@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <aurora/rhi/Device.h>
+#include <common/BackendValidationUtils.h>
 
 namespace sky::aurora {
 
@@ -9,14 +10,6 @@ namespace sky::aurora {
         constexpr bool IsPowerOfTwoU64(uint64_t v) noexcept
         {
             return v != 0 && (v & (v - 1)) == 0;
-        }
-
-        uint64_t AlignUpU64(uint64_t value, uint64_t alignment) noexcept
-        {
-            const uint64_t mask = alignment - 1;
-            if (value > UINT64_MAX - mask)
-                return UINT64_MAX;
-            return (value + mask) & ~mask;
         }
     } // namespace
 
@@ -88,17 +81,17 @@ namespace sky::aurora {
         if (!size || !IsPowerOfTwoU64(alignment))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid upload slice size or alignment"};
 
-        while (currentPageIndex < pages.size()) {
-            PageSlot      &slot   = pages[currentPageIndex];
+        for (size_t candidate = currentPageIndex; candidate < pages.size(); ++candidate) {
+            PageSlot      &slot   = pages[candidate];
             const uint64_t offset = AlignUpU64(slot.cursor, alignment);
             if (offset != UINT64_MAX && offset <= slot.page.capacity && size <= slot.page.capacity - offset) {
+                currentPageIndex   = candidate;
                 slot.cursor        = offset + size;
                 slot.lastUsedFrame = currentFrame;
                 frameBytesUsed += size;
                 return FrameUploadSlice{slot.page.buffer.Get(), slot.page.mapped ? slot.page.mapped + offset : nullptr, offset, size,
                                         slot.page.pageId};
             }
-            ++currentPageIndex;
         }
 
         const uint64_t desired = std::max(config.defaultPageBytes, size);

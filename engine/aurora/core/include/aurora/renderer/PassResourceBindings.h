@@ -3,6 +3,7 @@
 #include <array>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <cstring>
+#include <utility>
 
 namespace sky::aurora {
     class FrameGraphServices;
@@ -26,7 +27,7 @@ namespace sky::aurora {
         FrameOperationResult Image(Name name, GraphImageHandle image, RasterImageView view = {}, bool unfilteredLoad = false);
         // Unified pixel-local attachment fetch: binds as INPUT_ATTACHMENT or SAMPLED_IMAGE matching active shader reflection.
         FrameOperationResult Fetch(Name name, GraphImageHandle image, RasterAttachmentView view = {});
-        FrameOperationResult Sampler(Name name, SamplerPtr sampler);
+        FrameOperationResult Sampler(Name name, SamplerHandle sampler);
         FrameOperationResult Uniform(ShaderResourceSlot<ShaderResourceType::UNIFORM_BUFFER> slot,
                                      RasterBufferRange                                      range,
                                      ShaderResourceType                                     type          = ShaderResourceType::UNIFORM_BUFFER,
@@ -41,7 +42,7 @@ namespace sky::aurora {
         FrameOperationResult Fetch(ShaderResourceSlot<ShaderResourceType::SAMPLED_IMAGE> slot,
                                    GraphImageHandle                                      image,
                                    RasterAttachmentView                                  view = {});
-        FrameOperationResult Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerPtr sampler);
+        FrameOperationResult Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerHandle sampler);
         FrameOperationResult Storage(ShaderResourceSlot<ShaderResourceType::STORAGE_BUFFER> slot, RasterBufferRange range);
         // Validate all groups before replacing the draw's bindings; unused declarations need no value.
         static FrameOperationResult Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups);
@@ -53,7 +54,7 @@ namespace sky::aurora {
                                           const void                                  *remapUser);
         // Materializes only descriptor sets selected by setMask; unselected slots in out remain unchanged.
         static FrameOperationResult ApplySets(FrameGraphServices                          &context,
-                                              const ShaderPtr                             &shader,
+                                              ShaderHandle                                 shader,
                                               uint32_t                                     setMask,
                                               std::span<const PassResourceBindings *const> groups,
                                               FrameBindingGroups                          &out);
@@ -107,8 +108,8 @@ namespace sky::aurora {
             RasterAttachmentView view;
         };
         struct NamedSamplerValue {
-            Name       name;
-            SamplerPtr sampler;
+            Name          name;
+            SamplerHandle sampler;
         };
         FrameOperationResult UniformDataStatic(ShaderResourceSlot<ShaderResourceType::UNIFORM_BUFFER> slot,
                                                const ShaderCpuSchema                                 &cpu,
@@ -116,12 +117,13 @@ namespace sky::aurora {
                                                std::span<const std::byte>                             bytes,
                                                ShaderResourceType                                     type);
         static FrameOperationResult ApplyTransaction(FrameGraphServices &,
-                                                     const ShaderPtr &,
+                                                     ShaderHandle,
                                                      uint32_t,
                                                      std::span<const PassResourceBindings *const>,
                                                      FrameBindingGroups &,
-                                                     ImageHandleRemap = nullptr,
-                                                     const void      * = nullptr);
+                                                     ImageHandleRemap          = nullptr,
+                                                     const void               * = nullptr,
+                                                     const FramePushConstants * = nullptr);
         FrameOperationResult              Fail(FrameError error) const;
         std::optional<FrameError>         Check(uint32_t set, uint32_t binding, ShaderResourceType type) const;
         const ShaderReflection           &schema;

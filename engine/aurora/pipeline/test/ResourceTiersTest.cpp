@@ -17,12 +17,12 @@ namespace {
     Shader *MakeDynamicBatchShader(Device *device, uint32_t &set, uint32_t &binding, uint32_t &blockSize)
     {
         const char *src = R"(
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/pipeline/MaterialBlock.slangh>
 [AuroraResource(1, 0, "test/ResourceTiers")]
 RWStructuredBuffer<float4> values : register(u0, space1);
 [shader("compute")]
 [numthreads(1, 1, 1)]
-void mainCS() { values[0] = gSceneBatch.world[0]; }
+void mainCS() { values[0] = gMaterial.tint; }
 )";
 
         ShaderFileSystem files;

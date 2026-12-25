@@ -45,6 +45,7 @@ namespace sky::aurora {
         ID3D12GraphicsCommandList *cmdList = nullptr;
         const D3D12RootSignature  *currentRootSignature = nullptr;
         std::vector<uint32_t>      currentVertexStrides; // cached from bound PSO
+        bool                       descriptorHeapsBound = false;
     };
 
     class D3D12ComputeEncoder : public ComputeEncoder {
@@ -64,6 +65,7 @@ namespace sky::aurora {
         D3D12CommandBuffer        &command;
         ID3D12GraphicsCommandList *cmdList = nullptr;
         const D3D12RootSignature  *currentRootSignature = nullptr;
+        bool                       descriptorHeapsBound = false;
     };
 
     class D3D12BlitEncoder : public BlitEncoder {

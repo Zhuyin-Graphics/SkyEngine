@@ -250,7 +250,8 @@ namespace sky::aurora {
     FrameTransientPool::Acquire(const FrameGraphData             &data,
                                 const FrameGraphAnalysis         &analysis,
                                 uint64_t                          epoch,
-                                const FrameTransientAcquireHints *hints)
+                                const FrameTransientAcquireHints *hints,
+                                const ResolvedFrameGraphHandles  *resolved)
     {
         if (!epoch)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
@@ -261,19 +262,12 @@ namespace sky::aurora {
             if (object && retainedObjects.insert(object).second)
                 bindings.objects.emplace_back(object);
         };
-        auto retainShader = [&](const ShaderPtr &shader, const FrameBindingGroups &groups) {
-            retainObject(shader.Get());
-            for (const auto &use : groups)
-                if (use.group)
-                    for (const auto &sampler : use.group->GetData().samplers)
-                        retainObject(sampler.sampler.Get());
-        };
-        for (auto index : analysis.livePasses) {
-            if (const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index]))
-                for (const auto &draw : raster->draws)
-                    retainShader(draw.shader, draw.groups);
-            if (const auto *compute = std::get_if<FrameComputePass>(&data.passes[index]))
-                retainShader(compute->shader, compute->groups);
+        if (resolved) {
+            bindings.pins = resolved->pins;
+            for (const auto &entry : resolved->shaders)
+                retainObject(entry.second.Get());
+            for (const auto &entry : resolved->samplers)
+                retainObject(entry.second.Get());
         }
 
         bindings.buffers.resize(data.buffers.size());
@@ -595,7 +589,9 @@ namespace sky::aurora {
                 continue;
             const auto &input = data.buffers[index];
             if (!input.transient) {
-                bindings.buffers[index] = input.buffer;
+                if (!resolved || index >= resolved->buffers.size() || !resolved->buffers[index])
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unresolved imported buffer handle"};
+                bindings.buffers[index] = resolved->buffers[index];
                 continue;
             }
             if (bindings.buffers[index])
@@ -642,7 +638,9 @@ namespace sky::aurora {
                 continue;
             const auto &input = data.images[index];
             if (!input.transient) {
-                bindings.images[index] = input.image;
+                if (!resolved || index >= resolved->images.size() || !resolved->images[index])
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unresolved imported image handle"};
+                bindings.images[index] = resolved->images[index];
                 continue;
             }
             if (bindings.images[index])

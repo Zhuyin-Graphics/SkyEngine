@@ -74,11 +74,11 @@ namespace sky::aurora {
                                                                                                       bool                                            dynamicSky,
                                                                                                       const SceneMediumLightingResources             &lighting,
                                                                                                       std::array<std::optional<GraphImageHandle>, 3> &images);
-        std::array<ShaderPtr, static_cast<uint32_t>(Program::END)>                skyProbeShaders;
+        std::array<ShaderHandle, static_cast<uint32_t>(Program::END)>             skyProbeShaders;
         std::array<std::vector<CachedImage>, static_cast<uint32_t>(Program::END)> cachedImages;
         uint64_t                                                                  cloudLookupGraph = 0;
         std::vector<FrameLookup>                                                  cloudLookups;
-        SamplerPtr                                                                environmentSampler, brdfSampler;
+        SamplerHandle                                                             environmentSampler, brdfSampler;
         SceneEnvironmentQuality                                                   quality;
     };
 } // namespace sky::aurora

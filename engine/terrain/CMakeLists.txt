@@ -13,7 +13,7 @@ sky_add_library(TARGET Terrain STATIC
     PUBLIC_INC
         include
     LINK_LIBS
-        Framework
+        Core
 )
 
 if (SKY_BUILD_TEST)

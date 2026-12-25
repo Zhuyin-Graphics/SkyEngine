@@ -37,58 +37,6 @@ namespace sky::aurora {
         }
     }
 
-    void RenderSceneBridge::Impl::DecrementResourceRef(const ResourceId &res)
-    {
-        const auto it = resourceRefCounts.find(res);
-        if (it == resourceRefCounts.end()) {
-            return;
-        }
-        if (it->second <= 1u) {
-            resourceRefCounts.erase(it);
-            zeroRefResources.insert(res);
-        } else {
-            --it->second;
-        }
-    }
-
-    void RenderSceneBridge::Impl::ReplaceResourceSet(std::set<ResourceId> &current, std::set<ResourceId> next)
-    {
-        for (const auto &res : current) {
-            if (!next.contains(res)) {
-                DecrementResourceRef(res);
-            }
-        }
-        for (const auto &res : next) {
-            if (!current.contains(res)) {
-                ++resourceRefCounts[res];
-            }
-        }
-        current = std::move(next);
-    }
-
-    void RenderSceneBridge::Impl::ReplaceActorResources(const Uuid &actorId, std::set<ResourceId> next)
-    {
-        const auto it = actorResources.find(actorId);
-        if (it == actorResources.end()) {
-            if (!next.empty()) {
-                for (const auto &res : next) {
-                    ++resourceRefCounts[res];
-                }
-                actorResources.emplace(actorId, std::move(next));
-            }
-            return;
-        }
-        ReplaceResourceSet(it->second, std::move(next));
-        if (it->second.empty()) {
-            actorResources.erase(it);
-        }
-    }
-
-    void RenderSceneBridge::Impl::ReplaceEnvironmentResources(std::set<ResourceId> next)
-    {
-        ReplaceResourceSet(environmentResources, std::move(next));
-    }
-
     void RenderSceneBridge::Impl::Remove(const Uuid &actor, const Uuid *component)
     {
         if (environmentActor == actor && (!component || *component == TypeInfo<EnvironmentComponent>::RegisteredId()))
@@ -128,7 +76,7 @@ namespace sky::aurora {
                 }
             }
         }
-        // Also retire any matching keys outside actorKeys (e.g. from prior full sync with extraActors).
+        // Also retire any remaining matching keys outside actorKeys.
         for (auto it = active.lower_bound(Key{actor, {}, 0, 0}); it != active.end() && std::get<0>(it->first) == actor;) {
             if (!component || std::get<1>(it->first) == *component) {
                 RetireSlot(it->second);
@@ -138,7 +86,7 @@ namespace sky::aurora {
             }
         }
         if (!component) {
-            ReplaceActorResources(actor, {});
+            actorMeshResources.erase(actor);
             dirtyActors.erase(actor);
             detachedActors.insert(actor);
         }
@@ -209,17 +157,14 @@ namespace sky::aurora {
         }
         active.clear();
         actorKeys.clear();
-        actorResources.clear();
-        environmentResources.clear();
-        resourceRefCounts.clear();
-        zeroRefResources.clear();
+        actorMeshResources.clear();
+        retainedEnvironmentImages.clear();
         dirtyActors.clear();
         detachedActors.clear();
         skeletalActors.clear();
         directLightActors.clear();
         environmentActors.clear();
         fullSyncNeeded             = true;
-        lastHasExtraActors         = false;
         lastHadLightProvider       = false;
         lastSyncedResourceRevision = 0;
         syncedWorldRuntimeId       = {};
@@ -270,7 +215,10 @@ namespace sky::aurora {
                 ++slot.revision;
                 if (next.mesh) {
                     next.mesh->mesh.bindingRevision = next.mesh->material.bindingRevision = slot.revision + 1;
-                    slot.state.mesh                                                      = next.mesh;
+                    for (auto &lod : next.mesh->lodChain) {
+                        lod.mesh.bindingRevision = lod.material.bindingRevision = slot.revision + 1;
+                    }
+                    slot.state.mesh = next.mesh;
                     packet.commands.emplace_back(SetRenderMesh{.id = slot.id, .mesh = *next.mesh, .revision = slot.revision});
                 } else {
                     slot.state.mesh.reset();
@@ -332,6 +280,9 @@ namespace sky::aurora {
         slot.revision                      = 0;
         if (next.mesh) {
             next.mesh->mesh.bindingRevision = next.mesh->material.bindingRevision = 1;
+            for (auto &lod : next.mesh->lodChain) {
+                lod.mesh.bindingRevision = lod.material.bindingRevision = 1;
+            }
         }
         next.id                                  = slot.id;
         slot.state                               = next;
@@ -355,22 +306,7 @@ namespace sky::aurora {
         pendingDestroySlots.clear();
     }
 
-    void RenderSceneBridge::Impl::FlushZeroRefResources(FramePacket &packet)
-    {
-        for (const auto &resId : zeroRefResources) {
-            if (resourceRefCounts.contains(resId)) {
-                continue;
-            }
-            if (const auto it = published.find(resId); it != published.end()) {
-                packet.releasedResources.push_back(it->second);
-                published.erase(it);
-            }
-        }
-        zeroRefResources.clear();
-    }
-
-    std::optional<RendererError>
-    RenderSceneBridge::Impl::Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
+    std::optional<RendererError> RenderSceneBridge::Impl::Append(FramePacket &packet, SceneId scene, ViewportId output)
     {
         issues.clear();
         lastEvaluatedActorCount = 0;
@@ -384,15 +320,13 @@ namespace sky::aurora {
         boundScene = scene;
 
         const uint64_t sourceRevision   = resources->Revision();
-        const bool     hasExtraActors   = !extraActors.empty();
         const bool     hasObserver      = observer != nullptr;
         const bool     hasLightProvider = Interface<ISceneLightInputProvider>::Get()->GetApi() != nullptr;
         const bool     worldReset       = world && world->GetRuntimeId() != syncedWorldRuntimeId;
         if (worldReset) {
             syncedWorldRuntimeId = world->GetRuntimeId();
         }
-        const bool doFullSync = fullSyncNeeded || worldReset || hasExtraActors || lastHasExtraActors ||
-                                sourceRevision != lastSyncedResourceRevision || hasObserver != lastHadObserver;
+        const bool doFullSync = fullSyncNeeded || worldReset || sourceRevision != lastSyncedResourceRevision || hasObserver != lastHadObserver;
 
         if (doFullSync) {
             if (observer) {
@@ -400,50 +334,36 @@ namespace sky::aurora {
             }
             std::set<Key> seen;
             actorKeys.clear();
-            actorResources.clear();
-            environmentResources.clear();
-            resourceRefCounts.clear();
-            zeroRefResources.clear();
+            actorMeshResources.clear();
             skeletalActors.clear();
             directLightActors.clear();
             environmentActors.clear();
             std::set<Uuid> nextDirtyActors;
 
             if (world) {
-                const auto &worldActors = world->GetActors();
-                for (size_t index = 0; index < worldActors.size() + extraActors.size(); ++index) {
-                    const bool inWorld = index < worldActors.size();
-                    auto      *actor   = inWorld ? worldActors[index].get() : extraActors[index - worldActors.size()];
+                for (const auto &actorPtr : world->GetActors()) {
+                    Actor *actor = actorPtr.get();
                     if (!actor)
-                        return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene bridge requires a valid extra actor"};
+                        continue;
                     ++lastEvaluatedActorCount;
                     ActorEvalResult eval;
-                    EvaluateActor(*actor, inWorld, observer != nullptr, packet, scene, eval);
+                    EvaluateActor(*actor, observer != nullptr, packet, scene, eval);
                     for (const auto &key : eval.emittedKeys) {
                         seen.insert(key);
                     }
-                    if (inWorld) {
-                        const Uuid actorId = actor->GetUuid();
-                        if (!eval.emittedKeys.empty()) {
-                            actorKeys.emplace(actorId, std::move(eval.emittedKeys));
-                        }
-                        if (!eval.emittedResources.empty()) {
-                            for (const auto &resId : eval.emittedResources) {
-                                ++resourceRefCounts[resId];
-                            }
-                            actorResources.emplace(actorId, std::move(eval.emittedResources));
-                        }
-                        if (eval.keepDirty) {
-                            nextDirtyActors.insert(actorId);
-                        }
-                        if (observer) {
-                            for (auto &record : eval.emittedGeometry) {
-                                observer->OnFullSyncRecord(std::move(record));
-                            }
-                        }
-                    } else {
-                        for (const auto &resId : eval.emittedResources) {
-                            ++resourceRefCounts[resId];
+                    const Uuid actorId = actor->GetUuid();
+                    if (!eval.emittedKeys.empty()) {
+                        actorKeys.emplace(actorId, std::move(eval.emittedKeys));
+                    }
+                    if (!eval.retainedResources.empty()) {
+                        actorMeshResources.emplace(actorId, std::move(eval.retainedResources));
+                    }
+                    if (eval.keepDirty) {
+                        nextDirtyActors.insert(actorId);
+                    }
+                    if (observer) {
+                        for (auto &record : eval.emittedGeometry) {
+                            observer->OnFullSyncRecord(std::move(record));
                         }
                     }
                 }
@@ -460,18 +380,9 @@ namespace sky::aurora {
                 return true;
             });
             FlushPendingDestroys(packet);
-            std::erase_if(published, [&](const auto &item) {
-                if (resourceRefCounts.contains(item.first)) {
-                    return false;
-                }
-                packet.releasedResources.push_back(item.second);
-                return true;
-            });
-            zeroRefResources.clear();
             dirtyActors                = std::move(nextDirtyActors);
             detachedActors.clear();
             fullSyncNeeded             = false;
-            lastHasExtraActors         = hasExtraActors;
             lastHadObserver            = hasObserver;
             lastHadLightProvider       = hasLightProvider;
             lastSyncedResourceRevision = sourceRevision;
@@ -514,7 +425,7 @@ namespace sky::aurora {
                 }
                 ++lastEvaluatedActorCount;
                 ActorEvalResult eval;
-                EvaluateActor(*actor, true, observer != nullptr, packet, scene, eval);
+                EvaluateActor(*actor, observer != nullptr, packet, scene, eval);
                 if (eval.keepDirty) {
                     nextDirtyActors.insert(actorId);
                 }
@@ -534,7 +445,11 @@ namespace sky::aurora {
                 } else {
                     actorKeys[actorId] = std::move(eval.emittedKeys);
                 }
-                ReplaceActorResources(actorId, std::move(eval.emittedResources));
+                if (eval.retainedResources.empty()) {
+                    actorMeshResources.erase(actorId);
+                } else {
+                    actorMeshResources[actorId] = std::move(eval.retainedResources);
+                }
                 if (observer) {
                     observer->OnIncrementalActorRecords(actorId, eval.emittedGeometry);
                 }
@@ -547,9 +462,7 @@ namespace sky::aurora {
 
         EvaluateEnvironment(packet, output);
         FlushPendingDestroys(packet);
-        FlushZeroRefResources(packet);
         dirtyActors                = std::move(nextDirtyActors);
-        lastHasExtraActors         = hasExtraActors;
         lastHadObserver            = hasObserver;
         lastHadLightProvider       = hasLightProvider;
         lastSyncedResourceRevision = sourceRevision;
@@ -607,9 +520,9 @@ namespace sky::aurora {
         return result;
     }
 
-    std::optional<RendererError> RenderSceneBridge::Append(FramePacket &packet, SceneId scene, ViewportId output, std::span<Actor *const> extraActors)
+    std::optional<RendererError> RenderSceneBridge::Append(FramePacket &packet, SceneId scene, ViewportId output)
     {
-        return impl->Append(packet, scene, output, extraActors);
+        return impl->Append(packet, scene, output);
     }
 
     const std::vector<RendererError> &RenderSceneBridge::GetIssues() const
@@ -630,7 +543,6 @@ namespace sky::aurora {
             impl->freeSlots.clear();
             impl->entityIndexToSlot.clear();
             impl->pendingDestroySlots.clear();
-            impl->published.clear();
             impl->boundScene = {};
             if (impl->ownsEntityIds) {
                 impl->entityIds->Reset();
@@ -657,13 +569,12 @@ namespace sky::aurora {
             impl->freeSlots.clear();
             impl->entityIndexToSlot.clear();
             impl->pendingDestroySlots.clear();
-            impl->published.clear();
             impl->boundScene = {};
             if (impl->ownsEntityIds) {
                 impl->entityIds->Reset();
             }
         }
-        if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == RenderResourceState::FAILED) {
+        if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == ResidencyState::FAILED) {
             impl->issues.push_back(failure->error);
         }
     }

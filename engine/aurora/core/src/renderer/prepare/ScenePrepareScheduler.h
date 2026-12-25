@@ -1,9 +1,11 @@
 #pragma once
 
 #include "prepare/FrozenPrepareExecutor.h"
+#include <common/FrameGraphArena.h>
 #include <core/async/Completion.h>
 
 namespace sky {
+    class ThreadContext;
     class ThreadPool;
 }
 
@@ -27,7 +29,11 @@ namespace sky::aurora {
         size_t      maxOutputBytes      = 16 * 1024 * 1024;
         size_t      maxDeferredCommands = 65536;
         ThreadPool *externalPool        = nullptr; // Optional borrowed RenderFramePool; must outlive scheduler.
+        std::function<FrameGraphArena *(ThreadContext &, uint32_t)> acquireWorkerArena;
     };
+
+    // Active worker arena for the current Prepare kernel invocation (nullptr when no worker arena is bound).
+    FrameGraphArena *CurrentPrepareWorkerArena() noexcept;
 
     // Completion proves kernel drain; escaped views and continuation captures independently pin frozen storage.
     class PrepareJobGroup {
@@ -78,7 +84,8 @@ namespace sky::aurora {
                                       PrepareKernel                    kernel,
                                       std::vector<ElementWisePrepare>  partitions = {},
                                       std::vector<PrepareOutputConfig> outputs    = {},
-                                      std::function<void()>            onFinished = {});
+                                      std::function<void()>            onFinished = {},
+                                      uint32_t                         arenaParity = 0u);
 
     private:
         struct State;

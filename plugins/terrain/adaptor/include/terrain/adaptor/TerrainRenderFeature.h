@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/IRenderStageContributor.h>
 #include <aurora/renderer/ISceneExtensionSnapshot.h>
@@ -17,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -40,15 +40,11 @@ namespace sky::terrain {
         uint64_t atlasUploads          = 0u;
     };
 
-    // Binary wire encoding/decoding for FrameExtensionPayload owned by TerrainRenderFeature.
-    std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
-    EncodeTerrainRenderPayload(const TerrainRenderSnapshot &snapshot, aurora::ViewportId output);
-
-    // Zero-copy typed snapshot encoder used by live runtime render sources.
+    // Zero-copy typed snapshot encoder/decoder owned by TerrainRenderFeature.
     std::variant<aurora::RendererError, aurora::FrameExtensionPayload>
     EncodeTerrainRenderSnapshot(TerrainRenderSnapshot snapshot, aurora::ViewportId output);
 
-    std::variant<aurora::RendererError, TerrainRenderSnapshot>
+    std::variant<aurora::RendererError, const TerrainRenderSnapshot *>
     DecodeTerrainRenderPayload(const aurora::FrameExtensionPayload &payload);
 
     // Multi-stage terrain contributor owning per-LOD GPU atlases, clipmap culling, CSM shadow casting, and opaque pass.
@@ -90,6 +86,7 @@ namespace sky::terrain {
         {
             return aurora::SceneTemporalResponse::STABLE;
         }
+        bool WantsBuildWithoutPayload(aurora::ViewportId output) const noexcept override;
 
         std::optional<aurora::RendererError> Validate(const aurora::FrameExtensionPayload &payload) const override;
         aurora::FrameOperationResult         Prepare(aurora::FrameFeaturePrepareContext &context) override;
@@ -103,6 +100,8 @@ namespace sky::terrain {
                                                           const aurora::FrameExtensionPayload &payload) override;
         void                                 OnFrameCommitted(uint64_t sequence) override;
         void                                 OnFrameDiscarded(uint64_t sequence) override;
+        void                                 OnViewDestroyed(aurora::ViewId view) override;
+        void                                 OnSceneDestroyed(aurora::SceneId scene) override;
         void                                 OnDeviceReset() override;
         void                                 OnRetired() override;
 
@@ -125,22 +124,35 @@ namespace sky::terrain {
             std::optional<uint64_t>                uploadsRecordedSeq;
             aurora::FramePersistentImage           heightAtlas;
             aurora::FramePersistentImage           splatAtlas;
-            aurora::BufferPtr                      tileTableBuffer;
+            aurora::BufferHandle                   tileTableBuffer;
             uint64_t                               tileTableBufferBytes = 0u;
             uint32_t                               tileTableCapacity    = 0u;
             std::vector<Vector4>                   cachedTileTable;
             bool                                   tileTableDirty       = false;
             bool                                   tileTableCommitted   = false;
             std::optional<uint64_t>                tileTablePendingUploadSeq;
+            aurora::BufferHandle                   blockVertexBuffer;
+            aurora::BufferHandle                   blockIndexBuffer;
+            uint64_t                               blockVertexBytes   = 0u;
+            uint64_t                               blockIndexBytes    = 0u;
+            uint32_t                               blockIndexCount    = 0u;
+            uint32_t                               cachedBlockQuads   = 0u;
+            bool                                   cachedBlockSkirts  = false;
+            bool                                   blockMeshDirty     = true;
+            bool                                   blockMeshCommitted = false;
+            std::optional<uint64_t>                blockMeshPendingUploadSeq;
+            std::vector<TerrainClipmapVertex>      cachedBlockVertices;
+            std::vector<uint32_t>                  cachedBlockIndices;
         };
 
         struct ViewStageState;
 
         void ResetDeviceResources();
+        void DestroyBlockMeshBuffers(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world);
         aurora::FrameOperationResult EnsureShaders(aurora::FrameFeaturePrepareContext &context, bool needGpuCull);
-        aurora::FrameOperationResult EnsureBlockMeshBuffers(aurora::FrameFeaturePrepareContext &context, uint32_t blockQuads, bool enableSkirts);
+        aurora::FrameOperationResult EnsureBlockMeshBuffers(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world);
         aurora::FrameOperationResult EnsureTileTableBuffer(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world);
-        void                         ApplySnapshot(WorldGpuState &world, const TerrainRenderSnapshot &snapshot);
+        void ApplySnapshot(aurora::FrameFeaturePrepareContext &context, WorldGpuState &world, const TerrainRenderSnapshot &snapshot);
         std::variant<aurora::FrameError, std::shared_ptr<ViewStageState>>
         BuildPreViewCompute(aurora::FrameGraphBuildContext      &context,
                             const aurora::SceneStageViewContext &viewStage,
@@ -155,79 +167,27 @@ namespace sky::terrain {
         aurora::ShaderResources           files;
         aurora::API                       shaderBackend = aurora::API::DEFAULT;
         uint64_t                          shaderEpoch   = 0u;
-        aurora::ShaderPtr                 clipmapShader;
-        aurora::ShaderPtr                 depthShader;
-        aurora::ShaderPtr                 cullResetShader;
-        aurora::ShaderPtr                 cullBlocksShader;
-        aurora::SamplerPtr                splatSampler;
+        aurora::ShaderHandle              clipmapShader;
+        aurora::ShaderHandle              depthShader;
+        aurora::ShaderHandle              cullResetShader;
+        aurora::ShaderHandle              cullBlocksShader;
+        aurora::SamplerHandle             splatSampler;
 
-        aurora::BufferPtr                 blockVertexBuffer;
-        aurora::BufferPtr                 blockIndexBuffer;
-        uint64_t                          blockVertexBytes   = 0u;
-        uint64_t                          blockIndexBytes    = 0u;
-        uint32_t                          blockIndexCount    = 0u;
-        uint32_t                          cachedBlockQuads   = 0u;
-        bool                              cachedBlockSkirts  = false;
-        bool                              blockMeshDirty     = true;
-        bool                              blockMeshCommitted = false;
-        std::optional<uint64_t>           blockMeshPendingUploadSeq;
-        std::vector<TerrainClipmapVertex> cachedBlockVertices;
-        std::vector<uint32_t>             cachedBlockIndices;
-
+        using ViewportKey = std::pair<uint32_t, uint32_t>;
+        using ViewKey     = std::pair<uint32_t, uint32_t>;
+        using SceneKey    = std::pair<uint32_t, uint32_t>;
+        struct ViewBinding {
+            ViewportKey output;
+            SceneKey    scene;
+        };
         std::unordered_map<Uuid, WorldGpuState> worlds;
+        std::map<ViewportKey, Uuid>             viewportWorlds;
+        std::map<ViewKey, ViewBinding>          viewBindings;
         TerrainRenderStats                      stats;
     };
 
-    // Main-thread extension source bridging TerrainSystem plain-data snapshots into Aurora FramePackets.
-    class TerrainRenderSource final : public aurora::ISceneRenderExtensionSource, public ITerrainRenderSink {
-    public:
-        explicit TerrainRenderSource(aurora::RenderFeatureId featureId) : id(featureId) {}
-        ~TerrainRenderSource() override = default;
-
-        void                                 Submit(std::shared_ptr<const TerrainRenderSnapshot> snapshot) override;
-        void                                 RemoveWorld(const Uuid &worldId) override;
-        void                                 RequestRetire();
-        std::optional<aurora::RendererError> Append(aurora::FramePacket &packet, const aurora::SceneExtensionSourceContext &context) override;
-
-        bool HasPendingSync() const;
-
-        std::shared_ptr<TerrainRenderFeature> GetFeature() const
-        {
-            return feature;
-        }
-
-    private:
-        struct TileLodKey {
-            TerrainTileCoord coord;
-            uint32_t         lod = 0u;
-            bool             operator<(const TileLodKey &rhs) const
-            {
-                if (coord != rhs.coord) {
-                    return coord < rhs.coord;
-                }
-                return lod < rhs.lod;
-            }
-        };
-
-        struct WorldTrack {
-            TerrainMeta                                    meta;
-            TerrainMaterialConfig                          material;
-            uint64_t                                       latestRevision  = 0u;
-            uint64_t                                       sentRevision    = 0u;
-            uint64_t                                       emittedRevision = 0u;
-            bool                                           needsFullSync   = true;
-            std::map<TileLodKey, TerrainRenderTileLodData> resident;
-            std::vector<TileLodKey>                        pendingAdded;
-            std::vector<TerrainTileLodRef>                 pendingRemoved;
-        };
-
-        aurora::RenderFeatureId               id;
-        aurora::RenderFeatureId               registeredScene;
-        uint64_t                              hostEpoch   = 0u;
-        uint64_t                              deviceEpoch = 0u;
-        aurora::ShaderResources               shaders;
-        std::shared_ptr<TerrainRenderFeature> feature;
-        std::unordered_map<Uuid, WorldTrack>  worlds;
-    };
-
 } // namespace sky::terrain
+
+#if defined(SKY_AURORA_WORLD_BRIDGE)
+#include <terrain/adaptor/TerrainRenderSource.h>
+#endif

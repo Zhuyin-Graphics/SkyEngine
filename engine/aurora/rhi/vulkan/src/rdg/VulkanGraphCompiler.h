@@ -22,8 +22,8 @@ namespace sky::aurora {
                                                     const ClearImagePass &clear,
                                                     uint32_t              logicalPass,
                                                     uint64_t              deviceEpoch) = 0;
-        virtual std::optional<FrameError> EmitRenderPass(VulkanDeviceFrameContext &context,
-                                                         const DeviceFrameLease   &lease,
+        virtual std::optional<FrameError> EmitRenderPass(VulkanRenderBackend      &backend,
+                                                         BackendFrameSlot          slot,
                                                          VulkanGraphResources     &resources,
                                                          const FrameGraphData     &data,
                                                          const FrameGraphAnalysis &semantic,
@@ -34,7 +34,7 @@ namespace sky::aurora {
         virtual void FinalizeFragments(VulkanCompiledFrame                 &plan,
                                        std::span<const VulkanFragmentRange> ranges,
                                        std::vector<uint32_t>               &rasterDrawCounts,
-                                       VulkanDeviceFrameContext            &context) = 0;
+                                       VulkanRenderBackend                 &backend) = 0;
 
         virtual std::unique_ptr<VulkanFrameEncoder> Finish(VulkanBarriers &&finalBarriers) = 0;
     };

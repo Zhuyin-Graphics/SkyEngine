@@ -16,7 +16,7 @@ namespace sky::aurora {
         if (analysis.livePasses.empty() && analysis.usedBuffers.empty() && analysis.usedImages.empty())
             return FrameNoWork{};
 
-        d3d12_rdg::D3D12CompileState state(device, context, lease, graph->GetData(), analysis);
+        d3d12_rdg::D3D12CompileState state(device, backend, slot, resolved, graph->GetData(), analysis);
         return state.Compile(std::move(graph));
     }
 } // namespace sky::aurora

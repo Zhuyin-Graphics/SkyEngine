@@ -89,7 +89,7 @@ namespace {
                 return *error;
             const auto       target = std::get<GraphImageHandle>(image);
             FrameComputePass dispatch;
-            dispatch.shader   = std::get<ShaderPtr>(dispatchShader);
+            dispatch.shader   = std::get<ShaderHandle>(dispatchShader);
             dispatch.dispatch = CmdDispatch{descriptor.extent.width, descriptor.extent.height, 1};
             ComputeBindingDraft dispatchBindings;
             dispatchBindings.images.push_back({1, 0, target, {}, FrameAccessMode::WRITE});
@@ -103,13 +103,16 @@ namespace {
             if (const auto *error = std::get_if<FrameError>(&sampler))
                 return *error;
             RasterDraw draw;
-            draw.shader              = std::get<ShaderPtr>(rasterShader);
+            draw.shader              = std::get<ShaderHandle>(rasterShader);
             draw.command.vertexCount = 3;
             draw.scissor.extent      = output->output.extent;
             RasterBindingDraft bindings;
             bindings.images.push_back({1, 0, target});
-            bindings.samplers.push_back({1, 1, std::get<SamplerPtr>(sampler)});
-            const auto boundRaster = SetRasterBindings(draw, std::move(bindings));
+            bindings.samplers.push_back({1, 1, std::get<SamplerHandle>(sampler)});
+            const auto rasterRefl = context.GetShaderReflection(draw.shader);
+            if (!rasterRefl)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Package fullscreen shader reflection unavailable"};
+            const auto boundRaster = SetRasterBindings(draw, *rasterRefl, std::move(bindings));
             if (const auto *error = std::get_if<FrameError>(&boundRaster))
                 return *error;
             FrameRasterPass pass;
@@ -155,6 +158,7 @@ namespace {
         auto                 packet = std::make_unique<FramePacket>();
         packet->sequence            = 1;
         packet->commands.push_back(CreateViewport{output, {ViewportKind::OFFSCREEN, {8, 8}}});
+        std::shared_ptr<AssetResourceFeeder> source;
         if (explicitPasses) {
             ShaderTechnique compute;
             compute.compute         = {"first/pipeline/PackageCompute.slang", "FillTarget"};
@@ -176,12 +180,37 @@ namespace {
                 std::make_shared<ShippedPasses>(std::get<RenderTechniqueData>(dispatch), std::get<RenderTechniqueData>(fullscreen))});
             packet->extensions.push_back({Name("package.passes"), {}, {output}, {}});
         } else {
-            const auto source   = CreateTestSceneAssetSource(sources, {}, products);
+            source              = CreateTestSceneAssetSource(sources, {}, products, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
             const auto resolved = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), {}, renderer->GetInfo());
             ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(resolved));
             const auto resources = std::get<std::shared_ptr<const SceneMeshResources>>(resolved);
             ASSERT_TRUE(resources);
             ASSERT_FALSE(resources->parts.empty());
+            auto part = resources->parts.front();
+            if (temporal) {
+                VertexSemanticMask mask;
+                mask.Set(VertexSemantic::POSITION);
+                const auto matRes = source->ResolveMaterial(part.material.resource.product, renderer->GetInfo(), mask);
+                ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(matRes));
+                const auto &matEntry = *std::get<std::shared_ptr<const SceneMaterialResources>>(matRes);
+                ASSERT_TRUE(matEntry.materialData);
+                auto updated = *matEntry.materialData;
+                const ShaderTechnique request{{"aurora/materials/Motion.slang", "VSMain"}, {"aurora/materials/Motion.slang", "FSMain"}};
+                auto                  compiled = CompileShaderTechnique(*sources, renderer->GetInfo().backend, request, products.Get());
+                ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
+                auto motion = updated.techniques.front();
+                motion.tag  = Name("motion");
+                motion.variants.clear();
+                motion.program                  = std::get<RenderTechniqueData>(std::move(compiled));
+                motion.program.parameterAliases = updated.techniques.front().program.parameterAliases;
+                motion.program.depth            = {true, false, CompareOp::EQUAL};
+                updated.techniques.push_back(std::move(motion));
+                const uint64_t nextRev = part.material.resource.revision + 1u;
+                const auto     hr      = renderer->GetResourceHost()->HotReloadMaterial(
+                    matEntry.materialProxy, std::make_shared<const RenderMaterialData>(std::move(updated)), nextRev);
+                ASSERT_FALSE(std::holds_alternative<FrameError>(hr));
+                part.material.resource.revision = nextRev;
+            }
             packet->commands.push_back(CreateScene{scene, {}});
             ViewDesc camera;
             camera.scene  = scene;
@@ -191,24 +220,11 @@ namespace {
             CreateRenderEntity entity;
             entity.id          = {scene, {0, 1}};
             entity.world.v[14] = temporal ? .6f : .5f;
-            entity.mesh        = RenderMeshDesc{.mesh = resources->parts.front().mesh, .material = resources->parts.front().material};
+            entity.mesh        = RenderMeshDesc{.mesh           = part.mesh,
+                                                .material       = part.material,
+                                                .meshHandle     = part.meshHandle,
+                                                .materialHandle = part.materialHandle};
             packet->commands.push_back(std::move(entity));
-            for (const auto &payload : resources->payloads) {
-                auto value = *payload;
-                if (temporal && value.material) {
-                    const ShaderTechnique request{{"aurora/materials/Motion.slang", "VSMain"}, {"aurora/materials/Motion.slang", "FSMain"}};
-                    auto                  compiled = CompileShaderTechnique(*sources, renderer->GetInfo().backend, request, products.Get());
-                    ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
-                    auto motion = value.material->techniques.front();
-                    motion.tag  = Name("motion");
-                    motion.variants.clear();
-                    motion.program                  = std::get<RenderTechniqueData>(std::move(compiled));
-                    motion.program.parameterAliases = value.material->techniques.front().program.parameterAliases;
-                    motion.program.depth            = {true, false, CompareOp::EQUAL};
-                    value.material->techniques.push_back(std::move(motion));
-                }
-                packet->commands.push_back(ResourceCpuReady{std::move(value)});
-            }
         }
         for (uint64_t sequence = 1; sequence <= (temporal ? 2u : 1u); ++sequence) {
             if (sequence > 1) {
@@ -235,7 +251,7 @@ namespace {
                         FAIL() << failure->error.message;
                     if (const auto *failure = std::get_if<ViewportFailed>(&event))
                         FAIL() << failure->error.message;
-                    if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED)
+                    if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED)
                         FAIL() << "Shipping resource " << failure->resource.product.ToString() << " revision " << failure->resource.revision
                                << " epoch " << failure->resource.deviceEpoch << " failed: " << failure->error.message;
                     if (const auto *failure = std::get_if<ScenePrepareFailed>(&event))
@@ -323,7 +339,7 @@ namespace {
         if (!shipped) {
             ASSERT_TRUE(sources->LoadBundles(shaderRoot, "", &error)) << error;
             sources->AddVirtualFile("material/NamedSample.slang", R"(
-        #include <aurora/pipeline/SceneBatch.slangh>
+        #include <aurora/materials/DrawPushConstants.slangh>
         struct MaterialValues {
             [AuroraField("tint")] float4 tint;
             [AuroraField("gain")] float4 gain;
@@ -334,7 +350,7 @@ namespace {
         struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
         Vertex VSMain(float3 position : POSITION) {
             Vertex v;
-            v.position = mul(gSceneBatch.world, float4(position.xy * 1.8, 0.5, 1));
+            v.position = mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position.xy * 1.8, 0.5, 1));
             v.uv = position.xy + 0.5;
             return v;
         }
@@ -424,7 +440,7 @@ namespace {
         ASSERT_NE(pendingTexture, nullptr);
         auto source = CreateTestSceneAssetSource(
             sources, [assets, pendingTexture](const Uuid &id) { return id == pendingTexture->GetUuid() ? pendingTexture : assets->FindAsset(id); },
-            shaderProducts);
+            shaderProducts, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
         const auto mesh           = ScenePrimitiveId(ScenePrimitive::CUBE);
         const auto describeResult = [](const SceneResourceResult &result) {
             const auto *error = std::get_if<RendererError>(&result);
@@ -432,7 +448,9 @@ namespace {
         };
         const auto pendingResult = source->ResolveMesh(mesh, instance->GetUuid(), renderer->GetInfo());
         EXPECT_TRUE(std::holds_alternative<std::monostate>(pendingResult)) << describeResult(pendingResult);
-        source                    = CreateTestSceneAssetSource(sources, [assets](const Uuid &id) { return assets->FindAsset(id); }, shaderProducts);
+        source = CreateTestSceneAssetSource(
+            sources, [assets](const Uuid &id) { return assets->FindAsset(id); }, shaderProducts, {}, SceneMaterialCompilation::Synchronous,
+            renderer->GetResourceHost());
         const auto baseResult     = source->ResolveMesh(mesh, material->GetUuid(), renderer->GetInfo());
         const auto instanceResult = source->ResolveMesh(mesh, instance->GetUuid(), renderer->GetInfo());
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(baseResult)) << describeResult(baseResult);
@@ -441,21 +459,19 @@ namespace {
         const auto overridden = std::get<std::shared_ptr<const SceneMeshResources>>(instanceResult);
         ASSERT_EQ(base->parts.size(), 1u);
         ASSERT_EQ(overridden->parts.size(), 1u);
-        const auto findPayload = [](const SceneMeshResources &resources, const Uuid &id) -> const RenderResourcePayload * {
-            const auto found = std::find_if(resources.payloads.begin(), resources.payloads.end(),
-                                            [&](const auto &payload) { return payload->resource.product == id; });
-            return found == resources.payloads.end() ? nullptr : found->get();
-        };
-        const auto *oldImage    = findPayload(*overridden, imageB->GetUuid());
-        const auto *oldMaterial = findPayload(*overridden, instance->GetUuid());
-        ASSERT_TRUE(oldImage && oldMaterial && oldMaterial->material);
-        ASSERT_TRUE(oldImage->metadata.image);
-        EXPECT_EQ(oldImage->metadata.image->format, RenderImageFormat::RGBA8_SRGB);
-        const auto &parameters = oldMaterial->material->techniques.front().parameters;
+        VertexSemanticMask posMask;
+        posMask.Set(VertexSemantic::POSITION);
+        const auto instMatRes = source->ResolveMaterial(instance->GetUuid(), renderer->GetInfo(), posMask);
+        ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(instMatRes));
+        const auto &instMat = *std::get<std::shared_ptr<const SceneMaterialResources>>(instMatRes);
+        ASSERT_TRUE(instMat.materialData);
+        ASSERT_EQ(instMat.dependencyTextures.size(), 1u);
+        const auto &parameters = instMat.materialData->techniques.front().parameters;
         ASSERT_EQ(parameters.values.size(), 2u);
         ASSERT_EQ(parameters.images.size(), 1u);
         EXPECT_EQ(parameters.images.front().name, Name("materialColor"));
-        EXPECT_EQ(parameters.images.front().resource, oldImage->resource);
+        const auto oldImageKey = parameters.images.front().resource;
+        EXPECT_EQ(oldImageKey.product, imageB->GetUuid());
         constexpr SceneId                   scene{0, 1};
         constexpr std::array<ViewportId, 3> outputs{{{0, 1}, {1, 1}, {2, 1}}};
         const auto                          addView = [&](FramePacket &packet, uint32_t index, const RenderResourceBinding &binding) {
@@ -498,7 +514,7 @@ namespace {
                         ADD_FAILURE() << failure->error.message;
                         return false;
                     }
-                    if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED) {
+                    if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED) {
                         ADD_FAILURE() << failure->error.message;
                         return false;
                     }
@@ -532,45 +548,33 @@ namespace {
         addView(*first, 1, overridden->parts.front().material);
 
         ASSERT_FALSE(RegisterScenePass(*first, {0, 1}, sources, shaderProducts));
-        std::vector<RenderResourceKey> supplied;
-        for (const auto *resources : {base.get(), overridden.get()})
-            for (const auto &payload : resources->payloads)
-                if (payload->resource != oldImage->resource && std::find(supplied.begin(), supplied.end(), payload->resource) == supplied.end()) {
-                    first->commands.push_back(ResourceCpuReady{*payload});
-                    supplied.push_back(payload->resource);
-                }
         std::map<uint32_t, ViewportReadback> pixels;
         ASSERT_TRUE(finish(std::move(first), std::span(outputs).first(2), pixels));
         pixel(pixels.at(0), baseColor);
-        pixel(pixels.at(1), {0, 0, 0});
-        auto second      = std::make_unique<FramePacket>();
-        second->sequence = 2;
-        second->commands.push_back(ResourceCpuReady{*oldImage});
-        pixels.clear();
-        ASSERT_TRUE(finish(std::move(second), std::span(outputs).first(2), pixels));
-        pixel(pixels.at(0), baseColor);
         pixel(pixels.at(1), oldColor);
-        auto newImage                                                               = *oldImage;
-        newImage.resource.revision                                                  = oldImage->resource.revision + 1;
-        newImage.bytes                                                              = {64, 255, 128, 255};
-        auto newMaterial                                                            = *oldMaterial;
-        newMaterial.resource.revision                                               = oldMaterial->resource.revision + 1;
-        newMaterial.material->techniques.front().parameters.images.front().resource = newImage.resource;
-        auto third                                                                  = std::make_unique<FramePacket>();
-        third->sequence                                                             = 3;
-        third->commands.push_back(ResourceCpuReady{newMaterial});
-        addView(*third, 2, {newMaterial.resource, 1});
-        third->releasedResources.push_back(oldImage->resource);
+        auto newImageKey     = oldImageKey;
+        newImageKey.revision = oldImageKey.revision + 1u;
+        DecodedTextureData newImageData;
+        newImageData.desc.format      = PixelFormat::RGBA8_SRGB;
+        newImageData.desc.extent      = {1, 1, 1};
+        newImageData.desc.mipLevels   = 1;
+        newImageData.desc.arrayLayers = 1;
+        newImageData.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+        newImageData.mips.push_back({.mipLevel = 0, .arrayLayer = 0, .extent = {1, 1, 1}, .rowPitch = 4, .bytes = {64, 255, 128, 255}});
+        auto newTexProxy = renderer->GetResourceHost()->CreateTextureWithMetadata(
+            std::move(newImageData), newImageKey.product, newImageKey.revision, newImageKey.usageVariant, newImageKey.deviceEpoch);
+        auto newMatData = *instMat.materialData;
+        newMatData.techniques.front().parameters.images.front().resource = newImageKey;
+        auto newMatKey                                                    = instMat.resource;
+        newMatKey.revision                                                = instMat.resource.revision + 1u;
+        auto newMatProxy = renderer->GetResourceHost()->CreateMaterialWithData(
+            std::make_shared<const RenderMaterialData>(std::move(newMatData)), newMatKey.product, newMatKey.revision, newMatKey.usageVariant,
+            newMatKey.deviceEpoch);
+        auto third      = std::make_unique<FramePacket>();
+        third->sequence = 2;
+        addView(*third, 2, {newMatKey, 1});
         pixels.clear();
         ASSERT_TRUE(finish(std::move(third), outputs, pixels));
-        pixel(pixels.at(0), baseColor);
-        pixel(pixels.at(1), oldColor);
-        pixel(pixels.at(2), {0, 0, 0});
-        auto fourth      = std::make_unique<FramePacket>();
-        fourth->sequence = 4;
-        fourth->commands.push_back(ResourceCpuReady{newImage});
-        pixels.clear();
-        ASSERT_TRUE(finish(std::move(fourth), outputs, pixels));
         pixel(pixels.at(0), baseColor);
         pixel(pixels.at(1), oldColor);
         pixel(pixels.at(2), {linear(64) * .25f, 255 * .5f, linear(128)});
@@ -595,7 +599,7 @@ TEST(RendererModule, MetalSelectionOutlineUsesTypedParametersAndExactEntityGener
     NativeFileSystem shaderRoot{FilePath("assets/shaders")};
     std::string      error;
     ASSERT_TRUE(sources->LoadBundles(shaderRoot, "", &error)) << error;
-    const auto source   = CreateTestSceneAssetSource(sources);
+    const auto source   = CreateTestSceneAssetSource(sources, {}, {}, {}, SceneMaterialCompilation::Synchronous, renderer->GetResourceHost());
     const auto resolved = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), {}, renderer->GetInfo());
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(resolved));
     const auto resources = std::get<std::shared_ptr<const SceneMeshResources>>(resolved);
@@ -631,7 +635,7 @@ TEST(RendererModule, MetalSelectionOutlineUsesTypedParametersAndExactEntityGener
                     ADD_FAILURE() << failure->error.message;
                     return false;
                 }
-                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == RenderResourceState::FAILED) {
+                if (const auto *failure = std::get_if<ResourceStateChanged>(&event); failure && failure->state == ResidencyState::FAILED) {
                     ADD_FAILURE() << failure->error.message;
                     return false;
                 }
@@ -655,10 +659,11 @@ TEST(RendererModule, MetalSelectionOutlineUsesTypedParametersAndExactEntityGener
     CreateRenderEntity created;
     created.id          = entity;
     created.world.v[14] = .5f;
-    created.mesh        = RenderMeshDesc{.mesh = resources->parts.front().mesh, .material = resources->parts.front().material};
+    created.mesh        = RenderMeshDesc{.mesh           = resources->parts.front().mesh,
+                                         .material       = resources->parts.front().material,
+                                         .meshHandle     = resources->parts.front().meshHandle,
+                                         .materialHandle = resources->parts.front().materialHandle};
     first->commands.push_back(std::move(created));
-    for (const auto &payload : resources->payloads)
-        first->commands.push_back(ResourceCpuReady{*payload});
     ASSERT_FALSE(RegisterScenePass(*first, {0, 1}, sources));
     std::vector<uint8_t> baseline, outlined, cleared, stale;
     ASSERT_TRUE(finish(std::move(first), baseline));
@@ -754,20 +759,46 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     ASSERT_EQ(frame.status, PresentationStatus::READY);
     EXPECT_GT(frame.frame.serial, frames.back().serial);
     EXPECT_EQ(output->TryPresentFrame(frames.front().serial, true).status, PresentationStatus::FAILED);
-    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, session->GetEpoch()}));
-    ASSERT_TRUE(context);
-    auto begin = context->TryBeginSlot();
-    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begin));
-    const auto      lease = std::get<DeviceFrameLease>(begin);
-    auto            owner = std::make_shared<SwapChainPtr>(output);
+    RenderBackendInit backendInit{};
+    backendInit.inflightFrames = 1;
+    auto backendResult = device->CreateRenderBackend(backendInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));
+    ASSERT_TRUE(backend);
+    BackendSurfaceDesc surfaceDesc{};
+    surfaceDesc.windowHandle    = host.window->GetNativeHandle();
+    surfaceDesc.width           = 96;
+    surfaceDesc.height          = 64;
+    surfaceDesc.preferredFormat = PixelFormat::BGRA8_UNORM;
+    auto surfaceCreated         = backend->CreateSurface(surfaceDesc);
+    ASSERT_TRUE(std::holds_alternative<SurfaceHandle>(surfaceCreated));
+    const auto surface = std::get<SurfaceHandle>(surfaceCreated);
+    auto       begin   = backend->BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begin));
+    const auto slot = std::get<BackendFrameSlot>(begin);
+    AcquiredSurfaceImage acquired{};
+    const auto           acquireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    do {
+        auto acquireResult = backend->AcquireSurface(surface, 0);
+        if (acquireResult.status == PresentationStatus::READY) {
+            acquired = acquireResult.acquired;
+            break;
+        }
+        bool quit = false;
+        Platform::Get()->PoolEvent(quit);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < acquireDeadline);
+    ASSERT_TRUE(acquired.image.IsValid());
     FrameGraphData  data;
     FrameGraphImage image;
-    image.image             = FrameImageReference::Borrow(output->GetImage(frame.frame.imageIndex), lease, owner);
-    image.descriptor.format = PixelFormat::BGRA8_UNORM;
-    image.descriptor.extent = {96, 64, 1};
-    image.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
-    image.initial           = ImageLayout::UNDEFINED;
-    image.final             = ImageLayout::PRESENT;
+    image.image                = acquired.image;
+    image.surface              = surface;
+    image.surfaceAcquireSerial = acquired.acquireSerial;
+    image.descriptor.format    = acquired.format;
+    image.descriptor.extent    = {acquired.extent.width, acquired.extent.height, 1};
+    image.descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
+    image.initial              = ImageLayout::UNDEFINED;
+    image.final                = ImageLayout::PRESENT;
     data.images.push_back(std::move(image));
     FrameRasterPass clear;
     clear.color = {1, 0};
@@ -775,30 +806,31 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     data.passes.push_back(clear);
     data.imageExports.push_back({1, 0});
     auto graph    = std::make_shared<const FrozenFrameGraph>(1, std::move(data));
-    auto compiled = context->Compile(lease, graph);
+    auto compiled = backend->CompileFrame(slot, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = backend->DispatchEncode(plan, nullptr);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    auto collected = backend->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto                recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    FrameSubmissionSync sync;
-    sync.owner = owner;
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded, sync)));
+    auto                     recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const SurfacePresentItem present{surface, acquired.acquireSerial};
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(backend->SubmitFrame(recorded, std::span{&present, 1})));
     graph.reset();
     plan.reset();
     bool       complete = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!complete && std::chrono::steady_clock::now() < deadline) {
         std::array<FrameCompletion, 1> completion;
-        if (context->PollCompleted(completion)) {
+        if (backend->PollCompletedFrames(completion)) {
             EXPECT_EQ(completion[0].status, FrameCompletionStatus::COMPLETE);
             complete = completion[0].status == FrameCompletionStatus::COMPLETE;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(complete);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(backend->DestroySurface(surface)));
+    backend.reset();
     EXPECT_EQ(output->TryPresentFrame(frame.frame.serial, true).status, PresentationStatus::READY);
     EXPECT_EQ(output->TryPresentFrame(frame.frame.serial, true).status, PresentationStatus::FAILED);
     FenceQueryResult retired;

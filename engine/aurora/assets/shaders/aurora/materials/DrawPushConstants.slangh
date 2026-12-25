@@ -1,0 +1,57 @@
+#pragma once
+
+#include <aurora/pipeline/SceneObjectBatch.slangh>
+
+#ifndef AURORA_PUSH_CONSTANT_ATTRIBUTE
+#define AURORA_PUSH_CONSTANT_ATTRIBUTE
+[__AttributeUsage(_AttributeTargets.Var)]
+struct AuroraPushConstantAttribute {};
+#endif
+
+static const uint kDrawPushFlagReceiveShadow = 1u;
+static const uint kDrawPushFlagMotionValid   = 2u;
+static const uint kDrawPushFlagSkinned       = 4u;
+static const uint kDrawPushFlagInstanced     = 8u;
+static const uint kSceneObjectFloat4Stride   = 10u;
+
+struct SceneDrawPushConstants {
+    uint objectIndex;
+    uint materialParamOffset;
+    uint auxOffset;
+    uint flags;
+};
+
+[AuroraPushConstant]
+[[vk::push_constant]] ConstantBuffer<SceneDrawPushConstants> gDrawPush
+#if defined(AURORA_TARGET_DXIL) && AURORA_TARGET_DXIL
+    : register(b0, space5)
+#endif
+;
+
+float4x4 LoadSceneObjectWorld(uint objectIndex)
+{
+    uint base = objectIndex * kSceneObjectFloat4Stride;
+    return transpose(float4x4(gSceneObjects[base], gSceneObjects[base + 1], gSceneObjects[base + 2], gSceneObjects[base + 3]));
+}
+
+float4x4 LoadSceneObjectPrevWorld(uint objectIndex)
+{
+    uint base = objectIndex * kSceneObjectFloat4Stride + 4u;
+    return transpose(float4x4(gSceneObjects[base], gSceneObjects[base + 1], gSceneObjects[base + 2], gSceneObjects[base + 3]));
+}
+
+uint LoadSceneObjectPrevAuxOffset(uint objectIndex)
+{
+    uint base = objectIndex * kSceneObjectFloat4Stride + 9u;
+    return asuint(gSceneObjects[base].w);
+}
+
+bool DrawReceivesShadow()
+{
+    return (gDrawPush.flags & kDrawPushFlagReceiveShadow) != 0u;
+}
+
+bool DrawMotionValid()
+{
+    return (gDrawPush.flags & kDrawPushFlagMotionValid) != 0u;
+}

@@ -6,7 +6,7 @@
 #include <VulkanDevice.h>
 #include <algorithm>
 #include <common/RenderPassPlanner.h>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace sky::aurora {
     namespace {
@@ -327,8 +327,8 @@ namespace sky::aurora {
                 return {};
             }
 
-            std::optional<FrameError> EmitRenderPass(VulkanDeviceFrameContext &context,
-                                                     const DeviceFrameLease   &lease,
+            std::optional<FrameError> EmitRenderPass(VulkanRenderBackend      &backend,
+                                                     BackendFrameSlot          slot,
                                                      VulkanGraphResources     &resources,
                                                      const FrameGraphData     &data,
                                                      const FrameGraphAnalysis &semantic,
@@ -366,7 +366,7 @@ namespace sky::aurora {
                     att.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
                 std::array<VkImageView, MAX_VULKAN_RENDER_PASS_ATTACHMENTS> views{};
                 VulkanFramebufferKey                                        fbKey{};
-                fbKey.epoch           = lease.context.deviceEpoch;
+                fbKey.epoch           = slot.epoch;
                 fbKey.width           = step.extent.width;
                 fbKey.height          = step.extent.height;
                 fbKey.layers          = 1;
@@ -672,7 +672,7 @@ namespace sky::aurora {
                 create.pSubpasses      = subpasses.data();
                 create.dependencyCount = static_cast<uint32_t>(dependencies.size());
                 create.pDependencies   = dependencies.data();
-                auto cached            = device.GetRenderPassCache().Acquire(create, lease.context.deviceEpoch);
+                auto cached            = device.GetRenderPassCache().Acquire(create, slot.epoch);
                 if (auto *error = std::get_if<FrameError>(&cached))
                     return std::move(*error);
                 auto cachedPass = std::move(std::get<std::shared_ptr<VulkanCachedRenderPass>>(cached));
@@ -686,7 +686,7 @@ namespace sky::aurora {
                     SubpassInfo    scope{step.framebuffer->renderPass->handle, s, step.framebuffer->renderPass->identity};
                     const auto    &rasterPass = std::get<FrameRasterPass>(data.passes[logical]);
                     const auto     subColors  = std::get<ResolvedRasterColors>(ResolveColorAttachments(rasterPass));
-                    auto           draws      = ResolveVulkanDraws(device, context, lease, resources, *bindingBackend, rasterPass, subColors,
+                    auto           draws      = ResolveVulkanDraws(device, backend, slot, resources, *bindingBackend, rasterPass, subColors,
                                                                    step.extent, &scope, nullptr, &subInputContexts[s]);
                     if (auto *error = std::get_if<FrameError>(&draws))
                         return std::move(*error);
@@ -706,7 +706,7 @@ namespace sky::aurora {
             void FinalizeFragments(VulkanCompiledFrame                 &plan,
                                    std::span<const VulkanFragmentRange> ranges,
                                    std::vector<uint32_t>               & /*rasterDrawCounts*/,
-                                   VulkanDeviceFrameContext            & /*context*/) override
+                                   VulkanRenderBackend                 & /*backend*/) override
             {
                 for (size_t i = 0; i < plan.rasterPasses.size(); ++i) {
                     auto      &step         = std::get<RenderPassStep>(encoder->steps[plan.rasterPasses[i].nativeScope]);

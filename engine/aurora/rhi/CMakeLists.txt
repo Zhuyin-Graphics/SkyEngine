@@ -13,6 +13,8 @@ set(RHI_CPU_TEST_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/RenderPassPlannerTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderEnvironmentTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/ShaderParameterTransactionTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Stage1BackendContractCpuTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Stage1HandleFrameGraphCpuTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/TransientHeapPlannerTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/UniformUploadPlanTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/VulkanBindingPlanTest.cpp

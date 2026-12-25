@@ -2,12 +2,12 @@
 // Created on 2026/12/21.
 //
 
-#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <framework/interface/Interface.h>
 #include <terrain/TerrainRenderSink.h>
-#include <terrain/adaptor/TerrainRenderFeature.h>
+#include <terrain/adaptor/TerrainRenderSource.h>
 
 #include <memory>
 

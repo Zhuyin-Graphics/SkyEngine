@@ -1,9 +1,10 @@
 #pragma once
 
-#include <aurora/adaptor/ShaderCacheHost.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/renderer/IRenderer.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/shader/ShaderCacheHost.h>
 
 #include <cstdint>
 #include <memory>
@@ -12,7 +13,16 @@
 #include <variant>
 #include <vector>
 
+namespace sky {
+    struct StartArguments;
+}
+
 namespace sky::aurora {
+
+    // Thin L4 Platform/Framework convenience wrappers over L2 ShaderCacheHost and RendererHost.
+    void              ParseShaderCacheHostArgs(const sky::StartArguments &args, ShaderCacheHostConfig &out);
+    bool              ConfigureHostDevelopmentShaderCache(const ShaderCacheHostConfig &config = {}, ShaderCacheOptions options = {});
+    RendererHostHooks MakePlatformRendererHostHooks();
 
     // Shared host packet timing, backpressure pacing, shader cache lifecycle, and extension dispatch.
     class RenderHostDriver {

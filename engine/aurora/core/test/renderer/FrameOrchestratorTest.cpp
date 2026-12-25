@@ -37,7 +37,7 @@ namespace {
         return true;
     }
 
-    std::vector<RendererEvent> DrainEvents(BackendFrameOrchestrator &orch)
+    std::vector<RendererEvent> DrainEvents(FrameOrchestrator &orch)
     {
         std::vector<RendererEvent> all;
         std::array<RendererEvent, 16> batch;
@@ -60,7 +60,7 @@ TEST(FrameOrchestratorTest, IdleReactorHasZeroWakeupsAndOverlapsPrepareWithEncod
     bool                    prepare2Entered = false;
     bool                    releaseEncode1  = false;
 
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
@@ -83,9 +83,9 @@ TEST(FrameOrchestratorTest, IdleReactorHasZeroWakeupsAndOverlapsPrepareWithEncod
         }
     };
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
     ASSERT_EQ(orch.GetState(), OrchestratorState::RUNNING);
 
     // Confirm 0 idle wakeups while no packets are submitted.
@@ -156,7 +156,7 @@ TEST(FrameOrchestratorTest, BackpressureBusyRetainsPacketAndCancelPrepareRecover
     bool                    prepareEntered = false;
     bool                    releasePrepare = false;
 
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 1;
     init.maxInflightEncodes = 1;
     init.maxPendingPackets  = 1;
@@ -171,9 +171,9 @@ TEST(FrameOrchestratorTest, BackpressureBusyRetainsPacketAndCancelPrepareRecover
         }
     };
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     const SceneId    scene{0, 1};
     const ViewportId vp{0, 1};
@@ -230,16 +230,16 @@ TEST(FrameOrchestratorTest, BackpressureBusyRetainsPacketAndCancelPrepareRecover
 TEST(FrameOrchestratorTest, MinimizedWindowDoesNotBlockOffscreenReadbackAndResizeRetiresOldTarget)
 {
     MockRenderBackend backend;
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
     init.frameWorkers       = 2;
     init.backgroundWorkers  = 2;
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     const SceneId    scene{0, 1};
     const ViewportId winVp{0, 1};
@@ -293,16 +293,16 @@ TEST(FrameOrchestratorTest, MinimizedWindowDoesNotBlockOffscreenReadbackAndResiz
 TEST(FrameOrchestratorTest, DeviceLostTransitionsTerminalAndShutsDownWithZeroLeakedHandles)
 {
     MockRenderBackend backend;
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
     init.frameWorkers       = 2;
     init.backgroundWorkers  = 2;
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     const SceneId    scene{0, 1};
     const ViewportId vp{0, 1};
@@ -340,57 +340,44 @@ TEST(FrameOrchestratorTest, DeviceLostTransitionsTerminalAndShutsDownWithZeroLea
     EXPECT_EQ(counts.bindless, 0u);
 }
 
-TEST(FrameOrchestratorTest, CpuRenderCoordinatorIdleSleepsWithoutBusyPolling)
+TEST(FrameOrchestratorTest, UnifiedOrchestratorIdleSleepsWithoutBusyPolling)
 {
-    struct IdleProbeRuntime final : CpuCoordinatorRuntime {
-        std::atomic<uint32_t> pumpCount{0};
-        bool                  HasInFlightWork() const override { return false; }
-        std::optional<RendererError> Initialize() override { return {}; }
-        std::optional<RendererError> Validate(const FramePacket &) const override { return {}; }
-        std::optional<RendererError> Applied(CpuSceneStore &, FramePacket &, const PacketApplyResult &) override { return {}; }
-        CpuPrepareBuildResult        Build(const FrozenCpuFrame &) override { return CpuPrepareProgram{}; }
-        bool                         RecoverPrepareFailure(const CpuPacketCompleted &) override { return false; }
-        std::optional<RendererError> Prepared(CpuSceneStore &, const CpuPacketCompleted &) override { return {}; }
-        std::optional<RendererError> Pump(CpuSceneStore &) override
-        {
-            pumpCount.fetch_add(1u, std::memory_order_relaxed);
-            return {};
-        }
-        std::optional<RendererError> Shutdown(CpuSceneStore &) override { return {}; }
-    };
-
-    auto  probe  = std::make_unique<IdleProbeRuntime>();
-    auto *rawPtr = probe.get();
-    CpuRenderCoordinator coordinator;
-    ASSERT_FALSE(coordinator.Init({2, 3, {1}}, {}, std::move(probe)));
-
-    // Wait 30ms while idle: old WaitPopFor(1ms) would have pumped ~30 times; WaitPopOrWake pumps only once at startup!
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    const uint32_t idlePumps = rawPtr->pumpCount.load(std::memory_order_relaxed);
-    EXPECT_LE(idlePumps, 2u);
-
-    // Explicit Wake() immediately runs one Pump pass!
-    coordinator.Wake();
-    ASSERT_TRUE(WaitUntil([&] { return rawPtr->pumpCount.load(std::memory_order_relaxed) > idlePumps; }));
-
-    coordinator.RequestShutdown();
-    coordinator.Join();
-    EXPECT_EQ(coordinator.GetState(), CpuCoordinatorState::STOPPED);
-}
-
-TEST(FrameOrchestratorTest, InvalidFirstPacketDoesNotStallSubsequentQueuedPacket)
-{
-    MockRenderBackend       backend;
-    BackendOrchestratorInit init;
+    MockRenderBackend     backend;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
     init.frameWorkers       = 2;
     init.backgroundWorkers  = 1;
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
+
+    // Wait 40ms while idle: event-driven wakeup must not spin or busy-poll.
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto idleTelemetry = orch.GetTelemetry();
+    EXPECT_LE(idleTelemetry.wakeCount, 1u);
+    EXPECT_EQ(idleTelemetry.submittedFrames, 0u);
+
+    orch.RequestShutdown();
+    orch.Join();
+    EXPECT_EQ(orch.GetState(), OrchestratorState::STOPPED);
+}
+
+TEST(FrameOrchestratorTest, InvalidFirstPacketDoesNotStallSubsequentQueuedPacket)
+{
+    MockRenderBackend       backend;
+    FrameOrchestratorInit init;
+    init.inflightFrames     = 2;
+    init.maxInflightEncodes = 2;
+    init.maxPendingPackets  = 4;
+    init.frameWorkers       = 2;
+    init.backgroundWorkers  = 1;
+
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     // Packet 1 fails CpuSceneStore::Apply (invalid SceneId{0,0}) followed immediately by valid Packet 2; coordinator must drain Packet 2!
     const SceneId    scene{0, 1};
@@ -418,7 +405,7 @@ TEST(FrameOrchestratorTest, OverlappingResizeAndDestroyDeferUntilOlderFramesComp
     bool                    encode1Entered = false;
     bool                    releaseEncode1 = false;
 
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
@@ -433,9 +420,9 @@ TEST(FrameOrchestratorTest, OverlappingResizeAndDestroyDeferUntilOlderFramesComp
         }
     };
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     const SceneId    scene{0, 1};
     const ViewportId vp{0, 1};
@@ -497,16 +484,16 @@ TEST(FrameOrchestratorTest, OverlappingResizeAndDestroyDeferUntilOlderFramesComp
 TEST(FrameOrchestratorTest, SamePacketCreateDestroyAndZeroExtentResizeCleanlyManageTargets)
 {
     MockRenderBackend       backend;
-    BackendOrchestratorInit init;
+    FrameOrchestratorInit init;
     init.inflightFrames     = 2;
     init.maxInflightEncodes = 2;
     init.maxPendingPackets  = 4;
     init.frameWorkers       = 2;
     init.backgroundWorkers  = 1;
 
-    auto created = BackendFrameOrchestrator::Create(backend, init);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendFrameOrchestrator>>(created));
-    auto &orch = *std::get<std::unique_ptr<BackendFrameOrchestrator>>(created);
+    auto created = FrameOrchestrator::Create(backend, init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<FrameOrchestrator>>(created));
+    auto &orch = *std::get<std::unique_ptr<FrameOrchestrator>>(created);
 
     const uint32_t   baselineImages = backend.GetLiveResourceCounts().images;
     const SceneId    scene{0, 1};
@@ -543,4 +530,10 @@ TEST(FrameOrchestratorTest, SamePacketCreateDestroyAndZeroExtentResizeCleanlyMan
     orch.RequestShutdown();
     orch.Join();
     EXPECT_EQ(backend.GetLiveResourceCounts().images, 0u);
+}
+
+int main(int argc, char **argv)
+{
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }

@@ -1,7 +1,7 @@
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneEntityIdAllocator.h>
+#include <aurora/renderer/SceneEntityIdAllocator.h>
 #include <editor/render/EditorSceneGeometryTracker.h>
 #include <editor/render/SceneOverlayRegistry.h>
 #include <framework/world/TransformComponent.h>

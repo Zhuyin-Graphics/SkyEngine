@@ -1,5 +1,6 @@
-#include <aurora/renderer/IRenderFeature.h>
 #include <aurora/renderer/PassResourceBindings.h>
+
+#include <aurora/renderer/IRenderFeature.h>
 
 #include <algorithm>
 #include <array>
@@ -120,13 +121,13 @@ namespace sky::aurora {
         namedFetches.push_back({name, image, view});
         return FrameOperationComplete{};
     }
-    FrameOperationResult PassResourceBindings::Sampler(Name name, SamplerPtr sampler)
+    FrameOperationResult PassResourceBindings::Sampler(Name name, SamplerHandle sampler)
     {
         if (failure)
             return *failure;
-        if (name.Empty() || !sampler)
+        if (name.Empty() || !sampler.IsValid())
             return Fail(Invalid("Named sampler is missing"));
-        namedSamplers.push_back({name, std::move(sampler)});
+        namedSamplers.push_back({name, sampler});
         return FrameOperationComplete{};
     }
 
@@ -208,13 +209,13 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    FrameOperationResult PassResourceBindings::Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerPtr sampler)
+    FrameOperationResult PassResourceBindings::Sampler(ShaderResourceSlot<ShaderResourceType::SAMPLER> slot, SamplerHandle sampler)
     {
         if (const auto error = Check(slot.set, slot.binding, ShaderResourceType::SAMPLER))
             return Fail(*error);
-        if (!sampler)
+        if (!sampler.IsValid())
             return Fail(Invalid("Sampler binding is missing"));
-        samplers.push_back({slot.set, slot.binding, std::move(sampler)});
+        samplers.push_back({slot.set, slot.binding, sampler});
         return FrameOperationComplete{};
     }
 
@@ -237,7 +238,7 @@ namespace sky::aurora {
     FrameOperationResult
     PassResourceBindings::Apply(FrameGraphServices &context, RasterDraw &draw, std::span<const PassResourceBindings *const> groups)
     {
-        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, nullptr, nullptr);
+        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, nullptr, nullptr, &draw.pushConstants);
     }
 
     FrameOperationResult PassResourceBindings::Apply(FrameGraphServices                          &context,
@@ -246,30 +247,33 @@ namespace sky::aurora {
                                                      ImageHandleRemap                             remap,
                                                      const void                                  *remapUser)
     {
-        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, remap, remapUser);
+        return ApplyTransaction(context, draw.shader, kAllSetsMask, groups, draw.groups, remap, remapUser, &draw.pushConstants);
     }
 
     FrameOperationResult PassResourceBindings::ApplySets(FrameGraphServices                          &context,
-                                                         const ShaderPtr                             &shader,
+                                                         ShaderHandle                                 shader,
                                                          uint32_t                                     setMask,
                                                          std::span<const PassResourceBindings *const> groups,
                                                          FrameBindingGroups                          &out)
     {
-        return ApplyTransaction(context, shader, setMask & kAllSetsMask, groups, out, nullptr, nullptr);
+        return ApplyTransaction(context, shader, setMask & kAllSetsMask, groups, out, nullptr, nullptr, nullptr);
     }
 
     FrameOperationResult PassResourceBindings::ApplyTransaction(FrameGraphServices                          &context,
-                                                                const ShaderPtr                             &shaderPtr,
+                                                                ShaderHandle                                 shaderHandle,
                                                                 uint32_t                                     setMask,
                                                                 std::span<const PassResourceBindings *const> groups,
                                                                 FrameBindingGroups                          &out,
                                                                 ImageHandleRemap                             remap,
-                                                                const void                                  *remapUser)
+                                                                const void                                  *remapUser,
+                                                                const FramePushConstants                    *pushConstants)
     {
-        if (!shaderPtr || !shaderPtr->GetParameterTable().generation)
+        const auto reflectionPtr = shaderHandle.IsValid() ? context.GetShaderReflection(shaderHandle) : nullptr;
+        const auto paramTablePtr = shaderHandle.IsValid() ? context.GetShaderParameterTable(shaderHandle) : nullptr;
+        if (!shaderHandle.IsValid() || !reflectionPtr || !paramTablePtr || !paramTablePtr->generation)
             return Invalid("Parameter transactions require the linked shader interface");
-        const auto &shader       = *shaderPtr;
-        const auto &reflection   = shader.GetReflection();
+        const auto &reflection   = *reflectionPtr;
+        const auto &paramTable   = *paramTablePtr;
         const bool  fullApply    = (setMask & kAllSetsMask) == kAllSetsMask;
         const auto  setInScope   = [&](uint32_t set) noexcept { return set < MAX_SHADER_SETS && ((setMask & (1u << set)) != 0u); };
 
@@ -349,7 +353,7 @@ namespace sky::aurora {
         const auto transaction = [&](uint32_t set) -> ShaderParameterTransaction & {
             auto &value = transactions[set];
             if (!value)
-                value = std::make_unique<ShaderParameterTransaction>(shader, set);
+                value = std::make_unique<ShaderParameterTransaction>(reflection, paramTable, set);
             return *value;
         };
         using GraphValue = std::variant<RasterUniformBinding, RasterImageBinding, RasterSamplerBinding>;
@@ -371,12 +375,12 @@ namespace sky::aurora {
             const ShaderParameterEntry *result = nullptr;
             const auto                  checkSet = [&](uint32_t set) -> bool {
                 ShaderParameterHandle handle;
-                const auto            status = shader.GetParameterTable().Resolve(name, set, handle);
+                const auto            status = paramTable.Resolve(name, set, handle);
                 if (status == ShaderParameterLookup::UNKNOWN)
                     return true;
                 if ((status != ShaderParameterLookup::READY && status != ShaderParameterLookup::INACTIVE) || result)
                     return false;
-                shader.GetParameterTable().Resolve(handle, result);
+                paramTable.Resolve(handle, result);
                 if (!result)
                     return false;
                 const auto *owner = findDecl(result->set, result->binding);
@@ -460,14 +464,15 @@ namespace sky::aurora {
                     return Invalid("Duplicate parameter target or overlapping block and field update");
                 std::string planError;
                 if (active) {
-                    auto plan = shader.GetUniformPlan(value.set, value.binding, cpu, value.schemaFingerprint, planError);
-                    if (!plan)
+                    const auto *block = DeclaredOrActiveBlock(reflection, value.set, value.binding, true);
+                    auto        plan  = std::make_shared<UniformUploadPlan>();
+                    if (!block || !BuildUniformUploadPlan(cpu, *block, paramTable.generation, *plan, planError))
                         return Invalid(planError.empty() ? "CPU block schema is incompatible" : planError.c_str());
                     directCpuUniforms.push_back({value.set, value.binding, resource->type, std::move(plan), bytes});
                 } else {
                     const auto *block = DeclaredOrActiveBlock(reflection, value.set, value.binding, false);
                     UniformUploadPlan checked;
-                    if (!block || !BuildUniformUploadPlan(cpu, *block, shader.GetParameterTable().generation, checked, planError))
+                    if (!block || !BuildUniformUploadPlan(cpu, *block, paramTable.generation, checked, planError))
                         return Invalid(planError.empty() ? "CPU block schema is incompatible" : planError.c_str());
                 }
             }
@@ -563,7 +568,7 @@ namespace sky::aurora {
                 const auto [resource, active] = resourceFor(*group, value.set, value.binding);
                 if (!resource)
                     continue;
-                if (!value.sampler || value.sampler->GetDevice() != shader.GetDevice())
+                if (!value.sampler.IsValid() || value.sampler.epoch != shaderHandle.epoch)
                     return Invalid("Sampler binding has an invalid interface or device owner");
                 if ((namedDataSetMask & (1u << value.set)) != 0u) {
                     auto &update = transaction(value.set);
@@ -622,7 +627,7 @@ namespace sky::aurora {
             }
             for (const auto &value : group->namedSamplers) {
                 const auto *entry = resolve(*group, value.name);
-                if (!entry || !setInScope(entry->set) || !value.sampler || value.sampler->GetDevice() != shader.GetDevice())
+                if (!entry || !setInScope(entry->set) || !value.sampler.IsValid() || value.sampler.epoch != shaderHandle.epoch)
                     return Invalid("Named sampler has an invalid interface or device owner");
                 if ((namedDataSetMask & (1u << entry->set)) != 0u) {
                     auto &update = transaction(entry->set);
@@ -661,7 +666,8 @@ namespace sky::aurora {
             if (!std::ranges::all_of(draft.uniforms, validBuffer) || !std::ranges::all_of(draft.storage, validBuffer) ||
                 std::ranges::any_of(draft.images, [](const auto &v) { return !v.image.graph || v.image.index == UINT32_MAX; }) ||
                 std::ranges::any_of(draft.inputAttachments, [](const auto &v) { return !v.image.graph || v.image.index == UINT32_MAX; }) ||
-                std::ranges::any_of(draft.samplers, [&](const auto &v) { return !v.sampler || v.sampler->GetDevice() != shader.GetDevice(); }))
+                std::ranges::any_of(draft.samplers,
+                                    [&](const auto &v) { return !v.sampler.IsValid() || v.sampler.epoch != shaderHandle.epoch; }))
                 return Invalid("Parameter resources contain an invalid range, handle or sampler owner");
         }
 
@@ -683,7 +689,10 @@ namespace sky::aurora {
         }
 
         RasterDraw staged;
-        staged.shader = shaderPtr;
+        staged.shader = shaderHandle;
+        if (pushConstants) {
+            staged.pushConstants = *pushConstants;
+        }
         for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
             if (!setInScope(set))
                 continue;
@@ -706,12 +715,12 @@ namespace sky::aurora {
                     } else
                         resources.samplers.push_back(std::get<RasterSamplerBinding>(value));
                 }
-                auto materialized = context.MaterializeParameters(shaderPtr, set, transactions[set]->GetState(), std::move(resources));
+                auto materialized = context.MaterializeParameters(shaderHandle, set, transactions[set]->GetState(), std::move(resources));
                 if (const auto *error = std::get_if<FrameError>(&materialized))
                     return *error;
                 staged.groups[set] = std::move(std::get<FrameBindingGroupUse>(materialized));
             } else if ((activeSetMask & (1u << set)) != 0u) {
-                auto interned = context.InternBindingGroup(shaderPtr, set, std::move(directDrafts[set]));
+                auto interned = context.InternBindingGroup(shaderHandle, set, std::move(directDrafts[set]));
                 if (const auto *error = std::get_if<FrameError>(&interned))
                     return *error;
                 staged.groups[set] = std::move(std::get<FrameBindingGroupUse>(interned));
@@ -722,7 +731,7 @@ namespace sky::aurora {
                 return *error;
             out = std::move(staged.groups);
         } else {
-            if (const auto error = ValidateBindingGroups(shaderPtr.Get(), staged.groups))
+            if (const auto error = ValidateBindingGroups(shaderHandle, staged.groups))
                 return *error;
             for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set)
                 if (setInScope(set))

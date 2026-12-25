@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <core/file/MultiFileSystem.h>
+#include <cstddef>
 #include <gtest/gtest.h>
 #include <limits>
 #include <type_traits>

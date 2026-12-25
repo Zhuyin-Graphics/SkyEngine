@@ -198,11 +198,12 @@ INSTANTIATE_TEST_SUITE_P(Windows, RendererHostNativeTest, testing::Values(0u, 1u
 
 TEST_P(RendererHostNativeTest, B14NonemptySceneUsesHostProducerAndSurvivesShutdown)
 {
-    bool       populated = false;
-    const auto registered =
+    bool            populated = false;
+    HostResourceSet ownedResources;
+    const auto      registered =
         module.RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>([&](FramePacket &packet, const SceneProducerContext &context) {
             if (!populated) {
-                AddHostMesh(packet, context.scene, renderer->GetInfo());
+                AddHostMesh(packet, context.scene, *renderer, ownedResources);
                 packet.commands.push_back(CreateViewport{{90, 1}, {ViewportKind::OFFSCREEN, {32, 32}}});
                 ViewDesc view;
                 view.scene  = context.scene;

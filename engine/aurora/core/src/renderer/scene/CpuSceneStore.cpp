@@ -154,25 +154,21 @@ namespace sky::aurora {
                 return std::visit(
                     [&](const auto &cmd) {
                         using T = std::decay_t<decltype(cmd)>;
-                        if constexpr (std::is_same_v<T, ResourceCpuReady>) {
-                            result.error = RendererError{RendererErrorCode::UNSUPPORTED, "Resource ingestion is not connected to the CPU store"};
+                        if (!ValidCommand(cmd)) {
+                            result.error = RendererError{RendererErrorCode::INVALID_PACKET, "Invalid command at index " + std::to_string(index)};
                             return false;
-                        } else {
-                            if (!ValidCommand(cmd)) {
-                                result.error = RendererError{RendererErrorCode::INVALID_PACKET, "Invalid command at index " + std::to_string(index)};
-                                return false;
+                        }
+                        const auto skip = [&](CommandSkipReason reason) {
+                            result.skipped.push_back({index, reason, source});
+                            return false;
+                        };
+                        if constexpr (std::is_same_v<decltype(cmd.id), RenderEntityRef>) {
+                            if (!Alive(cmd.id.scene)) {
+                                return skip(CommandSkipReason::STALE_HANDLE);
                             }
-                            const auto skip = [&](CommandSkipReason reason) {
-                                result.skipped.push_back({index, reason, source});
-                                return false;
-                            };
-                            if constexpr (std::is_same_v<decltype(cmd.id), RenderEntityRef>) {
-                                if (!Alive(cmd.id.scene)) {
-                                    return skip(CommandSkipReason::STALE_HANDLE);
-                                }
-                            }
-                            if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
-                                if (!Alive(cmd.desc.scene) || !Alive(cmd.desc.output)) {
+                        }
+                        if constexpr (std::is_same_v<T, CreateView> || std::is_same_v<T, UpdateView>) {
+                            if (!Alive(cmd.desc.scene) || !Alive(cmd.desc.output)) {
                                     return skip(CommandSkipReason::STALE_HANDLE);
                                 }
                             }
@@ -217,7 +213,6 @@ namespace sky::aurora {
                             }
                             changed[Key(cmd.id)] = life;
                             return true;
-                        }
                     },
                     command);
             }
@@ -330,7 +325,7 @@ namespace sky::aurora {
                         scene->lastChangedSequence = sequence;
                         scene->registry.Pool<RenderTransform>();
                         scene->registry.Pool<RenderVisibility>();
-                        scene->registry.Pool<RenderMesh>();
+                        scene->registry.Pool<SceneMeshComponent>();
                         scene->registry.Pool<RenderSkinning>();
                         scene->registry.Pool<RenderInstances>();
                         scene->registry.Pool<RenderLight>();
@@ -351,8 +346,10 @@ namespace sky::aurora {
                                 scene.registry.Add<RenderVisibility>(
                                     entity, {cmd.visibility.mask, cmd.visibility.tags, cmd.visibility.temporalReset,
                                              cmd.visibility.minDrawDistance, cmd.visibility.maxDrawDistance, 0}) != nullptr &&
-                                (!cmd.mesh || (scene.registry.Add<RenderMesh>(entity, {cmd.mesh->mesh, cmd.mesh->material, cmd.mesh->subMesh,
-                                                                                       cmd.mesh->castShadow, cmd.mesh->receiveShadow, 0}) != nullptr &&
+                                (!cmd.mesh || (scene.registry.Add<SceneMeshComponent>(entity, {cmd.mesh->mesh, cmd.mesh->material, cmd.mesh->subMesh,
+                                                                                       cmd.mesh->castShadow, cmd.mesh->receiveShadow, 0,
+                                                                                       cmd.mesh->meshHandle, cmd.mesh->materialHandle,
+                                                                                       cmd.mesh->lodChain}) != nullptr &&
                                                scene.registry.Add<PreparedMesh>(entity, {}) != nullptr)) &&
                                 (!cmd.skinning || scene.registry.Add<RenderSkinning>(entity, {cmd.skinning, 0}) != nullptr) &&
                                 (!cmd.instances || scene.registry.Add<RenderInstances>(entity, {cmd.instances, 0}) != nullptr) &&
@@ -414,9 +411,11 @@ namespace sky::aurora {
                                 slot.revision             = cmd.revision;
                                 InvalidateDerived(scene, slot.entity, true, true);
                             } else if constexpr (std::is_same_v<T, SetRenderMesh>) {
-                                const bool existed = scene.registry.Pool<RenderMesh>().Contains(slot.entity);
-                                if (!scene.registry.Add<RenderMesh>(slot.entity, {cmd.mesh.mesh, cmd.mesh.material, cmd.mesh.subMesh,
-                                                                                  cmd.mesh.castShadow, cmd.mesh.receiveShadow, cmd.revision}))
+                                const bool existed = scene.registry.Pool<SceneMeshComponent>().Contains(slot.entity);
+                                if (!scene.registry.Add<SceneMeshComponent>(slot.entity, {cmd.mesh.mesh, cmd.mesh.material, cmd.mesh.subMesh,
+                                                                                  cmd.mesh.castShadow, cmd.mesh.receiveShadow, cmd.revision,
+                                                                                  cmd.mesh.meshHandle, cmd.mesh.materialHandle,
+                                                                                  cmd.mesh.lodChain}))
                                     return false;
                                 if (!existed) {
                                     if (!scene.registry.Add<PreparedMesh>(slot.entity, {}))
@@ -426,8 +425,8 @@ namespace sky::aurora {
                                 slot.revision = cmd.revision;
                                 InvalidateDerived(scene, slot.entity, true, false);
                             } else if constexpr (std::is_same_v<T, RemoveRenderMesh>) {
-                                if (scene.registry.Pool<RenderMesh>().Contains(slot.entity)) {
-                                    scene.registry.Remove<RenderMesh>(slot.entity);
+                                if (scene.registry.Pool<SceneMeshComponent>().Contains(slot.entity)) {
+                                    scene.registry.Remove<SceneMeshComponent>(slot.entity);
                                     scene.registry.Remove<PreparedMesh>(slot.entity);
                                     scene.meshDirty = true;
                                 }
@@ -556,8 +555,6 @@ namespace sky::aurora {
             }
         }
         for (size_t i = 0; i < packet.commands.size(); ++i) {
-            if (acceptResources && std::holds_alternative<ResourceCpuReady>(packet.commands[i]))
-                continue;
             apply[i] = preflight.Check(packet.commands[i], i, result);
             if (result.error) {
                 result.retirements.clear();
@@ -648,7 +645,7 @@ namespace sky::aurora {
         const auto *entity = scene ? scene->FindEntity(entityRef.entity) : nullptr;
         if (!entity || slot >= ResourceBindingSlot::END)
             return nullptr;
-        const auto *mesh = scene->registry.Get<RenderMesh>(entity->entity);
+        const auto *mesh = scene->registry.Get<SceneMeshComponent>(entity->entity);
         if (!mesh)
             return nullptr;
         const auto *binding = slot == ResourceBindingSlot::MESH ? &mesh->mesh : &mesh->material;

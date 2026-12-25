@@ -1,12 +1,19 @@
 #include "VulkanBindingBackend.h"
 
+#include "VulkanBindlessTable.h"
+#include <VulkanDevice.h>
+
 namespace sky::aurora {
     namespace {
         class VulkanDescriptorSetBackend final : public IVulkanBindingBackend {
         public:
+            explicit VulkanDescriptorSetBackend(VulkanDevice &device) : device(device)
+            {
+            }
+
             std::variant<FrameError, VulkanFrameBindings>
-            ResolveBindings(VulkanDeviceFrameContext                   &context,
-                            const DeviceFrameLease                     &lease,
+            ResolveBindings(VulkanRenderBackend                        &backend,
+                            BackendFrameSlot                            slot,
                             VulkanGraphResources                       &resources,
                             VulkanShader                               &shader,
                             const FrameBindingGroups                   &groups,
@@ -14,12 +21,12 @@ namespace sky::aurora {
                             const VulkanInputAttachmentContext         *inputCtx,
                             VulkanGraphResources::DescriptorWriteBatch *writeBatch) const override
             {
-                return resources.ResolveBindings(context, lease, shader, groups, readOnlyDepthPhysical, inputCtx, writeBatch);
+                return resources.ResolveBindings(backend, slot, shader, groups, readOnlyDepthPhysical, inputCtx, writeBatch);
             }
 
-            void FlushWrites(VulkanDevice &device, VulkanGraphResources::DescriptorWriteBatch &batch) const noexcept override
+            void FlushWrites(VulkanDevice &dev, VulkanGraphResources::DescriptorWriteBatch &batch) const noexcept override
             {
-                batch.Flush(device);
+                batch.Flush(dev);
             }
 
             void BindGraphics(const VulkanDeviceFunctions &fn,
@@ -28,8 +35,9 @@ namespace sky::aurora {
                               const VulkanDraw            &draw) const noexcept override
             {
                 if (draw.layout != state.layout) {
-                    state.sets   = {};
-                    state.layout = draw.layout;
+                    state.sets             = {};
+                    state.boundBindlessSet = false;
+                    state.layout           = draw.layout;
                 }
                 for (const auto &set : draw.sets) {
                     const uint32_t offsetCnt = static_cast<uint32_t>(set.offsets.size());
@@ -51,6 +59,14 @@ namespace sky::aurora {
                         }
                     }
                 }
+                if (draw.bindBindlessSet && !state.boundBindlessSet) {
+                    const auto *bindless = device.GetBindlessTable();
+                    if (bindless && bindless->GetIndexingDescriptorSet() != VK_NULL_HANDLE) {
+                        const VkDescriptorSet set4 = bindless->GetIndexingDescriptorSet();
+                        fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, MAX_SHADER_SETS, 1, &set4, 0, nullptr);
+                        state.boundBindlessSet = true;
+                    }
+                }
                 if (draw.pushConstantSize > 0 && draw.pushConstantStages != 0) {
                     fn.vkCmdPushConstants(command, draw.layout, draw.pushConstantStages, 0u, draw.pushConstantSize, draw.pushConstants.data.data());
                 }
@@ -62,15 +78,25 @@ namespace sky::aurora {
                     fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, step.layout, set.set, 1, &set.descriptor,
                                                static_cast<uint32_t>(set.offsets.size()), set.offsets.data());
                 }
+                if (step.bindBindlessSet) {
+                    const auto *bindless = device.GetBindlessTable();
+                    if (bindless && bindless->GetIndexingDescriptorSet() != VK_NULL_HANDLE) {
+                        const VkDescriptorSet set4 = bindless->GetIndexingDescriptorSet();
+                        fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, step.layout, MAX_SHADER_SETS, 1, &set4, 0, nullptr);
+                    }
+                }
                 if (step.pushConstantSize > 0 && step.pushConstantStages != 0) {
                     fn.vkCmdPushConstants(command, step.layout, step.pushConstantStages, 0u, step.pushConstantSize, step.pushConstants.data.data());
                 }
             }
+
+        private:
+            VulkanDevice &device;
         };
     } // namespace
 
-    std::shared_ptr<const IVulkanBindingBackend> CreateVulkanDescriptorSetBackend()
+    std::shared_ptr<const IVulkanBindingBackend> CreateVulkanDescriptorSetBackend(VulkanDevice &device)
     {
-        return std::make_shared<VulkanDescriptorSetBackend>();
+        return std::make_shared<VulkanDescriptorSetBackend>(device);
     }
 } // namespace sky::aurora

@@ -2,11 +2,11 @@
 // Created on 2026/12/22.
 //
 
-#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <framework/interface/IModule.h>
 #include <vegetation/VegetationRenderAdaptor.h>
-#include <vegetation/adaptor/VegetationRenderFeature.h>
+#include <vegetation/adaptor/VegetationRenderSource.h>
 
 #include <memory>
 

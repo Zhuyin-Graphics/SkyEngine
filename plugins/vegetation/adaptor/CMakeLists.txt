@@ -1,26 +1,42 @@
 set(CURRENT_FOLDER Plugins)
 
-file(GLOB_RECURSE SRC_FILES src/*)
-file(GLOB_RECURSE INC_FILES include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Aurora vegetation render adaptor (GPU-driven foliage feature, culling, wind, interaction, and legacy entity adaptor).
-sky_add_library(TARGET Vegetation.Adaptor STATIC
+# Pure L2/L3 vegetation render feature (zero Framework or Aurora.Adaptor.Static dependency).
+sky_add_library(TARGET Vegetation.RenderFeature.Static STATIC
     SOURCES
-        ${SRC_FILES}
-        ${INC_FILES}
+        src/VegetationCellManager.cpp
+        src/VegetationGeometry.cpp
+        src/VegetationRenderFeature.cpp
+        include/vegetation/adaptor/VegetationCellManager.h
+        include/vegetation/adaptor/VegetationGeometry.h
+        include/vegetation/adaptor/VegetationRenderFeature.h
+        decl/VegetationCullPass.h
+        decl/VegetationPass.h
     PRIVATE_INC
         src
         decl
     PUBLIC_INC
         include
     LINK_LIBS
-        Vegetation.Static
         Vegetation
-        Framework
         Aurora.Core.Static
         Aurora.Pipeline.Static
-        Aurora.Adaptor.Static
+)
+
+# World-reading VegetationRenderSource consuming Aurora.WorldBridge.Interface (zero Aurora.Adaptor.Static).
+sky_add_library(TARGET Vegetation.Adaptor STATIC
+    SOURCES
+        src/VegetationRenderSource.cpp
+        include/vegetation/adaptor/VegetationRenderSource.h
+    PRIVATE_INC
+        src
+    PUBLIC_INC
+        include
+    LINK_LIBS
+        Vegetation.RenderFeature.Static
+        Aurora.WorldBridge.Interface
+        Framework
 )
 
 sky_add_module(TARGET Vegetation.AuroraRender
@@ -28,10 +44,6 @@ sky_add_module(TARGET Vegetation.AuroraRender
         module/VegetationRenderModule.cpp
     LINK_LIBS
         Vegetation.Adaptor
-        Vegetation.Static
-        Vegetation
-        Aurora.Adaptor.Static
-        Framework
 )
 
 if (SKY_BUILD_TEST)
@@ -43,7 +55,7 @@ if (SKY_BUILD_TEST)
             Vegetation.Static
             Vegetation
             Aurora.Core.Static
-            Aurora.Adaptor.Static
+            Aurora.Pipeline.Static
             3rdParty::googletest
         WORKING_DIR
             $<TARGET_FILE_DIR:VegetationAdaptorTest>
@@ -54,7 +66,8 @@ if (SKY_BUILD_TEST)
             module_test/VegetationRenderModuleTest.cpp
         LIBS
             Vegetation
-            Aurora.Adaptor.Static
+            Aurora.WorldBridge.Interface
+            Aurora.Core.Static
             Framework
             3rdParty::googletest
         WORKING_DIR

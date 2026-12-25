@@ -24,7 +24,7 @@ namespace sky::aurora {
             bool ssr  = false;
         };
 
-        // Decodes GTAO/SSR enable flags safely from either typed snapshot or wire bytes.
+        // Reads GTAO/SSR enable flags safely from the typed post-process snapshot.
         static std::optional<FrameError> InspectRequirements(const FrameExtensionPayload &input, Requirements &out);
 
         FrameOperationResult Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders, const Requirements &req);
@@ -68,10 +68,10 @@ namespace sky::aurora {
 
     private:
         FrameOperationResult EnsureNearestSampler(FrameGraphBuildContext &context);
-        ShaderPtr            gtaoShader;
-        ShaderPtr            gtaoCompositeShader;
-        ShaderPtr            ssrShader;
-        SamplerPtr           nearestClampSampler;
+        ShaderHandle         gtaoShader;
+        ShaderHandle         gtaoCompositeShader;
+        ShaderHandle         ssrShader;
+        SamplerHandle        nearestClampSampler;
     };
 
 } // namespace sky::aurora

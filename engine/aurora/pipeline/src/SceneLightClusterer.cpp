@@ -153,7 +153,7 @@ namespace sky::aurora {
                 out.lights.push_back(l.color);
                 out.lights.push_back(l.cone);
                 if (out.shadowLightIndex == 0 && l.isDirectional && l.castShadow &&
-                    (!view.shadowCasters.empty() || hasExternalShadowCasters)) {
+                    (!view.preparedShadowCasters.empty() || !view.shadowCasters.empty() || hasExternalShadowCasters)) {
                     out.shadowLightIndex = static_cast<uint32_t>(i + 1);
                     out.shadowLight      = l.sourceDesc;
                 }

@@ -17,28 +17,6 @@
 
 namespace sky::aurora {
     namespace {
-        constexpr uint32_t POST_MAGIC = 0x53505031; // "SPP1"
-
-        struct WirePostProcess {
-            uint32_t magic = POST_MAGIC;
-            // GTAO
-            uint32_t gtaoEnabled     = 0;
-            float    gtaoRadius      = 1.5f;
-            float    gtaoIntensity   = 1.0f;
-            float    gtaoFalloff     = 1.0f;
-            uint32_t gtaoDirections  = 4;
-            uint32_t gtaoSteps       = 4;
-            float    gtaoMaxScreenR  = 32.f;
-            // SSR
-            uint32_t ssrEnabled      = 0;
-            float    ssrMaxDistance  = 80.f;
-            float    ssrThickness    = 0.35f;
-            float    ssrIntensity    = 0.85f;
-            float    ssrRoughnessCut = 0.65f;
-            uint32_t ssrMaxSteps     = 32;
-        };
-        static_assert(sizeof(WirePostProcess) == 14 * sizeof(uint32_t));
-
         Vector3 UnprojectCpu(const Matrix4 &invMat, float u, float v, float depth) noexcept
         {
             const float ndcX = u * 2.f - 1.f;
@@ -61,9 +39,9 @@ namespace sky::aurora {
                                            API                         backend,
                                            const char                 *path,
                                            const char                 *fragmentEntry,
-                                           ShaderPtr                  &out)
+                                           ShaderHandle               &out)
         {
-            if (out) {
+            if (out.IsValid()) {
                 return FrameOperationComplete{};
             }
             const ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
@@ -76,68 +54,33 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            out = std::get<ShaderPtr>(created);
+            out = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
 
-        bool DecodeWirePostProcess(const FrameExtensionPayload &input, ScenePostProcessSettings &out) noexcept
+        const ScenePostProcessSnapshot *ReadPostProcessSnapshot(const FrameExtensionPayload &input) noexcept
         {
-            if (const auto *snap = CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot)) {
-                out = snap->settings;
-                return true;
+            if (!input.bytes.empty()) {
+                return nullptr;
             }
-            if (input.bytes.size() != sizeof(WirePostProcess)) {
-                return false;
-            }
-            WirePostProcess wire;
-            std::memcpy(&wire, input.bytes.data(), sizeof(wire));
-            if (wire.magic != POST_MAGIC || wire.gtaoEnabled > 1u || wire.ssrEnabled > 1u) {
-                return false;
-            }
-            out.gtao = {wire.gtaoEnabled != 0u, wire.gtaoRadius, wire.gtaoIntensity, wire.gtaoFalloff,
-                        wire.gtaoDirections, wire.gtaoSteps, wire.gtaoMaxScreenR};
-            out.ssr  = {wire.ssrEnabled != 0u, wire.ssrMaxDistance, wire.ssrThickness, wire.ssrIntensity,
-                        wire.ssrRoughnessCut, wire.ssrMaxSteps};
-            return true;
+            return CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot);
         }
     } // namespace
 
     FrameExtensionPayload ScenePostProcessInput(Name feature, ViewportId output, const ScenePostProcessSettings &s)
     {
         FrameExtensionPayload payload;
-        payload.feature = feature;
-        payload.outputs = {output};
-        const WirePostProcess wire{
-            .magic           = POST_MAGIC,
-            .gtaoEnabled     = s.gtao.enabled ? 1u : 0u,
-            .gtaoRadius      = s.gtao.radius,
-            .gtaoIntensity   = s.gtao.intensity,
-            .gtaoFalloff     = s.gtao.falloff,
-            .gtaoDirections  = s.gtao.directions,
-            .gtaoSteps       = s.gtao.steps,
-            .gtaoMaxScreenR  = s.gtao.maxScreenRadius,
-            .ssrEnabled      = s.ssr.enabled ? 1u : 0u,
-            .ssrMaxDistance  = s.ssr.maxDistance,
-            .ssrThickness    = s.ssr.thickness,
-            .ssrIntensity    = s.ssr.intensity,
-            .ssrRoughnessCut = s.ssr.roughnessCutoff,
-            .ssrMaxSteps     = s.ssr.maxSteps,
-        };
-        payload.bytes.resize(sizeof(wire));
-        std::memcpy(payload.bytes.data(), &wire, sizeof(wire));
+        payload.feature  = feature;
+        payload.outputs  = {output};
+        auto snap        = std::make_shared<ScenePostProcessSnapshot>();
+        snap->settings   = s;
+        payload.snapshot = std::move(snap);
         return payload;
     }
 
     bool IsScenePostProcessInput(const FrameExtensionPayload &input)
     {
-        if (CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot) != nullptr) {
-            return true;
-        }
-        uint32_t magic = 0;
-        if (input.bytes.size() >= sizeof(magic)) {
-            std::memcpy(&magic, input.bytes.data(), sizeof(magic));
-        }
-        return magic == POST_MAGIC;
+        return CastExtensionSnapshot<ScenePostProcessSnapshot>(input.snapshot) != nullptr;
     }
 
     std::optional<RendererError> ValidateScenePostProcessInput(const FrameExtensionPayload &input)
@@ -146,11 +89,11 @@ namespace sky::aurora {
         if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty()) {
             return invalid();
         }
-        ScenePostProcessSettings settings;
-        if (!DecodeWirePostProcess(input, settings)) {
+        const auto *snap = ReadPostProcessSnapshot(input);
+        if (!snap) {
             return invalid();
         }
-        return ValidateScenePostProcessSettings(settings);
+        return ValidateScenePostProcessSettings(snap->settings);
     }
 
     std::optional<FrameError> ScenePostProcessRenderer::InspectRequirements(const FrameExtensionPayload &input, Requirements &out)
@@ -158,12 +101,12 @@ namespace sky::aurora {
         if (const auto error = ValidateScenePostProcessInput(input)) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
         }
-        ScenePostProcessSettings settings;
-        if (!DecodeWirePostProcess(input, settings)) {
+        const auto *snap = ReadPostProcessSnapshot(input);
+        if (!snap) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid scene post-process input"};
         }
-        out.gtao |= settings.gtao.enabled;
-        out.ssr |= settings.ssr.enabled;
+        out.gtao |= snap->settings.gtao.enabled;
+        out.ssr |= snap->settings.ssr.enabled;
         return {};
     }
 
@@ -185,8 +128,8 @@ namespace sky::aurora {
             if (found) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate scene post-process inputs"};
             }
-            found = true;
-            DecodeWirePostProcess(input, result);
+            found  = true;
+            result = ReadPostProcessSnapshot(input)->settings;
         }
         return result;
     }
@@ -427,7 +370,7 @@ namespace sky::aurora {
 
     FrameOperationResult ScenePostProcessRenderer::EnsureNearestSampler(FrameGraphBuildContext &context)
     {
-        if (!nearestClampSampler) {
+        if (!nearestClampSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter    = Filter::NEAREST;
             desc.magFilter    = Filter::NEAREST;
@@ -438,7 +381,7 @@ namespace sky::aurora {
             auto s            = context.CreateSampler(desc);
             if (const auto *err = std::get_if<FrameError>(&s))
                 return *err;
-            nearestClampSampler = std::get<SamplerPtr>(std::move(s));
+            nearestClampSampler = std::get<SamplerHandle>(s);
         }
         return FrameOperationComplete{};
     }
@@ -455,7 +398,7 @@ namespace sky::aurora {
         if (!settings.enabled) {
             return colorTarget;
         }
-        if (!gtaoShader || !gtaoCompositeShader) {
+        if (!gtaoShader.IsValid() || !gtaoCompositeShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GTAO shaders were not prepared"};
         }
         Matrix4 invProj;
@@ -550,7 +493,7 @@ namespace sky::aurora {
         if (!settings.enabled) {
             return colorTarget;
         }
-        if (!ssrShader) {
+        if (!ssrShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "SSR shader was not prepared"};
         }
         if (auto r = EnsureNearestSampler(context); std::holds_alternative<FrameError>(r)) {
@@ -646,10 +589,10 @@ namespace sky::aurora {
 
     void ScenePostProcessRenderer::Reset()
     {
-        gtaoShader.Reset(nullptr);
-        gtaoCompositeShader.Reset(nullptr);
-        ssrShader.Reset(nullptr);
-        nearestClampSampler.Reset(nullptr);
+        gtaoShader          = {};
+        gtaoCompositeShader = {};
+        ssrShader           = {};
+        nearestClampSampler = {};
     }
 
 } // namespace sky::aurora

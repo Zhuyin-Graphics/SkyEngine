@@ -75,7 +75,7 @@ namespace sky::weather {
     private:
         enum class Program : uint32_t { COMPOSITE, INTEGRATE, RESOLVE, REACTIVE, END };
         aurora::ShaderResources                                            files;
-        std::array<aurora::ShaderPtr, static_cast<uint32_t>(Program::END)> shaders;
+        std::array<aurora::ShaderHandle, static_cast<uint32_t>(Program::END)> shaders;
         aurora::API                                                        backend = aurora::API::DEFAULT;
         uint64_t                                                           epoch   = 0;
     };

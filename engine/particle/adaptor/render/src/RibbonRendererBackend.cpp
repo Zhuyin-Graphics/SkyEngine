@@ -49,8 +49,8 @@ namespace sky::particle {
             context, files, "particle/ParticleRibbonRender.slang", "Particle ribbon shader sources are unavailable", needReactive, ribbonShader,
             reactiveShader, shaderBackend, shaderEpoch, [&](bool sameDevice) -> aurora::FrameOperationResult {
                 if (!sameDevice) {
-                    ribbonSampler        = nullptr;
-                    ribbonRepeatUSampler = nullptr;
+                    ribbonSampler        = {};
+                    ribbonRepeatUSampler = {};
                 }
                 return aurora::FrameOperationComplete{};
             });
@@ -64,7 +64,7 @@ namespace sky::particle {
                                                                    aurora::FrameRasterPass               &colorPass,
                                                                    aurora::FrameRasterPass               &reactivePass)
     {
-        if (!ribbonShader || (stage.temporalResponse.graph && !reactiveShader))
+        if (!ribbonShader.IsValid() || (stage.temporalResponse.graph && !reactiveShader.IsValid()))
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, "Particle ribbon shader is not prepared"};
         if (renderer.textureResourceIndex >= payload.resources.size())
             return aurora::FrameOperationComplete{};
@@ -91,22 +91,22 @@ namespace sky::particle {
         const bool     useRepeatU    = (uvMode != 0u || std::abs(uvScrollSpeed) > 1e-5f);
 
         if (useRepeatU) {
-            if (!ribbonRepeatUSampler) {
+            if (!ribbonRepeatUSampler.IsValid()) {
                 aurora::Sampler::Descriptor sampler;
                 sampler.addressModeU = aurora::WrapMode::REPEAT;
                 sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
                 const auto created                          = context.CreateSampler(sampler);
                 if (const auto *error = std::get_if<aurora::FrameError>(&created))
                     return *error;
-                ribbonRepeatUSampler = std::get<aurora::SamplerPtr>(created);
+                ribbonRepeatUSampler = std::get<aurora::SamplerHandle>(created);
             }
-        } else if (!ribbonSampler) {
+        } else if (!ribbonSampler.IsValid()) {
             aurora::Sampler::Descriptor sampler;
             sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = aurora::WrapMode::CLAMP_TO_EDGE;
             const auto created                                                 = context.CreateSampler(sampler);
             if (const auto *error = std::get_if<aurora::FrameError>(&created))
                 return *error;
-            ribbonSampler = std::get<aurora::SamplerPtr>(created);
+            ribbonSampler = std::get<aurora::SamplerHandle>(created);
         }
 
         const bool faceCamera = ribbonCfg.widthTessFace.z > 0.5f;
@@ -329,10 +329,10 @@ namespace sky::particle {
 
     void RibbonRendererBackend::OnRetired()
     {
-        ribbonShader         = nullptr;
-        reactiveShader       = nullptr;
-        ribbonSampler        = nullptr;
-        ribbonRepeatUSampler = nullptr;
+        ribbonShader         = {};
+        reactiveShader       = {};
+        ribbonSampler        = {};
+        ribbonRepeatUSampler = {};
         emitterTrails.clear();
         segmentScratch.clear();
         shaderBackend = aurora::API::DEFAULT;

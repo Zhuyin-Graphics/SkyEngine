@@ -6,9 +6,102 @@
 #include <D3D12Sampler.h>
 #include <core/logger/Logger.h>
 
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
 static const char *TAG = "AuroraDX12Bindless";
 
 namespace sky::aurora {
+
+    namespace {
+        float CanonicalFloat(float v) noexcept
+        {
+            return v == 0.0f ? 0.0f : v;
+        }
+
+        uint32_t CanonicalFloatBits(float v) noexcept
+        {
+            return std::bit_cast<uint32_t>(CanonicalFloat(v));
+        }
+
+        D3D12_SAMPLER_DESC CanonicalizeSamplerDesc(const D3D12_SAMPLER_DESC &d) noexcept
+        {
+            D3D12_SAMPLER_DESC out{};
+            out.Filter        = d.Filter;
+            out.AddressU      = d.AddressU;
+            out.AddressV      = d.AddressV;
+            out.AddressW      = d.AddressW;
+            out.MipLODBias    = CanonicalFloat(d.MipLODBias);
+            out.MaxAnisotropy = D3D12_DECODE_IS_ANISOTROPIC_FILTER(d.Filter) ? d.MaxAnisotropy : 0u;
+            const bool isComparison = (D3D12_DECODE_FILTER_REDUCTION(d.Filter) == D3D12_FILTER_REDUCTION_TYPE_COMPARISON);
+            out.ComparisonFunc      = isComparison ? d.ComparisonFunc : static_cast<D3D12_COMPARISON_FUNC>(0);
+            const bool usesBorder   = (d.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+                                       d.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+                                       d.AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER);
+            if (usesBorder) {
+                for (int i = 0; i < 4; ++i)
+                    out.BorderColor[i] = CanonicalFloat(d.BorderColor[i]);
+            }
+            out.MinLOD = CanonicalFloat(d.MinLOD);
+            out.MaxLOD = CanonicalFloat(d.MaxLOD);
+            return out;
+        }
+    } // namespace
+
+    D3D12SamplerTableKey D3D12SamplerTableKey::FromDescs(std::span<const D3D12_SAMPLER_DESC> input)
+    {
+        D3D12SamplerTableKey key;
+        key.descs.reserve(input.size());
+        for (const auto &d : input)
+            key.descs.push_back(CanonicalizeSamplerDesc(d));
+        return key;
+    }
+
+    bool D3D12SamplerTableKey::operator==(const D3D12SamplerTableKey &other) const noexcept
+    {
+        if (descs.size() != other.descs.size())
+            return false;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const auto a = CanonicalizeSamplerDesc(descs[i]);
+            const auto b = CanonicalizeSamplerDesc(other.descs[i]);
+            if (a.Filter != b.Filter || a.AddressU != b.AddressU || a.AddressV != b.AddressV || a.AddressW != b.AddressW ||
+                CanonicalFloatBits(a.MipLODBias) != CanonicalFloatBits(b.MipLODBias) || a.MaxAnisotropy != b.MaxAnisotropy ||
+                a.ComparisonFunc != b.ComparisonFunc || CanonicalFloatBits(a.BorderColor[0]) != CanonicalFloatBits(b.BorderColor[0]) ||
+                CanonicalFloatBits(a.BorderColor[1]) != CanonicalFloatBits(b.BorderColor[1]) ||
+                CanonicalFloatBits(a.BorderColor[2]) != CanonicalFloatBits(b.BorderColor[2]) ||
+                CanonicalFloatBits(a.BorderColor[3]) != CanonicalFloatBits(b.BorderColor[3]) ||
+                CanonicalFloatBits(a.MinLOD) != CanonicalFloatBits(b.MinLOD) || CanonicalFloatBits(a.MaxLOD) != CanonicalFloatBits(b.MaxLOD)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    size_t D3D12SamplerTableKeyHash::operator()(const D3D12SamplerTableKey &k) const noexcept
+    {
+        uint64_t h   = 14695981039346656037ull;
+        auto     mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(k.descs.size());
+        for (const auto &raw : k.descs) {
+            const auto d = CanonicalizeSamplerDesc(raw);
+            mix(static_cast<uint64_t>(d.Filter));
+            mix(static_cast<uint64_t>(d.AddressU));
+            mix(static_cast<uint64_t>(d.AddressV));
+            mix(static_cast<uint64_t>(d.AddressW));
+            mix(CanonicalFloatBits(d.MipLODBias));
+            mix(d.MaxAnisotropy);
+            mix(static_cast<uint64_t>(d.ComparisonFunc));
+            for (int i = 0; i < 4; ++i)
+                mix(CanonicalFloatBits(d.BorderColor[i]));
+            mix(CanonicalFloatBits(d.MinLOD));
+            mix(CanonicalFloatBits(d.MaxLOD));
+        }
+        return static_cast<size_t>(h);
+    }
 
     D3D12BindlessTable::D3D12BindlessTable(D3D12Device &device) : device(device)
     {
@@ -27,47 +120,64 @@ namespace sky::aurora {
 
     void D3D12BindlessTable::ShutdownLocked() noexcept
     {
+        samplerTableCache.clear();
         resourceHeap.Reset();
         samplerHeap.Reset();
         slots.Clear();
-        resourceIncrement = 0;
-        samplerIncrement  = 0;
-        initialized       = false;
+        resourceIncrement         = 0;
+        samplerIncrement          = 0;
+        transientResourceBase     = 0;
+        transientResourceCapacity = 0;
+        transientSamplerBase      = 0;
+        transientSamplerCapacity  = 0;
+        transientSamplerCursor    = 0;
+        initialized               = false;
     }
 
-    bool D3D12BindlessTable::Init(uint32_t maxResources, uint32_t maxSamplers)
+    bool D3D12BindlessTable::Init(uint32_t maxResources, uint32_t maxSamplers, uint32_t transientResources, uint32_t transientSamplers)
     {
         std::lock_guard lock(writeMutex);
         ShutdownLocked();
         auto *native = device.GetNativeHandle();
-        if (!native || maxResources == 0u || maxSamplers == 0u ||
+        if (!native || maxResources == 0u || maxSamplers == 0u || maxSamplers > 128u ||
             maxSamplers > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
             maxResources > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1) {
             return false;
         }
+        const uint32_t clampedTransientRes =
+            std::min<uint32_t>(transientResources, D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1 - maxResources);
+        const uint32_t clampedTransientSmp =
+            std::min<uint32_t>(transientSamplers, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - maxSamplers);
+        const uint32_t totalRes = maxResources + clampedTransientRes;
+        const uint32_t totalSmp = maxSamplers + clampedTransientSmp;
 
         D3D12_DESCRIPTOR_HEAP_DESC resDesc{};
         resDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        resDesc.NumDescriptors = maxResources;
+        resDesc.NumDescriptors = totalRes;
         resDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(native->CreateDescriptorHeap(&resDesc, IID_PPV_ARGS(resourceHeap.GetAddressOf())))) {
-            LOG_E(TAG, "Failed to create DX12 bindless resource heap");
+            LOG_E(TAG, "Failed to create DX12 unified shader-visible CBV_SRV_UAV heap");
             ShutdownLocked();
             return false;
         }
 
         D3D12_DESCRIPTOR_HEAP_DESC smpDesc{};
         smpDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-        smpDesc.NumDescriptors = maxSamplers;
+        smpDesc.NumDescriptors = totalSmp;
         smpDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(native->CreateDescriptorHeap(&smpDesc, IID_PPV_ARGS(samplerHeap.GetAddressOf())))) {
-            LOG_E(TAG, "Failed to create DX12 bindless sampler heap");
+            LOG_E(TAG, "Failed to create DX12 unified shader-visible SAMPLER heap");
             ShutdownLocked();
             return false;
         }
 
-        resourceIncrement = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        samplerIncrement  = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        resourceIncrement         = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        samplerIncrement          = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        transientResourceBase     = maxResources;
+        transientResourceCapacity = clampedTransientRes;
+        transientSamplerBase      = maxSamplers;
+        transientSamplerCapacity  = clampedTransientSmp;
+        transientSamplerCursor    = maxSamplers;
         slots.Reset(maxResources, maxSamplers);
         initialized = true;
         return true;
@@ -85,6 +195,34 @@ namespace sky::aurora {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = samplerHeap->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += static_cast<size_t>(index) * samplerIncrement;
         return handle;
+    }
+
+    std::variant<FrameError, D3D12SamplerTableSpan> D3D12BindlessTable::AcquireSamplerTable(std::span<const D3D12_SAMPLER_DESC> descs)
+    {
+        if (descs.empty())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Sampler table requires at least one sampler"};
+        D3D12SamplerTableKey key = D3D12SamplerTableKey::FromDescs(descs);
+
+        std::lock_guard lock(writeMutex);
+        if (!initialized || !samplerHeap)
+            return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 unified sampler heap is not initialized"};
+        if (const auto it = samplerTableCache.find(key); it != samplerTableCache.end())
+            return D3D12SamplerTableSpan{samplerHeap, it->second, static_cast<uint32_t>(descs.size()), true};
+
+        const uint32_t count = static_cast<uint32_t>(descs.size());
+        const uint32_t limit = transientSamplerBase + transientSamplerCapacity;
+        if (count > limit - transientSamplerCursor)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 shader-visible sampler heap 2048 limit exhausted"};
+
+        const uint32_t base = transientSamplerCursor;
+        for (uint32_t i = 0; i < count; ++i)
+            device.GetNativeHandle()->CreateSampler(&descs[i], SamplerCpuHandle(base + i));
+
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = samplerHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += static_cast<UINT64>(base) * samplerIncrement;
+        transientSamplerCursor += count;
+        samplerTableCache.emplace(std::move(key), gpu);
+        return D3D12SamplerTableSpan{samplerHeap, gpu, count, false};
     }
 
     std::variant<FrameError, BindlessHandle> D3D12BindlessTable::RegisterImage(Image *image, BindlessResourceKind kind)

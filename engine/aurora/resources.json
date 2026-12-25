@@ -14,7 +14,6 @@
                     {"source": "pipeline/shaders/TsaaPass.h", "include": "aurora/pipeline/TsaaPass.h"},
                     {"source": "core/include/aurora/renderer/SceneTsaaConstants.h", "include": "aurora/pipeline/SceneTsaaConstants.h"},
                     {"source": "pipeline/shaders/MotionPass.h", "include": "aurora/pipeline/MotionPass.h"},
-                    {"source": "pipeline/shaders/MotionBatch.h", "include": "aurora/pipeline/MotionBatch.h"},
                     {"source": "pipeline/shaders/PreviousSkin.h", "include": "aurora/pipeline/PreviousSkin.h"},
                     {"source": "pipeline/shaders/PreviousInstanceBatch.h", "include": "aurora/pipeline/PreviousInstanceBatch.h"},
                     {
@@ -46,16 +45,12 @@
                         "include": "aurora/pipeline/InstanceBatch.h"
                     },
                     {
-                        "source": "pipeline/shaders/SceneBatch.h",
-                        "include": "aurora/pipeline/SceneBatch.h"
+                        "source": "pipeline/shaders/SceneObjectBatch.h",
+                        "include": "aurora/pipeline/SceneObjectBatch.h"
                     },
                     {
                         "source": "pipeline/shaders/SceneLightingPass.h",
                         "include": "aurora/pipeline/SceneLightingPass.h"
-                    },
-                    {
-                        "source": "pipeline/shaders/SceneSurfaceBatch.h",
-                        "include": "aurora/pipeline/SceneSurfaceBatch.h"
                     },
                     {
                         "source": "pipeline/shaders/SceneEnvironmentPass.h",

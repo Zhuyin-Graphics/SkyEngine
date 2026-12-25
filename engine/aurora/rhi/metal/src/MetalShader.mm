@@ -247,9 +247,10 @@ namespace sky::aurora {
                     continue;
                 uint32_t resolvedSlot = UINT32_MAX;
                 if (range.nativeRegister != UINT32_MAX) {
-                    const uint32_t limit = stageIndex == 0u ? METAL_VERTEX_BUFFER_SLOT_BASE : METAL_MAX_BUFFER_SLOTS;
+                    const uint32_t limit =
+                        stageIndex == 0u ? METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT : METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT;
                     if (range.nativeRegister >= limit || stageUsesBufferSlot(stageIndex, range.nativeRegister)) {
-                        LOG_E(TAG, "Metal push constant slot %u is out of range or collides with a buffer binding", range.nativeRegister);
+                        LOG_E(TAG, "Metal push constant slot %u is out of range or collides with a buffer/bindless slot", range.nativeRegister);
                         return false;
                     }
                     resolvedSlot = range.nativeRegister;
@@ -286,8 +287,11 @@ namespace sky::aurora {
             bufferSlotCount      = vertex.bufferCount;
             if (pushConstantSlots[0] != UINT32_MAX)
                 bufferSlotCount = std::max(bufferSlotCount, pushConstantSlots[0] + 1u);
-            if (bufferSlotCount > METAL_VERTEX_BUFFER_SLOT_BASE || fragment.bufferCount > METAL_MAX_BUFFER_SLOTS) {
-                LOG_E(TAG, "invalid graphics resource slots or vertex buffer slot collision");
+            uint32_t fragmentBufferSlots = fragment.bufferCount;
+            if (pushConstantSlots[1] != UINT32_MAX)
+                fragmentBufferSlots = std::max(fragmentBufferSlots, pushConstantSlots[1] + 1u);
+            if (bufferSlotCount > METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT || fragmentBufferSlots > METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT) {
+                LOG_E(TAG, "invalid graphics resource slots or vertex/bindless buffer slot collision");
                 return false;
             }
             pushConstantSlot = pushConstantSlots[0] != UINT32_MAX   ? pushConstantSlots[0]
@@ -305,8 +309,8 @@ namespace sky::aurora {
         bufferSlotCount     = compute.bufferCount;
         if (pushConstantSlots[2] != UINT32_MAX)
             bufferSlotCount = std::max(bufferSlotCount, pushConstantSlots[2] + 1u);
-        if (computeFunction->GetStage() != ShaderStageFlagBit::CS || bufferSlotCount > METAL_MAX_BUFFER_SLOTS) {
-            LOG_E(TAG, "invalid compute function or resource slots");
+        if (computeFunction->GetStage() != ShaderStageFlagBit::CS || bufferSlotCount > METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT) {
+            LOG_E(TAG, "invalid compute function or bindless buffer slot collision");
             return false;
         }
         pushConstantSlot = pushConstantSlots[2] != UINT32_MAX ? pushConstantSlots[2] : compute.PushConstantSlot();

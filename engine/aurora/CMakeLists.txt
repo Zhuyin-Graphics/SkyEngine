@@ -4,6 +4,7 @@ add_subdirectory(rhi)
 add_subdirectory(core)
 add_subdirectory(shader)
 add_subdirectory(pipeline)
+add_subdirectory(world_bridge)
 add_subdirectory(adaptor)
 add_subdirectory(runtime)
 

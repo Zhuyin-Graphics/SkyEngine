@@ -330,25 +330,27 @@ TEST(TerrainRenderFeatureTest, PayloadRoundTripValidationAndSystemSinkIncrementa
     EXPECT_FALSE(feature->Validate(packet.extensions[0]).has_value());
 
     auto decoded = DecodeTerrainRenderPayload(packet.extensions[0]);
-    ASSERT_TRUE(std::holds_alternative<TerrainRenderSnapshot>(decoded));
-    const auto &snap = std::get<TerrainRenderSnapshot>(decoded);
-    EXPECT_TRUE(snap.resetAll);
-    EXPECT_EQ(snap.addedOrUpdated.size(), sys->GetLoadedTileCount());
+    ASSERT_TRUE(std::holds_alternative<const TerrainRenderSnapshot *>(decoded));
+    const auto *snap = std::get<const TerrainRenderSnapshot *>(decoded);
+    ASSERT_NE(snap, nullptr);
+    EXPECT_TRUE(packet.extensions[0].bytes.empty());
+    EXPECT_TRUE(snap->resetAll);
+    EXPECT_EQ(snap->addedOrUpdated.size(), sys->GetLoadedTileCount());
 
-    // Steady-state second frame emits metadata-only heartbeat (0 tile uploads).
+    // Steady-state second frame omits redundant heartbeat payload when viewport is already bound.
     aurora::FramePacket steadyPacket;
     ASSERT_FALSE(source.Append(steadyPacket, ctx).has_value());
     EXPECT_TRUE(steadyPacket.featureCommands.empty());
-    ASSERT_EQ(steadyPacket.extensions.size(), 1u);
-    auto decodedSteady = DecodeTerrainRenderPayload(steadyPacket.extensions[0]);
-    ASSERT_TRUE(std::holds_alternative<TerrainRenderSnapshot>(decodedSteady));
-    EXPECT_FALSE(std::get<TerrainRenderSnapshot>(decodedSteady).resetAll);
-    EXPECT_TRUE(std::get<TerrainRenderSnapshot>(decodedSteady).addedOrUpdated.empty());
+    EXPECT_TRUE(steadyPacket.extensions.empty());
 
-    // Corrupted / truncated payload is cleanly rejected by Validate().
+    // Corrupted / trailing-bytes payload is cleanly rejected by Validate().
     aurora::FrameExtensionPayload bad = packet.extensions[0];
     bad.bytes.resize(8u);
     EXPECT_TRUE(feature->Validate(bad).has_value());
+    aurora::FrameExtensionPayload legacyOnly = packet.extensions[0];
+    legacyOnly.snapshot.reset();
+    legacyOnly.bytes.resize(64u);
+    EXPECT_TRUE(feature->Validate(legacyOnly).has_value());
 
     Interface<ITerrainRenderSink>::Get()->UnRegister();
 }
@@ -452,16 +454,17 @@ TEST(TerrainAtlasManagerTest, LargeWorldBudgetedUploadAndChunkedSyncPreservePass
         ASSERT_FALSE(source.Append(pkt, ctx).has_value());
         ASSERT_EQ(pkt.extensions.size(), 1u);
         auto dec = DecodeTerrainRenderPayload(pkt.extensions[0]);
-        ASSERT_TRUE(std::holds_alternative<TerrainRenderSnapshot>(dec));
-        const auto &chunk = std::get<TerrainRenderSnapshot>(dec);
-        EXPECT_GT(chunk.revision, prevRevision);
-        prevRevision = chunk.revision;
-        EXPECT_EQ(chunk.resetAll, syncFrames == 0u);
-        EXPECT_LE(chunk.addedOrUpdated.size(), 48u);
+        ASSERT_TRUE(std::holds_alternative<const TerrainRenderSnapshot *>(dec));
+        const auto *chunk = std::get<const TerrainRenderSnapshot *>(dec);
+        ASSERT_NE(chunk, nullptr);
+        EXPECT_GT(chunk->revision, prevRevision);
+        prevRevision = chunk->revision;
+        EXPECT_EQ(chunk->resetAll, syncFrames == 0u);
+        EXPECT_LE(chunk->addedOrUpdated.size(), 48u);
         if (syncFrames == 0u) {
-            EXPECT_EQ(chunk.addedOrUpdated.front().lod, 5u);
+            EXPECT_EQ(chunk->addedOrUpdated.front().lod, 5u);
         }
-        totalSent += static_cast<uint32_t>(chunk.addedOrUpdated.size());
+        totalSent += static_cast<uint32_t>(chunk->addedOrUpdated.size());
         ++syncFrames;
     }
     EXPECT_FALSE(source.HasPendingSync());

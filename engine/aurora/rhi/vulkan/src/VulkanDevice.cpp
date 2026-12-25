@@ -18,9 +18,11 @@
 #include <VulkanResourceGroup.h>
 #include <VulkanSemaphore.h>
 #include <VulkanSwapChain.h>
+#include <algorithm>
 #include <core/logger/Logger.h>
 #include <cstring>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
+#include <thread>
 #include <vector>
 
 static const char *TAG                          = "AuroraVulkan";
@@ -106,10 +108,13 @@ namespace sky::aurora {
         }
 
         if (descriptorHeapEnabled) {
-            constexpr uint32_t kDefaultBindlessResources = 4096u;
-            constexpr uint32_t kDefaultBindlessSamplers  = 256u;
-            if (!bindlessTable->InitDescriptorHeap(*descriptorHeapMetrics, kDefaultBindlessResources, kDefaultBindlessSamplers)) {
-                LOG_W(TAG, "failed to initialize VK_EXT_descriptor_heap bindless table");
+            constexpr uint32_t kDefaultBindlessResources  = 4096u;
+            constexpr uint32_t kDefaultBindlessSamplers   = 256u;
+            constexpr uint32_t kDefaultTransientResources = 65536u;
+            constexpr uint32_t kDefaultTransientSamplers  = 2048u;
+            if (!bindlessTable->InitDescriptorHeap(*descriptorHeapMetrics, kDefaultBindlessResources, kDefaultBindlessSamplers,
+                                                   kDefaultTransientResources, kDefaultTransientSamplers)) {
+                LOG_W(TAG, "failed to initialize VK_EXT_descriptor_heap unified bindless+frame table");
             }
         } else if (descriptorIndexingEnabled) {
             VkPhysicalDeviceDescriptorIndexingProperties indexingProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
@@ -491,12 +496,15 @@ namespace sky::aurora {
         return pool;
     }
 
-    DeviceFrameContext *VulkanDevice::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> VulkanDevice::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<VulkanDeviceFrameContext>(this, info);
+        auto backend = std::make_unique<VulkanRenderBackend>(*this);
+        if (!backend->InitBase(init))
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize VulkanRenderBackend"};
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
-    DirectFrameContext *VulkanDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
+    DirectFrameContext *VulkanDevice::CreateDirectFrameContext(const DirectFrameContextInitInfo &info)
     {
         return CreateRingDirectFrameContext(this, info);
     }

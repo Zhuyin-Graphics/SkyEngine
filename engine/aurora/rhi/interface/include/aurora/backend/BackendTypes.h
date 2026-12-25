@@ -3,12 +3,17 @@
 #include <aurora/backend/BindlessTypes.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Core.h>
+#include <aurora/rhi/Image.h>
+#include <aurora/rhi/Shader.h>
 #include <aurora/rhi/ShaderArtifact.h>
+#include <aurora/rhi/ShaderParameters.h>
 #include <aurora/rhi/ShaderReflection.h>
+#include <aurora/rhi/SwapChain.h>
 
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +35,17 @@ namespace sky::aurora {
         auto operator<=>(const BackendHandle &) const = default;
     };
 
+    template <class Tag>
+    struct BackendHandleHash {
+        size_t operator()(const BackendHandle<Tag> &h) const noexcept
+        {
+            uint64_t hash = 14695981039346656037ull;
+            hash          = (hash ^ ((static_cast<uint64_t>(h.generation) << 32u) | h.index)) * 1099511628211ull;
+            hash          = (hash ^ h.epoch) * 1099511628211ull;
+            return static_cast<size_t>(hash);
+        }
+    };
+
     struct BufferHandleTag {};
     struct ImageHandleTag {};
     struct SamplerHandleTag {};
@@ -41,6 +57,14 @@ namespace sky::aurora {
     using SamplerHandle = BackendHandle<SamplerHandleTag>;
     using ShaderHandle  = BackendHandle<ShaderHandleTag>;
     using SurfaceHandle = BackendHandle<SurfaceHandleTag>;
+
+    struct BackendUploadSlice {
+        BufferHandle buffer;
+        uint8_t     *cpuPtr = nullptr;
+        uint64_t     offset = 0;
+        uint64_t     size   = 0;
+        uint64_t     pageId = 0;
+    };
 
     enum class AdapterType : uint8_t {
         UNKNOWN = 0,
@@ -120,11 +144,16 @@ namespace sky::aurora {
         float     maxLod           = 1000.f;
         float     maxAnisotropy    = 1.f;
         bool      anisotropyEnable = false;
+
+        bool operator==(const BackendSamplerDesc &) const = default;
     };
 
     struct BackendShaderDesc {
         std::vector<ShaderStageArtifactPtr> stages;
         ShaderReflection                    reflection;
+        std::optional<ShaderSpecialization> specialization;
+        std::vector<ShaderBindingPolicy>    bindingPolicies;
+        std::vector<ShaderParameterAlias>   parameterAliases;
         const char                         *debugName = nullptr;
     };
 
@@ -135,6 +164,56 @@ namespace sky::aurora {
         PixelFormat preferredFormat = PixelFormat::BGRA8_UNORM;
         uint32_t    imageCount      = 3;
         bool        vsync           = true;
+    };
+
+    struct AcquiredSurfaceImage {
+        uint64_t          acquireSerial = 0;
+        ImageHandle       image;
+        Image::Descriptor descriptor;
+        Extent2D          extent{};
+        PixelFormat       format    = PixelFormat::UNDEFINED;
+        SurfaceTransform  transform = SurfaceTransform::IDENTITY;
+        uint64_t          revision  = 0;
+    };
+
+    struct SurfaceAcquireResult : PresentationResult {
+        AcquiredSurfaceImage acquired;
+    };
+
+    struct SurfacePresentItem {
+        SurfaceHandle surface;
+        uint64_t      acquireSerial = 0;
+    };
+
+    struct RenderBackendInit {
+        uint32_t              inflightFrames           = 2;
+        uint32_t              maxRecordingsPerSlot     = 256;
+        uint32_t              resourceDescriptors      = 1024;
+        uint32_t              samplerDescriptors       = 128;
+        uint32_t              descriptorSets           = 256;
+        uint32_t              renderTargets            = 256;
+        uint64_t              uploadPageBytes          = 4ull * 1024 * 1024;
+        uint64_t              maxUploadBytes           = 128ull * 1024 * 1024;
+        uint32_t              trackedResources         = 2048;
+        uint32_t              trackedImageSubresources = MAX_FRAME_IMAGE_SUBRESOURCES;
+        bool                  gpuProfiling             = false;
+        TransientAliasingMode transientAliasingMode    = TransientAliasingMode::HEAP;
+    };
+
+    struct TrackedBufferStateSnapshot {
+        CopyBufferState accepted        = CopyBufferState::COMMON;
+        CopyBufferState completed       = CopyBufferState::COMMON;
+        uint64_t        acceptedSerial  = 0;
+        uint64_t        completedSerial = 0;
+    };
+
+    struct TrackedImageStateSnapshot {
+        ImageBoundaryState   accepted;
+        ImageBoundaryState   completed;
+        ImageContentSnapshot acceptedContents;
+        ImageContentSnapshot completedContents;
+        uint64_t             acceptedSerial  = 0;
+        uint64_t             completedSerial = 0;
     };
 
     constexpr uint32_t BACKEND_MAX_PUSH_CONSTANT_BYTES = 128;
@@ -180,12 +259,13 @@ namespace sky::aurora {
 
     struct ImageUploadSpan {
         ImageHandle          destination;
-        uint32_t             mipLevel    = 0;
-        uint32_t             arrayLayer  = 0;
+        uint32_t             mipLevel         = 0;
+        uint32_t             arrayLayer       = 0;
         Offset3D             imageOffset{};
         Extent3D             imageExtent{};
-        uint32_t             rowPitch    = 0;
+        uint32_t             rowPitch         = 0;
         std::vector<uint8_t> data;
+        bool                 preserveContents = false;
     };
 
     struct StreamingUploadBatch {

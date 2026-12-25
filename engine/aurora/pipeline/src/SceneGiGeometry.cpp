@@ -4,7 +4,6 @@
 #include "SceneGiGeometry.h"
 
 #include <algorithm>
-#include <aurora/pipeline/SceneMaterialContract.h>
 #include <chrono>
 #include <cmath>
 #include <core/shapes/RayQuery.h>
@@ -198,12 +197,14 @@ namespace sky::aurora {
         std::set<MeshKey> queued;
         for (size_t i = 0; i < resolved.size(); ++i) {
             const auto &draw = resolved[i];
-            if (!Same(draw.instance, pending[i]) || !draw.geometry || !draw.material || draw.instance.subMesh >= draw.geometry->views.size())
+            if (!Same(draw.instance, pending[i]) || !draw.geometry || draw.instance.subMesh >= draw.geometry->views.size())
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid resolved GI geometry"};
-            const auto diffuse = ResolveSceneGiDiffuse(*draw.material);
-            if (const auto *error = std::get_if<RendererError>(&diffuse))
-                return *error;
-            result->contributors[destinations[i]].albedo = std::get<Vector3>(diffuse);
+            if (!draw.surfaceFacts.giEligible)
+                return RendererError{RendererErrorCode::UNSUPPORTED, "GI contributors require an eligible opaque surface"};
+            for (float value : draw.surfaceFacts.giDiffuse.v)
+                if (!std::isfinite(value))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "GI albedo must be finite"};
+            result->contributors[destinations[i]].albedo = draw.surfaceFacts.giDiffuse;
             const auto key                               = meshKey(draw.instance);
             if (!selected.contains(key) && queued.insert(key).second) {
                 const auto count = draw.geometry->views[draw.instance.subMesh].numTris;

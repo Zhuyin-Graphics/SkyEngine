@@ -1,7 +1,7 @@
 #include "AuroraTestHelper.h"
 #include "ShaderArtifactTestHelper.h"
 
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Encoder.h>
@@ -460,40 +460,32 @@ TEST_F(NamedParameterMetalTest, CommittedSnapshotDispatchesThroughItsPhysicalMet
     ASSERT_TRUE(operation->snapshot);
     ASSERT_TRUE(operation->pipeline);
     FrameGraphData data;
-    data.buffers.push_back({parameters.uploads[0].buffer, 256, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true});
-    data.buffers.push_back({output, 16, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
     FrameCustomPass pass;
-    pass.encoder = operation;
-    pass.buffers = {{0, 3, {{1, 0}, 0, 32}, 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM},
-                    {0,
-                     0,
-                     {{1, 1}, 0, 16},
-                     0,
-                     FrameAccessMode::WRITE,
-                     FrameBufferBindingKind::STORAGE,
-                     ShaderResourceAccess::READ_WRITE,
-                     ShaderBufferKind::STRUCTURED,
-                     16}};
+    pass.encoder    = operation;
+    pass.sideEffect = true;
     data.passes.emplace_back(std::move(pass));
-    data.exports.push_back({{1, 1}, 0, 16});
-    auto                                graph = std::make_shared<const FrozenFrameGraph>(1, std::move(data));
-    std::unique_ptr<DeviceFrameContext> context(device->CreateFrameContext({1, 1, 1}));
-    ASSERT_TRUE(context);
-    const auto begun = context->TryBeginSlot();
-    ASSERT_TRUE(std::holds_alternative<DeviceFrameLease>(begun));
-    auto compiled = context->Compile(std::get<DeviceFrameLease>(begun), graph);
+    auto graph = std::make_shared<const FrozenFrameGraph>(1, std::move(data));
+    RenderBackendInit init{};
+    init.inflightFrames = 1;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_TRUE(backend);
+    const auto begun = backend->BeginFrameSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    auto compiled = backend->CompileFrame(std::get<BackendFrameSlot>(begun), graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto       plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    const auto dispatched = context->Dispatch(plan);
+    const auto dispatched = backend->DispatchEncode(plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+    auto collected = backend->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(backend->SubmitFrame(recorded)));
     bool complete = false;
     for (uint32_t i = 0; i < 2000 && !complete; ++i) {
         std::array<FrameCompletion, 1> completion;
-        if (context->PollCompleted(completion))
+        if (backend->PollCompletedFrames(completion))
             complete = completion[0].status == FrameCompletionStatus::COMPLETE;
         else
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

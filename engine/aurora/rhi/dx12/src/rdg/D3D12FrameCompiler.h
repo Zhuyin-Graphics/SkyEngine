@@ -14,7 +14,7 @@
 
 namespace sky::aurora {
     class D3D12Device;
-    class D3D12DeviceFrameContext;
+    class D3D12RenderBackend;
     class D3D12CommandBuffer;
     struct D3D12Functions;
     struct D3D12GraphDraw {
@@ -188,15 +188,16 @@ namespace sky::aurora {
     using D3D12CompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<D3D12CompiledFrame>>;
     class D3D12FrameCompiler final {
     public:
-        D3D12FrameCompiler(D3D12Device &device, D3D12DeviceFrameContext &context, DeviceFrameLease lease)
-            : device(device), context(context), lease(lease)
+        D3D12FrameCompiler(D3D12Device &device, D3D12RenderBackend &backend, BackendFrameSlot slot, const ResolvedFrameGraphHandles &resolved)
+            : device(device), backend(backend), slot(slot), resolved(resolved)
         {
         }
         D3D12CompileResult Compile(std::shared_ptr<const FrozenFrameGraph>);
 
     private:
-        D3D12Device             &device;
-        D3D12DeviceFrameContext &context;
-        DeviceFrameLease         lease;
+        D3D12Device                     &device;
+        D3D12RenderBackend              &backend;
+        BackendFrameSlot                 slot;
+        const ResolvedFrameGraphHandles &resolved;
     };
 } // namespace sky::aurora

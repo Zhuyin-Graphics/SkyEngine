@@ -34,7 +34,7 @@ float3 EvaluateSceneLight(uint lightIndex,
         attenuation *= saturate((cone - coneFlags.y) / max(coneFlags.x - coneFlags.y, 0.0001));
     }
     float shadow = gSceneLighting.shadowControl.x == float(lightIndex + 1)
-        ? SampleDirectionalShadow(worldPosition, normal, toLight, screenPos, gSceneSurface.surface.x, cameraPosition)
+        ? SampleDirectionalShadow(worldPosition, normal, toLight, screenPos, DrawReceivesShadow() ? 1.0 : 0.0, cameraPosition)
         : 1.0;
     float3 transmission = kind == 1 ? MediumSurfaceTransmittance(medium, worldPosition, toLight) : float3(1, 1, 1);
     float lightScale = physical ? coneFlags.w : SURFACE_PI;

@@ -1,6 +1,6 @@
 #include "VulkanGraphCompiler.h"
 
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace sky::aurora {
     VulkanGraphCompiler::VulkanGraphCompiler(VulkanDevice                                &device,
@@ -8,17 +8,18 @@ namespace sky::aurora {
                                              std::shared_ptr<const IVulkanBindingBackend> bindingBackend)
         : device(device)
         , dynamicRendering(dynamicRendering)
-        , bindingBackend(bindingBackend ? std::move(bindingBackend) : CreateVulkanDescriptorSetBackend())
+        , bindingBackend(bindingBackend ? std::move(bindingBackend) : CreateVulkanDescriptorSetBackend(device))
     {
     }
 
     VulkanGraphCompiler::~VulkanGraphCompiler() = default;
 
     VulkanCompileResult VulkanGraphCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph,
-                                                     VulkanDeviceFrameContext               &context,
-                                                     const DeviceFrameLease                 &lease) noexcept
+                                                     VulkanRenderBackend                    &backend,
+                                                     BackendFrameSlot                        slot,
+                                                     const ResolvedFrameGraphHandles        &resolved) noexcept
     {
-        auto prepared = PrepareVulkanCompile(device, *graph, lease, dynamicRendering);
+        auto prepared = PrepareVulkanCompile(device, *graph, slot, resolved, dynamicRendering);
         if (auto *error = std::get_if<FrameError>(&prepared))
             return std::move(*error);
         if (std::holds_alternative<FrameNoWork>(prepared))
@@ -41,7 +42,7 @@ namespace sky::aurora {
                 const auto    &pass  = data.passes[index];
                 const auto    &uses  = semantic.passResourceUses[index];
                 if (const auto *clear = std::get_if<ClearImagePass>(&pass)) {
-                    if (auto error = emitter->EmitClear(resources, *clear, index, lease.context.deviceEpoch))
+                    if (auto error = emitter->EmitClear(resources, *clear, index, slot.epoch))
                         return std::move(*error);
                     continue;
                 }
@@ -66,7 +67,7 @@ namespace sky::aurora {
                     continue;
                 }
                 if (const auto *compute = std::get_if<FrameComputePass>(&pass)) {
-                    auto step = ResolveVulkanCompute(device, context, lease, resources, *bindingBackend, *compute, uses);
+                    auto step = ResolveVulkanCompute(device, backend, slot, resources, *bindingBackend, *compute, uses);
                     if (auto *error = std::get_if<FrameError>(&step))
                         return std::move(*error);
                     auto comp        = std::move(std::get<VulkanComputeStep>(step));
@@ -89,12 +90,12 @@ namespace sky::aurora {
             }
 
             const auto &rp = rpPlan.renderPasses[plannedStep.index];
-            if (auto error = emitter->EmitRenderPass(context, lease, resources, data, semantic, rp, *plan, rasterDrawCounts))
+            if (auto error = emitter->EmitRenderPass(backend, slot, resources, data, semantic, rp, *plan, rasterDrawCounts))
                 return std::move(*error);
         }
 
-        const auto ranges = PlanVulkanDrawChunks(*plan, rasterDrawCounts, context.GetParallelWorkerCount(), context.GetMaxRecordings());
-        emitter->FinalizeFragments(*plan, ranges, rasterDrawCounts, context);
+        const auto ranges = PlanVulkanDrawChunks(*plan, rasterDrawCounts, backend.GetPlannedParallelWorkers(), backend.GetMaxRecordings());
+        emitter->FinalizeFragments(*plan, ranges, rasterDrawCounts, backend);
 
         VulkanBarriers finalBarriers;
         resources.Finish(semantic, finalBarriers);

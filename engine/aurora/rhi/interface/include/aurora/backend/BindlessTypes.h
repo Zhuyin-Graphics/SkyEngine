@@ -39,7 +39,7 @@ namespace sky::aurora {
 
         constexpr bool IsValid() const noexcept
         {
-            return index != UINT32_MAX && generation != 0;
+            return index != UINT32_MAX && generation != 0 && IsValidBindlessResourceKind(kind);
         }
 
         bool operator==(const BindlessHandle &) const  = default;

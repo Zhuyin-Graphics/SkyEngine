@@ -1,4 +1,4 @@
-#include <aurora/adaptor/renderer/RenderContributorRegistry.h>
+#include <aurora/renderer/RenderContributorRegistry.h>
 #include <aurora/adaptor/renderer/SceneRenderExtensionSourceRegistry.h>
 #include <gtest/gtest.h>
 

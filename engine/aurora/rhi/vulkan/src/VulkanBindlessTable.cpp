@@ -7,11 +7,89 @@
 #include <core/logger/Logger.h>
 
 #include <algorithm>
+#include <bit>
+#include <cstring>
 #include <vector>
 
 static const char *TAG = "AuroraVulkanBindless";
 
 namespace sky::aurora {
+
+    namespace {
+        uint32_t CanonicalFloatBits(float v) noexcept
+        {
+            return std::bit_cast<uint32_t>(v == 0.f ? 0.f : v);
+        }
+
+        uint32_t MaxDescriptorHeapFit(const VulkanDescriptorHeapMetrics &metrics, bool isSamplerHeap) noexcept
+        {
+            const uint64_t stride      = isSamplerHeap ? metrics.samplerStride : metrics.resourceStride;
+            const uint64_t heapAlign   = isSamplerHeap ? metrics.samplerHeapAlign : metrics.resourceHeapAlign;
+            const uint64_t minReserved = isSamplerHeap ? metrics.minSamplerReserved : metrics.minResourceReserved;
+            const uint64_t maxHeapSize = isSamplerHeap ? metrics.maxSamplerHeapSize : metrics.maxResourceHeapSize;
+            if (maxHeapSize <= minReserved || !stride || !heapAlign) {
+                return 0u;
+            }
+            const uint64_t usableAligned = ((maxHeapSize - minReserved) / heapAlign) * heapAlign;
+            return static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, usableAligned / stride));
+        }
+    } // namespace
+
+    VulkanSamplerTableKey VulkanSamplerTableKey::FromCreateInfos(std::span<const VkSamplerCreateInfo> infos)
+    {
+        VulkanSamplerTableKey key;
+        key.entries.reserve(infos.size());
+        for (const auto &ci : infos) {
+            Entry e{};
+            e.flags                   = ci.flags;
+            e.magFilter               = ci.magFilter;
+            e.minFilter               = ci.minFilter;
+            e.mipmapMode              = ci.mipmapMode;
+            e.addressModeU            = ci.addressModeU;
+            e.addressModeV            = ci.addressModeV;
+            e.addressModeW            = ci.addressModeW;
+            e.mipLodBiasBits          = CanonicalFloatBits(ci.mipLodBias);
+            e.anisotropyEnable        = ci.anisotropyEnable ? VK_TRUE : VK_FALSE;
+            e.maxAnisotropyBits       = ci.anisotropyEnable ? CanonicalFloatBits(ci.maxAnisotropy) : 0u;
+            e.compareEnable           = ci.compareEnable ? VK_TRUE : VK_FALSE;
+            e.compareOp               = ci.compareEnable ? ci.compareOp : VK_COMPARE_OP_NEVER;
+            e.minLodBits              = CanonicalFloatBits(ci.minLod);
+            e.maxLodBits              = CanonicalFloatBits(ci.maxLod);
+            e.borderColor             = ci.borderColor;
+            e.unnormalizedCoordinates = ci.unnormalizedCoordinates ? VK_TRUE : VK_FALSE;
+            key.entries.push_back(e);
+        }
+        return key;
+    }
+
+    size_t VulkanSamplerTableKeyHash::operator()(const VulkanSamplerTableKey &key) const noexcept
+    {
+        uint64_t h = 14695981039346656037ull;
+        auto     mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(key.entries.size());
+        for (const auto &e : key.entries) {
+            mix(e.flags);
+            mix(e.magFilter);
+            mix(e.minFilter);
+            mix(e.mipmapMode);
+            mix(e.addressModeU);
+            mix(e.addressModeV);
+            mix(e.addressModeW);
+            mix(e.mipLodBiasBits);
+            mix(e.anisotropyEnable);
+            mix(e.maxAnisotropyBits);
+            mix(e.compareEnable);
+            mix(e.compareOp);
+            mix(e.minLodBits);
+            mix(e.maxLodBits);
+            mix(e.borderColor);
+            mix(e.unnormalizedCoordinates);
+        }
+        return static_cast<size_t>(h);
+    }
 
     VulkanBindlessTable::VulkanBindlessTable(VulkanDevice &device) : device(device)
     {
@@ -43,16 +121,26 @@ namespace sky::aurora {
                 indexingLayout = VK_NULL_HANDLE;
             }
         }
-        resourceHeapMapped = nullptr;
-        samplerHeapMapped  = nullptr;
-        resourceHeapBuffer = {};
-        samplerHeapBuffer  = {};
+        samplerTableCache.clear();
+        resourceHeapMapped        = nullptr;
+        samplerHeapMapped         = nullptr;
+        resourceHeapBuffer        = {};
+        samplerHeapBuffer         = {};
+        transientResourceBase     = 0;
+        transientResourceCapacity = 0;
+        transientSamplerBase      = 0;
+        transientSamplerCapacity  = 0;
+        transientSamplerCursor    = 0;
         slots.Clear();
         capability             = BindlessCapability::NONE;
         indexingUniformBuffers = false;
     }
 
-    bool VulkanBindlessTable::InitDescriptorHeap(const VulkanDescriptorHeapMetrics &metrics, uint32_t maxResources, uint32_t maxSamplers)
+    bool VulkanBindlessTable::InitDescriptorHeap(const VulkanDescriptorHeapMetrics &metrics,
+                                                 uint32_t                           maxResources,
+                                                 uint32_t                           maxSamplers,
+                                                 uint32_t                           transientResources,
+                                                 uint32_t                           transientSamplers)
     {
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
         std::lock_guard lock(writeMutex);
@@ -60,24 +148,41 @@ namespace sky::aurora {
         if (!device.IsDescriptorHeapEnabled() || !metrics.IsValid() || maxResources == 0u || maxSamplers == 0u) {
             return false;
         }
-        if (!ComputeVulkanHeapBufferLayout(metrics, maxResources, false, resourceHeapLayout) ||
-            !ComputeVulkanHeapBufferLayout(metrics, maxSamplers, true, samplerHeapLayout)) {
-            LOG_E(TAG, "Failed to compute VK_EXT_descriptor_heap bindless layout");
+        // Clamp transient partitions to alignment-exact hardware max heap limits while preserving persistent bindless space.
+        const uint32_t maxFitRes = MaxDescriptorHeapFit(metrics, false);
+        const uint32_t maxFitSmp = MaxDescriptorHeapFit(metrics, true);
+        if (maxFitRes < maxResources || maxFitSmp < maxSamplers) {
+            LOG_E(TAG, "VK_EXT_descriptor_heap hardware limit cannot fit persistent bindless table");
+            return false;
+        }
+        const uint32_t clampedTransientRes = std::min<uint32_t>(transientResources, maxFitRes - maxResources);
+        const uint32_t clampedTransientSmp = std::min<uint32_t>(transientSamplers, maxFitSmp - maxSamplers);
+        if (!ComputeVulkanHeapBufferLayout(metrics, maxResources + clampedTransientRes, false, resourceHeapLayout)) {
+            LOG_E(TAG, "Failed to compute VK_EXT_descriptor_heap unified resource layout");
+            return false;
+        }
+        if (!ComputeVulkanHeapBufferLayout(metrics, maxSamplers + clampedTransientSmp, true, samplerHeapLayout)) {
+            LOG_E(TAG, "Failed to compute VK_EXT_descriptor_heap unified sampler layout");
             return false;
         }
         CounterPtr<VulkanBuffer> resBuf(new VulkanBuffer(device));
-        if (!resBuf->InitDescriptorHeapBuffer(resourceHeapLayout.totalBytes, "Vulkan.BindlessResourceHeap", metrics.resourceHeapAlign)) {
+        if (!resBuf->InitDescriptorHeapBuffer(resourceHeapLayout.totalBytes, "Vulkan.UnifiedResourceHeap", metrics.resourceHeapAlign)) {
             return false;
         }
         CounterPtr<VulkanBuffer> smpBuf(new VulkanBuffer(device));
-        if (!smpBuf->InitDescriptorHeapBuffer(samplerHeapLayout.totalBytes, "Vulkan.BindlessSamplerHeap", metrics.samplerHeapAlign)) {
+        if (!smpBuf->InitDescriptorHeapBuffer(samplerHeapLayout.totalBytes, "Vulkan.UnifiedSamplerHeap", metrics.samplerHeapAlign)) {
             return false;
         }
-        heapMetrics        = metrics;
-        resourceHeapBuffer = std::move(resBuf);
-        samplerHeapBuffer  = std::move(smpBuf);
-        resourceHeapMapped = resourceHeapBuffer->Map();
-        samplerHeapMapped  = samplerHeapBuffer->Map();
+        heapMetrics               = metrics;
+        resourceHeapBuffer        = std::move(resBuf);
+        samplerHeapBuffer         = std::move(smpBuf);
+        resourceHeapMapped        = resourceHeapBuffer->Map();
+        samplerHeapMapped         = samplerHeapBuffer->Map();
+        transientResourceBase     = maxResources;
+        transientResourceCapacity = clampedTransientRes;
+        transientSamplerBase      = maxSamplers;
+        transientSamplerCapacity  = clampedTransientSmp;
+        transientSamplerCursor    = maxSamplers;
         if (!resourceHeapMapped || !samplerHeapMapped) {
             ShutdownLocked();
             return false;
@@ -89,7 +194,116 @@ namespace sky::aurora {
         (void)metrics;
         (void)maxResources;
         (void)maxSamplers;
+        (void)transientResources;
+        (void)transientSamplers;
         return false;
+#endif
+    }
+
+    bool VulkanBindlessTable::EnsureTransientCapacity(uint32_t neededResources, uint32_t neededSamplers)
+    {
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        std::lock_guard lock(writeMutex);
+        if (capability != BindlessCapability::INDEX_HEAP || !heapMetrics.IsValid()) {
+            return false;
+        }
+        const uint32_t maxFitRes    = MaxDescriptorHeapFit(heapMetrics, false);
+        const uint32_t maxFitSmp    = MaxDescriptorHeapFit(heapMetrics, true);
+        const uint32_t maxTransRes  = maxFitRes > transientResourceBase ? (maxFitRes - transientResourceBase) : 0u;
+        const uint32_t maxTransSmp  = maxFitSmp > transientSamplerBase ? (maxFitSmp - transientSamplerBase) : 0u;
+        const uint32_t targetRes    = std::min<uint32_t>(std::max(transientResourceCapacity, neededResources), maxTransRes);
+        const uint32_t targetSmp    = std::min<uint32_t>(std::max(transientSamplerCapacity, neededSamplers), maxTransSmp);
+        if (targetRes == transientResourceCapacity && targetSmp == transientSamplerCapacity) {
+            return true;
+        }
+        static_cast<const Device &>(device).WaitIdle();
+        if (targetRes > transientResourceCapacity) {
+            VulkanHeapBufferLayout newLayout{};
+            if (!ComputeVulkanHeapBufferLayout(heapMetrics, transientResourceBase + targetRes, false, newLayout)) {
+                return false;
+            }
+            CounterPtr<VulkanBuffer> newBuf(new VulkanBuffer(device));
+            if (!newBuf->InitDescriptorHeapBuffer(newLayout.totalBytes, "Vulkan.UnifiedResourceHeap", heapMetrics.resourceHeapAlign)) {
+                return false;
+            }
+            uint8_t *newMapped = newBuf->Map();
+            if (!newMapped) {
+                return false;
+            }
+            if (resourceHeapMapped && transientResourceBase > 0u) {
+                std::memcpy(newMapped, resourceHeapMapped, uint64_t(transientResourceBase) * heapMetrics.resourceStride);
+            }
+            resourceHeapBuffer        = std::move(newBuf);
+            resourceHeapMapped        = newMapped;
+            resourceHeapLayout        = newLayout;
+            transientResourceCapacity = targetRes;
+        }
+        if (targetSmp > transientSamplerCapacity) {
+            VulkanHeapBufferLayout newLayout{};
+            if (!ComputeVulkanHeapBufferLayout(heapMetrics, transientSamplerBase + targetSmp, true, newLayout)) {
+                return false;
+            }
+            CounterPtr<VulkanBuffer> newBuf(new VulkanBuffer(device));
+            if (!newBuf->InitDescriptorHeapBuffer(newLayout.totalBytes, "Vulkan.UnifiedSamplerHeap", heapMetrics.samplerHeapAlign)) {
+                return false;
+            }
+            uint8_t *newMapped = newBuf->Map();
+            if (!newMapped) {
+                return false;
+            }
+            if (samplerHeapMapped && transientSamplerCursor > 0u) {
+                std::memcpy(newMapped, samplerHeapMapped, uint64_t(transientSamplerCursor) * heapMetrics.samplerStride);
+            }
+            samplerHeapBuffer        = std::move(newBuf);
+            samplerHeapMapped        = newMapped;
+            samplerHeapLayout        = newLayout;
+            transientSamplerCapacity = targetSmp;
+        }
+        return true;
+#else
+        (void)neededResources;
+        (void)neededSamplers;
+        return false;
+#endif
+    }
+
+    std::variant<FrameError, VulkanSamplerTableSpan>
+    VulkanBindlessTable::AcquireSamplerTable(std::span<const VkSamplerCreateInfo> infos)
+    {
+#ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
+        if (infos.empty()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Vulkan sampler table requires at least one sampler"};
+        }
+        VulkanSamplerTableKey key = VulkanSamplerTableKey::FromCreateInfos(infos);
+        std::lock_guard       lock(writeMutex);
+        if (capability != BindlessCapability::INDEX_HEAP || !samplerHeapMapped) {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan unified sampler heap is not initialized"};
+        }
+        if (const auto it = samplerTableCache.find(key); it != samplerTableCache.end()) {
+            return VulkanSamplerTableSpan{it->second, static_cast<uint32_t>(infos.size()), true};
+        }
+        const uint32_t count = static_cast<uint32_t>(infos.size());
+        const uint32_t limit = transientSamplerBase + transientSamplerCapacity;
+        if (count > limit - transientSamplerCursor) {
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Vulkan unified sampler heap capacity exhausted"};
+        }
+        const uint32_t                     base = transientSamplerCursor;
+        std::vector<VkHostAddressRangeEXT> dsts(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            dsts[i].address = samplerHeapMapped + uint64_t(base + i) * heapMetrics.samplerStride;
+            dsts[i].size    = static_cast<size_t>(heapMetrics.samplerDescriptorSize);
+        }
+        const auto    &fn     = device.GetDeviceFn();
+        const VkResult status = fn.vkWriteSamplerDescriptorsEXT(device.GetNativeHandle(), count, infos.data(), dsts.data());
+        if (status != VK_SUCCESS) {
+            return FrameError{FrameErrorCode::COMPILE_FAILED, "vkWriteSamplerDescriptorsEXT failed for unified sampler table"};
+        }
+        transientSamplerCursor += count;
+        samplerTableCache.emplace(std::move(key), base);
+        return VulkanSamplerTableSpan{base, count, false};
+#else
+        (void)infos;
+        return FrameError{FrameErrorCode::UNSUPPORTED, "VK_EXT_descriptor_heap unavailable at compile time"};
 #endif
     }
 

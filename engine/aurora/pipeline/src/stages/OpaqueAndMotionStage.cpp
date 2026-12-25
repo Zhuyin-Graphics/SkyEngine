@@ -7,6 +7,7 @@
 namespace sky::aurora {
 
     FrameOperationResult OpaqueAndMotionStage::BuildDepthPrepass(FrameGraphBuildContext &context,
+                                                                 const PreparedViewData &view,
                                                                  SceneBlackboard        &blackboard,
                                                                  DrawBindingContext     &drawBindings,
                                                                  const ShaderVariant    &pipelineValues,
@@ -18,32 +19,32 @@ namespace sky::aurora {
         if (!enableDepthPrepass || blackboard.tbdrSkipDepthPrepass || (blackboard.opaqueDraws.empty() && !hasDepthPrepassContributors)) {
             return FrameOperationComplete{};
         }
-        std::vector<ResolvedRasterDraw> depthDraws;
+        std::vector<PipelineSceneDraw> depthDraws;
         if (!blackboard.opaqueDraws.empty()) {
-            auto shadowResolved = context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent},
-                                                       PreparedDrawList::VISIBLE, &pipelineValues);
+            auto shadowResolved = drawBindings.ResolveDraws(context, view, PreparedDrawList::VISIBLE, Name("shadow"),
+                                                            {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent}, &pipelineValues);
             if (const auto *error = std::get_if<FrameError>(&shadowResolved)) {
                 return *error;
             }
-            std::map<DrawKey, const ResolvedRasterDraw *> opaqueByKey;
+            std::map<DrawKey, const PipelineSceneDraw *> opaqueByKey;
             for (const auto &opaque : blackboard.opaqueDraws) {
-                if (!opaque.draw.depth.write) {
+                if (!opaque.material.renderState.depth.write) {
                     continue;
                 }
                 opaqueByKey.emplace(DrawKey{opaque.entity.scene.index, opaque.entity.scene.generation, opaque.entity.entity.index,
-                                            opaque.entity.entity.generation, opaque.subMesh},
+                                            opaque.entity.entity.generation, opaque.item.subMeshIndex},
                                     &opaque);
             }
-            for (auto &candidate : std::get<std::vector<ResolvedRasterDraw>>(shadowResolved)) {
+            for (auto &candidate : std::get<std::vector<PipelineSceneDraw>>(shadowResolved)) {
                 const DrawKey key{candidate.entity.scene.index, candidate.entity.scene.generation, candidate.entity.entity.index,
-                                  candidate.entity.entity.generation, candidate.subMesh};
+                                  candidate.entity.entity.generation, candidate.item.subMeshIndex};
                 const auto    found = opaqueByKey.find(key);
                 if (found == opaqueByKey.end()) {
                     continue;
                 }
                 // Match opaque cull/depth state so prepass never punches transparent holes or self-rejects in BuildOpaque.
-                candidate.draw.cullMode = found->second->draw.cullMode;
-                candidate.draw.depth    = found->second->draw.depth;
+                candidate.material.renderState.cullMode = found->second->material.renderState.cullMode;
+                candidate.material.renderState.depth    = found->second->material.renderState.depth;
                 depthDraws.push_back(std::move(candidate));
             }
         }
@@ -74,8 +75,8 @@ namespace sky::aurora {
             }
             prepassedDrawKeys.reserve(depthDraws.size());
             for (const auto &d : depthDraws) {
-                prepassedDrawKeys.push_back(
-                    DrawKey{d.entity.scene.index, d.entity.scene.generation, d.entity.entity.index, d.entity.entity.generation, d.subMesh});
+                prepassedDrawKeys.push_back(DrawKey{d.entity.scene.index, d.entity.scene.generation, d.entity.entity.index,
+                                                    d.entity.entity.generation, d.item.subMeshIndex});
             }
             std::ranges::sort(prepassedDrawKeys);
             DrawBindingContext::OrientDepthForReverseZ(prepass.draws, blackboard.reverseDepth);
@@ -124,7 +125,7 @@ namespace sky::aurora {
                 if (canMatchPrepassed) {
                     const auto &src = blackboard.opaqueDraws[i];
                     const DrawKey key{src.entity.scene.index, src.entity.scene.generation, src.entity.entity.index, src.entity.entity.generation,
-                                      src.subMesh};
+                                      src.item.subMeshIndex};
                     if (std::ranges::binary_search(prepassedDrawKeys, key)) {
                         draw.depth.write = false;
                     }
@@ -149,14 +150,15 @@ namespace sky::aurora {
         return context.Raster(std::move(pass));
     }
 
-    FrameOperationResult OpaqueAndMotionStage::EnsureStableDepth(FrameGraphBuildContext             &context,
-                                                                 SceneBlackboard                    &blackboard,
-                                                                 DrawBindingContext                 &drawBindings,
-                                                                 const ShaderVariant                &pipelineValues,
-                                                                 std::span<const ResolvedRasterDraw> temporalDraws,
-                                                                 const PassResourceBindings         &lighting,
-                                                                 const PassResourceBindings         &environment,
-                                                                 const PassResourceBindings         &gi)
+    FrameOperationResult OpaqueAndMotionStage::EnsureStableDepth(FrameGraphBuildContext            &context,
+                                                                 const PreparedViewData            &view,
+                                                                 SceneBlackboard                   &blackboard,
+                                                                 DrawBindingContext                &drawBindings,
+                                                                 const ShaderVariant               &pipelineValues,
+                                                                 std::span<const PipelineSceneDraw> temporalDraws,
+                                                                 const PassResourceBindings        &lighting,
+                                                                 const PassResourceBindings        &environment,
+                                                                 const PassResourceBindings        &gi)
     {
         if (!blackboard.tsaaActive) {
             blackboard.stableDepth      = blackboard.sceneDepth;
@@ -180,26 +182,26 @@ namespace sky::aurora {
         stable.depth        = RasterDepthAttachment{.image = blackboard.stableDepth, .clear = blackboard.reverseDepth ? 0.f : 1.f};
         stable.profileLabel = "scene.tsaa.overlay.depth";
 
-        auto shadowResolved =
-            context.ResolveDraws(Name("shadow"), {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent}, PreparedDrawList::VISIBLE, &pipelineValues);
+        auto shadowResolved = drawBindings.ResolveDraws(context, view, PreparedDrawList::VISIBLE, Name("shadow"),
+                                                        {.offset = {.x = 0, .y = 0}, .extent = blackboard.extent}, &pipelineValues);
         if (const auto *error = std::get_if<FrameError>(&shadowResolved)) {
             return *error;
         }
-        auto      &shadowCandidates = std::get<std::vector<ResolvedRasterDraw>>(shadowResolved);
-        const auto drawKey          = [](const ResolvedRasterDraw &draw) {
-            return std::tuple{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index, draw.entity.entity.generation,
-                              draw.subMesh};
+        auto      &shadowCandidates = std::get<std::vector<PipelineSceneDraw>>(shadowResolved);
+        const auto drawKey          = [](const PipelineSceneDraw &draw) {
+            return DrawKey{draw.entity.scene.index, draw.entity.scene.generation, draw.entity.entity.index, draw.entity.entity.generation,
+                           draw.item.subMeshIndex};
         };
-        std::map<decltype(drawKey(ResolvedRasterDraw{})), ResolvedRasterDraw *> shadowByDraw;
+        std::map<DrawKey, PipelineSceneDraw *> shadowByDraw;
         for (auto &candidate : shadowCandidates) {
             shadowByDraw.emplace(drawKey(candidate), &candidate);
         }
-        std::vector<ResolvedRasterDraw> depthOnlyDraws, fallbackDraws;
+        std::vector<PipelineSceneDraw> depthOnlyDraws, fallbackDraws;
         depthOnlyDraws.reserve(temporalDraws.size());
         for (const auto &source : temporalDraws) {
             if (const auto found = shadowByDraw.find(drawKey(source)); found != shadowByDraw.end()) {
-                auto draw       = *found->second;
-                draw.draw.depth = source.draw.depth;
+                auto draw                        = *found->second;
+                draw.material.renderState.depth  = source.material.renderState.depth;
                 depthOnlyDraws.push_back(std::move(draw));
             } else {
                 fallbackDraws.push_back(source);

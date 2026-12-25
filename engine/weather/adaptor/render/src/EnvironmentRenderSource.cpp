@@ -4,7 +4,7 @@
 #include <weather/adaptor/EnvironmentRenderSource.h>
 
 #include <algorithm>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <core/logger/Logger.h>
 #include <iterator>
 #include <utility>

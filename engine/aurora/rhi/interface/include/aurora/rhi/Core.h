@@ -592,6 +592,8 @@ namespace sky::aurora {
         BlendFactor dstAlpha     = BlendFactor::ZERO;
         BlendOp     colorBlendOp = BlendOp::ADD;
         BlendOp     alphaBlendOp = BlendOp::ADD;
+
+        bool operator==(const BlendState &) const = default;
     };
 
     struct RasterState {

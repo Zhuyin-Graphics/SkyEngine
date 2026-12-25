@@ -8,6 +8,7 @@
 #include <array>
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
+#include <core/async/ThreadPool.h>
 #include <memory>
 
 namespace sky::aurora {
@@ -53,8 +54,9 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) override;
+        DirectFrameContext             *CreateDirectFrameContext(const DirectFrameContextInitInfo &info) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;

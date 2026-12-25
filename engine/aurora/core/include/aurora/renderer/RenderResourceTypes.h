@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <aurora/renderer/RenderRasterData.h>
+#include <aurora/renderer/RenderResourceHandles.h>
 #include <aurora/renderer/RendererTypes.h>
 #include <bit>
 #include <cmath>
@@ -21,70 +22,14 @@ namespace sky::aurora {
         uint64_t          bindingRevision = 0;
     };
 
-    enum class RenderImageFormat : uint8_t {
-        RGBA8_UNORM,
-        RGBA16_FLOAT,
-        RGBA8_SRGB,
-        BC5_UNORM,
-        BC7_UNORM,
-        BC7_SRGB,
-        ASTC_4x4_UNORM,
-        ASTC_4x4_SRGB,
-        ASTC_6x6_UNORM,
-        ASTC_6x6_SRGB,
-        ASTC_8x8_UNORM,
-        ASTC_8x8_SRGB,
-        END
-    };
-    inline PixelFormat RenderImageToPixelFormat(RenderImageFormat format)
-    {
-        switch (format) {
-        case RenderImageFormat::RGBA8_UNORM: return PixelFormat::RGBA8_UNORM;
-        case RenderImageFormat::RGBA16_FLOAT: return PixelFormat::RGBA16_SFLOAT;
-        case RenderImageFormat::RGBA8_SRGB: return PixelFormat::RGBA8_SRGB;
-        case RenderImageFormat::BC5_UNORM: return PixelFormat::BC5_UNORM_BLOCK;
-        case RenderImageFormat::BC7_UNORM: return PixelFormat::BC7_UNORM_BLOCK;
-        case RenderImageFormat::BC7_SRGB: return PixelFormat::BC7_SRGB_BLOCK;
-        case RenderImageFormat::ASTC_4x4_UNORM: return PixelFormat::ASTC_4x4_UNORM_BLOCK;
-        case RenderImageFormat::ASTC_4x4_SRGB: return PixelFormat::ASTC_4x4_SRGB_BLOCK;
-        case RenderImageFormat::ASTC_6x6_UNORM: return PixelFormat::ASTC_6x6_UNORM_BLOCK;
-        case RenderImageFormat::ASTC_6x6_SRGB: return PixelFormat::ASTC_6x6_SRGB_BLOCK;
-        case RenderImageFormat::ASTC_8x8_UNORM: return PixelFormat::ASTC_8x8_UNORM_BLOCK;
-        case RenderImageFormat::ASTC_8x8_SRGB: return PixelFormat::ASTC_8x8_SRGB_BLOCK;
-        default: return PixelFormat::UNDEFINED;
-        }
-    }
-    inline std::optional<RenderImageFormat> PixelFormatToRenderImage(PixelFormat format)
-    {
-        switch (format) {
-        case PixelFormat::RGBA8_UNORM: return RenderImageFormat::RGBA8_UNORM;
-        case PixelFormat::RGBA16_SFLOAT: return RenderImageFormat::RGBA16_FLOAT;
-        case PixelFormat::RGBA8_SRGB: return RenderImageFormat::RGBA8_SRGB;
-        case PixelFormat::BC5_UNORM_BLOCK: return RenderImageFormat::BC5_UNORM;
-        case PixelFormat::BC7_UNORM_BLOCK: return RenderImageFormat::BC7_UNORM;
-        case PixelFormat::BC7_SRGB_BLOCK: return RenderImageFormat::BC7_SRGB;
-        case PixelFormat::ASTC_4x4_UNORM_BLOCK: return RenderImageFormat::ASTC_4x4_UNORM;
-        case PixelFormat::ASTC_4x4_SRGB_BLOCK: return RenderImageFormat::ASTC_4x4_SRGB;
-        case PixelFormat::ASTC_6x6_UNORM_BLOCK: return RenderImageFormat::ASTC_6x6_UNORM;
-        case PixelFormat::ASTC_6x6_SRGB_BLOCK: return RenderImageFormat::ASTC_6x6_SRGB;
-        case PixelFormat::ASTC_8x8_UNORM_BLOCK: return RenderImageFormat::ASTC_8x8_UNORM;
-        case PixelFormat::ASTC_8x8_SRGB_BLOCK: return RenderImageFormat::ASTC_8x8_SRGB;
-        default: return {};
-        }
-    }
-    inline uint32_t RenderImageTexelBytes(RenderImageFormat format)
-    {
-        const auto pf = RenderImageToPixelFormat(format);
-        return pf == PixelFormat::UNDEFINED ? 0u : GetImageFormatInfo(pf).blockSize;
-    }
     struct RenderImageLayout {
-        uint32_t          width = 0, height = 0, mipLevels = 1, arrayLayers = 1;
-        RenderImageFormat format = RenderImageFormat::RGBA8_UNORM;
+        uint32_t    width = 0, height = 0, mipLevels = 1, arrayLayers = 1;
+        PixelFormat format = PixelFormat::RGBA8_UNORM;
     };
     inline std::optional<uint64_t> RenderImageMipByteSize(const RenderImageLayout &image, uint32_t mip)
     {
-        const auto pf = RenderImageToPixelFormat(image.format);
-        if (pf == PixelFormat::UNDEFINED || !image.width || !image.height || mip >= image.mipLevels)
+        const auto pf = image.format;
+        if (pf == PixelFormat::UNDEFINED || pf >= PixelFormat::MAX || !image.width || !image.height || mip >= image.mipLevels)
             return {};
         const auto    &info = GetImageFormatInfo(pf);
         const uint32_t w    = std::max(1u, image.width >> mip);
@@ -101,9 +46,9 @@ namespace sky::aurora {
     // Complete 2D payloads are tightly packed, layer-major then mip-major, with no row padding.
     inline std::optional<uint64_t> RenderImageByteSize(const RenderImageLayout &image)
     {
-        const auto pf = RenderImageToPixelFormat(image.format);
+        const auto pf = image.format;
         if (!image.width || !image.height || !image.arrayLayers || !image.mipLevels ||
-            image.mipLevels > std::bit_width(std::max(image.width, image.height)) || pf == PixelFormat::UNDEFINED)
+            image.mipLevels > std::bit_width(std::max(image.width, image.height)) || pf == PixelFormat::UNDEFINED || pf >= PixelFormat::MAX)
             return {};
         uint64_t bytes = 0;
         for (uint32_t mip = 0; mip < image.mipLevels; ++mip) {
@@ -274,13 +219,11 @@ namespace sky::aurora {
         return size;
     }
 
-    enum class RenderResourceState : uint8_t { CPU_READY, UPLOAD_QUEUED, UPLOAD_SUBMITTED, RESIDENT, FAILED, CANCELLED, REQUESTED };
-
     struct ResourceStateChanged {
-        RenderResourceKey   resource;
-        RenderResourceState state            = RenderResourceState::CPU_READY;
-        uint64_t            submissionSerial = 0;
-        RendererError       error; // meaningful for FAILED
+        RenderResourceKey resource;
+        ResidencyState    state            = ResidencyState::UNLOADED;
+        uint64_t          submissionSerial = 0;
+        RendererError     error; // meaningful for FAILED
     };
 
 } // namespace sky::aurora

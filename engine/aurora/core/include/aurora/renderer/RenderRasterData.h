@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <aurora/rdg/FrozenFrameGraph.h>
+#include <aurora/rhi/Sampler.h>
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/ShaderParameters.h>
 #include <aurora/rhi/ShaderReflection.h>
@@ -19,6 +20,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace sky::aurora {
     struct RenderResourceKey {
@@ -62,6 +64,14 @@ namespace sky::aurora {
                 mask.Set(VertexSemantic::INSTANCE);
         return mask;
     }
+    struct MaterialRenderState {
+        BlendState       blend;
+        RasterDepthState depth;
+        CullingModeFlags cullMode = CullModeFlagBits::BACK;
+
+        bool operator==(const MaterialRenderState &) const = default;
+    };
+
     struct RenderTechniqueData {
         API                               backend = API::DEFAULT;
         ShaderStageArtifactPtr            vertex, fragment, compute;

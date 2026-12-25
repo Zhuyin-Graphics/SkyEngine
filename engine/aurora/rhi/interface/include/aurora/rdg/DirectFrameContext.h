@@ -11,6 +11,10 @@ namespace sky::aurora {
     class Fence;
     using DirectFrameBeginResult = std::variant<FrameError, FrameBusy, FrameOperationComplete>;
 
+    struct DirectFrameContextInitInfo {
+        uint32_t inflightNum = 2;
+    };
+
     // Device creation selects this protocol explicitly; the caller retires direct submissions before destruction.
     class DirectFrameContext {
     public:

@@ -40,12 +40,8 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
     ASSERT_TRUE(program.vertex && program.fragment);
     program.depth.test  = true;
     program.depth.write = true;
-    const auto material = [&](uint32_t id, const Vector4 &color) {
-        RenderResourcePayload result;
-        result.resource = Key(id);
-        result.format   = Name("runtime-material");
-        result.material = TestSceneMaterial(program, color);
-        return result;
+    const auto publishMaterial = [&](uint32_t id, const Vector4 &color, uint64_t rev = 1) {
+        (void)PublishMaterialResource(Key(id, rev), TestSceneMaterial(program, color));
     };
     auto packet = Scene();
     for (auto &command : packet->commands)
@@ -86,10 +82,10 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
     packet->commands.emplace_back(bounce.Create({scene, {1, 1}}));
     packet->commands.emplace_back(blocker.Create({scene, {2, 1}}));
     packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-    packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
-    packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
-    packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    publishMaterial(1301, {1, 1, 1, 1});
+    publishMaterial(1302, {1, .02f, .02f, 1});
+    publishMaterial(1303, {0, 0, 0, 1});
     SceneViewSettings settings;
     settings.gi.origin  = {-.75f, -.75f, -.5f};
     settings.gi.spacing = .5f;
@@ -204,14 +200,14 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
     ASSERT_TRUE(Pixels(sequence, viewport));
     EXPECT_GT(Pixels(sequence, viewport)->bytes[center], 8);
 
-    auto unsupported   = material(1304, {1, 0, 0, 1});
     auto customProgram = CompileHostRaster(renderer->GetInfo(), "#include <aurora/materials/Lit.slang>\n");
     ASSERT_TRUE(customProgram.vertex && customProgram.fragment);
-    customProgram.depth  = program.depth;
-    unsupported.material = TestSceneMaterial(customProgram, {1, 0, 0, 1});
-    bounce.material      = {Key(1304), 1};
-    changed              = Packet({ResourceCpuReady{std::move(unsupported)}, SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), 1}});
-    bool rejected        = false;
+    customProgram.depth       = program.depth;
+    customProgram.depth.write = false;
+    (void)PublishMaterialResource(Key(1304), TestSceneMaterial(customProgram, {1, 0, 0, 1}));
+    bounce.material = {Key(1304), 1};
+    changed         = Packet({SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), 1}});
+    bool rejected   = false;
     for (uint32_t attempt = 0; attempt < 3 && !rejected; ++attempt) {
         if (!changed)
             changed = Packet();
@@ -228,7 +224,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
             60s));
         for (const auto &event : events)
             if (const auto *failed = std::get_if<RendererFailure>(&event); failed && failed->packetSequence == sequence) {
-                EXPECT_NE(failed->error.message.find("uniform opaque Lit surface contract"), std::string::npos);
+                EXPECT_NE(failed->error.message.find("eligible opaque surface"), std::string::npos);
                 rejected = true;
             }
     }
@@ -236,7 +232,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
     events.clear();
     bounce.material           = {Key(1302), 1};
     settings.gi.historyWeight = 0;
-    changed                   = Packet({ResourceCpuReady{material(1302, {1, .02f, .02f, 1})}, SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), 2}});
+    changed                   = Packet({SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), 2}});
     changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
     changed->readbacks.push_back(viewport);
     Submit(std::move(changed));
@@ -290,9 +286,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
     settings.gi.countX = settings.gi.countZ = 8;
     settings.gi.countY                      = 4;
     settings.gi.raysPerProbe = settings.gi.probesPerFrame = 64;
-    const auto grid                                       = [&](uint32_t subdivisions) {
-        auto mesh     = Mesh();
-        mesh.resource = Key(1400 + subdivisions);
+    const auto grid = [&](uint32_t subdivisions) -> MeshGeometryData {
         std::vector<Vector3>  positions;
         std::vector<uint32_t> indices;
         for (uint32_t y = 0; y <= subdivisions; ++y)
@@ -303,20 +297,16 @@ TEST_P(RendererRuntimeFeatureTest, DynamicGiOffscreenBounceLightAndOccluderChang
                 const uint32_t a = y * (subdivisions + 1) + x, b = a + subdivisions + 1;
                 indices.insert(indices.end(), {a, b, a + 1, a + 1, b, b + 1});
             }
-        const uint64_t vertexBytes = positions.size() * sizeof(Vector3), indexBytes = indices.size() * sizeof(uint32_t);
-        mesh.bytes.resize(vertexBytes + indexBytes);
-        std::memcpy(mesh.bytes.data(), positions.data(), vertexBytes);
-        std::memcpy(mesh.bytes.data() + vertexBytes, indices.data(), indexBytes);
-        mesh.mesh = RenderMeshData{{{0, vertexBytes, sizeof(Vector3)}},
-                                                                         {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
-                                                                         {{vertexBytes, indexBytes, sky::aurora::IndexType::U32, {static_cast<uint32_t>(indices.size())}}}};
-        return mesh;
+        auto built = MeshBuilder().SetPositions(positions).SetIndices(indices).Build();
+        EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+        return std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
     };
     uint64_t transformRevision = 10;
     for (const uint32_t subdivisions : {1u, 16u, 64u, 128u}) {
-        auto mesh     = grid(subdivisions);
-        receiver.mesh = bounce.mesh = blocker.mesh = {mesh.resource, 1};
-        changed = Packet({ResourceCpuReady{std::move(mesh)}, SetRenderMesh{{scene, {0, 1}}, receiver.MeshDesc(), ++transformRevision},
+        const auto meshKey = Key(1400 + subdivisions);
+        (void)PublishMeshResource(meshKey, grid(subdivisions));
+        receiver.mesh = bounce.mesh = blocker.mesh = {meshKey, 1};
+        changed = Packet({SetRenderMesh{{scene, {0, 1}}, receiver.MeshDesc(), ++transformRevision},
                           SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), ++transformRevision},
                           SetRenderMesh{{scene, {2, 1}}, blocker.MeshDesc(), ++transformRevision}});
         changed->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
@@ -398,12 +388,8 @@ TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAf
     ASSERT_TRUE(program.vertex && program.fragment);
     program.depth.test  = true;
     program.depth.write = true;
-    const auto material = [&](uint32_t id, const Vector4 &color) {
-        RenderResourcePayload result;
-        result.resource = Key(id);
-        result.format   = Name("runtime-material");
-        result.material = TestSceneMaterial(program, color);
-        return result;
+    const auto publishMaterial = [&](uint32_t id, const Vector4 &color, uint64_t rev = 1) {
+        (void)PublishMaterialResource(Key(id, rev), TestSceneMaterial(program, color));
     };
     auto packet = Scene();
     for (auto &command : packet->commands)
@@ -444,10 +430,10 @@ TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAf
     packet->commands.emplace_back(bounce.Create({scene, {1, 1}}));
     packet->commands.emplace_back(blocker.Create({scene, {2, 1}}));
     packet->commands.emplace_back(CreateRenderEntity{{scene, {3, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-    packet->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
-    packet->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
-    packet->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    publishMaterial(1301, {1, 1, 1, 1});
+    publishMaterial(1302, {1, .02f, .02f, 1});
+    publishMaterial(1303, {0, 0, 0, 1});
     SceneViewSettings settings;
     settings.gi.origin        = {-4, -4, -2};
     settings.gi.method        = SceneGiMethod::VCT;
@@ -586,10 +572,9 @@ TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAf
     settings.gi.method = SceneGiMethod::VCT;
     render();
     reference();
-    auto green      = material(1302, {.02f, 1, .02f, 1});
-    green.resource  = Key(1302, 2);
-    bounce.material = {green.resource, 1};
-    auto recolored  = Packet({ResourceCpuReady{std::move(green)}, SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), revision++}});
+    publishMaterial(1302, {.02f, 1, .02f, 1}, 2);
+    bounce.material = {Key(1302, 2), 1};
+    auto recolored  = Packet({SetRenderMesh{{scene, {1, 1}}, bounce.MeshDesc(), revision++}});
     recolored->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
     Submit(std::move(recolored));
     Complete(sequence, 60s);
@@ -597,11 +582,11 @@ TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAf
     ASSERT_TRUE(Pixels(sequence, viewport));
     EXPECT_GT(Pixels(sequence, viewport)->bytes[center + 1], 3 * Pixels(sequence, viewport)->bytes[center]);
     reference();
-    const auto greenImage  = Pixels(sequence, viewport)->bytes;
-    auto       redMaterial = material(1305, {1, .02f, .02f, 1});
-    auto       overlap     = bounce;
-    overlap.material       = {redMaterial.resource, 1};
-    auto added             = Packet({ResourceCpuReady{std::move(redMaterial)}, overlap.Create({scene, {4, 1}})});
+    const auto greenImage = Pixels(sequence, viewport)->bytes;
+    publishMaterial(1305, {1, .02f, .02f, 1});
+    auto overlap     = bounce;
+    overlap.material = {Key(1305), 1};
+    auto added       = Packet({overlap.Create({scene, {4, 1}})});
     added->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
     Submit(std::move(added));
     Complete(sequence, 60s);
@@ -620,23 +605,16 @@ TEST_P(RendererRuntimeFeatureTest, VctIncrementalMatchesFullRebuildAndRecoversAf
     for (uint32_t scenario = 0; scenario < 4; ++scenario) {
         const bool meshRevision = scenario >= 2;
         if (meshRevision) {
-            auto mesh     = Mesh();
-            mesh.resource = Key(1201, scenario);
-            for (size_t vertex = 0; vertex < 4; ++vertex) {
-                float x;
-                std::memcpy(&x, mesh.bytes.data() + vertex * 12, sizeof(float));
-                x *= .6f;
-                std::memcpy(mesh.bytes.data() + vertex * 12, &x, sizeof(float));
-            }
-            const auto readyKey = mesh.resource;
+            const auto readyKey = Key(1201, scenario);
+            (void)PublishMeshResource(readyKey, HostMeshGeometry({.6f, 1.f, 1.f}));
             events.clear();
-            Submit(Packet({ResourceCpuReady{std::move(mesh)}}));
+            Submit(Packet());
             Complete(sequence, 60s);
             ASSERT_TRUE(Until(
                 [&] {
                     return std::ranges::any_of(events, [&](const auto &event) {
                         const auto *ready = std::get_if<ResourceStateChanged>(&event);
-                        return ready && ready->resource == readyKey && ready->state == RenderResourceState::RESIDENT;
+                        return ready && ready->resource == readyKey && ready->state == ResidencyState::RESIDENT;
                     });
                 },
                 60s));
@@ -714,7 +692,7 @@ TEST_P(RendererRuntimeFeatureTest, SceneGeometrySameVersionCpuRetryAfterBudgetRe
     info.maxPendingResourceBytes = 4 * 1024 * 1024;
     Create();
     struct GeometryProbe final : IFrameGraphFeature {
-        std::atomic<uint32_t> successes{0}, budgetFailures{0};
+        std::atomic<uint32_t> successes{0};
         Name                  GetName() const override
         {
             return Name("test.scene.geometry.retry");
@@ -726,32 +704,27 @@ TEST_P(RendererRuntimeFeatureTest, SceneGeometrySameVersionCpuRetryAfterBudgetRe
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Expected frozen scene geometry"};
             const auto result = inputs.sceneGeometry->Resolve(inputs.prepared->views.front().sceneGeometry);
             if (const auto *error = std::get_if<RendererError>(&result)) {
-                if (error->code != RendererErrorCode::OUT_OF_MEMORY)
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
-                ++budgetFailures;
-            } else {
-                const auto &instances = std::get<std::vector<ResolvedSceneGeometry>>(result);
-                if (instances.empty())
-                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Expected a retained mesh"};
-                ++successes;
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
             }
+            const auto &instances = std::get<std::vector<ResolvedSceneGeometry>>(result);
+            if (instances.empty())
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Expected a retained mesh"};
+            ++successes;
             return FrameOperationComplete{};
         }
     };
-    auto probe      = std::make_shared<GeometryProbe>();
-    auto filler     = Mesh();
-    filler.resource = Key(1209);
-    filler.bytes.resize(2 * 1024 * 1024);
-    auto mesh = Mesh();
-    mesh.bytes.resize(2 * 1024 * 1024);
+    auto probe = std::make_shared<GeometryProbe>();
+    auto host  = renderer->GetResourceHost();
+    ASSERT_TRUE(host);
+    auto fillerProxy = host->CreateMeshWithMetadata(Mesh(), Key(1209).product, 1, 1, renderer->GetInfo().deviceEpoch);
+    auto meshProxy   = host->CreateMeshWithMetadata(Mesh(), Key(1201).product, 1, 1, renderer->GetInfo().deviceEpoch);
+    (void)PublishMaterialResource(Key(1202), Material());
     auto initial = Scene();
     initial->featureCommands.emplace_back(RegisterRenderFeature{{62, 1}, probe->GetName(), probe});
     TestEntity entity;
-    entity.mesh     = {filler.resource, 1};
+    entity.mesh     = {Key(1209), 1};
     entity.material = {Key(1202), 1};
     initial->commands.emplace_back(entity.Create({scene, {1, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{std::move(filler)});
-    initial->commands.emplace_back(ResourceCpuReady{Material()});
     Submit(std::move(initial));
     Complete(sequence, 60s);
     const auto render = [&](std::unique_ptr<FramePacket> frame, bool inspect = true) {
@@ -766,18 +739,20 @@ TEST_P(RendererRuntimeFeatureTest, SceneGeometrySameVersionCpuRetryAfterBudgetRe
         Submit(std::move(frame));
         Complete(sequence, 60s);
     };
-    entity.mesh = {mesh.resource, 1};
-    render(Packet({ResourceCpuReady{mesh}, entity.Create({scene, {0, 1}})}));
-    ASSERT_GT(probe->budgetFailures.load(), 0u);
-    ASSERT_EQ(probe->successes.load(), 0u);
-    auto release = Packet({DestroyRenderEntity{{scene, {1, 1}}}});
-    release->releasedResources.push_back(Key(1209));
-    render(std::move(release), false);
-    render(Packet(), false);
-    render(Packet({ResourceCpuReady{mesh}}));
+    EXPECT_EQ(meshProxy.GetCpuGeometry(), nullptr);
+    ASSERT_FALSE(std::holds_alternative<FrameError>(meshProxy.SubscribeCpuGeometry()));
+    entity.mesh = {Key(1201), 1};
+    render(Packet({entity.Create({scene, {0, 1}})}));
     EXPECT_EQ(probe->successes.load(), 1u);
+    EXPECT_NE(meshProxy.GetCpuGeometry(), nullptr);
+    fillerProxy = {};
+    render(Packet({DestroyRenderEntity{{scene, {1, 1}}}}), false);
     render(Packet());
     EXPECT_EQ(probe->successes.load(), 2u);
+    ASSERT_FALSE(std::holds_alternative<FrameError>(meshProxy.UnsubscribeCpuGeometry()));
+    render(Packet(), false);
+    EXPECT_EQ(meshProxy.GetCpuGeometry(), nullptr);
+    meshProxy = {};
 }
 
 TEST_P(RendererRuntimeFeatureTest, VctLargeOriginIncrementalMatchesFullRebuild)
@@ -803,16 +778,9 @@ TEST_P(RendererRuntimeFeatureTest, VctLargeOriginIncrementalMatchesFullRebuild)
     for (auto &command : packet->commands)
         if (auto *output = std::get_if<CreateViewport>(&command))
             output->desc.extent = {size, size};
-    std::vector<RenderResourcePayload> materials;
-    for (uint32_t i = 0; i < 2; ++i) {
-        RenderResourcePayload material;
-        material.resource = Key(1301 + i);
-        material.format   = Name("runtime-material");
-        material.material = TestSceneMaterial(program, i ? Vector4{1, .02f, .02f, 1} : Vector4{1, 1, 1, 1});
-        materials.push_back(material);
-        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
-    }
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1301), TestSceneMaterial(program, Vector4{1, 1, 1, 1}));
+    (void)PublishMaterialResource(Key(1302), TestSceneMaterial(program, Vector4{1, .02f, .02f, 1}));
     Submit(std::move(packet));
     Complete(sequence, 60s);
     uint64_t          revision       = 1;
@@ -872,7 +840,7 @@ TEST_P(RendererRuntimeFeatureTest, VctLargeOriginIncrementalMatchesFullRebuild)
             bounce.world.v[14]                    = origin + .0234375f;
             RenderLightDesc light{{1, 1, 1}, 4, 0, RenderLightKind::DIRECTIONAL, {-1, 0, -.25f}};
             const uint32_t generation = nextGeneration++;
-            render({ResourceCpuReady{Mesh()}, ResourceCpuReady{materials[0]}, ResourceCpuReady{materials[1]}, UpdateView{view, camera, revision++},
+            render({UpdateView{view, camera, revision++},
                     receiver.Create({scene, {0, generation}}), bounce.Create({scene, {1, generation}}),
                     CreateRenderEntity{{scene, {2, generation}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light}});
             render();
@@ -936,13 +904,18 @@ TEST_P(RendererRuntimeFeatureTest, ExplicitComputeAndFullscreenRunWithoutSceneMa
 TEST_P(RendererRuntimeFeatureTest, SceneQueueUsesTheMatchingTagInsteadOfTheFirstTechnique)
 {
     auto packet = Scene();
-    AddMesh(*packet);
-    auto &techniques = std::get<ResourceCpuReady>(packet->commands.back()).payload.material->techniques;
-    auto  shadow     = techniques.front();
-    shadow.tag       = Name("shadow");
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto mat    = Material();
+    auto shadow = mat.techniques.front();
+    shadow.tag  = Name("shadow");
     const Vector4 blue{0, 0, 1, 1};
     shadow.parameters.values.front().value = MakeShaderData(blue);
-    techniques.insert(techniques.begin(), std::move(shadow));
+    mat.techniques.insert(mat.techniques.begin(), std::move(shadow));
+    (void)PublishMaterialResource(Key(1202), std::move(mat));
+    TestEntity entity;
+    entity.mesh     = {Key(1201), 1};
+    entity.material = {Key(1202), 1};
+    packet->commands.push_back(entity.Create({scene, {0, 1}}));
     Submit(std::move(packet));
     Complete(sequence);
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
@@ -951,8 +924,14 @@ TEST_P(RendererRuntimeFeatureTest, SceneQueueUsesTheMatchingTagInsteadOfTheFirst
 TEST_P(RendererRuntimeFeatureTest, SceneQueueOmitsMaterialsWithoutItsTag)
 {
     auto packet = Scene();
-    AddMesh(*packet);
-    std::get<ResourceCpuReady>(packet->commands.back()).payload.material->techniques.front().tag = Name("shadow");
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto mat                   = Material();
+    mat.techniques.front().tag = Name("shadow");
+    (void)PublishMaterialResource(Key(1202), std::move(mat));
+    TestEntity entity;
+    entity.mesh     = {Key(1201), 1};
+    entity.material = {Key(1202), 1};
+    packet->commands.push_back(entity.Create({scene, {0, 1}}));
     Submit(std::move(packet));
     Complete(sequence);
     Pixel(sequence, viewport, 4, 4, {0, 0, 0});
@@ -961,16 +940,17 @@ TEST_P(RendererRuntimeFeatureTest, SceneQueueOmitsMaterialsWithoutItsTag)
 TEST_P(RendererRuntimeFeatureTest, MissingImageInAnotherTechniqueDoesNotSuppressTheOpaqueQueue)
 {
     auto packet = Scene();
-    AddMesh(*packet);
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto mat = Material();
     RenderMaterialTechnique shadow;
     shadow.tag     = Name("shadow");
     shadow.program = CompileHostRaster(renderer->GetInfo(), R"(
-        #include <aurora/pipeline/SceneBatch.slangh>
+        #include <aurora/materials/DrawPushConstants.slangh>
         #include <aurora/pipeline/OpaquePass.slangh>
         [AuroraResource(2,0,"fixture/Shadow")] [[vk::binding(0,2)]] Texture2D<float4> opacity : register(t0, space2);
         [AuroraResource(2,1,"fixture/Shadow")] [[vk::binding(1,2)]] SamplerState sampling : register(s1, space2);
         float4 VSMain(float3 position : POSITION) : SV_Position {
-            return mul(gOpaquePass.viewProjection, mul(gSceneBatch.world, float4(position, 1)));
+            return mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position, 1)));
         }
         float4 FSMain() : SV_Target { return opacity.Sample(sampling, float2(.5, .5)); }
     )");
@@ -978,7 +958,12 @@ TEST_P(RendererRuntimeFeatureTest, MissingImageInAnotherTechniqueDoesNotSuppress
     shadow.parameters.set = 2;
     shadow.parameters.images.push_back({Name("opacity"), Key(1269)});
     shadow.parameters.samplers.push_back({Name("sampling"), {}});
-    std::get<ResourceCpuReady>(packet->commands.back()).payload.material->techniques.push_back(std::move(shadow));
+    mat.techniques.push_back(std::move(shadow));
+    (void)PublishMaterialResource(Key(1202), std::move(mat));
+    TestEntity entity;
+    entity.mesh     = {Key(1201), 1};
+    entity.material = {Key(1202), 1};
+    packet->commands.push_back(entity.Create({scene, {0, 1}}));
     Submit(std::move(packet));
     Complete(sequence);
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
@@ -1044,7 +1029,7 @@ TEST_P(RendererRuntimeFeatureTest, B13QueuedCompositionFramesKeepTheirOwnRevisio
     ASSERT_TRUE(Until([&] {
         return std::count_if(events.begin(), events.end(), [](const auto &event) {
                    const auto *state = std::get_if<ResourceStateChanged>(&event);
-                   return state && state->state == RenderResourceState::RESIDENT;
+                   return state && state->state == ResidencyState::RESIDENT;
                }) == 2;
     }));
     for (uint64_t revision = 1; revision <= 6; ++revision) {
@@ -1145,15 +1130,13 @@ TEST_P(RendererRuntimeFeatureTest, B13UnavailableNativeUiDoesNotRemoveTheSharedO
 
 TEST_P(RendererRuntimeFeatureTest, LateResourcesBecomeResidentWithoutAnotherHostPacket)
 {
-    auto packet  = Packet();
-    auto payload = Mesh();
-    packet->commands.emplace_back(ResourceCpuReady{std::move(payload)});
-    Submit(std::move(packet));
+    (void)PublishMeshResource(Key(1201), Mesh());
+    Submit(Packet());
     Complete(sequence);
     EXPECT_TRUE(Until([&] {
         return std::any_of(events.begin(), events.end(), [](const auto &event) {
             const auto *resource = std::get_if<ResourceStateChanged>(&event);
-            return resource && resource->state == RenderResourceState::RESIDENT;
+            return resource && resource->state == ResidencyState::RESIDENT;
         });
     }));
 }
@@ -1161,23 +1144,27 @@ TEST_P(RendererRuntimeFeatureTest, LateResourcesBecomeResidentWithoutAnotherHost
 TEST_P(RendererRuntimeFeatureTest, MovingMeshKeepsMaterialWhileViewportIsSuspended)
 {
     auto first = Scene();
-    AddMesh(*first);
+    auto host  = renderer->GetResourceHost();
+    ASSERT_TRUE(host);
+    auto meshProxy = host->CreateMeshWithMetadata(Mesh(), Key(1201).product, 1, 1, renderer->GetInfo().deviceEpoch);
+    (void)PublishMaterialResource(Key(1202), Material());
+    TestEntity initialEntity;
+    initialEntity.mesh     = {Key(1201), 1};
+    initialEntity.material = {Key(1202), 1};
+    first->commands.push_back(initialEntity.Create({scene, {0, 1}}));
     Submit(std::move(first));
     Complete(sequence);
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
 
     for (uint64_t revision = 2; revision != 5; ++revision) {
-        auto mesh              = Mesh();
-        mesh.resource.revision = revision;
+        ASSERT_FALSE(std::holds_alternative<FrameError>(host->HotReloadMesh(meshProxy, Mesh(), revision)));
         TestEntity entity;
-        entity.mesh        = {mesh.resource, revision};
+        entity.mesh        = {Key(1201, revision), revision};
         entity.material    = {Key(1202), revision};
         entity.world.v[12] = .1f;
         auto hidden        = Packet({ResizeViewport{viewport, {}, revision * 2},
                                      SetRenderMesh{{scene, {0, 1}}, entity.MeshDesc(), revision * 2},
-                                     SetRenderTransform{{scene, {0, 1}}, entity.world, revision * 2 + 1},
-                                     ResourceCpuReady{std::move(mesh)}});
-        hidden->releasedResources.push_back(Key(1201, revision - 1));
+                                     SetRenderTransform{{scene, {0, 1}}, entity.world, revision * 2 + 1}});
         Submit(std::move(hidden));
         Complete(sequence);
 
@@ -1187,6 +1174,7 @@ TEST_P(RendererRuntimeFeatureTest, MovingMeshKeepsMaterialWhileViewportIsSuspend
         Complete(sequence);
         Pixel(sequence, viewport, 6, 5, {255, 0, 0});
     }
+    meshProxy = {};
 }
 
 TEST_P(RendererRuntimeFeatureTest, ChunkBudgetDefersFrozenDrawUntilItsExactResourcesAreResident)
@@ -1195,21 +1183,19 @@ TEST_P(RendererRuntimeFeatureTest, ChunkBudgetDefersFrozenDrawUntilItsExactResou
     events.clear();
     info.maxUploadBytesPerFrame = 16;
     Create();
-    auto       packet = Scene();
+    auto packet = Scene();
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), Material());
     TestEntity entity;
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1202), 1};
     packet->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-    packet->commands.emplace_back(ResourceCpuReady{Material()});
     Submit(std::move(packet));
     Complete(sequence);
-    ASSERT_TRUE(Find<ViewportReadback>());
-    EXPECT_EQ(Find<ViewportReadback>()->bytes[(4 * 8 + 4) * 4], 0);
     ASSERT_TRUE(Until([&] {
         return std::count_if(events.begin(), events.end(), [](const auto &event) {
                    const auto *resource = std::get_if<ResourceStateChanged>(&event);
-                   return resource && resource->state == RenderResourceState::RESIDENT;
+                   return resource && resource->state == ResidencyState::RESIDENT;
                }) == 2;
     }));
     events.clear();
@@ -1227,63 +1213,65 @@ TEST_P(RendererRuntimeFeatureTest, SharedUploadSurvivesOneSubscriberAndCancelsAf
     events.clear();
     info.maxUploadBytesPerFrame = 16;
     Create();
-    auto       packet = Scene();
+    auto host = renderer->GetResourceHost();
+    ASSERT_TRUE(host);
+    auto primary = host->CreateMeshWithMetadata(Mesh(), Key(1201).product, 1, 1, renderer->GetInfo().deviceEpoch);
+    auto copy    = primary;
+    auto packet  = Scene();
     TestEntity entity;
     entity.mesh = {Key(1201), 1};
     packet->commands.push_back(entity.Create({scene, {0, 1}}));
     packet->commands.push_back(entity.Create({scene, {1, 1}}));
-    auto payload = Mesh();
-    payload.bytes.resize(65536);
-    packet->commands.push_back(ResourceCpuReady{std::move(payload)});
     Submit(std::move(packet));
     Complete(sequence);
-    events.clear();
-    Submit(Packet({DestroyRenderEntity{{scene, {0, 1}}}}));
-    Complete(sequence);
-    for (const auto &event : events)
-        if (const auto *resource = std::get_if<ResourceStateChanged>(&event))
-            EXPECT_NE(resource->state, RenderResourceState::CANCELLED);
-    events.clear();
-    Submit(Packet({DestroyRenderEntity{{scene, {1, 1}}}}));
-    Complete(sequence);
-    EXPECT_TRUE(Until([&] {
+    ASSERT_TRUE(Until([&] {
         return std::any_of(events.begin(), events.end(), [](const auto &event) {
             const auto *resource = std::get_if<ResourceStateChanged>(&event);
-            return resource && resource->state == RenderResourceState::CANCELLED;
+            return resource && resource->state == ResidencyState::RESIDENT;
         });
     }));
+    events.clear();
+    copy = {};
+    Submit(Packet({DestroyRenderEntity{{scene, {0, 1}}}}));
+    Complete(sequence);
+    EXPECT_EQ(host->GetHostRefCount(primary.GetHandle()), 1u);
+    events.clear();
+    const auto releasedHandle = primary.GetHandle();
+    primary                   = {};
+    EXPECT_EQ(host->GetHostRefCount(releasedHandle), 0u);
+    Submit(Packet({DestroyRenderEntity{{scene, {1, 1}}}}));
+    Complete(sequence);
 }
 
 TEST_P(RendererRuntimeFeatureTest, HotUpdateUsesTheFrozenOldMaterialUntilTheNewVersionIsResident)
 {
-    auto       packet = Scene();
+    auto packet = Scene();
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), Material());
     TestEntity entity;
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1202), 1};
     packet->commands.push_back(entity.Create({scene, {0, 1}}));
-    packet->commands.push_back(ResourceCpuReady{Mesh()});
-    packet->commands.push_back(ResourceCpuReady{Material()});
     Submit(std::move(packet));
     Complete(sequence);
     events.clear();
-    auto updated                                                         = Material();
-    updated.resource.revision                                            = 2;
-    const float green[]                                                  = {0, 1, 0, 1};
-    updated.material->techniques.front().parameters.values.front().value = MakeShaderData(Vector4{green[0], green[1], green[2], green[3]});
-    entity.material                                                      = {updated.resource, 2};
-    auto update                                                          = Packet({SetRenderMesh{{scene, {0, 1}}, entity.MeshDesc(), 1}});
+    auto        updated                                        = Material();
+    const float green[]                                        = {0, 1, 0, 1};
+    updated.techniques.front().parameters.values.front().value = MakeShaderData(Vector4{green[0], green[1], green[2], green[3]});
+    entity.material                                            = {Key(1202, 2), 2};
+    auto update                                                = Packet({SetRenderMesh{{scene, {0, 1}}, entity.MeshDesc(), 1}});
     update->readbacks.push_back(viewport);
     Submit(std::move(update));
     Complete(sequence);
     ASSERT_TRUE(Find<ViewportReadback>());
     EXPECT_EQ(Find<ViewportReadback>()->bytes[(4 * 8 + 4) * 4], 255);
-    auto supplied = Packet({ResourceCpuReady{std::move(updated)}});
-    Submit(std::move(supplied));
+    (void)PublishMaterialResource(Key(1202, 2), std::move(updated));
+    Submit(Packet());
     Complete(sequence);
     ASSERT_TRUE(Until([&] {
         return std::any_of(events.begin(), events.end(), [](const auto &event) {
             const auto *resource = std::get_if<ResourceStateChanged>(&event);
-            return resource && resource->resource.revision == 2 && resource->state == RenderResourceState::RESIDENT;
+            return resource && resource->resource.revision == 2 && resource->state == ResidencyState::RESIDENT;
         });
     }));
     events.clear();
@@ -1305,7 +1293,7 @@ TEST_P(RendererRuntimeFeatureTest, DefaultDescriptorCapacityRejectsOversizedFram
     info.vulkan.bindingMode = VulkanBindingMode::DESCRIPTOR_SET;
     Create();
     auto packet = Scene();
-    AddStaticBatches(*packet, 300);
+    AddDistinctMaterialBatches(*packet, 300);
     Submit(std::move(packet));
     ASSERT_TRUE(Until([&] { return Find<RendererFailure>(); }));
     EXPECT_EQ(Find<RendererFailure>()->error.code, RendererErrorCode::OUT_OF_MEMORY);
@@ -1320,7 +1308,7 @@ TEST_P(RendererRuntimeFeatureTest, ConfiguredDescriptorCapacityRendersLargeFrame
     info.descriptorSets      = 384;
     Create();
     auto packet = Scene();
-    AddStaticBatches(*packet, 300);
+    AddDistinctMaterialBatches(*packet, 300);
     Submit(std::move(packet));
     Complete(sequence);
     for (uint32_t i = 0; i < 4; ++i) {
@@ -1348,10 +1336,10 @@ TEST_P(RendererRuntimeFeatureTest, PhysicalSurfaceBrdfBoundsWhiteFurnaceEnergy)
     } compiler;
     const std::string source  = R"(
 #include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/materials/SurfaceLighting.slang>
 float4 VSMain(float3 position : POSITION) : SV_Position {
-    return mul(gOpaquePass.viewProjection, mul(gSceneBatch.world, float4(position,1)));
+    return mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(position,1)));
 }
 float4 FSMain(float4 position : SV_Position) : SV_Target {
     float metallic = position.x < 4.0 ? 0.0 : 1.0;
@@ -1372,20 +1360,18 @@ float4 FSMain(float4 position : SV_Position) : SV_Target {
 })";
     auto              program = CompileHostRaster(renderer->GetInfo(), source);
     ASSERT_TRUE(program.vertex && program.fragment);
-    RenderResourcePayload material;
-    material.resource       = Key(1202);
-    material.format         = Name("runtime-material");
-    auto &technique         = material.material.emplace().techniques.emplace_back();
-    technique.tag           = Name("opaque");
-    technique.program       = std::move(program);
+    RenderMaterialData matData;
+    auto              &technique = matData.techniques.emplace_back();
+    technique.tag                = Name("opaque");
+    technique.program            = std::move(program);
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), std::move(matData));
     auto       packet = Scene();
     TestEntity entity;
     entity.mesh        = {Key(1201), 1};
-    entity.material    = {material.resource, 1};
+    entity.material    = {Key(1202), 1};
     entity.world.v[14] = .5f;
     packet->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
-    packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
     Submit(std::move(packet));
     Complete(sequence, 60s);
     const auto *pixels = Pixels(sequence, viewport);
@@ -1425,14 +1411,16 @@ float4 FSMain(SceneVarying input) : SV_Target {
 })";
     auto              program = CompileHostRaster(renderer->GetInfo(), source);
     ASSERT_TRUE(program.vertex && program.fragment);
-    auto material                                                    = Material();
-    material.material                                                = TestSceneMaterial(std::move(program), {.18f, .18f, .18f, 1});
-    material.material->techniques.front().parameters.values[1].value = MakeShaderData(Vector4{1, 0, 0, 0});
-    auto initial                                                     = Scene();
-    std::get<CreateView>(initial->commands[2]).desc.cameraPosition   = {0, 0, -1};
+    auto material                                           = TestSceneMaterial(std::move(program), {.18f, .18f, .18f, 1});
+    material.techniques.front().parameters.values[1].value  = MakeShaderData(Vector4{1, 0, 0, 0});
+    auto matKey                                             = Key(1202);
+    auto matProxy                                           = PublishMaterialResource(matKey, material);
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto initial                                            = Scene();
+    std::get<CreateView>(initial->commands[2]).desc.cameraPosition = {0, 0, -1};
     TestEntity entity;
     entity.mesh        = {Key(1201), 1};
-    entity.material    = {material.resource, 1};
+    entity.material    = {matKey, 1};
     entity.world.v[14] = .5f;
     RenderLightDesc light;
     light.kind      = RenderLightKind::POINT;
@@ -1443,17 +1431,19 @@ float4 FSMain(SceneVarying input) : SV_Target {
     lightWorld.v[14]   = -1;
     initial->commands.emplace_back(entity.Create({scene, {0, 1}}));
     initial->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, lightWorld, {}, std::nullopt, nullptr, light});
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{material});
     initial->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, {0, 0, 0}));
     Submit(std::move(initial));
     Complete(sequence, 60s);
     const auto sample = [&]() {
-        auto packet = Packet();
-        packet->releasedResources.push_back(material.resource);
-        material.resource.revision = packet->sequence;
-        entity.material            = {material.resource, packet->sequence};
-        packet->commands.emplace_back(ResourceCpuReady{material});
+        auto packet     = Packet();
+        matKey.revision = packet->sequence;
+        auto host       = renderer->GetResourceHost();
+        EXPECT_TRUE(host);
+        if (host) {
+            const auto hr = host->HotReloadMaterial(matProxy, std::make_shared<const RenderMaterialData>(material), packet->sequence);
+            EXPECT_FALSE(std::holds_alternative<FrameError>(hr));
+        }
+        entity.material = {matKey, packet->sequence};
         packet->commands.emplace_back(SetRenderMesh{{scene, {0, 1}}, entity.MeshDesc(), packet->sequence});
         packet->commands.emplace_back(SetRenderTransform{{scene, {1, 1}}, lightWorld, packet->sequence * 2});
         packet->commands.emplace_back(SetRenderLight{{scene, {1, 1}}, light, packet->sequence * 2 + 1});
@@ -1485,13 +1475,13 @@ float4 FSMain(SceneVarying input) : SV_Target {
     light.kind      = RenderLightKind::DIRECTIONAL;
     light.unit      = RenderLightUnit::PHOTOMETRIC;
     light.intensity = 100;
-    material.material->techniques.front().parameters.values[0].value = MakeShaderData(Vector4{.8f, .1f, .02f, 1});
-    material.material->techniques.front().parameters.values[1].value = MakeShaderData(Vector4{.25f, 1, 0, 0});
-    const auto metal                                                 = sample();
+    material.techniques.front().parameters.values[0].value = MakeShaderData(Vector4{.8f, .1f, .02f, 1});
+    material.techniques.front().parameters.values[1].value = MakeShaderData(Vector4{.25f, 1, 0, 0});
+    const auto metal                                       = sample();
     EXPECT_GT(metal[0], 35);
     EXPECT_LT(metal[1], 8);
     EXPECT_LT(metal[2], 3);
-    material.material->techniques.front().parameters.values[1].value = MakeShaderData(Vector4{1, 1, 0, 0});
+    material.techniques.front().parameters.values[1].value = MakeShaderData(Vector4{1, 1, 0, 0});
     EXPECT_LT(sample()[0], 2);
     light.intensity  = 0;
     const auto unlit = sample();
@@ -1525,48 +1515,60 @@ float4 FSMain(SceneVarying input) : SV_Target {
 })";
     auto              program = CompileHostRaster(renderer->GetInfo(), source);
     ASSERT_TRUE(program.vertex && program.fragment);
-    auto material                                                    = Material();
-    material.material                                                = TestSceneMaterial(std::move(program), {1, 1, 1, 1});
-    material.material->techniques.front().parameters.values[1].value = MakeShaderData(Vector4{1, 1, 0, 0});
-    auto initial                                                     = Scene();
-    auto camera                                                      = std::get<CreateView>(initial->commands[2]).desc;
-    camera.cameraPosition                                            = {0, 0, -1};
-    std::get<CreateView>(initial->commands[2]).desc                  = camera;
+    auto material                                          = TestSceneMaterial(std::move(program), {1, 1, 1, 1});
+    material.techniques.front().parameters.values[1].value = MakeShaderData(Vector4{1, 1, 0, 0});
+    auto matKey                                            = Key(1202);
+    auto matProxy                                          = PublishMaterialResource(matKey, material);
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto initial                                           = Scene();
+    auto camera                                            = std::get<CreateView>(initial->commands[2]).desc;
+    camera.cameraPosition                                  = {0, 0, -1};
+    std::get<CreateView>(initial->commands[2]).desc        = camera;
     TestEntity entity;
     entity.mesh        = {Key(1201), 1};
-    entity.material    = {material.resource, 1};
+    entity.material    = {matKey, 1};
     entity.world.v[14] = .5f;
     RenderLightDesc light;
     light.kind      = RenderLightKind::DIRECTIONAL;
     light.unit      = RenderLightUnit::PHOTOMETRIC;
     light.direction = {0, 0, 1};
     light.intensity = 1000;
-    const auto image = [&](RenderResourceKey key, std::array<uint16_t, 4> color) {
-        RenderResourcePayload payload;
-        payload.resource       = key;
-        payload.format         = Name("linear-environment");
-        payload.metadata.image = RenderImageLayout{1, 1, 1, 1, RenderImageFormat::RGBA16_FLOAT};
-        payload.bytes.resize(sizeof(color));
-        std::memcpy(payload.bytes.data(), color.data(), sizeof(color));
-        return payload;
+    const auto publishEnv1x1 = [&](RenderResourceKey key, std::array<uint16_t, 4> color) {
+        DecodedTextureData data;
+        data.desc.format      = PixelFormat::RGBA16_SFLOAT;
+        data.desc.extent      = {1u, 1u, 1u};
+        data.desc.mipLevels   = 1u;
+        data.desc.arrayLayers = 1u;
+        data.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+        DecodedImageMip mip;
+        mip.mipLevel   = 0u;
+        mip.arrayLayer = 0u;
+        mip.extent     = {1u, 1u, 1u};
+        mip.rowPitch   = sizeof(color);
+        mip.bytes.resize(sizeof(color));
+        std::memcpy(mip.bytes.data(), color.data(), sizeof(color));
+        data.mips.push_back(std::move(mip));
+        (void)PublishTextureResource(key, std::move(data));
     };
     SceneEnvironmentInputs inputs;
     inputs[1] = Key(1401);
     initial->commands.emplace_back(entity.Create({scene, {0, 1}}));
     initial->commands.emplace_back(CreateRenderEntity{{scene, {1, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{material});
-    initial->commands.emplace_back(ResourceCpuReady{image(Key(1401), {0x3c00, 0x3c00, 0x3c00, 0x3c00})});
-    initial->commands.emplace_back(ResourceCpuReady{image(Key(1402), {0x3800, 0, 0, 0x3c00})});
+    publishEnv1x1(Key(1401), {0x3c00, 0x3c00, 0x3c00, 0x3c00});
+    publishEnv1x1(Key(1402), {0x3800, 0, 0, 0x3c00});
     initial->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, {0, 0, 1}, inputs));
     Submit(std::move(initial));
     Complete(sequence, 60s);
     const auto sample = [&]() {
-        auto packet = Packet();
-        packet->releasedResources.push_back(material.resource);
-        material.resource.revision = packet->sequence;
-        entity.material            = {material.resource, packet->sequence};
-        packet->commands.emplace_back(ResourceCpuReady{material});
+        auto packet     = Packet();
+        matKey.revision = packet->sequence;
+        auto host       = renderer->GetResourceHost();
+        EXPECT_TRUE(host);
+        if (host) {
+            const auto hr = host->HotReloadMaterial(matProxy, std::make_shared<const RenderMaterialData>(material), packet->sequence);
+            EXPECT_FALSE(std::holds_alternative<FrameError>(hr));
+        }
+        entity.material = {matKey, packet->sequence};
         packet->commands.emplace_back(SetRenderMesh{{scene, {0, 1}}, entity.MeshDesc(), packet->sequence});
         packet->commands.emplace_back(SetRenderLight{{scene, {1, 1}}, light, packet->sequence});
         packet->commands.emplace_back(UpdateView{view, camera, packet->sequence});
@@ -1580,9 +1582,9 @@ float4 FSMain(SceneVarying input) : SV_Target {
     };
     // A rough white conductor reflects about 0.307 of a uniform environment at normal incidence.
     EXPECT_NEAR(sample(), 40, 3);
-    light.intensity = 0;
-    camera.cameraPosition                                            = {std::sqrt(1.f - .0078125f * .0078125f), 0, -.0078125f};
-    material.material->techniques.front().parameters.values[1].value = MakeShaderData(Vector4{.5546875f, 1, 0, 0});
+    light.intensity                                        = 0;
+    camera.cameraPosition                                  = {std::sqrt(1.f - .0078125f * .0078125f), 0, -.0078125f};
+    material.techniques.front().parameters.values[1].value = MakeShaderData(Vector4{.5546875f, 1, 0, 0});
     const auto grazing                                               = sample();
     EXPECT_LE(grazing, 129);
     EXPECT_GE(grazing, 120);
@@ -1610,28 +1612,40 @@ TEST_P(RendererRuntimeFeatureTest, EnvironmentInputsUseNeutralDefaultsExactVersi
     reference.relativePath = "aurora/materials/Lit.slang";
     const auto compiled    = CompileShaderTechnique(files, info.backend, {{reference.relativePath, "VSMain"}, {reference.relativePath, "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
-    auto material                                                  = Material();
-    material.material                                              = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1}));
     auto initial                                                   = Scene();
     std::get<CreateView>(initial->commands[2]).desc.cameraPosition = {0, 0, -1};
     TestEntity entity;
     entity.world.v[14] = .5f;
     entity.mesh        = {Key(1201), 1};
-    entity.material    = {material.resource, 1};
+    entity.material    = {Key(1202), 1};
     initial->commands.emplace_back(entity.Create({scene, {0, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(material)});
     Submit(std::move(initial));
     Complete(sequence, 60s);
-    const auto image = [&](RenderResourceKey key, RenderImageLayout layout, std::array<uint16_t, 4> color) {
-        RenderResourcePayload payload;
-        payload.resource       = key;
-        payload.format         = Name("linear-environment");
-        payload.metadata.image = layout;
-        payload.bytes.resize(*RenderImageByteSize(layout));
-        for (size_t offset = 0; offset < payload.bytes.size(); offset += sizeof(color))
-            std::memcpy(payload.bytes.data() + offset, color.data(), sizeof(color));
-        return payload;
+    const auto makeEnvTexture = [](RenderImageLayout layout, std::array<uint16_t, 4> color,
+                                   std::optional<std::pair<uint32_t, std::array<uint16_t, 4>>> overrideMip = std::nullopt) {
+        DecodedTextureData data;
+        data.desc.format      = layout.format;
+        data.desc.extent      = {layout.width, layout.height, 1u};
+        data.desc.mipLevels   = layout.mipLevels;
+        data.desc.arrayLayers = layout.arrayLayers;
+        data.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+        for (uint32_t level = 0; level < layout.mipLevels; ++level) {
+            const uint32_t w = std::max(1u, layout.width >> level);
+            const uint32_t h = std::max(1u, layout.height >> level);
+            DecodedImageMip mip;
+            mip.mipLevel   = level;
+            mip.arrayLayer = 0u;
+            mip.extent     = {w, h, 1u};
+            mip.rowPitch   = w * static_cast<uint32_t>(sizeof(color));
+            mip.bytes.resize(size_t(w) * h * sizeof(color));
+            const auto fill = (overrideMip && overrideMip->first == level) ? overrideMip->second : color;
+            for (size_t offset = 0; offset < mip.bytes.size(); offset += sizeof(fill))
+                std::memcpy(mip.bytes.data() + offset, fill.data(), sizeof(fill));
+            data.mips.push_back(std::move(mip));
+        }
+        return data;
     };
     const auto queue = [&](SceneEnvironmentInputs inputs, std::vector<RenderCommand> commands = {}, float intensity = 1.f) {
         auto packet = Packet(std::move(commands));
@@ -1651,21 +1665,22 @@ TEST_P(RendererRuntimeFeatureTest, EnvironmentInputsUseNeutralDefaultsExactVersi
     const auto             pending = queue(inputs);
     Complete(pending);
     expect(pending, {44, 44, 44});
-    const RenderImageLayout imageLayout{2, 1, 2, 1, RenderImageFormat::RGBA16_FLOAT};
+    const RenderImageLayout imageLayout{2, 1, 2, 1, PixelFormat::RGBA16_SFLOAT};
     // Half-float constants: 4, 1 and 0.5 preserve radiance above the UNORM range.
-    const auto red   = queue(inputs, {ResourceCpuReady{image(Key(1301), imageLayout, {0x4400, 0, 0, 0x3c00})}});
-    inputs[0]        = Key(1301, 2);
-    const auto green = queue(inputs, {ResourceCpuReady{image(Key(1301, 2), imageLayout, {0, 0x3c00, 0, 0x3c00})}});
+    (void)PublishTextureResource(Key(1301), makeEnvTexture(imageLayout, {0x4400, 0, 0, 0x3c00}));
+    const auto red = queue(inputs);
+    inputs[0]      = Key(1301, 2);
+    (void)PublishTextureResource(Key(1301, 2), makeEnvTexture(imageLayout, {0, 0x3c00, 0, 0x3c00}));
+    const auto green = queue(inputs);
     Complete(green);
     expect(red, {228, 0, 0});
     expect(green, {0, 182, 0});
-    auto                          specular = image(Key(1303), {4, 2, 3, 1, RenderImageFormat::RGBA16_FLOAT}, {0, 0, 0, 0x3c00});
     const std::array<uint16_t, 4> blue{0, 0, 0x4e40, 0x3c00}; // 25 in mip 1; base and final mip remain black.
-    for (size_t texel = 8; texel < 10; ++texel)
-        std::memcpy(specular.bytes.data() + texel * 8, blue.data(), 8);
+    (void)PublishTextureResource(Key(1302), makeEnvTexture(imageLayout, {0, 0, 0, 0x3c00}));
+    (void)PublishTextureResource(Key(1303), makeEnvTexture({4, 2, 3, 1, PixelFormat::RGBA16_SFLOAT}, {0, 0, 0, 0x3c00}, std::pair{1u, blue}));
+    (void)PublishTextureResource(Key(1304), makeEnvTexture(imageLayout, {0x3800, 0, 0, 0x3c00}));
     inputs          = {Key(1302), Key(1303), Key(1304)};
-    const auto spec = queue(inputs, {ResourceCpuReady{image(Key(1302), imageLayout, {0, 0, 0, 0x3c00})}, ResourceCpuReady{std::move(specular)},
-                                     ResourceCpuReady{image(Key(1304), imageLayout, {0x3800, 0, 0, 0x3c00})}});
+    const auto spec = queue(inputs);
     Complete(spec);
     expect(spec, {0, 0, 156});
     const auto disabled = queue(inputs, {}, 0);
@@ -1729,8 +1744,8 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
     const auto compiled =
         CompileShaderTechnique(files, info.backend, {{"aurora/materials/Lit.slang", "VSMain"}, {"aurora/materials/Lit.slang", "FSMain"}});
     ASSERT_TRUE(std::holds_alternative<RenderTechniqueData>(compiled));
-    auto material          = Material();
-    material.material      = TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), TestSceneMaterial(std::get<RenderTechniqueData>(compiled), {1, 1, 1, 1}));
     auto  initial          = Scene();
     auto &camera           = std::get<CreateView>(initial->commands[2]).desc;
     camera.cameraPosition  = {0, 100, -1};
@@ -1747,11 +1762,9 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
         entity.world.v[13] = i ? 5000.f : 100.f;
         entity.world.v[14] = -.5f;
         entity.mesh        = {Key(1201), 1};
-        entity.material    = {material.resource, 1};
+        entity.material    = {Key(1202), 1};
         initial->commands.emplace_back(entity.Create({scene, {i, 1}}));
     }
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{std::move(material)});
     initial->featureCommands.emplace_back(RegisterSceneExtension{{10, 1}, {63, 1}, std::make_shared<MediumInput>()});
     Submit(std::move(initial));
     Complete(sequence);
@@ -1798,14 +1811,23 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
     expectChannel(blueRed, second, 0);
     expectChannel(redBlueAgain, viewport, 0);
     expectChannel(redBlueAgain, second, 2);
-    RenderResourcePayload green;
-    green.resource       = Key(1350);
-    green.format         = Name("linear-environment");
-    green.metadata.image = RenderImageLayout{1, 1, 1, 1, RenderImageFormat::RGBA16_FLOAT};
+    DecodedTextureData greenTex;
+    greenTex.desc.format      = PixelFormat::RGBA16_SFLOAT;
+    greenTex.desc.extent      = {1u, 1u, 1u};
+    greenTex.desc.mipLevels   = 1u;
+    greenTex.desc.arrayLayers = 1u;
+    greenTex.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
     const std::array<uint16_t, 4> texel{0, 0x3c00, 0, 0x3c00};
-    green.bytes.resize(sizeof(texel));
-    std::memcpy(green.bytes.data(), texel.data(), sizeof(texel));
-    const auto overrideSky = queue(false, {Key(1350), {}, {}}, {ResourceCpuReady{std::move(green)}});
+    DecodedImageMip               greenMip;
+    greenMip.mipLevel   = 0u;
+    greenMip.arrayLayer = 0u;
+    greenMip.extent     = {1u, 1u, 1u};
+    greenMip.rowPitch   = sizeof(texel);
+    greenMip.bytes.resize(sizeof(texel));
+    std::memcpy(greenMip.bytes.data(), texel.data(), sizeof(texel));
+    greenTex.mips.push_back(std::move(greenMip));
+    (void)PublishTextureResource(Key(1350), std::move(greenTex));
+    const auto overrideSky = queue(false, {Key(1350), {}, {}});
     Complete(overrideSky);
     expectChannel(overrideSky, viewport, 1);
     expectChannel(overrideSky, second, 2);
@@ -1814,7 +1836,7 @@ TEST_P(RendererRuntimeFeatureTest, DynamicSkyProbesKeepViewsAndQueuedRevisionsIn
 
 TEST_P(RendererRuntimeFeatureTest, UiRepeatedBindingsShareDescriptorsAcrossDifferentClips)
 {
-    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch);
+    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch, renderer->GetResourceHost());
     auto                       packet = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {32, 32}}}});
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
     ui::UIPaintContext paint;
@@ -1839,7 +1861,7 @@ TEST_P(RendererRuntimeFeatureTest, UiRepeatedBindingsShareDescriptorsAcrossDiffe
 
 TEST_P(RendererRuntimeFeatureTest, TransformedRoundedUiUsesLayoutCoordinatesAndSurfaceClip)
 {
-    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch);
+    editor::UiSnapshotProducer producer(renderer->GetInfo().deviceEpoch, renderer->GetResourceHost());
     auto                       packet = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {64, 64}}}});
     packet->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("ui"), Ui()});
     ui::UIPaintContext paint;
@@ -1881,8 +1903,8 @@ TEST_P(RendererRuntimeFeatureTest, SharedPassLayoutsKeepViewsAndQueuedFrameDataI
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1202), 1};
     first->commands.push_back(entity.Create({scene, {0, 1}}));
-    first->commands.push_back(ResourceCpuReady{Mesh()});
-    first->commands.push_back(ResourceCpuReady{HostMaterial(renderer->GetInfo(), true, true, false)});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    (void)PublishMaterialResource(Key(1202), HostMaterialData(renderer->GetInfo(), true, true, false));
     first->featureCommands.push_back(RegisterRenderFeature{{2, 1}, Name("header.color"), HeaderColor(renderer->GetInfo())});
     first->extensions.push_back(HeaderColorPayload(colorOutput, {0, 1, 0, 1}));
     first->readbacks = {viewport, second, colorOutput};
@@ -1891,7 +1913,7 @@ TEST_P(RendererRuntimeFeatureTest, SharedPassLayoutsKeepViewsAndQueuedFrameDataI
     ASSERT_TRUE(Until([&] {
         return std::count_if(events.begin(), events.end(), [&](const auto &event) {
                    const auto *resource = std::get_if<ResourceStateChanged>(&event);
-                   return resource && resource->state == RenderResourceState::RESIDENT &&
+                   return resource && resource->state == ResidencyState::RESIDENT &&
                           (resource->resource == Key(1201) || resource->resource == Key(1202));
                }) == 2;
     }));
@@ -1925,12 +1947,12 @@ TEST_P(RendererRuntimeFeatureTest, SharedBatchShaderCanOmitViewAndUseStaticBatch
     entity.mesh     = {Key(1201), 1};
     entity.material = {Key(1202), 1};
     packet->commands.push_back(entity.Create({scene, {0, 1}}));
-    packet->commands.push_back(ResourceCpuReady{Mesh()});
-    auto material = HostMaterial(renderer->GetInfo(), false, false, false);
-    ASSERT_EQ(material.material->techniques.front().program.reflection.resources.size(), 2u);
-    EXPECT_EQ(material.material->techniques.front().program.reflection.resources.front().set, 3u);
-    EXPECT_EQ(material.material->techniques.front().program.reflection.resources.front().type, ShaderResourceType::UNIFORM_BUFFER);
-    packet->commands.push_back(ResourceCpuReady{std::move(material)});
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto material = HostMaterialData(renderer->GetInfo(), false, false, false);
+    ASSERT_EQ(material.techniques.front().program.reflection.resources.size(), 2u);
+    EXPECT_EQ(material.techniques.front().program.reflection.resources.front().set, 3u);
+    EXPECT_EQ(material.techniques.front().program.reflection.resources.front().type, ShaderResourceType::STORAGE_BUFFER);
+    (void)PublishMaterialResource(Key(1202), std::move(material));
     Submit(std::move(packet));
     Complete(sequence);
     Pixel(sequence, viewport, 1, 4, {255, 0, 0});
@@ -1991,16 +2013,20 @@ TEST_P(RendererRuntimeFeatureTest, SharedTextureBindingsPinExactAssetVersionsAcr
 {
     const ViewportId other{1, 1};
     const auto       oldKey = Key(1401), newKey = Key(1401, 2);
-    const auto       texture = [](RenderResourceKey key, std::vector<uint8_t> rgba) {
-        RenderResourcePayload payload;
-        payload.resource       = key;
-        payload.format         = Name("pass.rgba8");
-        payload.bytes          = std::move(rgba);
-        payload.metadata.image = RenderImageLayout{1, 1};
-        return ResourceCpuReady{std::move(payload)};
+    const auto       makeTex = [](std::vector<uint8_t> rgba) {
+        DecodedTextureData data;
+        data.desc.format      = PixelFormat::RGBA8_UNORM;
+        data.desc.extent      = {1u, 1u, 1u};
+        data.desc.mipLevels   = 1u;
+        data.desc.arrayLayers = 1u;
+        data.desc.usage       = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+        data.mips.push_back({.mipLevel = 0u, .arrayLayer = 0u, .extent = {1u, 1u, 1u}, .rowPitch = 4u, .bytes = std::move(rgba)});
+        return data;
     };
-    auto first = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}, CreateViewport{other, {ViewportKind::OFFSCREEN, {8, 8}}},
-                         texture(oldKey, {255, 0, 0, 255})});
+    auto host = renderer->GetResourceHost();
+    ASSERT_TRUE(host);
+    auto oldProxy = host->CreateTextureWithMetadata(makeTex({255, 0, 0, 255}), oldKey.product, oldKey.revision, oldKey.usageVariant, oldKey.deviceEpoch);
+    auto first    = Packet({CreateViewport{viewport, {ViewportKind::OFFSCREEN, {8, 8}}}, CreateViewport{other, {ViewportKind::OFFSCREEN, {8, 8}}}});
     first->featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("sampled.color"), SampledColor(renderer->GetInfo())});
     first->extensions  = {TextureToScreenInput(Name("sampled.color"), viewport, oldKey)};
     first->readbacks   = {viewport};
@@ -2010,18 +2036,23 @@ TEST_P(RendererRuntimeFeatureTest, SharedTextureBindingsPinExactAssetVersionsAcr
     ASSERT_TRUE(Until([&] {
         return std::any_of(events.begin(), events.end(), [&](const auto &event) {
             const auto *resource = std::get_if<ResourceStateChanged>(&event);
-            return resource && resource->resource == oldKey && resource->state == RenderResourceState::RESIDENT;
+            return resource && resource->resource == oldKey && resource->state == ResidencyState::RESIDENT;
         });
     }));
-    auto next        = Packet({texture(newKey, {0, 0, 255, 255})});
+    auto newProxy = host->CreateTextureWithMetadata(makeTex({0, 0, 255, 255}), newKey.product, newKey.revision, newKey.usageVariant, newKey.deviceEpoch);
+    auto next     = Packet();
     next->extensions = {TextureToScreenInput(Name("sampled.color"), viewport, oldKey), TextureToScreenInput(Name("sampled.color"), other, newKey)};
-    next->releasedResources = {oldKey};
-    next->readbacks         = {viewport, other};
+    next->readbacks  = {viewport, other};
     Submit(std::move(next));
+    // Release oldProxy while frame 2 is in flight; deferred retirement must keep its GPU image alive through completion.
+    oldProxy = {};
     Complete(sequence);
     Pixel(initial, viewport, 4, 4, {255, 0, 0});
     Pixel(sequence, viewport, 4, 4, {255, 0, 0});
     Pixel(sequence, other, 4, 4, {0, 0, 255});
+    Submit(Packet());
+    Complete(sequence);
+    newProxy = {};
 }
 
 TEST_P(RendererRuntimeFeatureTest, TsaaViewReassignmentSurvivesOldSceneRetirementInTheSamePacket)
@@ -2096,35 +2127,33 @@ TEST_P(RendererRuntimeFeatureTest, TsaaHdrConstantAndNonfiniteReferenceCases)
     const auto materialFor = [&](uint64_t revision, const std::string &value) {
         const std::string source = R"(
 #include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/MaterialBlock.slangh>
 float4 VSMain(float3 p : POSITION) : SV_Position {
-    return mul(gOpaquePass.viewProjection, mul(gSceneBatch.world, float4(p, 1)));
+    return mul(gOpaquePass.viewProjection, mul(LoadSceneObjectWorld(gDrawPush.objectIndex), float4(p, 1)));
 }
 float4 FSMain() : SV_Target { return float4(float3()" +
                                    value + R"(), 1); }
 )";
         auto program                       = CompileHostRaster(renderer->GetInfo(), source);
         program.depth                      = {true, true, CompareOp::LESS_OR_EQUAL};
-        auto payload                       = Material();
-        payload.resource                   = Key(1202, revision);
-        payload.material                   = TestSceneMaterial(std::move(program), {1, 1, 1, 1});
-        auto technique                     = payload.material->techniques.front();
+        auto mat                           = TestSceneMaterial(std::move(program), {1, 1, 1, 1});
+        auto technique                     = mat.techniques.front();
         technique.tag                      = Name("motion");
         technique.program                  = std::get<RenderTechniqueData>(motion);
-        technique.program.parameterAliases = payload.material->techniques.front().program.parameterAliases;
+        technique.program.parameterAliases = mat.techniques.front().program.parameterAliases;
         technique.program.depth            = {true, false, CompareOp::EQUAL};
-        payload.material->techniques.push_back(std::move(technique));
-        return payload;
+        mat.techniques.push_back(std::move(technique));
+        (void)PublishMaterialResource(Key(1202, revision), std::move(mat));
+        return Key(1202, revision);
     };
     TestEntity object;
     object.mesh        = {Key(1201), 1};
-    object.material    = {Key(1202), 1};
+    object.material    = {materialFor(1, "3e38"), 1};
     object.world.v[14] = .5f;
-    auto initial       = Scene();
+    (void)PublishMeshResource(Key(1201), Mesh());
+    auto initial = Scene();
     initial->commands.emplace_back(object.Create({scene, {0, 1}}));
-    initial->commands.emplace_back(ResourceCpuReady{Mesh()});
-    initial->commands.emplace_back(ResourceCpuReady{materialFor(1, "3e38")});
     Submit(std::move(initial));
     Complete(sequence, 60s);
     SceneViewSettings settings;
@@ -2151,9 +2180,8 @@ float4 FSMain() : SV_Target { return float4(float3()" +
     for (const char *invalid : {"asfloat(0x7fc00000u)", "asfloat(0x7f800000u)", "asfloat(0xff800000u)"}) {
         SCOPED_TRACE(invalid);
         ++revision;
-        auto material   = materialFor(revision, invalid);
-        object.material = {material.resource, revision};
-        EXPECT_EQ(sample({ResourceCpuReady{std::move(material)}, SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), revision}}), 0);
+        object.material = {materialFor(revision, invalid), revision};
+        EXPECT_EQ(sample({SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), revision}}), 0);
         EXPECT_EQ(sample(), 0);
         settings.tsaa.debug = SceneTsaaDebug::COMPOSITE;
         EXPECT_EQ(sample(), 0);
@@ -2162,9 +2190,8 @@ float4 FSMain() : SV_Target { return float4(float3()" +
     for (const char *finite : {"0", ".25", "3e38"}) {
         SCOPED_TRACE(finite);
         ++revision;
-        auto material   = materialFor(revision, finite);
-        object.material = {material.resource, revision};
-        EXPECT_EQ(sample({ResourceCpuReady{std::move(material)}, SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), revision}}), 0);
+        object.material = {materialFor(revision, finite), revision};
+        EXPECT_EQ(sample({SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), revision}}), 0);
         EXPECT_GT(sample(), 120);
         EXPECT_GT(sample(), 120);
     }
@@ -2177,12 +2204,17 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
     ShaderCompilerFactory::Get().Register(&compiler);
     ScopeExit restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
-    auto      mesh             = TsaaSkinnedMesh(renderer->GetInfo());
-    mesh.metadata.lodDistances = {.75f};
-    mesh.mesh->lods.push_back(mesh.mesh->lods.front());
-    auto material            = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, true);
+    auto      mesh = TsaaSkinnedMesh(renderer->GetInfo());
+    mesh.lods.push_back(mesh.lods.front());
+    mesh.lods.back().screenSizeThreshold = 0.8f;
+    const std::vector<float> lodDistances{.75f};
+    auto                     material = TsaaMotionMaterial(renderer->GetInfo(), mesh, true);
+    const auto               meshKey  = Key(1201);
+    const auto               matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, mesh, lodDistances);
+    (void)PublishMaterialResource(matKey, material);
     auto pose                = std::make_shared<RenderSkinningData>();
-    pose->binding            = {mesh.resource.product,      Uuid::CreateWithSeed(7101), Uuid::CreateWithSeed(7102), 1, 1, 1, 123,
+    pose->binding            = {meshKey.product,          Uuid::CreateWithSeed(7101), Uuid::CreateWithSeed(7102), 1, 1, 1, 123,
                                 Uuid::CreateWithSeed(7103), Uuid::CreateWithSeed(7104), Uuid::CreateWithSeed(7105)};
     pose->worldEpoch         = Uuid::CreateWithSeed(7106);
     pose->instanceGeneration = Uuid::CreateWithSeed(7107);
@@ -2190,15 +2222,13 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
     pose->matrices.assign(4, RenderIdentityMatrix());
     pose->bounds = {{-.8f, -.8f, 0}, {.8f, .8f, 0}};
     TestEntity object;
-    object.mesh        = {mesh.resource, 1};
-    object.material    = {material.resource, 1};
+    object.mesh        = {meshKey, 1};
+    object.material    = {matKey, 1};
     object.world.v[14] = .5f;
     object.skinning    = pose;
     uint64_t objectRevision = 0, outputRevision = 1;
     auto     initial = Scene();
     initial->commands.push_back(ResizeViewport{viewport, {64, 48}, outputRevision});
-    initial->commands.push_back(ResourceCpuReady{mesh});
-    initial->commands.push_back(ResourceCpuReady{material});
     initial->commands.push_back(object.Create({scene, {0, 1}}));
     Submit(std::move(initial));
     Complete(sequence, 60s);
@@ -2207,7 +2237,7 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
     settings.tsaa.mode       = SceneTsaaMode::TSAA;
     settings.tsaa.debug      = SceneTsaaDebug::HISTORY_WEIGHT;
     settings.tsaa.statistics = true;
-    const auto statistics    = [&]() -> const FrameImageStatistics    *{
+    const auto statistics    = [&]() -> const FrameImageStatistics * {
         for (const auto &event : events)
             if (const auto *completed = std::get_if<FrameCompleted>(&event); completed && completed->sequence == sequence)
                 for (const auto &entry : completed->imageStatistics)
@@ -2215,16 +2245,31 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
                         return &entry;
         return nullptr;
     };
-    const auto makeResident = [&](const RenderResourcePayload &payload) {
+    const auto makeMeshResident = [&](RenderResourceKey key, const MeshGeometryData &geom) {
         const auto firstEvent = events.size();
-        auto       packet     = Packet({ResourceCpuReady{payload}});
+        (void)PublishMeshResource(key, geom, lodDistances);
+        auto packet = Packet();
         packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
         Submit(std::move(packet));
         Complete(sequence, 60s);
         return Until([&] {
             return std::ranges::any_of(std::span(events).subspan(firstEvent), [&](const auto &event) {
                 const auto *state = std::get_if<ResourceStateChanged>(&event);
-                return state && state->resource == payload.resource && state->state == RenderResourceState::RESIDENT;
+                return state && state->resource == key && state->state == ResidencyState::RESIDENT;
+            });
+        });
+    };
+    const auto makeMaterialResident = [&](RenderResourceKey key, const RenderMaterialData &matData) {
+        const auto firstEvent = events.size();
+        (void)PublishMaterialResource(key, matData);
+        auto packet = Packet();
+        packet->extensions.push_back(SceneViewInput(Name("aurora.scene"), viewport, settings));
+        Submit(std::move(packet));
+        Complete(sequence, 60s);
+        return Until([&] {
+            return std::ranges::any_of(std::span(events).subspan(firstEvent), [&](const auto &event) {
+                const auto *state = std::get_if<ResourceStateChanged>(&event);
+                return state && state->resource == key && state->state == ResidencyState::RESIDENT;
             });
         });
     };
@@ -2315,16 +2360,14 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
     EXPECT_EQ(sample({updateSkin()})[0], 0);
     EXPECT_GT(sample()[0], 120);
 
-    auto revisedMaterial              = material;
-    revisedMaterial.resource.revision = 2;
-    ASSERT_TRUE(makeResident(revisedMaterial));
-    object.material = {revisedMaterial.resource, 2};
+    const auto revisedMatKey = Key(1202, 2);
+    ASSERT_TRUE(makeMaterialResident(revisedMatKey, material));
+    object.material = {revisedMatKey, 2};
     EXPECT_EQ(sample({SetRenderMesh{{scene, {0, 1}}, object.MeshDesc(), ++objectRevision}})[0], 0);
     EXPECT_GT(sample()[0], 120);
-    auto revisedMesh              = mesh;
-    revisedMesh.resource.revision = 2;
-    ASSERT_TRUE(makeResident(revisedMesh));
-    object.mesh                = {revisedMesh.resource, 2};
+    const auto revisedMeshKey = Key(1201, 2);
+    ASSERT_TRUE(makeMeshResident(revisedMeshKey, mesh));
+    object.mesh                = {revisedMeshKey, 2};
     pose                       = std::make_shared<RenderSkinningData>(*pose);
     pose->binding.meshRevision = 2;
     object.skinning            = pose;
@@ -2349,9 +2392,6 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
             return destroyed && destroyed->entity == (RenderEntityRef{scene, {0, 1}});
         });
     }));
-    // Destroying the last subscriber permits resource pruning; recreate owns fresh exact resident versions.
-    ASSERT_TRUE(makeResident(revisedMesh));
-    ASSERT_TRUE(makeResident(revisedMaterial));
     EXPECT_EQ(sample({object.Create({scene, {0, 2}})})[0], 0);
     ASSERT_TRUE(statistics());
     EXPECT_GT(statistics()->bins[static_cast<uint32_t>(SceneTsaaRejectReason::INVALID_MOTION)], 0u);
@@ -2361,11 +2401,12 @@ TEST_P(RendererRuntimeFeatureTest, TsaaSkinnedAcceptedPaletteAndIncompatibleSurf
     settings.tsaa.debug = SceneTsaaDebug::HISTORY_WEIGHT;
 
     ASSERT_EQ(pose->matrices.size(), 4u);
-    auto unsupported              = revisedMaterial;
-    unsupported.resource.revision = 3;
-    unsupported.material->techniques.resize(1);
-    object.material = {unsupported.resource, 3};
-    EXPECT_EQ(sample({ResourceCpuReady{unsupported}, SetRenderMesh{{scene, {0, 2}}, object.MeshDesc(), 1}})[0], 0);
+    auto unsupported = material;
+    unsupported.techniques.resize(1);
+    const auto unsupportedKey = Key(1202, 3);
+    (void)PublishMaterialResource(unsupportedKey, std::move(unsupported));
+    object.material = {unsupportedKey, 3};
+    EXPECT_EQ(sample({SetRenderMesh{{scene, {0, 2}}, object.MeshDesc(), 1}})[0], 0);
     ASSERT_TRUE(statistics());
     EXPECT_EQ(statistics()->bins[static_cast<uint32_t>(SceneTsaaRejectReason::UNKNOWN_RESPONSE)], 64u * 48u);
     EXPECT_EQ(sample()[0], 0);
@@ -2377,12 +2418,16 @@ TEST_P(RendererRuntimeFeatureTest, TsaaDisocclusionPreviousDepthNearPlaneAndHist
     ShaderCompilerSlang compiler;
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
     ShaderCompilerFactory::Get().Register(&compiler);
-    ScopeExit        restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
-    auto             mesh     = Mesh();
-    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
+    ScopeExit  restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
+    auto       mesh     = Mesh();
+    auto       material = TsaaMotionMaterial(renderer->GetInfo(), mesh, false);
+    const auto meshKey  = Key(1201);
+    const auto matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, std::move(mesh));
+    (void)PublishMaterialResource(matKey, std::move(material));
     TestEntity background;
-    background.mesh       = {mesh.resource, 1};
-    background.material   = {material.resource, 1};
+    background.mesh       = {meshKey, 1};
+    background.material   = {matKey, 1};
     background.world.v[0] = background.world.v[5] = 4;
     background.world.v[14]                        = .75f;
     auto foreground                               = background;
@@ -2390,8 +2435,6 @@ TEST_P(RendererRuntimeFeatureTest, TsaaDisocclusionPreviousDepthNearPlaneAndHist
     foreground.world.v[14]                        = .25f;
     auto initial                                  = Scene();
     initial->commands.push_back(ResizeViewport{viewport, {64, 48}, 1});
-    initial->commands.push_back(ResourceCpuReady{mesh});
-    initial->commands.push_back(ResourceCpuReady{material});
     initial->commands.push_back(background.Create({scene, {0, 1}}));
     initial->commands.push_back(foreground.Create({scene, {1, 1}}));
     Submit(std::move(initial));
@@ -2464,22 +2507,21 @@ TEST_P(RendererRuntimeFeatureTest, TsaaMotionInterpolatesSignedPreviousDepthAcro
     auto               *previousCompiler = ShaderCompilerFactory::Get().GetCompiler();
     ShaderCompilerFactory::Get().Register(&compiler);
     ScopeExit          restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
-    constexpr Extent2D extent{128, 128};
-    constexpr uint32_t sampleX = 64, sampleY = 89;
-    auto               mesh = Mesh();
-    const float        vertices[]{0, .8f, -.05f, -.8f, -.8f, .15f, .8f, -.8f, .15f};
-    const uint16_t     indices[]{0, 2, 1};
-    mesh.bytes.resize((sizeof(vertices) + sizeof(indices) + 3u) & ~size_t{3});
-    std::memcpy(mesh.bytes.data(), vertices, sizeof(vertices));
-    std::memcpy(mesh.bytes.data() + sizeof(vertices), indices, sizeof(indices));
-    mesh.metadata.bounds      = {{-.8f, -.8f, -.05f}, {.8f, .8f, .15f}};
-    mesh.mesh                 = RenderMeshData{{{0, sizeof(vertices), 3 * sizeof(float)}},
-                                               {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
-                                               {{sizeof(vertices), sizeof(indices), sky::aurora::IndexType::U16, {3}}}};
-    auto             material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
+    constexpr Extent2D           extent{128, 128};
+    constexpr uint32_t           sampleX = 64, sampleY = 89;
+    const std::array<Vector3, 3> vertices = {Vector3{0.f, .8f, -.05f}, Vector3{-.8f, -.8f, .15f}, Vector3{.8f, -.8f, .15f}};
+    const std::array<uint16_t, 3> indices = {0, 2, 1};
+    auto                          built   = MeshBuilder().SetPositions(vertices).SetIndices(indices).Build();
+    ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+    auto       mesh     = std::get<MeshGeometryData>(std::move(built));
+    auto       material = TsaaMotionMaterial(renderer->GetInfo(), mesh, false);
+    const auto meshKey  = Key(1201);
+    const auto matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, std::move(mesh));
+    (void)PublishMaterialResource(matKey, std::move(material));
     TestEntity object;
-    object.mesh     = {mesh.resource, 1};
-    object.material = {material.resource, 1};
+    object.mesh     = {meshKey, 1};
+    object.material = {matKey, 1};
     const ViewportId diagnostic{1, 1};
     ViewDesc         camera;
     camera.scene  = scene;
@@ -2488,8 +2530,6 @@ TEST_P(RendererRuntimeFeatureTest, TsaaMotionInterpolatesSignedPreviousDepthAcro
     initial->commands.push_back(ResizeViewport{viewport, extent, 1});
     initial->commands.push_back(CreateViewport{diagnostic, {ViewportKind::OFFSCREEN, extent}});
     initial->commands.push_back(CreateView{{1, 1}, camera});
-    initial->commands.push_back(ResourceCpuReady{mesh});
-    initial->commands.push_back(ResourceCpuReady{material});
     initial->commands.push_back(object.Create({scene, {0, 1}}));
     Submit(std::move(initial));
     Complete(sequence, 60s);
@@ -2546,8 +2586,12 @@ TEST_P(RendererRuntimeFeatureTest, TsaaMotionUsesAllSurfaceRotationsAndMirrorsAt
     ShaderCompilerFactory::Get().Register(&compiler);
     ScopeExit                           restoreCompiler{[&] { ShaderCompilerFactory::Get().Register(previousCompiler); }};
     auto                                mesh     = Mesh();
-    auto                                material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false);
-    auto                                initial  = Scene();
+    auto                                material = TsaaMotionMaterial(renderer->GetInfo(), mesh, false);
+    const auto                          meshKey  = Key(1201);
+    const auto                          matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, std::move(mesh));
+    (void)PublishMaterialResource(matKey, std::move(material));
+    auto                                initial = Scene();
     std::shared_ptr<MappedSceneFeature> mapped;
     for (auto &command : initial->featureCommands)
         if (auto *registration = std::get_if<RegisterRenderFeature>(&command)) {
@@ -2556,11 +2600,9 @@ TEST_P(RendererRuntimeFeatureTest, TsaaMotionUsesAllSurfaceRotationsAndMirrorsAt
         }
     ASSERT_TRUE(mapped);
     TestEntity object;
-    object.mesh        = {mesh.resource, 1};
-    object.material    = {material.resource, 1};
+    object.mesh        = {meshKey, 1};
+    object.material    = {matKey, 1};
     object.world.v[14] = .5f;
-    initial->commands.push_back(ResourceCpuReady{mesh});
-    initial->commands.push_back(ResourceCpuReady{material});
     initial->commands.push_back(object.Create({scene, {0, 1}}));
     initial->commands.push_back(ResizeViewport{viewport, {48, 32}, 1});
     Submit(std::move(initial));

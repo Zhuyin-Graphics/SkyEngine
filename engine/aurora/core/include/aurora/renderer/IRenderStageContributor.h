@@ -83,6 +83,11 @@ namespace sky::aurora {
         {
             return SceneTemporalResponse::UNKNOWN;
         }
+        virtual bool WantsBuildWithoutPayload(ViewportId output) const noexcept
+        {
+            (void)output;
+            return false;
+        }
         virtual std::optional<RendererError> Validate(const FrameExtensionPayload &) const = 0;
         virtual FrameOperationResult OnPrepare(FrameFeaturePrepareContext &)
         {

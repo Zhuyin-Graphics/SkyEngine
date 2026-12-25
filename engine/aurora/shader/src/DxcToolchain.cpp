@@ -5,6 +5,7 @@
 #include "DxcToolchain.h"
 
 #include <aurora/shader/ShaderHash.h>
+#include <core/platform/Platform.h>
 #include <slang.h>
 
 #include <array>

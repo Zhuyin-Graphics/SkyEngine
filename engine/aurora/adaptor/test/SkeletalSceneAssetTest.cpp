@@ -4,7 +4,7 @@
 
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/renderer/ISkeletalRigSource.h>
 #include <aurora/rhi/VertexSemantic.h>
@@ -134,8 +134,12 @@ TEST_F(SkeletalSceneAssets, ProductionMaterialAndReferenceBindingNeedNoAnimation
     EXPECT_EQ(ready->binding->slotToBone.size(), 1u);
     EXPECT_EQ(ready->binding->slotToBone[0], 0u);
     EXPECT_EQ(ready->referenceModels.size(), 1u);
-    ASSERT_EQ(ready->geometry->payloads.size(), 2u);
-    const auto &techniques = ready->geometry->payloads[1]->material->techniques;
+    ASSERT_EQ(ready->geometry->meshes.size(), 1u);
+    ASSERT_EQ(ready->geometry->materials.size(), 1u);
+    const auto ops = source->GetResourceHost()->DrainPendingOps();
+    const auto matOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MATERIAL_TEMPLATE && op.materialData; });
+    ASSERT_NE(matOp, ops.end());
+    const auto &techniques = matOp->materialData->techniques;
     ASSERT_EQ(techniques.size(), 2u);
     for (const auto &technique : techniques) {
         const auto found = std::ranges::find(technique.program.reflection.resources, std::string("gSkinningPalette"), &ShaderResource::name);
@@ -162,16 +166,19 @@ TEST_F(SkeletalSceneAssets, OddTriangleIndexCountPadsUploadWithoutChangingDrawRa
     data.subMeshes    = {{0, 3, 0}};
     const auto result = Resolve();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneSkeletalResources>>(result));
-    const auto &payload = *std::get<std::shared_ptr<const SceneSkeletalResources>>(result)->geometry->payloads.front();
-    ASSERT_TRUE(payload.mesh);
-    const auto &lod = payload.mesh->lods.front();
-    EXPECT_EQ(payload.bytes.size() % 4, 0u);
+    const auto ops = source->GetResourceHost()->DrainPendingOps();
+    const auto meshOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MESH && op.meshData; });
+    ASSERT_NE(meshOp, ops.end());
+    const auto &geom = *meshOp->meshData;
+    const auto  renderMesh = geom.ToRenderMeshData();
+    const auto &lod = renderMesh.lods.front();
+    EXPECT_EQ(geom.indexBytes.size() % 4, 0u);
     EXPECT_EQ(lod.size, 6u);
     EXPECT_EQ(lod.command.indexCount, 3u);
     EXPECT_EQ(lod.sections.front().indexCount, 3u);
-    EXPECT_EQ(payload.bytes.size(), lod.offset + lod.size + 2);
-    EXPECT_EQ(std::memcmp(payload.bytes.data() + lod.offset, data.indexData.data(), data.indexSize), 0);
-    EXPECT_EQ(payload.bytes.back(), 0);
+    EXPECT_EQ(geom.indexBytes.size(), lod.offset + lod.size + 2);
+    EXPECT_EQ(std::memcmp(geom.indexBytes.data() + lod.offset, data.indexData.data(), data.indexSize), 0);
+    EXPECT_EQ(geom.indexBytes.back(), 0);
 }
 
 TEST_F(SkeletalSceneAssets, ProductsOnlySelectionRetainsPipelineAndCompleteVertexInputs)
@@ -203,12 +210,15 @@ TEST_F(SkeletalSceneAssets, ProductsOnlySelectionRetainsPipelineAndCompleteVerte
     if (const auto *failure = std::get_if<RendererError>(&restored))
         ADD_FAILURE() << failure->message;
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneSkeletalResources>>(restored));
-    const auto &geometry = *std::get<std::shared_ptr<const SceneSkeletalResources>>(restored)->geometry;
-    const auto &meshData = *geometry.payloads.front()->mesh;
-    const auto  mask     = RenderVertexMask(meshData.streams, meshData.attributes);
+    const auto ops = source->GetResourceHost()->DrainPendingOps();
+    const auto meshOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MESH && op.meshData; });
+    const auto matOp = std::ranges::find_if(ops, [](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_MATERIAL_TEMPLATE && op.materialData; });
+    ASSERT_NE(meshOp, ops.end());
+    ASSERT_NE(matOp, ops.end());
+    const auto  mask = meshOp->meshData->semanticMask;
     EXPECT_TRUE(mask.Test(VertexSemantic::POSITION));
     EXPECT_TRUE(mask.Test(VertexSemantic::JOINTS));
-    for (const auto &technique : geometry.payloads.back()->material->techniques) {
+    for (const auto &technique : matOp->materialData->techniques) {
         ASSERT_EQ(technique.variants.size(), 1u);
         for (const auto &variant : technique.variants)
             EXPECT_EQ(variant.vertexMask, mask.mask);

@@ -8,7 +8,7 @@
 
 namespace sky::aurora {
     class VulkanDevice;
-    class VulkanDeviceFrameContext;
+    class VulkanRenderBackend;
     struct VulkanFrameHeapBindState;
 
     struct VulkanRenderPassInheritance {
@@ -111,8 +111,10 @@ namespace sky::aurora {
     class VulkanFrameCompiler {
     public:
         virtual ~VulkanFrameCompiler() = default;
-        virtual VulkanCompileResult
-        Compile(std::shared_ptr<const FrozenFrameGraph>, VulkanDeviceFrameContext &, const DeviceFrameLease &) noexcept = 0;
+        virtual VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>,
+                                            VulkanRenderBackend &,
+                                            BackendFrameSlot,
+                                            const ResolvedFrameGraphHandles &) noexcept = 0;
     };
 
     class VulkanGraphCompiler final : public VulkanFrameCompiler {
@@ -120,7 +122,10 @@ namespace sky::aurora {
         VulkanGraphCompiler(VulkanDevice &device, bool dynamicRendering, std::shared_ptr<const IVulkanBindingBackend> bindingBackend = {});
         ~VulkanGraphCompiler() override;
 
-        VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>, VulkanDeviceFrameContext &, const DeviceFrameLease &) noexcept override;
+        VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>,
+                                    VulkanRenderBackend &,
+                                    BackendFrameSlot,
+                                    const ResolvedFrameGraphHandles &) noexcept override;
 
     private:
         VulkanDevice                                &device;

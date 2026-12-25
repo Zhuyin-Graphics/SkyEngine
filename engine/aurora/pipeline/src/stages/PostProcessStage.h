@@ -37,8 +37,8 @@ namespace sky::aurora {
 
         ScenePostProcessRenderer postProcessRenderer;
         SceneBloomRenderer       bloomRenderer;
-        ShaderPtr                toneMapShader;
-        SamplerPtr               toneMapSampler;
+        ShaderHandle             toneMapShader;
+        SamplerHandle            toneMapSampler;
     };
 
 } // namespace sky::aurora

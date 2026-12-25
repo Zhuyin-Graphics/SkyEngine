@@ -44,7 +44,7 @@ namespace sky::aurora {
 
     private:
         SceneEnvironmentRenderer environmentRenderer;
-        SamplerPtr               shadowSampler;
+        SamplerHandle            shadowSampler;
         ClusteredLightScratch    clusterScratch;
         ClusteredLightBuffers    clusterBuffers;
     };

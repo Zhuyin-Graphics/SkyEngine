@@ -4,11 +4,13 @@
 #include "graph/FrameGraphBuilder.h"
 #include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
+#include <VulkanImage.h>
 #include <algorithm>
 #include <atomic>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <condition_variable>
+#include <core/async/ThreadPool.h>
 #include <future>
 #include <map>
 #include <set>
@@ -40,6 +42,7 @@ namespace {
             fn.vkCreateFramebuffer       = CreateFramebuffer;
             fn.vkDestroyFramebuffer      = DestroyFramebuffer;
             fn.vkDestroyRenderPass       = DestroyRenderPass;
+            fn.vkDestroySampler          = DestroySampler;
             fn.vkUpdateDescriptorSets    = UpdateDescriptors;
 #ifdef VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME
             if (fn.vkWriteResourceDescriptorsEXT) {
@@ -241,11 +244,17 @@ namespace {
             ++active->renderPassesDestroyed;
             active->saved.vkDestroyRenderPass(device, renderPass, allocator);
         }
+        static void VKAPI_PTR DestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks *allocator)
+        {
+            ++active->samplersDestroyed;
+            active->saved.vkDestroySampler(device, sampler, allocator);
+        }
         VulkanDeviceFunctions                              &fn;
         VulkanDeviceFunctions                               saved;
         const std::thread::id                               coordinator   = std::this_thread::get_id();
         uint32_t                                            dynamicBegins = 0, renderPassBegins = 0, dynamicPipelines = 0, renderPassPipelines = 0;
         uint32_t                                            pipelinesDestroyed = 0, renderPassesDestroyed = 0, framebuffersDestroyed = 0;
+        uint32_t                                            samplersDestroyed = 0;
         VkResult                                            pipelineFailure = VK_SUCCESS, framebufferFailure = VK_SUCCESS;
         VkResult                                            computePipelineFailure  = VK_SUCCESS;
         uint32_t                                            computePipelineAttempts = 0;
@@ -489,28 +498,41 @@ namespace {
         static inline RecordingProbe            *active      = nullptr;
     };
 
-    FrameCollectResult AwaitEncoding(DeviceFrameContext &context, const EncodingTicket &ticket)
+    FrameCollectResult AwaitEncoding(IRenderBackend &context, const EncodingTicket &ticket)
     {
         const auto start    = std::chrono::steady_clock::now();
         const auto deadline = start + 5s;
-        auto       result   = context.TryCollect(ticket);
+        auto       result   = context.TryCollectEncode(ticket);
         while (std::holds_alternative<FramePending>(result) && std::chrono::steady_clock::now() < deadline) {
             gputest::PollWait(start);
-            result = context.TryCollect(ticket);
+            result = context.TryCollectEncode(ticket);
         }
         return result;
     }
 
     class CustomComputeEncoder final : public FrameCustomPassEncoder {
     public:
-        ComputePipeline     *pipeline = nullptr;
-        ResourceGroup       *group    = nullptr;
-        FrameOperationResult Encode(FrameCustomPassContext &context) const noexcept override
+        Device                                        *device = nullptr;
+        ShaderPtr                                      shader;
+        CounterPtr<ComputePipeline>                    pipeline;
+        mutable std::mutex                             mutex;
+        mutable std::vector<CounterPtr<ResourceGroup>> retainedGroups;
+        FrameOperationResult                           Encode(FrameCustomPassContext &context) const noexcept override
         {
+            if (!device || !shader || !pipeline || context.buffers.empty())
+                return FrameError{FrameErrorCode::INVALID_STATE, "Custom compute context incomplete"};
+            CounterPtr<ResourceGroup> group(device->CreateResourceGroup({shader.Get(), 0}));
+            if (!group)
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Custom compute group allocation failed"};
+            auto descriptor = group->CreateEncoder();
+            if (!descriptor || !descriptor->WriteBuffer(0, context.buffers[0], 0, 64, 0) || !descriptor->End())
+                return FrameError{FrameErrorCode::ENCODE_FAILED, "Custom compute descriptor encoding failed"};
             auto encoder = context.command.CreateComputeEncoder();
-            encoder->BindPipeline(pipeline);
-            encoder->BindResourceGroup(0, group);
+            encoder->BindPipeline(pipeline.Get());
+            encoder->BindResourceGroup(0, group.Get());
             encoder->Dispatch(4, 1, 1);
+            std::lock_guard lock(mutex);
+            retainedGroups.push_back(std::move(group));
             return FrameOperationComplete{};
         }
     };
@@ -524,25 +546,29 @@ namespace {
             EXPECT_EQ(device->IsDynamicRenderingRequested(), requestDynamic);
             if (!requestDynamic)
                 ASSERT_FALSE(device->IsDynamicRenderingEnabled());
-            context.reset(device->CreateFrameContext({2, 1, 91, 2}));
-            ASSERT_TRUE(context);
+            ResetContext(2, 1, 2);
         }
         void TearDown() override
         {
             context.reset();
+            pool.reset();
             gputest::ReleaseSharedDevice(device);
             device = nullptr;
         }
-        ShaderPtr ShaderOf(bool green = false)
+        void ResetContext(uint32_t slots, uint32_t workers, uint32_t budget, bool gpuProfiling = false)
         {
-            const auto vs = CompileGpuFunction(*device, kGpuFullscreenSource, ShaderStageFlagBit::VS, "VSMain");
-            const auto fs = CompileGpuFunction(*device, kGpuFullscreenSource, ShaderStageFlagBit::FS, green ? "Green" : "Red");
-            if (!vs || !fs)
-                return {};
-            Shader::Descriptor descriptor{};
-            descriptor.vs = vs.Get();
-            descriptor.ps = fs.Get();
-            return ShaderPtr(device->CreateShader(descriptor));
+            context.reset();
+            pool = workers > 1 ? std::make_unique<ThreadPool>(workers) : nullptr;
+            RenderBackendInit info{};
+            info.inflightFrames       = slots;
+            info.maxRecordingsPerSlot = budget;
+            info.gpuProfiling         = gpuProfiling;
+            context = CreateTestBackend(*device, info);
+            ASSERT_TRUE(context);
+        }
+        ShaderHandle ShaderOf(bool green = false)
+        {
+            return CompileGpuGraphicsShader(*context, kGpuFullscreenSource, "VSMain", green ? "Green" : "Red");
         }
         FrameGraphImage ImageOf()
         {
@@ -550,39 +576,30 @@ namespace {
             image.descriptor.format = PixelFormat::RGBA8_UNORM;
             image.descriptor.extent = {8, 8, 1};
             image.descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::TRANSFER_DST;
-            image.image             = ImagePtr(device->CreateImage(image.descriptor));
+            image.image             = CreateBackendImage(*context, image.descriptor);
             return image;
         }
-        BufferPtr BufferOf(BufferUsageFlagBit usage)
+        BufferHandle BufferOf(BufferUsageFlagBit usage, uint64_t size = 256)
         {
-            Buffer::Descriptor desc;
-            desc.size   = 256;
-            desc.memory = MemoryType::CPU_ONLY;
-            desc.usage  = usage;
-            return BufferPtr(device->CreateBuffer(desc));
+            return CreateBackendBuffer(*context, size, usage, MemoryType::CPU_ONLY);
         }
-        BufferPtr StorageBufferOf()
+        BufferHandle StorageBufferOf()
         {
-            Buffer::Descriptor desc;
-            desc.size   = 64;
-            desc.memory = MemoryType::GPU_ONLY;
-            desc.usage  = BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC;
-            return BufferPtr(device->CreateBuffer(desc));
+            return CreateBackendBuffer(*context, 64, BufferUsageFlagBit::STORAGE | BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY);
         }
-        ShaderPtr ComputeShaderOf()
+        ShaderHandle ComputeShaderOf()
         {
-            const auto         cs = CompileGpuFunction(*device, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
-            Shader::Descriptor descriptor{};
-            descriptor.cs = cs.Get();
-            return cs ? ShaderPtr(device->CreateShader(descriptor)) : ShaderPtr{};
+            return CompileGpuComputeShader(*context, kGpuComputeSource, "CSMain");
         }
-        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr> ComputeReadbackGraph(const ShaderPtr &shader)
+        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle> ComputeReadbackGraph(ShaderHandle shader)
         {
             FrameGraphBuilder builder;
-            const auto        source =
-                std::get<GraphBufferHandle>(builder.Import(StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+            const auto source =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
             auto       readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-            const auto target = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            const auto target =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             FrameComputePass pass;
             pass.shader   = shader;
             pass.dispatch = CmdDispatch{4, 1, 1};
@@ -600,31 +617,21 @@ namespace {
             image.descriptor.format = PixelFormat::RGBA8_UNORM;
             image.descriptor.extent = {8, 8, 1};
             image.descriptor.usage  = ImageUsageFlagBit::STORAGE | ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_SRC;
-            image.image             = ImagePtr(device->CreateImage(image.descriptor));
+            image.image             = CreateBackendImage(*context, image.descriptor);
             return image;
         }
-        ShaderPtr ComputeImageShaderOf()
+        ShaderHandle ComputeImageShaderOf()
         {
-            const auto         cs = CompileGpuFunction(*device, kGpuComputeImageSource, ShaderStageFlagBit::CS, "CSMain");
-            Shader::Descriptor descriptor{};
-            descriptor.cs = cs.Get();
-            return cs ? ShaderPtr(device->CreateShader(descriptor)) : ShaderPtr{};
+            return CompileGpuComputeShader(*context, kGpuComputeImageSource, "CSMain");
         }
-        ShaderPtr SampleShaderOf()
+        ShaderHandle SampleShaderOf()
         {
-            const auto vs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::VS, "VSMain");
-            const auto fs = CompileGpuFunction(*device, kGpuSampleSource, ShaderStageFlagBit::FS, "PSMain");
-            if (!vs || !fs)
-                return {};
-            Shader::Descriptor descriptor{};
-            descriptor.vs = vs.Get();
-            descriptor.ps = fs.Get();
-            return ShaderPtr(device->CreateShader(descriptor));
+            return CompileGpuGraphicsShader(*context, kGpuSampleSource, "VSMain", "PSMain");
         }
-        DeviceFrameLease Begin()
+        BackendFrameSlot Begin()
         {
-            auto result = context->TryBeginSlot();
-            if (auto *lease = std::get_if<DeviceFrameLease>(&result))
+            auto result = context->BeginFrameSlot();
+            if (auto *lease = std::get_if<BackendFrameSlot>(&result))
                 return *lease;
             ADD_FAILURE() << "No slot";
             return {};
@@ -632,10 +639,12 @@ namespace {
         std::shared_ptr<const FrozenFrameGraph> ClearGraph()
         {
             FrameGraphBuilder builder;
-            auto              image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-            FrameRasterPass   pass;
+            auto              image  = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+            const auto        shader = ShaderOf();
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+            FrameRasterPass pass;
             pass.color = image;
-            pass.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {}});
+            pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {}});
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(image)));
             return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
@@ -647,7 +656,7 @@ namespace {
             size_t     completed = 0;
             while (completed < count && std::chrono::steady_clock::now() < deadline) {
                 std::array<FrameCompletion, 2> output;
-                const auto                     received = context->PollCompleted(output);
+                const auto                     received = context->PollCompletedFrames(output);
                 for (size_t i = 0; i < received; ++i)
                     EXPECT_EQ(output[i].status, FrameCompletionStatus::COMPLETE);
                 completed += received;
@@ -656,10 +665,11 @@ namespace {
             }
             EXPECT_EQ(completed, count);
         }
-        BufferPtr Readback(FrameGraphBuilder &builder, GraphImageHandle image)
+        BufferHandle Readback(FrameGraphBuilder &builder, GraphImageHandle image)
         {
             auto buffer = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-            auto target = std::get<GraphBufferHandle>(builder.Import(buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            auto target =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buffer, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
             BufferImageCopy region{};
             region.subRange.layers = 1;
             region.imageExtent     = {8, 8, 1};
@@ -668,12 +678,14 @@ namespace {
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 256})));
             return buffer;
         }
-        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferPtr> FragmentGraph()
+        std::pair<std::shared_ptr<const FrozenFrameGraph>, BufferHandle> FragmentGraph()
         {
             FrameGraphBuilder builder;
             const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
             const auto        red = ShaderOf(), green = ShaderOf(true);
-            FrameRasterPass   raster;
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+            FrameRasterPass raster;
             raster.color = image;
             // Three fragments overwrite one another; only the last (green) may determine the left half.
             for (uint32_t i = 0; i < 65; ++i)
@@ -687,27 +699,49 @@ namespace {
                 EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(next))));
             }
             auto buffer = Readback(builder, image);
-            return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), std::move(buffer)};
+            return {std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), buffer};
         }
-        void Execute(const std::shared_ptr<const FrozenFrameGraph> &graph, const std::function<void(const VulkanCompiledFrame &)> &inspect = {})
+        std::vector<CompletedReadback> Execute(const std::shared_ptr<const FrozenFrameGraph>          &graph,
+                                               const std::function<void(const VulkanCompiledFrame &)> &inspect   = {},
+                                               std::span<const ReadbackRequest>                        readbacks = {})
         {
-            auto compiled = context->Compile(Begin(), graph);
-            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+            auto compiled = context->CompileFrame(Begin(), graph);
+            EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+                << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
+            if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
+                return {};
             auto        plan   = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
             const auto *native = static_cast<const VulkanCompiledFrame *>(plan.get());
-            ASSERT_NE(native, nullptr);
-            if (inspect)
+            EXPECT_NE(native, nullptr);
+            if (inspect && native)
                 inspect(*native);
-            auto dispatch = context->Dispatch(plan);
-            ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatch));
+            auto dispatch = context->DispatchEncode(plan, pool.get());
+            EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatch));
+            if (!std::holds_alternative<EncodingTicket>(dispatch))
+                return {};
             auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatch));
-            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+            EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
+            if (!std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected))
+                return {};
             auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+            EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, readbacks)));
             AwaitCompletions(1);
+            return context->ConsumeCompletedReadbacks();
         }
-        VulkanDevice                       *device = nullptr;
-        std::unique_ptr<DeviceFrameContext> context;
+        static std::vector<uint8_t> ExtractReadback(const std::vector<CompletedReadback> &readbacks, uint64_t requestId = 1)
+        {
+            for (const auto &item : readbacks) {
+                if (item.requestId == requestId) {
+                    EXPECT_TRUE(item.succeeded) << item.error.message;
+                    return item.payload;
+                }
+            }
+            ADD_FAILURE() << "Missing completed readback requestId=" << requestId;
+            return {};
+        }
+        VulkanDevice                   *device = nullptr;
+        std::unique_ptr<ThreadPool>     pool;
+        std::unique_ptr<IRenderBackend> context;
     };
     class VulkanFrameCompilerComputeFixture : public VulkanFrameCompilerFixture {};
 } // namespace
@@ -715,23 +749,25 @@ namespace {
 TEST_P(VulkanFrameCompilerFixture, FullscreenGeneratedTriangleReadsBackThroughOwnCompiler)
 {
     FrameGraphBuilder builder;
-    auto              image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
-    FrameRasterPass   pass;
+    auto              image  = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    const auto        shader = ShaderOf();
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+    FrameRasterPass pass;
     pass.color = image;
-    pass.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {}});
+    pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {}});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Fullscreen(std::move(pass))));
-    auto readback = Readback(builder, image);
-    auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph);
-    auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       readback = Readback(builder, image);
+    auto       graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(graph, {}, std::span{&req, 1});
+    const auto pixels   = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 255);
         EXPECT_EQ(pixels[i * 4 + 1], 0);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerFixture, IndirectDrawUsesEnabledFeaturesAndNativeCountLimit)
@@ -741,22 +777,18 @@ TEST_P(VulkanFrameCompilerFixture, IndirectDrawUsesEnabledFeaturesAndNativeCount
     FrameGraphBuilder                  builder;
     const auto                         image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
     const std::array<CmdDrawLinear, 2> commands{{{3, 1, 0, 5}, {3, 1, 0, 6}}};
-    Buffer::Descriptor                 descriptor;
-    descriptor.size   = sizeof(commands);
-    descriptor.usage  = BufferUsageFlagBit::INDIRECT;
-    descriptor.memory = MemoryType::CPU_TO_GPU;
-    auto arguments    = BufferPtr(device->CreateBuffer(descriptor));
-    ASSERT_TRUE(arguments);
-    auto *mapped = arguments->Map();
-    ASSERT_TRUE(mapped);
-    std::memcpy(mapped, commands.data(), sizeof(commands));
-    arguments->UnMap();
+    auto                               arguments = CreateBackendBuffer(*context, sizeof(commands), BufferUsageFlagBit::INDIRECT, MemoryType::CPU_TO_GPU);
+    ASSERT_TRUE(arguments.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(arguments, 0, std::as_bytes(std::span{commands}))));
     const auto argumentHandle =
-        std::get<GraphBufferHandle>(builder.Import(arguments, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, arguments, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+    const auto shader = ShaderOf();
+    ASSERT_TRUE(shader.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     FrameRasterPass pass;
     pass.color = image;
     RasterDraw draw;
-    draw.shader   = ShaderOf();
+    draw.shader   = shader;
     draw.indirect = RasterIndirectDraw{{argumentHandle, 0, sizeof(commands)}, 2, 0};
     pass.draws.push_back(std::move(draw));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
@@ -767,109 +799,103 @@ TEST_P(VulkanFrameCompilerFixture, IndirectDrawUsesEnabledFeaturesAndNativeCount
     const auto originalLimit    = limits.maxDrawIndirectCount;
     limits.maxDrawIndirectCount = 1;
     const auto lease            = Begin();
-    auto       rejected         = context->Compile(lease, graph);
+    auto       rejected         = context->CompileFrame(lease, graph);
     limits.maxDrawIndirectCount = originalLimit;
     ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
     EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    Execute(graph);
-    const auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+    const auto req    = MakeBufferReadback(readback, 256);
+    const auto rbs    = Execute(graph, {}, std::span{&req, 1});
+    const auto pixels = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 255);
         EXPECT_EQ(pixels[i * 4 + 1], 0);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, ComputeUniformOffsetsAreIndependentOfDeclarationOrder)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
     for (const bool dynamic : {false, true}) {
-        Shader::Descriptor descriptor{};
-        descriptor.cs              = function.Get();
-        descriptor.bindingPolicies = ComputeUniformPolicies(dynamic);
-        auto shader                = ShaderPtr(device->CreateShader(descriptor));
-        ASSERT_TRUE(shader);
-        auto [graph, readback] = ComputeUniformGraph(*device, std::move(shader), dynamic);
+        const auto shader = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain", ComputeUniformPolicies(dynamic));
+        ASSERT_TRUE(shader.IsValid());
+        auto [graph, readback] = ComputeUniformGraph(*context, shader, dynamic);
         ASSERT_TRUE(graph);
-        Execute(graph);
-        const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-        ASSERT_TRUE(values);
+        const auto req   = MakeBufferReadback(readback, 16);
+        const auto rbs   = Execute(graph, {}, std::span{&req, 1});
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 16u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], 81u + i);
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, GpuProducedStorageCombinesVertexAndShaderReadSynchronization)
 {
     for (const bool computeProducer : {false, true}) {
-        auto [graph, readback] = RasterStorageGraph(*device, computeProducer);
+        auto [graph, readback] = RasterStorageGraph(*context, computeProducer);
         ASSERT_TRUE(graph);
-        ASSERT_TRUE(readback);
+        ASSERT_TRUE(readback.IsValid());
         NativeProbe probe(*device);
-        Execute(graph);
+        const auto  req = MakeBufferReadback(readback, 256);
+        const auto  rbs = Execute(graph, {}, std::span{&req, 1});
         EXPECT_EQ(probe.rasterStorageReads, 1u);
         EXPECT_TRUE(probe.rasterStorageSources & (computeProducer ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT));
-        const auto *pixels = readback->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         for (uint32_t i = 0; i < 64; ++i) {
             EXPECT_EQ(pixels[i * 4], 0);
             EXPECT_EQ(pixels[i * 4 + 1], 255);
             EXPECT_EQ(pixels[i * 4 + 2], 0);
             EXPECT_EQ(pixels[i * 4 + 3], 255);
         }
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, BindingGroupsReuseDescriptorsWhileDynamicOffsetsAndBaseRangesStayIndependent)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeUniformSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
     for (uint32_t scenario = 0; scenario < 3; ++scenario) {
-        const bool         dynamic      = scenario == 1;
-        const bool         changedRange = scenario == 2;
-        Shader::Descriptor descriptor{};
-        descriptor.cs              = function.Get();
-        descriptor.bindingPolicies = ComputeUniformPolicies(dynamic);
-        auto shader                = ShaderPtr(device->CreateShader(descriptor));
-        ASSERT_TRUE(shader);
-        auto [graph, readback] = RepeatedComputeUniformGraph(*device, std::move(shader), dynamic, changedRange);
+        const bool dynamic      = scenario == 1;
+        const bool changedRange = scenario == 2;
+        const auto shader       = CompileGpuComputeShader(*context, kGpuComputeUniformSource, "CSMain", ComputeUniformPolicies(dynamic));
+        ASSERT_TRUE(shader.IsValid());
+        auto [graph, readback] = RepeatedComputeUniformGraph(*context, shader, dynamic, changedRange);
         ASSERT_TRUE(graph);
-        ASSERT_TRUE(readback);
+        ASSERT_TRUE(readback.IsValid());
         NativeProbe probe(*device);
-        Execute(graph);
+        const auto  req = MakeBufferReadback(readback, 16);
+        const auto  rbs = Execute(graph, {}, std::span{&req, 1});
         const uint32_t expectedWrites = device->IsDescriptorHeapEnabled() ? ((dynamic || changedRange) ? 5u : 3u) : (changedRange ? 5u : 3u);
         EXPECT_EQ(probe.descriptorWrites, expectedWrites);
-        const auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-        ASSERT_TRUE(values);
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 16u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], (dynamic || changedRange ? 117u : 81u) + i);
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, ComputeSamplersRemainPinnedAfterCpuGraphRelease)
 {
-    const auto function = CompileGpuFunction(*device, kGpuComputeSampleSource, ShaderStageFlagBit::CS, "CSMain");
-    ASSERT_TRUE(function);
-    Shader::Descriptor descriptor{};
-    descriptor.cs = function.Get();
-    auto shader   = ShaderPtr(device->CreateShader(descriptor));
-    ASSERT_TRUE(shader);
-    auto sampler = SamplerPtr(device->CreateSampler({}));
-    ASSERT_TRUE(sampler);
+    const auto shader     = CompileGpuComputeShader(*context, kGpuComputeSampleSource, "CSMain");
+    const auto fillShader = ComputeImageShaderOf();
+    const auto sampler    = CreateBackendSampler(*context);
+    ASSERT_TRUE(shader.IsValid() && fillShader.IsValid() && sampler.IsValid());
     FrameGraphBuilder builder;
-    const auto        image = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
-    const auto storage      = std::get<GraphBufferHandle>(builder.Import(StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, fillShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphSampler(builder, *context, sampler)));
+    const auto image = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
+    const auto storage =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, StorageBufferOf(), CopyBufferState::COMMON, CopyBufferState::COMMON, false));
     FrameComputePass    fill;
     ComputeBindingDraft fillBindings;
-    fill.shader  = ComputeImageShaderOf();
+    fill.shader   = fillShader;
     fill.dispatch = CmdDispatch{8, 8, 1};
     fillBindings.images.push_back({0, 0, image, {}, FrameAccessMode::WRITE});
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(fill, std::move(fillBindings))));
@@ -883,41 +909,47 @@ TEST_P(VulkanFrameCompilerComputeFixture, ComputeSamplersRemainPinnedAfterCpuGra
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(sample, std::move(sampleBindings))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(sample))));
     auto       readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-    const auto target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+    const auto target =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy({storage, target, 0, 0, 4})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export({target, 0, 4})));
+    NativeProbe                           probe(*device);
     auto                                  graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
     std::weak_ptr<const FrozenFrameGraph> weak     = graph;
-    auto                                  compiled = context->Compile(Begin(), graph);
+    auto                                  compiled = context->CompileFrame(Begin(), graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     graph.reset();
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySampler(sampler)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyShader(shader)));
+    // Native sampler and compute pipeline remain pinned by the recorded frame after graph release and Destroy*().
+    EXPECT_EQ(probe.samplersDestroyed, 0u);
+    EXPECT_EQ(probe.pipelinesDestroyed, 0u);
+    const auto req = MakeBufferReadback(readback, 4);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
     EXPECT_TRUE(weak.expired());
-    EXPECT_GE(sampler->GetRef(), 2u);
-    EXPECT_GE(shader->GetRef(), 2u);
     AwaitCompletions(1);
-    EXPECT_EQ(sampler->GetRef(), 1u);
-    EXPECT_GT(shader->GetRef(), 1u);
+    EXPECT_EQ(probe.samplersDestroyed, 1u);
     device->GetFrameComputePipelineCache().Clear();
-    EXPECT_EQ(shader->GetRef(), 1u);
-    const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-    ASSERT_TRUE(values);
-    EXPECT_EQ(values[0], 255u);
-    readback->UnMap();
+    EXPECT_GE(probe.pipelinesDestroyed, 1u);
+    const auto bytes = ExtractReadback(context->ConsumeCompletedReadbacks());
+    ASSERT_EQ(bytes.size(), 4u);
+    uint32_t value = 0;
+    std::memcpy(&value, bytes.data(), sizeof(value));
+    EXPECT_EQ(value, 255u);
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, ComputePipelinesReuseAcrossFramesAndRemainPinnedAfterCacheClear)
 {
     const auto shader = ComputeShaderOf();
-    ASSERT_TRUE(shader);
+    ASSERT_TRUE(shader.IsValid());
     const auto [graph, readback] = ComputeReadbackGraph(shader);
-    ASSERT_TRUE(graph && readback);
+    ASSERT_TRUE(graph && readback.IsValid());
     NativeProbe probe(*device);
     Execute(graph);
     Execute(graph, [&](const VulkanCompiledFrame &) {
@@ -926,35 +958,37 @@ TEST_P(VulkanFrameCompilerComputeFixture, ComputePipelinesReuseAcrossFramesAndRe
         EXPECT_EQ(probe.pipelinesDestroyed, 0u);
     });
     EXPECT_EQ(probe.pipelinesDestroyed, 1u);
-    Execute(graph);
+    const auto req = MakeBufferReadback(readback, 16);
+    const auto rbs = Execute(graph, {}, std::span{&req, 1});
     EXPECT_EQ(probe.computePipelineAttempts, 2u);
-    const auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-    ASSERT_TRUE(values);
+    const auto bytes = ExtractReadback(rbs);
+    ASSERT_EQ(bytes.size(), 16u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], i + 7u);
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, ComputePipelineFailurePreservesNativeCauseAndDoesNotPoisonCache)
 {
     const auto shader = ComputeShaderOf();
-    ASSERT_TRUE(shader);
+    ASSERT_TRUE(shader.IsValid());
     const auto [graph, readback] = ComputeReadbackGraph(shader);
     ASSERT_TRUE(graph);
     NativeProbe probe(*device);
     probe.computePipelineFailure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const auto lease             = Begin();
-    auto       compiled          = context->Compile(lease, graph);
+    auto       compiled          = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
     const auto &error = std::get<FrameError>(compiled);
     EXPECT_EQ(error.cause.code, GpuErrorCode::OUT_OF_MEMORY);
     EXPECT_EQ(error.cause.nativeCode, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     probe.computePipelineFailure = VK_SUCCESS;
-    compiled                     = context->Compile(lease, graph);
+    compiled                     = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     EXPECT_EQ(probe.computePipelineAttempts, 2u);
     std::get<std::unique_ptr<BackendCompiledFrame>>(compiled).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
     Execute(graph);
     EXPECT_EQ(probe.computePipelineAttempts, 2u);
 }
@@ -966,31 +1000,29 @@ TEST_P(VulkanFrameCompilerComputeFixture, DirectAndIndirectComputeStorageBufferW
         FrameGraphBuilder builder;
         auto              storage = StorageBufferOf();
         const auto        source =
-            std::get<GraphBufferHandle>(builder.Import(FrameGraphBuffer{storage, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
         auto       readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-        const auto target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto target =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto computeShader = ComputeShaderOf();
+        ASSERT_TRUE(computeShader.IsValid());
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
         FrameComputePass    compute;
         ComputeBindingDraft computeBindings;
-        compute.shader   = ComputeShaderOf();
+        compute.shader   = computeShader;
         compute.dispatch = CmdDispatch{4, 1, 1};
         if (indirect) {
-            const CmdDispatch  dispatch{4, 1, 1};
-            Buffer::Descriptor argumentDesc;
-            argumentDesc.size   = sizeof(dispatch);
-            argumentDesc.usage  = BufferUsageFlagBit::TRANSFER_SRC;
-            argumentDesc.memory = MemoryType::CPU_TO_GPU;
-            const auto upload   = BufferPtr(device->CreateBuffer(argumentDesc));
-            ASSERT_TRUE(upload);
-            auto *arguments = upload->Map();
-            ASSERT_TRUE(arguments);
-            std::memcpy(arguments, &dispatch, sizeof(dispatch));
-            upload->UnMap();
-            argumentDesc.usage        = BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::INDIRECT;
-            argumentDesc.memory       = MemoryType::GPU_ONLY;
-            const auto argumentBuffer = BufferPtr(device->CreateBuffer(argumentDesc));
-            ASSERT_TRUE(argumentBuffer);
-            const auto from = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
-            const auto to   = std::get<GraphBufferHandle>(builder.Import(argumentBuffer, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+            const CmdDispatch dispatch{4, 1, 1};
+            const auto        upload = CreateBackendBuffer(*context, sizeof(dispatch), BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+            ASSERT_TRUE(upload.IsValid());
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(upload, 0, std::as_bytes(std::span{&dispatch, 1}))));
+            const auto argumentBuffer =
+                CreateBackendBuffer(*context, sizeof(dispatch), BufferUsageFlagBit::TRANSFER_DST | BufferUsageFlagBit::INDIRECT, MemoryType::GPU_ONLY);
+            ASSERT_TRUE(argumentBuffer.IsValid());
+            const auto from =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+            const auto to =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, argumentBuffer, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{from, to, 0, 0, sizeof(dispatch)})));
             compute.dispatch = ComputeIndirectDispatch{{to, 0, sizeof(dispatch)}};
         }
@@ -999,24 +1031,33 @@ TEST_P(VulkanFrameCompilerComputeFixture, DirectAndIndirectComputeStorageBufferW
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Compute(std::move(compute))));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{source, target, 0, 0, 64})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 64})));
-        auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        Execute(graph);
-        auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-        ASSERT_TRUE(values);
+        auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto req   = MakeBufferReadback(readback, 64);
+        const auto rbs   = Execute(graph, {}, std::span{&req, 1});
+        const auto bytes = ExtractReadback(rbs);
+        ASSERT_EQ(bytes.size(), 64u);
+        uint32_t values[4]{};
+        std::memcpy(values, bytes.data(), sizeof(values));
         for (uint32_t i = 0; i < 4; ++i)
             EXPECT_EQ(values[i], i + 7);
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, ComputeStorageImageIsSampledByRaster)
 {
-    FrameGraphBuilder   builder;
-    const auto          source = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
-    const auto          output = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    FrameGraphBuilder builder;
+    const auto        source        = std::get<GraphImageHandle>(builder.Import(StorageImageOf()));
+    const auto        output        = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    const auto        computeShader = ComputeImageShaderOf();
+    const auto        sampleShader  = SampleShaderOf();
+    const auto        sampler       = CreateBackendSampler(*context);
+    ASSERT_TRUE(computeShader.IsValid() && sampleShader.IsValid() && sampler.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, sampleShader)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphSampler(builder, *context, sampler)));
     FrameComputePass    compute;
     ComputeBindingDraft computeBindings;
-    compute.shader  = ComputeImageShaderOf();
+    compute.shader   = computeShader;
     compute.dispatch = CmdDispatch{8, 8, 1};
     computeBindings.images.push_back({0, 0, source, {}, FrameAccessMode::WRITE});
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetComputeBindings(compute, std::move(computeBindings))));
@@ -1025,25 +1066,27 @@ TEST_P(VulkanFrameCompilerFixture, ComputeStorageImageIsSampledByRaster)
     raster.color = output;
     RasterDraw         draw;
     RasterBindingDraft drawBindings;
-    draw.shader  = SampleShaderOf();
+    draw.shader  = sampleShader;
     draw.command = {3, 1, 0, 0};
     drawBindings.images.push_back({0, 0, source, {}});
-    drawBindings.samplers.push_back({0, 1, SamplerPtr(device->CreateSampler({}))});
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(drawBindings))));
+    drawBindings.samplers.push_back({0, 1, sampler});
+    const auto refl = context->GetShaderReflection(sampleShader);
+    ASSERT_TRUE(refl);
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *refl, std::move(drawBindings))));
     raster.draws.push_back(std::move(draw));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(raster))));
-    auto readback = Readback(builder, output);
-    auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph);
-    auto *pixels = readback->Map();
-    ASSERT_TRUE(pixels);
+    auto       readback = Readback(builder, output);
+    auto       graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto req      = MakeBufferReadback(readback, 256);
+    const auto rbs      = Execute(graph, {}, std::span{&req, 1});
+    const auto pixels   = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (uint32_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 0);
         EXPECT_EQ(pixels[i * 4 + 1], 255);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
         EXPECT_EQ(pixels[i * 4 + 3], 255);
     }
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, CustomReadsStorageImageAndBuffer)
@@ -1054,86 +1097,101 @@ TEST_P(VulkanFrameCompilerComputeFixture, CustomReadsStorageImageAndBuffer)
     desc.cs           = function.Get();
     const auto shader = ShaderPtr(device->CreateShader(desc));
     ASSERT_TRUE(shader);
-    auto [graph, readback] = CustomStorageReadGraph(*device, ComputeImageShaderOf(), ComputeShaderOf(), shader);
+    auto [graph, readback] = CustomStorageReadGraph(*device, *context, ComputeImageShaderOf(), ComputeShaderOf(), shader);
     ASSERT_TRUE(graph);
     NativeProbe probe(*device);
     probe.inspectStorageStages = true;
-    Execute(graph);
+    const auto req             = MakeBufferReadback(readback, 16);
+    const auto rbs             = Execute(graph, {}, std::span{&req, 1});
     EXPECT_GT(probe.storageSources, 0u);
     EXPECT_GT(probe.storageDestinations, 0u);
-    const auto *values = reinterpret_cast<const uint32_t *>(readback->Map());
-    ASSERT_TRUE(values);
+    const auto bytes = ExtractReadback(rbs);
+    ASSERT_EQ(bytes.size(), 16u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], 262u + i);
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, CustomComputeWritesDeclaredBufferReadBack)
 {
-    auto                        shader = ComputeShaderOf();
+    const auto cs = CompileGpuFunction(*device, kGpuComputeSource, ShaderStageFlagBit::CS, "CSMain");
+    ASSERT_TRUE(cs);
+    Shader::Descriptor shaderDesc{};
+    shaderDesc.cs = cs.Get();
+    ShaderPtr shader(device->CreateShader(shaderDesc));
+    ASSERT_TRUE(shader);
     ComputePipeline::Descriptor pipelineDesc{};
     pipelineDesc.cs = shader.Get();
     CounterPtr<ComputePipeline> pipeline(device->CreatePipelineState(pipelineDesc));
     ASSERT_TRUE(pipeline);
-    ResourceGroup::Descriptor groupDesc{shader.Get(), 0};
-    CounterPtr<ResourceGroup> group(device->CreateResourceGroup(groupDesc));
-    ASSERT_TRUE(group);
-    auto descriptor = group->CreateEncoder();
-    ASSERT_TRUE(descriptor);
 
     FrameGraphBuilder builder;
     auto              storage = StorageBufferOf();
     const auto        declared =
-        std::get<GraphBufferHandle>(builder.Import(FrameGraphBuffer{storage, 64, CopyBufferState::COMMON, CopyBufferState::COMMON, false}));
-    ASSERT_TRUE(descriptor->WriteBuffer(0, storage.Get(), 0, 64, 0));
-    ASSERT_TRUE(descriptor->End());
-    auto callback            = std::make_shared<CustomComputeEncoder>();
-    callback->pipeline       = pipeline.Get();
-    callback->group          = group.Get();
-    auto            readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-    const auto      target   = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, storage, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+    auto callback      = std::make_shared<CustomComputeEncoder>();
+    callback->device   = device;
+    callback->shader   = shader;
+    callback->pipeline = pipeline;
+    auto       readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
+    const auto target =
+        std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
     FrameCustomPass custom{"custom compute"};
     custom.encoder = callback;
     custom.buffers.push_back({0, 0, {declared, 0, 64}, 0, FrameAccessMode::WRITE, FrameBufferBindingKind::STORAGE});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Custom(std::move(custom))));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferCopyPass{declared, target, 0, 0, 64})));
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{target, 0, 64})));
-    auto graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph);
-    auto *values = static_cast<const uint32_t *>(static_cast<const void *>(readback->Map()));
-    ASSERT_TRUE(values);
+    auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto req   = MakeBufferReadback(readback, 64);
+    const auto rbs   = Execute(graph, {}, std::span{&req, 1});
+    const auto bytes = ExtractReadback(rbs);
+    ASSERT_EQ(bytes.size(), 64u);
+    uint32_t values[4]{};
+    std::memcpy(values, bytes.data(), sizeof(values));
     for (uint32_t i = 0; i < 4; ++i)
         EXPECT_EQ(values[i], i + 7);
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, InvalidResourceOwnersAndImageDescriptorsDoNotConsumeLease)
 {
     const auto [graph, readback] = FragmentGraph();
     const auto lease             = Begin();
+    const auto foreignEpoch      = context->GetDeviceEpoch() + 1;
     for (uint32_t invalid = 0; invalid < 4; ++invalid) {
         auto data = graph->GetData();
         switch (invalid) {
-        case 0: data.buffers[0].buffer = BufferPtr(new Buffer()); break;
-        case 1: data.images[0].image = ImagePtr(new Image()); break;
-        case 2: std::get<FrameRasterPass>(data.passes[0]).draws[0].shader = ShaderPtr(new Shader()); break;
+        case 0: data.buffers[0].buffer = BufferHandle{0, 1, foreignEpoch}; break;
+        case 1: data.images[0].image = ImageHandle{0, 1, foreignEpoch}; break;
+        case 2: {
+            const ShaderHandle foreign{0, 1, foreignEpoch};
+            const ShaderHandle orig = std::get<FrameRasterPass>(data.passes[0]).draws[0].shader;
+            std::get<FrameRasterPass>(data.passes[0]).draws[0].shader = foreign;
+            for (const auto &meta : data.shaders) {
+                if (meta.handle == orig) {
+                    data.shaders.push_back({foreign, meta.reflection});
+                    break;
+                }
+            }
+            break;
+        }
         case 3: data.images[0].descriptor.usage |= ImageUsageFlagBit::SAMPLED; break;
         }
-        auto compiled = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        auto compiled = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
-        EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::INVALID_ARGUMENT);
+        EXPECT_EQ(std::get<FrameError>(compiled).code, invalid < 3 ? FrameErrorCode::STALE_LEASE : FrameErrorCode::INVALID_ARGUMENT);
     }
-    auto valid = context->Compile(lease, graph);
+    auto valid = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(valid));
     std::get<std::unique_ptr<BackendCompiledFrame>>(valid).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerFixture, BothEncodersPreserveIntermediateContentsAndRetainNativeObjects)
 {
     NativeProbe probe(*device);
     for (uint32_t round = 0; round < 3; ++round) {
-        std::array<std::array<BufferPtr, 2>, 2>  readbacks;
         std::array<std::weak_ptr<const void>, 2> weak;
         for (uint32_t slot = 0; slot < 2; ++slot) {
             FrameGraphBuilder builder;
@@ -1143,30 +1201,34 @@ TEST_P(VulkanFrameCompilerFixture, BothEncodersPreserveIntermediateContentsAndRe
             region.imageExtent     = {8, 8, 1};
             if (slot == 0) {
                 auto upload = BufferOf(BufferUsageFlagBit::TRANSFER_SRC);
-                ASSERT_TRUE(upload);
-                auto *pixels = static_cast<uint8_t *>(upload->Map());
-                ASSERT_TRUE(pixels);
+                ASSERT_TRUE(upload.IsValid());
+                std::array<uint8_t, 256> pixels{};
                 for (size_t i = 0; i < 64; ++i) {
                     pixels[i * 4] = pixels[i * 4 + 1] = 0;
                     pixels[i * 4 + 2] = pixels[i * 4 + 3] = 255;
                 }
-                upload->UnMap();
-                auto src = std::get<GraphBufferHandle>(builder.Import(upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->WriteHostBuffer(upload, 0, std::as_bytes(std::span{pixels}))));
+                auto src =
+                    std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, upload, CopyBufferState::HOST_WRITE, CopyBufferState::HOST_WRITE, true));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferImageCopyPass{src, image, region})));
             }
+            std::array<BufferHandle, 2> slotReadbacks{};
             for (uint32_t passIndex = 0; passIndex < 2; ++passIndex) {
+                const auto shader = ShaderOf(passIndex == 1);
+                ASSERT_TRUE(shader.IsValid());
+                ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
                 FrameRasterPass pass;
                 pass.color = image;
                 pass.load  = slot == 1 && passIndex == 0 ? LoadOp::CLEAR : LoadOp::LOAD;
                 pass.clear = ClearValue{0.f, 0.f, 1.f, 1.f};
-                RasterDraw draw{ShaderOf(passIndex == 1), {}, {3, 1, 0, 0}, {{int32_t(passIndex * 4), 0}, {4, 8}}};
-                ASSERT_TRUE(draw.shader);
+                RasterDraw draw{shader, {}, {3, 1, 0, 0}, {{int32_t(passIndex * 4), 0}, {4, 8}}};
                 pass.draws.push_back(std::move(draw));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
-                auto &readback = readbacks[slot][passIndex];
+                auto &readback = slotReadbacks[passIndex];
                 readback       = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-                ASSERT_TRUE(readback);
-                auto dst = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+                ASSERT_TRUE(readback.IsValid());
+                auto dst =
+                    std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(
                     builder.Copy(BufferImageCopyPass{dst, image, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
                 ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{dst, 0, 256})));
@@ -1180,28 +1242,31 @@ TEST_P(VulkanFrameCompilerFixture, BothEncodersPreserveIntermediateContentsAndRe
             ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analysis));
             EXPECT_EQ(std::get<FrameGraphAnalysis>(analysis).livePasses.size(), slot == 0 ? 5u : 4u);
             const auto lease  = Begin();
-            auto       result = context->Compile(lease, graph);
+            auto       result = context->CompileFrame(lease, graph);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(result));
             auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(result));
             EvictFrameCaches(*device);
             graph.reset();
-            auto dispatched = context->Dispatch(plan);
+            auto dispatched = context->DispatchEncode(plan, pool.get());
             ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
             EXPECT_FALSE(plan);
-            auto collected = context->TryCollect(std::get<EncodingTicket>(dispatched));
+            auto collected = context->TryCollectEncode(std::get<EncodingTicket>(dispatched));
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-            auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+            auto                                 recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+            const std::array<ReadbackRequest, 2> reqs{MakeBufferReadback(slotReadbacks[0], 256, 0, slot * 2 + 1),
+                                                      MakeBufferReadback(slotReadbacks[1], 256, 0, slot * 2 + 2)};
+            ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, reqs)));
             EXPECT_FALSE(weak[slot].expired());
             EXPECT_EQ(probe.pipelinesDestroyed, round * 4);
         }
         AwaitCompletions(2);
         EXPECT_EQ(probe.pipelinesDestroyed, (round + 1) * 4);
+        const auto completedReadbacks = context->ConsumeCompletedReadbacks();
         for (uint32_t slot = 0; slot < 2; ++slot) {
             EXPECT_TRUE(weak[slot].expired());
             for (uint32_t passIndex = 0; passIndex < 2; ++passIndex) {
-                auto *pixels = static_cast<const uint8_t *>(readbacks[slot][passIndex]->Map());
-                ASSERT_TRUE(pixels);
+                const auto pixels = ExtractReadback(completedReadbacks, slot * 2 + passIndex + 1);
+                ASSERT_EQ(pixels.size(), 256u);
                 for (uint32_t y = 0; y < 8; ++y)
                     for (uint32_t x = 0; x < 8; ++x) {
                         const size_t index = (y * 8 + x) * 4;
@@ -1210,7 +1275,6 @@ TEST_P(VulkanFrameCompilerFixture, BothEncodersPreserveIntermediateContentsAndRe
                         EXPECT_EQ(pixels[index + 2], x >= 4 && passIndex == 0 ? 255 : 0);
                         EXPECT_EQ(pixels[index + 3], 255);
                     }
-                readbacks[slot][passIndex]->UnMap();
             }
         }
     }
@@ -1226,12 +1290,11 @@ TEST_P(VulkanFrameCompilerFixture, BothEncodersPreserveIntermediateContentsAndRe
 TEST_P(VulkanFrameCompilerFixture, ParallelFragmentsOverlapAndMatchSerialAcrossTwoSlots)
 {
     auto [serialGraph, serialBuffer] = FragmentGraph();
-    Execute(serialGraph);
-    std::array<uint8_t, 256> reference{};
-    std::memcpy(reference.data(), serialBuffer->Map(), reference.size());
-    serialBuffer->UnMap();
-    context.reset(device->CreateFrameContext({2, 2, 93, 16}));
-    ASSERT_TRUE(context);
+    const auto serialReq             = MakeBufferReadback(serialBuffer, 256);
+    const auto serialRbs             = Execute(serialGraph, {}, std::span{&serialReq, 1});
+    const auto reference             = ExtractReadback(serialRbs);
+    ASSERT_EQ(reference.size(), 256u);
+    ResetContext(2, 2, 16);
     NativeProbe    native(*device);
     RecordingProbe probe(*device);
     Finally        cleanup{[&] {
@@ -1240,26 +1303,24 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFragmentsOverlapAndMatchSerialAcrossT
     }};
     probe.gateBegin    = true;
     probe.reverseFirst = true;
-    std::array<BufferPtr, 2>    outputs;
     const std::vector<uint32_t> order{0, 32, 64};
     for (uint32_t frame = 0; frame < 2; ++frame) {
         auto [graph, buffer] = FragmentGraph();
-        outputs[frame]       = std::move(buffer);
-        auto compiled        = context->Compile(Begin(), graph);
+        auto compiled        = context->CompileFrame(Begin(), graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto        plan  = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         const auto *typed = static_cast<const VulkanCompiledFrame *>(plan.get());
         ASSERT_EQ(typed->encodeTasks.size(), order.size());
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto ticket = std::get<EncodingTicket>(dispatched);
         auto       wrong  = ticket;
         ++wrong.sessionId;
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(wrong)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(wrong)));
         auto collected = AwaitEncoding(*context, ticket);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(ticket)));
         ASSERT_EQ(probe.executedOrder.size(), (frame + 1) * order.size());
         EXPECT_TRUE(std::equal(order.begin(), order.end(), probe.executedOrder.begin() + frame * order.size()));
         std::set<VkCommandBuffer> commands(probe.executedCommands.begin() + frame * order.size(), probe.executedCommands.end());
@@ -1269,17 +1330,19 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFragmentsOverlapAndMatchSerialAcrossT
             for (auto command : commands)
                 probe.protectedPools.insert(probe.commands.at(command).pool);
         }
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        const auto req = MakeBufferReadback(buffer, 256, 0, frame + 1);
+        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
     }
-    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
     EXPECT_GE(probe.maxConcurrent, 2u);
     EXPECT_EQ(probe.threads.size(), 2u);
     EXPECT_NE(probe.completedOrder.front(), 0u);
     EXPECT_EQ(probe.primaryBegins, 2u);
     AwaitCompletions(2);
-    for (auto &buffer : outputs) {
-        EXPECT_EQ(std::memcmp(reference.data(), buffer->Map(), reference.size()), 0);
-        buffer->UnMap();
+    const auto completedRbs = context->ConsumeCompletedReadbacks();
+    for (uint32_t frame = 0; frame < 2; ++frame) {
+        const auto pixels = ExtractReadback(completedRbs, frame + 1);
+        EXPECT_EQ(pixels, reference);
     }
     for (uint32_t y = 0; y < 8; ++y)
         for (uint32_t x = 0; x < 8; ++x) {
@@ -1287,15 +1350,15 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFragmentsOverlapAndMatchSerialAcrossT
             EXPECT_EQ(reference[(y * 8 + x) * 4 + 1], x < 4 ? 255 : 0);
         }
     probe.protectedPools.clear();
-    Execute(serialGraph);
+    auto [thirdGraph, thirdBuf] = FragmentGraph();
+    Execute(thirdGraph);
     EXPECT_EQ(probe.primaryBegins, 3u);
 }
 
 TEST_P(VulkanFrameCompilerFixture, ParallelFailureAndCancellationDrainBeforeReleasingLease)
 {
     for (bool fail : {false, true}) {
-        context.reset(device->CreateFrameContext({2, 2, 94, 16}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 2, 16);
         auto [graph, buffer]                       = FragmentGraph();
         std::weak_ptr<const FrozenFrameGraph> weak = graph;
         NativeProbe                           native(*device);
@@ -1308,25 +1371,25 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFailureAndCancellationDrainBeforeRele
         probe.holdEnd       = true;
         probe.failFirstEnd  = fail;
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
+        auto       compiled = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         EvictFrameCaches(*device);
         graph.reset();
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto ticket = std::get<EncodingTicket>(dispatched);
         {
             std::unique_lock lock(probe.mutex);
             ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.arrivals >= 2 && probe.finished >= 1; }));
         }
-        EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollect(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollectEncode(ticket)));
         EXPECT_FALSE(weak.expired());
         EXPECT_EQ(native.pipelinesDestroyed, 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardUnsubmitted(lease)));
-        EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-        EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollect(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardFrameSlot(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollectEncode(ticket)));
         EXPECT_FALSE(weak.expired());
         probe.Release();
         auto collected = AwaitEncoding(*context, ticket);
@@ -1339,7 +1402,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelFailureAndCancellationDrainBeforeRele
         EXPECT_EQ(native.pipelinesDestroyed, !device->IsDynamicRenderingEnabled() ? 7u : 2u);
         EXPECT_EQ(probe.primaryBegins, 0u);
         EXPECT_TRUE(probe.executedCommands.empty());
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         probe.holdEnd      = false;
         probe.failFirstEnd = false;
         Execute(ClearGraph());
@@ -1361,8 +1424,7 @@ TEST_P(VulkanFrameCompilerComputeFixture, CustomFailureStopsEncodingAndPreserves
         }
     };
     for (bool deviceLost : {false, true}) {
-        context.reset(device->CreateFrameContext({1, 1, 101, 16}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 1, 16);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
         if (deviceLost) {
@@ -1380,10 +1442,10 @@ TEST_P(VulkanFrameCompilerComputeFixture, CustomFailureStopsEncodingAndPreserves
             builder.Custom(std::move(pass));
         }
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
+        auto       compiled = context->CompileFrame(lease, std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
         ASSERT_TRUE(std::holds_alternative<EncodingFailed>(collected));
@@ -1395,7 +1457,7 @@ TEST_P(VulkanFrameCompilerComputeFixture, CustomFailureStopsEncodingAndPreserves
         EXPECT_EQ(first->calls, 1u);
         EXPECT_EQ(second->calls, 0u);
         EXPECT_EQ(probe.submitCalls, 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
     }
 }
 
@@ -1422,8 +1484,7 @@ TEST_P(VulkanFrameCompilerComputeFixture, ResourceFreeCustomExecutes)
 
 TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostInLaterFragmentCannotBeHiddenByEarlierFailure)
 {
-    context.reset(device->CreateFrameContext({1, 2, 101, 16}));
-    ASSERT_TRUE(context);
+    ResetContext(1, 2, 16);
     NativeProbe    native(*device);
     RecordingProbe probe(*device);
     Finally        cleanup{[&] {
@@ -1436,19 +1497,19 @@ TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostInLaterFragmentCannotBeHidde
     auto [graph, buffer]                           = FragmentGraph();
     std::weak_ptr<const FrozenFrameGraph> weak     = graph;
     const auto                            lease    = Begin();
-    auto                                  compiled = context->Compile(lease, graph);
+    auto                                  compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     graph.reset();
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket = std::get<EncodingTicket>(dispatched);
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.arrivals >= 2 && probe.finished >= 1; }));
     }
-    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollect(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollectEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
     EXPECT_FALSE(weak.expired());
     probe.Release();
     auto collected = AwaitEncoding(*context, ticket);
@@ -1458,8 +1519,8 @@ TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostInLaterFragmentCannotBeHidde
     EXPECT_TRUE(weak.expired());
     EXPECT_EQ(probe.primaryBegins, 0u);
     EXPECT_EQ(probe.submitCalls, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
 }
 
 TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAndAllowRetry)
@@ -1467,8 +1528,7 @@ TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAnd
     using Fault = RecordingProbe::Fault;
     for (auto fault : {Fault::WORKER_RESET, Fault::WORKER_ALLOCATE, Fault::WORKER_BEGIN, Fault::NONE, Fault::PRIMARY_BEGIN, Fault::PRIMARY_END}) {
         SCOPED_TRACE(static_cast<int>(fault));
-        context.reset(device->CreateFrameContext({1, 2, 102, 16}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 2, 16);
         NativeProbe    native(*device);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
@@ -1478,16 +1538,16 @@ TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAnd
         auto [graph, buffer]                           = FragmentGraph();
         std::weak_ptr<const FrozenFrameGraph> weak     = graph;
         const auto                            lease    = Begin();
-        auto                                  compiled = context->Compile(lease, graph);
+        auto                                  compiled = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         EvictFrameCaches(*device);
         graph.reset();
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         const auto ticket = std::get<EncodingTicket>(dispatched);
         EXPECT_FALSE(plan);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Dispatch(plan)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->DispatchEncode(plan, pool.get())));
         auto collected = AwaitEncoding(*context, ticket);
         ASSERT_TRUE(std::holds_alternative<EncodingFailed>(collected));
         const auto &error = std::get<EncodingFailed>(collected).error;
@@ -1499,11 +1559,11 @@ TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAnd
         EXPECT_EQ(probe.concurrent, 0u);
         EXPECT_EQ(probe.submitCalls, 0u);
         EXPECT_EQ(probe.fenceResets, 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(ticket)));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(ticket)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(ticket)));
         std::array<FrameCompletion, 1> completions;
-        EXPECT_EQ(context->PollCompleted(completions), 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_EQ(context->PollCompletedFrames(completions), 0u);
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         probe.fault = Fault::NONE;
         probe.endFailures.clear();
         Execute(ClearGraph());
@@ -1513,8 +1573,7 @@ TEST_P(VulkanFrameCompilerFixture, NativeEncodingFaultsDrainWithoutSubmissionAnd
 
 TEST_P(VulkanFrameCompilerComputeFixture, WrongTicketsAndLateCancellationCannotConsumeAnotherSession)
 {
-    context.reset(device->CreateFrameContext({1, 2, 103, 16}));
-    ASSERT_TRUE(context);
+    ResetContext(1, 2, 16);
     RecordingProbe probe(*device);
     Finally        cleanup{[&] {
         probe.Release();
@@ -1525,88 +1584,83 @@ TEST_P(VulkanFrameCompilerComputeFixture, WrongTicketsAndLateCancellationCannotC
     auto [graph, buffer]                           = FragmentGraph();
     std::weak_ptr<const FrozenFrameGraph> weak     = graph;
     const auto                            lease    = Begin();
-    auto                                  compiled = context->Compile(lease, graph);
+    auto                                  compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     graph.reset();
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket = std::get<EncodingTicket>(dispatched);
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.arrivals >= 2; }));
     }
-    for (int field = 0; field < 8; ++field) {
+    for (int field = 0; field < 6; ++field) {
         auto wrong = ticket;
         if (field == 0)
-            wrong.frame.lease.context.backend = API::DX12;
+            wrong.frame.slot.slot = UINT32_MAX;
         if (field == 1)
-            ++wrong.frame.lease.context.deviceEpoch;
+            ++wrong.frame.slot.generation;
         if (field == 2)
-            ++wrong.frame.lease.context.contextId;
+            ++wrong.frame.slot.epoch;
         if (field == 3)
-            wrong.frame.lease.slot = UINT32_MAX;
-        if (field == 4)
-            ++wrong.frame.lease.generation;
-        if (field == 5)
             ++wrong.frame.graphId;
-        if (field == 6)
+        if (field == 4)
             ++wrong.frame.planId;
-        if (field == 7)
+        if (field == 5)
             ++wrong.sessionId;
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(wrong)));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(wrong)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(wrong)));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(wrong)));
     }
-    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollect(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FramePending>(context->TryCollectEncode(ticket)));
     probe.Release();
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.finished == 3; }));
     }
     EXPECT_FALSE(weak.expired());
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
     EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(AwaitEncoding(*context, ticket)));
     EXPECT_TRUE(weak.expired());
     EXPECT_EQ(probe.primaryBegins, 0u);
     EXPECT_EQ(probe.submitCalls, 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 
     const auto next = Begin();
     EXPECT_NE(next.generation, lease.generation);
-    compiled = context->Compile(next, ClearGraph());
+    compiled = context->CompileFrame(next, ClearGraph());
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    dispatched = context->Dispatch(plan);
+    dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollect(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryCollectEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(ticket)));
     auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->SubmitFrame(recorded)));
     EXPECT_EQ(probe.submitCalls, 1u);
     AwaitCompletions(1);
 }
 
 TEST_P(VulkanFrameCompilerFixture, ParallelRecordingSurvivesRejectedSubmitAndRetiresOnlyAfterCompletion)
 {
-    context.reset(device->CreateFrameContext({1, 2, 104, 16}));
-    ASSERT_TRUE(context);
+    ResetContext(1, 2, 16);
     NativeProbe    native(*device);
     RecordingProbe probe(*device);
     Finally        cleanup{[&] { context.reset(); }};
-    auto [graph, buffer]               = FragmentGraph();
-    std::weak_ptr<const void> weak     = TrackGraphGpuPayload(graph);
+    auto [graph, buffer]           = FragmentGraph();
+    std::weak_ptr<const void> weak = TrackGraphGpuPayload(graph);
     const auto                lease    = Begin();
-    auto                      compiled = context->Compile(lease, graph);
+    auto                      compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     EvictFrameCaches(*device);
     graph.reset();
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket    = std::get<EncodingTicket>(dispatched);
     auto       collected = AwaitEncoding(*context, ticket);
@@ -1616,7 +1670,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelRecordingSurvivesRejectedSubmitAndRet
     for (const auto &[command, info] : probe.commands)
         probe.protectedPools.insert(info.pool);
     probe.fenceResetResult = VK_ERROR_OUT_OF_HOST_MEMORY;
-    auto submitted         = context->Submit(recorded);
+    auto submitted         = context->SubmitFrame(recorded);
     ASSERT_TRUE(std::holds_alternative<SubmissionRejected>(submitted));
     EXPECT_EQ(std::get<SubmissionRejected>(submitted).error.cause.nativeCode, VK_ERROR_OUT_OF_HOST_MEMORY);
     ASSERT_TRUE(recorded);
@@ -1624,26 +1678,26 @@ TEST_P(VulkanFrameCompilerFixture, ParallelRecordingSurvivesRejectedSubmitAndRet
     EXPECT_EQ(probe.submitCalls, 0u);
     probe.fenceResetResult = VK_SUCCESS;
     probe.submitResult     = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    submitted              = context->Submit(recorded);
+    submitted              = context->SubmitFrame(recorded);
     ASSERT_TRUE(std::holds_alternative<SubmissionRejected>(submitted));
     EXPECT_EQ(std::get<SubmissionRejected>(submitted).error.cause.nativeCode, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     ASSERT_TRUE(recorded);
     EXPECT_EQ(recorded->GetIdentity(), identity);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Cancel(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CancelEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardFrameSlot(lease)));
     std::array<FrameCompletion, 1> completions;
-    EXPECT_EQ(context->PollCompleted(completions), 0u);
+    EXPECT_EQ(context->PollCompletedFrames(completions), 0u);
     EXPECT_FALSE(weak.expired());
     EXPECT_EQ(native.pipelinesDestroyed, 0u);
     probe.submitResult = VK_SUCCESS;
-    submitted          = context->Submit(recorded);
+    submitted          = context->SubmitFrame(recorded);
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(submitted));
     EXPECT_EQ(std::get<SubmissionAccepted>(submitted).token.serial, 1u);
     EXPECT_FALSE(recorded);
-    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->Submit(recorded)));
+    EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(context->SubmitFrame(recorded)));
     probe.queryResult = VK_NOT_READY;
-    EXPECT_EQ(context->PollCompleted(completions), 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->TryBeginSlot()));
+    EXPECT_EQ(context->PollCompletedFrames(completions), 0u);
+    EXPECT_TRUE(std::holds_alternative<FrameBusy>(context->BeginFrameSlot()));
     EXPECT_FALSE(weak.expired());
     EXPECT_EQ(probe.primaryBegins, 1u);
     EXPECT_EQ(probe.arrivals, 3u);
@@ -1659,39 +1713,38 @@ TEST_P(VulkanFrameCompilerFixture, ParallelRecordingSurvivesRejectedSubmitAndRet
 TEST_P(VulkanFrameCompilerFixture, ParallelUncertainSubmissionAndQueryFailureRetainUntilTeardown)
 {
     for (bool uncertain : {false, true}) {
-        context.reset(device->CreateFrameContext({1, 2, 105, 16}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 2, 16);
         NativeProbe    native(*device);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
-        auto [graph, buffer]               = FragmentGraph();
-        std::weak_ptr<const void> weak     = TrackGraphGpuPayload(graph);
+        auto [graph, buffer]           = FragmentGraph();
+        std::weak_ptr<const void> weak = TrackGraphGpuPayload(graph);
         const auto                lease    = Begin();
-        auto                      compiled = context->Compile(lease, graph);
+        auto                      compiled = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
         EvictFrameCaches(*device);
         graph.reset();
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded        = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
         probe.submitResult   = uncertain ? VK_ERROR_UNKNOWN : VK_SUCCESS;
-        const auto submitted = context->Submit(recorded);
+        const auto submitted = context->SubmitFrame(recorded);
         EXPECT_EQ(std::holds_alternative<SubmissionIndeterminate>(submitted), uncertain);
         EXPECT_EQ(std::holds_alternative<SubmissionAccepted>(submitted), !uncertain);
         EXPECT_FALSE(recorded);
         std::array<FrameCompletion, 1> completions;
         probe.queryResult = VK_NOT_READY;
-        EXPECT_EQ(context->PollCompleted(completions), 0u);
+        EXPECT_EQ(context->PollCompletedFrames(completions), 0u);
         EXPECT_FALSE(weak.expired());
         probe.queryResult = VK_ERROR_DEVICE_LOST;
-        ASSERT_EQ(context->PollCompleted(completions), 1u);
+        ASSERT_EQ(context->PollCompletedFrames(completions), 1u);
         EXPECT_EQ(completions[0].status, FrameCompletionStatus::DEVICE_LOST);
-        EXPECT_EQ(context->PollCompleted(completions), 0u);
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
-        EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardUnsubmitted(lease)));
+        EXPECT_EQ(context->PollCompletedFrames(completions), 0u);
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
+        EXPECT_TRUE(std::holds_alternative<FrameError>(context->DiscardFrameSlot(lease)));
         EXPECT_FALSE(weak.expired());
         EXPECT_EQ(native.pipelinesDestroyed, 0u);
         probe.requireGpuWait = true;
@@ -1705,8 +1758,7 @@ TEST_P(VulkanFrameCompilerFixture, ParallelUncertainSubmissionAndQueryFailureRet
 
 TEST_P(VulkanFrameCompilerFixture, TeardownDrainsWorkersBeforeDestroyingPools)
 {
-    context.reset(device->CreateFrameContext({1, 2, 106, 16}));
-    ASSERT_TRUE(context);
+    ResetContext(1, 2, 16);
     NativeProbe    native(*device);
     RecordingProbe probe(*device);
     probe.gateBegin      = true;
@@ -1727,12 +1779,12 @@ TEST_P(VulkanFrameCompilerFixture, TeardownDrainsWorkersBeforeDestroyingPools)
     }};
     auto [graph, buffer]                           = FragmentGraph();
     std::weak_ptr<const FrozenFrameGraph> weak     = graph;
-    auto                                  compiled = context->Compile(Begin(), graph);
+    auto                                  compiled = context->CompileFrame(Begin(), graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     EvictFrameCaches(*device);
     graph.reset();
-    EXPECT_TRUE(std::holds_alternative<EncodingTicket>(context->Dispatch(plan)));
+    EXPECT_TRUE(std::holds_alternative<EncodingTicket>(context->DispatchEncode(plan, pool.get())));
     {
         std::unique_lock lock(probe.mutex);
         ASSERT_TRUE(probe.changed.wait_for(lock, 5s, [&] { return probe.arrivals >= 2; }));
@@ -1775,47 +1827,43 @@ TEST_P(VulkanFrameCompilerFixture, AdaptiveChunkingScalesWithinTightBudgetAndLar
 {
     // Tight budget=2 scales Pass 0 into 2 secondary chunks and executes small passes inline instead of failing with OOM.
     {
-        context.reset(device->CreateFrameContext({2, 2, 95, 2}));
-        ASSERT_TRUE(context);
+        ResetContext(2, 2, 2);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
         auto [graph, buffer] = FragmentGraph();
-        Execute(graph, [](const VulkanCompiledFrame &plan) {
-            EXPECT_EQ(plan.encodeTasks.size(), 2u);
-        });
+        const auto req       = MakeBufferReadback(buffer, 256);
+        const auto rbs       = Execute(
+            graph, [](const VulkanCompiledFrame &plan) { EXPECT_EQ(plan.encodeTasks.size(), 2u); }, std::span{&req, 1});
         EXPECT_EQ(probe.primaryBegins, 1u);
         EXPECT_EQ(probe.arrivals, 2u);
-        const auto *pixels = buffer->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         EXPECT_EQ(pixels[0], 0u);
         EXPECT_EQ(pixels[1], 255u);
         EXPECT_EQ(pixels[4 * 4], 255u);
         EXPECT_EQ(pixels[4 * 4 + 1], 0u);
-        buffer->UnMap();
     }
     // Budget=1 executes completely inline in the primary command buffer with zero worker secondary arrivals.
     {
-        context.reset(device->CreateFrameContext({1, 2, 96, 1}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 2, 1);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
         auto [graph, buffer] = FragmentGraph();
-        Execute(graph, [](const VulkanCompiledFrame &plan) {
-            EXPECT_TRUE(plan.encodeTasks.empty());
-        });
+        Execute(graph, [](const VulkanCompiledFrame &plan) { EXPECT_TRUE(plan.encodeTasks.empty()); });
         EXPECT_EQ(probe.primaryBegins, 1u);
         EXPECT_EQ(probe.arrivals, 0u);
     }
     // Large draw scene exceeding fixed 32-draw chunk cap scales cleanly within budget=4.
     {
-        context.reset(device->CreateFrameContext({1, 2, 97, 4}));
-        ASSERT_TRUE(context);
+        ResetContext(1, 2, 4);
         RecordingProbe probe(*device);
         Finally        cleanup{[&] { context.reset(); }};
         FrameGraphBuilder builder;
         const auto        image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
         const auto        red = ShaderOf(), green = ShaderOf(true);
-        FrameRasterPass   heavy;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+        FrameRasterPass heavy;
         heavy.color = image;
         for (uint32_t i = 0; i < 320; ++i)
             heavy.draws.push_back({i == 319 ? green : red, {}, {3, 1, 0, i}, {}});
@@ -1827,93 +1875,106 @@ TEST_P(VulkanFrameCompilerFixture, AdaptiveChunkingScalesWithinTightBudgetAndLar
             tiny.draws.push_back({i == 4 ? red : green, {}, {3, 1, 0, 320 + i}, {{4, 0}, {4, 8}}});
             ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(tiny))));
         }
-        auto readback = Readback(builder, image);
-        Execute(std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()), [](const VulkanCompiledFrame &plan) {
-            EXPECT_LE(plan.encodeTasks.size(), 4u);
-            EXPECT_GE(plan.encodeTasks.size(), 2u);
-        });
+        auto       readback = Readback(builder, image);
+        const auto req      = MakeBufferReadback(readback, 256);
+        const auto rbs      = Execute(
+            std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze()),
+            [](const VulkanCompiledFrame &plan) {
+                EXPECT_LE(plan.encodeTasks.size(), 4u);
+                EXPECT_GE(plan.encodeTasks.size(), 2u);
+            },
+            std::span{&req, 1});
         EXPECT_LE(probe.arrivals, 4u);
         EXPECT_GE(probe.arrivals, 2u);
-        const auto *pixels = readback->Map();
-        ASSERT_TRUE(pixels);
+        const auto pixels = ExtractReadback(rbs);
+        ASSERT_EQ(pixels.size(), 256u);
         EXPECT_EQ(pixels[0], 0u);
         EXPECT_EQ(pixels[1], 255u);
         EXPECT_EQ(pixels[4 * 4], 255u);
         EXPECT_EQ(pixels[4 * 4 + 1], 0u);
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, SmallFrameUsesInlineFastPathAndWorkerPoolsAreTransientWithWakeup)
 {
-    std::vector<VkCommandPoolCreateFlags> createdPoolFlags;
-    auto                                 &fn          = const_cast<VulkanDeviceFunctions &>(device->GetDeviceFn());
-    const auto                            savedCreate = fn.vkCreateCommandPool;
+    ResetContext(1, 2, 16);
+    RecordingProbe probe(*device);
+    Finally        cleanup{[&] {
+        if (context)
+            context->SetWakeupCallback({});
+        context.reset();
+    }};
+    // Small pass executes inline on primary without spawning secondary worker tasks.
+    Execute(ClearGraph(), [](const VulkanCompiledFrame &plan) { EXPECT_TRUE(plan.encodeTasks.empty()); });
+    EXPECT_EQ(probe.arrivals, 0u);
+
+    // Parallel pass lazily creates transient secondary worker pools and invokes wakeup once workers drain.
+    std::vector<VkCommandPoolCreateFlags>         createdPoolFlags;
+    auto                                         &fn          = const_cast<VulkanDeviceFunctions &>(device->GetDeviceFn());
+    const auto                                    savedCreate = fn.vkCreateCommandPool;
     static std::vector<VkCommandPoolCreateFlags> *capturedFlags = nullptr;
     static PFN_vkCreateCommandPool                savedFn       = nullptr;
     capturedFlags                                               = &createdPoolFlags;
     savedFn                                                     = savedCreate;
-    fn.vkCreateCommandPool = [](VkDevice dev, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *alloc, VkCommandPool *pool) {
+    fn.vkCreateCommandPool = [](VkDevice dev, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *alloc, VkCommandPool *p) {
         capturedFlags->push_back(info->flags);
-        return savedFn(dev, info, alloc, pool);
+        return savedFn(dev, info, alloc, p);
     };
-    context.reset(device->CreateFrameContext({1, 2, 108, 16}));
+    Finally restorePoolCreate{[&] {
+        fn.vkCreateCommandPool = savedCreate;
+        capturedFlags          = nullptr;
+        savedFn                = nullptr;
+    }};
+
+    std::promise<void>   woken;
+    auto                 wokenFuture = woken.get_future();
+    std::atomic_uint32_t wakeupCount{0};
+    context->SetWakeupCallback([&]() {
+        if (wakeupCount.fetch_add(1, std::memory_order_relaxed) == 0)
+            woken.set_value();
+    });
+    auto [graph, buffer] = FragmentGraph();
+    auto compiled        = context->CompileFrame(Begin(), graph);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     fn.vkCreateCommandPool = savedCreate;
     capturedFlags          = nullptr;
     savedFn                = nullptr;
-    ASSERT_TRUE(context);
     ASSERT_EQ(createdPoolFlags.size(), 2u);
     for (const auto flags : createdPoolFlags) {
         EXPECT_TRUE(flags & VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
         EXPECT_FALSE(flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
     }
-
-    RecordingProbe probe(*device);
-    Finally        cleanup{[&] { context.reset(); }};
-    // Small pass executes inline on primary without spawning secondary worker tasks.
-    Execute(ClearGraph(), [](const VulkanCompiledFrame &plan) {
-        EXPECT_TRUE(plan.encodeTasks.empty());
-    });
-    EXPECT_EQ(probe.arrivals, 0u);
-
-    // Parallel pass invokes the completion wakeup immediately once workers drain.
-    std::promise<void>   woken;
-    auto                 wokenFuture = woken.get_future();
-    std::atomic_uint32_t wakeupCount{0};
-    context->SetEncodingWakeup([&]() {
-        if (wakeupCount.fetch_add(1, std::memory_order_relaxed) == 0)
-            woken.set_value();
-    });
-    auto [graph, buffer] = FragmentGraph();
-    auto compiled        = context->Compile(Begin(), graph);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto dispatched = context->Dispatch(plan);
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket = std::get<EncodingTicket>(dispatched);
     ASSERT_EQ(wokenFuture.wait_for(5s), std::future_status::ready);
     EXPECT_EQ(wakeupCount.load(), 1u);
-    auto collected = context->TryCollect(ticket);
+    context->SetWakeupCallback({});
+    auto collected = context->TryCollectEncode(ticket);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
     AwaitCompletions(1);
 }
 
 TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
 {
-    std::array<std::array<uint8_t, 256>, 2> pixels{};
-    const bool                              renderPass = !device->IsDynamicRenderingEnabled();
-    const bool                              canMerge   = renderPass || device->HasDynamicRenderingLocalRead();
+    std::array<std::vector<uint8_t>, 2> pixels{};
+    const bool                          renderPass = !device->IsDynamicRenderingEnabled();
+    const bool                          canMerge   = renderPass || device->HasDynamicRenderingLocalRead();
     for (uint32_t split = 0; split < 2; ++split) {
         NativeProbe       probe(*device);
         FrameGraphBuilder builder;
         auto              image = std::get<GraphImageHandle>(builder.Import(ImageOf()));
         for (uint32_t i = 0; i < 3; ++i) {
+            const auto shader = ShaderOf(i == 1);
+            ASSERT_TRUE(shader.IsValid());
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
             FrameRasterPass pass;
             pass.color = image;
             pass.load  = i ? LoadOp::LOAD : LoadOp::CLEAR;
-            RasterDraw draw{ShaderOf(i == 1), {}, {3, 1, 0, 0}, {}};
+            RasterDraw draw{shader, {}, {3, 1, 0, 0}, {}};
             if (i != 1)
                 draw.scissor = {{i == 0 ? 0 : 4, 0}, {4, 8}};
             draw.blend.blendEn  = true;
@@ -1925,41 +1986,43 @@ TEST_P(VulkanFrameCompilerFixture, CompatiblePassesFuseAndMatchSplitReference)
             if (split && i != 2)
                 Readback(builder, image);
         }
-        auto buffer = Readback(builder, image);
-        auto graph  = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        Execute(graph, [&](const VulkanCompiledFrame &plan) {
-            ASSERT_EQ(plan.rasterPasses.size(), 3u);
-            for (uint32_t i = 0; i < 3; ++i) {
-                const auto &pass = plan.rasterPasses[i];
-                EXPECT_EQ(pass.logicalPass, split ? i * 2 : i);
-                EXPECT_EQ(pass.nativeScope, canMerge && !split ? 0 : split ? i * 2 : i);
-                if (renderPass) {
-                    ASSERT_TRUE(std::holds_alternative<VulkanRenderPassInheritance>(pass.inheritance));
-                    auto       info  = std::get<VulkanRenderPassInheritance>(pass.inheritance).GetInfo();
-                    const auto fbIndex = split ? std::min<uint32_t>(i, 1u) : 0u;
-                    ASSERT_LT(fbIndex, probe.framebuffers.size());
-                    EXPECT_EQ(info.renderPass, probe.framebuffers[fbIndex].first);
-                    EXPECT_EQ(info.framebuffer, probe.framebuffers[fbIndex].second);
-                    EXPECT_EQ(info.subpass, split ? 0 : i);
-                    EXPECT_EQ(info.subpass, probe.pipelineSubpasses[i]);
-                    EXPECT_EQ(info.pNext, nullptr);
-                } else {
-                    ASSERT_TRUE(std::holds_alternative<VulkanRenderingInheritance>(pass.inheritance));
-                    const auto &inheritance = std::get<VulkanRenderingInheritance>(pass.inheritance);
-                    auto        info        = inheritance.GetInfo();
-                    EXPECT_EQ(info.colorAttachmentCount, 1u);
-                    EXPECT_EQ(*info.pColorAttachmentFormats, VK_FORMAT_R8G8B8A8_UNORM);
-                    EXPECT_EQ(info.rasterizationSamples, VK_SAMPLE_COUNT_1_BIT);
-                    EXPECT_EQ(info.viewMask, 0u);
-                    EXPECT_EQ(info.depthAttachmentFormat, VK_FORMAT_UNDEFINED);
-                    EXPECT_EQ(info.stencilAttachmentFormat, VK_FORMAT_UNDEFINED);
+        auto       buffer = Readback(builder, image);
+        auto       graph  = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto req    = MakeBufferReadback(buffer, 256);
+        const auto rbs    = Execute(
+            graph,
+            [&](const VulkanCompiledFrame &plan) {
+                ASSERT_EQ(plan.rasterPasses.size(), 3u);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const auto &pass = plan.rasterPasses[i];
+                    EXPECT_EQ(pass.logicalPass, split ? i * 2 : i);
+                    EXPECT_EQ(pass.nativeScope, canMerge && !split ? 0 : split ? i * 2 : i);
+                    if (renderPass) {
+                        ASSERT_TRUE(std::holds_alternative<VulkanRenderPassInheritance>(pass.inheritance));
+                        auto       info    = std::get<VulkanRenderPassInheritance>(pass.inheritance).GetInfo();
+                        const auto fbIndex = split ? std::min<uint32_t>(i, 1u) : 0u;
+                        ASSERT_LT(fbIndex, probe.framebuffers.size());
+                        EXPECT_EQ(info.renderPass, probe.framebuffers[fbIndex].first);
+                        EXPECT_EQ(info.framebuffer, probe.framebuffers[fbIndex].second);
+                        EXPECT_EQ(info.subpass, split ? 0 : i);
+                        EXPECT_EQ(info.subpass, probe.pipelineSubpasses[i]);
+                        EXPECT_EQ(info.pNext, nullptr);
+                    } else {
+                        ASSERT_TRUE(std::holds_alternative<VulkanRenderingInheritance>(pass.inheritance));
+                        const auto &inheritance = std::get<VulkanRenderingInheritance>(pass.inheritance);
+                        auto        info        = inheritance.GetInfo();
+                        EXPECT_EQ(info.colorAttachmentCount, 1u);
+                        EXPECT_EQ(*info.pColorAttachmentFormats, VK_FORMAT_R8G8B8A8_UNORM);
+                        EXPECT_EQ(info.rasterizationSamples, VK_SAMPLE_COUNT_1_BIT);
+                        EXPECT_EQ(info.viewMask, 0u);
+                        EXPECT_EQ(info.depthAttachmentFormat, VK_FORMAT_UNDEFINED);
+                        EXPECT_EQ(info.stencilAttachmentFormat, VK_FORMAT_UNDEFINED);
+                    }
                 }
-            }
-        });
-        auto *mapped = buffer->Map();
-        ASSERT_NE(mapped, nullptr);
-        std::memcpy(pixels[split].data(), mapped, pixels[split].size());
-        buffer->UnMap();
+            },
+            std::span{&req, 1});
+        pixels[split] = ExtractReadback(rbs);
+        ASSERT_EQ(pixels[split].size(), 256u);
         EXPECT_EQ(probe.renderPassBegins, renderPass ? (split ? 3u : 1u) : 0u);
         EXPECT_EQ(probe.dynamicBegins, renderPass ? 0u : (canMerge && !split ? 1u : 3u));
         EXPECT_EQ(probe.subpassTransitions, renderPass && !split ? 2u : 0u);
@@ -1994,36 +2057,41 @@ TEST_P(VulkanFrameCompilerFixture, ClearAndAttachmentChangesSplitNativeScopes)
     first.color = b;
     first.clear = ClearValue{0.f, 0.f, 1.f, 1.f};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(first)));
+    const auto shader = ShaderOf();
+    ASSERT_TRUE(shader.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
     FrameRasterPass last;
     last.color = a;
     last.load  = LoadOp::LOAD;
-    last.draws.push_back({ShaderOf(), {}, {3, 1, 0, 0}, {{0, 0}, {4, 8}}});
+    last.draws.push_back({shader, {}, {3, 1, 0, 0}, {{0, 0}, {4, 8}}});
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(last))));
-    auto resultA = Readback(builder, a);
-    auto resultB = Readback(builder, b);
-    auto graph   = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph, [&](const VulkanCompiledFrame &plan) {
-        ASSERT_EQ(plan.rasterPasses.size(), 4u);
-        for (uint32_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(plan.rasterPasses[i].logicalPass, i);
-            EXPECT_EQ(plan.rasterPasses[i].nativeScope, i);
-        }
-    });
+    auto                                 resultA = Readback(builder, a);
+    auto                                 resultB = Readback(builder, b);
+    auto                                 graph   = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const std::array<ReadbackRequest, 2> reqs{MakeBufferReadback(resultA, 256, 0, 1), MakeBufferReadback(resultB, 256, 0, 2)};
+    const auto                           rbs = Execute(
+        graph,
+        [&](const VulkanCompiledFrame &plan) {
+            ASSERT_EQ(plan.rasterPasses.size(), 4u);
+            for (uint32_t i = 0; i < 4; ++i) {
+                EXPECT_EQ(plan.rasterPasses[i].logicalPass, i);
+                EXPECT_EQ(plan.rasterPasses[i].nativeScope, i);
+            }
+        },
+        reqs);
     const bool renderPass = !device->IsDynamicRenderingEnabled();
     EXPECT_EQ(probe.renderPassBegins, renderPass ? 4u : 0u);
     EXPECT_EQ(probe.dynamicBegins, renderPass ? 0u : 4u);
     EXPECT_EQ(probe.subpassTransitions, 0u);
     for (uint32_t imageIndex = 0; imageIndex < 2; ++imageIndex) {
-        auto  buffer = imageIndex ? resultB : resultA;
-        auto *pixels = static_cast<uint8_t *>(buffer->Map());
-        ASSERT_NE(pixels, nullptr);
+        const auto pixels = ExtractReadback(rbs, imageIndex + 1);
+        ASSERT_EQ(pixels.size(), 256u);
         for (uint32_t i = 0; i < 64; ++i) {
             EXPECT_EQ(pixels[i * 4], imageIndex == 0 && i % 8 < 4 ? 255 : 0);
             EXPECT_EQ(pixels[i * 4 + 1], imageIndex == 0 && i % 8 >= 4 ? 255 : 0);
             EXPECT_EQ(pixels[i * 4 + 2], imageIndex == 1 ? 255 : 0);
             EXPECT_EQ(pixels[i * 4 + 3], 255);
         }
-        buffer->UnMap();
     }
 }
 
@@ -2043,38 +2111,38 @@ TEST_P(VulkanFrameCompilerFixture, DiscardedStoreEndsScopeAndCannotFeedLoad)
     pass.store = StoreOp::STORE;
     pass.clear = ClearValue{0.f, 1.f, 0.f, 1.f};
     ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
-    auto buffer = Readback(builder, image);
-    auto graph  = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-    Execute(graph);
+    auto       buffer = Readback(builder, image);
+    auto       graph  = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+    const auto req    = MakeBufferReadback(buffer, 256);
+    const auto rbs    = Execute(graph, {}, std::span{&req, 1});
     if (!device->IsDynamicRenderingEnabled()) {
         EXPECT_EQ(probe.subpassCounts, std::vector<uint32_t>({2, 1}));
         EXPECT_EQ(probe.scopeStores, std::vector<VkAttachmentStoreOp>({VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE}));
     } else
         EXPECT_EQ(probe.dynamicBegins, device->HasDynamicRenderingLocalRead() ? 2u : 3u);
-    auto *pixels = static_cast<uint8_t *>(buffer->Map());
-    ASSERT_NE(pixels, nullptr);
+    const auto pixels = ExtractReadback(rbs);
+    ASSERT_EQ(pixels.size(), 256u);
     for (size_t i = 0; i < 64; ++i) {
         EXPECT_EQ(pixels[i * 4], 0);
         EXPECT_EQ(pixels[i * 4 + 1], 255);
         EXPECT_EQ(pixels[i * 4 + 2], 0);
     }
-    buffer->UnMap();
     auto data                                      = graph->GetData();
     std::get<FrameRasterPass>(data.passes[2]).load = LoadOp::LOAD;
     const auto lease                               = Begin();
-    auto       rejected = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+    auto       rejected = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
     ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
     EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::COMPILE_FAILED);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerFixture, LocalReadRequiresDeclarationAndBackendSupport)
 {
-    NativeProbe probe(*device);
+    NativeProbe       probe(*device);
     FrameGraphBuilder builder;
     auto              rtDesc = ImageOf();
     rtDesc.descriptor.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
-    rtDesc.image = ImagePtr(device->CreateImage(rtDesc.descriptor));
+    rtDesc.image     = CreateBackendImage(*context, rtDesc.descriptor);
     const auto image = std::get<GraphImageHandle>(builder.Import(std::move(rtDesc)));
     {
         FrameRasterPass clearPass;
@@ -2100,44 +2168,47 @@ TEST_P(VulkanFrameCompilerFixture, LocalReadRequiresDeclarationAndBackendSupport
     EXPECT_TRUE(HasColorLocalRead(std::get<FrameRasterPass>(data.passes[1])));
     const bool supportsLocalRead = device->GetCapability().supportsTileLocalRead;
     const auto lease             = Begin();
-    auto       compiled          = context->Compile(lease, local);
+    auto       compiled          = context->CompileFrame(lease, local);
     if (supportsLocalRead) {
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
         std::get<std::unique_ptr<BackendCompiledFrame>>(compiled).reset();
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
         const auto nextLease                           = Begin();
         std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;
-        auto rejected = context->Compile(nextLease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
+        auto rejected = context->CompileFrame(nextLease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
         EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(nextLease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(nextLease)));
     } else {
         ASSERT_TRUE(std::holds_alternative<FrameError>(compiled));
         EXPECT_EQ(std::get<FrameError>(compiled).code, FrameErrorCode::UNSUPPORTED);
         EXPECT_EQ(probe.pipelineAttempts, 0u);
         EXPECT_TRUE(probe.subpassCounts.empty());
         std::get<FrameRasterPass>(data.passes[1]).load = LoadOp::CLEAR;
-        auto rejected = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
+        auto rejected = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(local->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
         EXPECT_EQ(std::get<FrameError>(rejected).code, FrameErrorCode::INVALID_ARGUMENT);
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, LaterPipelineFailureReleasesEarlierSubpasses)
 {
     NativeProbe probe(*device);
-    auto        graph    = ClearGraph();
-    auto        data     = graph->GetData();
-    auto        pass     = std::get<FrameRasterPass>(data.passes[0]);
+    auto        graph       = ClearGraph();
+    auto        data        = graph->GetData();
+    auto        pass        = std::get<FrameRasterPass>(data.passes[0]);
+    const auto  greenShader = ShaderOf(true);
+    ASSERT_TRUE(greenShader.IsValid());
+    data.shaders.push_back(GraphShaderMetadata{greenShader, context->GetShaderReflection(greenShader)});
     pass.load            = LoadOp::LOAD;
-    pass.draws[0].shader = ShaderOf(true);
+    pass.draws[0].shader = greenShader;
     data.passes.emplace_back(pass);
     data.passes.emplace_back(pass);
     probe.pipelineFailure     = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     probe.failPipelineAttempt = 2;
     const auto lease          = Begin();
-    auto       rejected       = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+    auto       rejected       = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
     ASSERT_TRUE(std::holds_alternative<FrameError>(rejected));
     EXPECT_EQ(std::get<FrameError>(rejected).cause.nativeCode, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     EvictFrameCaches(*device);
@@ -2145,7 +2216,7 @@ TEST_P(VulkanFrameCompilerFixture, LaterPipelineFailureReleasesEarlierSubpasses)
     EXPECT_EQ(probe.pipelinesDestroyed, 1u);
     EXPECT_EQ(probe.renderPassesDestroyed, !device->IsDynamicRenderingEnabled() ? 1u : 0u);
     EXPECT_EQ(probe.framebuffersDestroyed, !device->IsDynamicRenderingEnabled() ? 1u : 0u);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, CompileRejectsUndefinedContentsAndUnsupportedImportsWithoutBorrowingSlot)
@@ -2153,7 +2224,7 @@ TEST_P(VulkanFrameCompilerComputeFixture, CompileRejectsUndefinedContentsAndUnsu
     const auto graph  = ClearGraph();
     const auto lease  = Begin();
     auto       reject = [&](FrameGraphData data, FrameErrorCode expected) {
-        auto result = context->Compile(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
+        auto result = context->CompileFrame(lease, std::make_shared<const FrozenFrameGraph>(graph->GetId(), std::move(data)));
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).code, expected);
     };
@@ -2185,14 +2256,15 @@ TEST_P(VulkanFrameCompilerComputeFixture, CompileRejectsUndefinedContentsAndUnsu
     std::get<FrameRasterPass>(data.passes[0]).draws[0].blend.srcColor = BlendFactor::SRC1_COLOR;
     reject(std::move(data), FrameErrorCode::UNSUPPORTED);
     data = graph->GetData();
-    data.buffers.push_back({BufferOf(BufferUsageFlagBit::TRANSFER_DST), 256, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false});
+    data.buffers.push_back(
+        {BufferOf(BufferUsageFlagBit::TRANSFER_DST), BufferUsageFlagBit::TRANSFER_DST, 256, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false});
     BufferImageCopy copy{};
     copy.subRange.layers = 1;
     copy.imageExtent     = {4, 8, 1};
     data.passes.emplace_back(BufferImageCopyPass{{graph->GetId(), 0}, {graph->GetId(), 0}, copy, ImageCopyDirection::IMAGE_TO_BUFFER});
     data.exports.push_back({{graph->GetId(), 0}, 0, 256});
     reject(std::move(data), FrameErrorCode::COMPILE_FAILED);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, ForeignContextRejectsPlanAndCancellationReleasesNativeObjects)
@@ -2201,29 +2273,32 @@ TEST_P(VulkanFrameCompilerComputeFixture, ForeignContextRejectsPlanAndCancellati
     const auto                            lease  = Begin();
     auto                                  graph  = ClearGraph();
     std::weak_ptr<const FrozenFrameGraph> weak   = graph;
-    auto                                  result = context->Compile(lease, graph);
+    auto                                  result = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(result));
-    auto                                plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(result));
-    std::unique_ptr<DeviceFrameContext> other(device->CreateFrameContext({2, 1, 92, 2}));
+    auto                            plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(result));
+    RenderBackendInit               otherInit{};
+    otherInit.inflightFrames       = 2;
+    otherInit.maxRecordingsPerSlot = 2;
+    auto other = CreateTestBackend(*device, otherInit);
     ASSERT_TRUE(other);
-    const auto foreign = other->Dispatch(plan);
+    const auto foreign = other->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<FrameError>(foreign));
     EXPECT_EQ(std::get<FrameError>(foreign).code, FrameErrorCode::WRONG_CONTEXT);
     ASSERT_TRUE(plan);
     EvictFrameCaches(*device);
     graph.reset();
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     const auto ticket = std::get<EncodingTicket>(dispatched);
     EXPECT_FALSE(weak.expired());
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket)));
     EXPECT_TRUE(weak.expired());
     EvictFrameCaches(*device);
     EXPECT_EQ(probe.pipelinesDestroyed, 1u);
     EvictFrameCaches(*device);
     EXPECT_EQ(probe.renderPassesDestroyed, !device->IsDynamicRenderingEnabled() ? 1u : 0u);
-    EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(context->TryCollect(ticket)));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<EncodingCancelled>(context->TryCollectEncode(ticket)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerFixture, NativeCreationFailuresCleanUpAndPreserveErrorCodes)
@@ -2233,7 +2308,7 @@ TEST_P(VulkanFrameCompilerFixture, NativeCreationFailuresCleanUpAndPreserveError
     const auto  lease = Begin();
     if (!device->IsDynamicRenderingEnabled()) {
         probe.framebufferFailure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        auto result              = context->Compile(lease, graph);
+        auto result              = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<FrameError>(result));
         EXPECT_EQ(std::get<FrameError>(result).cause.nativeCode, VK_ERROR_OUT_OF_DEVICE_MEMORY);
         EvictFrameCaches(*device);
@@ -2242,16 +2317,16 @@ TEST_P(VulkanFrameCompilerFixture, NativeCreationFailuresCleanUpAndPreserveError
         probe.framebufferFailure = VK_SUCCESS;
     }
     probe.pipelineFailure = VK_ERROR_OUT_OF_HOST_MEMORY;
-    auto result           = context->Compile(lease, graph);
+    auto result           = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
     EXPECT_EQ(std::get<FrameError>(result).cause.nativeCode, VK_ERROR_OUT_OF_HOST_MEMORY);
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
     probe.pipelineFailure = VK_SUCCESS;
     const auto next       = Begin();
-    result                = context->Compile(next, graph);
+    result                = context->CompileFrame(next, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(result));
     std::get<std::unique_ptr<BackendCompiledFrame>>(result).reset();
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(next)));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(next)));
 }
 
 TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostDuringCompilationClosesContext)
@@ -2260,41 +2335,40 @@ TEST_P(VulkanFrameCompilerComputeFixture, DeviceLostDuringCompilationClosesConte
     auto        graph     = ClearGraph();
     const auto  lease     = Begin();
     probe.pipelineFailure = VK_ERROR_DEVICE_LOST;
-    auto result           = context->Compile(lease, graph);
+    auto result           = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<FrameError>(result));
     EXPECT_EQ(std::get<FrameError>(result).cause.code, GpuErrorCode::DEVICE_LOST);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->Compile(lease, graph)));
-    EXPECT_TRUE(std::holds_alternative<FrameError>(context->TryBeginSlot()));
-    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(lease)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CompileFrame(lease, graph)));
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->BeginFrameSlot()));
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(lease)));
 }
 
 TEST_P(VulkanFrameCompilerFixture, SameLeaseCancelAndRetryAndRenderPassEvictionReusePso)
 {
     NativeProbe probe(*device);
-    context.reset(device->CreateFrameContext({2, 2, 107, 16}));
-    ASSERT_TRUE(context);
+    ResetContext(2, 2, 16);
     auto [graph, readback] = FragmentGraph();
     const auto lease       = Begin();
     for (uint32_t retry = 0; retry < 6; ++retry) {
-        auto compiled = context->Compile(lease, graph);
+        auto compiled = context->CompileFrame(lease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled)) << retry;
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched)) << retry;
         const auto ticket = std::get<EncodingTicket>(dispatched);
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->Cancel(ticket))) << retry;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(context->CancelEncode(ticket))) << retry;
         auto collected = AwaitEncoding(*context, ticket);
         ASSERT_TRUE(std::holds_alternative<EncodingCancelled>(collected)) << retry;
     }
-    auto compiled = context->Compile(lease, graph);
+    auto compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
     AwaitCompletions(1);
 
     if (!device->IsDynamicRenderingEnabled()) {
@@ -2302,36 +2376,26 @@ TEST_P(VulkanFrameCompilerFixture, SameLeaseCancelAndRetryAndRenderPassEvictionR
         probe.renderPassPipelines = 0;
         device->GetRenderPassCache().Clear();
         const auto nextLease  = Begin();
-        auto       recompiled = context->Compile(nextLease, graph);
+        auto       recompiled = context->CompileFrame(nextLease, graph);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(recompiled));
         EXPECT_EQ(probe.renderPassPipelines, 0u);
         std::get<std::unique_ptr<BackendCompiledFrame>>(recompiled).reset();
-        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardUnsubmitted(nextLease)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DiscardFrameSlot(nextLease)));
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, MrtMixedFormatsIndependentBlendsAndResolveSerialAndParallel)
 {
-    const auto vs   = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::VS, "VSMain");
-    const auto fs4  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt4");
-    const auto fs2  = CompileGpuFunction(*device, kGpuMrt4Source, ShaderStageFlagBit::FS, "FSMrt2");
-    ASSERT_TRUE(vs && fs4 && fs2);
-    Shader::Descriptor desc4{};
-    desc4.vs = vs.Get();
-    desc4.ps = fs4.Get();
-    ShaderPtr mrt4Shader(device->CreateShader(desc4));
-    Shader::Descriptor desc2{};
-    desc2.vs = vs.Get();
-    desc2.ps = fs2.Get();
-    ShaderPtr mrt2Shader(device->CreateShader(desc2));
-    ASSERT_TRUE(mrt4Shader && mrt2Shader);
-
     for (const uint32_t workers : {1u, 3u}) {
         SCOPED_TRACE(workers);
-        context.reset(device->CreateFrameContext({2, workers, 120 + workers, 8}));
-        ASSERT_TRUE(context);
+        ResetContext(2, workers, 8);
+        const auto mrt4Shader = CompileGpuGraphicsShader(*context, kGpuMrt4Source, "VSMain", "FSMrt4");
+        const auto mrt2Shader = CompileGpuGraphicsShader(*context, kGpuMrt4Source, "VSMain", "FSMrt2");
+        ASSERT_TRUE(mrt4Shader.IsValid() && mrt2Shader.IsValid());
 
         FrameGraphBuilder builder;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, mrt4Shader)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, mrt2Shader)));
         const auto makeRt = [&](PixelFormat fmt, SampleCount samples = SampleCount::X1) {
             Image::Descriptor d;
             d.format  = fmt;
@@ -2370,10 +2434,10 @@ TEST_P(VulkanFrameCompilerFixture, MrtMixedFormatsIndependentBlendsAndResolveSer
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(mrtPass))));
 
         // Multi-RT 4x MSAA resolve into two resolved color targets.
-        const auto msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
-        const auto msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
-        const auto res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
-        const auto res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto      msaa0 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto      msaa1 = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X4);
+        const auto      res0  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
+        const auto      res1  = makeRt(PixelFormat::RGBA8_UNORM, SampleCount::X1);
         FrameRasterPass msaaPass;
         msaaPass.colors = {
             RasterColorAttachment{.image = msaa0, .load = LoadOp::CLEAR, .store = StoreOp::DONT_CARE, .resolve = RasterColorResolve{res0}},
@@ -2383,14 +2447,15 @@ TEST_P(VulkanFrameCompilerFixture, MrtMixedFormatsIndependentBlendsAndResolveSer
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(msaaPass))));
 
         const auto readOnePixel = [&](GraphImageHandle img, uint64_t bytes) {
-            Buffer::Descriptor bd{512, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_ONLY};
-            BufferPtr          buf(device->CreateBuffer(bd));
-            const auto         h = std::get<GraphBufferHandle>(builder.Import(buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-            BufferImageCopy    region{};
+            auto       buf = BufferOf(BufferUsageFlagBit::TRANSFER_DST, 512);
+            const auto h =
+                std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, buf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+            BufferImageCopy region{};
             region.imageOffset     = {2, 2, 0};
             region.imageExtent     = {1, 1, 1};
             region.subRange.layers = 1;
-            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(
+                builder.Copy(BufferImageCopyPass{h, img, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{h, 0, bytes})));
             return buf;
         };
@@ -2401,102 +2466,82 @@ TEST_P(VulkanFrameCompilerFixture, MrtMixedFormatsIndependentBlendsAndResolveSer
         auto rbMs0 = readOnePixel(res0, 4);
         auto rbMs1 = readOnePixel(res1, 4);
 
-        auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        const auto l  = Begin();
-        auto compiled = context->Compile(l, graph);
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
-            << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
-        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
-        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-        AwaitCompletions(1);
+        const std::array<ReadbackRequest, 6> reqs{
+            MakeBufferReadback(rb0, 8, 0, 1),   MakeBufferReadback(rb1, 4, 0, 2),   MakeBufferReadback(rb2, 4, 0, 3),
+            MakeBufferReadback(rb3, 1, 0, 4),   MakeBufferReadback(rbMs0, 4, 0, 5), MakeBufferReadback(rbMs1, 4, 0, 6),
+        };
+        auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto rbs   = Execute(graph, {}, reqs);
 
         // Verify RT0 (RGBA16F): additive red across 40 draws = 0.80, writeMask=0x1 leaves G/B/A = 0.0.
-        const auto *p0 = rb0->Map();
-        ASSERT_TRUE(p0);
+        const auto p0 = ExtractReadback(rbs, 1);
+        ASSERT_EQ(p0.size(), 8u);
         uint16_t h0[4]{};
-        std::memcpy(h0, p0, sizeof(h0));
-        rb0->UnMap();
+        std::memcpy(h0, p0.data(), sizeof(h0));
         EXPECT_NEAR(HalfToFloat(h0[0]), 0.80f, 0.02f);
         EXPECT_NEAR(HalfToFloat(h0[1]), 0.0f, 0.001f);
         EXPECT_NEAR(HalfToFloat(h0[2]), 0.0f, 0.001f);
         EXPECT_NEAR(HalfToFloat(h0[3]), 0.0f, 0.001f);
 
         // Verify RT1 (R32F) = 0.625.
-        const auto *p1 = rb1->Map();
-        ASSERT_TRUE(p1);
+        const auto p1 = ExtractReadback(rbs, 2);
+        ASSERT_EQ(p1.size(), 4u);
         float v1 = 0.f;
-        std::memcpy(&v1, p1, sizeof(v1));
-        rb1->UnMap();
+        std::memcpy(&v1, p1.data(), sizeof(v1));
         EXPECT_NEAR(v1, 0.625f, 1e-4f);
 
         // Verify RT2 (RG16F) = (0.25, 0.75).
-        const auto *p2 = rb2->Map();
-        ASSERT_TRUE(p2);
+        const auto p2 = ExtractReadback(rbs, 3);
+        ASSERT_EQ(p2.size(), 4u);
         uint16_t h2[2]{};
-        std::memcpy(h2, p2, sizeof(h2));
-        rb2->UnMap();
+        std::memcpy(h2, p2.data(), sizeof(h2));
         EXPECT_NEAR(HalfToFloat(h2[0]), 0.25f, 0.01f);
         EXPECT_NEAR(HalfToFloat(h2[1]), 0.75f, 0.01f);
 
         // Verify RT3 (R8_UNORM) ~= 128.
-        const auto *p3 = rb3->Map();
-        ASSERT_TRUE(p3);
+        const auto p3 = ExtractReadback(rbs, 4);
+        ASSERT_EQ(p3.size(), 1u);
         EXPECT_NEAR(float(p3[0]), 128.f, 2.f);
-        rb3->UnMap();
 
         // Verify multi-RT MSAA resolves (red and green).
-        const auto *pm0 = rbMs0->Map();
-        ASSERT_TRUE(pm0);
+        const auto pm0 = ExtractReadback(rbs, 5);
+        ASSERT_EQ(pm0.size(), 4u);
         EXPECT_EQ(pm0[0], 255u);
         EXPECT_EQ(pm0[1], 0u);
         EXPECT_EQ(pm0[2], 0u);
-        rbMs0->UnMap();
-        const auto *pm1 = rbMs1->Map();
-        ASSERT_TRUE(pm1);
+        const auto pm1 = ExtractReadback(rbs, 6);
+        ASSERT_EQ(pm1.size(), 4u);
         EXPECT_EQ(pm1[0], 0u);
         EXPECT_EQ(pm1[1], 255u);
         EXPECT_EQ(pm1[2], 0u);
-        rbMs1->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, ReadOnlyDepthCoSamplingAndClearImageSerialAndParallel)
 {
-    const auto vsEq  = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSMain");
-    const auto vsFar = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::VS, "VSFar");
-    const auto fs    = CompileGpuFunction(*device, kGpuReadOnlyDepthSource, ShaderStageFlagBit::FS, "PSMain");
-    ASSERT_TRUE(vsEq && vsFar && fs);
-    Shader::Descriptor dEq{};
-    dEq.vs = vsEq.Get();
-    dEq.ps = fs.Get();
-    ShaderPtr eqShader(device->CreateShader(dEq));
-    Shader::Descriptor dFar{};
-    dFar.vs = vsFar.Get();
-    dFar.ps = fs.Get();
-    ShaderPtr farShader(device->CreateShader(dFar));
-    ASSERT_TRUE(eqShader && farShader);
-
     for (const uint32_t workers : {1u, 3u}) {
         SCOPED_TRACE(workers);
-        context.reset(device->CreateFrameContext({2, workers, 130 + workers, 8}));
-        ASSERT_TRUE(context);
+        ResetContext(2, workers, 8);
+        const auto eqShader  = CompileGpuGraphicsShader(*context, kGpuReadOnlyDepthSource, "VSMain", "PSMain");
+        const auto farShader = CompileGpuGraphicsShader(*context, kGpuReadOnlyDepthSource, "VSFar", "PSMain");
+        ASSERT_TRUE(eqShader.IsValid() && farShader.IsValid());
+        const auto eqRefl  = context->GetShaderReflection(eqShader);
+        const auto farRefl = context->GetShaderReflection(farShader);
+        ASSERT_TRUE(eqRefl && farRefl);
 
         FrameGraphBuilder builder;
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, eqShader)));
+        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, farShader)));
         Image::Descriptor depthDesc;
-        depthDesc.format = PixelFormat::D32;
-        depthDesc.extent = {8, 8, 1};
-        depthDesc.usage  = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
+        depthDesc.format    = PixelFormat::D32;
+        depthDesc.extent    = {8, 8, 1};
+        depthDesc.usage     = ImageUsageFlagBit::DEPTH_STENCIL | ImageUsageFlagBit::SAMPLED;
         const auto depthImg = std::get<GraphImageHandle>(builder.CreateTransient(depthDesc));
 
         Image::Descriptor colorDesc;
-        colorDesc.format = PixelFormat::RGBA8_UNORM;
-        colorDesc.extent = {8, 8, 1};
-        colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+        colorDesc.format    = PixelFormat::RGBA8_UNORM;
+        colorDesc.extent    = {8, 8, 1};
+        colorDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
         const auto colorImg = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
         const auto deadImg  = std::get<GraphImageHandle>(builder.CreateTransient(colorDesc));
 
@@ -2519,7 +2564,7 @@ TEST_P(VulkanFrameCompilerFixture, ReadOnlyDepthCoSamplingAndClearImageSerialAnd
             draw.depth   = {.test = true, .write = false, .compare = CompareOp::EQUAL};
             RasterBindingDraft bindings;
             bindings.images.push_back({0, 0, depthImg, {}});
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, std::move(bindings))));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, *eqRefl, std::move(bindings))));
             pass.draws.push_back(std::move(draw));
         }
         // Far draw (z=0.9) fails LESS against cleared depth 0.5, proving hardware depth test is active.
@@ -2530,15 +2575,15 @@ TEST_P(VulkanFrameCompilerFixture, ReadOnlyDepthCoSamplingAndClearImageSerialAnd
             farDraw.depth   = {.test = true, .write = false, .compare = CompareOp::LESS};
             RasterBindingDraft bindings;
             bindings.images.push_back({0, 0, depthImg, {}});
-            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, std::move(bindings))));
+            ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(farDraw, *farRefl, std::move(bindings))));
             pass.draws.push_back(std::move(farDraw));
         }
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
 
-        Buffer::Descriptor bd{512, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_ONLY};
-        BufferPtr          readback(device->CreateBuffer(bd));
-        const auto         rbH = std::get<GraphBufferHandle>(builder.Import(readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        BufferImageCopy    region{};
+        auto       readback = BufferOf(BufferUsageFlagBit::TRANSFER_DST, 512);
+        const auto rbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, readback, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        BufferImageCopy region{};
         region.imageOffset     = {2, 2, 0};
         region.imageExtent     = {1, 1, 1};
         region.subRange.layers = 1;
@@ -2546,67 +2591,47 @@ TEST_P(VulkanFrameCompilerFixture, ReadOnlyDepthCoSamplingAndClearImageSerialAnd
             builder.Copy(BufferImageCopyPass{rbH, colorImg, region, ImageCopyDirection::IMAGE_TO_BUFFER})));
         ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(GraphBufferExport{rbH, 0, 4})));
 
-        auto       graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
-        const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
-            << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "");
-        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
-        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-        AwaitCompletions(1);
+        const auto req   = MakeBufferReadback(readback, 4);
+        auto       graph = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
+        const auto rbs   = Execute(graph, {}, std::span{&req, 1});
 
-        const auto *px = readback->Map();
-        ASSERT_TRUE(px);
+        const auto px = ExtractReadback(rbs);
+        ASSERT_EQ(px.size(), 4u);
         EXPECT_NEAR(float(px[0]), 128.f, 2.f);
         EXPECT_EQ(px[1], 0u);
         EXPECT_NEAR(float(px[2]), 128.f, 2.f);
         EXPECT_EQ(px[3], 255u);
-        readback->UnMap();
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, ImageViewAndFramebufferCacheReuseAndInvalidateOnDestruction)
 {
     NativeProbe probe(*device);
-    auto        img = ImageOf();
-    auto       *vkImg = static_cast<VulkanImage *>(img.image.Get());
-    ASSERT_TRUE(vkImg);
+    auto        img    = ImageOf();
+    ASSERT_TRUE(img.image.IsValid());
     const auto shader = ShaderOf();
-    ASSERT_TRUE(shader);
+    ASSERT_TRUE(shader.IsValid());
 
     const auto build = [&](const FrameGraphImage &target) {
         FrameGraphBuilder builder;
-        const auto        h = std::get<GraphImageHandle>(builder.Import(target));
-        FrameRasterPass   pass;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, shader)));
+        const auto      h = std::get<GraphImageHandle>(builder.Import(target));
+        FrameRasterPass pass;
         pass.color = h;
         pass.draws.push_back({shader, {}, {3, 1, 0, 0}, {}});
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(std::move(pass))));
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Export(h)));
         return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
     };
-    const auto runOnce = [&](std::shared_ptr<const FrozenFrameGraph> graph) {
-        const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, std::move(graph));
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
-        ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
-        auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
-        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-        auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
-        AwaitCompletions(1);
-    };
-
-    runOnce(build(img));
+    VulkanImage *vkImg = nullptr;
+    Execute(build(img), [&](const VulkanCompiledFrame &plan) {
+        ASSERT_FALSE(plan.resources.images.empty());
+        vkImg = static_cast<VulkanImage *>(plan.resources.images[0].Get());
+    });
+    ASSERT_NE(vkImg, nullptr);
     const size_t viewsAfterFirst = vkImg->GetCachedViewCount();
     const size_t fbAfterFirst    = probe.framebuffers.size();
-    runOnce(build(img));
+    Execute(build(img));
     // Second frame reuses both cached image views and cached framebuffer.
     EXPECT_EQ(vkImg->GetCachedViewCount(), viewsAfterFirst);
     EXPECT_EQ(probe.framebuffers.size(), fbAfterFirst);
@@ -2614,29 +2639,25 @@ TEST_P(VulkanFrameCompilerFixture, ImageViewAndFramebufferCacheReuseAndInvalidat
         EXPECT_EQ(fbAfterFirst, 1u);
         const uint32_t destroyedBefore = probe.framebuffersDestroyed;
         // Destroying the image must synchronously invalidate and destroy its cached VkFramebuffer.
-        img.image = {};
+        vkImg = nullptr;
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroyImage(img.image)));
         EXPECT_GT(probe.framebuffersDestroyed, destroyedBefore);
         // Subsequent frame with a replacement image compiles and runs cleanly with validation active.
         auto replacement = ImageOf();
-        runOnce(build(replacement));
+        Execute(build(replacement));
     }
 }
 
 TEST_P(VulkanFrameCompilerFixture, MultiPassModerateDrawsActivateParallelEncodingAndTelemetry)
 {
-    DeviceFrameContextInitInfo ctxInfo{};
-    ctxInfo.inflightNum          = 2;
-    ctxInfo.parallelNum          = 3;
-    ctxInfo.deviceEpoch          = 91;
-    ctxInfo.maxRecordingsPerSlot = 8;
-    context.reset(device->CreateFrameContext(ctxInfo));
-    ASSERT_TRUE(context);
-
-    const auto        red   = ShaderOf(false);
-    const auto        green = ShaderOf(true);
-    ASSERT_TRUE(red && green);
+    ResetContext(2, 3, 8);
+    const auto red   = ShaderOf(false);
+    const auto green = ShaderOf(true);
+    ASSERT_TRUE(red.IsValid() && green.IsValid());
     FrameGraphBuilder builder;
-    const auto        target = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, red)));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, green)));
+    const auto target = std::get<GraphImageHandle>(builder.Import(ImageOf()));
     for (uint32_t passIdx = 0; passIdx < 4; ++passIdx) {
         FrameRasterPass pass;
         pass.color        = target;
@@ -2652,22 +2673,23 @@ TEST_P(VulkanFrameCompilerFixture, MultiPassModerateDrawsActivateParallelEncodin
     auto graph    = std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
 
     const auto lease    = Begin();
-    auto       compiled = context->Compile(lease, graph);
+    auto       compiled = context->CompileFrame(lease, graph);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-    auto dispatched = context->Dispatch(plan);
+    auto dispatched = context->DispatchEncode(plan, pool.get());
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
-    auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+    auto       recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
+    const auto req      = MakeBufferReadback(readback, 256);
+    ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded, {}, std::span{&req, 1})));
 
     const auto pollOne = [&]() -> FrameCompletion {
         std::array<FrameCompletion, 1> completed;
         const auto                     start    = std::chrono::steady_clock::now();
         const auto                     deadline = start + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (context->PollCompleted(completed))
+            if (context->PollCompletedFrames(completed))
                 return completed[0];
             gputest::PollWait(start);
         }
@@ -2682,30 +2704,22 @@ TEST_P(VulkanFrameCompilerFixture, MultiPassModerateDrawsActivateParallelEncodin
     EXPECT_GE(t.encodeTasks, 2u);
     EXPECT_FALSE(t.encodeSerialFallback);
 
-    const auto *px = readback->Map();
-    ASSERT_TRUE(px);
+    const auto px = ExtractReadback(context->ConsumeCompletedReadbacks());
+    ASSERT_EQ(px.size(), 256u);
     EXPECT_EQ(px[0], 0u);
     EXPECT_EQ(px[1], 255u);
     EXPECT_EQ(px[2], 0u);
     EXPECT_EQ(px[3], 255u);
-    readback->UnMap();
 }
 
 TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelemetry)
 {
-    DeviceFrameContextInitInfo ctxInfo{};
-    ctxInfo.inflightNum          = 2;
-    ctxInfo.parallelNum          = 2;
-    ctxInfo.deviceEpoch          = 91;
-    ctxInfo.maxRecordingsPerSlot = 8;
-    ctxInfo.gpuProfiling         = false;
-    context.reset(device->CreateFrameContext(ctxInfo));
-    ASSERT_TRUE(context);
+    ResetContext(2, 2, 8, /*gpuProfiling=*/false);
     EXPECT_FALSE(context->IsGpuProfilingEnabled());
 
     const auto computeShader = ComputeShaderOf();
     const auto drawShader    = ShaderOf(true);
-    ASSERT_TRUE(computeShader && drawShader);
+    ASSERT_TRUE(computeShader.IsValid() && drawShader.IsValid());
 
     class NoOpCustomEncoder final : public FrameCustomPassEncoder {
     public:
@@ -2717,13 +2731,18 @@ TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelem
 
     const auto buildAllPasses = [&]() {
         FrameGraphBuilder builder;
-        auto              dstBuf   = StorageBufferOf();
-        auto              bufRb    = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-        auto              rbBuf    = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
-        const auto        storH    = std::get<GraphBufferHandle>(builder.Import(dstBuf, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
-        const auto        bufRbH   = std::get<GraphBufferHandle>(builder.Import(bufRb, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        const auto        rbH      = std::get<GraphBufferHandle>(builder.Import(rbBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
-        const auto        imgH     = std::get<GraphImageHandle>(builder.Import(ImageOf()));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, computeShader)));
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(RegisterGraphShader(builder, *context, drawShader)));
+        auto       dstBuf = StorageBufferOf();
+        auto       bufRb  = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
+        auto       rbBuf  = BufferOf(BufferUsageFlagBit::TRANSFER_DST);
+        const auto storH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, dstBuf, CopyBufferState::COMMON, CopyBufferState::COMMON, false));
+        const auto bufRbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, bufRb, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto rbH =
+            std::get<GraphBufferHandle>(ImportBackendBuffer(builder, *context, rbBuf, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false));
+        const auto imgH = std::get<GraphImageHandle>(builder.Import(ImageOf()));
 
         // 1. ClearImage
         ClearImagePass clearPass;
@@ -2777,23 +2796,23 @@ TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelem
 
     const auto run = [&](const std::shared_ptr<const FrozenFrameGraph> &graph) -> FrameCompletion {
         const auto lease    = Begin();
-        auto       compiled = context->Compile(lease, graph);
+        auto       compiled = context->CompileFrame(lease, graph);
         EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
             << (std::holds_alternative<FrameError>(compiled) ? std::get<FrameError>(compiled).message : "no-work");
         if (!std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled))
             return {};
         auto plan       = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
-        auto dispatched = context->Dispatch(plan);
+        auto dispatched = context->DispatchEncode(plan, pool.get());
         EXPECT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
         auto collected = AwaitEncoding(*context, std::get<EncodingTicket>(dispatched));
         EXPECT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
         auto recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-        EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->Submit(recorded)));
+        EXPECT_TRUE(std::holds_alternative<SubmissionAccepted>(context->SubmitFrame(recorded)));
         std::array<FrameCompletion, 1> completed;
         const auto                     start    = std::chrono::steady_clock::now();
         const auto                     deadline = start + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (context->PollCompleted(completed))
+            if (context->PollCompletedFrames(completed))
                 return completed[0];
             gputest::PollWait(start);
         }
@@ -2806,7 +2825,7 @@ TEST_P(VulkanFrameCompilerFixture, DynamicGpuProfilingToggleAndAllPassTypesTelem
     ASSERT_EQ(off1.status, FrameCompletionStatus::COMPLETE);
     EXPECT_TRUE(std::holds_alternative<std::monostate>(off1.gpuProfile));
 
-    // Toggle ON at runtime without recreating DeviceFrameContext.
+    // Toggle ON at runtime without recreating backend.
     ASSERT_TRUE(context->SetGpuProfilingEnabled(true));
     EXPECT_TRUE(context->IsGpuProfilingEnabled());
     const auto on = run(buildAllPasses());

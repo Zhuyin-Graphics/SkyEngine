@@ -23,6 +23,7 @@ namespace sky::aurora {
             uint32_t        offsetCnt  = 0;
         };
         std::array<BoundSet, MAX_SHADER_SETS> sets{};
+        bool                                  boundBindlessSet = false;
         VulkanHeapPushHeader                  heapPush{};
         bool                                  hasHeapPush = false;
     };
@@ -48,8 +49,8 @@ namespace sky::aurora {
         }
 
         virtual std::variant<FrameError, VulkanFrameBindings>
-        ResolveBindings(VulkanDeviceFrameContext                   &context,
-                        const DeviceFrameLease                     &lease,
+        ResolveBindings(VulkanRenderBackend                        &backend,
+                        BackendFrameSlot                            slot,
                         VulkanGraphResources                       &resources,
                         VulkanShader                               &shader,
                         const FrameBindingGroups                   &groups,
@@ -69,6 +70,6 @@ namespace sky::aurora {
                                  const VulkanComputeStep     &step) const noexcept = 0;
     };
 
-    std::shared_ptr<const IVulkanBindingBackend> CreateVulkanDescriptorSetBackend();
+    std::shared_ptr<const IVulkanBindingBackend> CreateVulkanDescriptorSetBackend(VulkanDevice &device);
     std::shared_ptr<const IVulkanBindingBackend> CreateVulkanDescriptorHeapBackend(VulkanDevice &device);
 } // namespace sky::aurora

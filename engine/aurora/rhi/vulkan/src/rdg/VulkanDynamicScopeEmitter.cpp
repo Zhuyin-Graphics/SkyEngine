@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <common/FrameObjectCache.h>
 #include <common/RenderPassPlanner.h>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace sky::aurora {
     namespace {
@@ -323,8 +323,8 @@ namespace sky::aurora {
                 return {};
             }
 
-            std::optional<FrameError> EmitRenderPass(VulkanDeviceFrameContext &context,
-                                                     const DeviceFrameLease   &lease,
+            std::optional<FrameError> EmitRenderPass(VulkanRenderBackend      &backend,
+                                                     BackendFrameSlot          slot,
                                                      VulkanGraphResources     &resources,
                                                      const FrameGraphData     &data,
                                                      const FrameGraphAnalysis &semantic,
@@ -553,7 +553,7 @@ namespace sky::aurora {
                     drawScope.localRead     = sub.localRead;
                     drawScope.scopeIdentity = sub.localRead.enabled ? HashLocalReadScope(sub.localRead) : 0;
 
-                    auto draws = ResolveVulkanDraws(device, context, lease, resources, *bindingBackend, rasterPass, subColors, step.extent, nullptr,
+                    auto draws = ResolveVulkanDraws(device, backend, slot, resources, *bindingBackend, rasterPass, subColors, step.extent, nullptr,
                                                     &drawScope, &inputCtx);
                     if (auto *error = std::get_if<FrameError>(&draws))
                         return std::move(*error);
@@ -579,7 +579,7 @@ namespace sky::aurora {
             void FinalizeFragments(VulkanCompiledFrame                 &plan,
                                    std::span<const VulkanFragmentRange> initialRanges,
                                    std::vector<uint32_t>               &rasterDrawCounts,
-                                   VulkanDeviceFrameContext            &context) override
+                                   VulkanRenderBackend                 &backend) override
             {
                 std::vector<VulkanFragmentRange> ranges(initialRanges.begin(), initialRanges.end());
 
@@ -610,7 +610,7 @@ namespace sky::aurora {
                 }
                 if (needsReplan) {
                     plan.encodeTasks.clear();
-                    ranges = PlanVulkanDrawChunks(plan, rasterDrawCounts, context.GetParallelWorkerCount(), context.GetMaxRecordings());
+                    ranges = PlanVulkanDrawChunks(plan, rasterDrawCounts, backend.GetPlannedParallelWorkers(), backend.GetMaxRecordings());
                 }
 
                 for (size_t i = 0; i < plan.rasterPasses.size(); ++i) {

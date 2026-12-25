@@ -110,9 +110,9 @@ namespace sky::aurora {
         }
 
         FrameOperationResult
-        CompileCompute(FrameFeaturePrepareContext &context, const ShaderResources &shaders, API backend, const char *path, ShaderPtr &out)
+        CompileCompute(FrameFeaturePrepareContext &context, const ShaderResources &shaders, API backend, const char *path, ShaderHandle &out)
         {
-            if (out) {
+            if (out.IsValid()) {
                 return FrameOperationComplete{};
             }
             const ShaderTechnique technique{.compute = {.relativePath = path, .entry = "CSMain"}};
@@ -124,7 +124,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            out = std::get<ShaderPtr>(created);
+            out = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
     } // namespace
@@ -288,7 +288,7 @@ namespace sky::aurora {
                                           RenderDepthMode         depthMode,
                                           HiZReductionMode        mode)
     {
-        if (!hiZShader) {
+        if (!hiZShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Hi-Z compute shader was not prepared"};
         }
         if (extent.width == 0 || extent.height == 0) {
@@ -357,13 +357,13 @@ namespace sky::aurora {
                                                                                        RenderDepthMode                   depthMode,
                                                                                        std::span<const GpuCullCandidate> candidates)
     {
-        if (!cullShader) {
+        if (!cullShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GPU cull compute shader was not prepared"};
         }
         if (candidates.empty()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GPU cull pass requires at least one candidate"};
         }
-        if (!hiZSampler) {
+        if (!hiZSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter   = Filter::NEAREST;
             desc.magFilter   = Filter::NEAREST;
@@ -375,7 +375,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            hiZSampler = std::get<SamplerPtr>(std::move(created));
+            hiZSampler = std::get<SamplerHandle>(created);
         }
 
         const bool reverseZ = depthMode == RenderDepthMode::REVERSE;
@@ -478,9 +478,9 @@ namespace sky::aurora {
 
     void SceneOcclusionCuller::Reset()
     {
-        hiZShader.Reset(nullptr);
-        cullShader.Reset(nullptr);
-        hiZSampler.Reset(nullptr);
+        hiZShader  = {};
+        cullShader = {};
+        hiZSampler = {};
     }
 
 } // namespace sky::aurora

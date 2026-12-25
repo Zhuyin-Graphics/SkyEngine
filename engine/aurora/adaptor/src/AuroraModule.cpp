@@ -3,9 +3,9 @@
 //
 
 #include <aurora/adaptor/AuroraModule.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/ISceneRenderExtensionSource.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/RendererProvider.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -46,9 +46,12 @@ namespace sky::aurora {
         std::shared_ptr<ISceneResourceSource> resources;
     };
 
-    AuroraModule::AuroraModule() = default;
+    AuroraModule::AuroraModule() : host(MakePlatformRendererHostHooks())
+    {
+    }
 
-    AuroraModule::AuroraModule(std::unique_ptr<IRendererProvider> source, FileSystemPtr root) : bundle(std::move(root)), provider(std::move(source))
+    AuroraModule::AuroraModule(std::unique_ptr<IRendererProvider> source, FileSystemPtr root)
+        : host(MakePlatformRendererHostHooks()), bundle(std::move(root)), provider(std::move(source))
     {
     }
 
@@ -272,8 +275,9 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<std::string>(&resources))
             return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Default World shader resources are unavailable: " + *error};
         auto &shaders = std::get<ShaderResources>(resources);
-        auto  source  = CreateSceneAssetSource(
-            std::move(shaders), [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
+        auto  source  = std::make_shared<AssetResourceFeeder>(
+            host.Get()->GetResourceHost(), std::move(shaders),
+            [](const Uuid &id) { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); });
         if (!source)
             return RendererError{RendererErrorCode::NOT_READY, "Default World asset source is unavailable"};
         const auto registered = RegisterSceneProducer(std::make_shared<DefaultWorldProducer>(world, host.Get()->GetInfo(), source));

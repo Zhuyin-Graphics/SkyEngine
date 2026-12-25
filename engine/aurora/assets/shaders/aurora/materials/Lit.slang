@@ -1,9 +1,8 @@
 #include <aurora/pipeline/GlobalBlock.slangh>
 #include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/MaterialBlock.slangh>
 #include <aurora/pipeline/SceneLightingPass.slangh>
-#include <aurora/pipeline/SceneSurfaceBatch.slangh>
 #include <aurora/pipeline/SceneEnvironmentPass.slangh>
 #define AURORA_MEDIUM_TRANSMITTANCE_TEXTURE gMediumTransmittance
 #define AURORA_MEDIUM_CLOUD_OPTICAL_TEXTURE gCloudOpticalDepth
@@ -36,10 +35,11 @@ SceneVarying VSMain(float3 position : POSITION)
 #endif
 {
     SceneVarying result;
+    float4x4 objectWorld = LoadSceneObjectWorld(gDrawPush.objectIndex);
 #if INSTANCED
-    float4x4 drawWorld = mul(gSceneBatch.world, InstanceMatrix(instanceId));
+    float4x4 drawWorld = mul(objectWorld, InstanceMatrix(instanceId));
 #else
-    float4x4 drawWorld = gSceneBatch.world;
+    float4x4 drawWorld = objectWorld;
 #endif
 #if SKINNED
     position = SkinPosition(position, joints, weights);

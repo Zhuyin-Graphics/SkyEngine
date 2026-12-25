@@ -4,10 +4,12 @@
 
 #include <VulkanShader.h>
 
+#include "VulkanBindlessTable.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 
@@ -113,11 +115,19 @@ namespace sky::aurora {
 
         // Pipeline layout positions are real set indices, including unused holes.
         descriptorSetLayouts.clear();
+        hasBindlessIndexingSet = false;
         std::vector<VkDescriptorSetLayout> setLayouts;
-        const uint32_t                     setCount = setBindings.empty() ? 0 : setBindings.rbegin()->first + 1;
+        const auto                        *bindlessTable = device.GetBindlessTable();
+        const bool                         attachBindlessSet4 =
+            bindlessTable && bindlessTable->GetCapability() == BindlessCapability::DESCRIPTOR_INDEXING &&
+            bindlessTable->GetIndexingSetLayout() != VK_NULL_HANDLE && device.GetLimits().maxBoundDescriptorSets >= (MAX_SHADER_SETS + 1u) &&
+            (setBindings.empty() || setBindings.rbegin()->first < MAX_SHADER_SETS);
+        uint32_t setCount = setBindings.empty() ? 0u : setBindings.rbegin()->first + 1u;
         if (!setBindings.empty() && setBindings.rbegin()->first >= device.GetLimits().maxBoundDescriptorSets)
             return false;
-        setLayouts.reserve(setCount);
+        if (attachBindlessSet4 && setCount <= MAX_SHADER_SETS)
+            setCount = MAX_SHADER_SETS;
+        setLayouts.reserve(setCount + (attachBindlessSet4 ? 1u : 0u));
         for (uint32_t set = 0; set < setCount; ++set) {
             const auto                     &bindings = setBindings[set];
             VkDescriptorSetLayoutCreateInfo ci       = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -132,6 +142,11 @@ namespace sky::aurora {
             }
             descriptorSetLayouts[set] = setLayout;
             setLayouts.push_back(setLayout);
+        }
+        // Reserved Set 4 shares the device-owned bindless indexing layout (not stored in descriptorSetLayouts so ~VulkanShader does not destroy it).
+        if (attachBindlessSet4) {
+            setLayouts.push_back(bindlessTable->GetIndexingSetLayout());
+            hasBindlessIndexingSet = true;
         }
 
         // create one VkDescriptorUpdateTemplate per set (Vulkan 1.1 core, always

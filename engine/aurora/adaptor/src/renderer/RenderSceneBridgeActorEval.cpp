@@ -138,7 +138,7 @@ namespace sky::aurora {
     }
 
     void RenderSceneBridge::Impl::EvaluateActor(
-        Actor &actor, bool inWorld, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out)
+        Actor &actor, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out)
     {
         const Uuid actorId = actor.GetUuid();
         const auto watch   = watches.find(actorId);
@@ -152,12 +152,36 @@ namespace sky::aurora {
             }
             return true;
         };
-        const auto recordPayload = [&](const RenderResourcePayload &payload) {
-            const auto resId = detail::MakeResourceKeyTuple(payload.resource);
-            out.emittedResources.insert(resId);
-            if (published.emplace(resId, payload.resource).second) {
-                packet.commands.emplace_back(ResourceCpuReady{payload});
+        const auto validateResources = [&](const SceneMeshResources &res) -> bool {
+            if (res.parts.size() > 8192 || res.payloads.size() > 8193) {
+                issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
+                out.keepDirty = true;
+                return false;
             }
+            const bool hasProxies = !res.meshes.empty();
+            const auto validKey   = [&](const RenderResourceBinding &binding) {
+                if (!binding.resource.product || !binding.resource.revision || binding.resource.deviceEpoch != info.deviceEpoch) {
+                    return false;
+                }
+                if (hasProxies) {
+                    return true;
+                }
+                return std::any_of(res.payloads.begin(), res.payloads.end(),
+                                   [&](const auto &payload) { return payload && payload->resource == binding.resource; });
+            };
+            const bool partsValid = std::all_of(res.parts.begin(), res.parts.end(), [&](const auto &part) {
+                if (!validKey(part.mesh) || !validKey(part.material)) {
+                    return false;
+                }
+                return !hasProxies || (part.meshHandle.IsValid() && part.materialHandle.IsValid());
+            });
+            if (!partsValid) {
+                issues.push_back(
+                    {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene source returned missing or stale resource versions"});
+                out.keepDirty = true;
+                return false;
+            }
+            return true;
         };
         for (const auto &[type, component] : actor.GetComponents()) {
             const bool isStatic    = type == TypeInfo<StaticMeshComponent>::RegisteredId();
@@ -165,7 +189,7 @@ namespace sky::aurora {
             const bool isSkeletal  = type == TypeInfo<SkeletalMeshComponent>::RegisteredId();
             const bool isLodGroup  = type == TypeInfo<LodGroupComponent>::RegisteredId();
             if (isStatic || isSkeletal) {
-                if (isSkeletal && inWorld) {
+                if (isSkeletal) {
                     skeletalActors.insert(actorId);
                 }
                 const bool                       skinned = isSkeletal;
@@ -181,7 +205,7 @@ namespace sky::aurora {
                     continue;
                 }
                 SceneActorGeometryRecord *instance = nullptr;
-                if (collectGeometry && inWorld) {
+                if (collectGeometry) {
                     instance            = &out.emittedGeometry.emplace_back();
                     instance->actor     = actorId;
                     instance->component = type;
@@ -226,21 +250,7 @@ namespace sky::aurora {
                     instance->state   = SceneActorGeometryState::ERROR;
                     instance->message = "Scene resources failed validation";
                 }
-                if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
-                    issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
-                    out.keepDirty = true;
-                    continue;
-                }
-                const auto validBinding = [&](const auto &binding) {
-                    return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
-                           std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
-                                       [&](const auto &payload) { return payload && payload->resource == binding.resource; });
-                };
-                if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
-                                [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
-                    issues.push_back(
-                        {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene source returned missing or stale resource versions"});
-                    out.keepDirty = true;
+                if (!validateResources(**ready)) {
                     continue;
                 }
                 if (instance) {
@@ -252,21 +262,19 @@ namespace sky::aurora {
                         instance->message = "Skeletal geometry supports bounds only; exact picking and highlight are unsupported";
                     }
                 }
-                for (const auto &payload : (*ready)->payloads) {
-                    if (payload) {
-                        recordPayload(*payload);
-                    }
-                }
+                out.retainedResources.push_back(*ready);
                 for (const auto &part : (*ready)->parts) {
                     CreateRenderEntity next = skinned ? skeletalState : CreateRenderEntity{};
                     if (!skinned) {
                         next.world = matrix;
                     }
-                    next.mesh = RenderMeshDesc{.mesh          = part.mesh,
-                                               .material      = part.material,
-                                               .subMesh       = part.part,
-                                               .castShadow    = data.castShadow,
-                                               .receiveShadow = data.receiveShadow};
+                    next.mesh = RenderMeshDesc{.mesh           = part.mesh,
+                                               .material       = part.material,
+                                               .subMesh        = part.part,
+                                               .castShadow     = data.castShadow,
+                                               .receiveShadow  = data.receiveShadow,
+                                               .meshHandle     = part.meshHandle,
+                                               .materialHandle = part.materialHandle};
                     if (!add({actorId, type, part.part, 0}, std::move(next)) && instance) {
                         instance->state   = SceneActorGeometryState::ERROR;
                         instance->message = issues.back().message;
@@ -292,6 +300,26 @@ namespace sky::aurora {
                 if (!asset || asset->Data().levels.empty()) {
                     continue;
                 }
+                struct CandidateLodLevel {
+                    uint32_t levelIndex = 0;
+                    float    screenSize = 1.f;
+                    Uuid     meshId;
+                };
+                std::vector<CandidateLodLevel> sortedLevels;
+                sortedLevels.reserve(asset->Data().levels.size());
+                for (uint32_t levelIdx = 0; levelIdx < static_cast<uint32_t>(asset->Data().levels.size()); ++levelIdx) {
+                    const auto &level = asset->Data().levels[levelIdx];
+                    if (!level.mesh)
+                        continue;
+                    if (!std::isfinite(level.screenSize) || level.screenSize < 0.f) {
+                        issues.push_back({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "LodGroup level has invalid screenSize threshold"});
+                        continue;
+                    }
+                    sortedLevels.push_back({levelIdx, level.screenSize, level.mesh});
+                }
+                std::stable_sort(sortedLevels.begin(), sortedLevels.end(),
+                                 [](const CandidateLodLevel &a, const CandidateLodLevel &b) { return a.screenSize > b.screenSize; });
+
                 struct ResolvedLodLevel {
                     uint32_t                                  levelIndex = 0;
                     float                                     screenSize = 1.f;
@@ -299,40 +327,26 @@ namespace sky::aurora {
                     std::shared_ptr<const SceneMeshResources> resources;
                 };
                 std::vector<ResolvedLodLevel> resolvedLevels;
-                resolvedLevels.reserve(asset->Data().levels.size());
-                float                     worldRadius = 1.f;
-                bool                      hasRadius   = false;
-                SceneActorGeometryRecord *instance    = nullptr;
-                if (collectGeometry && inWorld && asset->Data().levels.front().mesh) {
+                resolvedLevels.reserve(sortedLevels.size());
+                SceneActorGeometryRecord *instance = nullptr;
+                if (collectGeometry && !sortedLevels.empty()) {
                     instance            = &out.emittedGeometry.emplace_back();
                     instance->actor     = actorId;
                     instance->component = type;
-                    instance->mesh      = asset->Data().levels.front().mesh;
+                    instance->mesh      = sortedLevels.front().meshId;
                     instance->world     = matrix;
                 }
-                const float scale = detail::MaxAxisScale(matrix);
-                for (uint32_t levelIdx = 0; levelIdx < static_cast<uint32_t>(asset->Data().levels.size()); ++levelIdx) {
-                    const auto &level = asset->Data().levels[levelIdx];
-                    if (!level.mesh)
-                        continue;
-                    auto result = resources->ResolveMesh(level.mesh, {}, info);
-                    if (levelIdx == 0 && instance) {
-                        instance->bounds = resources->MeshBounds(level.mesh);
-                    }
-                    if (!hasRadius) {
-                        if (const auto bounds = resources->MeshBounds(level.mesh)) {
-                            const Vector3 ext = (bounds->max - bounds->min) * 0.5f;
-                            const float   r   = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z) * scale;
-                            if (std::isfinite(r) && r > 0.f) {
-                                worldRadius = r;
-                                hasRadius   = true;
-                            }
-                        }
+                for (size_t i = 0; i < sortedLevels.size(); ++i) {
+                    const auto &level       = sortedLevels[i];
+                    const bool  isBaseLevel = (i == 0u);
+                    auto        result      = resources->ResolveMesh(level.meshId, {}, info);
+                    if (isBaseLevel && instance) {
+                        instance->bounds = resources->MeshBounds(level.meshId);
                     }
                     if (const auto *error = std::get_if<RendererError>(&result)) {
                         issues.push_back(*error);
                         out.keepDirty = true;
-                        if (levelIdx == 0 && instance) {
+                        if (isBaseLevel && instance) {
                             instance->state =
                                 error->code == RendererErrorCode::UNSUPPORTED ? SceneActorGeometryState::UNSUPPORTED : SceneActorGeometryState::ERROR;
                             instance->message = error->message;
@@ -344,57 +358,66 @@ namespace sky::aurora {
                         out.keepDirty = true;
                         continue;
                     }
-                    if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
-                        issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
-                        out.keepDirty = true;
+                    if (!validateResources(**ready)) {
                         continue;
                     }
-                    const auto validBinding = [&](const auto &binding) {
-                        return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
-                               std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
-                                           [&](const auto &payload) { return payload && payload->resource == binding.resource; });
-                    };
-                    if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
-                                    [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
-                        issues.push_back(
-                            {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene source returned missing or stale resource versions"});
-                        out.keepDirty = true;
-                        continue;
-                    }
-                    if (levelIdx == 0 && instance) {
+                    if (isBaseLevel && instance) {
                         instance->state     = SceneActorGeometryState::READY;
                         instance->resources = *ready;
                         instance->message.clear();
                     }
-                    resolvedLevels.push_back({levelIdx, level.screenSize, level.mesh, *ready});
+                    resolvedLevels.push_back({level.levelIndex, level.screenSize, level.meshId, *ready});
                 }
-                // Convert descending screenSize thresholds into monotonic [minDist, maxDist) bands matching LodGroup::SelectLod.
-                std::vector<float> transitions(resolvedLevels.size(), 0.f);
-                for (size_t k = 1; k < resolvedLevels.size(); ++k) {
-                    const float screenSize = std::max(1e-4f, resolvedLevels[k].screenSize);
-                    const float dist       = std::max(1.f, worldRadius / screenSize);
-                    transitions[k]         = std::max(transitions[k - 1] + 1e-3f, dist);
+                for (const auto &resolved : resolvedLevels) {
+                    out.retainedResources.push_back(resolved.resources);
                 }
-                for (size_t k = 0; k < resolvedLevels.size(); ++k) {
-                    const auto &resolved = resolvedLevels[k];
-                    const float minDist  = transitions[k];
-                    const float maxDist  = (k + 1 < resolvedLevels.size()) ? transitions[k + 1] : 0.f;
-                    for (const auto &payload : resolved.resources->payloads) {
-                        if (payload) {
-                            recordPayload(*payload);
+                if (!resolvedLevels.empty()) {
+                    const auto &baseLevel = resolvedLevels.front();
+                    for (size_t partIdx = 0; partIdx < baseLevel.resources->parts.size(); ++partIdx) {
+                        const auto     &basePart = baseLevel.resources->parts[partIdx];
+                        RenderMeshDesc  meshDesc{
+                             .mesh           = basePart.mesh,
+                             .material       = basePart.material,
+                             .subMesh        = basePart.part,
+                             .castShadow     = lodData.castShadow,
+                             .receiveShadow  = lodData.receiveShadow,
+                             .meshHandle     = basePart.meshHandle,
+                             .materialHandle = basePart.materialHandle,
+                        };
+                        meshDesc.lodChain.reserve(resolvedLevels.size());
+                        for (const auto &level : resolvedLevels) {
+                            const SceneResourcePart *matchedPart = nullptr;
+                            for (const auto &candidate : level.resources->parts) {
+                                if (candidate.part == basePart.part) {
+                                    matchedPart = &candidate;
+                                    break;
+                                }
+                            }
+                            if (!matchedPart && partIdx < level.resources->parts.size()) {
+                                matchedPart = &level.resources->parts[partIdx];
+                            }
+                            if (!matchedPart && !level.resources->parts.empty()) {
+                                matchedPart = &level.resources->parts.front();
+                            }
+                            if (!matchedPart) {
+                                continue;
+                            }
+                            meshDesc.lodChain.push_back(RenderMeshLodEntry{
+                                .mesh                = matchedPart->mesh,
+                                .material            = matchedPart->material,
+                                .subMesh             = matchedPart->part,
+                                .lodIndex            = 0u,
+                                .screenSizeThreshold = level.screenSize,
+                                .meshHandle          = matchedPart->meshHandle,
+                                .materialHandle      = matchedPart->materialHandle,
+                            });
                         }
-                    }
-                    for (const auto &part : resolved.resources->parts) {
                         CreateRenderEntity next;
                         next.world                      = matrix;
-                        next.visibility.minDrawDistance = minDist;
-                        next.visibility.maxDrawDistance = maxDist;
-                        next.mesh                       = RenderMeshDesc{.mesh          = part.mesh,
-                                                                         .material      = part.material,
-                                                                         .subMesh       = part.part,
-                                                                         .castShadow    = lodData.castShadow,
-                                                                         .receiveShadow = lodData.receiveShadow};
-                        if (!add({actorId, type, part.part, resolved.levelIndex}, std::move(next)) && resolved.levelIndex == 0 && instance) {
+                        next.visibility.minDrawDistance = 0.f;
+                        next.visibility.maxDrawDistance = 0.f;
+                        next.mesh                       = std::move(meshDesc);
+                        if (!add({actorId, type, basePart.part, 0}, std::move(next)) && instance) {
                             instance->state   = SceneActorGeometryState::ERROR;
                             instance->message = issues.back().message;
                         }
@@ -415,21 +438,7 @@ namespace sky::aurora {
                     out.keepDirty = true;
                     continue;
                 }
-                if ((*ready)->parts.size() > 8192 || (*ready)->payloads.size() > 8193) {
-                    issues.push_back({.code = RendererErrorCode::OUT_OF_MEMORY, .message = "Scene mesh part budget exceeded"});
-                    out.keepDirty = true;
-                    continue;
-                }
-                const auto validBinding = [&](const auto &binding) {
-                    return binding.resource.product && binding.resource.revision && binding.resource.deviceEpoch == info.deviceEpoch &&
-                           std::any_of((*ready)->payloads.begin(), (*ready)->payloads.end(),
-                                       [&](const auto &payload) { return payload && payload->resource == binding.resource; });
-                };
-                if (std::any_of((*ready)->parts.begin(), (*ready)->parts.end(),
-                                [&](const auto &part) { return !validBinding(part.mesh) || !validBinding(part.material); })) {
-                    issues.push_back(
-                        {.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Scene source returned missing or stale resource versions"});
-                    out.keepDirty = true;
+                if (!validateResources(**ready)) {
                     continue;
                 }
                 const auto batchKey  = std::pair{actorId, type};
@@ -445,21 +454,19 @@ namespace sky::aurora {
                     nextBatch->transforms = instData.transforms;
                     cached                = std::move(nextBatch);
                 }
-                for (const auto &payload : (*ready)->payloads) {
-                    if (payload) {
-                        recordPayload(*payload);
-                    }
-                }
+                out.retainedResources.push_back(*ready);
                 for (const auto &part : (*ready)->parts) {
                     CreateRenderEntity next;
                     next.world                      = matrix;
                     next.visibility.minDrawDistance = instData.minDrawDistance;
                     next.visibility.maxDrawDistance = instData.maxDrawDistance;
-                    next.mesh                       = RenderMeshDesc{.mesh          = part.mesh,
-                                                                     .material      = part.material,
-                                                                     .subMesh       = part.part,
-                                                                     .castShadow    = instData.castShadow,
-                                                                     .receiveShadow = instData.receiveShadow};
+                    next.mesh                       = RenderMeshDesc{.mesh           = part.mesh,
+                                                                     .material       = part.material,
+                                                                     .subMesh        = part.part,
+                                                                     .castShadow     = instData.castShadow,
+                                                                     .receiveShadow  = instData.receiveShadow,
+                                                                     .meshHandle     = part.meshHandle,
+                                                                     .materialHandle = part.materialHandle};
                     next.instances                  = cached;
                     add({actorId, type, part.part, 0}, std::move(next));
                 }
@@ -475,9 +482,7 @@ namespace sky::aurora {
                     light.unit       = data.unit;
                     light.range      = data.range;
                 } else if (type == TypeInfo<DirectLightComponent>::RegisteredId()) {
-                    if (inWorld) {
-                        directLightActors.insert(actorId);
-                    }
+                    directLightActors.insert(actorId);
                     const auto &data               = static_cast<const DirectLightComponent &>(*component).GetData();
                     light.color                    = data.color;
                     light.intensity                = data.intensity;
@@ -503,7 +508,7 @@ namespace sky::aurora {
                     light.innerConeAngle = data.innerConeAngle;
                     light.outerConeAngle = data.outerConeAngle;
                 } else {
-                    if (inWorld && type == TypeInfo<EnvironmentComponent>::RegisteredId()) {
+                    if (type == TypeInfo<EnvironmentComponent>::RegisteredId()) {
                         environmentActors.insert(actorId);
                     }
                     continue;
@@ -530,7 +535,7 @@ namespace sky::aurora {
 
     void RenderSceneBridge::Impl::EvaluateEnvironment(FramePacket &packet, ViewportId output)
     {
-        std::set<ResourceId> nextEnvResources;
+        std::vector<std::shared_ptr<const SceneImageResources>> nextEnvImages;
         if (world && output.IsValid()) {
             if (environmentWorld != world->GetRuntimeId()) {
                 retainedEnvironment.reset();
@@ -604,23 +609,18 @@ namespace sky::aurora {
                         issues.push_back(*error);
                         continue;
                     }
-                    const auto *ready = std::get_if<std::shared_ptr<const RenderResourcePayload>>(&result);
+                    const auto *ready = std::get_if<std::shared_ptr<const SceneImageResources>>(&result);
                     if ((ready == nullptr) || !*ready) {
                         continue;
                     }
-                    const auto &payload = **ready;
-                    if (!payload.resource.product || (payload.resource.revision == 0u) || payload.resource.deviceEpoch != info.deviceEpoch ||
-                        !payload.metadata.image || payload.metadata.image->arrayLayers != 1 ||
-                        RenderImageByteSize(*payload.metadata.image) != payload.bytes.size()) {
+                    const auto &img = **ready;
+                    if (!img.resource.product || (img.resource.revision == 0u) || img.resource.deviceEpoch != info.deviceEpoch ||
+                        img.layout.arrayLayers != 1 || !RenderImageByteSize(img.layout)) {
                         issues.push_back({.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment source returned an invalid image version"});
                         continue;
                     }
-                    images[i]        = payload.resource;
-                    const auto resId = detail::MakeResourceKeyTuple(payload.resource);
-                    nextEnvResources.insert(resId);
-                    if (published.emplace(resId, payload.resource).second) {
-                        packet.commands.emplace_back(ResourceCpuReady{payload});
-                    }
+                    images[i] = img.resource;
+                    nextEnvImages.push_back(*ready);
                 }
                 packet.extensions.push_back(SceneViewInput(Name("aurora.scene"), output, viewSettings, images));
                 if (data.hdr && data.postProcess.AnyEnabled()) {
@@ -628,7 +628,7 @@ namespace sky::aurora {
                 }
             }
         }
-        ReplaceEnvironmentResources(std::move(nextEnvResources));
+        retainedEnvironmentImages = std::move(nextEnvImages);
     }
 
 } // namespace sky::aurora

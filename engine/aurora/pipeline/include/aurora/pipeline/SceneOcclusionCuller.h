@@ -97,23 +97,23 @@ namespace sky::aurora {
 
         bool IsHiZReady() const noexcept
         {
-            return static_cast<bool>(hiZShader);
+            return hiZShader.IsValid();
         }
         bool IsGpuCullReady() const noexcept
         {
-            return static_cast<bool>(cullShader);
+            return cullShader.IsValid();
         }
         bool IsReady() const noexcept
         {
-            return hiZShader && cullShader;
+            return hiZShader.IsValid() && cullShader.IsValid();
         }
 
         void Reset();
 
     private:
-        ShaderPtr  hiZShader;
-        ShaderPtr  cullShader;
-        SamplerPtr hiZSampler;
+        ShaderHandle  hiZShader;
+        ShaderHandle  cullShader;
+        SamplerHandle hiZSampler;
     };
 
 } // namespace sky::aurora

@@ -1,9 +1,10 @@
 #pragma once
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/InstanceBatch.slangh>
 
 float4x4 InstanceMatrix(uint instanceId)
 {
-    uint base = instanceId * 4;
+    uint base = (gDrawPush.auxOffset + instanceId) * 4u;
     return transpose(float4x4(gInstanceTransforms[base], gInstanceTransforms[base + 1],
                               gInstanceTransforms[base + 2], gInstanceTransforms[base + 3]));
 }

@@ -4,16 +4,13 @@
 
 #include "SceneHighlightRenderer.h"
 
-#include "InstanceBatch.h"
-#include "SceneBatch.h"
 #include "SelectionMaskPass.h"
 #include "SelectionOutlinePass.h"
-#include "SkinningBatch.h"
 #include <algorithm>
+#include <aurora/pipeline/SceneDynamicBatchUploader.h>
 #include <aurora/pipeline/SceneRenderPipeline.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/renderer/PassResourceBindings.h>
-#include <aurora/rhi/Device.h>
 #include <aurora/shader/ShaderTechnique.h>
 #include <cmath>
 #include <cstring>
@@ -22,20 +19,14 @@
 
 namespace sky::aurora {
     namespace {
-        constexpr uint32_t MAGIC = 0x53484C31;
-        struct Header {
-            uint32_t            magic = MAGIC, count = 0;
-            SceneHighlightStyle style;
-        };
-
         FrameOperationResult CompileVariant(FrameFeaturePrepareContext &context,
                                             const ShaderResources      &shaders,
                                             API                         backend,
                                             const char                 *path,
                                             const ShaderVariant        *variant,
-                                            ShaderPtr                  &shader)
+                                            ShaderHandle               &shader)
         {
-            if (shader)
+            if (shader.IsValid())
                 return FrameOperationComplete{};
             ShaderTechnique technique{.vertex   = {.relativePath = path, .entry = "VSMain"},
                                       .fragment = {.relativePath = path, .entry = "FSMain"}};
@@ -48,7 +39,7 @@ namespace sky::aurora {
             const auto created = context.CreateShader(std::get<RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<FrameError>(&created))
                 return *error;
-            shader = std::get<ShaderPtr>(created);
+            shader = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
 
@@ -77,42 +68,29 @@ namespace sky::aurora {
         FrameExtensionPayload result;
         result.feature = feature;
         result.outputs = {output};
+        auto snap      = std::make_shared<SceneHighlightSnapshot>();
+        snap->style    = style;
         // Keep malformed oversized requests bounded; Validate reports the explicit count error.
-        const Header header{MAGIC, static_cast<uint32_t>(std::min<size_t>(entities.size(), 8193)), style};
-        result.bytes.resize(sizeof(header) + (header.count <= 8192 ? entities.size_bytes() : 0));
-        std::memcpy(result.bytes.data(), &header, sizeof(header));
-        if (!entities.empty() && header.count <= 8192)
-            std::memcpy(result.bytes.data() + sizeof(header), entities.data(), entities.size_bytes());
+        const size_t copyCount = std::min<size_t>(entities.size(), 8193u);
+        snap->entities.assign(entities.begin(), entities.begin() + static_cast<ptrdiff_t>(copyCount));
+        result.snapshot = std::move(snap);
         return result;
     }
 
     bool IsSceneHighlightInput(const FrameExtensionPayload &input)
     {
-        if (CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot) != nullptr)
-            return true;
-        uint32_t magic = 0;
-        if (input.bytes.size() >= sizeof(magic))
-            std::memcpy(&magic, input.bytes.data(), sizeof(magic));
-        return magic == MAGIC;
+        return CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot) != nullptr;
     }
 
     std::optional<RendererError> ValidateSceneHighlightInput(const FrameExtensionPayload &input)
     {
         const auto invalid = [] { return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid scene highlight input"}; };
-        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty())
+        if (input.outputs.size() != 1 || !input.outputs.front().IsValid() || !input.resources.empty() || !input.bytes.empty())
             return invalid();
-        if (const auto *snap = CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot))
-            return ValidateStyleAndEntities(snap->style, snap->entities);
-        if (input.bytes.size() < sizeof(Header))
+        const auto *snap = CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot);
+        if (!snap)
             return invalid();
-        Header header;
-        std::memcpy(&header, input.bytes.data(), sizeof(header));
-        if (header.magic != MAGIC || header.count > 8192 || input.bytes.size() != sizeof(Header) + header.count * sizeof(RenderEntityRef))
-            return invalid();
-        std::vector<RenderEntityRef> entities(header.count);
-        if (header.count)
-            std::memcpy(entities.data(), input.bytes.data() + sizeof(Header), header.count * sizeof(RenderEntityRef));
-        return ValidateStyleAndEntities(header.style, entities);
+        return ValidateStyleAndEntities(snap->style, snap->entities);
     }
 
     std::variant<FrameError, SceneHighlightData> ReadSceneHighlightInput(const FrameGraphBuildContext &context, Name feature, ViewportId output)
@@ -128,18 +106,10 @@ namespace sky::aurora {
                 continue;
             if (found)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Duplicate scene highlight inputs"};
-            found = true;
-            if (const auto *snap = CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot)) {
-                result.style    = snap->style;
-                result.entities = snap->entities;
-                continue;
-            }
-            Header header;
-            std::memcpy(&header, input.bytes.data(), sizeof(header));
-            result.style = header.style;
-            result.entities.resize(header.count);
-            if (header.count)
-                std::memcpy(result.entities.data(), input.bytes.data() + sizeof(header), header.count * sizeof(RenderEntityRef));
+            found            = true;
+            const auto *snap = CastExtensionSnapshot<SceneHighlightSnapshot>(input.snapshot);
+            result.style     = snap->style;
+            result.entities  = snap->entities;
         }
         return result;
     }
@@ -180,25 +150,19 @@ namespace sky::aurora {
         return FrameOperationComplete{};
     }
 
-    FrameOperationResult SceneHighlightRenderer::Render(FrameGraphBuildContext                 &context,
-                                                        const FrameRenderTarget                &target,
-                                                        const Matrix4                          &projection,
-                                                        GraphImageHandle                        sceneDepth,
-                                                        RenderDepthMode                         depthMode,
-                                                        const SceneHighlightStyle              &style,
-                                                        std::span<const ResolvedRasterDraw>     selected,
-                                                        SceneTsaaRenderer::SkinningUploadCache *skinningCache,
-                                                        SceneTsaaRenderer::InstanceUploadCache *instanceCache)
+    FrameOperationResult SceneHighlightRenderer::Render(FrameGraphBuildContext            &context,
+                                                        const FrameRenderTarget           &target,
+                                                        const Matrix4                     &projection,
+                                                        GraphImageHandle                   sceneDepth,
+                                                        RenderDepthMode                    depthMode,
+                                                        const SceneHighlightStyle         &style,
+                                                        std::span<const PipelineSceneDraw> selected,
+                                                        DrawBindingContext                *drawBindings)
     {
         if (selected.empty())
             return FrameOperationComplete{};
-        if (!maskShader || !maskSkinnedShader || !maskInstancedShader || !outlineShader)
+        if (!maskShader.IsValid() || !maskSkinnedShader.IsValid() || !maskInstancedShader.IsValid() || !outlineShader.IsValid())
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Highlight programs were not prepared before graph construction"};
-
-        SceneTsaaRenderer::SkinningUploadCache  localSkinCache;
-        SceneTsaaRenderer::InstanceUploadCache  localInstCache;
-        SceneTsaaRenderer::SkinningUploadCache &skinUploads = skinningCache ? *skinningCache : localSkinCache;
-        SceneTsaaRenderer::InstanceUploadCache &instUploads = instanceCache ? *instanceCache : localInstCache;
 
         Image::Descriptor desc;
         desc.extent      = {target.output.extent.width, target.output.extent.height, 1};
@@ -223,28 +187,65 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&result))
             return *error;
 
+        const bool                    useSharedBatch = drawBindings && drawBindings->HasViewBatch();
+        SceneDynamicBatchUploader     localUploader;
+        SceneDynamicBatchUploadResult localUpload;
+        std::vector<uint32_t>         localObjIndices;
+        std::vector<uint32_t>         localAuxOffsets;
+        if (!useSharedBatch) {
+            localUploader.BeginFrame(context.GetGraphId());
+            localObjIndices.reserve(selected.size());
+            localAuxOffsets.reserve(selected.size());
+            for (const auto &source : selected) {
+                uint32_t auxOff = 0u;
+                if (source.skinning) {
+                    auto off = localUploader.AppendSkinning(source.skinning, false);
+                    if (const auto *error = std::get_if<FrameError>(&off))
+                        return *error;
+                    auxOff = std::get<uint32_t>(off);
+                } else if (source.instances) {
+                    auto off = localUploader.AppendInstances(source.instances, false);
+                    if (const auto *error = std::get_if<FrameError>(&off))
+                        return *error;
+                    auxOff = std::get<uint32_t>(off);
+                }
+                SceneObjectGpuData gpuObj;
+                gpuObj.world     = source.world;
+                gpuObj.prevWorld = source.world;
+                gpuObj.entityId  = source.entity.entity.index;
+                localObjIndices.push_back(localUploader.AppendObject(gpuObj));
+                localAuxOffsets.push_back(auxOff);
+            }
+            auto flushed = localUploader.Flush(context);
+            if (const auto *error = std::get_if<FrameError>(&flushed))
+                return *error;
+            localUpload = std::get<SceneDynamicBatchUploadResult>(std::move(flushed));
+        }
+
+        struct HoistedMaskSets {
+            ShaderHandle         shader;
+            FrameBindingGroupUse set1, set3;
+        };
+        std::vector<HoistedMaskSets> hoistedSets;
+        const PassResourceBindings  *passGroups[]{&passBindings};
+
         FrameRasterPass mask;
         mask.color        = std::get<GraphImageHandle>(image);
         mask.profileLabel = "scene.highlight.mask";
         mask.clear        = {0.f, 0.f, 0.f, 0.f};
         mask.depth        = RasterDepthAttachment{.image = std::get<GraphImageHandle>(depth), .clear = reverseDepth ? 0.f : 1.f};
+        mask.draws.reserve(selected.size());
 
-        for (const auto &source : selected) {
-            const bool useSkinning  = static_cast<bool>(source.skinning);
-            const bool useInstances = !useSkinning && static_cast<bool>(source.instances);
+        for (size_t i = 0; i < selected.size(); ++i) {
+            const auto &source       = selected[i];
+            const bool  useSkinning  = static_cast<bool>(source.skinning);
+            const bool  useInstances = !useSkinning && static_cast<bool>(source.instances);
 
-            RasterDraw draw       = source.draw;
-            draw.shader           = useSkinning ? maskSkinnedShader : (useInstances ? maskInstancedShader : maskShader);
-            draw.blend            = {};
-            draw.depth            = {.test = true, .write = true, .compare = reverseDepth ? CompareOp::GREATER_OR_EQUAL : CompareOp::LESS_OR_EQUAL};
-            auto retainedBindings = ResolveRasterBindings(draw);
-            retainedBindings.uniforms.clear();
-            retainedBindings.storage.clear();
-            retainedBindings.images.clear();
-            retainedBindings.samplers.clear();
-            result = SetRasterBindings(draw, std::move(retainedBindings));
-            if (const auto *error = std::get_if<FrameError>(&result))
-                return *error;
+            RasterDraw draw = DrawBindingContext::MakeBaseRasterDraw(source);
+            draw.shader     = useSkinning ? maskSkinnedShader : (useInstances ? maskInstancedShader : maskShader);
+            draw.blend      = {};
+            draw.depth      = {.test = true, .write = true, .compare = reverseDepth ? CompareOp::GREATER_OR_EQUAL : CompareOp::LESS_OR_EQUAL};
+            draw.groups     = {};
 
             const auto findAttr = [&](const char *semantic, uint32_t semanticIndex, Format format) {
                 return std::ranges::find_if(draw.attributes, [&](const auto &a) {
@@ -255,8 +256,8 @@ namespace sky::aurora {
             if (position == draw.attributes.end())
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Highlight requires float3 POSITION0"};
             std::vector<RasterVertexAttribute> attrs;
-            auto                         posAttr = *position;
-            posAttr.location                     = 0;
+            auto                               posAttr = *position;
+            posAttr.location                           = 0;
             attrs.push_back(std::move(posAttr));
 
             if (useSkinning) {
@@ -278,55 +279,36 @@ namespace sky::aurora {
             }
             draw.attributes = std::move(attrs);
 
-            PassResourceBindings batch(shared::GetSceneBatchReflection());
-            result = batch.UniformData(shared::SceneBatchBindings::gSceneBatch, shared::SceneBatchParams{source.world});
-            if (const auto *error = std::get_if<FrameError>(&result))
-                return *error;
+            const auto reflPtr = context.GetShaderReflection(draw.shader);
+            if (!reflPtr)
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Highlight shader reflection is unavailable"};
 
-            if (useSkinning) {
-                RasterBufferRange range;
-                if (const auto found = skinUploads.find(source.skinning.get()); found != skinUploads.end()) {
-                    range = found->second;
-                } else {
-                    auto uploaded = context.Upload(std::as_bytes(std::span{source.skinning->matrices}), BufferUsageFlagBit::STORAGE);
-                    if (const auto *error = std::get_if<FrameError>(&uploaded))
-                        return *error;
-                    range = std::get<RasterBufferRange>(uploaded);
-                    skinUploads.emplace(source.skinning.get(), range);
-                }
-                PassResourceBindings skin(shared::GetSkinningBatchReflection());
-                result = skin.Storage(shared::SkinningBatchBindings::gSkinningPalette, range);
+            auto hoistedIt = std::ranges::find(hoistedSets, draw.shader, &HoistedMaskSets::shader);
+            if (hoistedIt == hoistedSets.end()) {
+                FrameBindingGroups groups{};
+                result = PassResourceBindings::ApplySets(context, draw.shader, 1u << 1, passGroups, groups);
                 if (const auto *error = std::get_if<FrameError>(&result))
                     return *error;
-                const PassResourceBindings *groups[]{&passBindings, &batch, &skin};
-                result = PassResourceBindings::Apply(context, draw, groups);
-                if (const auto *error = std::get_if<FrameError>(&result))
+                auto set3Res = useSharedBatch ? drawBindings->GetOrBuildSet3Group(context, draw.shader)
+                                              : localUploader.BuildSet3Group(context, draw.shader, localUpload);
+                if (const auto *error = std::get_if<FrameError>(&set3Res))
                     return *error;
-            } else if (useInstances) {
-                RasterBufferRange range;
-                if (const auto found = instUploads.find(source.instances.get()); found != instUploads.end()) {
-                    range = found->second;
-                } else {
-                    auto uploaded = context.Upload(std::as_bytes(std::span{source.instances->transforms}), BufferUsageFlagBit::STORAGE);
-                    if (const auto *error = std::get_if<FrameError>(&uploaded))
-                        return *error;
-                    range = std::get<RasterBufferRange>(uploaded);
-                    instUploads.emplace(source.instances.get(), range);
-                }
-                PassResourceBindings inst(shared::GetInstanceBatchReflection());
-                result = inst.Storage(shared::InstanceBatchBindings::gInstanceTransforms, range);
-                if (const auto *error = std::get_if<FrameError>(&result))
-                    return *error;
-                const PassResourceBindings *groups[]{&passBindings, &batch, &inst};
-                result = PassResourceBindings::Apply(context, draw, groups);
-                if (const auto *error = std::get_if<FrameError>(&result))
-                    return *error;
-            } else {
-                const PassResourceBindings *groups[]{&passBindings, &batch};
-                result = PassResourceBindings::Apply(context, draw, groups);
-                if (const auto *error = std::get_if<FrameError>(&result))
-                    return *error;
+                hoistedSets.push_back({draw.shader, std::move(groups[1]), std::get<FrameBindingGroupUse>(std::move(set3Res))});
+                hoistedIt = hoistedSets.end() - 1;
             }
+            draw.groups[1] = hoistedIt->set1;
+            draw.groups[3] = hoistedIt->set3;
+
+            const uint32_t objIdx = useSharedBatch ? source.item.objectIndex : localObjIndices[i];
+            const uint32_t auxOff = useSharedBatch ? drawBindings->GetObjectAuxOffset(objIdx) : localAuxOffsets[i];
+            const uint32_t flags  = (useSkinning ? kDrawPushFlagSkinned : 0u) | (useInstances ? kDrawPushFlagInstanced : 0u);
+            const SceneDrawPushConstants push{
+                .objectIndex         = objIdx,
+                .materialParamOffset = 0u,
+                .auxOffset           = auxOff,
+                .flags               = flags,
+            };
+            DrawBindingContext::FillDrawPushConstants(draw, *reflPtr, push);
             mask.draws.push_back(std::move(draw));
         }
 
@@ -368,9 +350,9 @@ namespace sky::aurora {
 
     void SceneHighlightRenderer::Reset()
     {
-        maskShader.Reset(nullptr);
-        maskSkinnedShader.Reset(nullptr);
-        maskInstancedShader.Reset(nullptr);
-        outlineShader.Reset(nullptr);
+        maskShader          = {};
+        maskSkinnedShader   = {};
+        maskInstancedShader = {};
+        outlineShader       = {};
     }
 } // namespace sky::aurora

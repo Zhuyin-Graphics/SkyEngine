@@ -7,6 +7,7 @@
 #ifndef VK_NO_PROTOTYPES
     #define VK_NO_PROTOTYPES
 #endif
+#include <cstdint>
 #include <vulkan/vulkan.h>
 
 namespace sky::aurora {

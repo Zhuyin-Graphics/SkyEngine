@@ -177,7 +177,7 @@ namespace sky::aurora {
                 initialBuffers.resize(data.buffers.size());
                 for (size_t i = 0; i < data.buffers.size(); ++i) {
                     const auto &buffer = data.buffers[i];
-                    if (bool(buffer.buffer) == bool(buffer.transient) || !buffer.size || !IsValidFrameBufferState(buffer.initial) ||
+                    if (buffer.buffer.IsValid() == buffer.transient.has_value() || !buffer.size || !IsValidFrameBufferState(buffer.initial) ||
                         !IsValidFrameBufferState(buffer.final))
                         return WithBuffer(rdg_detail::MakeCompileError("Invalid buffer import"), {graph.GetId(), static_cast<uint32_t>(i)}, 0,
                                           buffer.size);
@@ -197,7 +197,7 @@ namespace sky::aurora {
                             return WithBuffer({FrameErrorCode::UNSUPPORTED}, {graph.GetId(), static_cast<uint32_t>(i)}, 0, buffer.size);
                     }
                     for (size_t j = 0; j < i; ++j)
-                        if (buffer.buffer && data.buffers[j].buffer.Get() == buffer.buffer.Get())
+                        if (buffer.buffer.IsValid() && data.buffers[j].buffer == buffer.buffer)
                             return WithBuffer(rdg_detail::MakeCompileError("Duplicate physical buffer import"),
                                               {graph.GetId(), static_cast<uint32_t>(i)}, 0, buffer.size);
                 }
@@ -206,26 +206,27 @@ namespace sky::aurora {
                 imageOffsets.resize(data.images.size());
                 uint64_t imageSubresources = 0;
                 for (size_t i = 0; i < data.images.size(); ++i) {
-                    const auto &image = data.images[i];
-                    const auto &desc  = image.descriptor;
-                    if (bool(image.image) == image.transient || !desc.extent.width || !desc.extent.height ||
+                    const auto &image      = data.images[i];
+                    const auto &desc       = image.descriptor;
+                    const bool  hasSurface = image.surface.IsValid() || image.surfaceAcquireSerial != 0;
+                    if (image.image.IsValid() == image.transient || !desc.extent.width || !desc.extent.height ||
                         uint64_t(desc.extent.width) * desc.extent.height > UINT64_MAX / 4 || !desc.mipLevels || !desc.arrayLayers ||
                         desc.mipLevels > std::bit_width(std::max(desc.extent.width, desc.extent.height)) ||
                         uint64_t(desc.mipLevels) * desc.arrayLayers > UINT32_MAX || (image.initial == ImageLayout::UNDEFINED && image.initialized))
                         return WithImage(rdg_detail::MakeCompileError("Invalid image import"), {graph.GetId(), static_cast<uint32_t>(i)});
-                    if (!image.image.HasOwner() ||
-                        (image.image.IsBorrowed() &&
-                         (image.transient || image.initialized || desc.samples != SampleCount::X1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
-                          image.initial != ImageLayout::UNDEFINED || image.final != ImageLayout::PRESENT)))
-                        return WithImage(rdg_detail::MakeCompileError("Presentation images require a borrowed output lease"),
+                    if (hasSurface &&
+                        (!image.surface.IsValid() || image.surfaceAcquireSerial == 0 || !image.image.IsValid() || image.transient ||
+                         image.initialized || desc.samples != SampleCount::X1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
+                         image.initial != ImageLayout::UNDEFINED || image.final != ImageLayout::PRESENT))
+                        return WithImage(rdg_detail::MakeCompileError("Presentation images require an acquired surface image"),
                                          {graph.GetId(), static_cast<uint32_t>(i)});
-                    if (!image.image.IsBorrowed())
+                    if (!hasSurface)
                         for (const auto *boundary : {&image.initial, &image.final}) {
                             const auto *uniform = std::get_if<ImageLayout>(&boundary->layouts);
                             if (uniform ? *uniform == ImageLayout::PRESENT
                                         : std::ranges::find(std::get<std::vector<ImageLayout>>(boundary->layouts), ImageLayout::PRESENT) !=
                                               std::get<std::vector<ImageLayout>>(boundary->layouts).end())
-                                return WithImage(FrameError{FrameErrorCode::UNSUPPORTED, "PRESENT requires a borrowed output lease"},
+                                return WithImage(FrameError{FrameErrorCode::UNSUPPORTED, "PRESENT requires an acquired surface image"},
                                                  {graph.GetId(), static_cast<uint32_t>(i)});
                         }
                     imageSubresources += uint64_t(desc.mipLevels) * desc.arrayLayers;
@@ -259,9 +260,9 @@ namespace sky::aurora {
                           desc.usage.TestBit(ImageUsageFlagBit::STORAGE) || desc.samples != SampleCount::X1)))
                         return WithImage(rdg_detail::MakeCompileError("Image format/usage mismatch"), {graph.GetId(), static_cast<uint32_t>(i)});
                     if (desc.imageType != ImageType::IMAGE_2D ||
-                        (image.image.IsBorrowed() ? !rdg_detail::IsColorAttachmentFormat(desc.format)
-                                                  : (!rdg_detail::IsColorAttachmentFormat(desc.format) &&
-                                                     !rdg_detail::IsCompressedSampledFormat(desc.format) && desc.format != PixelFormat::D32)) ||
+                        (hasSurface ? !rdg_detail::IsColorAttachmentFormat(desc.format)
+                                    : (!rdg_detail::IsColorAttachmentFormat(desc.format) &&
+                                       !rdg_detail::IsCompressedSampledFormat(desc.format) && desc.format != PixelFormat::D32)) ||
                         desc.extent.depth != 1)
                         return WithImage(
                             FrameError{FrameErrorCode::UNSUPPORTED,
@@ -278,7 +279,7 @@ namespace sky::aurora {
                                                     "MSAA requires 2/4/8-sample RGBA8/RGBA16_FLOAT color or D32 depth storage with one mip"},
                                          {graph.GetId(), static_cast<uint32_t>(i)});
                     for (size_t j = 0; j < i; ++j)
-                        if (image.image && data.images[j].image.Get() == image.image.Get())
+                        if (image.image.IsValid() && data.images[j].image == image.image)
                             return WithImage(rdg_detail::MakeCompileError("Duplicate physical image import"),
                                              {graph.GetId(), static_cast<uint32_t>(i)});
                 }
@@ -303,7 +304,7 @@ namespace sky::aurora {
                 const auto &range = std::get<RasterBufferRange>(resolved);
                 const bool  read  = binding.access != FrameAccessMode::WRITE;
                 const bool  write = binding.access != FrameAccessMode::READ;
-                const auto  usage = input.transient ? input.transient->usage : input.buffer->GetDescriptor().usage;
+                const auto  usage = input.transient ? input.transient->usage : input.usage;
                 if (usage && !usage.TestBit(kind == FrameBufferBindingKind::UNIFORM ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE))
                     return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Declared buffer kind does not match usage"},
                                       binding.range.buffer, binding.range.offset, binding.range.size);
@@ -371,14 +372,13 @@ namespace sky::aurora {
                 std::optional<FrameError>                             error;
             };
 
-            const CachedRasterShader &GetCachedRasterShader(const Shader &shader)
+            const CachedRasterShader &GetCachedRasterShader(ShaderHandle shader, const ShaderReflection &reflection)
             {
-                const auto [it, inserted] = rasterShaderCache.try_emplace(&shader);
+                const auto [it, inserted] = rasterShaderCache.try_emplace(shader);
                 if (!inserted)
                     return it->second;
-                auto       &info       = it->second;
-                const auto &reflection = shader.GetReflection();
-                info.lookup            = FrameBindingLookup<ShaderResource>(reflection.resources);
+                auto &info  = it->second;
+                info.lookup = FrameBindingLookup<ShaderResource>(reflection.resources);
                 for (const auto &range : reflection.pushConstants) {
                     if (!range.size || (range.offset % 4u) != 0u || (range.size % 4u) != 0u || range.offset > MAX_PUSH_CONSTANT_BYTES ||
                         range.size > MAX_PUSH_CONSTANT_BYTES - range.offset) {
@@ -410,7 +410,7 @@ namespace sky::aurora {
                 return info;
             }
 
-            std::optional<FrameError> ValidateRasterGroupsCached(const Shader *shader, const FrameBindingGroups &groups)
+            std::optional<FrameError> ValidateRasterGroupsCached(ShaderHandle shader, const FrameBindingGroups &groups)
             {
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     const auto &use = groups[set];
@@ -420,7 +420,7 @@ namespace sky::aurora {
                         continue;
                     }
                     const auto &groupData = use.group->GetData();
-                    if (!shader || groupData.layoutOwner.Get() != shader || groupData.set != set)
+                    if (!shader.IsValid() || groupData.layoutOwner != shader || groupData.set != set)
                         return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Binding group layout owner or set does not match its use"};
                     if (!validatedRasterGroups.contains(use.group.get())) {
                         uint32_t occupiedMask = 0;
@@ -471,7 +471,7 @@ namespace sky::aurora {
                                                   Extent2D                    extent,
                                                   Accesses                   &access)
             {
-                if (const auto error = ValidateRasterGroupsCached(draw.shader.Get(), draw.groups))
+                if (const auto error = ValidateRasterGroupsCached(draw.shader, draw.groups))
                     return *error;
 
                 size_t bufferCount       = 0;
@@ -500,7 +500,7 @@ namespace sky::aurora {
                     if (extra > UINT64_MAX - range.offset || !ValidBuffer(range.buffer, range.offset + extra, range.size))
                         return false;
                     const auto &input = data.buffers[range.buffer.index];
-                    const auto  usage = input.transient ? input.transient->usage : input.buffer->GetDescriptor().usage;
+                    const auto  usage = input.transient ? input.transient->usage : input.usage;
                     if (usage && !usage.TestBit(FrameBufferUseUsage(kind)))
                         return false;
                     access.reads.push_back({range.buffer.index, {range.offset + extra, range.offset + extra + range.size}});
@@ -515,7 +515,8 @@ namespace sky::aurora {
                 };
                 const auto &r        = draw.scissor;
                 const bool  indirect = draw.indirect.has_value();
-                if (!draw.shader || (!indirect && !draw.indexed && (!draw.command.vertexCount || !draw.command.instanceCount)))
+                const auto *refl     = data.FindShaderReflection(draw.shader);
+                if (!draw.shader.IsValid() || !refl || (!indirect && !draw.indexed && (!draw.command.vertexCount || !draw.command.instanceCount)))
                     return rdg_detail::MakeCompileError("Invalid raster draw");
                 if (draw.vertices.size() > MAX_VERTEX_BINDINGS || draw.attributes.size() > 16 ||
                     bufferCount + sampledImageCount + samplerCount > 32 ||
@@ -593,9 +594,8 @@ namespace sky::aurora {
                             return rdg_detail::MakeCompileError("Duplicate vertex attribute");
                 }
 
-                const auto &shaderInfo = GetCachedRasterShader(*draw.shader);
-                if (auto error = ValidatePushConstants(draw.pushConstants, draw.shader->GetReflection(),
-                                                       ShaderStageFlagBit::VS | ShaderStageFlagBit::FS))
+                const auto &shaderInfo = GetCachedRasterShader(draw.shader, *refl);
+                if (auto error = ValidatePushConstants(draw.pushConstants, *refl, ShaderStageFlagBit::VS | ShaderStageFlagBit::FS))
                     return error;
 
                 std::array<uint32_t, MAX_SHADER_SETS> occupiedMask{};
@@ -753,8 +753,8 @@ namespace sky::aurora {
                     }
 
                     for (const auto &binding : groupData.samplers) {
-                        if (!bind(set, binding.binding) || !binding.sampler)
-                            return rdg_detail::MakeCompileError("Invalid sampler binding");
+                        if (!bind(set, binding.binding) || !binding.sampler.IsValid() || !data.FindSamplerDesc(binding.sampler))
+                            return rdg_detail::MakeCompileError("Invalid or unregistered sampler binding");
                         const auto *resource = shaderInfo.lookup.Find(set, binding.binding);
                         if (resource && resource->type == ShaderResourceType::SAMPLER)
                             matchedMask[set] |= (1u << binding.binding);
@@ -765,8 +765,7 @@ namespace sky::aurora {
                     return deferredBindingError;
                 if (shaderInfo.error)
                     return shaderInfo.error;
-                const auto &refl = draw.shader->GetReflection();
-                if (refl.resources.size() != bufferCount + sampledImageCount + inputAttCount + samplerCount)
+                if (refl->resources.size() != bufferCount + sampledImageCount + inputAttCount + samplerCount)
                     return rdg_detail::MakeCompileError("Raster bindings do not match shader reflection");
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     if (matchedMask[set] != shaderInfo.expectedMask[set])
@@ -801,10 +800,10 @@ namespace sky::aurora {
                     return WithBuffer(rdg_detail::MakeCompileError("Invalid buffer copy destination range or same-buffer copy"), copy.destination,
                                       copy.destinationOffset, copy.size);
                 const auto srcUsage = data.buffers[copy.source.index].transient ? data.buffers[copy.source.index].transient->usage
-                                                                                : data.buffers[copy.source.index].buffer->GetDescriptor().usage;
+                                                                                : data.buffers[copy.source.index].usage;
                 const auto dstUsage = data.buffers[copy.destination.index].transient
                                           ? data.buffers[copy.destination.index].transient->usage
-                                          : data.buffers[copy.destination.index].buffer->GetDescriptor().usage;
+                                          : data.buffers[copy.destination.index].usage;
                 if ((srcUsage && !srcUsage.TestBit(BufferUsageFlagBit::TRANSFER_SRC)) ||
                     (dstUsage && !dstUsage.TestBit(BufferUsageFlagBit::TRANSFER_DST)))
                     return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Buffer copy requires matching transfer usage"}, copy.destination,
@@ -882,7 +881,7 @@ namespace sky::aurora {
                     return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image copy requires matching transfer image usage"}, copy.image,
                                      view);
                 const auto bufUsage = data.buffers[copy.buffer.index].transient ? data.buffers[copy.buffer.index].transient->usage
-                                                                                : data.buffers[copy.buffer.index].buffer->GetDescriptor().usage;
+                                                                                : data.buffers[copy.buffer.index].usage;
                 if (bufUsage && !bufUsage.TestBit(uploadCopy ? BufferUsageFlagBit::TRANSFER_SRC : BufferUsageFlagBit::TRANSFER_DST))
                     return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Image copy requires matching transfer buffer usage"}, copy.buffer,
                                       region.bufferOffset, bytes);
@@ -914,14 +913,15 @@ namespace sky::aurora {
 
             std::optional<FrameError> CollectAccess(const FrameComputePass &compute, Accesses &access)
             {
-                if (!compute.shader)
+                const auto *refl = data.FindShaderReflection(compute.shader);
+                if (!compute.shader.IsValid() || !refl)
                     return rdg_detail::MakeCompileError("Compute pass requires a shader");
-                if (const auto error = ValidateBindingGroups(compute.shader.Get(), compute.groups))
+                if (const auto error = ValidateBindingGroups(compute.shader, compute.groups))
                     return *error;
                 const auto bindings = ResolveComputeBindings(compute);
-                if (auto error = rdg_detail::ValidateComputeBindings(compute, compute.shader->GetReflection(), bindings))
+                if (auto error = rdg_detail::ValidateComputeBindings(compute, *refl, bindings))
                     return *error;
-                const FrameBindingLookup<ShaderResource> resources(compute.shader->GetReflection().resources);
+                const FrameBindingLookup<ShaderResource> resources(refl->resources);
                 for (const auto &binding : bindings.buffers) {
                     const auto *resource = resources.Find(binding.set, binding.binding);
                     if (!resource)
@@ -948,12 +948,16 @@ namespace sky::aurora {
                     if (auto error = AddDeclaredImage(access, binding, true, resource->type == ShaderResourceType::STORAGE_IMAGE, resource->stages))
                         return *error;
                 }
+                for (const auto &binding : bindings.samplers) {
+                    if (!binding.sampler.IsValid() || !data.FindSamplerDesc(binding.sampler))
+                        return rdg_detail::MakeCompileError("Invalid or unregistered compute sampler binding");
+                }
                 if (const auto *indirect = std::get_if<ComputeIndirectDispatch>(&compute.dispatch)) {
                     const auto &arguments = indirect->arguments;
                     if (!ValidBuffer(arguments.buffer, arguments.offset, arguments.size))
                         return rdg_detail::MakeCompileError("Invalid indirect dispatch argument range");
                     const auto &argBuf   = data.buffers[arguments.buffer.index];
-                    const auto  argUsage = argBuf.transient ? argBuf.transient->usage : argBuf.buffer->GetDescriptor().usage;
+                    const auto  argUsage = argBuf.transient ? argBuf.transient->usage : argBuf.usage;
                     if (argUsage && !argUsage.TestBit(BufferUsageFlagBit::INDIRECT))
                         return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Indirect dispatch buffer lacks indirect usage"},
                                           arguments.buffer, arguments.offset, arguments.size);
@@ -1362,38 +1366,20 @@ namespace sky::aurora {
                     remainingRanges -= static_cast<uint32_t>(ranges.size());
                     result.finalImageContents[i] = std::make_shared<const std::vector<ImageContentSpan>>(std::move(ranges));
                 }
-                for (size_t i = 0; i < data.buffers.size(); ++i) {
-                    const auto &buffer = data.buffers[i];
-                    if (buffer.buffer) {
-                        const auto actualSize = buffer.buffer->GetSize();
-                        if ((buffer.buffer->GetDevice() || actualSize != 0) && buffer.size != actualSize)
-                            return WithBuffer(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported buffer size does not match backing"},
-                                              {graph.GetId(), static_cast<uint32_t>(i)}, 0, buffer.size);
-                    }
-                }
-                for (size_t i = 0; i < data.images.size(); ++i) {
-                    const auto &image = data.images[i];
-                    if (image.image) {
-                        const auto &actual = image.image->GetDescriptor();
-                        if ((image.image->GetDevice() || actual.format != PixelFormat::UNDEFINED) && !IsSameImageStorage(image.descriptor, actual))
-                            return WithImage(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Imported image descriptor does not match backing"},
-                                             {graph.GetId(), static_cast<uint32_t>(i)});
-                    }
-                }
                 return result;
             }
 
-            const FrozenFrameGraph                                 &graph;
-            const FrameGraphData                                   &data;
-            const uint32_t                                          imageBase;
-            std::vector<std::vector<Range>>                         initialBuffers, initialContents;
-            std::vector<std::vector<uint64_t>>                      imageOffsets;
-            std::vector<Accesses>                                   accesses;
-            std::vector<Use>                                        roots;
-            uint64_t                                                declarationsRemaining = MAX_FRAME_RESOURCE_DECLARATIONS;
-            uint64_t                                                accessWorkRemaining   = MAX_FRAME_ACCESS_WORK;
-            std::unordered_map<const Shader *, CachedRasterShader>  rasterShaderCache;
-            std::unordered_set<const FrameBindingGroup *>           validatedRasterGroups;
+            const FrozenFrameGraph                                                                  &graph;
+            const FrameGraphData                                                                    &data;
+            const uint32_t                                                                           imageBase;
+            std::vector<std::vector<Range>>                                                          initialBuffers, initialContents;
+            std::vector<std::vector<uint64_t>>                                                       imageOffsets;
+            std::vector<Accesses>                                                                    accesses;
+            std::vector<Use>                                                                         roots;
+            uint64_t                                                                                 declarationsRemaining = MAX_FRAME_RESOURCE_DECLARATIONS;
+            uint64_t                                                                                 accessWorkRemaining   = MAX_FRAME_ACCESS_WORK;
+            std::unordered_map<ShaderHandle, CachedRasterShader, BackendHandleHash<ShaderHandleTag>> rasterShaderCache;
+            std::unordered_set<const FrameBindingGroup *>                                            validatedRasterGroups;
         };
     } // namespace
 
