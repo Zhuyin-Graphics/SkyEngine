@@ -474,7 +474,8 @@ namespace {
         EXPECT_EQ(oldImageKey.product, imageB->GetUuid());
         constexpr SceneId                   scene{0, 1};
         constexpr std::array<ViewportId, 3> outputs{{{0, 1}, {1, 1}, {2, 1}}};
-        const auto                          addView = [&](FramePacket &packet, uint32_t index, const RenderResourceBinding &binding) {
+        const auto addView = [&](FramePacket &packet, uint32_t index, const RenderResourceBinding &binding,
+                                 MaterialInstanceResHandle matHandle) {
             packet.commands.push_back(CreateViewport{outputs[index], {ViewportKind::OFFSCREEN, {8, 8}}});
             ViewDesc view;
             view.scene          = scene;
@@ -484,7 +485,10 @@ namespace {
             CreateRenderEntity entity;
             entity.id              = {scene, {index, 1}};
             entity.visibility.mask = view.visibilityMask;
-            entity.mesh            = RenderMeshDesc{.mesh = base->parts.front().mesh, .material = binding};
+            entity.mesh            = RenderMeshDesc{.mesh           = base->parts.front().mesh,
+                                                    .material       = binding,
+                                                    .meshHandle     = base->parts.front().meshHandle,
+                                                    .materialHandle = matHandle};
             packet.commands.push_back(std::move(entity));
         };
         const auto finish = [&](std::unique_ptr<FramePacket> packet, std::span<const ViewportId> requested,
@@ -544,8 +548,8 @@ namespace {
         auto             first = std::make_unique<FramePacket>();
         first->sequence        = 1;
         first->commands.push_back(CreateScene{scene, {}});
-        addView(*first, 0, base->parts.front().material);
-        addView(*first, 1, overridden->parts.front().material);
+        addView(*first, 0, base->parts.front().material, base->parts.front().materialHandle);
+        addView(*first, 1, overridden->parts.front().material, overridden->parts.front().materialHandle);
 
         ASSERT_FALSE(RegisterScenePass(*first, {0, 1}, sources, shaderProducts));
         std::map<uint32_t, ViewportReadback> pixels;
@@ -565,14 +569,16 @@ namespace {
             std::move(newImageData), newImageKey.product, newImageKey.revision, newImageKey.usageVariant, newImageKey.deviceEpoch);
         auto newMatData = *instMat.materialData;
         newMatData.techniques.front().parameters.images.front().resource = newImageKey;
+        newMatData.techniques.front().parameters.images.front().texture  = newTexProxy.GetHandle();
         auto newMatKey                                                    = instMat.resource;
         newMatKey.revision                                                = instMat.resource.revision + 1u;
         auto newMatProxy = renderer->GetResourceHost()->CreateMaterialWithData(
             std::make_shared<const RenderMaterialData>(std::move(newMatData)), newMatKey.product, newMatKey.revision, newMatKey.usageVariant,
             newMatKey.deviceEpoch);
-        auto third      = std::make_unique<FramePacket>();
-        third->sequence = 2;
-        addView(*third, 2, {newMatKey, 1});
+        auto newMatInstProxy = newMatProxy.GetDefaultInstance();
+        auto third           = std::make_unique<FramePacket>();
+        third->sequence      = 2;
+        addView(*third, 2, {newMatKey, 1}, newMatInstProxy.GetHandle());
         pixels.clear();
         ASSERT_TRUE(finish(std::move(third), outputs, pixels));
         pixel(pixels.at(0), baseColor);
@@ -776,26 +782,26 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     auto       begin   = backend->BeginFrameSlot();
     ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begin));
     const auto slot = std::get<BackendFrameSlot>(begin);
-    AcquiredSurfaceImage acquired{};
+    AcquiredSurfaceImage acquiredSurface{};
     const auto           acquireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     do {
         auto acquireResult = backend->AcquireSurface(surface, 0);
         if (acquireResult.status == PresentationStatus::READY) {
-            acquired = acquireResult.acquired;
+            acquiredSurface = acquireResult.acquired;
             break;
         }
         bool quit = false;
         Platform::Get()->PoolEvent(quit);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < acquireDeadline);
-    ASSERT_TRUE(acquired.image.IsValid());
+    ASSERT_TRUE(acquiredSurface.image.IsValid());
     FrameGraphData  data;
     FrameGraphImage image;
-    image.image                = acquired.image;
+    image.image                = acquiredSurface.image;
     image.surface              = surface;
-    image.surfaceAcquireSerial = acquired.acquireSerial;
-    image.descriptor.format    = acquired.format;
-    image.descriptor.extent    = {acquired.extent.width, acquired.extent.height, 1};
+    image.surfaceAcquireSerial = acquiredSurface.acquireSerial;
+    image.descriptor.format    = acquiredSurface.format;
+    image.descriptor.extent    = {acquiredSurface.extent.width, acquiredSurface.extent.height, 1};
     image.descriptor.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
     image.initial              = ImageLayout::UNDEFINED;
     image.final                = ImageLayout::PRESENT;
@@ -814,7 +820,7 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     auto collected = backend->TryCollectEncode(std::get<EncodingTicket>(dispatched));
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RecordedFrame>>(collected));
     auto                     recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
-    const SurfacePresentItem present{surface, acquired.acquireSerial};
+    const SurfacePresentItem present{surface, acquiredSurface.acquireSerial};
     ASSERT_TRUE(std::holds_alternative<SubmissionAccepted>(backend->SubmitFrame(recorded, std::span{&present, 1})));
     graph.reset();
     plan.reset();
