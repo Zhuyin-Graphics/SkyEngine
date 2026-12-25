@@ -569,7 +569,6 @@ namespace {
             std::move(newImageData), newImageKey.product, newImageKey.revision, newImageKey.usageVariant, newImageKey.deviceEpoch);
         auto newMatData = *instMat.materialData;
         newMatData.techniques.front().parameters.images.front().resource = newImageKey;
-        newMatData.techniques.front().parameters.images.front().texture  = newTexProxy.GetHandle();
         auto newMatKey                                                    = instMat.resource;
         newMatKey.revision                                                = instMat.resource.revision + 1u;
         auto newMatProxy = renderer->GetResourceHost()->CreateMaterialWithData(
