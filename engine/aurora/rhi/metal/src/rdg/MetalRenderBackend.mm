@@ -88,7 +88,7 @@ namespace sky::aurora {
             wakeupRelay->Detach();
         }
         ShutdownBase();
-        uploadSemaphore.Reset();
+        uploadSemaphore.Reset(nullptr);
     }
 
     bool MetalRenderBackend::InitBackend(const RenderBackendInit &init)
