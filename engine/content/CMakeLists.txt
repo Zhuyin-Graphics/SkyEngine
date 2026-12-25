@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Engine/Content)
+
 add_subdirectory(assets)
 add_subdirectory(adaptor)
 

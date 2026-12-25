@@ -1,5 +1,3 @@
-set(CURRENT_FOLDER Plugins)
-
 include(${ENGINE_ROOT}/cmake/plugin_config.cmake)
 
 file(GLOB_RECURSE RUNTIME_SRC_FILES runtime/src/*)

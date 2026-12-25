@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Engine/Animation)
+
 file(GLOB_RECURSE SOURCES src/*.cpp include/*.h)
 sky_add_library(TARGET Animation.Builder.Static STATIC
     SOURCES ${SOURCES}

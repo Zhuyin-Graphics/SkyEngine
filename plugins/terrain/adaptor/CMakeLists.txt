@@ -1,5 +1,3 @@
-set(CURRENT_FOLDER Plugins)
-
 file(GLOB_RECURSE TEST_FILES test/*)
 
 # Pure L2/L3 terrain render feature (zero Framework or Aurora.Adaptor.Static dependency).

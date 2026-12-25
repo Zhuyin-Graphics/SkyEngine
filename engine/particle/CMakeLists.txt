@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Engine/Particle)
+
 add_subdirectory(core)
 
 if (SKY_BUILD_PARTICLE)
