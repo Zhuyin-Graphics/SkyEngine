@@ -7,6 +7,9 @@
 #include <network/NetworkHost.h>
 #include <core/async/ThreadPool.h>
 #include <core/logger/Logger.h>
+#include <core/memory/ArenaContainers.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
 
 #include <algorithm>
 
@@ -99,6 +102,7 @@ namespace sky::net {
 
     void ReplicationHost::Update(double deltaSeconds)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         if (!server) {
             if (!deferredSnapshots.empty()) {
                 std::deque<DeferredSnapshot> retry;
@@ -119,18 +123,20 @@ namespace sky::net {
         if (ticks == 0u) {
             return;
         }
-        const DeliveryMode stateMode = StateDeliveryMode();
+        const DeliveryMode   stateMode = StateDeliveryMode();
+        std::vector<uint8_t> despawnBuf;
 
         for (uint32_t i = 0; i < ticks; ++i) {
             if (connections.empty()) {
                 continue;
             }
+            auto tickScratch = AcquireScratch();
             SnapshotCodec::GatherFrame(source, sharedFrame, &encodeCache);
             if (encodeCache.Size() > sharedFrame.records.size() * 2u + 64u) {
-                std::unordered_set<RecordKey, RecordKeyHash> liveKeys;
+                auto liveKeys = MakeScratchHashMap<RecordKey, uint8_t, RecordKeyHash>(tickScratch);
                 liveKeys.reserve(sharedFrame.records.size());
                 for (const auto &rec : sharedFrame.records) {
-                    liveKeys.insert(rec.key);
+                    liveKeys.emplace(rec.key, 1u);
                 }
                 encodeCache.EraseIf([&](const RecordKey &k) { return liveKeys.find(k) == liveKeys.end(); });
             }
@@ -144,7 +150,7 @@ namespace sky::net {
                 std::vector<RecordKey>               exitedRecords;
             };
 
-            std::vector<ConnWork> work;
+            auto work = MakeScratchVector<ConnWork>(tickScratch);
             work.reserve(connections.size());
             for (auto &entry : connections) {
                 ConnWork item;
@@ -201,6 +207,7 @@ namespace sky::net {
                     std::min<uint32_t>(workerPool->GetThreadCount(), static_cast<uint32_t>(work.size()));
                 auto done = workerPool->Parallel(batchCount, [&](uint32_t batchIdx, uint32_t totalBatches,
                                                                  sky::ThreadContext &) {
+                    SKY_MEM_TAG_SCOPE(MemoryTag::Network);
                     const size_t total = work.size();
                     const size_t begin = (total * batchIdx) / totalBatches;
                     const size_t end   = (total * (batchIdx + 1u)) / totalBatches;
@@ -215,7 +222,6 @@ namespace sky::net {
                 }
             }
 
-            std::vector<uint8_t> despawnBuf;
             for (auto &item : work) {
                 for (const RecordKey &exited : item.exitedRecords) {
                     SnapshotCodec::BuildDespawn(exited.entity, exited.type, despawnBuf);
@@ -237,6 +243,7 @@ namespace sky::net {
 
     void ReplicationHost::BroadcastSpawn(ReplicatedEntityId entity, ReplicationTypeId type)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         IReplicationRecord *record = source.FindReplica(entity, type);
         if (record == nullptr) {
             return;
@@ -276,6 +283,7 @@ namespace sky::net {
 
     void ReplicationHost::BroadcastDespawn(ReplicatedEntityId entity, ReplicationTypeId type)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         const RecordKey key = EncodedRecordCache::MakeKey(entity, type);
         encodeCache.Erase(key);
         std::vector<uint8_t> message;
@@ -312,6 +320,7 @@ namespace sky::net {
 
     ApplyStateResult ReplicationHost::TryApplySnapshot(ConnectionId id, std::span<const uint8_t> payload)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         SnapshotSequence sequence     = 0;
         SnapshotSequence baseSequence = 0;
         bool             full         = false;
@@ -354,6 +363,7 @@ namespace sky::net {
     void ReplicationHost::HandleMessage(ConnectionId id, ChannelId channel, MessageSequence /*sequence*/,
                                         std::span<const uint8_t> payload)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         if (server) {
             if (channel != REPLICATION_EVENT_CHANNEL) {
                 return;

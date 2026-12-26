@@ -1,5 +1,9 @@
 #include <common/TransientHeapPlanner.h>
 
+#include <core/memory/ArenaContainers.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -20,12 +24,17 @@ namespace sky::aurora {
         };
 
         struct OpenBlock {
-            TransientHeapClass       heapClass      = TransientHeapClass::BUFFER;
-            uint32_t                 memoryTypeBits = 0;
-            uint64_t                 highWater      = 0;
-            uint64_t                 maxAlignment   = 1;
-            uint64_t                 sumItemBytes   = 0;
-            std::vector<PlacedEntry> placed;
+            explicit OpenBlock(ScratchArena &arena)
+                : placed(ArenaStdAllocator<PlacedEntry, ScratchArena>{arena})
+            {
+            }
+
+            TransientHeapClass         heapClass      = TransientHeapClass::BUFFER;
+            uint32_t                   memoryTypeBits = 0;
+            uint64_t                   highWater      = 0;
+            uint64_t                   maxAlignment   = 1;
+            uint64_t                   sumItemBytes   = 0;
+            ScratchVector<PlacedEntry> placed;
         };
 
         constexpr uint64_t kKiB = 1024ull;
@@ -73,9 +82,11 @@ namespace sky::aurora {
             uint64_t newHighWater = 0;
         };
 
-        CandidateFit FindBestFitInBlock(const OpenBlock &block, const TransientAllocationItem &item, uint64_t maxBlockBytes)
+        CandidateFit
+        FindBestFitInBlock(const OpenBlock &block, const TransientAllocationItem &item, uint64_t maxBlockBytes, const ScratchArena &outerScratch)
         {
-            std::vector<ByteInterval> occupied;
+            auto localScratch = AcquireScratch(&outerScratch);
+            auto occupied     = MakeScratchVector<ByteInterval>(localScratch);
             occupied.reserve(block.placed.size());
             for (const auto &entry : block.placed)
                 if (LifetimesOverlap(entry.firstPass, entry.lastPass, item.firstPass, item.lastPass))
@@ -85,7 +96,7 @@ namespace sky::aurora {
                 return a.start != b.start ? a.start < b.start : a.end < b.end;
             });
 
-            std::vector<ByteInterval> merged;
+            auto merged = MakeScratchVector<ByteInterval>(localScratch);
             merged.reserve(occupied.size());
             for (const auto &iv : occupied) {
                 if (merged.empty() || iv.start > merged.back().end)
@@ -133,9 +144,9 @@ namespace sky::aurora {
             return {true, false, tailAligned, 0, newHighWater};
         }
 
-        void SubtractInterval(std::vector<ByteInterval> &ranges, uint64_t cutStart, uint64_t cutEnd)
+        void SubtractInterval(ScratchVector<ByteInterval> &ranges, uint64_t cutStart, uint64_t cutEnd, ScratchArena &arena)
         {
-            std::vector<ByteInterval> next;
+            auto next = MakeScratchVector<ByteInterval>(arena);
             next.reserve(ranges.size() + 1);
             for (const auto &r : ranges) {
                 if (cutEnd <= r.start || cutStart >= r.end) {
@@ -150,7 +161,7 @@ namespace sky::aurora {
             ranges = std::move(next);
         }
 
-        bool IntersectsAny(const std::vector<ByteInterval> &ranges, uint64_t start, uint64_t end) noexcept
+        bool IntersectsAny(const ScratchVector<ByteInterval> &ranges, uint64_t start, uint64_t end) noexcept
         {
             for (const auto &r : ranges)
                 if (start < r.end && r.start < end)
@@ -170,16 +181,25 @@ namespace sky::aurora {
 
     TransientHeapPlan PlanTransientHeaps(std::span<const TransientAllocationItem> items, const TransientHeapPlanOptions &options)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         TransientHeapPlan plan;
         if (items.empty())
             return plan;
 
+        auto scratch = AcquireScratch();
         struct Partition {
-            TransientHeapClass  heapClass      = TransientHeapClass::BUFFER;
-            uint32_t            memoryTypeBits = 0;
-            std::vector<size_t> indices;
+            Partition(TransientHeapClass inClass, uint32_t inMemBits, ScratchArena &arena)
+                : heapClass(inClass)
+                , memoryTypeBits(inMemBits)
+                , indices(ArenaStdAllocator<size_t, ScratchArena>{arena})
+            {
+            }
+
+            TransientHeapClass    heapClass      = TransientHeapClass::BUFFER;
+            uint32_t              memoryTypeBits = 0;
+            ScratchVector<size_t> indices;
         };
-        std::vector<Partition> partitions;
+        auto partitions = MakeScratchVector<Partition>(scratch);
         for (size_t i = 0; i < items.size(); ++i) {
             const auto &item = items[i];
             if (!item.size || static_cast<uint8_t>(item.heapClass) >= static_cast<uint8_t>(TransientHeapClass::END))
@@ -199,7 +219,7 @@ namespace sky::aurora {
                 }
             }
             if (!target) {
-                partitions.push_back({item.heapClass, item.memoryTypeBits, {}});
+                partitions.emplace_back(item.heapClass, item.memoryTypeBits, scratch.Arena());
                 target = &partitions.back();
             }
             target->indices.push_back(i);
@@ -239,15 +259,15 @@ namespace sky::aurora {
                 return ia.resourceIndex < ib.resourceIndex;
             });
 
-            std::vector<OpenBlock> blocks;
+            auto blocks = MakeScratchVector<OpenBlock>(scratch);
             for (const size_t idx : part.indices) {
-                const auto &item       = items[idx];
-                const auto  align      = item.alignment ? item.alignment : 1;
-                size_t      chosenBlk  = blocks.size();
+                const auto  &item      = items[idx];
+                const auto   align     = item.alignment ? item.alignment : 1;
+                size_t       chosenBlk = blocks.size();
                 CandidateFit chosenFit = {};
 
                 for (size_t b = 0; b < blocks.size(); ++b) {
-                    const auto fit = FindBestFitInBlock(blocks[b], item, options.maxBlockBytes);
+                    const auto fit = FindBestFitInBlock(blocks[b], item, options.maxBlockBytes, scratch.Arena());
                     if (!fit.valid)
                         continue;
                     const bool better =
@@ -262,7 +282,7 @@ namespace sky::aurora {
                 }
 
                 if (chosenBlk == blocks.size()) {
-                    OpenBlock created;
+                    OpenBlock created(scratch.Arena());
                     created.heapClass      = part.heapClass;
                     created.memoryTypeBits = part.memoryTypeBits;
                     created.highWater      = item.size;
@@ -271,7 +291,7 @@ namespace sky::aurora {
                     created.placed.push_back({idx, 0, item.size, item.firstPass, item.lastPass});
                     blocks.push_back(std::move(created));
                 } else {
-                    auto &blk = blocks[chosenBlk];
+                    auto &blk        = blocks[chosenBlk];
                     blk.highWater    = chosenFit.newHighWater;
                     blk.maxAlignment = std::max(blk.maxAlignment, align);
                     blk.sumItemBytes += item.size;
@@ -282,7 +302,8 @@ namespace sky::aurora {
             for (auto &blk : blocks) {
                 const uint64_t bucketed = BucketHeapSize(blk.heapClass, blk.highWater, blk.maxAlignment);
                 // Extract minimal covering aliasing dependencies for this block.
-                std::vector<PlacedEntry> chrono = blk.placed;
+                auto chrono = MakeScratchVector<PlacedEntry>(scratch);
+                chrono.assign(blk.placed.begin(), blk.placed.end());
                 std::sort(chrono.begin(), chrono.end(), [](const PlacedEntry &a, const PlacedEntry &b) {
                     if (a.firstPass != b.firstPass)
                         return a.firstPass < b.firstPass;
@@ -291,12 +312,14 @@ namespace sky::aurora {
                     return a.offset < b.offset;
                 });
 
-                std::vector<HeapAliasDependency> blockDeps;
-                uint32_t                         blockAliased = 0;
+                auto     blockDeps    = MakeScratchVector<HeapAliasDependency>(scratch);
+                uint32_t blockAliased = 0;
                 for (size_t i = 0; i < chrono.size(); ++i) {
-                    const auto               &cur = chrono[i];
-                    std::vector<ByteInterval> uncovered{{cur.offset, cur.end}};
-                    std::vector<size_t>       preds;
+                    const auto &cur         = chrono[i];
+                    auto        itemScratch = AcquireScratch(&scratch.Arena());
+                    auto        uncovered   = MakeScratchVector<ByteInterval>(itemScratch);
+                    uncovered.push_back({cur.offset, cur.end});
+                    auto preds = MakeScratchVector<size_t>(itemScratch);
                     for (size_t j = 0; j < i; ++j) {
                         const auto &prev = chrono[j];
                         if (prev.lastPass < cur.firstPass && prev.offset < cur.end && cur.offset < prev.end)
@@ -318,7 +341,7 @@ namespace sky::aurora {
                         hasAliasPred = true;
                         blockDeps.push_back({0, items[prev.itemIndex].isImage, items[prev.itemIndex].resourceIndex,
                                              items[cur.itemIndex].isImage, items[cur.itemIndex].resourceIndex});
-                        SubtractInterval(uncovered, prev.offset, prev.end);
+                        SubtractInterval(uncovered, prev.offset, prev.end, itemScratch.Arena());
                     }
                     if (hasAliasPred)
                         ++blockAliased;

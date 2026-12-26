@@ -4,6 +4,7 @@
 
 #include <VulkanBuffer.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
@@ -31,7 +32,7 @@ namespace sky::aurora {
         if (buffer != VK_NULL_HANDLE && allocation != VK_NULL_HANDLE) {
             vmaDestroyBuffer(device.GetAllocator(), buffer, allocation);
         } else if (buffer != VK_NULL_HANDLE && owningHeap) {
-            device.GetDeviceFn().vkDestroyBuffer(device.GetNativeHandle(), buffer, nullptr);
+            device.GetDeviceFn().vkDestroyBuffer(device.GetNativeHandle(), buffer, GetVulkanAllocationCallbacks());
         }
         owningHeap = {};
     }

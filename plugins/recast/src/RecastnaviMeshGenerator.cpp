@@ -5,8 +5,10 @@
 #include <recast/RecastNaviMeshGenerator.h>
 
 #include <recast/RecastConversion.h>
+#include <recast/RecastMemory.h>
 
 #include <core/math/MathUtil.h>
+#include <core/memory/Memory.h>
 #include <framework/compression/Compressor.h>
 #include <navigation/INavigationSystem.h>
 
@@ -135,6 +137,11 @@ namespace sky::ai {
         }
 
     } // namespace
+
+    RecastNaviMeshGenerator::RecastNaviMeshGenerator()
+    {
+        EnsureRecastMemoryHooksInstalled();
+    }
 
     void RecastNaviMeshGenerator::Setup(const WorldPtr &inWorld)
     {
@@ -377,6 +384,7 @@ namespace sky::ai {
 
     void RecastNaviMeshGenerator::PrepareWork()
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         succeeded.store(false);
         if (!ready) {
             ownedWorld = nullptr;
@@ -457,6 +465,7 @@ namespace sky::ai {
 
     bool RecastNaviMeshGenerator::DoWork()
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         if (!ready) {
             return false;
         }

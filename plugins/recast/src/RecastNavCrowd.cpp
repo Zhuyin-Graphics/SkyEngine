@@ -3,6 +3,9 @@
 //
 
 #include <recast/RecastNavCrowd.h>
+#include <recast/RecastMemory.h>
+
+#include <core/memory/Memory.h>
 
 #include <DetourCrowd.h>
 #include <DetourNavMesh.h>
@@ -76,6 +79,11 @@ namespace sky::ai {
         }
     } // namespace
 
+    RecastNavCrowd::RecastNavCrowd()
+    {
+        EnsureRecastMemoryHooksInstalled();
+    }
+
     RecastNavCrowd::~RecastNavCrowd()
     {
         Reset();
@@ -89,6 +97,7 @@ namespace sky::ai {
 
     bool RecastNavCrowd::Init(NaviMesh &mesh, uint32_t maxAgents, float maxAgentRadius)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         Reset();
         if (mesh.GetBackendOwner() != RecastNaviMesh::BackendOwnerTag() || maxAgents == 0 || maxAgents > 4096 ||
             !std::isfinite(maxAgentRadius) || maxAgentRadius <= 0.f) {
@@ -342,6 +351,7 @@ namespace sky::ai {
 
     void RecastNavCrowd::Update(float deltaTime)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         if (!ownerMesh || crowd == nullptr || !std::isfinite(deltaTime) || deltaTime <= 0.f) {
             return;
         }

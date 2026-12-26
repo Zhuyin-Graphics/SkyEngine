@@ -1,6 +1,9 @@
 #include <particle/ParticleKernels.h>
 
 #include <core/async/Task.h>
+#include <core/memory/ArenaContainers.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
 #include <particle/ParticleOps.h>
 #include <particle/ParticlePool.h>
 
@@ -197,6 +200,7 @@ namespace sky::particle {
 
     void ParticleKernels::ExecuteEmitterInit(const CompiledEmitterProgram &program, uint32_t instanceSeed, EmitterRuntimeState &state)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         state                  = {};
         state.delayRemaining   = program.control.startDelay;
         state.lifecycleState   = program.control.startDelay > 0.f ? ParticleEmitterLifecycleState::DELAYED : ParticleEmitterLifecycleState::ACTIVE;
@@ -216,6 +220,7 @@ namespace sky::particle {
                                                EmitterRuntimeState          &state,
                                                EmitterStepOutput            &output)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         output = {};
         if (!state.initialized)
             ExecuteEmitterInit(program, 1u, state);
@@ -692,6 +697,51 @@ namespace sky::particle {
             }
         }
 
+        struct alignas(64) WorkerEventBucket {
+            GpuParticleEvent             *inlineBuf      = nullptr;
+            uint32_t                      inlineCapacity = 0u;
+            uint32_t                      inlineCount    = 0u;
+            uint32_t                      maxEvents      = 0u;
+            std::vector<GpuParticleEvent> overflow;
+
+            uint32_t TotalCount() const noexcept
+            {
+                return inlineCount + static_cast<uint32_t>(overflow.size());
+            }
+
+            void Push(const GpuParticleEvent &evt)
+            {
+                if (TotalCount() >= maxEvents)
+                    return;
+                if (inlineCount < inlineCapacity) {
+                    inlineBuf[inlineCount++] = evt;
+                } else {
+                    overflow.push_back(evt);
+                }
+            }
+        };
+
+        GpuParticleEvent MakeParticleEvent(const GpuEmitterFrameHeader &header,
+                                           const Vector3               &pos,
+                                           const Vector3               &vel,
+                                           const Color                 &col,
+                                           float                        size,
+                                           float                        age,
+                                           uint32_t                     seed,
+                                           ParticleEventTrigger         trigger) noexcept
+        {
+            const bool    simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
+            const Vector3 wPos     = simWorld ? pos : TransformPoint(header.emitterToWorld, pos);
+            const Vector3 wVel     = simWorld ? vel : TransformDir(header.emitterToWorld, vel);
+            GpuParticleEvent evt;
+            evt.positionSize = {wPos.x, wPos.y, wPos.z, size};
+            evt.velocityAge  = {wVel.x, wVel.y, wVel.z, age};
+            evt.color        = {col.r, col.g, col.b, col.a};
+            evt.seed         = seed;
+            evt.trigger      = static_cast<uint32_t>(trigger);
+            return evt;
+        }
+
         void PushEvent(std::vector<GpuParticleEvent> *eventsOut,
                        const GpuEmitterFrameHeader   &header,
                        const Vector3                 &pos,
@@ -704,16 +754,22 @@ namespace sky::particle {
         {
             if (!eventsOut || eventsOut->size() >= header.maxEventsOut)
                 return;
-            const bool    simWorld = (header.simSpace == static_cast<uint32_t>(ParticleSimSpace::WORLD));
-            const Vector3 wPos     = simWorld ? pos : TransformPoint(header.emitterToWorld, pos);
-            const Vector3 wVel     = simWorld ? vel : TransformDir(header.emitterToWorld, vel);
-            GpuParticleEvent evt;
-            evt.positionSize = {wPos.x, wPos.y, wPos.z, size};
-            evt.velocityAge  = {wVel.x, wVel.y, wVel.z, age};
-            evt.color        = {col.r, col.g, col.b, col.a};
-            evt.seed         = seed;
-            evt.trigger      = static_cast<uint32_t>(trigger);
-            eventsOut->push_back(evt);
+            eventsOut->push_back(MakeParticleEvent(header, pos, vel, col, size, age, seed, trigger));
+        }
+
+        void PushEvent(WorkerEventBucket           *bucket,
+                       const GpuEmitterFrameHeader &header,
+                       const Vector3               &pos,
+                       const Vector3               &vel,
+                       const Color                 &col,
+                       float                        size,
+                       float                        age,
+                       uint32_t                     seed,
+                       ParticleEventTrigger         trigger)
+        {
+            if (!bucket || bucket->TotalCount() >= bucket->maxEvents)
+                return;
+            bucket->Push(MakeParticleEvent(header, pos, vel, col, size, age, seed, trigger));
         }
 
     } // namespace
@@ -724,6 +780,7 @@ namespace sky::particle {
                                                CpuParticlePool               &pool,
                                                std::vector<GpuParticleEvent> *eventsOut)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         if (header.spawnCount == 0u || pool.freeList.empty())
             return;
 
@@ -761,6 +818,7 @@ namespace sky::particle {
                                                          std::vector<GpuParticleEvent>    *eventsOut,
                                                          uint32_t                          maxSpawn)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         if (events.empty() || rule.spawnPerEvent == 0u || maxSpawn == 0u || pool.freeList.empty())
             return;
 
@@ -829,6 +887,7 @@ namespace sky::particle {
                                               CpuParticlePool               &pool,
                                               std::vector<GpuParticleEvent> *eventsOut)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         const float dt = header.emitterVelocityDt.w;
         if (!(dt > 0.f) || pool.alive.empty())
             return;
@@ -845,7 +904,7 @@ namespace sky::particle {
                                                              : 0u;
 
         // Execute solver ops with op-loop outside chunk inner-loop for cache/SIMD efficiency.
-        const auto runRange = [&](size_t begin, size_t end, std::vector<GpuParticleEvent> *localEvents) {
+        const auto runRange = [&](size_t begin, size_t end, auto *localEvents) {
             constexpr size_t kChunk = 256u;
             Vector3          forceAccum[kChunk];
             uint8_t          killed[kChunk];
@@ -1381,20 +1440,45 @@ namespace sky::particle {
         if (chunks < 2u || exec.GetThreadCount() < 2u) {
             runRange(0u, count, eventsOut);
         } else {
-            const uint32_t taskCount = static_cast<uint32_t>(std::min<size_t>(chunks, exec.GetThreadCount()));
-            std::vector<std::vector<GpuParticleEvent>> taskEvents;
-            if (eventsOut)
+            const uint32_t taskCount     = static_cast<uint32_t>(std::min<size_t>(chunks, exec.GetThreadCount()));
+            auto           scratch       = AcquireScratch();
+            auto           taskEvents    = MakeScratchVector<WorkerEventBucket>(scratch);
+            const bool     collectEvents = eventsOut != nullptr && (emitDeath || emitCollide) && header.maxEventsOut > 0u;
+            if (collectEvents) {
+                const uint32_t perWorkerInline = std::min<uint32_t>(header.maxEventsOut, 32u);
                 taskEvents.resize(taskCount);
+                for (uint32_t i = 0u; i < taskCount; ++i) {
+                    taskEvents[i].maxEvents = header.maxEventsOut;
+                    if (perWorkerInline > 0u) {
+                        taskEvents[i].inlineBuf = scratch.AllocateArray<GpuParticleEvent>(perWorkerInline);
+                        if (taskEvents[i].inlineBuf != nullptr) {
+                            taskEvents[i].inlineCapacity = perWorkerInline;
+                        }
+                    }
+                }
+            }
             const auto future = exec.Parallel(taskCount, [&](uint32_t idx, uint32_t total, ThreadContext &) {
-                runRange(count * idx / total, count * (idx + 1u) / total, eventsOut ? &taskEvents[idx] : nullptr);
+                SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
+                runRange(count * idx / total, count * (idx + 1u) / total,
+                         collectEvents ? &taskEvents[idx] : static_cast<WorkerEventBucket *>(nullptr));
             });
             future.wait();
-            if (eventsOut) {
-                for (const auto &bucket : taskEvents) {
-                    const size_t avail = (eventsOut->size() < header.maxEventsOut) ? (header.maxEventsOut - eventsOut->size()) : 0u;
-                    const size_t take  = std::min(avail, bucket.size());
-                    if (take > 0u)
-                        eventsOut->insert(eventsOut->end(), bucket.begin(), bucket.begin() + static_cast<ptrdiff_t>(take));
+            if (collectEvents) {
+                for (uint32_t idx = 0u; idx < taskCount; ++idx) {
+                    const auto &bucket = taskEvents[idx];
+                    if (eventsOut->size() >= header.maxEventsOut)
+                        break;
+                    const size_t availInline = header.maxEventsOut - eventsOut->size();
+                    const size_t takeInline  = std::min<size_t>(availInline, bucket.inlineCount);
+                    if (takeInline > 0u)
+                        eventsOut->insert(eventsOut->end(), bucket.inlineBuf, bucket.inlineBuf + takeInline);
+                    if (!bucket.overflow.empty() && eventsOut->size() < header.maxEventsOut) {
+                        const size_t availOverflow = header.maxEventsOut - eventsOut->size();
+                        const size_t takeOverflow  = std::min<size_t>(availOverflow, bucket.overflow.size());
+                        if (takeOverflow > 0u)
+                            eventsOut->insert(eventsOut->end(), bucket.overflow.begin(),
+                                              bucket.overflow.begin() + static_cast<ptrdiff_t>(takeOverflow));
+                    }
                 }
             }
         }
@@ -1412,6 +1496,7 @@ namespace sky::particle {
                                            EmitterRuntimeState          &state,
                                            CpuParticlePool              &pool)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Particle);
         const float warmup = program.control.warmupSeconds;
         if (!(warmup > 0.f))
             return;

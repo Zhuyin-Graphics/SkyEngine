@@ -4,10 +4,12 @@
 
 #include <recast/RecastNaviMesh.h>
 #include <core/environment/Singleton.h>
+#include <core/memory/Memory.h>
 
 #include <recast/RecastConstants.h>
 #include <recast/RecastDebugDraw.h>
 #include <recast/RecastLz4Compressor.h>
+#include <recast/RecastMemory.h>
 #include <recast/RecastQueryFilter.h>
 #include <recast/RecastTileCacheMeshProcessor.h>
 
@@ -101,7 +103,10 @@ namespace sky::ai {
         }
     }
 
-    RecastNaviMesh::RecastNaviMesh() = default;
+    RecastNaviMesh::RecastNaviMesh()
+    {
+        EnsureRecastMemoryHooksInstalled();
+    }
 
     RecastNaviMesh::~RecastNaviMesh()
     {
@@ -147,6 +152,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::BuildNavMesh(const RecastNaviMapConfig &config)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         ResetNavMesh();
         if (!BuildNavMeshUnlocked(config)) {
@@ -194,6 +200,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::BuildNavQuery()
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::shared_lock<std::shared_mutex> lock(queryMutex);
         return BuildNavQueryUnlocked();
     }
@@ -315,6 +322,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::Deserialize(const std::vector<uint8_t> &in)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         if (!DeserializeUnlocked(in)) {
             return false;
@@ -465,6 +473,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::InitTileCache(const NaviMeshBuildParams &params)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         tileCache = dtAllocTileCache();
         if (tileCache == nullptr) {
             return false;
@@ -503,6 +512,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::PrepareStreaming(const NaviMeshBuildParams &params)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         if (!PrepareStreamingUnlocked(params)) {
             return false;
@@ -565,6 +575,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::AddTile(const NaviMeshTilePayload &tile)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         const bool                          hadObstacles = !activeObstacles.empty();
         if (hadObstacles) {
@@ -619,6 +630,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::LoadData(const NaviMeshData &data)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         if (data.mode == NaviMeshExportMode::Full) {
             if (!DeserializeUnlocked(data.fullData)) {
@@ -713,6 +725,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::ApplyBuild(const NaviMeshData &data, const std::vector<NaviMeshTileCoord> &rebuiltTiles)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         if (data.mode != NaviMeshExportMode::Tiled) {
             return false;
@@ -833,6 +846,7 @@ namespace sky::ai {
     NaviQueryResult RecastNaviMesh::QueryPath(
         const Vector3 &start, const Vector3 &end, const NaviQueryFilterPtr &filter, const NaviPathQueryParam &param, NaviPath &out) const
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         out.Reset();
 
         std::shared_lock<std::shared_mutex> lock(queryMutex);
@@ -911,6 +925,7 @@ namespace sky::ai {
     NaviQueryResult RecastNaviMesh::FindNearestPoint(
         const Vector3 &point, const Vector3 &extents, const NaviQueryFilterPtr &filter, NaviPointHit &out) const
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         out = {};
         std::shared_lock<std::shared_mutex> lock(queryMutex);
         if (navMesh == nullptr || filter == nullptr || !IsFiniteVec3(point) || !IsValidExtents(extents)) {
@@ -939,6 +954,7 @@ namespace sky::ai {
     NaviQueryResult RecastNaviMesh::Raycast(
         const Vector3 &start, const Vector3 &end, const Vector3 &extents, const NaviQueryFilterPtr &filter, NaviRaycastHit &out) const
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         out = {};
         std::shared_lock<std::shared_mutex> lock(queryMutex);
         if (navMesh == nullptr || filter == nullptr || !IsFiniteVec3(start) || !IsFiniteVec3(end) || !IsValidExtents(extents)) {
@@ -977,6 +993,7 @@ namespace sky::ai {
 
     NaviQueryResult RecastNaviMesh::FindRandomPoint(const NaviQueryFilterPtr &filter, NaviPointHit &out) const
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         out = {};
         std::shared_lock<std::shared_mutex> lock(queryMutex);
         if (navMesh == nullptr || filter == nullptr) {
@@ -1005,6 +1022,7 @@ namespace sky::ai {
     NaviQueryResult RecastNaviMesh::FindRandomPointAroundCircle(
         const Vector3 &center, float maxRadius, const Vector3 &extents, const NaviQueryFilterPtr &filter, NaviPointHit &out) const
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         out = {};
         std::shared_lock<std::shared_mutex> lock(queryMutex);
         if (navMesh == nullptr || filter == nullptr || !IsFiniteVec3(center) || !std::isfinite(maxRadius) || maxRadius <= 0.f ||
@@ -1173,6 +1191,7 @@ namespace sky::ai {
 
     bool RecastNaviMesh::UpdateObstacles(uint32_t maxUpdates)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         std::unique_lock<std::shared_mutex> lock(queryMutex);
         if (tileCache == nullptr || navMesh == nullptr) {
             return false;

@@ -4,6 +4,7 @@
 
 #include <VulkanSampler.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
@@ -23,7 +24,7 @@ namespace sky::aurora {
     VulkanSampler::~VulkanSampler()
     {
         if (sampler != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroySampler(device.GetNativeHandle(), sampler, nullptr);
+            device.GetDeviceFn().vkDestroySampler(device.GetNativeHandle(), sampler, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -53,7 +54,7 @@ namespace sky::aurora {
             LOG_W(TAG, "sampler anisotropy requested but not supported by the current Vulkan device; falling back to anisotropy disabled");
         }
 
-        const VkResult res = device.GetDeviceFn().vkCreateSampler(device.GetNativeHandle(), &samplerCI, nullptr, &sampler);
+        const VkResult res = device.GetDeviceFn().vkCreateSampler(device.GetNativeHandle(), &samplerCI, GetVulkanAllocationCallbacks(), &sampler);
         if (res != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateSampler failed: %d", res);
             return false;

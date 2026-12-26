@@ -4,6 +4,7 @@
 
 #include <VulkanPipelineState.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanShader.h>
@@ -55,7 +56,7 @@ namespace sky::aurora {
     VulkanGraphicsPipeline::~VulkanGraphicsPipeline()
     {
         if (pipeline != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyPipeline(device.GetNativeHandle(), pipeline, nullptr);
+            device.GetDeviceFn().vkDestroyPipeline(device.GetNativeHandle(), pipeline, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -294,7 +295,8 @@ namespace sky::aurora {
             ci.pNext      = pNext;
         }
 
-        const VkResult result = device.GetDeviceFn().vkCreateGraphicsPipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        const VkResult result =
+            device.GetDeviceFn().vkCreateGraphicsPipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, GetVulkanAllocationCallbacks(), &pipeline);
         createResult          = result;
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create graphics pipeline, VkResult=%d", static_cast<int>(result));
@@ -313,7 +315,7 @@ namespace sky::aurora {
     VulkanComputePipeline::~VulkanComputePipeline()
     {
         if (pipeline != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyPipeline(device.GetNativeHandle(), pipeline, nullptr);
+            device.GetDeviceFn().vkDestroyPipeline(device.GetNativeHandle(), pipeline, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -359,7 +361,7 @@ namespace sky::aurora {
         ci.stage.pSpecializationInfo = hasSpec ? &specData.info : nullptr;
 
         const VkResult result = createResult =
-            device.GetDeviceFn().vkCreateComputePipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+            device.GetDeviceFn().vkCreateComputePipelines(device.GetNativeHandle(), VK_NULL_HANDLE, 1, &ci, GetVulkanAllocationCallbacks(), &pipeline);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create compute pipeline, VkResult=%d", static_cast<int>(result));
             return false;

@@ -14,6 +14,7 @@
 #include <navigation/NavigationComponentData.h>
 #include <navigation/NavigationSystem.h>
 #include <navigation/components/NavigationComponents.h>
+#include <recast/RecastMemory.h>
 #include <recast/RecastNavCrowd.h>
 #include <recast/RecastNaviMesh.h>
 #include <recast/RecastNaviMeshGenerator.h>
@@ -104,6 +105,7 @@ namespace sky::ai {
 
         void Start() override
         {
+            EnsureRecastMemoryHooksInstalled();
             factoryRegistered = NaviMeshFactory::Get()->Register(new RecastNaviMapFactory());
             if (!factoryRegistered) {
                 LOG_E("Recast", "Navigation backend is already registered");

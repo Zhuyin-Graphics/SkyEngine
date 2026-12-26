@@ -7,6 +7,7 @@
 
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Renderer/DebugRendererSimple.h>
+#include <core/memory/Memory.h>
 
 #include <algorithm>
 #include <chrono>
@@ -174,6 +175,7 @@ namespace sky::phy {
     }
     PhysicsStatus JoltWorld::Step(float delta)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Physics);
         if (activation) {
             Fail(PhysicsError::InvalidState, "Cannot step during activation");
             return status;

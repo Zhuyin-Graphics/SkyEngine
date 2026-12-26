@@ -4,6 +4,7 @@
 
 #include <VulkanFence.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
 
@@ -23,7 +24,7 @@ namespace sky::aurora {
     VulkanFence::~VulkanFence()
     {
         if (fence != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyFence(device.GetNativeHandle(), fence, nullptr);
+            device.GetDeviceFn().vkDestroyFence(device.GetNativeHandle(), fence, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -35,7 +36,7 @@ namespace sky::aurora {
             createInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         }
 
-        VkResult result = device.GetDeviceFn().vkCreateFence(device.GetNativeHandle(), &createInfo, nullptr, &fence);
+        VkResult result = device.GetDeviceFn().vkCreateFence(device.GetNativeHandle(), &createInfo, GetVulkanAllocationCallbacks(), &fence);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create VkFence, error: %d", result);
             return false;

@@ -1,6 +1,7 @@
 
 #include <rdg/VulkanDeviceFrameContext.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include "VulkanDeviceCapabilities.h"
 #include "VulkanFrameCompiler.h"
 #include "VulkanFramebufferCache.h"
@@ -63,7 +64,7 @@ namespace sky::aurora {
                 queryCount = 2 + 2 * static_cast<uint32_t>(profile.intervals.size());
                 if (!slot.pool || slot.capacity < queryCount) {
                     if (slot.pool) {
-                        fn.vkDestroyQueryPool(device.GetNativeHandle(), slot.pool, nullptr);
+                        fn.vkDestroyQueryPool(device.GetNativeHandle(), slot.pool, GetVulkanAllocationCallbacks());
                         slot.pool     = VK_NULL_HANDLE;
                         slot.capacity = 0;
                     }
@@ -71,7 +72,7 @@ namespace sky::aurora {
                     VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                     info.queryType     = VK_QUERY_TYPE_TIMESTAMP;
                     info.queryCount    = allocated;
-                    const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, nullptr, &slot.pool);
+                    const auto created = fn.vkCreateQueryPool(device.GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &slot.pool);
                     if (created != VK_SUCCESS)
                         return VulkanFrameError(created, FrameErrorCode::OUT_OF_MEMORY);
                     slot.capacity = allocated;
@@ -207,10 +208,10 @@ namespace sky::aurora {
             device->GetQueue(QueueType::GRAPHICS)->WaitIdle();
         for (auto &query : state->querySlots)
             if (query.pool)
-                device->GetDeviceFn().vkDestroyQueryPool(device->GetNativeHandle(), query.pool, nullptr);
+                device->GetDeviceFn().vkDestroyQueryPool(device->GetNativeHandle(), query.pool, GetVulkanAllocationCallbacks());
         for (auto &partition : state->descriptors)
             if (partition.pool)
-                device->GetDeviceFn().vkDestroyDescriptorPool(device->GetNativeHandle(), partition.pool, nullptr);
+                device->GetDeviceFn().vkDestroyDescriptorPool(device->GetNativeHandle(), partition.pool, GetVulkanAllocationCallbacks());
     }
     bool VulkanDeviceFrameContext::InitBackend(const DeviceFrameContextInitInfo &info)
     {
@@ -351,7 +352,8 @@ namespace sky::aurora {
             info.maxSets       = limits.descriptorSets;
             info.poolSizeCount = static_cast<uint32_t>(sizes.size());
             info.pPoolSizes    = sizes.data();
-            const auto status  = fn.vkCreateDescriptorPool(device->GetNativeHandle(), &info, nullptr, &partition.pool);
+            const auto status =
+                fn.vkCreateDescriptorPool(device->GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &partition.pool);
             if (status != VK_SUCCESS)
                 return fail(status);
         }

@@ -52,7 +52,7 @@ if (SKY_BUILD_TEST)
         WORKING_DIR $<TARGET_FILE_DIR:RecastNavigation>)
     add_dependencies(RecastModuleTest RecastNavigation)
     sky_add_test(TARGET RecastNavigationTest
-        SOURCES test/main.cpp test/RecastNavigationTest.cpp
+        SOURCES test/main.cpp test/RecastNavigationTest.cpp test/RecastMemoryTest.cpp
         LIBS RecastNavigation.Static RecastNavigation.Runtime.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:RecastNavigationTest>)
 endif ()

@@ -1,5 +1,6 @@
 #include <VulkanResourceGroup.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDescriptorEncoder.h>
 #include <VulkanDevice.h>
@@ -14,7 +15,7 @@ namespace sky::aurora {
     VulkanResourceGroup::~VulkanResourceGroup()
     {
         if (pool != VK_NULL_HANDLE) {
-            device->GetDeviceFn().vkDestroyDescriptorPool(device->GetNativeHandle(), pool, nullptr);
+            device->GetDeviceFn().vkDestroyDescriptorPool(device->GetNativeHandle(), pool, GetVulkanAllocationCallbacks());
         }
     }
     const Device *VulkanResourceGroup::GetDevice() const noexcept
@@ -76,7 +77,7 @@ namespace sky::aurora {
         info.poolSizeCount = static_cast<uint32_t>(sizes.size());
         info.pPoolSizes    = sizes.data();
         const auto &fn     = device->GetDeviceFn();
-        auto        status = fn.vkCreateDescriptorPool(device->GetNativeHandle(), &info, nullptr, &pool);
+        auto        status = fn.vkCreateDescriptorPool(device->GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &pool);
         if (status != VK_SUCCESS) {
             LOG_E("AuroraVulkan", "vkCreateDescriptorPool failed: %d", status);
             return false;

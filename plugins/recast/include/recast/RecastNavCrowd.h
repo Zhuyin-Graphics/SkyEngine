@@ -16,7 +16,7 @@ namespace sky::ai {
 
     class RecastNavCrowd final : public INavCrowd {
     public:
-        RecastNavCrowd() = default;
+        RecastNavCrowd();
         ~RecastNavCrowd() override;
 
         bool     Init(NaviMesh &mesh, uint32_t maxAgents = 128, float maxAgentRadius = 2.0f) override;

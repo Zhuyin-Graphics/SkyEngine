@@ -1,5 +1,6 @@
 #include "VulkanFramebufferCache.h"
 
+#include "VulkanAllocationCallbacks.h"
 #include "VulkanGraphResources.h"
 #include <VulkanDevice.h>
 #include <algorithm>
@@ -8,7 +9,7 @@ namespace sky::aurora {
     VulkanCachedFramebuffer::~VulkanCachedFramebuffer()
     {
         if (handle != VK_NULL_HANDLE)
-            device.GetDeviceFn().vkDestroyFramebuffer(device.GetNativeHandle(), handle, nullptr);
+            device.GetDeviceFn().vkDestroyFramebuffer(device.GetNativeHandle(), handle, GetVulkanAllocationCallbacks());
     }
 
     void VulkanFramebufferKey::FinalizeHash() noexcept
@@ -87,7 +88,7 @@ namespace sky::aurora {
         info.height          = key.height;
         info.layers          = key.layers;
         VkFramebuffer fb     = VK_NULL_HANDLE;
-        const auto    status = device.GetDeviceFn().vkCreateFramebuffer(device.GetNativeHandle(), &info, nullptr, &fb);
+        const auto    status = device.GetDeviceFn().vkCreateFramebuffer(device.GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &fb);
         if (status != VK_SUCCESS)
             return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
 

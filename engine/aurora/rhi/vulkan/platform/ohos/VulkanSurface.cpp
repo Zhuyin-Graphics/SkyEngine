@@ -1,5 +1,6 @@
 #include "ohos/VulkanSurface.h"
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanFunctions.h>
 #include <core/logger/Logger.h>
 
@@ -32,7 +33,7 @@ namespace sky::aurora {
         VkSurfaceCreateInfoOHOS info = {};
         info.sType                   = VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS;
         info.window                  = static_cast<OHNativeWindow *>(window);
-        const VkResult result        = functions.vkCreateSurfaceOHOS(instance, &info, nullptr, &surface);
+        const VkResult result = functions.vkCreateSurfaceOHOS(instance, &info, GetVulkanAllocationCallbacks(), &surface);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateSurfaceOHOS failed: %d", result);
             return false;
