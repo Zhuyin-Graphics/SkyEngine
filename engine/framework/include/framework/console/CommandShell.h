@@ -29,6 +29,8 @@ namespace sky {
         CommandResult CmdReset(CommandArgs args);
         CommandResult CmdEcho(CommandArgs args);
         CommandResult CmdExec(CommandArgs args);
+        CommandResult CmdMemDump(CommandArgs args);
+        CommandResult CmdMemTrim(CommandArgs args);
     };
 
 } // namespace sky

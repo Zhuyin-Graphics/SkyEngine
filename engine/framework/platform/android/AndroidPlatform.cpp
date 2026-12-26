@@ -14,6 +14,7 @@
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 
 #include <core/logger/Logger.h>
+#include <core/memory/Memory.h>
 #include <cstdlib>
 #include <filesystem>
 #include <framework/platform/BundleFileSystem.h>
@@ -83,6 +84,9 @@ namespace sky {
             if (nativeWindow != nullptr) {
                 nativeWindow->UpdateMetrics(app->config);
             }
+            break;
+        case APP_CMD_LOW_MEMORY:
+            MemoryManager::OnPlatformLowMemory(true);
             break;
         case APP_CMD_DESTROY:
             lifecycle.Apply(AndroidLifecycleEvent::DESTROY);

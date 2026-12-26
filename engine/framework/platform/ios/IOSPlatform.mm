@@ -6,6 +6,7 @@
 #include "IOSNativeTextInput.h"
 #include "IOSWindow.h"
 
+#include <core/memory/Memory.h>
 #include <framework/platform/BundleFileSystem.h>
 #include <framework/platform/IOSSceneHost.h>
 
@@ -46,7 +47,21 @@ namespace sky {
     {
         nativeApp        = info.application != nullptr ? info.application : (__bridge void *)[UIApplication sharedApplication];
         bundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(FilePath(GetBundlePath()))));
-        return nativeApp != nullptr && bundleFileSystem != nullptr;
+        if (nativeApp == nullptr || bundleFileSystem == nullptr) {
+            return false;
+        }
+        if (memoryWarningObserver == nullptr) {
+            id observer = [[NSNotificationCenter defaultCenter]
+                addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+                            (void)notification;
+                            MemoryManager::OnPlatformLowMemory(true);
+                        }];
+            memoryWarningObserver = (__bridge_retained void *)observer;
+        }
+        return true;
     }
 
     uint64_t IOSPlatform::GetPerformanceFrequency() const
@@ -383,6 +398,11 @@ namespace sky {
     IOSPlatform::~IOSPlatform()
     {
         destroying = true;
+        if (memoryWarningObserver != nullptr) {
+            id observer           = (__bridge_transfer id)memoryWarningObserver;
+            memoryWarningObserver = nullptr;
+            [[NSNotificationCenter defaultCenter] removeObserver:observer];
+        }
         StopFrameLoop();
         frameCallback = {};
         if (windowScene != nullptr) {

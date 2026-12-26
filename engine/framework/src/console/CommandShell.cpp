@@ -4,6 +4,7 @@
 
 #include <framework/console/CommandShell.h>
 #include <core/logger/Logger.h>
+#include <core/memory/Memory.h>
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -100,6 +101,10 @@ namespace sky {
             [this](CommandArgs args) { return CmdEcho(args); });
         registry->RegisterCommand("exec", "Execute a .cfg file", "sys",
             [this](CommandArgs args) { return CmdExec(args); });
+        registry->RegisterCommand("mem.dump", "Dump memory usage [by_module|by_tag]", "mem",
+            [this](CommandArgs args) { return CmdMemDump(args); });
+        registry->RegisterCommand("mem.trim", "Trim idle allocator memory [force]", "mem",
+            [this](CommandArgs args) { return CmdMemTrim(args); });
     }
 
     CommandResult CommandShell::CmdHelp(CommandArgs args)
@@ -230,6 +235,39 @@ namespace sky {
             return {CommandResult::Status::ERROR, "Usage: exec <path>"};
         }
         return ExecFile(std::string(args[0]));
+    }
+
+    CommandResult CommandShell::CmdMemDump(CommandArgs args)
+    {
+        bool byTag = false;
+        if (args.size() == 1) {
+            if (args[0] == "by_tag") {
+                byTag = true;
+            } else if (args[0] == "by_module") {
+                byTag = false;
+            } else {
+                return {CommandResult::Status::ERROR, "Usage: mem.dump [by_module|by_tag]"};
+            }
+        } else if (args.size() > 1) {
+            return {CommandResult::Status::ERROR, "Usage: mem.dump [by_module|by_tag]"};
+        }
+        return {CommandResult::Status::OK, MemoryManager::FormatDump(byTag)};
+    }
+
+    CommandResult CommandShell::CmdMemTrim(CommandArgs args)
+    {
+        SkyMemPressureLevel level = SKY_MEM_PRESSURE_HIGH;
+        if (args.size() == 1) {
+            if (args[0] == "force") {
+                level = SKY_MEM_PRESSURE_CRITICAL;
+            } else {
+                return {CommandResult::Status::ERROR, "Usage: mem.trim [force]"};
+            }
+        } else if (args.size() > 1) {
+            return {CommandResult::Status::ERROR, "Usage: mem.trim [force]"};
+        }
+        const uint64_t reclaimed = MemoryManager::Trim(level);
+        return {CommandResult::Status::OK, "Trimmed " + std::to_string(reclaimed) + " bytes"};
     }
 
 } // namespace sky

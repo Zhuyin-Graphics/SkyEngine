@@ -6,12 +6,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <core/async/Semaphore.h>
+#include <core/memory/ConcurrentObjectPool.h>
 #include <core/template/LockFreeQueue.h>
 #include <core/template/ReferenceObject.h>
 #include <core/template/SmallVector.h>
 #include <core/template/SpinLock.h>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -236,20 +238,54 @@ namespace sky {
     private:
         friend class TaskNode;
 
+        struct DispatchState {
+            ThreadTask         task;
+            std::promise<void> promise;
+
+            explicit DispatchState(ThreadTask &&inTask)
+                : task(std::move(inTask))
+            {
+            }
+        };
+
+        struct ParallelBatch {
+            std::function<void(uint32_t, uint32_t, ThreadContext &)> fn;
+            uint32_t                                                 taskCount = 0;
+            std::atomic_uint32_t                                     remaining{0};
+            std::promise<void>                                       promise;
+
+            ParallelBatch(std::function<void(uint32_t, uint32_t, ThreadContext &)> &&inFn, uint32_t inCount)
+                : fn(std::move(inFn))
+                , taskCount(inCount)
+                , remaining(inCount)
+            {
+            }
+        };
+
         void      WorkerLoop(uint32_t index);
         bool      TrySteal(uint32_t thiefIndex, ThreadTask &task);
+        void      EnqueueTask(uint32_t target, ThreadTask &&task);
+        void      EnqueueGlobalOrOverflow(ThreadTask &&task);
+        bool      TryPopOverflow(ThreadTask &task);
         TaskNode *AllocNode(ThreadTask &&task);
         void      ReleaseNode(TaskNode *node);
 
-        uint32_t                     threadCount;
-        std::vector<std::thread>     threads;
-        std::vector<ThreadContext *> contexts;
+        uint32_t                            threadCount;
+        // Pools outlive worker threads in both ~ThreadPool() join order and member teardown order.
+        ConcurrentObjectPool<TaskNode>      nodePool{MemoryTag::Async};
+        ConcurrentObjectPool<DispatchState> dispatchPool{MemoryTag::Async};
+        ConcurrentObjectPool<ParallelBatch> parallelPool{MemoryTag::Async};
+        std::vector<std::thread>            threads;
+        std::vector<ThreadContext *>        contexts;
 
         static constexpr uint32_t GLOBAL_QUEUE_CAPACITY = 4096;
         static constexpr uint32_t LOCAL_QUEUE_CAPACITY  = 256;
 
         LockFreeQueue<ThreadTask>                globalQueue{GLOBAL_QUEUE_CAPACITY};
         std::vector<LockFreeQueue<ThreadTask> *> localQueues;
+        SpinLock                                 overflowLock;
+        std::deque<ThreadTask>                   overflowQueue;
+        std::atomic_uint32_t                     overflowCount{0};
 
         Semaphore               wakeup{0};
         Semaphore               startupLatch{0};
@@ -258,13 +294,6 @@ namespace sky {
         std::atomic_uint32_t    enqueueCursor{0};
         std::mutex              idleMutex;
         std::condition_variable idleCondition;
-
-        std::vector<uint8_t *>  nodeSlabs;
-        uint8_t                *currentNodeSlab  = nullptr;
-        uint32_t                nodeOffset       = 0;
-        uint32_t                nodeSlabCapacity = 0;
-        std::vector<TaskNode *> nodeFreeList;
-        SpinLock                nodePoolLock;
     };
 
 } // namespace sky

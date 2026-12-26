@@ -7,10 +7,156 @@
 #include <algorithm>
 #include <cstdlib>
 #if !SKY_USE_CUSTOM_MEMORY
+    #include <core/environment/Singleton.h>
+    #include <core/template/SpinLock.h>
+
     #include <atomic>
+    #include <thread>
 #endif
 
 namespace sky {
+
+#if !SKY_USE_CUSTOM_MEMORY
+    namespace detail {
+        class FallbackThreadRegistry;
+        // Cached pointer avoids acquiring Environment::mutex from worker startup or thread exit.
+        std::atomic<FallbackThreadRegistry *> gCachedFallbackRegistry{nullptr};
+
+        // Cross-DLL singleton mirroring SkyMemory's 3-state thread-detach hook registry when custom memory is OFF.
+        class FallbackThreadRegistry : public Singleton<FallbackThreadRegistry> {
+            friend class Singleton<FallbackThreadRegistry>;
+
+        public:
+            static constexpr uint32_t kMaxDetachHooks = 128u;
+            static constexpr uint32_t kHookFree       = 0u;
+            static constexpr uint32_t kHookActive     = 1u;
+            static constexpr uint32_t kHookDraining   = 2u;
+
+            ~FallbackThreadRegistry() override
+            {
+                FallbackThreadRegistry *expected = this;
+                gCachedFallbackRegistry.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            }
+
+            uint32_t AllocateSlotId() noexcept
+            {
+                uint32_t slotId = 0u;
+                do {
+                    slotId = nextThreadSlot.fetch_add(1u, std::memory_order_relaxed);
+                } while (slotId == 0u);
+                return slotId;
+            }
+
+            uint32_t RegisterDetachHook(SkyMemThreadDetachFn fn, void *userData) noexcept
+            {
+                if (fn == nullptr) {
+                    return 0u;
+                }
+                hookLock.lock();
+                for (uint32_t i = 0u; i < kMaxDetachHooks; ++i) {
+                    auto &hook = detachHooks[i];
+                    if (hook.state.load(std::memory_order_relaxed) == kHookFree) {
+                        hook.fn       = fn;
+                        hook.userData = userData;
+                        hook.state.store(kHookActive, std::memory_order_release);
+                        hookLock.unlock();
+                        return i + 1u;
+                    }
+                }
+                hookLock.unlock();
+                return 0u;
+            }
+
+            void UnregisterDetachHook(uint32_t hookId) noexcept
+            {
+                if (hookId == 0u || hookId > kMaxDetachHooks) {
+                    return;
+                }
+                hookLock.lock();
+                auto &hook = detachHooks[hookId - 1u];
+                if (hook.state.load(std::memory_order_relaxed) != kHookActive) {
+                    hookLock.unlock();
+                    return;
+                }
+                hook.state.store(kHookDraining, std::memory_order_release);
+                hook.fn       = nullptr;
+                hook.userData = nullptr;
+                hookLock.unlock();
+
+                uint32_t spin = 0u;
+                while (hook.inFlight.load(std::memory_order_acquire) != 0u) {
+                    if (spin < 32u) {
+                        CpuPause();
+                        ++spin;
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+
+                hookLock.lock();
+                hook.state.store(kHookFree, std::memory_order_release);
+                hookLock.unlock();
+            }
+
+            void NotifyDetachHooks() noexcept
+            {
+                for (uint32_t i = 0u; i < kMaxDetachHooks; ++i) {
+                    auto &hook = detachHooks[i];
+                    if (hook.state.load(std::memory_order_acquire) != kHookActive) {
+                        continue;
+                    }
+                    SkyMemThreadDetachFn fn = nullptr;
+                    void                *ud = nullptr;
+                    hookLock.lock();
+                    if (hook.state.load(std::memory_order_relaxed) == kHookActive && hook.fn != nullptr) {
+                        fn = hook.fn;
+                        ud = hook.userData;
+                        hook.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                    }
+                    hookLock.unlock();
+                    if (fn != nullptr) {
+                        fn(ud);
+                        hook.inFlight.fetch_sub(1u, std::memory_order_release);
+                    }
+                }
+            }
+
+        private:
+            struct DetachHook {
+                std::atomic<uint32_t> state{kHookFree};
+                std::atomic<uint32_t> inFlight{0u};
+                SkyMemThreadDetachFn  fn       = nullptr;
+                void                 *userData = nullptr;
+            };
+
+            FallbackThreadRegistry() = default;
+
+            std::atomic<uint32_t> nextThreadSlot{1u};
+            SpinLock              hookLock;
+            DetachHook            detachHooks[kMaxDetachHooks]{};
+        };
+
+        FallbackThreadRegistry *GetFallbackRegistry() noexcept
+        {
+            if (auto *cached = gCachedFallbackRegistry.load(std::memory_order_acquire); cached != nullptr) [[likely]] {
+                return cached;
+            }
+            auto *registry = FallbackThreadRegistry::Get();
+            if (registry != nullptr) {
+                gCachedFallbackRegistry.store(registry, std::memory_order_release);
+            }
+            return registry;
+        }
+
+        FallbackThreadRegistry *TryGetFallbackRegistry() noexcept
+        {
+            return gCachedFallbackRegistry.load(std::memory_order_acquire);
+        }
+
+        // Trivial TLS copy stays readable while ~ThreadMemoryContext() runs detach hooks.
+        thread_local uint32_t gFallbackThreadSlotId = 0u;
+    } // namespace detail
+#endif
 
     namespace {
 #if SKY_USE_CUSTOM_MEMORY
@@ -25,10 +171,11 @@ namespace sky {
 #else
         ThreadMemoryContext &GetFallbackThreadContext() noexcept
         {
-            static std::atomic<uint32_t> nextFallbackSlot{1};
             thread_local ThreadMemoryContext tlsContext;
             if (tlsContext.threadSlotId == 0u) {
-                tlsContext.threadSlotId = nextFallbackSlot.fetch_add(1u, std::memory_order_relaxed);
+                const uint32_t slotId         = detail::GetFallbackRegistry()->AllocateSlotId();
+                tlsContext.threadSlotId       = slotId;
+                detail::gFallbackThreadSlotId = slotId;
             }
             return tlsContext;
         }
@@ -171,6 +318,53 @@ namespace sky {
         ReleaseSpare();
     }
 
+#if SKY_USE_CUSTOM_MEMORY
+    ThreadMemoryContext::~ThreadMemoryContext() noexcept = default;
+#else
+    ThreadMemoryContext::~ThreadMemoryContext() noexcept
+    {
+        if (threadSlotId != 0u) {
+            detail::gFallbackThreadSlotId = threadSlotId;
+            if (auto *registry = detail::TryGetFallbackRegistry(); registry != nullptr) {
+                registry->NotifyDetachHooks();
+            }
+            detail::gFallbackThreadSlotId = 0u;
+        }
+    }
+
+    namespace detail {
+        uint32_t GetCurrentThreadSlotId() noexcept
+        {
+            if (gFallbackThreadSlotId != 0u) [[likely]] {
+                return gFallbackThreadSlotId;
+            }
+            return ThreadMemoryContext::Current().threadSlotId;
+        }
+
+        uint32_t RegisterThreadDetachHook(SkyMemThreadDetachFn fn, void *userData) noexcept
+        {
+            return GetFallbackRegistry()->RegisterDetachHook(fn, userData);
+        }
+
+        void UnregisterThreadDetachHook(uint32_t hookId) noexcept
+        {
+            if (hookId == 0u) {
+                return;
+            }
+            auto *registry = TryGetFallbackRegistry();
+            if (registry == nullptr) {
+                registry = FallbackThreadRegistry::TryGet();
+                if (registry != nullptr) {
+                    gCachedFallbackRegistry.store(registry, std::memory_order_release);
+                }
+            }
+            if (registry != nullptr) {
+                registry->UnregisterDetachHook(hookId);
+            }
+        }
+    } // namespace detail
+#endif
+
     ThreadMemoryContext &ThreadMemoryContext::Current() noexcept
     {
 #if SKY_USE_CUSTOM_MEMORY
@@ -204,9 +398,11 @@ namespace sky {
         }
         SkyMem_FlushCurrentThread();
 #else
-        auto &ctx = GetFallbackThreadContext();
-        for (auto &bank : ctx.scratchBanks) {
-            bank.ReleaseSpare();
+        if (detail::gFallbackThreadSlotId != 0u) {
+            auto &ctx = GetFallbackThreadContext();
+            for (auto &bank : ctx.scratchBanks) {
+                bank.ReleaseSpare();
+            }
         }
 #endif
     }

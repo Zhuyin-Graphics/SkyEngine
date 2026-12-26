@@ -3,6 +3,7 @@
 //
 
 #include <core/async/ThreadPool.h>
+#include <core/memory/ScratchArena.h>
 #include <core/platform/Platform.h>
 
 #include <algorithm>
@@ -11,21 +12,6 @@
 namespace sky {
 
     static ThreadContext DEFAULT_CONTEXT;
-
-    namespace {
-        struct DispatchState {
-            TaskFunc           task;
-            std::promise<void> promise;
-        };
-
-        struct ParallelState {
-            std::function<void(uint32_t, uint32_t, ThreadContext &)> fn;
-            uint32_t                                                 taskIndex;
-            uint32_t                                                 taskCount;
-            std::shared_ptr<std::atomic_uint32_t>                    remaining;
-            std::shared_ptr<std::promise<void>>                      promise;
-        };
-    } // namespace
 
     // ---- TaskNode ----
 
@@ -183,27 +169,25 @@ namespace sky {
         for (auto *q : localQueues) {
             delete q;
         }
-
-        for (auto *slab : nodeSlabs) {
-            ::operator delete(slab, std::align_val_t(alignof(TaskNode)));
-        }
     }
 
     std::future<void> ThreadPool::Dispatch(ThreadTask &&task)
     {
-        auto state  = std::make_shared<DispatchState>();
-        state->task = std::move(task);
+        auto *state = dispatchPool.Allocate(std::move(task));
+        if (state == nullptr) {
+            return {};
+        }
         auto future = state->promise.get_future();
 
-        ThreadTask wrapped = [state](ThreadContext &ctx) {
+        ThreadTask wrapped = [this, state](ThreadContext &ctx) {
             state->task(ctx);
+            state->task = {};
             state->promise.set_value();
+            dispatchPool.Free(state);
         };
 
         pendingTasks.fetch_add(1, std::memory_order_relaxed);
-        while (!globalQueue.TryPush(std::move(wrapped))) {
-            std::this_thread::yield();
-        }
+        EnqueueGlobalOrOverflow(std::move(wrapped));
         wakeup.Signal();
         return future;
     }
@@ -220,15 +204,47 @@ namespace sky {
         }
     }
 
+    void ThreadPool::EnqueueTask(uint32_t target, ThreadTask &&task)
+    {
+        if (localQueues[target]->TryPush(std::move(task))) [[likely]] {
+            return;
+        }
+        EnqueueGlobalOrOverflow(std::move(task));
+    }
+
+    void ThreadPool::EnqueueGlobalOrOverflow(ThreadTask &&task)
+    {
+        if (globalQueue.TryPush(std::move(task))) {
+            return;
+        }
+        // Unbounded overflow prevents deadlock when workers enqueue into saturated bounded queues.
+        std::lock_guard<SpinLock> lock(overflowLock);
+        overflowQueue.emplace_back(std::move(task));
+        overflowCount.fetch_add(1u, std::memory_order_release);
+    }
+
+    bool ThreadPool::TryPopOverflow(ThreadTask &task)
+    {
+        if (overflowCount.load(std::memory_order_acquire) == 0u) [[likely]] {
+            return false;
+        }
+        std::lock_guard<SpinLock> lock(overflowLock);
+        if (overflowQueue.empty()) {
+            return false;
+        }
+        task = std::move(overflowQueue.front());
+        overflowQueue.pop_front();
+        overflowCount.fetch_sub(1u, std::memory_order_release);
+        return true;
+    }
+
     void ThreadPool::Schedule(ThreadTask &&task)
     {
         auto target = enqueueCursor.load(std::memory_order_relaxed);
         while (!enqueueCursor.compare_exchange_weak(target, (target + 1) % threadCount, std::memory_order_relaxed)) {
         }
         pendingTasks.fetch_add(1, std::memory_order_relaxed);
-        while (!localQueues[target]->TryPush(std::move(task))) {
-            std::this_thread::yield();
-        }
+        EnqueueTask(target, std::move(task));
         wakeup.Signal();
     }
 
@@ -244,74 +260,53 @@ namespace sky {
         }
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t target = (start + i) % threadCount;
-            while (!localQueues[target]->TryPush(std::move(tasks[i]))) {
-                std::this_thread::yield();
-            }
+            EnqueueTask(target, std::move(tasks[i]));
         }
         wakeup.Signal(static_cast<int32_t>(std::min(count, threadCount)));
     }
 
     TaskNode *ThreadPool::AllocNode(ThreadTask &&task)
     {
-        std::lock_guard<SpinLock> lock(nodePoolLock);
-
-        TaskNode *node = nullptr;
-        if (!nodeFreeList.empty()) {
-            node = nodeFreeList.back();
-            nodeFreeList.pop_back();
-        } else {
-            if (nodeOffset >= nodeSlabCapacity) {
-                constexpr uint32_t kSlabNum = 64;
-                auto              *slab = static_cast<uint8_t *>(::operator new(kSlabNum * sizeof(TaskNode), std::align_val_t(alignof(TaskNode))));
-                nodeSlabs.push_back(slab);
-                currentNodeSlab  = slab;
-                nodeOffset       = 0;
-                nodeSlabCapacity = kSlabNum;
-                nodeFreeList.reserve(nodeFreeList.size() + kSlabNum);
-            }
-            node = reinterpret_cast<TaskNode *>(currentNodeSlab + nodeOffset * sizeof(TaskNode));
-            ++nodeOffset;
-        }
-
-        new (node) TaskNode(*this, std::move(task));
-        return node;
+        void *raw = nodePool.AllocateRaw();
+        SKY_ASSERT(raw != nullptr);
+        return new (raw) TaskNode(*this, std::move(task));
     }
 
     void ThreadPool::ReleaseNode(TaskNode *node)
     {
-        std::lock_guard<SpinLock> lock(nodePoolLock);
-        nodeFreeList.push_back(node);
+        nodePool.DeallocateRaw(node);
     }
 
     std::future<void> ThreadPool::Parallel(uint32_t taskCount, std::function<void(uint32_t taskIndex, uint32_t taskCount, ThreadContext &ctx)> &&task)
     {
-        auto remaining     = std::make_shared<std::atomic_uint32_t>(taskCount);
-        auto sharedPromise = std::make_shared<std::promise<void>>();
-        auto future        = sharedPromise->get_future();
+        if (taskCount == 0u) {
+            std::promise<void> readyPromise;
+            readyPromise.set_value();
+            return readyPromise.get_future();
+        }
 
+        auto *batch = parallelPool.Allocate(std::move(task), taskCount);
+        if (batch == nullptr) {
+            return {};
+        }
+        auto future = batch->promise.get_future();
+
+        pendingTasks.fetch_add(taskCount, std::memory_order_relaxed);
         for (uint32_t i = 0; i < taskCount; ++i) {
-            auto state       = std::make_shared<ParallelState>();
-            state->fn        = task; // copy per chunk
-            state->taskIndex = i;
-            state->taskCount = taskCount;
-            state->remaining = remaining;
-            state->promise   = sharedPromise;
-
-            ThreadTask wrapped = [state](ThreadContext &ctx) {
-                state->fn(state->taskIndex, state->taskCount, ctx);
-                if (state->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    state->promise->set_value();
+            ThreadTask wrapped = [this, batch, i](ThreadContext &ctx) {
+                batch->fn(i, batch->taskCount, ctx);
+                if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    batch->fn = {};
+                    batch->promise.set_value();
+                    parallelPool.Free(batch);
                 }
             };
 
             // round-robin distribute to local queues
             const uint32_t target = i % threadCount;
-            pendingTasks.fetch_add(1, std::memory_order_relaxed);
-            while (!localQueues[target]->TryPush(std::move(wrapped))) {
-                std::this_thread::yield();
-            }
+            EnqueueTask(target, std::move(wrapped));
         }
-        wakeup.Signal(static_cast<int32_t>(threadCount));
+        wakeup.Signal(static_cast<int32_t>(std::min(taskCount, threadCount)));
         return future;
     }
 
@@ -342,6 +337,8 @@ namespace sky {
 
     void ThreadPool::WorkerLoop(uint32_t index)
     {
+        (void)ThreadMemoryContext::Current();
+
         if (contexts[index] != nullptr) {
             contexts[index]->OnAttach(index);
         }
@@ -350,8 +347,8 @@ namespace sky {
         for (;;) {
             ThreadTask task;
 
-            // local -> steal from siblings -> global
-            if (localQueues[index]->TryPop(task) || TrySteal(index, task) || globalQueue.TryPop(task)) {
+            // local -> steal from siblings -> global -> overflow
+            if (localQueues[index]->TryPop(task) || TrySteal(index, task) || globalQueue.TryPop(task) || TryPopOverflow(task)) {
                 ThreadContext &ctx = contexts[index] != nullptr ? *contexts[index] : DEFAULT_CONTEXT;
                 task(ctx);
 
@@ -368,6 +365,8 @@ namespace sky {
 
             wakeup.Wait();
         }
+
+        ThreadMemoryContext::FlushCurrentThread();
     }
 
 } // namespace sky
