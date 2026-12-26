@@ -4,6 +4,7 @@
 
 #include <VulkanImage.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanInstance.h>
@@ -44,17 +45,17 @@ namespace sky::aurora {
             std::lock_guard lock(viewCacheMutex);
             for (const auto &[key, view] : cachedViews) {
                 if (view != VK_NULL_HANDLE)
-                    device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), view, nullptr);
+                    device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), view, GetVulkanAllocationCallbacks());
             }
             cachedViews.clear();
         }
         if (defaultView != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), defaultView, nullptr);
+            device.GetDeviceFn().vkDestroyImageView(device.GetNativeHandle(), defaultView, GetVulkanAllocationCallbacks());
         }
         if (owned && image != VK_NULL_HANDLE && allocation != VK_NULL_HANDLE) {
             vmaDestroyImage(device.GetAllocator(), image, allocation);
         } else if (owned && image != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyImage(device.GetNativeHandle(), image, nullptr);
+            device.GetDeviceFn().vkDestroyImage(device.GetNativeHandle(), image, GetVulkanAllocationCallbacks());
         }
         owningHeap = {};
     }
@@ -83,7 +84,8 @@ namespace sky::aurora {
         viewCI.subresourceRange.baseArrayLayer = key.baseLayer;
         viewCI.subresourceRange.layerCount     = key.layerCount;
         VkImageView created                    = VK_NULL_HANDLE;
-        const auto  status                     = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &created);
+        const auto  status =
+            device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, GetVulkanAllocationCallbacks(), &created);
         if (status != VK_SUCCESS)
             return status;
         cachedViews.emplace_back(key, created);
@@ -210,7 +212,8 @@ namespace sky::aurora {
         viewCI.subresourceRange.baseArrayLayer = 0;
         viewCI.subresourceRange.layerCount     = desc.arrayLayers;
 
-        const VkResult result = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &defaultView);
+        const VkResult result =
+            device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, GetVulkanAllocationCallbacks(), &defaultView);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create default VkImageView, error: %d", result);
             return false;
@@ -232,7 +235,8 @@ namespace sky::aurora {
         viewCI.subresourceRange.baseArrayLayer = 0;
         viewCI.subresourceRange.layerCount     = 1;
 
-        const VkResult result = device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, nullptr, &defaultView);
+        const VkResult result =
+            device.GetDeviceFn().vkCreateImageView(device.GetNativeHandle(), &viewCI, GetVulkanAllocationCallbacks(), &defaultView);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create swapchain VkImageView, error: %d", result);
             return false;

@@ -4,6 +4,7 @@
 
 #include <VulkanSemaphore.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
 #include <core/platform/Platform.h>
@@ -24,7 +25,7 @@ namespace sky::aurora {
     VulkanSemaphore::~VulkanSemaphore()
     {
         if (semaphore != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroySemaphore(device.GetNativeHandle(), semaphore, nullptr);
+            device.GetDeviceFn().vkDestroySemaphore(device.GetNativeHandle(), semaphore, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -41,7 +42,7 @@ namespace sky::aurora {
         createInfo.sType                 = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         createInfo.pNext                 = &typeInfo;
 
-        VkResult result = device.GetDeviceFn().vkCreateSemaphore(device.GetNativeHandle(), &createInfo, nullptr, &semaphore);
+        VkResult result = device.GetDeviceFn().vkCreateSemaphore(device.GetNativeHandle(), &createInfo, GetVulkanAllocationCallbacks(), &semaphore);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create VkSemaphore (type=%u), error: %d", static_cast<uint32_t>(type), result);
             return false;

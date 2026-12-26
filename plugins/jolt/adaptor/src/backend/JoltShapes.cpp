@@ -12,6 +12,7 @@
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <core/memory/Memory.h>
 
 #include <algorithm>
 #include <cstring>
@@ -21,6 +22,7 @@ namespace sky::phy {
 
     JPH::RefConst<JPH::Shape> CookJoltShape(const ShapeDesc &desc, const Vector3 &scale, float margin, PhysicsStatus &status, uint32_t depth)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Physics);
         const auto  Fail = [&status](PhysicsError error, const char *message) { status = {error, message}; };
         std::string error;
         if (depth == 0 && !ValidateShape(desc, &error)) {

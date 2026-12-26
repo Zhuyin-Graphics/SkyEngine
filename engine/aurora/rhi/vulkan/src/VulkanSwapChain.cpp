@@ -4,6 +4,7 @@
 
 #include <VulkanSwapChain.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanFence.h>
@@ -100,7 +101,7 @@ namespace sky::aurora {
             LOG_E(TAG, "vkCreateMetalSurfaceEXT not loaded");
             return false;
         }
-        const VkResult r = instFn.vkCreateMetalSurfaceEXT(vkInstance, &info, nullptr, &surface);
+        const VkResult r = instFn.vkCreateMetalSurfaceEXT(vkInstance, &info, GetVulkanAllocationCallbacks(), &surface);
         if (r != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateMetalSurfaceEXT failed: %d", r);
             return false;
@@ -110,7 +111,7 @@ namespace sky::aurora {
         info.sType                       = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
         info.hinstance                   = GetModuleHandleW(nullptr);
         info.hwnd                        = static_cast<HWND>(window);
-        const VkResult r                 = instFn.vkCreateWin32SurfaceKHR(vkInstance, &info, nullptr, &surface);
+        const VkResult r                 = instFn.vkCreateWin32SurfaceKHR(vkInstance, &info, GetVulkanAllocationCallbacks(), &surface);
         if (r != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateWin32SurfaceKHR failed: %d", r);
             return false;
@@ -119,7 +120,7 @@ namespace sky::aurora {
         VkAndroidSurfaceCreateInfoKHR info = {};
         info.sType                         = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
         info.window                        = static_cast<ANativeWindow *>(window);
-        const VkResult r                   = instFn.vkCreateAndroidSurfaceKHR(vkInstance, &info, nullptr, &surface);
+        const VkResult r                   = instFn.vkCreateAndroidSurfaceKHR(vkInstance, &info, GetVulkanAllocationCallbacks(), &surface);
         if (r != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateAndroidSurfaceKHR failed: %d", r);
             return false;
@@ -290,7 +291,7 @@ namespace sky::aurora {
         extent            = ci.imageExtent;
         presentMode       = ci.presentMode;
         pixelFormat       = ToPixelFormat(ci.imageFormat);
-        const VkResult r  = devFn.vkCreateSwapchainKHR(device.GetNativeHandle(), &ci, nullptr, &swapchain);
+        const VkResult r  = devFn.vkCreateSwapchainKHR(device.GetNativeHandle(), &ci, GetVulkanAllocationCallbacks(), &swapchain);
         creationResult    = r;
         if (r != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateSwapchainKHR failed: %d", r);
@@ -337,7 +338,7 @@ namespace sky::aurora {
     {
         images.clear(); // release borrowed wrappers (do not vkDestroyImage)
         if (swapchain != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), swapchain, nullptr);
+            device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), swapchain, GetVulkanAllocationCallbacks());
             swapchain = VK_NULL_HANDLE;
         }
         presentSemaphores.clear();
@@ -355,7 +356,7 @@ namespace sky::aurora {
             if (completed.status == FenceStatus::FAILED)
                 return {completed.error};
             if (completed.status == FenceStatus::SIGNALED) {
-                device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), retired->handle, nullptr);
+                device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), retired->handle, GetVulkanAllocationCallbacks());
                 retired = retiredSwapchains.erase(retired);
             } else {
                 ++retired;
@@ -367,7 +368,7 @@ namespace sky::aurora {
     void VulkanSwapChain::DestroyRetiredSwapchains()
     {
         for (const auto &retired : retiredSwapchains)
-            device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), retired.handle, nullptr);
+            device.GetDeviceFn().vkDestroySwapchainKHR(device.GetNativeHandle(), retired.handle, GetVulkanAllocationCallbacks());
         retiredSwapchains.clear();
     }
 
@@ -382,7 +383,8 @@ namespace sky::aurora {
     void VulkanSwapChain::DestroySurface()
     {
         if (surface != VK_NULL_HANDLE) {
-            device.GetVulkanInstance().GetInstanceFn().vkDestroySurfaceKHR(device.GetVulkanInstance().GetNativeHandle(), surface, nullptr);
+            device.GetVulkanInstance().GetInstanceFn().vkDestroySurfaceKHR(
+                device.GetVulkanInstance().GetNativeHandle(), surface, GetVulkanAllocationCallbacks());
             surface = VK_NULL_HANDLE;
         }
     }

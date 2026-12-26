@@ -5,14 +5,59 @@
 #include "JoltBackend.h"
 #include "JoltWorld.h"
 
-#include <jolt/PhysicsSystem.h>
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Core/Memory.h>
 #include <Jolt/RegisterTypes.h>
+#include <core/memory/Memory.h>
+#include <jolt/PhysicsSystem.h>
 #include <mutex>
 
 namespace sky::phy {
 
     namespace {
+#ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
+        void *JoltAllocate(size_t inSize)
+        {
+            return MemoryManager::Alloc(inSize, JPH_DEFAULT_ALLOCATE_ALIGNMENT, MemoryTag::Physics);
+        }
+
+        void *JoltReallocate(void *inBlock, size_t /*inOldSize*/, size_t inNewSize)
+        {
+            if (inNewSize == 0u) {
+                MemoryManager::Free(inBlock);
+                return nullptr;
+            }
+            return MemoryManager::Realloc(inBlock, inNewSize, JPH_DEFAULT_ALLOCATE_ALIGNMENT, MemoryTag::Physics);
+        }
+
+        void JoltFree(void *inBlock)
+        {
+            MemoryManager::Free(inBlock);
+        }
+
+        void *JoltAlignedAllocate(size_t inSize, size_t inAlignment)
+        {
+            const size_t align = inAlignment == 0u ? static_cast<size_t>(JPH_DEFAULT_ALLOCATE_ALIGNMENT) : inAlignment;
+            return MemoryManager::Alloc(inSize, align, MemoryTag::Physics);
+        }
+
+        void JoltAlignedFree(void *inBlock)
+        {
+            MemoryManager::Free(inBlock);
+        }
+#endif
+
+        void RegisterSkyJoltAllocator() noexcept
+        {
+#ifndef JPH_DISABLE_CUSTOM_ALLOCATOR
+            JPH::Allocate        = &JoltAllocate;
+            JPH::Reallocate      = &JoltReallocate;
+            JPH::Free            = &JoltFree;
+            JPH::AlignedAllocate = &JoltAlignedAllocate;
+            JPH::AlignedFree     = &JoltAlignedFree;
+#endif
+        }
+
         struct JoltSdk {
             ~JoltSdk()
             {
@@ -36,7 +81,8 @@ namespace sky::phy {
                 if (JPH::Factory::sInstance != nullptr) {
                     return {};
                 }
-                JPH::RegisterDefaultAllocator();
+                SKY_MEM_TAG_SCOPE(MemoryTag::Physics);
+                RegisterSkyJoltAllocator();
                 JPH::Factory::sInstance = new JPH::Factory();
                 JPH::RegisterTypes();
                 auto created = std::shared_ptr<JoltSdk>(new JoltSdk(), [this](JoltSdk *state) {

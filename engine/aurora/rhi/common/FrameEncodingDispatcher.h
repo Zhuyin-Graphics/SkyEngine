@@ -3,6 +3,8 @@
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <common/FrameContext.h>
 #include <core/async/ThreadPool.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +86,7 @@ namespace sky::aurora {
         auto                        fn = std::forward<EncodeFn>(encodeTask);
         for (uint32_t w = 0; w < workerJobs; ++w) {
             jobs.push_back(ThreadTask([ptr = batch.get(), fn](ThreadContext &thread) {
+                SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRHI);
                 const uint32_t workerIndex = static_cast<FrameEncodeWorker &>(thread).index;
                 for (;;) {
                     if (ptr->cancelled.load(std::memory_order_acquire))
@@ -91,6 +94,7 @@ namespace sky::aurora {
                     const uint32_t item = ptr->nextItem.fetch_add(1, std::memory_order_relaxed);
                     if (item >= ptr->itemCount)
                         break;
+                    auto fragmentScratch = AcquireScratch();
                     if (!fn(*ptr, item, workerIndex) && !ptr->errors[item])
                         ptr->errors[item] = FrameError{FrameErrorCode::ENCODE_FAILED};
                 }

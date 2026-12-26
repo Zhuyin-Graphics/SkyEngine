@@ -1,6 +1,7 @@
 #include <aurora/rdg/FrozenFrameGraph.h>
 
 #include <aurora/rdg/FrameBindings.h>
+#include <core/memory/Memory.h>
 
 #include <algorithm>
 #include <aurora/rdg/FrameBindingLookup.h>
@@ -1855,6 +1856,7 @@ namespace sky::aurora {
 
     FrameGraphAnalysisResult AnalyzeFrameGraph(const FrozenFrameGraph &graph) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         return FrameGraphAnalyzer(graph).Analyze();
     }
 

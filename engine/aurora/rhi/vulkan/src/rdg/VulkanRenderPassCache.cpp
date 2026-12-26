@@ -1,4 +1,5 @@
 #include "VulkanRenderPassCache.h"
+#include "VulkanAllocationCallbacks.h"
 #include "VulkanGraphResources.h"
 #include <VulkanDevice.h>
 
@@ -6,7 +7,7 @@ namespace sky::aurora {
     VulkanCachedRenderPass::~VulkanCachedRenderPass()
     {
         if (handle)
-            device.GetDeviceFn().vkDestroyRenderPass(device.GetNativeHandle(), handle, nullptr);
+            device.GetDeviceFn().vkDestroyRenderPass(device.GetNativeHandle(), handle, GetVulkanAllocationCallbacks());
     }
     std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> VulkanRenderPassCache::Acquire(const VkRenderPassCreateInfo2 &info,
                                                                                                      uint64_t                       epoch)
@@ -67,7 +68,8 @@ namespace sky::aurora {
         return cache.Acquire(VulkanRenderPassKey{std::move(key), contentHash},
                              [&]() -> std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> {
                                  auto       pass   = std::make_shared<VulkanCachedRenderPass>(device);
-                                 const auto status = device.GetDeviceFn().vkCreateRenderPass2(device.GetNativeHandle(), &info, nullptr, &pass->handle);
+                                 const auto status = device.GetDeviceFn().vkCreateRenderPass2(
+                                     device.GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &pass->handle);
                                  if (status != VK_SUCCESS)
                                      return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
                                  pass->identity = identity;

@@ -5,6 +5,7 @@
 #include <VulkanDevice.h>
 #include <common/FrameTransientPool.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include "VulkanDeviceCapabilities.h"
 #include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
@@ -57,7 +58,7 @@ namespace sky::aurora {
             allocator = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
-            deviceFn.vkDestroyDevice(device, nullptr);
+            deviceFn.vkDestroyDevice(device, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -298,7 +299,7 @@ namespace sky::aurora {
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
         createInfo.pEnabledFeatures        = &gpuFeatures;
 
-        VkResult result = instFn.vkCreateDevice(gpu, &createInfo, nullptr, &device);
+        VkResult result = instFn.vkCreateDevice(gpu, &createInfo, GetVulkanAllocationCallbacks(), &device);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create VkDevice, error: %d", result);
             return false;
@@ -358,6 +359,7 @@ namespace sky::aurora {
         allocatorCI.physicalDevice         = gpu;
         allocatorCI.device                 = device;
         allocatorCI.instance               = instance.GetNativeHandle();
+        allocatorCI.pAllocationCallbacks   = GetVulkanAllocationCallbacks();
         allocatorCI.pVulkanFunctions       = &vulkanFunctions;
         allocatorCI.vulkanApiVersion       = gpuProperties.properties.apiVersion;
 #if SKY_PLATFORM_ANDROID
@@ -509,11 +511,11 @@ namespace sky::aurora {
         bufferCI.usage       = FromBufferUsageFlags(desc.usage);
         bufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkBuffer temp        = VK_NULL_HANDLE;
-        if (deviceFn.vkCreateBuffer(device, &bufferCI, nullptr, &temp) != VK_SUCCESS)
+        if (deviceFn.vkCreateBuffer(device, &bufferCI, GetVulkanAllocationCallbacks(), &temp) != VK_SUCCESS)
             return {};
         VkMemoryRequirements req{};
         deviceFn.vkGetBufferMemoryRequirements(device, temp, &req);
-        deviceFn.vkDestroyBuffer(device, temp, nullptr);
+        deviceFn.vkDestroyBuffer(device, temp, GetVulkanAllocationCallbacks());
         uint32_t deviceLocalMask = 0;
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
             if (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
@@ -532,11 +534,11 @@ namespace sky::aurora {
             return {};
         const VkImageCreateInfo imageCI = BuildVkImageCreateInfo(desc, vkFormat, VK_IMAGE_CREATE_ALIAS_BIT);
         VkImage                 temp    = VK_NULL_HANDLE;
-        if (deviceFn.vkCreateImage(device, &imageCI, nullptr, &temp) != VK_SUCCESS)
+        if (deviceFn.vkCreateImage(device, &imageCI, GetVulkanAllocationCallbacks(), &temp) != VK_SUCCESS)
             return {};
         VkMemoryRequirements req{};
         deviceFn.vkGetImageMemoryRequirements(device, temp, &req);
-        deviceFn.vkDestroyImage(device, temp, nullptr);
+        deviceFn.vkDestroyImage(device, temp, GetVulkanAllocationCallbacks());
         uint32_t deviceLocalMask = 0;
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
             if (memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)

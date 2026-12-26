@@ -5,8 +5,10 @@
 #include <recast/RecastTileGenerator.h>
 
 #include <recast/RecastLz4Compressor.h>
+#include <recast/RecastMemory.h>
 
 #include <core/logger/Logger.h>
+#include <core/memory/Memory.h>
 
 #include <cmath>
 #include <cstring>
@@ -48,6 +50,7 @@ namespace sky::ai {
 
     RecastTileGenerator::RecastTileGenerator(const rcConfig &cfg, const RecastTileBuildParam &param) : config(cfg), buildParam(param)
     {
+        EnsureRecastMemoryHooksInstalled();
         const float tcs = static_cast<float>(cfg.tileSize) * cfg.cs;
         auto        tx  = static_cast<float>(param.coord.x);
         auto        ty  = static_cast<float>(param.coord.y);
@@ -83,6 +86,7 @@ namespace sky::ai {
 
     bool RecastTileGenerator::GenerateTile()
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Navigation);
         RecastTileBuildContext context;
         if (!GenerateCompressedLayers(context)) {
             return false;

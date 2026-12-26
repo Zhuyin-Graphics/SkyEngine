@@ -9,6 +9,7 @@
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
 #include <core/environment/Singleton.h>
+#include <core/memory/Memory.h>
 
 #include <algorithm>
 #include <atomic>
@@ -73,6 +74,7 @@ namespace sky::phy {
 
     PhysicsStatus JoltWorld::Init(const PhysicsWorldDesc &desc)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Physics);
         if (desc.mathMode != PhysicsMathMode::Fast) {
             Fail(PhysicsError::Unsupported, "Jolt supports Fast math only");
             return status;
@@ -219,6 +221,7 @@ namespace sky::phy {
     }
     PhysicsObjectId JoltWorld::CreateBody(const PhysicsBodyDesc &desc)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Physics);
         if (!Ready()) {
             return {};
         }

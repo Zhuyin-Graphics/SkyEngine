@@ -4,6 +4,7 @@
 
 #include <VulkanCommandPool.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanBuffer.h>
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
@@ -159,7 +160,7 @@ namespace sky::aurora {
         allocatedBuffers.clear();
 
         if (pool != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyCommandPool(device.GetNativeHandle(), pool, nullptr);
+            device.GetDeviceFn().vkDestroyCommandPool(device.GetNativeHandle(), pool, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -170,7 +171,7 @@ namespace sky::aurora {
         poolInfo.queueFamilyIndex        = queueFamilyIndex;
         poolInfo.flags                   = flags;
 
-        VkResult result = device.GetDeviceFn().vkCreateCommandPool(device.GetNativeHandle(), &poolInfo, nullptr, &pool);
+        VkResult result = device.GetDeviceFn().vkCreateCommandPool(device.GetNativeHandle(), &poolInfo, GetVulkanAllocationCallbacks(), &pool);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create VkCommandPool, error: %d", result);
             return false;

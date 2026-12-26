@@ -21,7 +21,7 @@ namespace sky::ai {
 
     class RecastNaviMeshGenerator : public NaviMeshGenerator {
     public:
-        RecastNaviMeshGenerator()           = default;
+        RecastNaviMeshGenerator();
         ~RecastNaviMeshGenerator() override = default;
 
         void Setup(const WorldPtr &world) override;

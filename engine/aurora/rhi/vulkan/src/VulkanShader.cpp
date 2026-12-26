@@ -4,6 +4,7 @@
 
 #include <VulkanShader.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
@@ -32,7 +33,7 @@ namespace sky::aurora {
     VulkanShaderFunction::~VulkanShaderFunction()
     {
         if (shaderModule != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyShaderModule(device.GetNativeHandle(), shaderModule, nullptr);
+            device.GetDeviceFn().vkDestroyShaderModule(device.GetNativeHandle(), shaderModule, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -50,7 +51,8 @@ namespace sky::aurora {
         std::memcpy(words.data(), bytes.data(), bytes.size());
         ci.pCode = words.data();
 
-        const VkResult result = device.GetDeviceFn().vkCreateShaderModule(device.GetNativeHandle(), &ci, nullptr, &shaderModule);
+        const VkResult result =
+            device.GetDeviceFn().vkCreateShaderModule(device.GetNativeHandle(), &ci, GetVulkanAllocationCallbacks(), &shaderModule);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "vkCreateShaderModule failed, VkResult=%d", static_cast<int>(result));
             return false;
@@ -67,13 +69,13 @@ namespace sky::aurora {
     VulkanShader::~VulkanShader()
     {
         if (layout != VK_NULL_HANDLE) {
-            device.GetDeviceFn().vkDestroyPipelineLayout(device.GetNativeHandle(), layout, nullptr);
+            device.GetDeviceFn().vkDestroyPipelineLayout(device.GetNativeHandle(), layout, GetVulkanAllocationCallbacks());
         }
         for (auto &kv : descriptorSetLayouts) {
-            device.GetDeviceFn().vkDestroyDescriptorSetLayout(device.GetNativeHandle(), kv.second, nullptr);
+            device.GetDeviceFn().vkDestroyDescriptorSetLayout(device.GetNativeHandle(), kv.second, GetVulkanAllocationCallbacks());
         }
         for (auto &kv : descriptorUpdateTemplates) {
-            device.GetDeviceFn().vkDestroyDescriptorUpdateTemplate(device.GetNativeHandle(), kv.second, nullptr);
+            device.GetDeviceFn().vkDestroyDescriptorUpdateTemplate(device.GetNativeHandle(), kv.second, GetVulkanAllocationCallbacks());
         }
     }
 
@@ -125,7 +127,8 @@ namespace sky::aurora {
             ci.pBindings                             = bindings.data();
 
             VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
-            const VkResult        r         = device.GetDeviceFn().vkCreateDescriptorSetLayout(device.GetNativeHandle(), &ci, nullptr, &setLayout);
+            const VkResult        r =
+                device.GetDeviceFn().vkCreateDescriptorSetLayout(device.GetNativeHandle(), &ci, GetVulkanAllocationCallbacks(), &setLayout);
             if (r != VK_SUCCESS) {
                 LOG_E(TAG, "vkCreateDescriptorSetLayout failed, VkResult=%d", static_cast<int>(r));
                 return false;
@@ -151,7 +154,8 @@ namespace sky::aurora {
             tplInfo.descriptorSetLayout                  = layoutIt->second;
 
             VkDescriptorUpdateTemplate tpl = VK_NULL_HANDLE;
-            const VkResult             tr  = device.GetDeviceFn().vkCreateDescriptorUpdateTemplate(device.GetNativeHandle(), &tplInfo, nullptr, &tpl);
+            const VkResult             tr =
+                device.GetDeviceFn().vkCreateDescriptorUpdateTemplate(device.GetNativeHandle(), &tplInfo, GetVulkanAllocationCallbacks(), &tpl);
             if (tr == VK_SUCCESS) {
                 descriptorUpdateTemplates[set] = tpl;
             } else {
@@ -176,7 +180,8 @@ namespace sky::aurora {
         createInfo.pushConstantRangeCount     = static_cast<uint32_t>(pushRanges.size());
         createInfo.pPushConstantRanges        = pushRanges.empty() ? nullptr : pushRanges.data();
 
-        const VkResult result = device.GetDeviceFn().vkCreatePipelineLayout(device.GetNativeHandle(), &createInfo, nullptr, &layout);
+        const VkResult result =
+            device.GetDeviceFn().vkCreatePipelineLayout(device.GetNativeHandle(), &createInfo, GetVulkanAllocationCallbacks(), &layout);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "vkCreatePipelineLayout failed, VkResult=%d", static_cast<int>(result));
             return false;

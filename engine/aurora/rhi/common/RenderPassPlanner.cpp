@@ -1,9 +1,12 @@
 #include <common/RenderPassPlanner.h>
 
-#include <algorithm>
 #include <aurora/rdg/FrameBindings.h>
+#include <core/memory/ArenaContainers.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
+
+#include <algorithm>
 #include <limits>
-#include <unordered_set>
 
 namespace sky::aurora {
     namespace {
@@ -36,14 +39,22 @@ namespace sky::aurora {
         };
 
         struct PassHazardSummary {
-            bool                              sideEffect = false;
-            std::vector<BufferHazardInterval> writeBuffers;
-            std::vector<BufferHazardInterval> readBuffers;
-            std::vector<ImageHazardRange>     writeImages;
-            std::vector<ImageHazardRange>     readImages;
+            explicit PassHazardSummary(ScratchArena &arena)
+                : writeBuffers(ArenaStdAllocator<BufferHazardInterval, ScratchArena>{arena})
+                , readBuffers(ArenaStdAllocator<BufferHazardInterval, ScratchArena>{arena})
+                , writeImages(ArenaStdAllocator<ImageHazardRange, ScratchArena>{arena})
+                , readImages(ArenaStdAllocator<ImageHazardRange, ScratchArena>{arena})
+            {
+            }
+
+            bool                                sideEffect = false;
+            ScratchVector<BufferHazardInterval> writeBuffers;
+            ScratchVector<BufferHazardInterval> readBuffers;
+            ScratchVector<ImageHazardRange>     writeImages;
+            ScratchVector<ImageHazardRange>     readImages;
         };
 
-        void CoalesceBufferIntervals(std::vector<BufferHazardInterval> &intervals)
+        void CoalesceBufferIntervals(ScratchVector<BufferHazardInterval> &intervals)
         {
             if (intervals.size() <= 1)
                 return;
@@ -61,7 +72,7 @@ namespace sky::aurora {
             intervals.resize(out);
         }
 
-        void DeduplicateImageRanges(std::vector<ImageHazardRange> &ranges)
+        void DeduplicateImageRanges(ScratchVector<ImageHazardRange> &ranges)
         {
             if (ranges.size() <= 1)
                 return;
@@ -77,9 +88,9 @@ namespace sky::aurora {
                          ranges.end());
         }
 
-        PassHazardSummary BuildPassHazardSummary(const FrameGraphPass &pass, const FramePassResourceUses &uses)
+        PassHazardSummary BuildPassHazardSummary(const FrameGraphPass &pass, const FramePassResourceUses &uses, ScratchArena &arena)
         {
-            PassHazardSummary s;
+            PassHazardSummary s(arena);
             s.sideEffect = PassHasSideEffect(pass);
             for (const auto &bu : uses.buffers) {
                 const BufferHazardInterval iv{bu.range.buffer.index, bu.range.offset, bu.range.offset + bu.range.size};
@@ -102,7 +113,7 @@ namespace sky::aurora {
             return s;
         }
 
-        bool BufferIntervalSetsOverlap(const std::vector<BufferHazardInterval> &a, const std::vector<BufferHazardInterval> &b) noexcept
+        bool BufferIntervalSetsOverlap(const ScratchVector<BufferHazardInterval> &a, const ScratchVector<BufferHazardInterval> &b) noexcept
         {
             if (a.empty() || b.empty())
                 return false;
@@ -124,7 +135,7 @@ namespace sky::aurora {
             return false;
         }
 
-        bool ImageRangeSetsOverlap(const std::vector<ImageHazardRange> &a, const std::vector<ImageHazardRange> &b) noexcept
+        bool ImageRangeSetsOverlap(const ScratchVector<ImageHazardRange> &a, const ScratchVector<ImageHazardRange> &b) noexcept
         {
             if (a.empty() || b.empty())
                 return false;
@@ -187,23 +198,30 @@ namespace sky::aurora {
         }
 
         struct RasterSignature {
-            bool                                                     valid = false;
-            Extent2D                                                 extent{};
-            SampleCount                                              samples = SampleCount::X1;
-            ResolvedRasterColors                                     colors{};
-            std::array<uint32_t, MAX_COLOR_ATTACHMENTS>              colorSubresources{};
-            std::array<uint32_t, MAX_COLOR_ATTACHMENTS>              colorResolveSubresources{};
-            bool                                                     hasAnyResolve          = false;
-            bool                                                     hasDepth               = false;
-            uint32_t                                                 depthSubresource       = 0;
-            uint32_t                                                 depthResolveSubresource = 0;
-            std::vector<uint32_t>                                    inputSubresources;
-            std::vector<uint32_t>                                    sampledImageIndices;
+            explicit RasterSignature(ScratchArena &arena)
+                : inputSubresources(ArenaStdAllocator<uint32_t, ScratchArena>{arena})
+                , sampledImageIndices(ArenaStdAllocator<uint32_t, ScratchArena>{arena})
+            {
+            }
+
+            bool                                        valid = false;
+            Extent2D                                    extent{};
+            SampleCount                                 samples = SampleCount::X1;
+            ResolvedRasterColors                        colors{};
+            std::array<uint32_t, MAX_COLOR_ATTACHMENTS> colorSubresources{};
+            std::array<uint32_t, MAX_COLOR_ATTACHMENTS> colorResolveSubresources{};
+            bool                                        hasAnyResolve           = false;
+            bool                                        hasDepth                = false;
+            uint32_t                                    depthSubresource        = 0;
+            uint32_t                                    depthResolveSubresource = 0;
+            ScratchVector<uint32_t>                     inputSubresources;
+            ScratchVector<uint32_t>                     sampledImageIndices;
         };
 
-        RasterSignature ExtractRasterSignature(const FrameGraphData &data, const FrameGraphAnalysis &analysis, uint32_t passIndex) noexcept
+        RasterSignature
+        ExtractRasterSignature(const FrameGraphData &data, const FrameGraphAnalysis &analysis, uint32_t passIndex, ScratchArena &arena) noexcept
         {
-            RasterSignature sig;
+            RasterSignature sig(arena);
             const auto     *raster = std::get_if<FrameRasterPass>(&data.passes[passIndex]);
             if (!raster)
                 return sig;
@@ -302,28 +320,35 @@ namespace sky::aurora {
             return false;
         }
 
-        std::vector<uint32_t> SchedulePassesForLocality(const FrameGraphData             &data,
-                                                        const FrameGraphAnalysis         &analysis,
-                                                        const std::vector<RasterSignature> &sigs,
-                                                        const RenderPassMergePolicy      &policy)
+        std::vector<uint32_t> SchedulePassesForLocality(const FrameGraphData               &data,
+                                                        const FrameGraphAnalysis           &analysis,
+                                                        const ScratchVector<RasterSignature> &sigs,
+                                                        const RenderPassMergePolicy        &policy,
+                                                        const ScratchArena                 &outerScratch)
         {
             const uint32_t count = static_cast<uint32_t>(analysis.livePasses.size());
             if (!policy.allowPassClustering || !policy.allowSubpassMerge || count <= 2)
                 return analysis.livePasses;
 
-            std::vector<std::vector<uint32_t>> adj(count);
-            std::vector<uint32_t>              inDegree(count, 0);
-            auto                               addEdge = [&](uint32_t u, uint32_t v) {
+            auto localScratch = AcquireScratch(&outerScratch);
+            auto adj          = MakeScratchVector<ScratchVector<uint32_t>>(localScratch);
+            adj.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+                adj.emplace_back(ArenaStdAllocator<uint32_t, ScratchArena>{localScratch.Arena()});
+            auto inDegree = MakeScratchVector<uint32_t>(localScratch);
+            inDegree.assign(count, 0u);
+            auto addEdge = [&](uint32_t u, uint32_t v) {
                 if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end()) {
                     adj[u].push_back(v);
                     ++inDegree[v];
                 }
             };
 
-            std::vector<PassHazardSummary> hazards(count);
+            auto hazards = MakeScratchVector<PassHazardSummary>(localScratch);
+            hazards.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
                 const uint32_t passIdx = analysis.livePasses[i];
-                hazards[i]             = BuildPassHazardSummary(data.passes[passIdx], analysis.passResourceUses[passIdx]);
+                hazards.push_back(BuildPassHazardSummary(data.passes[passIdx], analysis.passResourceUses[passIdx], localScratch.Arena()));
             }
 
             // Side-effect passes act as strict ordering barriers; all other edges follow exact RAW/WAR/WAW hazards.
@@ -336,7 +361,7 @@ namespace sky::aurora {
                 }
             }
 
-            std::vector<uint32_t> ready;
+            auto ready = MakeScratchVector<uint32_t>(localScratch);
             ready.reserve(count);
             for (uint32_t i = 0; i < count; ++i)
                 if (inDegree[i] == 0)
@@ -375,14 +400,15 @@ namespace sky::aurora {
         }
 
         // Attempts to append `raster` as a subpass into `group`. Leaves `group` untouched on failure.
-        bool TryAppendSubpass(const FrameGraphData             &data,
-                              const std::vector<RasterSignature> &liveSigs,
-                              const std::vector<uint32_t>        &logicalToLive,
-                              const FrameRasterPass              &raster,
-                              const RasterSignature              &sig,
-                              uint32_t                            logicalPass,
-                              const RenderPassMergePolicy        &policy,
-                              PlannedRenderPass                  &group)
+        bool TryAppendSubpass(const FrameGraphData               &data,
+                              const ScratchVector<RasterSignature> &liveSigs,
+                              const ScratchVector<uint32_t>        &logicalToLive,
+                              const FrameRasterPass                &raster,
+                              const RasterSignature                &sig,
+                              uint32_t                              logicalPass,
+                              const RenderPassMergePolicy          &policy,
+                              const ScratchArena                   &outerScratch,
+                              PlannedRenderPass                    &group)
         {
             const bool isFirst = group.subpasses.empty();
             if (!isFirst) {
@@ -440,10 +466,11 @@ namespace sky::aurora {
             }
 
             // Separate union color attachments (0..colorAttachmentCount-1) from non-color attachments.
-            std::vector<PlannedAttachment> colorUnion(candidate.attachments.begin(),
-                                                      candidate.attachments.begin() + candidate.colorAttachmentCount);
-            std::vector<PlannedAttachment> otherUnion(candidate.attachments.begin() + candidate.colorAttachmentCount,
-                                                      candidate.attachments.end());
+            auto localScratch = AcquireScratch(&outerScratch);
+            auto colorUnion   = MakeScratchVector<PlannedAttachment>(localScratch);
+            colorUnion.assign(candidate.attachments.begin(), candidate.attachments.begin() + candidate.colorAttachmentCount);
+            auto otherUnion = MakeScratchVector<PlannedAttachment>(localScratch);
+            otherUnion.assign(candidate.attachments.begin() + candidate.colorAttachmentCount, candidate.attachments.end());
 
             auto findColor = [&](GraphImageHandle img, uint32_t sub) -> uint32_t {
                 for (uint32_t i = 0; i < colorUnion.size(); ++i)
@@ -636,7 +663,7 @@ namespace sky::aurora {
                 bool     isOther = false;
                 uint32_t idx     = UINT32_MAX;
             };
-            std::vector<PendingInput> pendingInputs;
+            auto pendingInputs = MakeScratchVector<PendingInput>(localScratch);
             pendingInputs.reserve(raster.inputAttachments.size());
             for (size_t k = 0; k < raster.inputAttachments.size(); ++k) {
                 const auto    &in     = raster.inputAttachments[k];
@@ -699,7 +726,8 @@ namespace sky::aurora {
                 return false;
 
             // Append tail resolve attachments (color + depth) to otherUnion.
-            std::vector<uint32_t> pendingColorResolves(sig.colors.count, UINT32_MAX);
+            auto pendingColorResolves = MakeScratchVector<uint32_t>(localScratch);
+            pendingColorResolves.assign(sig.colors.count, UINT32_MAX);
             for (uint32_t i = 0; i < sig.colors.count; ++i) {
                 if (!sig.colors.attachments[i].resolve)
                     continue;
@@ -796,7 +824,9 @@ namespace sky::aurora {
     RenderPassPlanResult
     PlanRenderPasses(const FrameGraphData &data, const FrameGraphAnalysis &analysis, const RenderPassMergePolicy &policy) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         RenderPassPlan plan;
+        auto           scratch = AcquireScratch();
         plan.memorylessImages.assign(data.images.size(), 0u);
         plan.transientInputAttachmentImages.assign(data.images.size(), 0u);
 
@@ -817,15 +847,17 @@ namespace sky::aurora {
         }
 
         // Precompute raster signatures for live passes once and reuse across both scheduling and merging.
-        std::vector<RasterSignature> liveSigs(analysis.livePasses.size());
-        std::vector<uint32_t>        logicalToLive(data.passes.size(), UINT32_MAX);
+        auto liveSigs = MakeScratchVector<RasterSignature>(scratch);
+        liveSigs.reserve(analysis.livePasses.size());
+        auto logicalToLive = MakeScratchVector<uint32_t>(scratch);
+        logicalToLive.assign(data.passes.size(), UINT32_MAX);
         for (size_t i = 0; i < analysis.livePasses.size(); ++i) {
             logicalToLive[analysis.livePasses[i]] = static_cast<uint32_t>(i);
-            liveSigs[i]                           = ExtractRasterSignature(data, analysis, analysis.livePasses[i]);
+            liveSigs.push_back(ExtractRasterSignature(data, analysis, analysis.livePasses[i], scratch.Arena()));
         }
 
         // Stage 1: Dependency-respecting topological clustering.
-        plan.scheduledPasses = SchedulePassesForLocality(data, analysis, liveSigs, policy);
+        plan.scheduledPasses = SchedulePassesForLocality(data, analysis, liveSigs, policy, scratch.Arena());
 
         // Recompute buffer & image lifetimes in scheduled execution-slot indices [0..N] so
         // FrameTransientPool::Acquire() aliasing matches actual GPU execution order.
@@ -845,7 +877,8 @@ namespace sky::aurora {
                 lt.last  = std::max(lt.last, slot);
             }
         }
-        std::vector<uint8_t> exportedImages(data.images.size(), 0u);
+        auto exportedImages = MakeScratchVector<uint8_t>(scratch);
+        exportedImages.assign(data.images.size(), 0u);
         for (const auto &exp : data.exports) {
             auto &lt = plan.scheduledBufferLifetimes[exp.buffer.index];
             lt.first = std::min(lt.first, passCount);
@@ -860,9 +893,10 @@ namespace sky::aurora {
 
         // Stage 2: Merge contiguous compatible raster passes into PlannedRenderPasses.
         // Map scheduled slot -> PlannedStep index for later liveness/memoryless queries.
-        std::vector<uint32_t> slotRenderPass(passCount, UINT32_MAX);
-        PlannedRenderPass     openGroup;
-        auto                  flushOpenGroup = [&]() {
+        auto slotRenderPass = MakeScratchVector<uint32_t>(scratch);
+        slotRenderPass.assign(passCount, UINT32_MAX);
+        PlannedRenderPass openGroup;
+        auto              flushOpenGroup = [&]() {
             if (openGroup.subpasses.empty())
                 return;
             const uint32_t rpIdx = static_cast<uint32_t>(plan.renderPasses.size());
@@ -880,12 +914,13 @@ namespace sky::aurora {
                 continue;
             }
             const auto &sig = liveSigs[logicalToLive[logical]];
-            if (!openGroup.subpasses.empty() && TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, openGroup)) {
+            if (!openGroup.subpasses.empty() &&
+                TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, scratch.Arena(), openGroup)) {
                 slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
                 continue;
             }
             flushOpenGroup();
-            if (!TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, openGroup))
+            if (!TryAppendSubpass(data, liveSigs, logicalToLive, *raster, sig, logical, policy, scratch.Arena(), openGroup))
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Raster pass cannot fit backend render pass attachment constraints"};
             slotRenderPass[slot] = static_cast<uint32_t>(plan.renderPasses.size());
         }
@@ -893,7 +928,8 @@ namespace sky::aurora {
 
         // Compute per-subpass dead-store liveness & pPreserveAttachments; a transient subresource
         // stays live only if exported or read by a scheduled pass after the RenderPass's final slot.
-        std::vector<uint32_t> rpLastSlot(plan.renderPasses.size(), 0);
+        auto rpLastSlot = MakeScratchVector<uint32_t>(scratch);
+        rpLastSlot.assign(plan.renderPasses.size(), 0u);
         for (uint32_t slot = 0; slot < passCount; ++slot)
             if (slotRenderPass[slot] != UINT32_MAX)
                 rpLastSlot[slotRenderPass[slot]] = slot;
@@ -938,18 +974,23 @@ namespace sky::aurora {
             }
             // Compute pPreserveAttachments for multi-subpass RenderPasses.
             if (rp.subpasses.size() > 1) {
-                const uint32_t attCount = static_cast<uint32_t>(rp.attachments.size());
-                const uint32_t subCount = static_cast<uint32_t>(rp.subpasses.size());
-                std::vector<uint32_t> firstUse(attCount, UINT32_MAX), lastUse(attCount, 0);
-                std::vector<std::vector<uint8_t>> usedInSub(subCount, std::vector<uint8_t>(attCount, 0u));
+                const uint32_t attCount   = static_cast<uint32_t>(rp.attachments.size());
+                const uint32_t subCount   = static_cast<uint32_t>(rp.subpasses.size());
+                auto           subScratch = AcquireScratch(&scratch.Arena());
+                auto           firstUse   = MakeScratchVector<uint32_t>(subScratch);
+                firstUse.assign(attCount, UINT32_MAX);
+                auto lastUse = MakeScratchVector<uint32_t>(subScratch);
+                lastUse.assign(attCount, 0u);
+                auto usedInSub = MakeScratchVector<uint8_t>(subScratch);
+                usedInSub.assign(static_cast<size_t>(subCount) * attCount, 0u);
                 for (uint32_t s = 0; s < subCount; ++s) {
                     const auto &sub  = rp.subpasses[s];
                     auto        mark = [&](uint32_t a) {
                         if (a >= attCount)
                             return;
-                        usedInSub[s][a] = 1u;
-                        firstUse[a]     = std::min(firstUse[a], s);
-                        lastUse[a]      = std::max(lastUse[a], s);
+                        usedInSub[static_cast<size_t>(s) * attCount + a] = 1u;
+                        firstUse[a]                                      = std::min(firstUse[a], s);
+                        lastUse[a]                                       = std::max(lastUse[a], s);
                     };
                     for (uint32_t a : sub.colorAttachments)
                         mark(a);
@@ -962,7 +1003,7 @@ namespace sky::aurora {
                 }
                 for (uint32_t s = 0; s < subCount; ++s) {
                     for (uint32_t a = 0; a < attCount; ++a) {
-                        if (usedInSub[s][a] || firstUse[a] == UINT32_MAX || s <= firstUse[a])
+                        if (usedInSub[static_cast<size_t>(s) * attCount + a] || firstUse[a] == UINT32_MAX || s <= firstUse[a])
                             continue;
                         if (s < lastUse[a] || rp.attachments[a].store == StoreOp::STORE)
                             rp.subpasses[s].preserveAttachments.push_back(a);
@@ -973,8 +1014,10 @@ namespace sky::aurora {
 
         // Stage 3: Auto-derive Memoryless transient images confined to a single PlannedRenderPass.
         if (policy.supportsMemoryless) {
-            std::vector<uint32_t> uniqueRenderPass(data.images.size(), UINT32_MAX);
-            std::vector<uint8_t>  disqualified(data.images.size(), 0u);
+            auto uniqueRenderPass = MakeScratchVector<uint32_t>(scratch);
+            uniqueRenderPass.assign(data.images.size(), UINT32_MAX);
+            auto disqualified = MakeScratchVector<uint8_t>(scratch);
+            disqualified.assign(data.images.size(), 0u);
             for (uint32_t i = 0; i < data.images.size(); ++i) {
                 if (!data.images[i].transient || exportedImages[i])
                     disqualified[i] = 1u;

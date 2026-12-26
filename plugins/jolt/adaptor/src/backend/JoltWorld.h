@@ -7,8 +7,9 @@
 // Jolt requires its configuration header before every other SDK header.
 #include <Jolt/Jolt.h>
 
+#include "SkyJoltTempAllocator.h"
+
 #include <Jolt/Core/JobSystemThreadPool.h>
-#include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/GroupFilter.h>
 #include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
@@ -250,7 +251,7 @@ namespace sky::phy {
         JoltLayers                               layers;
         JoltLayerFilter                          layerFilter;
         JPH::Ref<PairFilter>                     pairFilter;
-        JPH::TempAllocatorMalloc                 allocator;
+        SkyJoltTempAllocator                     allocator;
         JPH::CharacterVsCharacterCollisionSimple characterCollisions;
         std::unique_ptr<JPH::PhysicsSystem>      native;
         std::vector<std::unique_ptr<Entry>>      slots;

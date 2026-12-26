@@ -4,6 +4,9 @@
 
 #include <network/replication/ReplicationSnapshot.h>
 
+#include <core/memory/ArenaContainers.h>
+#include <core/memory/Memory.h>
+#include <core/memory/ScratchArena.h>
 #include <network/NetworkTypes.h>
 #include <network/detail/ByteCodec.h>
 #include <network/replication/IReplicationSource.h>
@@ -42,10 +45,14 @@ namespace sky::net {
             if (maxDst <= 0) {
                 return;
             }
-            std::vector<uint8_t> compressed(static_cast<size_t>(maxDst));
+            auto     scratch    = AcquireScratch();
+            uint8_t *compressed = scratch.AllocateArray<uint8_t>(static_cast<size_t>(maxDst));
+            if (compressed == nullptr) {
+                return;
+            }
             const int written = LZ4_compress_default(
                 reinterpret_cast<const char *>(msg.data() + headerSize),
-                reinterpret_cast<char *>(compressed.data()), static_cast<int>(rawSize), maxDst);
+                reinterpret_cast<char *>(compressed), static_cast<int>(rawSize), maxDst);
             if (written <= 0 || static_cast<size_t>(written) + 4u >= rawSize) {
                 return;
             }
@@ -53,7 +60,7 @@ namespace sky::net {
             msg.resize(headerSize);
             ByteWriter writer(msg);
             writer.U32(static_cast<uint32_t>(rawSize));
-            writer.Bytes(std::span<const uint8_t>(compressed.data(), static_cast<size_t>(written)));
+            writer.Bytes(std::span<const uint8_t>(compressed, static_cast<size_t>(written)));
 #else
             (void)msg;
             (void)headerSize;
@@ -171,6 +178,7 @@ namespace sky::net {
 
     void SnapshotCodec::GatherFrame(IReplicationSource &source, TickSnapshotFrame &frame, EncodedRecordCache *cache)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         frame.Clear();
         source.ForEachRecord([&](IReplicationRecord &record) {
             const RecordKey key = EncodedRecordCache::MakeKey(record.Entity(), record.Type());
@@ -186,6 +194,7 @@ namespace sky::net {
                                                     std::vector<std::vector<uint8_t>> &outMessages,
                                                     const std::unordered_set<ReplicatedEntityId> *visibleFilter)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         struct Candidate {
             const GatheredRecord *record            = nullptr;
             float                 effectivePriority = 0.0f;
@@ -455,6 +464,7 @@ namespace sky::net {
     ApplyStateResult SnapshotCodec::ApplyStateEx(IReplicationSource &source, std::span<const uint8_t> data,
                                                  SnapshotSequence &sequenceOut)
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::Network);
         ByteReader         reader(data);
         ReplicationMessage messageType = ReplicationMessage::Snapshot;
         if (!ReadEnumChecked(reader, messageType, ReplicationMessage::Snapshot) ||
@@ -471,7 +481,7 @@ namespace sky::net {
         }
         (void)baseSequence;
 
-        std::vector<uint8_t>      decompressedBody;
+        auto                      scratch    = AcquireScratch();
         ByteReader               *bodyReader = &reader;
         std::optional<ByteReader> decompressedReader;
         if ((flags & SNAPSHOT_FLAG_COMPRESSED) != 0u) {
@@ -488,15 +498,18 @@ namespace sky::net {
             if (static_cast<uint64_t>(rawSize) > static_cast<uint64_t>(compressedSpan.size()) * 256ull + 1024ull) {
                 return ApplyStateResult::Malformed;
             }
-            decompressedBody.resize(rawSize);
+            uint8_t *decompressedBuf = scratch.AllocateArray<uint8_t>(rawSize);
+            if (decompressedBuf == nullptr) {
+                return ApplyStateResult::Malformed;
+            }
             const int decoded = LZ4_decompress_safe(
                 reinterpret_cast<const char *>(compressedSpan.data()),
-                reinterpret_cast<char *>(decompressedBody.data()),
+                reinterpret_cast<char *>(decompressedBuf),
                 static_cast<int>(compressedSpan.size()), static_cast<int>(rawSize));
             if (decoded != static_cast<int>(rawSize)) {
                 return ApplyStateResult::Malformed;
             }
-            decompressedReader.emplace(decompressedBody);
+            decompressedReader.emplace(std::span<const uint8_t>(decompressedBuf, rawSize));
             bodyReader = &(*decompressedReader);
 #else
             return ApplyStateResult::Malformed;
@@ -509,21 +522,26 @@ namespace sky::net {
             std::span<const uint8_t> data;
         };
         struct ParsedRecord {
-            uint64_t                 entity     = 0;
-            uint32_t                 typeId     = 0;
-            uint32_t                 fieldCount = 0;
-            std::span<const uint8_t> wholeData;
-            std::vector<ParsedField> fields;
+            explicit ParsedRecord(ScratchArena &arena)
+                : fields(ArenaStdAllocator<ParsedField, ScratchArena>{arena})
+            {
+            }
+
+            uint64_t                   entity     = 0;
+            uint32_t                   typeId     = 0;
+            uint32_t                   fieldCount = 0;
+            std::span<const uint8_t>   wholeData;
+            ScratchVector<ParsedField> fields;
         };
 
         if (bodyReader->Remaining() < static_cast<size_t>(count) * 20u) {
             return ApplyStateResult::Malformed;
         }
 
-        std::vector<ParsedRecord> parsed;
+        auto parsed = MakeScratchVector<ParsedRecord>(scratch);
         parsed.reserve(count);
-        std::vector<RecordKey> createdInPhase1;
-        auto                   rollbackCreated = [&]() {
+        auto createdInPhase1 = MakeScratchVector<RecordKey>(scratch);
+        auto rollbackCreated = [&]() {
             for (const RecordKey &createdKey : createdInPhase1) {
                 (void)source.DestroyReplica(createdKey.entity, createdKey.type);
             }
@@ -554,7 +572,7 @@ namespace sky::net {
                 return ApplyStateResult::Malformed;
             }
 
-            ParsedRecord entry;
+            ParsedRecord entry(scratch.Arena());
             entry.entity     = entity;
             entry.typeId     = typeId;
             entry.fieldCount = fieldCount;

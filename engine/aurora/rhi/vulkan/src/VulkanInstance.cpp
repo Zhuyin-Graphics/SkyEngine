@@ -4,6 +4,7 @@
 
 #include <VulkanInstance.h>
 
+#include "VulkanAllocationCallbacks.h"
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
 #include <core/platform/Platform.h>
@@ -58,10 +59,10 @@ namespace sky::aurora {
     VulkanInstance::~VulkanInstance()
     {
         if (debugMessenger != VK_NULL_HANDLE && instanceFn.vkDestroyDebugUtilsMessengerEXT != nullptr) {
-            instanceFn.vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger, nullptr);
+            instanceFn.vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger, GetVulkanAllocationCallbacks());
         }
         if (instance != VK_NULL_HANDLE) {
-            instanceFn.vkDestroyInstance(instance, nullptr);
+            instanceFn.vkDestroyInstance(instance, GetVulkanAllocationCallbacks());
         }
         UnloadVulkanLibrary();
     }
@@ -219,7 +220,7 @@ namespace sky::aurora {
             createInfo.pNext                = &debugCreateInfo;
         }
 
-        VkResult result = globalFn.vkCreateInstance(&createInfo, nullptr, &instance);
+        VkResult result = globalFn.vkCreateInstance(&createInfo, GetVulkanAllocationCallbacks(), &instance);
         if (result != VK_SUCCESS) {
             LOG_E(TAG, "failed to create VkInstance, error: %d", result);
             return false;
@@ -238,7 +239,7 @@ namespace sky::aurora {
         createInfo.pfnUserCallback = DebugCallback;
 
         VkResult result = instanceFn.vkCreateDebugUtilsMessengerEXT != nullptr
-                              ? instanceFn.vkCreateDebugUtilsMessengerEXT(instance, &createInfo, nullptr, &debugMessenger)
+                              ? instanceFn.vkCreateDebugUtilsMessengerEXT(instance, &createInfo, GetVulkanAllocationCallbacks(), &debugMessenger)
                               : VK_ERROR_EXTENSION_NOT_PRESENT;
         if (result != VK_SUCCESS) {
             LOG_W(TAG, "failed to setup debug messenger, error: %d", result);

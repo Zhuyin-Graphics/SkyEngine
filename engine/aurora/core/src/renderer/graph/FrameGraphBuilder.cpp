@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <aurora/renderer/IRenderFeature.h>
 #include <core/environment/Singleton.h>
+#include <core/memory/Memory.h>
 #include <mutex>
 
 namespace sky::aurora {
@@ -33,6 +34,7 @@ namespace sky::aurora {
 
     std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::CreateTransient(Buffer::Descriptor descriptor) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (!descriptor.size || !descriptor.usage)
@@ -57,6 +59,7 @@ namespace sky::aurora {
     }
     std::variant<FrameError, GraphImageHandle> FrameGraphBuilder::CreateTransient(Image::Descriptor descriptor) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (!descriptor.extent.width || !descriptor.extent.height || !descriptor.mipLevels || !descriptor.arrayLayers || !descriptor.usage)
@@ -88,6 +91,7 @@ namespace sky::aurora {
     }
     std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::Import(FrameGraphBuffer buffer) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (!buffer.buffer || buffer.transient || !buffer.size || buffer.size != buffer.buffer->GetSize() ||
@@ -129,6 +133,7 @@ namespace sky::aurora {
     }
     std::variant<FrameError, GraphImageHandle> FrameGraphBuilder::Import(FrameGraphImage image) noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
         if (!image.image || image.transient)
@@ -273,6 +278,7 @@ namespace sky::aurora {
     }
     std::variant<FrameError, std::shared_ptr<const FrozenFrameGraph>> FrameGraphBuilder::Freeze() noexcept
     {
+        SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
 

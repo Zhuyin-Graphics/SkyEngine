@@ -15,6 +15,7 @@ set(RHI_CPU_TEST_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/UniformUploadPlanTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/VulkanBindingPlanTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/VulkanDeviceCapabilitiesTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/VulkanMemoryTest.cpp
 )
 list(REMOVE_ITEM TEST_FILES ${RHI_CPU_TEST_FILES})
 
