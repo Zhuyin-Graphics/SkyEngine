@@ -39,7 +39,7 @@ endif ()
 
 # Aurora editor extension module (loaded by the editor through module config).
 # Replaces the former SkyRender.Editor. Links the bridge for AuroraModule.
-sky_add_library(TARGET Aurora.Render.Editor SHARED
+sky_add_module(TARGET Aurora.Render.Editor
     SOURCES
         ${SRC_FILES}
         ${INC_FILES}

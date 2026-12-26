@@ -1,0 +1,7 @@
+{
+  // Project cook target overrides deep-merged over engine configs/cook_targets.jsonc.
+  // Override any built-in target (windows, macos, linux, ios, android, harmonyos) or define
+  // custom concrete targets extending them, e.g.:
+  //   "windows_hd": { "extends": "windows", "image": { "maxSize": 4096 } }
+  "targets": {}
+}

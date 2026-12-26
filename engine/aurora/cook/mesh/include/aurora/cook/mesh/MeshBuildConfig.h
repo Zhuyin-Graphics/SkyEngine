@@ -1,16 +1,21 @@
 //
-// Mesh cook build config + bundle presets (mirrors ImageBuildConfig.h).
+// Unified mesh cook configuration driven by `configs/cook_targets.jsonc` and per-asset overrides.
 //
 
 #pragma once
 
-#include <core/file/FileSystem.h>
 #include <core/util/Uuid.h>
-#include <map>
+#include <framework/asset/AssetCommon.h>
+
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace sky {
+    class CookConfig;
+}
 
 namespace sky::aurora::cook {
 
@@ -18,35 +23,39 @@ namespace sky::aurora::cook {
     struct CookMeshSource;
 
     struct MeshBuildConfig {
-        Uuid     defaultMaterial;
-        bool     tangents                 = true;  // keep tangent attribute when the source has one
-        bool     optimize                 = true;  // meshopt vertex cache / overdraw / vertex fetch
-        bool     skinning                 = true;  // emit independent Skin and Skeleton products for skinned sources
-        bool     mergeSubMeshesByMaterial = true;  // group indices by materialIndex to avoid per-primitive draw calls
-        uint32_t lodLevels                = 1;     // total LODs (1..8); >1 auto-simplifies via meshopt_simplify
-        float    lodTargetRatio           = 0.5f;  // target triangle ratio per successive LOD level
-        float    lodTargetError           = 0.02f; // meshopt_simplify base target error
-        float    lodDistanceScale         = 4.0f;  // switch distance = bounds.radius * lodDistanceScale * 2^(level-1)
+        Uuid        defaultMaterial;
+        bool        tangents                 = true;  // keep tangent attribute when the source has one
+        bool        optimize                 = true;  // meshopt vertex cache / overdraw / vertex fetch
+        bool        skinning                 = true;  // emit independent Skin and Skeleton products for skinned sources
+        bool        mergeSubMeshesByMaterial = true;  // group indices by materialIndex to avoid per-primitive draw calls
+        uint32_t    lodLevels                = 1;     // total LODs (1..8); >1 auto-simplifies via meshopt_simplify
+        float       lodTargetRatio           = 0.5f;  // target triangle ratio per successive LOD level
+        float       lodTargetError           = 0.02f; // meshopt_simplify base target error
+        float       lodDistanceScale         = 4.0f;  // switch distance = bounds.radius * lodDistanceScale * 2^(level-1)
+        std::string materialBindings;                 // optional per-asset JSON map of imported material name -> UUID
     };
 
+    using MeshCookSettings = MeshBuildConfig;
+
+    // Owned by Aurora.Cook metadata phase; consumers only bind instances.
+    void RegisterMeshCookSettings();
+
+    bool ValidateMeshCookSettings(const MeshBuildConfig &config, std::string &error);
+
+    bool ResolveMeshCookSettingsFromRequest(const AssetBuildRequest &request, MeshBuildConfig &out, std::string &error);
+
+    bool ResolveMeshCookSettingsFromCookConfig(const CookConfig &config, const std::string &target, MeshBuildConfig &out, std::string &error);
+
     MeshCookStatus ResolveMeshMaterials(const MeshBuildConfig &config, uint32_t slotCount, std::span<const Uuid> supplied, std::vector<Uuid> &out);
+
+    MeshCookStatus ResolveSparseMeshMaterials(const MeshBuildConfig &config,
+                                              uint32_t               slotCount,
+                                              std::span<const Uuid>  explicitSlots,
+                                              std::vector<Uuid>     &out);
 
     MeshCookStatus ResolveMeshSourceMaterials(const MeshBuildConfig          &config,
                                               std::span<const CookMeshSource> sources,
                                               std::string_view                bindings,
                                               std::vector<std::vector<Uuid>> &out);
-
-    struct MeshBuildPresets {
-        std::string                            defaultBundle = "common";
-        std::map<std::string, MeshBuildConfig> bundles{{"common", {}}};
-        std::string                            loadError;
-
-        MeshCookStatus LoadJson(std::string_view text);
-        void           LoadFromConfig(const FileSystemPtr &cfg, const char *logTag = nullptr, bool warnMissing = true);
-
-        // resolves the config for a requested bundle; unknown keys fall back to
-        // defaultBundle. Returns nullptr only when no bundles exist at all.
-        const MeshBuildConfig *Resolve(const std::string &requested, std::string &resolvedKey) const;
-    };
 
 } // namespace sky::aurora::cook

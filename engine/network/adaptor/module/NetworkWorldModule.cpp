@@ -9,12 +9,12 @@
 
 namespace sky::net {
 
-    // Unique runtime metadata and WorldSubSystem owner for NetworkWorld.
+    // Runtime component and WorldSubSystem owner for NetworkWorld (metadata owned by Network.Metadata).
     class NetworkWorldModule final : public IModule {
     public:
         void RegisterMeta() override
         {
-            RegisterNetworkWorldMeta(SerializationContext::Get());
+            RegisterNetworkWorldRuntimeComponents(SerializationContext::Get());
         }
 
         bool Init(const StartArguments &) override

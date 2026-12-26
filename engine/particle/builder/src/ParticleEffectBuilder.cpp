@@ -64,6 +64,27 @@ namespace sky::particle {
         {
             return AssetTraits<ParticleEffectAsset>::ASSET_TYPE;
         }
+        ProductStatus GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const override
+        {
+            const auto  file = view.primaryFile ? view.primaryFile : (view.filesystem ? view.filesystem->OpenFile(view.logicalPath) : FilePtr{});
+            std::string text;
+            if (!file || !file->ReadString(text)) {
+                return {};
+            }
+            ParticleSystemDesc desc;
+            std::string        error;
+            if (!ParseParticleSystemJson(text, desc, error)) {
+                return {};
+            }
+            std::vector<Uuid> curveIds;
+            CollectParticleCurveAssetReferences(desc, curveIds);
+            for (const auto &id : curveIds) {
+                if (id && id != view.uuid && std::find(out.upstreamSources.begin(), out.upstreamSources.end(), id) == out.upstreamSources.end()) {
+                    out.upstreamSources.push_back(id);
+                }
+            }
+            return {};
+        }
         void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
         {
             std::string text;
@@ -77,8 +98,8 @@ namespace sky::particle {
                 result.error = std::move(error);
                 return;
             }
-            std::vector<Uuid> deps;
-            if (!ResolveParticleCurveAssets(desc, ResolveCurveAssetForCook, deps, error)) {
+            std::vector<Uuid> bakedCurves;
+            if (!ResolveParticleCurveAssets(desc, ResolveCurveAssetForCook, bakedCurves, error)) {
                 result.error = std::move(error);
                 return;
             }
@@ -94,18 +115,13 @@ namespace sky::particle {
             asset->Data().system     = compiled.system;
             asset->Data().valid      = true;
 
-            const auto addDep = [&](const Uuid &id) {
-                if (id && std::find(deps.begin(), deps.end(), id) == deps.end())
-                    deps.push_back(id);
-            };
+            // Curves are baked into LUTs at cook time; only runtime renderer resources become product dependencies.
             for (const auto &emitter : compiled.system.emitters) {
                 for (const auto &renderer : emitter.renderers) {
-                    addDep(renderer.texture);
-                    addDep(renderer.mesh);
+                    AddRuntimeDependency(asset, renderer.texture);
+                    AddRuntimeDependency(asset, renderer.mesh);
                 }
             }
-            for (const auto &dep : deps)
-                AddAssetDependency(asset, request, dep);
             FinishProduct(asset, request, result);
         }
     };

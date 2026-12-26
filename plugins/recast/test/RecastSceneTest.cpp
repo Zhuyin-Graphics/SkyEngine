@@ -43,8 +43,10 @@ namespace {
             std::error_code error;
             ASSERT_TRUE(std::filesystem::is_directory(project / "products" / "common", error));
             ASSERT_FALSE(error);
-            modules.RegisterModule({"JoltPhysicsModule", {}});
-            modules.RegisterModule({"RecastNavigation", {}});
+            modules.RegisterModule({"JoltPhysics.Metadata", {}});
+            modules.RegisterModule({"JoltPhysicsModule", {"JoltPhysics.Metadata"}});
+            modules.RegisterModule({"RecastNavigation.Metadata", {}});
+            modules.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
             modules.TopoSort();
             ASSERT_TRUE(modules.LoadModules({}));
             modules.StartModules();
@@ -69,7 +71,7 @@ namespace {
             AssetManager::Get()->SetSourceCatalog(database);
             AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(project)));
             NativeFileSystemPtr products = new NativeFileSystem(FilePath(project / "products" / "common"));
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, "common"));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, "common"));
             AssetManager::Get()->RefreshProductIndex();
         }
 
@@ -101,7 +103,7 @@ namespace {
 
             std::ofstream json(output / "paths.json");
             ASSERT_TRUE(json.is_open());
-            json << std::setprecision(9) << "{\n  \"asset\": \"" << meshId.ToString() << "\",\n  \"tileCount\": " << data.tiles.size()
+            json << std::setprecision(9) << "{\n  \"asset\": \"" << meshId.ToString() << "\",\n  \"tileCount\": " << data.tileTable.size()
                  << ",\n  \"triangleCount\": " << geometry.vertices.size() / 3
                  << ",\n  \"reachable\": true,\n  \"islandReachable\": false,\n  \"points\": [";
             float length = 0;
@@ -135,7 +137,7 @@ TEST_F(RecastSceneTest, CookedSceneRoutesAroundWallAndRejectsDisconnectedIsland)
     ASSERT_NE(asset, nullptr);
     asset->BlockUntilLoaded();
     ASSERT_TRUE(asset->IsLoaded());
-    ASSERT_GT(asset->Data().tiles.size(), 1u);
+    ASSERT_GT(asset->Data().tileTable.size(), 1u);
 
     NavigationSubSystemConfig config;
     config.navMeshAsset = TaggedAssetRef<"NaviMesh">(meshId);

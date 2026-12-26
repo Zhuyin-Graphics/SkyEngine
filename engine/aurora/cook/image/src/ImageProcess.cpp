@@ -91,10 +91,10 @@ namespace sky::aurora::cook {
         switch (config.encode) {
         case ImageEncode::BC7: return config.srgb ? PixelFormat::BC7_SRGB_BLOCK : PixelFormat::BC7_UNORM_BLOCK;
         case ImageEncode::ASTC:
-            if (config.astcBlock == 6) {
+            if (config.block == 6) {
                 return config.srgb ? PixelFormat::ASTC_6x6_SRGB_BLOCK : PixelFormat::ASTC_6x6_UNORM_BLOCK;
             }
-            if (config.astcBlock == 8) {
+            if (config.block == 8) {
                 return config.srgb ? PixelFormat::ASTC_8x8_SRGB_BLOCK : PixelFormat::ASTC_8x8_UNORM_BLOCK;
             }
             return config.srgb ? PixelFormat::ASTC_4x4_SRGB_BLOCK : PixelFormat::ASTC_4x4_UNORM_BLOCK;

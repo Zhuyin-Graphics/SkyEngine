@@ -1,8 +1,12 @@
 {
     "targets": [
         {
-            "name": "JoltPhysicsModule",
+            "name": "JoltPhysics.Metadata",
             "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
+        },
+        {
+            "name": "JoltPhysicsModule",
+            "dependencies": ["Launcher", "SandboxEditor"]
         },
         {
             "name": "JoltPhysicsRenderModule",

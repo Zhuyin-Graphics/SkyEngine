@@ -15,12 +15,12 @@ Define SkyEngine's unified animation subsystem architecture: Core-only runtime (
 
 ### Requirement: Unified `.skeleton`/`.anim`/`.graph`/`.skinrig` Asset & Cook Pipeline
 
-`Animation.Assets.Static` (with sole metadata owner `Animation.GraphAssets`) and `Animation.Builder.Static` SHALL standardize on human/AI-readable `.skeleton` (v2), `.anim` (v4 JSON source -> v4 ACL2/raw cooked binary product), `.graph` (v3), and `.skinrig` JSON recipes with strict enum/UUID/schema validation and per-asset immutable clip/graph caching; `Aurora.Cook` SHALL support `.skymesh` optional `rig`/`skinning` recipes, `AuroraSkinRigBuilder` (`.skinrig` -> atomic `AuroraMesh` + `AuroraSkin` + optional `AuroraSkeleton`), and `AuroraMeshBuilder` `aiScene::mAnimations` clip extraction.
+`Animation.Assets.Static` (with sole metadata owner `Animation.GraphAssets`) and `Animation.Builder.Static` SHALL standardize on human/AI-readable `.skeleton` (v2), `.anim` (v5 JSON source -> v5 ACL2/raw cooked binary product implementing `ValidateBulk(uint64_t)`, checked 32-bit bulk bounds, strictly positive finite `frameRate > 0` across `AnimationClip::Validate`, `ParseAnimJsonSource`, `PopulateFromClip`, `BuildBulk`, and `Load`, and non-mutating local-candidate `AnimationClipAssetData::Load` returning `AnimationStatus` with default unloaded `validation` state so failed loads never modify `*this`, strictly rejecting legacy v4), `.graph` (v3), and `.skinrig` JSON recipes with strict enum/UUID/schema validation and per-asset immutable clip/graph caching; `Aurora.Cook` SHALL support `.skymesh` optional `rig`/`skinning` recipes, `AuroraSkinRigBuilder` (`.skinrig` -> atomic `AuroraMesh` + `AuroraSkin` + optional `AuroraSkeleton`), and `AuroraMeshBuilder` `aiScene::mAnimations` clip extraction.
 
 #### Scenario: `.anim` JSON cooks through hierarchical ACL2 and `.skinrig` builds normalized <=4-weight skinned meshes
 
 - **WHEN** `ClipBuilder` builds an `.anim` source (rejecting legacy `.clip` extensions) with ACL2 enabled, or `AuroraSkinRigBuilder` builds a `.skinrig` recipe (`RigidPart`/`BoneCapsule`/`GeodesicVoxel` with overrides, mirroring, and smoothing)
-- **THEN** `ClipBuilder` emits a v4 cooked binary with hierarchical ACL2 payload that decompresses via reusable scratch within tolerance, and `AuroraSkinRigBuilder` produces normalized `<= 4`-weight skinning data bound to the target skeleton
+- **THEN** `ClipBuilder` emits a v5 cooked binary with hierarchical ACL2 payload that decompresses via reusable scratch within tolerance, and `AuroraSkinRigBuilder` produces normalized `<= 4`-weight skinning data bound to the target skeleton
 
 ### Requirement: Deterministic Parallel World Evaluation & Multi-Stage Pose Contributors
 
@@ -33,12 +33,12 @@ Define SkyEngine's unified animation subsystem architecture: Core-only runtime (
 
 ### Requirement: Rigid Socket Attachments & Multi-Part Follower Pose Sharing
 
-`SocketAttachmentComponent` SHALL bind child or referenced Actors to a target Actor's `Socket` or `Bone` with `localOffset` and `SocketScaleRule`, resolved in acyclic topological order (covering socket targets and transform ancestors) during Phase C and committed via `PreparedTransformUpdates` without dirtying edit-mode USD opinions. `IAnimationPoseQuery` SHALL expose evaluated bone/socket transforms to non-renderer consumers, `SkeletalMeshComponent` SHALL support `SkeletalPoseMode::FollowActorPose` with `poseTargetActor` to share a leader Actor's evaluated pose across multi-part follower meshes, and Aurora runtime/adaptor targets (`Aurora.Core`, `Aurora.Assets`, `Aurora.Adaptor`, `Aurora.Metadata`, `Aurora.Render`) SHALL remain zero-dependency on `Animation` by consuming `ISkeletalRigSource` and `ISkeletalPoseSource` defined in `Aurora.Renderer.Interface` and implemented by `Animation.World`.
+`SocketAttachmentComponent` SHALL bind child or referenced Actors to a target Actor's `Socket` or `Bone` with `localOffset` and `SocketScaleRule`, resolved in acyclic topological order (covering socket targets and transform ancestors) during Phase C and committed via `PreparedTransformUpdates` without dirtying authored scene layers. `IAnimationPoseQuery` SHALL expose evaluated bone/socket transforms to non-renderer consumers, `SkeletalMeshComponent` SHALL support `SkeletalPoseMode::FollowActorPose` with `poseTargetActor` to share a leader Actor's evaluated pose across multi-part follower meshes, and Aurora runtime/adaptor targets (`Aurora.Core`, `Aurora.Assets`, `Aurora.Adaptor`, `Aurora.Metadata`, `Aurora.Render`) SHALL remain zero-dependency on `Animation` by consuming `ISkeletalRigSource` and `ISkeletalPoseSource` defined in `Aurora.Renderer.Interface` and implemented by `Animation.World`.
 
 #### Scenario: Chained socket attachments and follower armor meshes update on the same frame
 
 - **WHEN** an Actor attaches to a character's hand socket (with a secondary attachment chained to it) and a follower `SkeletalMeshComponent` uses `SkeletalPoseMode::FollowActorPose` targeting the same character
-- **THEN** Phase C resolves attachment transforms topologically in the same frame via `PreparedTransformUpdates` (falling back to reference pose in edit mode without dirtying USD), and `RenderSceneBridge` drives the follower mesh from the leader's pose snapshot
+- **THEN** Phase C resolves attachment transforms topologically in the same frame via `PreparedTransformUpdates` (falling back to reference pose in edit mode without dirtying authored scene layers), and `RenderSceneBridge` drives the follower mesh from the leader's pose snapshot
 
 ### Requirement: Spatial Animation Point Notifies, Duration Notify States & Montage Slot Dispatch
 

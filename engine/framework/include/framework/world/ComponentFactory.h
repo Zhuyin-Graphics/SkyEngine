@@ -23,19 +23,7 @@ namespace sky {
         ~ComponentFactory() override = default;
 
         // Receives an object of the registered persistence type, without constructing a runtime component.
-        using PersistentDataValidator      = bool (*)(const void *, std::string &);
-        using PersistentReferenceCollector = bool (*)(const void *, std::vector<ComponentAssetReference> &, std::string &);
-
-        template <typename Data>
-        static bool CollectReflectedPersistentReferences(const void *data, std::vector<ComponentAssetReference> &out, std::string &error)
-        {
-            if (data == nullptr) {
-                error = "Persistent component data is null";
-                return false;
-            }
-            CollectPersistentAssetReferences(TypeInfoObj<Data>::Get()->RtInfo(), data, out);
-            return true;
-        }
+        using PersistentDataValidator = bool (*)(const void *, std::string &);
 
         struct ComponentRegistration {
             std::vector<Name>       requiredSubSystems;
@@ -142,39 +130,16 @@ namespace sky {
             return info && info->queryDataType ? info->queryDataType() : nullptr;
         }
 
-        PersistentReferenceCollector GetPersistentAssetReferences(const Uuid &component) const
-        {
-            const auto found = persistentSchemas.find(component);
-            return found == persistentSchemas.end() ? nullptr : found->second.collect;
-        }
-
         // Metadata owners publish persistence without loading runtime component factories into cook tools.
         bool RegisterPersistentDataType(const Uuid &component, const TypeInfoRT *data, PersistentDataValidator validateData = nullptr)
         {
-            return RegisterPersistentSchema(component, data, validateData, nullptr);
-        }
-
-        // A missing collector explicitly leaves transient admission unsupported; schema and collector have one registration owner.
-        bool RegisterPersistentDataType(const Uuid                  &component,
-                                        const TypeInfoRT            *data,
-                                        PersistentReferenceCollector collect,
-                                        PersistentDataValidator      validateData = nullptr)
-        {
-            return RegisterPersistentSchema(component, data, validateData, collect);
+            return RegisterPersistentSchema(component, data, validateData);
         }
 
         template <typename Data>
         bool RegisterPersistentDataType(std::string_view componentName, PersistentDataValidator validateData = nullptr)
         {
-            return RegisterPersistentSchema(MakeComponentTypeId(componentName), TypeInfoObj<Data>::Get()->RtInfo(), validateData, nullptr);
-        }
-
-        template <typename Data>
-        bool RegisterPersistentDataType(std::string_view             componentName,
-                                        PersistentReferenceCollector collect,
-                                        PersistentDataValidator      validateData = nullptr)
-        {
-            return RegisterPersistentSchema(MakeComponentTypeId(componentName), TypeInfoObj<Data>::Get()->RtInfo(), validateData, collect);
+            return RegisterPersistentSchema(MakeComponentTypeId(componentName), TypeInfoObj<Data>::Get()->RtInfo(), validateData);
         }
 
         bool UnregisterPersistentDataType(const Uuid &component)
@@ -198,22 +163,18 @@ namespace sky {
 
     private:
         struct PersistentSchema {
-            const TypeInfoRT            *type         = nullptr;
-            PersistentDataValidator      validateData = nullptr;
-            PersistentReferenceCollector collect      = nullptr;
+            const TypeInfoRT       *type         = nullptr;
+            PersistentDataValidator validateData = nullptr;
         };
 
-        bool RegisterPersistentSchema(const Uuid                  &component,
-                                      const TypeInfoRT            *data,
-                                      PersistentDataValidator      validateData,
-                                      PersistentReferenceCollector collect)
+        bool RegisterPersistentSchema(const Uuid &component, const TypeInfoRT *data, PersistentDataValidator validateData)
         {
             if (!component || !data || !data->registeredId)
                 return false;
             const auto *runtime = Find(component);
             if (runtime && runtime->queryDataType && runtime->queryDataType() != data)
                 return false;
-            return persistentSchemas.emplace(component, PersistentSchema{data, validateData, collect}).second;
+            return persistentSchemas.emplace(component, PersistentSchema{data, validateData}).second;
         }
         std::unordered_map<Uuid, ComponentInfo>    componentsById;
         std::unordered_map<Uuid, PersistentSchema> persistentSchemas;

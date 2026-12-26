@@ -75,3 +75,64 @@ TEST(ProjectDescriptorTest, LegacyInstallIdentityIsNotWrittenBack)
     input.close();
     std::filesystem::remove_all(root);
 }
+
+TEST(ProjectDescriptorTest, LosslessEntriesAndStrictTransactionalRead)
+{
+    const auto root = std::filesystem::temp_directory_path() / "sky_descriptor_roundtrip_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto path = (root / "RoundTrip.skyproj").string();
+
+    {
+        std::ofstream out(path);
+        out << R"({
+  "id": "proj-1",
+  "name": "RoundTrip",
+  "engineVersion": "0.1.0",
+  "defaultScene": "assets/Main.world",
+  "settings": { "rhi": "vulkan", "versionName": "2.0", "versionCode": 7 },
+  "modules": [
+    "CoreGame",
+    { "id": "ExtraMod", "enabled": false, "priority": 3, "tags": ["a", "b"] }
+  ],
+  "plugins": [
+    "terrain",
+    { "id": "vegetation", "enabled": false, "custom": { "lod": 2 } },
+    { "id": "explicit_on", "enabled": true }
+  ],
+  "resourceModules": ["modules/ui/resources.json"]
+})";
+    }
+
+    sky::ProjectDescriptor loaded;
+    ASSERT_TRUE(loaded.Read(path));
+    EXPECT_EQ(loaded.EnabledModules(), (std::vector<std::string>{"CoreGame"}));
+    EXPECT_EQ(loaded.EnabledPlugins(), (std::vector<std::string>{"terrain", "explicit_on"}));
+    EXPECT_EQ(loaded.DisabledPlugins(), (std::vector<std::string>{"vegetation"}));
+    ASSERT_EQ(loaded.modules.size(), 2u);
+    EXPECT_FALSE(loaded.modules[0].fromObject);
+    EXPECT_TRUE(loaded.modules[1].fromObject);
+    EXPECT_FALSE(loaded.modules[1].enabled);
+    EXPECT_FALSE(loaded.modules[1].extraJson.empty());
+
+    const auto outPath = (root / "RoundTripOut.skyproj").string();
+    ASSERT_TRUE(loaded.Write(outPath));
+    sky::ProjectDescriptor reloaded;
+    ASSERT_TRUE(reloaded.Read(outPath));
+    EXPECT_EQ(reloaded.modules, loaded.modules);
+    EXPECT_EQ(reloaded.plugins, loaded.plugins);
+    EXPECT_EQ(reloaded.resourceModules, loaded.resourceModules);
+
+    const auto badPath = (root / "Bad.skyproj").string();
+    {
+        std::ofstream out(badPath);
+        out << R"({"id":"bad","plugins":[{"name":"legacy_only"}]})";
+    }
+    const auto before = reloaded;
+    EXPECT_FALSE(reloaded.Read(badPath));
+    EXPECT_EQ(reloaded.id, before.id);
+    EXPECT_EQ(reloaded.modules, before.modules);
+    EXPECT_EQ(reloaded.plugins, before.plugins);
+
+    std::filesystem::remove_all(root);
+}

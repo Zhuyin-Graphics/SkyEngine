@@ -1,7 +1,6 @@
 #include <aurora/shader/ShaderUsage.h>
 
-#include "ShaderEnvironmentJson.h"
-
+#include <aurora/shader/ShaderDistribution.h>
 #include <aurora/shader/ShaderResolver.h>
 #include <core/file/FileSystem.h>
 
@@ -80,23 +79,6 @@ namespace sky::aurora {
             return left.relativePath == right.relativePath && left.entry == right.entry && left.stage == right.stage && left.target == right.target &&
                    left.environment == right.environment && SameVariant(left.variant, right.variant);
         }
-        rapidjson::Value EnvironmentJson(const ShaderTargetEnvironment &environment, Allocator &allocator)
-        {
-            rapidjson::Value value(rapidjson::kObjectType);
-            value.AddMember("target", static_cast<uint32_t>(environment.target), allocator);
-            value.AddMember("platform", static_cast<uint32_t>(environment.platform), allocator);
-            value.AddMember("codeFormat", static_cast<uint32_t>(environment.codeFormat), allocator);
-            value.AddMember("profile", Text(environment.profile, allocator), allocator);
-            value.AddMember("minimumVersion", environment.minimumVersion, allocator);
-            value.AddMember("requiredCapabilities", environment.requiredCapabilities, allocator);
-            value.AddMember("matrixLayout", static_cast<uint32_t>(environment.matrixLayout), allocator);
-            rapidjson::Value options(rapidjson::kArrayType);
-            for (const auto &option : environment.options) {
-                options.PushBack(Text(option, allocator), allocator);
-            }
-            value.AddMember("options", options, allocator);
-            return value;
-        }
         void AppendEntry(rapidjson::Value &array, const ShaderUsageEntry &entry, Allocator &allocator)
         {
             rapidjson::Value value(rapidjson::kObjectType);
@@ -109,7 +91,7 @@ namespace sky::aurora {
             value.AddMember("variantWord1", entry.variantKey[1], allocator);
             value.AddMember("variantDump", Text(entry.variantDump, allocator), allocator);
             value.AddMember("toolchainFp", entry.toolchainFp, allocator);
-            value.AddMember("environment", EnvironmentJson(entry.environment, allocator), allocator);
+            value.AddMember("environment", WriteShaderEnvironmentJson(entry.environment, allocator), allocator);
             rapidjson::Value variant(rapidjson::kObjectType);
             for (const auto &item : entry.variant.entries) {
                 auto key = Text(item.key.GetStr(), allocator);

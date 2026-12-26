@@ -21,7 +21,7 @@ TEST(AnimationAssetBulkTest, ClipBulkRoundTripAndCaching)
     std::filesystem::remove_all(bundleRoot);
     {
         NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath((bundleRoot / "b").string()));
-        AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, "clipbulk"));
+        AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(bundleFs, "clipbulk"));
 
         const Uuid id    = Uuid::Create();
         const Uuid rigId = Uuid::Create();
@@ -66,8 +66,10 @@ TEST(AnimationAssetBulkTest, ClipBulkRoundTripAndCaching)
         ASSERT_TRUE(loaded->IsLoaded());
 
         AnimationStatus status;
-        auto            first  = FetchOrCreateAnimationClipByAsset(loaded, &status);
-        auto            second = FetchOrCreateAnimationClipByAsset(loaded, &status);
+        EXPECT_TRUE(loaded->HasBulk());
+        auto first  = FetchOrCreateAnimationClipByAsset(loaded, &status);
+        EXPECT_FALSE(loaded->HasBulk());
+        auto second = FetchOrCreateAnimationClipByAsset(loaded, &status);
         ASSERT_TRUE(status) << status.message;
         ASSERT_NE(first, nullptr);
         EXPECT_EQ(first.Get(), second.Get()); // Cached immutable instance reused!

@@ -14,6 +14,7 @@
 #include <framework/serialization/SerializationContext.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -23,6 +24,40 @@
 #include <variant>
 
 namespace sky::aurora {
+
+    bool AppendMaterialShaderOptions(const ShaderVariantSchema            &schema,
+                                     std::span<const MaterialPropertyData> properties,
+                                     ShaderVariant                        &values,
+                                     std::string                          &error)
+    {
+        auto candidate = values;
+        for (const auto &property : properties) {
+            const auto *option = schema.FindEntry(Name(property.name.c_str()));
+            if (!option || option->domain != ShaderVariantDomain::SHADER) {
+                continue;
+            }
+            ShaderVariantEntry value{option->key};
+            if (const auto *v = std::get_if<bool>(&property.value)) {
+                value.type  = ShaderVariantType::BOOL;
+                value.value = *v ? 1u : 0u;
+            } else if (const auto *v = std::get_if<int32_t>(&property.value)) {
+                value.type  = ShaderVariantType::INT32;
+                value.value = std::bit_cast<uint32_t>(*v);
+            } else if (const auto *v = std::get_if<uint32_t>(&property.value)) {
+                value.value = *v;
+            } else {
+                error = "Material option requires bool/int32/uint32: " + property.name;
+                return false;
+            }
+            if (!MaterialPropertyValueMatches(property.type, property.value) || !ValidateShaderVariantValue(*option, value)) {
+                error = "Material option type or value does not match its declaration: " + property.name;
+                return false;
+            }
+            candidate.entries.push_back(value);
+        }
+        values = std::move(candidate);
+        return true;
+    }
 
     namespace {
 

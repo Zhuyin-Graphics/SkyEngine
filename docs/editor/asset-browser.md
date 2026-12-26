@@ -81,34 +81,32 @@ so the same field performs rename and move), Escape cancels.
 
 ## Cook targets, settings, and storage
 
-- **Targets**: an asset's cook targets are its `cook.targets` override, else the project's named
-  targets, else the **active platform's preset bundles** (`CookConfig::GetPresetBundles`; e.g.
-  `{common, tex_pc}`). The editor sets the active platform (host, lower-cased) at startup and
-  registers the project's product bundles from `configs/*_build_presets.json`.
+- **Targets**: cook targets are declared in engine/project `configs/cook_targets.jsonc` with `extends`
+  inheritance (e.g. `windows`, `macos`, `linux`, `ios`, `android`, `harmonyos`). The editor sets the active
+  host target at startup and mounts `Intermediate/cooked/<target>/` in `AssetManager`.
 - **Settings (generic reflected form)**: a builder declares a reflected cook-settings type via
-  `AssetBuilder::GetSettingsType()` / `MakeSettings(bundle, override)` / `DiffSettings(bundle, edited)`
-  (e.g. `AuroraImageBuilder` declares `ImageCookSettings { encode, srgb, quality, block, maxSize,
-  generateMip }`). The details pane edits them **only** through the generic `ReflectedFormView` bound to
-  `PropertyObject{obj, node}` with the global-preset baseline, so enums/bools/ints get their standard
+  `AssetBuilder::GetSettingsType()` / `GetSettingsDomain()` (e.g. `AuroraImageBuilder` declares
+  `ImageCookSettings { encode, srgb, quality, block, maxSize, generateMip }` for domain `"image"`). The
+  details pane edits them **only** through the generic `ReflectedFormView` bound to
+  `PropertyObject{obj, node}` with the resolved target baseline, so enums/bools/ints get their standard
   controls and edits are undoable (`CommandService`). Hand-rolled per-field controls are not used (see the
   config-UI rule in `AGENTS.md`).
-- **Per-asset override** (global default + override): a source manifest entry may carry a sparse
-  `cook.settings` map keyed by **target/bundle**; the effective settings are the global bundle preset
-  overlaid key-by-key, so unset keys keep the global default:
+- **Per-asset override** (target default + sparse override): a source manifest entry may carry a sparse
+  `cook.settings` map keyed by **cook target** (or `"default"`); effective settings are the resolved target
+  settings overlaid key-by-key, so unset keys keep the target default:
   ```json
   { "file": "textures/hero.png", "id": "…",
-    "cook": { "targets": ["common","tex_mobile"],
-              "settings": { "tex_mobile": { "maxSize": 512, "generateMip": false } } } }
+    "cook": { "settings": { "android": { "maxSize": 512, "generateMip": false } } } }
   ```
-  The framework resolves this and passes the flattened per-target override to the builder via
-  `AssetBuildRequest::settings` (both in-process and worker cook paths), so builders never read the
-  manifest. The catalog persists edits with `AssetDataBase::SetCookJson` (writable mounts only,
-  `file`/`id` preserved) via `SetCookSetting` / `ResetCookSetting` / `SetCookTargets`; mutations do
-  **not** auto-cook (use Cook/Reimport). ASTC block sizes 4/6/8 are supported (`ImageCookSettings.block`).
-- **Storage (framework invariant)**: products are `products/<bundle>/<uuid[0:2]>/<uuid>.bin` with
-  `products/<bundle>/product.index` (logical path → uuid). The editor only reads/subscribes and
-  queries product presence via `AssetManager::HasProduct`. Packaging (`PackageAssetBundle`/`.pak`) is a
-  stub and out of scope.
+  `CookEngine` resolves this and passes effective settings to the builder via `AssetBuildRequest::settings`
+  so builders never read `assets.jsonl`. The catalog persists edits with `AssetDataBase::SetCookJson`
+  (writable mounts only, `file`/`id` preserved) via `SetCookSetting` / `ResetCookSetting` / `SetCookTargets`;
+  mutations do **not** auto-cook (use Cook/Reimport). ASTC block sizes 4/6/8 are supported
+  (`ImageCookSettings.block`).
+- **Storage (framework invariant)**: cooked products live in `Intermediate/cooked/<target>/<uuid[0:2]>/<uuid>.bin`
+  (`SPRD v3`) indexed by binary `SCAT v1` `Intermediate/cooked/<target>/catalog.bin` and backed by
+  `cache/ddc/v1/`. The editor queries product presence via `AssetManager::HasProduct`, and Shipping packages
+  are assembled via `AssetTool pack` into loose or `SKYPGK2` (`package.meta` + `<group>NNN.pkg`) deliverables.
 
 ## Asset open
 

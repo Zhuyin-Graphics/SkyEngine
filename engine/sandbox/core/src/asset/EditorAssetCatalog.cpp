@@ -2,6 +2,7 @@
 // Created on 2026/10/04.
 //
 
+#include <core/util/String.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/property/PropertyDescriptor.h>
 
@@ -29,19 +30,6 @@
 namespace sky::editor {
 
     namespace {
-
-        // Splits a display path ("Project/textures/a.tex") into (mount, mount-relative path).
-        void SplitDisplay(const std::string &display, std::string &mount, std::string &relative)
-        {
-            const auto slash = display.find('/');
-            if (slash == std::string::npos) {
-                mount    = display;
-                relative = {};
-                return;
-            }
-            mount    = display.substr(0, slash);
-            relative = display.substr(slash + 1);
-        }
 
         std::string JoinDisplay(const std::string &mount, const std::string &relative)
         {
@@ -143,6 +131,10 @@ namespace sky::editor {
 
         void OnAssetBuildFinished(const sky::AssetBuildResult &result) override
         {
+            // Session-managed CookEngine builds settle solely via AssetCookService::onDone with sessionId.
+            if (result.cookSessionId != 0) {
+                return;
+            }
             const bool ok = result.retCode == sky::AssetBuildRetCode::SUCCESS || result.retCode == sky::AssetBuildRetCode::SKIPPED;
             owner->OnBuildFinished(result.uuid, result.target, ok, result.error);
         }
@@ -210,7 +202,7 @@ namespace sky::editor {
     std::vector<EditorAssetItem> EditorAssetCatalog::CollectItems() const
     {
         std::lock_guard lock(itemsMutex);
-        const auto      revision = stateRevision.load(std::memory_order_relaxed);
+        const auto      revision = stateRevision.load(std::memory_order_acquire);
         if (itemsRevision != revision) {
             itemsCache    = BuildItems();
             itemsRevision = revision;
@@ -220,7 +212,7 @@ namespace sky::editor {
 
     void EditorAssetCatalog::BumpRevision()
     {
-        stateRevision.fetch_add(1, std::memory_order_relaxed);
+        stateRevision.fetch_add(1, std::memory_order_release);
     }
 
     std::vector<EditorAssetItem> EditorAssetCatalog::BuildItems() const
@@ -414,7 +406,7 @@ namespace sky::editor {
 
         std::string mount;
         std::string relative;
-        SplitDisplay(path, mount, relative);
+        SplitDisplayPath(path, mount, relative);
         folder.mount    = mount;
         folder.writable = MountWritable(mount);
         folder.name     = relative.empty() ? mount : relative.substr(relative.rfind('/') + 1);
@@ -598,15 +590,14 @@ namespace sky::editor {
         const auto cookCfg = sky::AssetBuilderManager::Get()->GetCookConfig();
         for (const auto &target : ResolveTargets(*source)) {
             EditorAssetTargetInfo info;
-            const auto            bundle   = cookCfg.ResolveBundleForTarget(target);
             const auto            override = cookCfg.GetTargetSettings(db->GetCookJson(uuid), target);
             info.target                    = target;
-            info.hasProduct                = HasProduct(uuid, bundle);
+            info.hasProduct                = HasProduct(uuid, target);
             if (auto iter = states.find(target); iter != states.end()) {
                 info.state = iter->second.state;
                 info.error = iter->second.error;
             }
-            for (const auto &[key, value] : sky::AssetBuilderManager::Get()->GetBuilderSettings(source->ext, bundle, override)) {
+            for (const auto &[key, value] : sky::AssetBuilderManager::Get()->GetBuilderSettings(source->ext, target, override)) {
                 info.settings.push_back({key, value});
             }
             out.push_back(std::move(info));
@@ -616,12 +607,23 @@ namespace sky::editor {
 
     std::vector<Uuid> EditorAssetCatalog::GetDependencies(const Uuid &uuid) const
     {
-        auto *db = sky::AssetDataBase::Get();
-        if (db == nullptr) {
-            return {};
+        std::vector<Uuid> deps;
+        if (auto *db = sky::AssetDataBase::Get(); db != nullptr) {
+            if (auto source = db->FindAsset(uuid); source != nullptr) {
+                deps = source->dependencies;
+            }
         }
-        auto source = db->FindAsset(uuid);
-        return source != nullptr ? source->dependencies : std::vector<Uuid>{};
+        if (auto *assets = sky::AssetManager::Get(); assets != nullptr) {
+            std::vector<sky::AssetCatalogDep> catalogDeps;
+            if (assets->GetCatalogDependencies(uuid, catalogDeps)) {
+                for (const auto &entry : catalogDeps) {
+                    if (entry.uuid && std::find(deps.begin(), deps.end(), entry.uuid) == deps.end()) {
+                        deps.push_back(entry.uuid);
+                    }
+                }
+            }
+        }
+        return deps;
     }
 
     std::vector<Uuid> EditorAssetCatalog::GetDependents(const Uuid &uuid) const
@@ -667,18 +669,45 @@ namespace sky::editor {
         return FindByPath(path, item) && item.writable;
     }
 
-    void EditorAssetCatalog::BeginCook(const Uuid &uuid, const std::vector<std::string> &targets)
+    uint64_t EditorAssetCatalog::AllocateCookSessionId()
     {
+        return nextCookSessionId.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void EditorAssetCatalog::BeginCook(const Uuid &uuid, const std::vector<std::string> &targets, uint64_t sessionId)
+    {
+        bool changed = false;
         {
             std::lock_guard lock(stateMutex);
-            auto           &states = cookStates[uuid];
+            uint64_t        floorSession = 0;
+            if (const auto floorIt = minValidSessionId.find(uuid); floorIt != minValidSessionId.end()) {
+                floorSession = floorIt->second;
+            }
+            if (sessionId != 0 && sessionId <= floorSession) {
+                return;
+            }
+            auto &states = cookStates[uuid];
             for (const auto &target : targets) {
-                states[target].state = AssetCookState::Cooking;
-                states[target].error.clear();
+                auto &entry = states[target];
+                if (sessionId != 0) {
+                    if (entry.sessionId > sessionId) {
+                        continue;
+                    }
+                    entry.sessionId = sessionId;
+                } else if (entry.sessionId != 0) {
+                    continue;
+                }
+                entry.state = AssetCookState::Cooking;
+                entry.error.clear();
+                changed = true;
             }
         }
-        BumpRevision();
-        TrackCook(uuid);
+        if (changed) {
+            BumpRevision();
+        }
+        if (sessionId == 0) {
+            TrackCook(uuid);
+        }
     }
 
     EditorCookSettings EditorAssetCatalog::GetCookSettings(const Uuid &uuid, const std::string &target) const
@@ -697,12 +726,11 @@ namespace sky::editor {
         if (builders->GetBuilderSettingsType(source->ext) == nullptr) {
             return out;
         }
-        const auto &cookCfg  = builders->GetCookConfig();
-        const auto  override = cookCfg.GetTargetSettings(db->GetCookJson(uuid), target);
-        const auto  bundle   = cookCfg.ResolveBundleForTarget(target);
+        const auto cookCfg  = builders->GetCookConfig();
+        const auto override = cookCfg.GetTargetSettings(db->GetCookJson(uuid), target);
 
-        out.object   = builders->MakeBuilderSettings(source->ext, bundle, override);
-        out.baseline = builders->MakeBuilderSettings(source->ext, bundle, {});
+        out.object   = builders->MakeBuilderSettings(source->ext, target, override);
+        out.baseline = builders->MakeBuilderBaselineSettings(source->ext, target);
         out.type     = sky::GetTypeNode(out.object);
         return out;
     }
@@ -756,11 +784,11 @@ namespace sky::editor {
         if (!edited || edited.Info() == nullptr || !ResolveEditableCookSettings(uuid, target, schema) || !(schema == edited.Info()->registeredId)) {
             return nullptr;
         }
-        auto       *db         = sky::AssetDataBase::Get();
-        const auto  source     = db->FindAsset(uuid);
-        const auto &cookConfig = sky::AssetBuilderManager::Get()->GetCookConfig();
-        auto        before     = cookConfig.GetTargetSettings(db->GetCookJson(uuid), target);
-        auto        after      = sky::AssetBuilderManager::Get()->DiffBuilderSettings(source->ext, cookConfig.ResolveBundleForTarget(target), edited);
+        auto      *db         = sky::AssetDataBase::Get();
+        const auto source     = db->FindAsset(uuid);
+        const auto cookConfig = sky::AssetBuilderManager::Get()->GetCookConfig();
+        auto       before     = cookConfig.GetTargetSettings(db->GetCookJson(uuid), target);
+        auto       after      = sky::AssetBuilderManager::Get()->DiffBuilderSettings(source->ext, target, edited);
         if (before == after) {
             return nullptr;
         }
@@ -773,10 +801,9 @@ namespace sky::editor {
         if (!edited || edited.Info() == nullptr || !ResolveEditableCookSettings(uuid, target, schema) || !(schema == edited.Info()->registeredId)) {
             return false;
         }
-        auto       *db         = sky::AssetDataBase::Get();
-        const auto  source     = db->FindAsset(uuid);
-        const auto &cookConfig = sky::AssetBuilderManager::Get()->GetCookConfig();
-        const auto  settings   = sky::AssetBuilderManager::Get()->DiffBuilderSettings(source->ext, cookConfig.ResolveBundleForTarget(target), edited);
+        auto      *db       = sky::AssetDataBase::Get();
+        const auto source   = db->FindAsset(uuid);
+        const auto settings = sky::AssetBuilderManager::Get()->DiffBuilderSettings(source->ext, target, edited);
         return ApplyCookSettingsOverride(uuid, target, settings, schema);
     }
 
@@ -800,7 +827,14 @@ namespace sky::editor {
             cook.AddMember("settings", rapidjson::Value(rapidjson::kObjectType), allocator);
         }
         rapidjson::Value &settings = cook["settings"];
-        settings.RemoveMember(target.c_str());
+        const std::string targetLower = sky::ToLowerAscii(target);
+        for (auto it = settings.MemberBegin(); it != settings.MemberEnd();) {
+            if (sky::ToLowerAscii(std::string_view(it->name.GetString(), it->name.GetStringLength())) == targetLower) {
+                it = settings.EraseMember(it);
+            } else {
+                ++it;
+            }
+        }
 
         if (!override.empty()) {
             rapidjson::Value targetObj(rapidjson::kObjectType);
@@ -835,19 +869,26 @@ namespace sky::editor {
 
     void EditorAssetCatalog::RebuildGraph() const
     {
-        auto *db = sky::AssetDataBase::Get();
-        if (db == nullptr) {
-            return;
-        }
         sky::AssetDependencyGraph graph;
-        db->BuildDependencyGraph(graph);
+        if (auto *db = sky::AssetDataBase::Get(); db != nullptr) {
+            db->BuildDependencyGraph(graph);
+        }
+        if (auto *assets = sky::AssetManager::Get(); assets != nullptr) {
+            assets->BuildDependencyGraph(graph);
+        }
 
         std::unordered_map<Uuid, std::vector<Uuid>> reverse;
         graph.ForEach([&](const Uuid &id, const std::vector<Uuid> &deps) {
             for (const auto &dep : deps) {
-                reverse[dep].push_back(id);
+                auto &list = reverse[dep];
+                if (std::find(list.begin(), list.end(), id) == list.end()) {
+                    list.push_back(id);
+                }
             }
         });
+        for (auto &[dep, list] : reverse) {
+            std::sort(list.begin(), list.end());
+        }
 
         std::lock_guard lock(stateMutex);
         dependents = std::move(reverse);
@@ -861,9 +902,68 @@ namespace sky::editor {
         NotifyObservers();
     }
 
+    bool EditorAssetCatalog::RefreshFromDisk(std::string *error)
+    {
+        bool        ok = true;
+        std::string combinedError;
+
+        if (auto *db = sky::AssetDataBase::Get(); db != nullptr) {
+            const auto report = db->RebuildCacheFromScan();
+            if (!report.Succeeded()) {
+                ok = false;
+                if (!report.errors.empty()) {
+                    combinedError = "Asset scan failed at " + report.errors.front().path.GetStr() + ": " + report.errors.front().code.message();
+                } else {
+                    combinedError = "Asset scan failed";
+                }
+            }
+        }
+        if (auto *builders = sky::AssetBuilderManager::Get(); builders != nullptr) {
+            std::string cfgErr;
+            if (!builders->ReloadCookConfig(&cfgErr)) {
+                ok = false;
+                if (!combinedError.empty()) {
+                    combinedError += "; ";
+                }
+                combinedError += cfgErr.empty() ? "Failed to reload cook_targets.jsonc" : cfgErr;
+            }
+        }
+        if (auto *assets = sky::AssetManager::Get(); assets != nullptr) {
+            assets->RefreshProductIndex();
+        }
+        {
+            std::lock_guard lock(stateMutex);
+            for (auto it = cookStates.begin(); it != cookStates.end();) {
+                for (auto tIt = it->second.begin(); tIt != it->second.end();) {
+                    if (tIt->second.state != AssetCookState::Cooking) {
+                        if (tIt->second.sessionId != 0) {
+                            auto &floor = minValidSessionId[it->first];
+                            if (tIt->second.sessionId > floor) {
+                                floor = tIt->second.sessionId;
+                            }
+                        }
+                        tIt = it->second.erase(tIt);
+                    } else {
+                        ++tIt;
+                    }
+                }
+                if (it->second.empty()) {
+                    it = cookStates.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (error != nullptr) {
+            *error = std::move(combinedError);
+        }
+        Refresh();
+        return ok;
+    }
+
     void EditorAssetCatalog::FlushRefresh()
     {
-        if (!refreshPending.exchange(false)) {
+        if (!refreshPending.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
         Refresh();
@@ -900,19 +1000,45 @@ namespace sky::editor {
         }
     }
 
-    void EditorAssetCatalog::OnBuildFinished(const Uuid &uuid, const std::string &bundle, bool success, const std::string &error)
+    void EditorAssetCatalog::OnBuildFinished(const Uuid &uuid, const std::string &bundle, bool success, const std::string &error, uint64_t sessionId)
     {
         {
             std::lock_guard lock(stateMutex);
-            BuildState     &state = cookStates[uuid][bundle];
-            state.state           = success ? AssetCookState::Ready : AssetCookState::Failed;
-            state.error           = error;
+            uint64_t        floorSession = 0;
+            if (const auto floorIt = minValidSessionId.find(uuid); floorIt != minValidSessionId.end()) {
+                floorSession = floorIt->second;
+            }
+            if (sessionId != 0 && sessionId <= floorSession) {
+                return;
+            }
+            BuildState &state = cookStates[uuid][bundle];
+            if (sessionId != 0) {
+                if (state.sessionId > sessionId) {
+                    return;
+                }
+                state.sessionId = sessionId;
+            } else if (state.sessionId != 0) {
+                return;
+            }
+            state.state = success ? AssetCookState::Ready : AssetCookState::Failed;
+            state.error = error;
         }
         // Bumped here; views poll GetStateRevision() and re-read on the next paint. Observers are NOT
         // notified here (it would run per completion, and can run off the main thread). Instead mark a
         // pending refresh; the editor tick calls FlushRefresh() once per frame to rescan + notify.
         BumpRevision();
-        refreshPending.store(true, std::memory_order_relaxed);
+        refreshPending.store(true, std::memory_order_release);
+    }
+
+    void EditorAssetCatalog::ResetCookState(const Uuid &uuid)
+    {
+        const uint64_t floorSession = AllocateCookSessionId();
+        {
+            std::lock_guard lock(stateMutex);
+            cookStates.erase(uuid);
+            minValidSessionId[uuid] = floorSession;
+        }
+        BumpRevision();
     }
 
     class EditorAssetCatalogBinding : public sky::Singleton<EditorAssetCatalogBinding> {

@@ -12,7 +12,6 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDependencyProvider.h>
 #include <framework/asset/AssetEvent.h>
-#include <framework/asset/ICookRunner.h>
 #include <framework/asset/ISourceCatalog.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/SerializationContext.h>
@@ -60,9 +59,26 @@ namespace sky {
             }
             return normalized;
         }
+        bool DefaultProductCompression() noexcept
+        {
+#if defined(SKY_FRAMEWORK_BUILTIN_LZ4)
+            return true;
+#else
+            return false;
+#endif
+        }
     } // namespace
 
-    AssetManager::AssetManager() = default;
+    AssetManager::AssetManager() : compressProducts(DefaultProductCompression())
+    {
+    }
+
+    AssetManager::~AssetManager()
+    {
+        if (auto *builders = AssetBuilderManager::TryGet()) {
+            builders->OnAssetManagerDestroyed(this);
+        }
+    }
 
     void AssetManager::SetWorkFileSystem(const FileSystemPtr &fs)
     {
@@ -71,6 +87,7 @@ namespace sky {
 
     bool AssetManager::ResetRuntimeState()
     {
+        std::vector<FilePath> writableRoots;
         {
             std::lock_guard<std::mutex> lock(slotMutex);
             if (!pendingJobs.empty() || !pendingOwners.empty()) {
@@ -81,25 +98,77 @@ namespace sky {
             registeredForwardDeps.clear();
             reverseDeps.clear();
             changeFeed.clear();
+            assetGenerations.clear();
+            resetEpoch = nextAssetGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
         }
         {
             std::unique_lock<std::shared_mutex> bLock(bundleMutex);
-            toolBundles.clear();
+            for (const auto &bundle : bundles) {
+                if (bundle && !bundle->IsReadOnly() && bundle->GetFileSystem()) {
+                    writableRoots.push_back(bundle->GetFileSystem()->GetPath());
+                }
+            }
+            for (const auto &[key, targetFs] : cookOutputTargets) {
+                (void)key;
+                if (targetFs && !targetFs->IsReadOnly()) {
+                    writableRoots.push_back(targetFs->GetPath());
+                }
+            }
             bundles.clear();
+            cookOutputTargets.clear();
         }
-        productIndices.Clear();
+        productCatalogs.Clear();
+        if (auto *bulkIo = BulkIoService::TryGet()) {
+            bulkIo->EvictAllHandles();
+            for (const auto &root : writableRoots) {
+                bulkIo->SweepStaleGenerations(root);
+            }
+        }
         workSpace.Reset(nullptr);
         sourceCatalog     = nullptr;
-        cookRunner        = nullptr;
-        compressProducts  = false;
+        compressProducts  = DefaultProductCompression();
         compressionMethod = CompressionMethod::LZ4;
         productChangeSerial.fetch_add(1, std::memory_order_release);
         return true;
     }
 
-    bool AssetManager::ConsumeProductChanges(uint64_t &lastSerial, std::vector<Uuid> &outChanged) const
+    uint64_t AssetManager::GetAssetGenerationLocked(const Uuid &uuid) const
+    {
+        if (!uuid) {
+            return 0;
+        }
+        const auto it = assetGenerations.find(uuid);
+        return it != assetGenerations.end() ? it->second : resetEpoch;
+    }
+
+    uint64_t AssetManager::GetAssetGeneration(const Uuid &uuid) const
+    {
+        if (!uuid) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(slotMutex);
+        return GetAssetGenerationLocked(uuid);
+    }
+
+    void AssetManager::MarkProductsReplacing(std::span<const Uuid> products)
+    {
+        if (products.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(slotMutex);
+        for (const auto &id : products) {
+            if (id) {
+                assetGenerations[id] = nextAssetGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+        }
+    }
+
+    bool AssetManager::ConsumeProductChanges(uint64_t &lastSerial, std::vector<Uuid> &outChanged, std::vector<Uuid> *outDirectChanged) const
     {
         outChanged.clear();
+        if (outDirectChanged != nullptr) {
+            outDirectChanged->clear();
+        }
         if (lastSerial == productChangeSerial.load(std::memory_order_acquire)) {
             return true;
         }
@@ -113,11 +182,19 @@ namespace sky {
             return false;
         }
         std::unordered_set<Uuid> unique;
+        std::unordered_set<Uuid> uniqueDirect;
         for (const auto &entry : changeFeed) {
             if (entry.serial > lastSerial) {
                 for (const auto &id : entry.uuids) {
                     if (unique.insert(id).second) {
                         outChanged.push_back(id);
+                    }
+                }
+                if (outDirectChanged != nullptr) {
+                    for (const auto &id : entry.directUuids) {
+                        if (uniqueDirect.insert(id).second) {
+                            outDirectChanged->push_back(id);
+                        }
                     }
                 }
             }
@@ -126,36 +203,123 @@ namespace sky {
         return true;
     }
 
-    void AssetManager::SetCookRunner(ICookRunner *runner)
+    std::vector<FileSystemPtr> AssetManager::SnapshotBundleFileSystems(bool writableOnly) const
     {
-        cookRunner = runner;
-        if (cookRunner != nullptr) {
-            cookRunner->SetCompletion([this](const AssetBuildResult &result) { OnCookFinished(result); });
+        std::vector<FileSystemPtr> result;
+        std::shared_lock<std::shared_mutex> bLock(bundleMutex);
+        result.reserve(bundles.size());
+        for (const auto &bundle : bundles) {
+            if (!bundle || !bundle->GetFileSystem()) {
+                continue;
+            }
+            if (writableOnly && bundle->IsReadOnly()) {
+                continue;
+            }
+            result.push_back(bundle->GetFileSystem());
         }
+        return result;
+    }
+
+    std::vector<FileSystemPtr> AssetManager::SnapshotWritableBundleAndCookFileSystems() const
+    {
+        std::vector<FileSystemPtr>          result;
+        std::unordered_set<const IFileSystem *> seenPtrs;
+        std::shared_lock<std::shared_mutex> bLock(bundleMutex);
+        result.reserve(bundles.size() + cookOutputTargets.size());
+        for (const auto &bundle : bundles) {
+            if (!bundle || bundle->IsReadOnly() || !bundle->GetFileSystem()) {
+                continue;
+            }
+            if (seenPtrs.insert(bundle->GetFileSystem().Get()).second) {
+                result.push_back(bundle->GetFileSystem());
+            }
+        }
+        for (const auto &[key, targetFs] : cookOutputTargets) {
+            (void)key;
+            if (!targetFs || targetFs->IsReadOnly()) {
+                continue;
+            }
+            if (seenPtrs.insert(targetFs.Get()).second) {
+                result.push_back(targetFs);
+            }
+        }
+        return result;
+    }
+
+    bool AssetManager::ReadHeaderAndBindBulk(const Uuid             &uuid,
+                                             uint64_t                observedGen,
+                                             AssetProductInspection &outHeader,
+                                             BulkSliceRef           &outSlice,
+                                             BulkBackingTokenPtr    &outToken,
+                                             AssetLoadError         &outError,
+                                             bool                   &outRetry) const
+    {
+        outHeader = {};
+        outSlice  = {};
+        outToken.reset();
+        outError = AssetLoadError::None;
+        outRetry = false;
+
+        FileSystemPtr       openedBundleFs;
+        BulkBackingTokenPtr snapshotToken;
+        FilePtr             file = OpenProductForRead(uuid, openedBundleFs, snapshotToken);
+        if (!file) {
+            snapshotToken.reset();
+            outRetry = GetAssetGeneration(uuid) != observedGen;
+            outError = AssetLoadError::MissingProduct;
+            return false;
+        }
+
+        AssetProductInspection header;
+        if (!ProductCodec::ReadPrefixAndHeader(file, uuid, header) || !header.payload) {
+            file.Reset(nullptr);
+            snapshotToken.reset();
+            outRetry = GetAssetGeneration(uuid) != observedGen;
+            outError = AssetLoadError::CorruptProduct;
+            return false;
+        }
+
+        if (header.bulkSize != 0) {
+            bool bound = false;
+            if (snapshotToken) {
+                file.Reset(nullptr);
+                bound = BulkIoService::Get()->FinalizeLooseSnapshot(snapshotToken, header.bulkOffset, header.bulkSize, header.bulkChecksum,
+                                                                    observedGen, outSlice);
+                if (bound) {
+                    outToken = std::move(snapshotToken);
+                } else {
+                    snapshotToken.reset();
+                }
+            } else {
+                bound = BulkIoService::Get()->BindProductBulk(openedBundleFs, std::move(file), uuid, header.bulkOffset, header.bulkSize,
+                                                              header.bulkChecksum, observedGen, outSlice, outToken);
+            }
+            if (!bound) {
+                outRetry = GetAssetGeneration(uuid) != observedGen;
+                outError = AssetLoadError::CorruptProduct;
+                return false;
+            }
+        } else {
+            file.Reset(nullptr);
+            snapshotToken.reset();
+        }
+
+        outHeader = std::move(header);
+        return true;
     }
 
     void AssetManager::RefreshProductIndex()
     {
-        std::vector<FileSystemPtr> bundleFsList;
-        {
-            std::shared_lock<std::shared_mutex> bLock(bundleMutex);
-            bundleFsList.reserve(bundles.size());
-            for (const auto &bundle : bundles) {
-                bundleFsList.push_back(bundle->GetFileSystem());
-            }
-        }
-        for (const auto &bundleFs : bundleFsList) {
-            productIndices.Invalidate(bundleFs);
-            (void)productIndices.Get(bundleFs);
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            productCatalogs.Invalidate(bundleFs);
+            (void)productCatalogs.Get(bundleFs);
         }
     }
 
     void AssetManager::OnCookFinished(const AssetBuildResult &result)
     {
-        if (result.retCode == AssetBuildRetCode::SUCCESS) {
-            RefreshProductIndex();
-        }
         std::vector<Uuid> members;
+        std::vector<Uuid> unnotified;
         {
             std::lock_guard<std::mutex> lock(slotMutex);
             const auto                  pending = pendingOwners.find(result.uuid.ToString() + "#" + result.target);
@@ -163,19 +327,30 @@ namespace sky {
                 return;
             }
             pendingOwners.erase(pending);
+            bool ownerChecked = false;
             for (const auto &[id, job] : pendingJobs) {
                 if (job.owner == result.uuid && job.targets.contains(result.target)) {
                     members.push_back(id);
+                    if (result.retCode == AssetBuildRetCode::SUCCESS) {
+                        if (GetAssetGenerationLocked(id) == job.dispatchGeneration) {
+                            unnotified.push_back(id);
+                        }
+                        if (!ownerChecked) {
+                            ownerChecked = true;
+                            if (id != result.uuid && GetAssetGenerationLocked(result.uuid) == job.ownerDispatchGeneration) {
+                                unnotified.push_back(result.uuid);
+                            }
+                        }
+                    }
                 }
             }
         }
         if (sourceCatalog) {
             sourceCatalog->RefreshOwner(result.uuid);
         }
-        if (result.retCode == AssetBuildRetCode::SUCCESS) {
-            std::vector<Uuid> changed = members;
-            changed.push_back(result.uuid);
-            NotifyProductsChanged(changed);
+        if (result.retCode == AssetBuildRetCode::SUCCESS && !unnotified.empty()) {
+            RefreshProductIndex();
+            NotifyProductsChanged(unnotified);
         }
         for (const auto &member : members) {
             auto completed = result;
@@ -186,15 +361,89 @@ namespace sky {
 
     void AssetManager::CompleteCookMember(const AssetBuildResult &result)
     {
-        const bool cookSucceeded = result.retCode == AssetBuildRetCode::SUCCESS;
-        const bool sourceExists  = !sourceCatalog || sourceCatalog->Exists(result.uuid);
-        const auto file          = (cookSucceeded && sourceExists) ? OpenFile(result.uuid) : FilePtr{};
-        const bool produced      = file != nullptr;
+        constexpr int  MAX_GENERATION_RETRIES = 4;
+        const bool     cookSucceeded          = result.retCode == AssetBuildRetCode::SUCCESS;
+        const bool     sourceExists           = !sourceCatalog || sourceCatalog->Exists(result.uuid);
+        AssetLoadError failError              = cookSucceeded ? AssetLoadError::MissingProduct : AssetLoadError::CookFailed;
 
         AssetLoadBarrierPtr completion;
         AssetPtr            placeholder;
-        Uuid        owner;
-        {
+        Uuid                owner;
+        IStreamArchivePtr   payload;
+        BulkSliceRef        bulkSlice;
+        BulkBackingTokenPtr bulkToken;
+        bool                scheduled = false;
+
+        if (cookSucceeded && sourceExists) {
+            for (int attempt = 0; attempt < MAX_GENERATION_RETRIES; ++attempt) {
+                const uint64_t         observedGen = GetAssetGeneration(result.uuid);
+                AssetProductInspection header;
+                BulkSliceRef           candidateSlice;
+                BulkBackingTokenPtr    candidateToken;
+                AssetLoadError         readErr = AssetLoadError::None;
+                bool                   retry   = false;
+                if (!ReadHeaderAndBindBulk(result.uuid, observedGen, header, candidateSlice, candidateToken, readErr, retry)) {
+                    if (retry) {
+                        continue;
+                    }
+                    if (readErr == AssetLoadError::CorruptProduct) {
+                        failError = AssetLoadError::CorruptProduct;
+                    }
+                    break;
+                }
+
+                bool generationMismatch = false;
+                bool missingPendingJob  = false;
+                {
+                    std::lock_guard<std::mutex> lock(slotMutex);
+                    const auto                  iter = pendingJobs.find(result.uuid);
+                    if (iter == pendingJobs.end() || iter->second.requestId != result.requestId ||
+                        !iter->second.targets.contains(result.target)) {
+                        missingPendingJob = true;
+                    } else if (GetAssetGenerationLocked(result.uuid) != observedGen) {
+                        generationMismatch = true;
+                    } else {
+                        iter->second.targets.erase(result.target);
+                        owner       = iter->second.owner;
+                        completion  = std::move(iter->second.completion);
+                        placeholder = std::move(iter->second.placeholder);
+                        pendingJobs.erase(iter);
+
+                        if (!placeholder || placeholder->GetStatus() != AssetBase::Status::LOADING) {
+                            break;
+                        }
+                        if (placeholder->GetType() != Name(header.type.c_str())) {
+                            failError = AssetLoadError::TypeMismatch;
+                            if (const auto aIt = assets.find(result.uuid); aIt != assets.end() && aIt->second.lock() == placeholder) {
+                                assets.erase(aIt);
+                            }
+                        } else {
+                            placeholder->revision        = GetProductChangeSerial() + 1;
+                            placeholder->generation      = observedGen;
+                            placeholder->dependencies    = header.dependencies;
+                            placeholder->dependencyFlags = header.dependencyFlags;
+                            UpdateRegisteredDepsLocked(result.uuid, header.dependencies);
+                            assets[result.uuid] = placeholder;
+                            payload             = std::move(header.payload);
+                            bulkSlice           = candidateSlice;
+                            bulkToken           = std::move(candidateToken);
+                            scheduled           = true;
+                        }
+                    }
+                }
+                if (missingPendingJob) {
+                    candidateToken.reset();
+                    return;
+                }
+                if (generationMismatch) {
+                    candidateToken.reset();
+                    continue;
+                }
+                break;
+            }
+        }
+
+        if (!scheduled && !placeholder && !completion) {
             std::lock_guard<std::mutex> lock(slotMutex);
             const auto                  iter = pendingJobs.find(result.uuid);
             if (iter == pendingJobs.end()) {
@@ -203,39 +452,30 @@ namespace sky {
             if (iter->second.requestId != result.requestId || !iter->second.targets.erase(result.target)) {
                 return;
             }
-            if (!(produced || iter->second.targets.empty())) {
+            if (!iter->second.targets.empty()) {
                 return;
             }
             owner       = iter->second.owner;
             completion  = std::move(iter->second.completion);
             placeholder = std::move(iter->second.placeholder);
             pendingJobs.erase(iter);
-        }
-
-        bool           scheduled = false;
-        AssetLoadError failError = cookSucceeded ? AssetLoadError::MissingProduct : AssetLoadError::CookFailed;
-        if (produced && placeholder) {
-            AssetProductInspection header;
-            if (!ProductCodec::ReadPrefixAndHeader(file, result.uuid, header) || !header.payload) {
-                failError = AssetLoadError::CorruptProduct;
-            } else if (placeholder->GetType() != Name(header.type.c_str())) {
-                failError = AssetLoadError::TypeMismatch;
-            } else {
-                placeholder->revision = GetProductChangeSerial() + 1;
-                placeholder->BindProductBulk(file, header.bulkOffset, header.bulkSize);
-                {
-                    std::lock_guard<std::mutex> lock(slotMutex);
-                    placeholder->dependencies = header.dependencies;
-                    UpdateRegisteredDepsLocked(result.uuid, header.dependencies);
+            if (placeholder) {
+                if (const auto aIt = assets.find(result.uuid); aIt != assets.end() && aIt->second.lock() == placeholder) {
+                    assets.erase(aIt);
                 }
-                ScheduleAssetDecode(placeholder, std::move(header.payload), completion);
-                scheduled = true;
             }
         }
-        if (!scheduled && placeholder) {
-            FinalizeLoad(std::move(placeholder), false, failError, completion);
-        } else if (!scheduled && completion) {
-            AssetExecutor::Get()->CompleteLoadBarrier(completion);
+
+        if (scheduled && placeholder) {
+            placeholder->BindBulkSlice(bulkSlice, std::move(bulkToken));
+            ScheduleAssetDecode(placeholder, std::move(payload), completion);
+        } else {
+            bulkToken.reset();
+            if (placeholder) {
+                FinalizeLoad(std::move(placeholder), false, failError, completion);
+            } else if (completion) {
+                AssetExecutor::Get()->CompleteLoadBarrier(completion);
+            }
         }
         if (owner != result.uuid) {
             auto childResult = result;
@@ -244,7 +484,7 @@ namespace sky {
                 childResult.error   = "owner cook did not produce a readable child product";
             }
             ThreadDispatcher::Get()->PostToMain(
-                [childResult]() { AsseEvent::BroadCast(childResult.uuid, &IAssetEvent::OnAssetBuildFinished, childResult); });
+                [childResult]() { AssetEvent::BroadCast(childResult.uuid, &IAssetEvent::OnAssetBuildFinished, childResult); });
         }
     }
 
@@ -253,41 +493,133 @@ namespace sky {
         if (!bundle) {
             return;
         }
-        FileSystemPtr fs = bundle->GetFileSystem();
+        const FileSystemPtr    fs  = bundle->GetFileSystem();
+        const ProductBundleKey key = bundle->GetKey();
         {
             std::unique_lock<std::shared_mutex> bLock(bundleMutex);
+            if (!key.empty()) {
+                cookOutputTargets.erase(key);
+            }
             bundles.emplace_back(bundle);
         }
-        (void)productIndices.Get(fs);
+        if (fs && !fs->IsReadOnly()) {
+            (void)RecoverPendingProductTransaction(fs, true, false);
+            BulkIoService::Get()->SweepStaleGenerations(fs->GetPath());
+        }
+        (void)productCatalogs.Get(fs);
     }
 
-    ProductStatus AssetManager::EnsureAssetProductBundle(const NativeFileSystemPtr &directory, const ProductBundleKey &key)
+    void AssetManager::MountOrReplaceProductBundle(const FileSystemPtr &fs, const ProductBundleKey &key)
     {
-        if (!directory || key.empty() || directory->GetPath().GetStr().empty() || directory->IsReadOnly()) {
-            return {ProductError::InvalidData, "Tool product bundle requires a key and writable directory"};
+        if (!fs || key.empty()) {
+            return;
         }
+        FileSystemPtr replacedFs;
+        bool          unchanged = false;
         {
             std::unique_lock<std::shared_mutex> bLock(bundleMutex);
-            bool                                reused = false;
-            for (const auto &bundle : bundles) {
-                if (bundle->GetKey() != key) {
-                    continue;
+            cookOutputTargets.erase(key);
+            bool replaced = false;
+            for (auto &bundle : bundles) {
+                if (bundle && bundle->GetKey() == key) {
+                    if (bundle->GetFileSystem().Get() == fs.Get()) {
+                        unchanged = true;
+                    } else {
+                        replacedFs = bundle->GetFileSystem();
+                        bundle     = std::make_unique<AssetProductBundle>(fs, key);
+                    }
+                    replaced = true;
+                    break;
                 }
-                const auto owned = toolBundles.find(key);
-                if (reused || owned == toolBundles.end() || owned->second != bundle.get() || bundle->GetFileSystem()->IsReadOnly() ||
-                    bundle->GetFileSystem()->GetPath() != directory->GetPath()) {
-                    return {ProductError::OwnerConflict, "Product bundle key already belongs to a different directory or layout"};
-                }
-                reused = true;
             }
-            if (reused) {
-                return {};
+            if (!replaced) {
+                bundles.emplace_back(std::make_unique<AssetProductBundle>(fs, key));
             }
-            bundles.emplace_back(std::make_unique<AssetProductBundle>(directory, key));
-            toolBundles.emplace(key, bundles.back().get());
         }
-        (void)productIndices.Get(directory);
-        return {};
+        if (unchanged) {
+            return;
+        }
+        if (replacedFs) {
+            productCatalogs.Invalidate(replacedFs);
+        }
+        if (!fs->IsReadOnly()) {
+            (void)RecoverPendingProductTransaction(fs, true, false);
+            BulkIoService::Get()->SweepStaleGenerations(fs->GetPath());
+        }
+        productCatalogs.Invalidate(fs);
+        (void)productCatalogs.Get(fs);
+    }
+
+    void AssetManager::UnmountProductBundle(const ProductBundleKey &key)
+    {
+        if (key.empty()) {
+            return;
+        }
+        std::vector<FileSystemPtr> removed;
+        {
+            std::unique_lock<std::shared_mutex> bLock(bundleMutex);
+            for (auto it = bundles.begin(); it != bundles.end();) {
+                if (*it && (*it)->GetKey() == key) {
+                    if ((*it)->GetFileSystem()) {
+                        removed.push_back((*it)->GetFileSystem());
+                    }
+                    it = bundles.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto &fs : removed) {
+            productCatalogs.Invalidate(fs);
+        }
+    }
+
+    void AssetManager::RegisterCookOutputTarget(const ProductBundleKey &key, const FileSystemPtr &fs)
+    {
+        if (key.empty() || !fs) {
+            return;
+        }
+        bool changed = false;
+        {
+            std::unique_lock<std::shared_mutex> bLock(bundleMutex);
+            auto                               &slot = cookOutputTargets[key];
+            if (slot.Get() != fs.Get()) {
+                slot    = fs;
+                changed = true;
+            }
+        }
+        if (changed && !fs->IsReadOnly()) {
+            (void)RecoverPendingProductTransaction(fs, true, false);
+            BulkIoService::Get()->SweepStaleGenerations(fs->GetPath());
+        }
+    }
+
+    void AssetManager::UnregisterCookOutputTarget(const ProductBundleKey &key)
+    {
+        if (key.empty()) {
+            return;
+        }
+        FileSystemPtr removed;
+        {
+            std::unique_lock<std::shared_mutex> bLock(bundleMutex);
+            if (const auto it = cookOutputTargets.find(key); it != cookOutputTargets.end()) {
+                removed = it->second;
+                cookOutputTargets.erase(it);
+            }
+        }
+        if (removed) {
+            productCatalogs.Invalidate(removed);
+        }
+    }
+
+    void AssetManager::NotifyProductsPublished(std::span<const Uuid> products, const FileSystemPtr &changedBundleFs)
+    {
+        if (!products.empty()) {
+            NotifyProductsChanged(products, changedBundleFs);
+        } else if (changedBundleFs) {
+            productCatalogs.Invalidate(changedBundleFs);
+            (void)productCatalogs.Get(changedBundleFs);
+        }
     }
 
     AssetPtr AssetManager::FindAsset(const Uuid &uuid) const
@@ -341,301 +673,31 @@ namespace sky {
         if (!file) {
             return {ProductError::NotFound, "product file unavailable"};
         }
-        return ProductCodec::VerifyFullProduct(file, uuid, out);
-    }
-
-    struct AssetManager::TransientAdmissionBatch {
-        std::vector<AssetPtr>            candidate;
-        std::vector<std::vector<size_t>> dependencies;
-        std::vector<std::vector<size_t>> users;
-        std::vector<size_t>              ordered;
-        AssetAdmissionStats              measured;
-    };
-
-    ProductStatus
-    AssetManager::AdmitTransientProducts(std::span<const AssetPtr> products, std::vector<AssetPtr> &out, AssetAdmissionStats *stats) const
-    {
-        TransientAdmissionBatch batch;
-        if (const auto status = ValidateTransientBatch(products, batch); !status) {
+        AssetProductInspection inspected;
+        if (const auto status = ProductCodec::VerifyFullProduct(file, uuid, inspected); !status) {
             return status;
         }
-        if (const auto status = TopologicalTransientAdmission(batch); !status) {
-            return status;
-        }
-        PublishTransientAdmission(batch, out, stats);
-        return {};
-    }
-
-    ProductStatus AssetManager::ValidateTransientBatch(std::span<const AssetPtr> products, TransientAdmissionBatch &batch) const
-    {
-        std::shared_lock<std::shared_mutex> hLock(handlerMutex);
-        auto                               &measured   = batch.measured;
-        constexpr uint64_t                  MAX_HEADER = 256ULL * 1024 * 1024;
-        constexpr uint64_t                  MAX_BULK   = 512ULL * 1024 * 1024;
-        constexpr uint64_t                  MAX_TOTAL  = 1024ULL * 1024 * 1024;
-        if (products.empty() || products.size() > 4096) {
-            return {ProductError::InvalidData, "Transient admission requires between 1 and 4096 products"};
-        }
-
-        std::unordered_map<Uuid, size_t> positions;
-        uint64_t                         retainedBytes = 0;
-        for (size_t i = 0; i < products.size(); ++i) {
-            const auto &product = products[i];
-            if (!product || !product->uuid || !product->revision || product->type.GetStr().empty() || product->type.GetStr().size() > 4096 ||
-                product->status.load() != AssetBase::Status::INITIAL || product->bulkFile != nullptr || product->ownedBulk != nullptr ||
-                !product->depAssets.empty() || product->GetWaitHandle().valid() || !positions.emplace(product->uuid, i).second) {
-                return {ProductError::InvalidData, "Transient admission requires unique, fresh build assets"};
-            }
-            const auto handler = assetHandlers.find(product->type);
-            if (handler == assetHandlers.end() || product->constructionOwner != handler->second->constructionOwner) {
-                return {ProductError::OwnerConflict, "Transient asset was not created by its current registered handler"};
-            }
-            const auto bulk = product->GetBuildBulk();
-            if ((!product->bulk.empty() && product->immutableBulk) || bulk.size() > MAX_BULK || bulk.size() > MAX_TOTAL - retainedBytes ||
-                product->dependencies.size() > 4096) {
-                return {ProductError::InvalidData, "Transient product bulk or dependency count exceeds its budget"};
-            }
-            retainedBytes += bulk.size();
-        }
-
-        auto &candidate    = batch.candidate;
-        auto &dependencies = batch.dependencies;
-        auto &users        = batch.users;
-        candidate.reserve(products.size());
-        dependencies.resize(products.size());
-        users.resize(products.size());
-        for (size_t i = 0; i < products.size(); ++i) {
-            const auto &product  = products[i];
-            const auto &handler  = assetHandlers.at(product->type);
-            const auto  validate = [&](const AssetPtr &asset, std::vector<AssetProductReference> &references) -> ProductStatus {
-                const auto   &sealed = product->immutableBulk;
-                ProductStatus validation;
-                bool          reused = false;
-                if (sealed && sealed->validationOwner == handler->constructionOwner) {
-                    std::vector<uint8_t> key;
-                    const auto           status = handler->TransientBulkKey(asset, key);
-                    if (status && key == sealed->validationKey) {
-                        validation = handler->ValidateTransientMetadata(asset, sealed->Bytes().size(), references);
-                        reused     = true;
-                    } else if (!status && status.error != ProductError::Unsupported) {
-                        return status;
-                    }
+        inspected.bulkFile = file;
+        {
+            std::shared_lock<std::shared_mutex> hLock(handlerMutex);
+            const auto                          found = assetHandlers.find(Name(inspected.type.c_str()));
+            if (found != assetHandlers.end() && found->second && inspected.payload) {
+                const auto pos             = inspected.payload->GetStream().tellg();
+                auto       validationAsset = found->second->CreateAsset();
+                if (!validationAsset) {
+                    return {ProductError::InvalidData, "product handler failed to create validation asset"};
                 }
-                if (!reused) {
-                    if (!product->GetBuildBulk().empty()) {
-                        ++measured.fullBulkValidations;
-                    }
-                    validation = handler->ValidateTransient(asset, product->GetBuildBulk(), references);
+                validationAsset->SetUuid(uuid);
+                validationAsset->SetType(Name(inspected.type.c_str()));
+                if (!found->second->Load(*inspected.payload, validationAsset) ||
+                    !found->second->ValidateProductBulk(*validationAsset, inspected.bulkSize)) {
+                    return {ProductError::InvalidData, "product payload or bulk layout failed handler validation"};
                 }
-                if (!validation) {
-                    validation.message = product->uuid.ToString() + ": " + validation.message;
-                    return validation;
-                }
-                if (references.size() > 4096) {
-                    return {ProductError::InvalidData, "Transient asset reference count exceeds its budget"};
-                }
-                return {};
-            };
-            std::vector<AssetProductReference> references;
-            if (const auto status = validate(product, references); !status) {
-                return status;
-            }
-
-            OMemoryArchive header;
-            if (!handler->SaveChecked(header, product) || !header.Size() || header.Size() > MAX_HEADER || header.Size() > MAX_TOTAL - retainedBytes) {
-                return {ProductError::InvalidData, "Transient asset failed checked serialization or exceeded its payload budget"};
-            }
-            retainedBytes += header.Size();
-            const auto ready = handler->CreateAsset();
-            if (!ready || ready == product || ready.use_count() != 1 || ready->GetStatus() != AssetBase::Status::INITIAL ||
-                ready->constructionOwner || ready->bulkFile != nullptr || ready->ownedBulk != nullptr || ready->immutableBulk ||
-                !ready->bulk.empty() || !ready->dependencies.empty() || !ready->depAssets.empty() || ready->GetWaitHandle().valid()) {
-                return {ProductError::OwnerConflict, "Transient handler did not create a fresh independent destination"};
-            }
-            ready->constructionOwner = handler->constructionOwner;
-            ready->uuid              = product->uuid;
-            ready->type              = product->type;
-            IMemoryArchive payload(header.Data(), header.Size());
-            if (!handler->Load(payload, ready) || payload.GetStream().tellg() != static_cast<std::streamoff>(header.Size())) {
-                return {ProductError::InvalidData, "Transient encoded payload failed complete handler validation"};
-            }
-            if (ready->GetStatus() != AssetBase::Status::INITIAL || ready->GetWaitHandle().valid() ||
-                ready->uuid != product->uuid || ready->type != product->type || ready->constructionOwner != handler->constructionOwner ||
-                ready->immutableBulk || ready->bulkFile != nullptr || ready->ownedBulk != nullptr || !ready->bulk.empty() ||
-                !ready->dependencies.empty() || !ready->depAssets.empty()) {
-                return {ProductError::InvalidData, "Transient handler load modified task, dependency or readiness state"};
-            }
-            std::vector<AssetProductReference> decodedReferences;
-            if (const auto status = validate(ready, decodedReferences); !status) {
-                return status;
-            }
-
-            const auto collect = [&](const std::vector<AssetProductReference> &source, std::unordered_map<Uuid, std::string> &result) {
-                for (const auto &reference : source) {
-                    if (!reference.uuid || reference.uuid == product->uuid || reference.type.empty() || reference.type.size() > 4096 ||
-                        reference.type.find('\0') != std::string::npos) {
-                        return false;
-                    }
-                    const auto [entry, inserted] = result.emplace(reference.uuid, reference.type);
-                    if (!inserted && entry->second != reference.type) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-            std::unordered_map<Uuid, std::string> before, after;
-            if (!collect(references, before) || !collect(decodedReferences, after) || before != after) {
-                return {ProductError::InvalidData, "Transient asset references are invalid or changed during serialization"};
-            }
-            std::unordered_set<Uuid> declared;
-            for (const auto &dependency : product->dependencies) {
-                const auto actual = after.find(dependency);
-                const auto target = positions.find(dependency);
-                if (!dependency || dependency == product->uuid || !declared.insert(dependency).second || actual == after.end() ||
-                    target == positions.end() || products[target->second]->type.GetStr() != actual->second) {
-                    return {ProductError::InvalidData, "Transient dependency is missing, duplicated, mistyped or not used by its asset"};
-                }
-                dependencies[i].push_back(target->second);
-                users[target->second].push_back(i);
-            }
-            if (declared.size() != after.size()) {
-                return {ProductError::InvalidData, "Transient asset has undeclared product references"};
-            }
-            ready->revision     = product->revision;
-            ready->dependencies = product->dependencies;
-            if (product->immutableBulk) {
-                ready->immutableBulk = product->immutableBulk;
-            } else if (!product->bulk.empty()) {
-                auto sealed   = std::shared_ptr<ImmutableAssetBulk>(new ImmutableAssetBulk());
-                sealed->bytes = product->bulk;
-                measured.copiedBulkBytes += product->bulk.size();
-                ready->immutableBulk = std::move(sealed);
-            }
-            candidate.push_back(ready);
-        }
-
-        return {};
-    }
-
-    ProductStatus AssetManager::TopologicalTransientAdmission(TransientAdmissionBatch &batch)
-    {
-        std::vector<size_t> remaining(batch.candidate.size());
-        auto               &ordered = batch.ordered;
-        ordered.reserve(batch.candidate.size());
-        for (size_t i = 0; i < batch.candidate.size(); ++i) {
-            remaining[i] = batch.dependencies[i].size();
-            if (!remaining[i]) {
-                ordered.push_back(i);
+                inspected.payload->GetStream().clear();
+                inspected.payload->GetStream().seekg(pos);
             }
         }
-        for (size_t cursor = 0; cursor < ordered.size(); ++cursor) {
-            for (const auto user : batch.users[ordered[cursor]]) {
-                if (--remaining[user] == 0) {
-                    ordered.push_back(user);
-                }
-            }
-        }
-        if (ordered.size() != batch.candidate.size()) {
-            return {ProductError::InvalidData, "Transient dependency graph contains a cycle"};
-        }
-        return {};
-    }
-
-    void AssetManager::PublishTransientAdmission(TransientAdmissionBatch &batch, std::vector<AssetPtr> &out, AssetAdmissionStats *stats)
-    {
-        for (const auto index : batch.ordered) {
-            for (const auto dependency : batch.dependencies[index]) {
-                batch.candidate[index]->depAssets.push_back(batch.candidate[dependency]);
-            }
-            batch.candidate[index]->status.store(AssetBase::Status::LOADED);
-        }
-        out = std::move(batch.candidate);
-        if (stats) {
-            *stats = batch.measured;
-        }
-    }
-
-    ProductStatus AssetManager::SealTransientBulk(const AssetPtr &product, std::shared_ptr<const ImmutableAssetBulk> &out) const
-    {
-        std::shared_lock<std::shared_mutex> hLock(handlerMutex);
-        if (!product || !product->uuid || product->GetStatus() != AssetBase::Status::INITIAL || product->bulkFile != nullptr ||
-            product->ownedBulk != nullptr || product->immutableBulk || product->GetWaitHandle().valid() ||
-            !product->depAssets.empty() || product->bulk.empty() || product->bulk.size() > 512ULL * 1024 * 1024) {
-            return {ProductError::InvalidData, "Bulk sealing requires an exclusively owned fresh build payload within budget"};
-        }
-        const auto handler = assetHandlers.find(product->type);
-        if (handler == assetHandlers.end() || product->constructionOwner != handler->second->constructionOwner) {
-            return {ProductError::OwnerConflict, "Bulk sealing requires the current registered construction owner"};
-        }
-        auto                               candidate = std::shared_ptr<ImmutableAssetBulk>(new ImmutableAssetBulk());
-        candidate->bytes                             = product->bulk;
-        std::vector<AssetProductReference> references;
-        if (const auto status = handler->second->ValidateTransient(product, candidate->Bytes(), references); !status) {
-            return status;
-        }
-        std::vector<uint8_t> key;
-        const auto           status = handler->second->TransientBulkKey(product, key);
-        if (!status && status.error != ProductError::Unsupported) {
-            return status;
-        }
-        if (status) {
-            if (key.empty() || key.size() > 1024 * 1024) {
-                return {ProductError::InvalidData, "Bulk validation key exceeds its exact metadata budget"};
-            }
-            std::vector<AssetProductReference> metadataReferences;
-            if (const auto checked = handler->second->ValidateTransientMetadata(product, candidate->Bytes().size(), metadataReferences); !checked) {
-                return checked;
-            }
-            if (references.size() != metadataReferences.size() ||
-                !std::equal(references.begin(), references.end(), metadataReferences.begin(),
-                            [](const auto &a, const auto &b) { return a.uuid == b.uuid && a.type == b.type; })) {
-                return {ProductError::InvalidData, "Metadata and complete bulk validation report different references"};
-            }
-            candidate->validationKey   = std::move(key);
-            candidate->validationOwner = handler->second->constructionOwner;
-        }
-        out = std::move(candidate);
-        return {};
-    }
-
-    ProductStatus AssetManager::CloneBuildAsset(const AssetPtr &product, const Uuid &id, AssetPtr &out) const
-    {
-        std::shared_lock<std::shared_mutex> hLock(handlerMutex);
-        if (!product || !id || !product->revision || product->GetStatus() != AssetBase::Status::LOADED || !product->bulk.empty() ||
-            ((product->bulkFile != nullptr || product->ownedBulk != nullptr) && !product->immutableBulk)) {
-            return {ProductError::InvalidData, "Transient clone requires a ready product with an immutable in-memory bulk"};
-        }
-        const auto handler = assetHandlers.find(product->type);
-        if (handler == assetHandlers.end() || product->constructionOwner != handler->second->constructionOwner) {
-            return {ProductError::OwnerConflict, "Transient clone requires the current registered construction owner"};
-        }
-        OMemoryArchive header;
-        if (!handler->second->SaveChecked(header, product) || !header.Size() || header.Size() > 256ULL * 1024 * 1024) {
-            return {ProductError::InvalidData, "Transient clone metadata cannot be encoded within budget"};
-        }
-        const auto candidate = handler->second->CreateAsset();
-        if (!candidate || candidate == product || candidate.use_count() != 1 || candidate->GetStatus() != AssetBase::Status::INITIAL ||
-            candidate->immutableBulk || candidate->bulkFile != nullptr || candidate->ownedBulk != nullptr || !candidate->bulk.empty() ||
-            !candidate->dependencies.empty() || !candidate->depAssets.empty() || candidate->GetWaitHandle().valid()) {
-            return {ProductError::OwnerConflict, "Transient clone handler returned a non-fresh destination"};
-        }
-        candidate->constructionOwner = handler->second->constructionOwner;
-        candidate->SetUuid(id);
-        candidate->SetType(product->type);
-        IMemoryArchive payload(header.Data(), header.Size());
-        if (!handler->second->Load(payload, candidate) || payload.GetStream().tellg() != static_cast<std::streamoff>(header.Size()) ||
-            candidate->GetStatus() != AssetBase::Status::INITIAL || candidate->GetWaitHandle().valid() ||
-            candidate->uuid != id || candidate->type != product->type || candidate->constructionOwner != handler->second->constructionOwner ||
-            candidate->immutableBulk || candidate->bulkFile != nullptr || candidate->ownedBulk != nullptr || !candidate->bulk.empty() ||
-            !candidate->dependencies.empty() || !candidate->depAssets.empty()) {
-            return {ProductError::InvalidData, "Transient clone failed complete metadata decoding"};
-        }
-        candidate->dependencies  = product->dependencies;
-        candidate->immutableBulk = product->immutableBulk;
-        if (id == product->uuid) {
-            candidate->revision = product->revision;
-        }
-        out = candidate;
+        out = std::move(inspected);
         return {};
     }
 
@@ -694,31 +756,44 @@ namespace sky {
             slot = std::make_shared<InFlightLoad>();
             weak = slot;
         }
+        ++slot->waiters;
         return slot;
     }
 
     void AssetManager::ReleaseLoadSlot(const Uuid &uuid, const std::shared_ptr<InFlightLoad> &slot)
     {
         std::lock_guard<std::mutex> lock(slotMutex);
-        const auto                  found = inflightSlots.find(uuid);
+        if (slot && slot->waiters > 0) {
+            --slot->waiters;
+        }
+        const auto found = inflightSlots.find(uuid);
         if (found != inflightSlots.end()) {
-            if (const auto locked = found->second.lock(); !locked || locked == slot) {
-                if (slot.use_count() <= 2) {
-                    inflightSlots.erase(found);
-                }
+            const auto locked = found->second.lock();
+            if (!locked || (locked == slot && slot->waiters == 0)) {
+                inflightSlots.erase(found);
             }
         }
     }
 
     std::shared_ptr<AssetLoadRequest> AssetManager::LoadAssetAsync(const Uuid &uuid, AssetLoadPolicy policy)
     {
+        return LoadAssetAsync(uuid, policy, {});
+    }
+
+    std::shared_ptr<AssetLoadRequest>
+    AssetManager::LoadAssetAsync(const Uuid &uuid, AssetLoadPolicy policy, AssetLoadCallback onResolved)
+    {
         auto request = std::make_shared<AssetLoadRequest>();
         // Runs on ioPool so calling thread performs zero disk I/O and multiple async loads run in parallel.
-        AssetExecutor::Get()->SubmitIoTask([this, request, uuid, policy]() {
-            AssetLoadError err = AssetLoadError::None;
-            request->asset     = LoadAsset(uuid, policy, &err);
-            request->error     = err;
+        AssetExecutor::Get()->SubmitIoTask([this, request, uuid, policy, cb = std::move(onResolved)]() mutable {
+            AssetLoadError err   = AssetLoadError::None;
+            AssetPtr       asset = LoadAsset(uuid, policy, &err);
+            request->asset       = asset;
+            request->error       = err;
             request->resolved.store(true, std::memory_order_release);
+            if (cb) {
+                cb(std::move(asset), err);
+            }
         });
         return request;
     }
@@ -755,7 +830,6 @@ namespace sky {
             bool        schedule = false;
             Uuid        owner;
             std::string target;
-            std::string sourcePath;
             Uuid        requestId;
         };
 
@@ -780,112 +854,143 @@ namespace sky {
 
             std::unique_lock<std::mutex> slotLock(slot->mutex);
 
-            if (auto cached = FindAsset(uuid); cached && (cached->IsLoaded() || cached->GetStatus() == AssetBase::Status::LOADING)) {
-                return cached;
-            }
+            constexpr int MAX_GENERATION_RETRIES = 4;
+            for (int attempt = 0; attempt < MAX_GENERATION_RETRIES; ++attempt) {
+                if (auto cached = FindAsset(uuid); cached && (cached->IsLoaded() || cached->GetStatus() == AssetBase::Status::LOADING)) {
+                    return cached;
+                }
 
-            const auto file = OpenFile(uuid);
-            if (!file) {
-                if (policy != AssetLoadPolicy::AllowCook) {
-                    setError(AssetLoadError::MissingProduct);
-                    return {};
-                }
-                if (sourceCatalog == nullptr || !sourceCatalog->Exists(uuid)) {
-                    LOG_E(TAG, "Asset file missing %s", uuid.ToString().c_str());
-                    setError(AssetLoadError::MissingProduct);
-                    return {};
-                }
-                std::string type;
-                if (!sourceCatalog->GetType(uuid, type)) {
-                    LOG_E(TAG, "No handler type for asset %s", uuid.ToString().c_str());
-                    setError(AssetLoadError::MissingHandler);
-                    return {};
-                }
-                std::string target;
-                (void)sourceCatalog->GetTarget(uuid, target);
-                Uuid owner;
-                if (!sourceCatalog->GetOwner(uuid, owner)) {
-                    setError(AssetLoadError::MissingProduct);
-                    return {};
-                }
-                AssetPtr loading = CreateBuildAsset(uuid, Name(type.c_str()));
-                if (!loading) {
-                    setError(AssetLoadError::MissingHandler);
-                    return {};
-                }
-                std::string sourcePath;
-                (void)sourceCatalog->GetSourcePath(owner, sourcePath);
-
-                // Register placeholder and pending cook atomically while holding slotLock, then release
-                // slotLock before submitting the cook so synchronous cook callbacks cannot deadlock.
-                {
-                    std::lock_guard<std::mutex> tableLock(slotMutex);
-                    if (const auto existingIter = assets.find(uuid); existingIter != assets.end()) {
-                        if (auto existing = existingIter->second.lock();
-                            existing && (existing->IsLoaded() || existing->GetStatus() == AssetBase::Status::LOADING || pendingJobs.contains(uuid))) {
-                            return existing;
-                        }
+                const uint64_t         observedGen = GetAssetGeneration(uuid);
+                AssetProductInspection header;
+                BulkSliceRef           bulkSlice;
+                BulkBackingTokenPtr    bulkToken;
+                AssetLoadError         readErr = AssetLoadError::None;
+                bool                   retry   = false;
+                if (!ReadHeaderAndBindBulk(uuid, observedGen, header, bulkSlice, bulkToken, readErr, retry)) {
+                    if (retry) {
+                        continue;
+                    }
+                    if (readErr != AssetLoadError::MissingProduct) {
+                        setError(readErr);
+                        return {};
+                    }
+                    if (policy != AssetLoadPolicy::AllowCook) {
+                        setError(AssetLoadError::MissingProduct);
+                        return {};
+                    }
+                    if (sourceCatalog == nullptr || !sourceCatalog->Exists(uuid)) {
+                        LOG_E(TAG, "Asset file missing %s", uuid.ToString().c_str());
+                        setError(AssetLoadError::MissingProduct);
+                        return {};
+                    }
+                    std::string type;
+                    if (!sourceCatalog->GetType(uuid, type)) {
+                        LOG_E(TAG, "No handler type for asset %s", uuid.ToString().c_str());
+                        setError(AssetLoadError::MissingHandler);
+                        return {};
+                    }
+                    std::string target;
+                    (void)sourceCatalog->GetTarget(uuid, target);
+                    Uuid owner;
+                    if (!sourceCatalog->GetOwner(uuid, owner)) {
+                        setError(AssetLoadError::MissingProduct);
+                        return {};
+                    }
+                    AssetPtr loading = CreateBuildAsset(uuid, Name(type.c_str()));
+                    if (!loading) {
+                        setError(AssetLoadError::MissingHandler);
+                        return {};
                     }
 
-                    loading->loadError.store(AssetLoadError::None, std::memory_order_release);
-                    loading->status.store(AssetBase::Status::LOADING, std::memory_order_release);
-                    auto barrier = AssetExecutor::Get()->CreateLoadBarrier();
-                    loading->SetWaitHandle(barrier->GetFuture());
-                    assets[uuid] = loading;
-                    SweepExpiredAssetsLocked();
+                    bool generationMismatch = false;
+                    {
+                        std::lock_guard<std::mutex> tableLock(slotMutex);
+                        if (GetAssetGenerationLocked(uuid) != observedGen) {
+                            generationMismatch = true;
+                        } else {
+                            if (const auto existingIter = assets.find(uuid); existingIter != assets.end()) {
+                                if (auto existing = existingIter->second.lock();
+                                    existing &&
+                                    (existing->IsLoaded() || existing->GetStatus() == AssetBase::Status::LOADING || pendingJobs.contains(uuid))) {
+                                    return existing;
+                                }
+                            }
 
-                    const auto [pending, inserted] = pendingOwners.try_emplace(owner.ToString() + "#" + target, Uuid::Create());
-                    cookDispatch                   = {inserted, owner, target, std::move(sourcePath), pending->second};
-                    pendingJobs[uuid]              = PendingCook{{target}, {}, std::move(barrier), owner, loading, pending->second};
-                    asset                          = std::move(loading);
-                }
-            } else {
-                // Read ONLY 64B prefix + header section via positional ReadRange (zero bulk scan/copy).
-                AssetProductInspection header;
-                if (!ProductCodec::ReadPrefixAndHeader(file, uuid, header) || !header.payload) {
-                    setError(AssetLoadError::CorruptProduct);
-                    return {};
+                            loading->generation = observedGen;
+                            loading->loadError.store(AssetLoadError::None, std::memory_order_release);
+                            loading->status.store(AssetBase::Status::LOADING, std::memory_order_release);
+                            auto barrier = AssetExecutor::Get()->CreateLoadBarrier();
+                            loading->SetWaitHandle(barrier->GetFuture());
+                            assets[uuid] = loading;
+                            SweepExpiredAssetsLocked();
+
+                            const uint64_t ownerGen            = GetAssetGenerationLocked(owner);
+                            const auto     [pending, inserted] = pendingOwners.try_emplace(owner.ToString() + "#" + target, Uuid::Create());
+                            cookDispatch                       = {inserted, owner, target, pending->second};
+                            pendingJobs[uuid]                  = PendingCook{{target}, std::move(barrier), owner, loading, pending->second,
+                                                                             observedGen, ownerGen};
+                            asset                              = std::move(loading);
+                        }
+                    }
+                    if (generationMismatch) {
+                        continue;
+                    }
+                    break;
                 }
 
-                asset = CreateBuildAsset(uuid, Name(header.type.c_str()));
-                if (!asset) {
+                AssetPtr candidate = CreateBuildAsset(uuid, Name(header.type.c_str()));
+                if (!candidate) {
+                    bulkToken.reset();
                     setError(AssetLoadError::MissingHandler);
                     return {};
                 }
-                asset->revision = GetProductChangeSerial() + 1;
-                asset->BindProductBulk(file, header.bulkOffset, header.bulkSize);
 
-                payload     = std::move(header.payload);
-                loadBarrier = AssetExecutor::Get()->CreateLoadBarrier();
-                asset->loadError.store(AssetLoadError::None, std::memory_order_release);
-                asset->status.store(AssetBase::Status::LOADING, std::memory_order_release);
-                asset->SetWaitHandle(loadBarrier->GetFuture());
+                candidate->revision   = GetProductChangeSerial() + 1;
+                candidate->generation = observedGen;
+                candidate->BindBulkSlice(bulkSlice, std::move(bulkToken));
 
+                auto barrier = AssetExecutor::Get()->CreateLoadBarrier();
+                candidate->loadError.store(AssetLoadError::None, std::memory_order_release);
+                candidate->status.store(AssetBase::Status::LOADING, std::memory_order_release);
+                candidate->SetWaitHandle(barrier->GetFuture());
+
+                bool generationMatched = false;
                 {
                     std::lock_guard<std::mutex> tableLock(slotMutex);
-                    asset->dependencies = header.dependencies;
-                    UpdateRegisteredDepsLocked(uuid, header.dependencies);
-                    assets[uuid] = asset;
-                    SweepExpiredAssetsLocked();
+                    if (GetAssetGenerationLocked(uuid) == observedGen) {
+                        candidate->dependencies    = header.dependencies;
+                        candidate->dependencyFlags = header.dependencyFlags;
+                        UpdateRegisteredDepsLocked(uuid, header.dependencies);
+                        assets[uuid] = candidate;
+                        SweepExpiredAssetsLocked();
+                        generationMatched = true;
+                    }
                 }
+                if (!generationMatched) {
+                    candidate->ReleaseBulk();
+                    continue;
+                }
+
+                asset       = std::move(candidate);
+                payload     = std::move(header.payload);
+                loadBarrier = std::move(barrier);
+                break;
             }
+        }
+
+        if (!asset) {
+            setError(AssetLoadError::Cancelled);
+            return {};
         }
 
         // Per-UUID slot mutex & table entry are now released before cook submission or async decode.
         if (cookDispatch.schedule) {
-            if (cookRunner != nullptr) {
-                if (!cookRunner->Request(CookJob{cookDispatch.owner, cookDispatch.target, cookDispatch.sourcePath, cookDispatch.requestId})) {
-                    OnCookFinished({cookDispatch.owner, cookDispatch.target, AssetBuildRetCode::FAILED, "cook runner rejected request",
-                                    cookDispatch.requestId});
-                }
-            } else {
-                const Uuid requestId = cookDispatch.requestId;
-                AssetBuilderManager::Get()->BuildRequest(cookDispatch.owner, cookDispatch.target, [this, requestId](const AssetBuildResult &value) {
-                    auto result      = value;
-                    result.requestId = requestId;
-                    OnCookFinished(result);
-                });
-            }
+            const Uuid requestId = cookDispatch.requestId;
+            AssetBuilderManager::Get()->BuildRequest(cookDispatch.owner, cookDispatch.target, [this, requestId](const AssetBuildResult &value) {
+                auto result      = value;
+                result.requestId = requestId;
+                OnCookFinished(result);
+            });
             return asset;
         }
 
@@ -917,7 +1022,7 @@ namespace sky {
             std::shared_lock<std::shared_mutex> hLock(handlerMutex);
             const auto                          found = assetHandlers.find(asset->type);
             if (found != assetHandlers.end() && found->second) {
-                success = found->second->Load(*payload, asset);
+                success = found->second->Load(*payload, asset) && found->second->ValidateProductBulk(*asset, asset->GetBulkSize());
             }
         }
         return success;
@@ -925,33 +1030,43 @@ namespace sky {
 
     void AssetManager::FinalizeLoad(AssetPtr asset, bool success, AssetLoadError error, const AssetLoadBarrierPtr &barrier)
     {
-        const Uuid uuid        = asset->uuid;
-        const auto finalStatus = success ? AssetBase::Status::LOADED : AssetBase::Status::FAILED;
-        const auto finalError  = success ? AssetLoadError::None : error;
-        asset->loadError.store(finalError, std::memory_order_release);
-        asset->status.store(finalStatus, std::memory_order_release);
+        const Uuid                         uuid        = asset->uuid;
+        const auto                         finalStatus = success ? AssetBase::Status::LOADED : AssetBase::Status::FAILED;
+        const auto                         finalError  = success ? AssetLoadError::None : error;
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(asset->asyncMutex);
+            asset->loadError.store(finalError, std::memory_order_release);
+            asset->status.store(finalStatus, std::memory_order_release);
+            callbacks.swap(asset->completionCallbacks);
+        }
         // Drop the worker's strong reference before unblocking waiters so weak cache expiry is deterministic.
         asset.reset();
         AssetExecutor::Get()->CompleteLoadBarrier(barrier);
+        for (auto &cb : callbacks) {
+            if (cb) {
+                cb();
+            }
+        }
         ThreadDispatcher::Get()->PostToMain([uuid, finalStatus, finalError]() {
-            AsseEvent::BroadCast(uuid, &IAssetEvent::OnAssetLoaded);
-            AsseEvent::BroadCast(uuid, &IAssetEvent::OnAssetLoadFinished, finalStatus, finalError);
+            AssetEvent::BroadCast(uuid, &IAssetEvent::OnAssetLoaded);
+            AssetEvent::BroadCast(uuid, &IAssetEvent::OnAssetLoadFinished, finalStatus, finalError);
         });
     }
 
     FileSystemPtr AssetManager::GetBundleFs(const ProductBundleKey &target) const
     {
         std::shared_lock<std::shared_mutex> bLock(bundleMutex);
-        if (bundles.empty()) {
-            return {};
-        }
         if (target.empty()) {
-            return bundles[0]->GetFileSystem();
+            return bundles.empty() ? FileSystemPtr{} : bundles[0]->GetFileSystem();
         }
         for (const auto &bundle : bundles) {
-            if (bundle->GetKey() == target) {
+            if (bundle && bundle->GetKey() == target) {
                 return bundle->GetFileSystem();
             }
+        }
+        if (const auto it = cookOutputTargets.find(target); it != cookOutputTargets.end()) {
+            return it->second;
         }
         return {};
     }
@@ -962,26 +1077,16 @@ namespace sky {
         return bundleFs != nullptr && uuid && bundleFs->OpenFile(ProductFilePath(uuid)) != nullptr;
     }
 
-    Uuid AssetManager::FindProductPath(std::string_view canonical, bool &ambiguous)
+    Uuid AssetManager::FindProductPath(std::string_view canonical)
     {
-        ambiguous = false;
-        std::vector<FileSystemPtr> bundleFsList;
-        {
-            std::shared_lock<std::shared_mutex> bLock(bundleMutex);
-            bundleFsList.reserve(bundles.size());
-            for (const auto &bundle : bundles) {
-                bundleFsList.push_back(bundle->GetFileSystem());
-            }
-        }
         Uuid resolved;
-        for (const auto &bundleFs : bundleFsList) {
-            const auto snapshot = productIndices.Get(bundleFs);
-            const auto id       = snapshot->Find(canonical);
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            const auto snapshot = productCatalogs.Get(bundleFs);
+            const auto id       = snapshot->FindPath(canonical);
             if (!id) {
                 continue;
             }
             if (resolved && resolved != id) {
-                ambiguous = true;
                 return {};
             }
             resolved = id;
@@ -989,14 +1094,39 @@ namespace sky {
         return resolved;
     }
 
+    bool AssetManager::FindCatalogEntry(const Uuid &uuid, AssetCatalogEntry &out) const
+    {
+        if (!uuid) {
+            return false;
+        }
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            const auto snapshot = productCatalogs.Get(bundleFs);
+            if (snapshot && snapshot->GetEntry(uuid, out)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool AssetManager::GetCatalogDependencies(const Uuid &uuid, std::vector<AssetCatalogDep> &out) const
+    {
+        out.clear();
+        if (!uuid) {
+            return false;
+        }
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            const auto snapshot = productCatalogs.Get(bundleFs);
+            if (snapshot && snapshot->GetDependencies(uuid, out)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Uuid AssetManager::ResolveProductPath(std::string_view path)
     {
         const auto canonical = NormalizeLogicalProductPath(path);
-        if (canonical.empty()) {
-            return {};
-        }
-        bool ambiguous = false;
-        return FindProductPath(canonical, ambiguous);
+        return canonical.empty() ? Uuid{} : FindProductPath(canonical);
     }
 
     Uuid AssetManager::ResolveAssetPath(std::string_view path, AssetLoadPolicy policy)
@@ -1011,8 +1141,7 @@ namespace sky {
                 return resolved;
             }
         }
-        bool ambiguous = false;
-        return FindProductPath(canonical, ambiguous);
+        return FindProductPath(canonical);
     }
 
     AssetPtr AssetManager::LoadAssetFromPath(const std::string &path, AssetLoadPolicy policy)
@@ -1021,21 +1150,39 @@ namespace sky {
         return id ? LoadAsset(id, policy) : AssetPtr{};
     }
 
+    FilePtr AssetManager::OpenProductForRead(const Uuid &uuid, FileSystemPtr &outBundleFs, BulkBackingTokenPtr &outSnapshotToken) const
+    {
+        outBundleFs.Reset(nullptr);
+        outSnapshotToken.reset();
+        if (!uuid) {
+            return {};
+        }
+        const auto relPath = ProductFilePath(uuid);
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            if (!bundleFs->IsReadOnly() && !bundleFs->GetPath().GetStr().empty()) {
+                FilePtr             snapFile;
+                BulkBackingTokenPtr snapToken;
+                if (BulkIoService::Get()->AcquireLooseSnapshot(bundleFs->GetPath(), relPath, uuid, snapFile, snapToken)) {
+                    outBundleFs      = bundleFs;
+                    outSnapshotToken = std::move(snapToken);
+                    return snapFile;
+                }
+            }
+            if (auto file = bundleFs->OpenFile(relPath); file) {
+                outBundleFs = bundleFs;
+                return file;
+            }
+        }
+        return {};
+    }
+
     FilePtr AssetManager::OpenFile(const Uuid &uuid) const
     {
         if (!uuid) {
             return {};
         }
-        std::vector<FileSystemPtr> bundleFsList;
-        {
-            std::shared_lock<std::shared_mutex> bLock(bundleMutex);
-            bundleFsList.reserve(bundles.size());
-            for (const auto &bundle : bundles) {
-                bundleFsList.push_back(bundle->GetFileSystem());
-            }
-        }
         const auto relPath = ProductFilePath(uuid);
-        for (const auto &bundleFs : bundleFsList) {
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
             if (auto file = bundleFs->OpenFile(relPath); file) {
                 return file;
             }
@@ -1046,6 +1193,25 @@ namespace sky {
     void AssetManager::BuildDependencyGraph(AssetDependencyGraph &graph) const
     {
         graph.Clear();
+
+        std::unordered_set<Uuid> cataloged;
+        for (const auto &bundleFs : SnapshotBundleFileSystems()) {
+            const auto snapshot = productCatalogs.Get(bundleFs);
+            if (!snapshot) {
+                continue;
+            }
+            for (const auto &entry : snapshot->ToEntries()) {
+                if (!cataloged.insert(entry.uuid).second) {
+                    continue;
+                }
+                std::vector<Uuid> deps;
+                deps.reserve(entry.dependencies.size());
+                for (const auto &dep : entry.dependencies) {
+                    deps.push_back(dep.uuid);
+                }
+                graph.Add(entry.uuid, deps);
+            }
+        }
 
         std::lock_guard<std::mutex> lock(slotMutex);
         for (const auto &[id, weak] : assets) {

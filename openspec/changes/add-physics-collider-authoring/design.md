@@ -128,7 +128,7 @@ shape cache key 包含产品 hash、局部几何变换、有效缩放、collisio
 
 不建立 `core` 或 `JoltPhysics.Static` 来转发 SDK。确实需共享的**纯 schema 与无注册的文件 codec**放 `plugins/jolt/shared`，作为 plugin 私有构建源供 builder/adaptor 使用，不新建 runtime 模块。builder 写规范字节产品，可复用 AssetBuildResult/产品发布 API；若当前管线只能借助 runtime typed loader 才能发产品，应先增加 Framework 的通用字节产品发布能力，不能让 builder 反向加载 adaptor。
 
-元数据 owner 明确分开：JoltPhysicsModule 负责 PhysicsBody、world config 和运行时接口数据；JoltPhysics.Builder definition 负责生成设置/源文档 schema，离线 AssetTool 与 editor 都加载同一个 definition；JoltPhysics.Editor 仅注册窗口视图类型并 Bind 数据。runtime CollisionProduct 使用版本化 codec，不注册同一份 source schema。shared codec 不执行 RegisterMeta，测试 main 选择同一 owner 初始化一次。
+元数据 owner 明确分开：`JoltPhysics.Metadata` 负责持久化 `PhysicsBodyComponentData`、`PhysicsSubSystemConfig`、`"Physics"` 子系统 schema 与 shape/material 描述符；`JoltPhysicsModule` 仅负责运行时后端注册与 `PhysicsBodyComponent` 绑定；`JoltPhysics.Builder` definition 负责生成设置/源文档 schema，离线 AssetTool 与 editor 都加载同一个 definition；`JoltPhysics.Editor` 仅注册窗口视图类型并 Bind 数据。runtime CollisionProduct 使用版本化 codec，不注册同一份 source schema。shared codec 不执行 RegisterMeta，测试 main 选择同一 owner 初始化一次。
 
 builder 允许在编辑器进程中提供轻量拟合服务；高成本分解委托 worker。物理制作服务契约定义在消费方物理领域的 `engine/physics`，签名只引用 CPU 几何、生成参数和结果数据，具体实现由 builder 注册；builder 不依赖 Sandbox/editor target。文档、生成任务、回调和 native shape 保持实际数据、服务和 SDK state 所有权，DLL 由装载层保持进程常驻；Shutdown 取消并收齐任务、撤销注册后才释放实际对象；不能靠 static bool 避免重复反射。
 

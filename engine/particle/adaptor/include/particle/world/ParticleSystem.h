@@ -91,7 +91,8 @@ namespace sky::particle {
             ParticleComponentData                       config;
             ParticleLodPolicy                           lod;
             std::shared_ptr<Asset<ParticleEffectAsset>> asset;
-            uint64_t                                    systemHash = 0u;
+            uint64_t                                    effectGeneration = 0u;
+            uint64_t                                    systemHash       = 0u;
             std::vector<ParticleUserParamDesc>          userParamDefs;
             std::vector<ParticleUserParamValue>         resolvedUserParams;
             std::vector<EmitterSlot>                    emitters;
@@ -155,19 +156,18 @@ namespace sky::particle {
         bool                                                    sinkAttached         = false;
         bool                                                    lastGpuCapsSupported = false;
         Uuid                                                    publishedWorld;
-        uint64_t                                                revision       = 0u;
-        uint64_t                                                assetSerial    = 0u;
-        double                                                  elapsedSeconds = 0.0;
-        std::string                                             lastError;
-        EventBinder<IWorldSignalListener>                       signalBinder;
-        std::vector<InstanceKey>                                activeInstances;
-        std::unordered_map<InstanceKey, Instance, InstanceHash> instances;
-        std::vector<CueSpawnedInstance>                         cueInstances;
-        std::vector<CueSpawnedInstance>                         pendingCueSpawns;
-        bool                                                    inCueSimLoop = false;
-        std::vector<ToggledActorState>                                             toggledActorStates;
-        std::unordered_map<CueKey, double, CueKeyHash>                             cueLastTriggerTime;
-        std::unordered_map<Uuid, std::shared_ptr<Asset<ParticleEffectAsset>>>      cueAssetCache;
+        uint64_t                                                              revision       = 0u;
+        double                                                                elapsedSeconds = 0.0;
+        std::string                                                           lastError;
+        EventBinder<IWorldSignalListener>                                     signalBinder;
+        std::vector<InstanceKey>                                              activeInstances;
+        std::unordered_map<InstanceKey, Instance, InstanceHash>               instances;
+        std::vector<CueSpawnedInstance>                                       cueInstances;
+        std::vector<CueSpawnedInstance>                                       pendingCueSpawns;
+        bool                                                                  inCueSimLoop = false;
+        std::vector<ToggledActorState>                                        toggledActorStates;
+        std::unordered_map<CueKey, double, CueKeyHash>                        cueLastTriggerTime;
+        std::unordered_map<Uuid, std::pair<uint64_t, std::shared_ptr<Asset<ParticleEffectAsset>>>> cueAssetCache;
     };
 
 } // namespace sky::particle

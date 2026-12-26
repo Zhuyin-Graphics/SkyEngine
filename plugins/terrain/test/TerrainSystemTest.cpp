@@ -5,8 +5,14 @@
 #include <terrain/TerrainSystem.h>
 
 #include <core/async/Task.h>
+#include <core/file/FileSystem.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 
 #include <gtest/gtest.h>
+
+#include <cstring>
+#include <filesystem>
 
 using namespace sky;
 using namespace sky::terrain;
@@ -237,4 +243,65 @@ TEST(TerrainSystemTest, ResidencyDelta)
     std::vector<TerrainTileLodRef> removed2;
     EXPECT_TRUE(system.ConsumeResidencyDelta(added2, removed2));
     EXPECT_GT(removed2.size(), 0u);
+}
+
+TEST(TerrainSystemTest, StreamsTilesOnDemandFromBulkAsset)
+{
+    auto data = MakeGridData(1);
+    const float expectedHeight = 7.25f;
+    for (auto &tile : data.tiles) {
+        if (tile.coord == TerrainTileCoord{0, 0}) {
+            const uint32_t count = data.meta.GetLodVertexCount(0);
+            tile.lods[0].height.resize(static_cast<size_t>(count) * sizeof(float));
+            for (uint32_t i = 0; i < count; ++i) {
+                std::memcpy(tile.lods[0].height.data() + static_cast<size_t>(i) * sizeof(float), &expectedHeight, sizeof(float));
+            }
+        }
+    }
+
+    std::vector<uint8_t> bulk;
+    ASSERT_TRUE(PackTerrainBulk(data, bulk));
+    ASSERT_TRUE(data.tiles.empty());
+    ASSERT_EQ(data.tileSlices.size(), 9u);
+
+    const auto root = std::filesystem::temp_directory_path() / "sky_terrain_bulk_streaming_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    auto *manager = AssetManager::Get();
+    manager->ResetRuntimeState();
+    auto fs = new NativeFileSystem(FilePath(root.string()));
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "TestBulk"));
+
+    const Uuid id = Uuid::Create();
+    auto buildAsset = std::static_pointer_cast<Asset<TerrainAsset>>(
+        manager->CreateBuildAsset(id, Name(AssetTraits<TerrainAsset>::ASSET_TYPE.data())));
+    ASSERT_NE(buildAsset, nullptr);
+    buildAsset->Data() = std::move(data);
+    buildAsset->AddBulk(bulk.data(), bulk.size());
+    ASSERT_TRUE(manager->SaveAsset(buildAsset, "TestBulk"));
+
+    auto loaded = manager->LoadAsset<TerrainAsset>(id);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    ASSERT_EQ(loaded->GetStatus(), AssetBase::Status::LOADED);
+    EXPECT_TRUE(loaded->Data().tiles.empty());
+    EXPECT_EQ(loaded->Data().tileSlices.size(), 9u);
+
+    TerrainSystem system;
+    ASSERT_TRUE(system.Setup(loaded));
+    system.SetStreamingEnabled(true);
+    system.SetStreamingFocus(Vector3(4.f, 0.f, 4.f));
+    system.SetStreamingRadii(12.f, 20.f);
+    system.SetLoadBudget(64);
+    Settle(system);
+
+    EXPECT_TRUE(system.IsTileLoaded({0, 0}, 0));
+    float sampled = 0.f;
+    ASSERT_TRUE(system.GetField().QueryHeight(Vector3(4.f, 0.f, 4.f), sampled));
+    EXPECT_FLOAT_EQ(sampled, expectedHeight);
+
+    manager->ResetRuntimeState();
+    std::filesystem::remove_all(root, ec);
 }

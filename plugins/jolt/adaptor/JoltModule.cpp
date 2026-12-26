@@ -3,12 +3,10 @@
 //
 
 #include "JoltBackend.h"
-#include "PhysicsAssets.h"
 #include <core/logger/Logger.h>
 #include <framework/interface/IModule.h>
 #include <framework/serialization/Any.h>
 #include <framework/serialization/SerializationContext.h>
-#include <framework/serialization/SerializationFactory.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <jolt/PhysicsSubSystemConfig.h>
 #include <jolt/PhysicsSystem.h>
@@ -28,9 +26,7 @@ namespace sky::phy {
     public:
         void RegisterMeta() override
         {
-            RegisterPhysicsAssets();
             PhysicsBodyComponent::Reflect(SerializationContext::Get());
-            PhysicsSubSystemConfig::Reflect(SerializationContext::Get());
         }
         bool Init(const StartArguments &) override
         {
@@ -44,12 +40,19 @@ namespace sky::phy {
         }
         void Start() override
         {
+            auto       &registry = WorldSubSystemRegistry::Get();
+            const auto schema   = registry.GetPersistentSchema(Name(PHYSICS_SYSTEM_NAME.data()), false);
+            if (!schema || schema->configType != TypeInfoObj<PhysicsSubSystemConfig>::Get()->RtInfo() || !schema->makeDefaultConfig ||
+                !schema->validate) {
+                LOG_E("Jolt", "Physics persistent schema is missing; load JoltPhysics.Metadata first");
+                return;
+            }
             if (!PhysicsBackendRegistry::Get().Register(std::move(backend))) {
                 LOG_E("Jolt", "Backend registration failed");
                 return;
             }
             started = true;
-            WorldSubSystemRegistration registration;
+            auto registration = *schema;
             registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
                 PhysicsWorldDesc  desc;
                 PhysicsStepConfig step;
@@ -66,16 +69,7 @@ namespace sky::phy {
                 system->SetStepConfig(step);
                 return system;
             };
-            registration.configType        = TypeInfoObj<PhysicsSubSystemConfig>::Get()->RtInfo();
-            registration.makeDefaultConfig = [] { return Any(std::in_place_type<PhysicsSubSystemConfig>); };
-            registration.validate          = [](const Any &config, std::string &error) {
-                PhysicsWorldDesc  desc;
-                PhysicsStepConfig step;
-                auto              status = ReadConfig(config, desc, step);
-                error                    = status.message;
-                return static_cast<bool>(status);
-            };
-            worldRegistered = WorldSubSystemRegistry::Get().Register(Name(PHYSICS_SYSTEM_NAME.data()), std::move(registration));
+            worldRegistered = registry.Register(Name(PHYSICS_SYSTEM_NAME.data()), std::move(registration));
             if (!worldRegistered) {
                 LOG_E("Jolt", "Physics subsystem registration failed");
                 Shutdown();

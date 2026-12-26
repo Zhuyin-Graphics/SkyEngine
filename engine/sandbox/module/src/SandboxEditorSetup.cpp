@@ -125,8 +125,9 @@ namespace sky::editor {
         }
         // Source paths stay relative to each mount's assets root.
         if (!project.Dir().empty()) {
-            sky::NativeFileSystemPtr workFs   = new sky::NativeFileSystem(project.Dir());
+            sky::NativeFileSystemPtr workFs   = sky::NativeFileSystem::Create(project.Dir());
             sky::NativeFileSystemPtr engineFs = new sky::NativeFileSystem(Platform::Get()->GetBundlePath());
+            sky::AssetDataBase::Get()->SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
             sky::AssetDataBase::Get()->SetEngineFs(engineFs);
             sky::AssetDataBase::Get()->SetWorkSpaceFs(workFs->CreateSubSystem("assets", true));
             if (const auto failure = AssetDataBase::Get()->Load(); !failure.Succeeded()) {
@@ -139,20 +140,18 @@ namespace sky::editor {
             sky::AssetManager::Get()->SetWorkFileSystem(workFs);
             sky::AssetManager::Get()->SetSourceCatalog(sky::AssetDataBase::Get());
 
-            // Cook setup: load the project's build presets and register its product bundles, then
-            // select the host platform so cook targets resolve from the platform presets.
-            auto *builderMgr = sky::AssetBuilderManager::Get();
+            // Cook setup: load engine + project cook_targets.jsonc and mount Intermediate/cooked/<hostPlatform>/.
+            auto       *builderMgr = sky::AssetBuilderManager::Get();
+            std::string cookError;
             builderMgr->SetEngineFs(engineFs);
-            if (!builderMgr->SetWorkSpaceFs(workFs)) {
-                error = "Failed to read asset cook configuration.";
+            if (!builderMgr->SetWorkSpaceFs(workFs, &cookError)) {
+                error = cookError.empty() ? "Failed to read asset cook configuration." : cookError;
                 return false;
             }
 
             std::string platform = sky::Platform::GetPlatformNameByType(sky::Platform::Get()->GetType());
             std::transform(platform.begin(), platform.end(), platform.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            auto cookConfig = builderMgr->GetCookConfig();
-            cookConfig.SetActivePlatform(platform);
-            builderMgr->SetCookConfig(std::move(cookConfig));
+            builderMgr->SetActivePlatform(platform);
 
             // Project export presets (`export_presets.json`), edited by the reflected panel.
             const std::filesystem::path presetsPath = std::filesystem::path(project.Dir()) / "export_presets.json";
@@ -298,10 +297,11 @@ namespace sky::editor {
         // Asset browser: the shell reads the (cross-DLL singleton) catalog and routes asset
         // actions back through the action registry.
         shell.SetAssetCatalog(sky::editor::EditorAssetCatalog::Get());
+        shell.SetPanelCommands("assets", &assetCommands);
         shell.SetAssetActionHandler([this](const std::string &id) { return shell.InvokeAction(id); });
-        shell.SetAssetRenameHandler([](const std::string &from, const std::string &to) {
-            if (auto *catalog = EditorAssetCatalog::Get(); catalog != nullptr) {
-                AssetMutationService::Get()->Move(from, to); // same API backs both rename and move
+        shell.SetAssetRenameHandler([this](const std::string &from, const std::string &to) {
+            if (auto cmd = AssetMutationService::Get()->MakeMoveCommand(from, to)) {
+                assetCommands.Execute(std::move(cmd));
             }
         });
         shell.SetAssetOpenHandler([this](const sky::Uuid &id) { QueueSceneAction(SceneActionKind::OPEN_ASSET, {}, id); });

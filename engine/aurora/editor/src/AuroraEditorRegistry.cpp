@@ -4,4 +4,4 @@
 
 #include <aurora/editor/AuroraEditorModule.h>
 
-REGISTER_MODULE(sky::aurora::editor::AuroraEditorModule)
+REGISTER_MODULE_TAGGED(sky::aurora::editor::AuroraEditorModule)

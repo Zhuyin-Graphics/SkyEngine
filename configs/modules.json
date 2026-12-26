@@ -1,0 +1,511 @@
+{
+  "version": 1,
+  "roles": {
+    "metadata": "Pure process-once reflection, asset handler, persistent component and subsystem schema owners (zero runtime, render, or simulation backend dependencies).",
+    "runtime": "Runtime world subsystems, actor components, render features, and audio/physics/navigation/network backends.",
+    "develop_runtime": "Development-only runtime facilities (such as runtime shader compilation), omitted from shipping builds when SKY_DEVELOP=OFF.",
+    "builder": "Offline asset builders and cookers for SandboxEditor and AssetTool (never linked into Launcher).",
+    "editor": "Sandbox editor panels, inspectors, MCP, and editor-only host modules.",
+    "exporter": "Optional offline interchange/export modules (excluded from game and product audit manifests).",
+    "standalone": "Optional plugin or tool modules managed outside the core engine startup manifests."
+  },
+  "manifests": {
+    "configs/modules_game.json": {
+      "roles": [
+        "metadata",
+        "runtime",
+        "develop_runtime"
+      ]
+    },
+    "engine/templates/game/configs/modules_game.json": {
+      "roles": [
+        "metadata",
+        "runtime",
+        "develop_runtime"
+      ],
+      "extraModules": [
+        {
+          "name": "{{PROJECT_NAME}}Module",
+          "dependencies": []
+        }
+      ]
+    },
+    "configs/modules_editor.json": {
+      "roles": [
+        "metadata",
+        "runtime",
+        "develop_runtime",
+        "builder",
+        "editor",
+        "exporter"
+      ]
+    },
+    "configs/modules_asset_tool.json": {
+      "roles": [
+        "metadata",
+        "builder",
+        "exporter"
+      ]
+    },
+    "configs/modules_asset_audit.json": {
+      "roles": [
+        "metadata"
+      ]
+    }
+  },
+  "modules": [
+    {
+      "name": "Content.Metadata",
+      "roles": ["metadata"],
+      "dependencies": []
+    },
+    {
+      "name": "Content.World",
+      "roles": ["runtime"],
+      "dependencies": ["Content.Metadata"]
+    },
+    {
+      "name": "Content.Builder.Module",
+      "roles": ["builder"],
+      "dependencies": ["Content.Metadata"]
+    },
+    {
+      "name": "Content.Editor",
+      "roles": ["editor"],
+      "dependencies": ["Content.Metadata"]
+    },
+    {
+      "name": "Animation.GraphAssets",
+      "roles": ["metadata"],
+      "dependencies": []
+    },
+    {
+      "name": "Animation.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_ANIMATION",
+      "dependencies": ["Animation.GraphAssets"]
+    },
+    {
+      "name": "Animation.Builder",
+      "roles": ["builder"],
+      "dependencies": ["Animation.GraphAssets"]
+    },
+    {
+      "name": "Animation.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_ANIMATION",
+      "dependencies": [
+        "Animation.GraphAssets",
+        "Animation.World",
+        "Aurora.Render.Editor"
+      ]
+    },
+    {
+      "name": "Aurora.Metadata",
+      "roles": ["metadata"],
+      "dependencies": []
+    },
+    {
+      "name": "Aurora.Render",
+      "roles": ["runtime"],
+      "dependencies": ["Aurora.Metadata"]
+    },
+    {
+      "name": "Aurora.ShaderCompiler",
+      "roles": ["develop_runtime"],
+      "buildOption": "SKY_DEVELOP",
+      "dependencies": []
+    },
+    {
+      "name": "Aurora.Cook",
+      "roles": ["builder"],
+      "dependencies": [
+        "Aurora.Metadata",
+        "Animation.GraphAssets"
+      ]
+    },
+    {
+      "name": "Aurora.Render.Editor",
+      "roles": ["editor"],
+      "dependencies": [
+        "Aurora.Metadata",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "Audio.Metadata",
+      "roles": ["metadata"],
+      "dependencies": []
+    },
+    {
+      "name": "AudioModule",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_AUDIO",
+      "dependencies": []
+    },
+    {
+      "name": "Audio.World",
+      "roles": ["runtime"],
+      "dependencies": ["Audio.Metadata"],
+      "optionalDependencies": ["AudioModule"]
+    },
+    {
+      "name": "SkyAudio.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_AUDIO",
+      "dependencies": ["Audio.Metadata"]
+    },
+    {
+      "name": "Script.Metadata",
+      "roles": ["metadata"],
+      "dependencies": []
+    },
+    {
+      "name": "Script.World",
+      "roles": ["runtime"],
+      "dependencies": ["Script.Metadata"]
+    },
+    {
+      "name": "JoltPhysics.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": []
+    },
+    {
+      "name": "JoltPhysicsModule",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": ["JoltPhysics.Metadata"]
+    },
+    {
+      "name": "JoltPhysicsRenderModule",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": ["JoltPhysics.Metadata"]
+    },
+    {
+      "name": "JoltPhysics.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": ["JoltPhysics.Metadata"]
+    },
+    {
+      "name": "RecastNavigation.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": []
+    },
+    {
+      "name": "RecastNavigation",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": ["RecastNavigation.Metadata"]
+    },
+    {
+      "name": "SkyNavigation.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": [
+        "RecastNavigation.Metadata",
+        "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysics.Builder",
+        "SkyTerrain.Builder"
+      ]
+    },
+    {
+      "name": "RecastNavigation.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": [
+        "RecastNavigation",
+        "Aurora.Render.Editor"
+      ]
+    },
+    {
+      "name": "Terrain.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": []
+    },
+    {
+      "name": "TerrainRender",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": ["Terrain.Metadata"]
+    },
+    {
+      "name": "Terrain.AuroraRender",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": [
+        "TerrainRender",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "SkyTerrain.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": ["Terrain.Metadata"]
+    },
+    {
+      "name": "Vegetation.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": []
+    },
+    {
+      "name": "VegetationRender",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": ["Vegetation.Metadata"]
+    },
+    {
+      "name": "Vegetation.AuroraRender",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": [
+        "VegetationRender",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "SkyVegetation.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": ["Vegetation.Metadata"]
+    },
+    {
+      "name": "PVS.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": []
+    },
+    {
+      "name": "PVS.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": ["PVS.Metadata"]
+    },
+    {
+      "name": "SoftBody.Assets",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": []
+    },
+    {
+      "name": "SoftBody.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": [
+        "SoftBody.Assets",
+        "Animation.World"
+      ]
+    },
+    {
+      "name": "SoftBody.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": [
+        "SoftBody.Assets",
+        "Aurora.Cook"
+      ]
+    },
+    {
+      "name": "SoftBody.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": [
+        "SoftBody.Assets",
+        "Aurora.Render.Editor"
+      ]
+    },
+    {
+      "name": "Particle.Assets",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": []
+    },
+    {
+      "name": "Particle.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": ["Particle.Assets"]
+    },
+    {
+      "name": "Particle.Render",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": [
+        "Particle.Assets",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "Particle.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": ["Particle.Assets"]
+    },
+    {
+      "name": "Particle.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": [
+        "Particle.Assets",
+        "Particle.World",
+        "Particle.Render"
+      ]
+    },
+    {
+      "name": "Weather.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": []
+    },
+    {
+      "name": "Weather.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": ["Weather.Metadata"]
+    },
+    {
+      "name": "Weather.Render",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "Weather.Builder",
+      "roles": ["builder"],
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": ["Weather.Metadata"]
+    },
+    {
+      "name": "Weather.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": [
+        "Weather.Metadata",
+        "Weather.World"
+      ]
+    },
+    {
+      "name": "Network.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_NETWORK",
+      "dependencies": []
+    },
+    {
+      "name": "Network.Transport.Udp",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_NETWORK_PLUGIN",
+      "dependencies": []
+    },
+    {
+      "name": "Network.Transport.Stream",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_NETWORK_STREAM_PLUGIN",
+      "dependencies": []
+    },
+    {
+      "name": "Network.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_NETWORK",
+      "dependencies": ["Network.Metadata"],
+      "optionalDependencies": [
+        "Network.Transport.Udp",
+        "Network.Transport.Stream"
+      ]
+    },
+    {
+      "name": "SkyUsd.Metadata",
+      "roles": ["exporter"],
+      "buildOption": "SKY_BUILD_USD",
+      "dependencies": []
+    },
+    {
+      "name": "SkyUsd.Exporter",
+      "roles": ["exporter"],
+      "buildOption": "SKY_BUILD_USD",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "Content.Metadata",
+        "Aurora.Metadata",
+        "Animation.GraphAssets"
+      ]
+    },
+    {
+      "name": "SkyUsd.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_USD",
+      "dependencies": [
+        "SkyUsd.Metadata",
+        "SkyUsd.Exporter"
+      ]
+    },
+    {
+      "name": "McpModule",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_MCP",
+      "dependencies": []
+    },
+    {
+      "name": "McpEditorModule",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_MCP",
+      "dependencies": ["McpModule"]
+    },
+    {
+      "name": "SandboxModule",
+      "roles": ["editor"],
+      "dependencies": [
+        "Content.World",
+        "Audio.World",
+        "Script.World",
+        "Aurora.Render",
+        "Aurora.ShaderCompiler",
+        "Aurora.Render.Editor",
+        "Content.Builder.Module",
+        "Animation.Builder",
+        "Content.Editor"
+      ],
+      "optionalDependencies": [
+        "JoltPhysicsModule",
+        "JoltPhysicsRenderModule",
+        "RecastNavigation.Editor",
+        "Animation.Editor",
+        "SoftBody.World",
+        "SoftBody.Editor",
+        "Particle.Editor",
+        "Weather.Render",
+        "Weather.Editor",
+        "Terrain.AuroraRender",
+        "SkyUsd.Editor"
+      ]
+    },
+    {
+      "name": "PCG.City.Metadata",
+      "roles": ["standalone"],
+      "buildOption": "SKY_BUILD_PCG_CITY",
+      "dependencies": []
+    },
+    {
+      "name": "PythonModule",
+      "roles": ["standalone"],
+      "buildOption": "SKY_BUILD_PYTHON",
+      "dependencies": []
+    },
+    {
+      "name": "ConsoleModule",
+      "roles": ["standalone"],
+      "buildOption": "SKY_BUILD_CONSOLE",
+      "dependencies": []
+    }
+  ]
+}

@@ -3,35 +3,14 @@
 #include <framework/asset/AssetBuilder.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <fstream>
 #include <gtest/gtest.h>
 
 using namespace sky;
 
-TEST(AssetCookOverrideTest, EnginePresetsFillMissingProjectConfigsAndProjectFilesTakePriority)
+TEST(AssetCookOverrideTest, EngineTargetsDeepMergeWithProjectOverlayAndMountIntermediateCookedTarget)
 {
-    class ConfigProbe final : public AssetBuilder {
-    public:
-        const std::vector<std::string> &GetExtensions() const override
-        {
-            return extensions;
-        }
-        std::string_view QueryType(const std::string &) const override
-        {
-            return {};
-        }
-        void Request(const AssetBuildRequest &, AssetBuildResult &) override
-        {
-        }
-        void LoadConfig(const FileSystemPtr &fs) override
-        {
-            content.clear();
-            if (const auto file = fs->OpenFile("mesh_build_presets.json"))
-                EXPECT_TRUE(file->ReadString(content));
-        }
-        std::string              content;
-        std::vector<std::string> extensions;
-    };
     struct Cleanup {
         std::filesystem::path root;
         ~Cleanup()
@@ -46,27 +25,43 @@ TEST(AssetCookOverrideTest, EnginePresetsFillMissingProjectConfigsAndProjectFile
     const auto project = cleanup.root / "project";
     std::filesystem::create_directories(engine / "configs");
     std::filesystem::create_directories(project);
-    std::ofstream(engine / "configs/mesh_build_presets.json") << "engine mesh presets";
-    std::ofstream(engine / "configs/asset_cook.jsonc") << R"({"bundles":["engine-common"]})";
+    std::ofstream(engine / "configs/cook_targets.jsonc") << R"({
+      "targets": {
+        "base": { "abstract": true, "image": { "encode": "NONE", "maxSize": 2048 } },
+        "windows": { "extends": "base", "image": { "encode": "BC7" } },
+        "android": { "extends": "base", "image": { "encode": "ASTC", "block": 4, "maxSize": 1024 } }
+      }
+    })";
+
     AssetBuilderManager manager;
-    auto               *probe = new ConfigProbe();
-    manager.RegisterBuilder(probe);
     manager.SetEngineFs(new NativeFileSystem(FilePath(engine)));
-    ASSERT_TRUE(manager.SetWorkSpaceFs(new NativeFileSystem(FilePath(project))));
-    EXPECT_EQ(probe->content, "engine mesh presets");
-    EXPECT_EQ(manager.GetCookConfig().GetBundles(), std::vector<std::string>{"engine-common"});
+    std::string err;
+    ASSERT_TRUE(manager.SetWorkSpaceFs(new NativeFileSystem(FilePath(project)), &err)) << err;
+    manager.SetActivePlatform("windows");
+    EXPECT_EQ(manager.GetCookConfig().GetConcreteTargets(), (std::vector<std::string>{"android", "windows"}));
+
     const auto world = AssetManager::Get()->CreateBuildAsset(Uuid::Create(), Name("World"));
     ASSERT_TRUE(world);
-    EXPECT_TRUE(AssetManager::Get()->SaveAsset(world, "engine-common"));
+    EXPECT_TRUE(AssetManager::Get()->SaveAsset(world, "windows"));
+    EXPECT_TRUE(std::filesystem::exists(project / "Intermediate" / "cooked" / "windows"));
+
+    // Project overlay deep-merges on top of engine targets without discarding unmentioned targets or fields.
     std::filesystem::create_directories(project / "configs");
-    std::ofstream(project / "configs/mesh_build_presets.json") << "project mesh presets";
-    std::ofstream(project / "configs/asset_build_presets.json") << R"({"bundles":["project-common"]})";
-    ASSERT_TRUE(manager.SetWorkSpaceFs(new NativeFileSystem(FilePath(project))));
-    EXPECT_EQ(probe->content, "project mesh presets");
-    EXPECT_EQ(manager.GetCookConfig().GetBundles(), std::vector<std::string>{"project-common"});
-    EXPECT_TRUE(AssetManager::Get()->SaveAsset(world, "project-common"));
-    std::ofstream(project / "configs/asset_build_presets.json") << "invalid json";
-    EXPECT_FALSE(manager.SetWorkSpaceFs(new NativeFileSystem(FilePath(project))));
-    EXPECT_EQ(manager.GetCookConfig().GetBundles(), std::vector<std::string>{"project-common"});
-    manager.UnRegisterBuilder(probe);
+    std::ofstream(project / "configs/cook_targets.jsonc") << R"({
+      "targets": {
+        "windows": { "image": { "maxSize": 4096 } },
+        "custom_pc": { "extends": "windows" }
+      }
+    })";
+    ASSERT_TRUE(manager.ReloadCookConfig(&err)) << err;
+    EXPECT_EQ(manager.GetCookConfig().GetConcreteTargets(), (std::vector<std::string>{"android", "custom_pc", "windows"}));
+    std::string mergedImg;
+    ASSERT_TRUE(manager.GetCookConfig().ResolveMergedDomainJson("windows", "image", mergedImg, &err)) << err;
+    EXPECT_NE(mergedImg.find("BC7"), std::string::npos);
+    EXPECT_NE(mergedImg.find("4096"), std::string::npos);
+
+    // Invalid project overlay fails transactionally and preserves previous valid config.
+    std::ofstream(project / "configs/cook_targets.jsonc") << "invalid json";
+    EXPECT_FALSE(manager.ReloadCookConfig(&err));
+    EXPECT_EQ(manager.GetCookConfig().GetConcreteTargets(), (std::vector<std::string>{"android", "custom_pc", "windows"}));
 }

@@ -5,13 +5,12 @@
 
 #include <aurora/shader/ShaderFileSystem.h>
 
-#include "ShaderEnvironmentJson.h"
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCacheStore.h>
+#include <aurora/shader/ShaderDistribution.h>
 #include <aurora/shader/ShaderHash.h>
 
 #include <algorithm>
-#include <rapidjson/document.h>
 #include <unordered_set>
 #include <utility>
 
@@ -24,49 +23,17 @@ namespace sky::aurora {
 
     bool LoadShaderProductEnvironment(IFileSystem &products, ShaderTarget target, ShaderTargetEnvironment &out, std::string &error)
     {
-        const auto fail = [&error](const char *message) {
-            error = message;
+        ShaderDistributionManifest manifest;
+        if (!ValidateShaderDistribution(products, manifest, error, false, CurrentShaderPlatform())) {
             return false;
-        };
-        const auto  manifest = products.OpenFile("distribution.json");
-        std::string text;
-        if (!manifest || !manifest->ReadString(text)) {
-            return fail("Shader product distribution is missing");
         }
-        rapidjson::Document description;
-        description.Parse(text.c_str());
-        if (description.HasParseError() || !description.IsObject() || !description.HasMember("formatVersion") ||
-            !description["formatVersion"].IsUint() || description["formatVersion"].GetUint() != 2 || !description.HasMember("platform") ||
-            !description["platform"].IsString() || !description.HasMember("targets") || !description["targets"].IsArray() ||
-            !description.HasMember("environments") || !description["environments"].IsObject()) {
-            return fail("Shader product distribution protocol is incompatible; recook products");
+        const std::string targetName = ShaderTargetDirName(static_cast<uint32_t>(target));
+        const auto        it         = manifest.environments.find(targetName);
+        if (it == manifest.environments.end()) {
+            error = "Shader product backend is not declared";
+            return false;
         }
-        const std::string               targetName = ShaderTargetDirName(static_cast<uint32_t>(target));
-        std::unordered_set<std::string> targets;
-        ShaderTargetEnvironment         selected;
-        bool                            found = false;
-        for (const auto &entry : description["targets"].GetArray()) {
-            if (!entry.IsString() || !targets.emplace(entry.GetString(), entry.GetStringLength()).second ||
-                !description["environments"].HasMember(entry.GetString())) {
-                return fail("Shader product distribution has missing or repeated target environments");
-            }
-            ShaderTargetEnvironment environment;
-            if (!ReadShaderEnvironmentJson(description["environments"][entry.GetString()], environment) ||
-                std::string_view(entry.GetString(), entry.GetStringLength()) != ShaderTargetDirName(static_cast<uint32_t>(environment.target)) ||
-                std::string_view(description["platform"].GetString(), description["platform"].GetStringLength()) !=
-                    ShaderPlatformJsonName(environment.platform) ||
-                environment.platform != CurrentShaderPlatform()) {
-                return fail("Shader product environment is invalid or belongs to another platform; recook products");
-            }
-            if (targetName == entry.GetString()) {
-                selected = std::move(environment);
-                found    = true;
-            }
-        }
-        if (description["environments"].MemberCount() != targets.size() || !found) {
-            return fail("Shader product backend is not declared");
-        }
-        out = std::move(selected);
+        out = it->second;
         return true;
     }
 

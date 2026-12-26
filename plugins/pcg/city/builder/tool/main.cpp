@@ -37,9 +37,15 @@ int main(int argc, char **argv)
                 request.document = value;
             else
                 request.stage = value;
+        } else if (arg == "--target" && i + 1 < argc) {
+            request.target = argv[++i];
+            if (request.target.empty()) {
+                std::cerr << "--target must not be empty\n";
+                return 2;
+            }
         } else {
             std::cerr << "Usage: PCG.City.Build --project <skyproj> --request <project-relative document> --stage <new directory> "
-                         "--stage-only|--publish [--plan-only]\n";
+                         "--stage-only|--publish [--plan-only] [--target <name>]\n";
             return 2;
         }
     }

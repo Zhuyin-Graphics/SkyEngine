@@ -9,6 +9,7 @@
 
 #include <aurora/resource/Texture.h>
 #include <framework/asset/Asset.h>
+#include <framework/asset/AssetBulkCodec.h>
 #include <framework/serialization/BinaryArchive.h>
 
 #include <cstdint>
@@ -110,6 +111,26 @@ namespace sky::aurora {
             ar.LoadValue(candidate.dataSize);
             if (ar.IsValid())
                 *this = std::move(candidate);
+        }
+
+        bool ValidateBulk(uint64_t totalBulkSize) const
+        {
+            if (dataSize > 0 && !BulkSliceFits(0u, dataSize, totalBulkSize)) {
+                return false;
+            }
+            for (const auto &slice : slices) {
+                if (!BulkSliceFits(slice.offset, slice.size, totalBulkSize)) {
+                    return false;
+                }
+            }
+            if (!slices.empty() && dataSize == 0) {
+                for (const auto &slice : slices) {
+                    if (slice.size > 0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
 
         void clear()

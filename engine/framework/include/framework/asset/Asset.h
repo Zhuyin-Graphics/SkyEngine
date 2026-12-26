@@ -12,6 +12,7 @@
 #include <core/util/Uuid.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/asset/AssetRef.h>
+#include <framework/asset/BulkIoService.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 
@@ -25,24 +26,6 @@
 #include <vector>
 
 namespace sky {
-
-    enum class AssetLoadError : uint8_t {
-        None = 0,
-        InvalidUuid,
-        MissingProduct,
-        InactiveGeneratedProduct,
-        CorruptProduct,
-        MissingHandler,
-        TypeMismatch,
-        DecodeFailed,
-        CookFailed,
-        DependencyCycle,
-        DependencyFailed,
-        Cancelled,
-        END
-    };
-
-    const char *AssetLoadErrorToString(AssetLoadError error) noexcept;
 
     class AssetBase;
     using AssetPtr = std::shared_ptr<AssetBase>;
@@ -119,15 +102,21 @@ namespace sky {
             return revision;
         }
 
-        void                  AddDependencies(const Uuid &id);
-        void                  ResetDependencies();
-        std::span<const Uuid> GetDependencies() const
+        void                     AddDependencies(const Uuid &id, bool isSoft = false);
+        void                     ResetDependencies();
+        std::span<const Uuid>    GetDependencies() const
         {
             return dependencies;
         }
+        std::span<const uint8_t> GetDependencyFlags() const
+        {
+            return dependencyFlags;
+        }
         // Blocks until the asset reaches LOADED or FAILED.
-        // MUST NOT be called from the asset executor's worker (loader or cook) pool threads.
+        // MUST NOT be called from AssetExecutor ioPool or loaderPool worker threads.
         void BlockUntilLoaded() const;
+        // Registers a callback invoked once when the asset reaches LOADED or FAILED (immediately if already terminal).
+        void AddCompletionCallback(std::function<void()> callback);
 
         // ---- bulk payload (build side: opaque bytes appended after the header) ----
         // The per-resource layout (offsets/sizes) lives in the asset's typed header;
@@ -142,11 +131,11 @@ namespace sky {
         {
             return immutableBulk ? immutableBulk->Bytes() : std::span<const uint8_t>(bulk);
         }
-        // ---- bulk payload (load side: lazy positional range read via IFile::ReadRange) ----
+        // ---- bulk payload (load side: handle-free BulkSliceRef backed by BulkIoService) ----
         bool HasBulk() const
         {
             std::lock_guard<std::mutex> lock(bulkMutex);
-            return immutableBulk != nullptr || !bulk.empty() || ownedBulk != nullptr || (bulkFile != nullptr && bulkSize != 0);
+            return immutableBulk != nullptr || !bulk.empty() || (bulkToken != nullptr && bulkSlice.IsValid());
         }
         uint64_t GetBulkSize() const
         {
@@ -157,14 +146,15 @@ namespace sky {
             if (!bulk.empty()) {
                 return bulk.size();
             }
-            if (ownedBulk) {
-                return ownedBulk->size();
-            }
-            return bulkSize;
+            return bulkToken != nullptr ? bulkSlice.size : 0;
         }
         std::vector<uint8_t> ReadBulk(uint64_t offset, uint64_t size) const;
-        void                 ReadBulkAsync(uint64_t offset, uint64_t size, std::function<void(std::vector<uint8_t>)> onReady) const;
-        // Releases CPU-side bulk backing/file handle once a consumer has uploaded the data (e.g. to GPU).
+        void                 ReadBulkAsync(uint64_t                                  offset,
+                                           uint64_t                                  size,
+                                           std::function<void(std::vector<uint8_t>)> onReady,
+                                           BulkReadTokenPtr                          cancelToken = {},
+                                           BulkIoPriority                            priority    = BulkIoPriority::Normal) const;
+        // Releases the bulk backing token once a consumer has uploaded or extracted the data.
         void ReleaseBulk();
 
         virtual const uint8_t *GetData() const = 0;
@@ -189,27 +179,27 @@ namespace sky {
         Uuid                        uuid;
         Name                        type;
         std::vector<Uuid>           dependencies;
+        std::vector<uint8_t>        dependencyFlags;
         std::vector<AssetPtr>       depAssets;
         std::shared_ptr<const char> constructionOwner;
 
         // build side
         std::vector<uint8_t>                      bulk;
         std::shared_ptr<const ImmutableAssetBulk> immutableBulk;
-        // load side (lazy read-only file binding; ownedBulk populated only on hot-reload pin)
-        void BindProductBulk(FilePtr file, uint64_t offset, uint64_t size);
-        void PinBulkForReload();
+        // load side (handle-free BulkSliceRef + RAII BulkBackingToken managed by BulkIoService)
+        void BindBulkSlice(const BulkSliceRef &slice, BulkBackingTokenPtr token);
 
-        FilePtr                               bulkFile;
-        uint64_t                              bulkOffset = 0;
-        uint64_t                              bulkSize   = 0;
-        std::shared_ptr<std::vector<uint8_t>> ownedBulk;
-        uint64_t                              revision = 1;
-        mutable std::mutex                    bulkMutex;
+        BulkSliceRef        bulkSlice;
+        BulkBackingTokenPtr bulkToken;
+        uint64_t            revision   = 1;
+        uint64_t            generation = 0;
+        mutable std::mutex  bulkMutex;
 
-        std::atomic<Status>         status    = Status::INITIAL;
-        std::atomic<AssetLoadError> loadError = AssetLoadError::None;
-        mutable std::mutex       asyncMutex;
-        std::shared_future<void> waitHandle;
+        std::atomic<Status>                status    = Status::INITIAL;
+        std::atomic<AssetLoadError>        loadError = AssetLoadError::None;
+        mutable std::mutex                 asyncMutex;
+        std::shared_future<void>           waitHandle;
+        std::vector<std::function<void()>> completionCallbacks;
     };
 
     template <typename T>
@@ -269,6 +259,14 @@ namespace sky {
         virtual bool Load(IStreamArchive &archive, const std::shared_ptr<AssetBase> &asset) = 0;
 
         virtual bool SaveChecked(OStreamArchive &, const std::shared_ptr<AssetBase> &) = 0;
+
+        // Validates typed header bulk slice descriptors against the exact product bulk section size.
+        virtual bool ValidateProductBulk(const AssetBase &asset, uint64_t bulkSize) const
+        {
+            (void)asset;
+            (void)bulkSize;
+            return true;
+        }
 
         virtual ProductStatus ValidateTransient(const AssetPtr &, std::span<const uint8_t>, std::vector<AssetProductReference> &) const
         {
@@ -338,6 +336,17 @@ namespace sky {
             BinaryOutputArchive binary(archive);
             binary.SaveObject(assetBase->GetData(), TypeInfo<DataType>::RegisteredId());
             return binary.IsValid() && archive.GetStream().good();
+        }
+
+        bool ValidateProductBulk(const AssetBase &assetBase, uint64_t bulkSize) const override
+        {
+            const auto &data = static_cast<const Asset<T> &>(assetBase).Data();
+            if constexpr (requires { AssetTraits<T>::ValidateProductBulk(data, bulkSize); }) {
+                return AssetTraits<T>::ValidateProductBulk(data, bulkSize);
+            } else if constexpr (requires { data.ValidateBulk(bulkSize); }) {
+                return data.ValidateBulk(bulkSize);
+            }
+            return true;
         }
 
         ProductStatus

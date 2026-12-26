@@ -3,17 +3,14 @@
 //
 
 #include <core/logger/Logger.h>
-#include <framework/asset/AssetManager.h>
 #include <framework/interface/IModule.h>
 #include <framework/serialization/Any.h>
-#include <framework/serialization/ReflectionVisitor.h>
+#include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
-#include <navigation/NaviMeshAsset.h>
 #include <navigation/NaviMeshFactory.h>
-#include <navigation/NaviMeshSource.h>
-#include <navigation/NavigationComponentData.h>
 #include <navigation/NavigationSystem.h>
 #include <navigation/components/NavigationComponents.h>
+#include <recast/NavigationSubSystemConfig.h>
 #include <recast/RecastMemory.h>
 #include <recast/RecastNavCrowd.h>
 #include <recast/RecastNaviMesh.h>
@@ -25,36 +22,6 @@ namespace sky::ai {
         const NavigationSubSystemConfig *ReadConfig(const Any &value, NavigationSubSystemConfig &defaults)
         {
             return value ? value.GetAsConst<NavigationSubSystemConfig>() : &defaults;
-        }
-
-        bool ValidateNavigationConfig(const Any &value, std::string &error)
-        {
-            NavigationSubSystemConfig defaults;
-            const auto               *config = ReadConfig(value, defaults);
-            if (!config) {
-                error = "Unexpected navigation config type";
-                return false;
-            }
-            return config->Validate(error);
-        }
-
-        bool CollectNavigationAssetReferences(const Any &value, std::vector<AssetProductReference> &out, std::string &error)
-        {
-            NavigationSubSystemConfig defaults;
-            const auto               *config = ReadConfig(value, defaults);
-            if (!config) {
-                error = "Unexpected navigation config type";
-                return false;
-            }
-            if (!config->Validate(error)) {
-                return false;
-            }
-            out.clear();
-            if (!CollectReflectedAssetReferences(TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo(), config, out)) {
-                error = "Navigation config asset reference traversal failed";
-                return false;
-            }
-            return true;
         }
 
         class RecastNaviMapFactory final : public NaviMeshFactory::Impl {
@@ -82,41 +49,31 @@ namespace sky::ai {
     public:
         void RegisterMeta() override
         {
-            auto *context = SerializationContext::Get();
-            NaviMeshData::Reflect(context);
-            NaviMeshSourceData::Reflect(context);
-            NavigationSubSystemConfig::Reflect(context);
-            RegisterNavigationSharedMeta(context);
-            RegisterNavigationComponents(context);
-
-            WorldSubSystemRegistration schema;
-            schema.configType             = TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo();
-            schema.makeDefaultConfig      = [] { return Any(std::in_place_type<NavigationSubSystemConfig>); };
-            schema.validate               = &ValidateNavigationConfig;
-            schema.collectAssetReferences = &CollectNavigationAssetReferences;
-            const bool schemaRegistered =
-                WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name(INavigationSystem::NAME.data()), std::move(schema));
-            if (!schemaRegistered) {
-                LOG_E("Recast", "Navigation persistent schema registration failed");
-            }
-
-            AssetManager::Get()->RegisterAssetHandler<NaviMesh>();
+            RegisterNavigationComponents(SerializationContext::Get());
         }
 
         void Start() override
         {
             EnsureRecastMemoryHooksInstalled();
+            auto       &registry = WorldSubSystemRegistry::Get();
+            const auto schema   = registry.GetPersistentSchema(Name(INavigationSystem::NAME.data()), false);
+            if (!schema || schema->configType != TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo() || !schema->makeDefaultConfig ||
+                !schema->validate) {
+                LOG_E("Recast", "Navigation persistent schema is missing; load RecastNavigation.Metadata first");
+                return;
+            }
             factoryRegistered = NaviMeshFactory::Get()->Register(new RecastNaviMapFactory());
             if (!factoryRegistered) {
                 LOG_E("Recast", "Navigation backend is already registered");
                 return;
             }
-            WorldSubSystemRegistration registration;
+            auto registration = *schema;
             registration.factory = [](World &, const Any &value) -> std::unique_ptr<IWorldSubSystem> {
                 NavigationSubSystemConfig defaults;
                 const auto               *config = ReadConfig(value, defaults);
-                if (!config)
+                if (!config) {
                     return nullptr;
+                }
                 auto        system = std::make_unique<NavigationSystem>();
                 std::string error;
                 if (!system->Init(*config, error)) {
@@ -125,11 +82,7 @@ namespace sky::ai {
                 }
                 return system;
             };
-            registration.configType             = TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo();
-            registration.makeDefaultConfig      = [] { return Any(std::in_place_type<NavigationSubSystemConfig>); };
-            registration.validate               = &ValidateNavigationConfig;
-            registration.collectAssetReferences = &CollectNavigationAssetReferences;
-            worldRegistered = WorldSubSystemRegistry::Get().Register(Name(INavigationSystem::NAME.data()), std::move(registration));
+            worldRegistered = registry.Register(Name(INavigationSystem::NAME.data()), std::move(registration));
             if (!worldRegistered) {
                 LOG_E("Recast", "Navigation subsystem is already registered");
                 NaviMeshFactory::Get()->UnRegister();

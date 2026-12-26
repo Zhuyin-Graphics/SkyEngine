@@ -14,28 +14,19 @@ namespace sky::softbody {
         return extension == ".softbodyrig" ? SOFT_BODY_ASSET_TYPE : std::string_view{};
     }
 
-    bool SoftBodyBuilder::CollectAdditionalInputFiles(const FileSystemPtr      &fs,
-                                                      const FilePath           &path,
-                                                      std::vector<std::string> &outAbsolutePaths) const
+    ProductStatus SoftBodyBuilder::GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
     {
-        if (!fs) {
-            return true;
-        }
-        const auto file = fs->OpenFile(path);
+        const auto  file = view.primaryFile ? view.primaryFile : (view.filesystem ? view.filesystem->OpenFile(view.logicalPath) : FilePtr{});
         std::string text;
         if (!file || !file->ReadString(text)) {
-            return true;
+            return {};
         }
         SoftBodyRecipe recipe;
-        if (!ParseSoftBodyRecipe(text, recipe) || !recipe.source) {
-            return true;
+        if (!ParseSoftBodyRecipe(text, recipe) || !recipe.source || recipe.source == view.uuid) {
+            return {};
         }
-        auto      *database = AssetDataBase::Get();
-        const auto snapshot = database ? database->CaptureSource(recipe.source) : AssetSourceSnapshot{};
-        if (snapshot.source && snapshot.filesystem) {
-            outAbsolutePaths.push_back((snapshot.filesystem->GetPath() / snapshot.source->path).GetStr());
-        }
-        return true;
+        out.upstreamSources.push_back(recipe.source);
+        return {};
     }
 
     void SoftBodyBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -115,8 +106,8 @@ namespace sky::softbody {
             }
             slotCount = std::max(slotCount, primitive.materialIndex + 1);
         }
-        const auto &bundle = request.bundle.empty() ? request.target : request.bundle;
-        if (const auto status = compiler->ResolveMaterials(bundle, slotCount, recipe.settings.materialSlots, rig.binding.materialSlots);
+        const auto &target = request.target;
+        if (const auto status = compiler->ResolveMaterials(target, slotCount, recipe.settings.materialSlots, rig.binding.materialSlots);
             !status) {
             result.error = status.message;
             return;
@@ -180,7 +171,7 @@ namespace sky::softbody {
         asset->AddDependencies(ids.skin);
         asset->AddDependencies(ids.skeleton);
         compiled.products.push_back(product);
-        if (const auto status = manager->SaveProducts(compiled.products, bundle, request.publication); !status) {
+        if (const auto status = manager->SaveProducts(compiled.products, target, request.publication); !status) {
             result.error = status.Describe() + "; complete recipe recook required";
             return;
         }

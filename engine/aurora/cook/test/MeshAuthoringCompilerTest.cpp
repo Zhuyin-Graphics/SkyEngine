@@ -8,6 +8,7 @@
 #include <aurora/cook/mesh/MeshProcess.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <gtest/gtest.h>
 #include <physics/softbody/IMeshAuthoringCompiler.h>
 
@@ -167,7 +168,7 @@ TEST(MeshAuthoringCompilerTest, MaterialSlotsPreservePartAssignmentsAndProductDe
     AssetManager storage;
     storage.RegisterAssetHandler<Mesh>();
     const NativeFileSystemPtr fs = new NativeFileSystem(FilePath(directory));
-    storage.AddAssetProductBundle(new HashedAssetBundle(fs, "materials"));
+    storage.AddAssetProductBundle(new AssetProductBundle(fs, "materials"));
     ASSERT_TRUE(storage.SaveAsset(mesh, "materials"));
     AssetProductInspection inspection;
     ASSERT_TRUE(storage.InspectProduct(ids.mesh, "materials", inspection));
@@ -261,70 +262,39 @@ TEST(MeshAuthoringCompilerTest, AcquiredCompilerSurvivesUnregistrationAndReplace
 
 TEST(MeshAuthoringCompilerTest, ExplicitMaterialPolicyPreparesSlotsBeforeCompilation)
 {
-    const auto fallback                        = Uuid::Create();
-    const auto presets                         = std::make_shared<cook::MeshBuildPresets>();
-    presets->defaultBundle                     = "common";
-    presets->bundles["common"].defaultMaterial = fallback;
-    const auto        compiler                 = cook::CreateMeshAuthoringCompiler(presets);
+    const auto fallback = Uuid::Create();
+    auto       cookCfg  = std::make_shared<CookConfig>();
+    ASSERT_TRUE(cookCfg->Parse(R"({"targets":{"windows":{"mesh":{"defaultMaterial":")" + fallback.ToString() + R"("}}}})") );
+    const auto        compiler = cook::CreateMeshAuthoringCompiler(cookCfg);
     std::vector<Uuid> slots;
-    ASSERT_TRUE(compiler->ResolveMaterials("common", 3, {}, slots));
+    ASSERT_TRUE(compiler->ResolveMaterials("windows", 3, {}, slots));
     EXPECT_EQ(slots, std::vector<Uuid>(3, fallback));
     const auto              explicitMaterial = Uuid::Create();
     const std::vector<Uuid> explicitSlots(3, explicitMaterial);
-    ASSERT_TRUE(compiler->ResolveMaterials("common", 3, explicitSlots, slots));
+    ASSERT_TRUE(compiler->ResolveMaterials("windows", 3, explicitSlots, slots));
     EXPECT_EQ(slots, explicitSlots);
     const auto previous = slots;
-    EXPECT_FALSE(compiler->ResolveMaterials("common", 8193, {}, slots));
+    EXPECT_FALSE(compiler->ResolveMaterials("windows", 8193, {}, slots));
     EXPECT_EQ(slots, previous);
-    presets->bundles.clear();
-    EXPECT_FALSE(compiler->ResolveMaterials("common", 3, {}, slots));
+
+    const auto emptyCompiler = cook::CreateMeshAuthoringCompiler(std::make_shared<CookConfig>());
+    EXPECT_FALSE(emptyCompiler->ResolveMaterials("windows", 3, {}, slots));
     EXPECT_EQ(slots, previous);
-    EXPECT_TRUE(compiler->ResolveMaterials("common", 3, explicitSlots, slots));
+    EXPECT_TRUE(emptyCompiler->ResolveMaterials("windows", 3, explicitSlots, slots));
 }
 
-TEST(MeshAuthoringCompilerTest, SharedPolicyRejectsMalformedConfigAndMissingFileRestoresDefaults)
+TEST(MeshAuthoringCompilerTest, SharedPolicyRejectsMalformedDomainSettingsAndPreservesOutput)
 {
-    std::error_code error;
-    const auto      temporary = std::filesystem::temp_directory_path(error);
-    ASSERT_FALSE(error);
-    const auto root = temporary / ("sky-mesh-policy-" + Uuid::Create().ToString());
-    struct Cleanup {
-        std::filesystem::path root;
-        ~Cleanup()
-        {
-            std::error_code error;
-            std::filesystem::remove_all(root, error);
-            EXPECT_FALSE(error);
-        }
-    } cleanup{root};
-    const FileSystemPtr files   = new NativeFileSystem(FilePath(root));
-    const auto          presets = std::make_shared<cook::MeshBuildPresets>();
-    AuroraMeshBuilder   builder(presets);
-    const auto          compiler = cook::CreateMeshAuthoringCompiler(presets);
-    ASSERT_TRUE(files->WriteFileExclusive("mesh_build_presets.json", std::vector<uint8_t>{'{'}));
-    builder.LoadConfig(files);
-    ASSERT_FALSE(presets->loadError.empty());
+    auto cookCfg = std::make_shared<CookConfig>();
+    ASSERT_TRUE(cookCfg->Parse(R"({"targets":{"windows":{"mesh":{"defaultMaterial":"not-a-uuid"}}}})"));
+    const auto              compiler = cook::CreateMeshAuthoringCompiler(cookCfg);
     const std::vector<Uuid> supplied{Uuid::Create()};
-    std::vector<Uuid>       out      = supplied;
-    const auto              rejected = compiler->ResolveMaterials("common", 1, supplied, out);
+    std::vector<Uuid>       out = supplied;
+    const auto              rejected = compiler->ResolveMaterials("windows", 1, {}, out);
     EXPECT_FALSE(rejected);
-    EXPECT_EQ(rejected.message, presets->loadError);
+    EXPECT_FALSE(rejected.message.empty());
     EXPECT_EQ(out, supplied);
-    EXPECT_FALSE(compiler->ResolveMaterials("common", 1, {}, out));
-    AssetBuildRequest request;
-    request.assetInfo = new AssetSourceInfo;
-    request.file      = files->OpenFile("mesh_build_presets.json");
-    AssetBuildResult result;
-    builder.Request(request, result);
-    EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
-    EXPECT_EQ(result.error, presets->loadError);
-    ASSERT_TRUE(files->RemoveFile("mesh_build_presets.json"));
-    builder.LoadConfig(files);
-    EXPECT_TRUE(presets->loadError.empty());
-    EXPECT_EQ(presets->defaultBundle, "common");
-    ASSERT_EQ(presets->bundles.size(), 1u);
-    EXPECT_FALSE(presets->bundles.at("common").defaultMaterial);
-    EXPECT_TRUE(compiler->ResolveMaterials("common", 1, supplied, out));
+    EXPECT_TRUE(compiler->ResolveMaterials("windows", 1, supplied, out));
 }
 
 TEST(MeshAuthoringCompilerTest, EngineFallbackOnlyQueriesRegisteredIdentity)

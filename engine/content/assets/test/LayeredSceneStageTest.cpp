@@ -10,6 +10,7 @@
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 
 using namespace sky;
@@ -312,10 +313,6 @@ TEST(LayeredSceneStageTest, ConfiglessWorldSubSystemCompilesAndRejectsFields)
         }
         return true;
     };
-    schema.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
-        out.clear();
-        return true;
-    };
     ASSERT_TRUE(registry.RegisterPersistentSchema(subName, std::move(schema)));
 
     TempDir                     tmp;
@@ -379,7 +376,7 @@ TEST(LayeredSceneStageTest, PayloadArcLazyLoadUnloadAndOverrides)
     ComposedPrim tower;
     EXPECT_FALSE(lazyStage->ReadPrim(cellPath + "/Tower", tower));
 
-    // Auxiliary dependency discovery still includes unloaded payloads so CookCache hashes them.
+    // Auxiliary dependency discovery still includes unloaded payloads so CookEngine hashes them.
     std::vector<std::string> auxPaths;
     lazyStage->CollectAuxiliaryFilePaths(auxPaths);
     const bool hasPayloadAux = std::any_of(auxPaths.begin(), auxPaths.end(), [](const std::string &p) {

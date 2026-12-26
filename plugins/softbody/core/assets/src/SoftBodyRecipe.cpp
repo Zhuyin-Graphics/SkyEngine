@@ -460,12 +460,15 @@ namespace sky::softbody {
     {
         auto *context = SerializationContext::Get();
         context->Register<RigGenerationMode>("SoftBodyRigGenerationMode")
+            .EnumRange(RigGenerationMode::AutoFit, RigGenerationMode::END)
             .Enum(RigGenerationMode::AutoFit, "Auto fit")
             .Enum(RigGenerationMode::SuppliedCenterFan, "Supplied center fan");
         context->Register<AttachmentBindingMode>("SoftBodyAttachmentBindingMode")
+            .EnumRange(AttachmentBindingMode::Control, AttachmentBindingMode::END)
             .Enum(AttachmentBindingMode::Control, "Control")
             .Enum(AttachmentBindingMode::BindingAnchor, "Constant binding anchor");
         context->Register<SoftBodyNormalPolicy>("SoftBodyNormalPolicy")
+            .EnumRange(SoftBodyNormalPolicy::TetGradient, SoftBodyNormalPolicy::END)
             .Enum(SoftBodyNormalPolicy::TetGradient, "Tetrahedral gradient")
             .Enum(SoftBodyNormalPolicy::StandardSkinning, "Standard skinning");
         context->Register<SuppliedTetrahedron>("SoftBodySuppliedTetrahedron")

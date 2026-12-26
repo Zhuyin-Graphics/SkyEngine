@@ -104,9 +104,9 @@ namespace sky {
         {
             return {};
         }
-        uint64_t AppendData(const char *, uint64_t) override
+        std::optional<uint64_t> AppendData(const char *, uint64_t) override
         {
-            return 0;
+            return std::nullopt;
         }
         std::string GetPath() const override
         {
@@ -122,6 +122,7 @@ namespace sky {
     public:
         std::shared_ptr<std::recursive_mutex>  serialization;
         FileSystemPtr                          filesystem;
+        FileSystemPtr                          lockFilesystem;
         FilePath                               path;
         Uuid                                   uuid;
         std::string                            cook;
@@ -145,7 +146,7 @@ namespace sky {
             if (cancelled())
                 return {ProductError::Stale, "Cook source incarnation or settings changed"};
             if (writable) {
-                if (const auto status = AcquireManifestLock(filesystem, path.Parent(), scope->lock, cancelled); !status)
+                if (const auto status = AcquireManifestLock(filesystem, path.Parent(), scope->lock, cancelled, false, lockFilesystem); !status)
                     return {status.error == FileOperationError::Busy ? ProductError::Busy : ProductError::IOError, status.message};
             }
             if (const auto status = CheckSource(uuid, filesystem, path); !status)

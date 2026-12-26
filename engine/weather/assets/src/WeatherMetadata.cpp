@@ -6,14 +6,42 @@
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
+#include <framework/world/WorldSubSystemRegistry.h>
 #include <weather/EnvironmentSettings.h>
 #include <weather/Precipitation.h>
 #include <weather/assets/WeatherArchive.h>
 #include <weather/assets/WeatherPresetAsset.h>
+#include <weather/assets/WeatherVolumeData.h>
 
+#include <cmath>
 #include <string>
 
 namespace sky::weather {
+    namespace {
+        bool InRange(double value, double min, double max)
+        {
+            return std::isfinite(value) && value >= min && value <= max;
+        }
+    } // namespace
+
+    WeatherStatus ValidateWeatherVolumeSettings(const WeatherVolumeSettings &settings)
+    {
+        if (static_cast<uint32_t>(settings.shape) >= static_cast<uint32_t>(WeatherVolumeShape::END))
+            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Invalid Weather volume shape"};
+        if (settings.shape == WeatherVolumeShape::BOX) {
+            if (!InRange(settings.halfExtents.x, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT) ||
+                !InRange(settings.halfExtents.y, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT) ||
+                !InRange(settings.halfExtents.z, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT)) {
+                return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather box volume half-extents must be positive and within limits"};
+            }
+        } else if (!InRange(settings.radius, 1.e-4, WeatherVolumeLimits::MAX_RADIUS)) {
+            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather sphere volume radius must be positive and within limits"};
+        }
+        if (!InRange(settings.blendDistance, 0.0, WeatherVolumeLimits::MAX_BLEND_DISTANCE) || !InRange(settings.weight, 0.0, 1.0))
+            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather volume blend distance or weight is outside supported limits"};
+        return ValidateWeatherState(settings.state);
+    }
+
     void RegisterWeatherMetadata(SerializationContext *context)
     {
         constexpr auto label      = static_cast<uint32_t>(CommonPropertyKey::LABEL);
@@ -421,7 +449,48 @@ namespace sky::weather {
             .Property(label, Any(std::string_view("Moon")))
             .Property(order, Any(0));
 
-        // Publish Weather render-component persistence schemas without loading Weather.Render into headless tools.
+        context->Register<WeatherVolumeSettings>("WeatherVolumeSettings")
+            .Member<&WeatherVolumeSettings::enabled>("enabled")
+            .Property(label, Any(std::string_view("Enabled")))
+            .Property(order, Any(0))
+            .Member<&WeatherVolumeSettings::shape>("shape")
+            .Property(label, Any(std::string_view("Volume Shape")))
+            .Property(persistDef, Any(WeatherVolumeShape::BOX))
+            .Property(order, Any(1))
+            .Member<&WeatherVolumeSettings::halfExtents>("halfExtents")
+            .Property(label, Any(std::string_view("Box Half Extents (m)")))
+            .Property(order, Any(2))
+            .Member<&WeatherVolumeSettings::radius>("radius")
+            .Property(label, Any(std::string_view("Sphere Radius (m)")))
+            .Property(min, Any(1.e-4f))
+            .Property(max, Any(WeatherVolumeLimits::MAX_RADIUS))
+            .Property(step, Any(1.f))
+            .Property(order, Any(3))
+            .Member<&WeatherVolumeSettings::blendDistance>("blendDistance")
+            .Property(label, Any(std::string_view("Blend Distance (m)")))
+            .Property(min, Any(0.f))
+            .Property(max, Any(WeatherVolumeLimits::MAX_BLEND_DISTANCE))
+            .Property(step, Any(0.5f))
+            .Property(order, Any(4))
+            .Member<&WeatherVolumeSettings::priority>("priority")
+            .Property(label, Any(std::string_view("Priority")))
+            .Property(tooltip, Any(std::string_view("Higher priority volumes blend over lower priority volumes")))
+            .Property(order, Any(5))
+            .Member<&WeatherVolumeSettings::weight>("weight")
+            .Property(label, Any(std::string_view("Blend Weight")))
+            .Property(min, Any(0.f))
+            .Property(max, Any(1.f))
+            .Property(step, Any(0.05f))
+            .Property(order, Any(6))
+            .Member<&WeatherVolumeSettings::presetAsset>("presetAsset")
+            .Property(label, Any(std::string_view("Weather Preset Asset")))
+            .Property(tooltip, Any(std::string_view("Optional cooked WeatherPreset asset; overrides inline state when set")))
+            .Property(order, Any(7))
+            .Member<&WeatherVolumeSettings::state>("state")
+            .Property(label, Any(std::string_view("Inline Weather State")))
+            .Property(order, Any(8));
+
+        // Publish Weather component and subsystem persistence schemas without loading Weather.World or Weather.Render into headless tools.
         const bool envRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
             Uuid::CreateWithSeed(Fnv1a32("WeatherEnvironmentComponent")), TypeInfoObj<EnvironmentSettings>::Get()->RtInfo(),
             [](const void *value, std::string &error) {
@@ -439,6 +508,34 @@ namespace sky::weather {
         const bool celestialRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
             Uuid::CreateWithSeed(Fnv1a32("WeatherCelestialLightComponent")), TypeInfoObj<CelestialLightSettings>::Get()->RtInfo());
         SKY_ASSERT(celestialRegistered);
+        const auto validateVolume = [](const void *value, std::string &error) {
+            if (!value) {
+                error = "Missing WeatherVolumeSettings value";
+                return false;
+            }
+            if (const auto invalid = ValidateWeatherVolumeSettings(*static_cast<const WeatherVolumeSettings *>(value))) {
+                error = invalid->message;
+                return false;
+            }
+            return true;
+        };
+        const bool volumeRegistered =
+            ComponentFactory::Get()->RegisterPersistentDataType<WeatherVolumeSettings>(kWeatherVolumeComponentName, validateVolume);
+        SKY_ASSERT(volumeRegistered);
+        (void)envRegistered;
+        (void)celestialRegistered;
+        (void)volumeRegistered;
+
+        const bool subsystemRegistered = WorldSubSystemRegistry::Get().RegisterPersistentSchema<WeatherConfig>(
+            Name("Weather"),
+            [](const WeatherConfig &config, std::string &reason) {
+                const auto result = ValidateWeatherConfig(config);
+                reason            = result ? result->message : std::string{};
+                return !result;
+            },
+            true);
+        SKY_ASSERT(subsystemRegistered);
+        (void)subsystemRegistered;
 
         RegisterWeatherAssets(context);
     }

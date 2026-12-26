@@ -29,6 +29,9 @@ namespace sky::particle {
 
     using ParticleCurveAssetResolver = std::function<bool(const Uuid &assetId, curve::Curve &outCurve, std::string &error)>;
 
+    // Collects unique curveAsset UUIDs referenced by enabled ops without loading curve files.
+    void CollectParticleCurveAssetReferences(const ParticleSystemDesc &desc, std::vector<Uuid> &outCurveIds);
+
     // Resolves any curveAsset references in `desc` via `resolver`, validating channel counts
     // and appending resolved asset UUIDs to `outDependencies`.
     bool ResolveParticleCurveAssets(ParticleSystemDesc               &desc,

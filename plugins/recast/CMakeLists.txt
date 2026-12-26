@@ -9,6 +9,8 @@ sky_add_library(TARGET RecastNavigation.Shared.Static STATIC
 )
 set_target_properties(RecastNavigation.Shared.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+add_subdirectory(metadata)
+
 file(GLOB_RECURSE RUNTIME_SOURCES runtime/src/*.cpp runtime/include/*.h)
 sky_add_library(TARGET RecastNavigation.Runtime.Static STATIC
     SOURCES ${RUNTIME_SOURCES}
@@ -50,7 +52,7 @@ if (SKY_BUILD_TEST)
         SOURCES test/main.cpp test/RecastModuleLoadTest.cpp test/RecastSceneTest.cpp
         LIBS Navigation RecastNavigation.Shared.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:RecastNavigation>)
-    add_dependencies(RecastModuleTest RecastNavigation)
+    add_dependencies(RecastModuleTest RecastNavigation.Metadata RecastNavigation)
     sky_add_test(TARGET RecastNavigationTest
         SOURCES test/main.cpp test/RecastNavigationTest.cpp test/RecastMemoryTest.cpp
         LIBS RecastNavigation.Static RecastNavigation.Runtime.Static 3rdParty::googletest

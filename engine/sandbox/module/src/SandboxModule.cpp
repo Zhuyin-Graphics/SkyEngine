@@ -33,6 +33,7 @@
 #include <editor/ui/UiTheme.h>
 #include <framework/application/ModuleManager.h>
 
+#include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/interface/ISystem.h>
@@ -1345,6 +1346,10 @@ namespace sky::editor {
         if (initialized) {
             // Command-line projects open during Init, before later modules register their builders.
             if (!hubMode) {
+                std::string cookError;
+                if (!AssetBuilderManager::Get()->ReloadCookConfig(&cookError)) {
+                    LOG_E(TAG, "Cannot validate project cook_targets.jsonc after module registration: %s", cookError.c_str());
+                }
                 if (const auto error = AssetDataBase::Get()->RebuildCacheFromScan(); !error.Succeeded())
                     LOG_E(TAG, "Cannot refresh project assets after module registration: %s", error.errors.front().code.message().c_str());
                 else
@@ -1655,6 +1660,8 @@ namespace sky::editor {
         }
         mouseBinder.Reset();
         keyBinder.Reset();
+        AssetCookService::Get()->Shutdown();
+        assetCommands.Clear();
         projectLock.Release();
         hubView = nullptr;
         browser = nullptr;

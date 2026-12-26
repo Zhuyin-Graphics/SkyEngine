@@ -70,14 +70,14 @@ android {
         prefab true
     }
     // pkg asset volumes are read with AAsset random access, which is only
-    // reliable for uncompressed assets. resource.meta is the discovery entry.
+    // reliable for uncompressed assets. package.meta is the discovery entry.
     androidResources {
         noCompress 'pkg', 'meta'
     }
     if (!{{DEVELOP_MODE}}) {
-        packagingOptions {
+        packaging {
             jniLibs {
-                excludes += ['**/libAurora.ShaderCompiler.so', '**/libslang*.so']
+                excludes += ['**/libAurora.ShaderCompiler.so', '**/libslang*.so', '**/libAurora.Cook.so', '**/lib*.Builder*.so']
             }
         }
     }

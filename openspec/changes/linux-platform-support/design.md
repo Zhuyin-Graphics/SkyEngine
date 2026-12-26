@@ -9,7 +9,7 @@
 - **framework 阻塞**：无 Linux 平台类、无 `NativeWindow::Create` 定义、CMake 无 Linux 分支；`Platform::Init` 链接失败。
 - **句柄契约**：`SwapChain::Descriptor.window` 是单个 `void*`；Win32/macOS/Android 自洽单指针，xcb 需要 connection + window 两个句柄。
 - **三方**：SDL 已移除；slang 对所有平台开放但 `SLANG_ENABLE_DXIL=ON`。基线 `ba105c59` 把 slang 升到 `v2026.19` 并改为静态链接（`SLANG_LIB_TYPE=STATIC`，新增 `external/fast_float` 子模块）；基线 `eead6b6e` 用 **Jolt 替换 Bullet**（移除 bullet3 包与插件）。静态库（jolt/recast/enet）被链接进共享插件，Linux 需 `-fPIC`；Jolt 在 Linux 还需 `CPP_RTTI_ENABLED=ON`（插件子类需要基类 typeinfo）；Linux 大小写敏感暴露 `FindSlang`/`Findsfmt` 的名字问题。
-- 上游 `linux-platform-backend` spec 只要求 headless worker（Core/Framework/AssetTool），窗口化 Linux 明确 out of scope；本 change 在其上补齐窗口/WSI 前能力。
+- 上游 `openspec/specs/platform/spec.md` 已涵盖 headless worker（Core/Framework/AssetTool），本 change 在其上补齐窗口/WSI 与桌面发布闭环。
 
 ## Goals / Non-Goals
 

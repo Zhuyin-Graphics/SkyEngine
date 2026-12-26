@@ -5,6 +5,7 @@
 #pragma once
 
 #include <framework/world/World.h>
+#include <network/world/NetworkMetadata.h>
 #include <network/world/NetworkWorldSession.h>
 
 #include <cstdint>
@@ -17,24 +18,9 @@ namespace sky {
 
 namespace sky::net {
 
-    inline constexpr std::string_view NETWORK_WORLD_SUBSYSTEM_NAME = "NetworkWorld";
-
-    struct NetworkWorldConfig {
-        bool        server            = true;
-        bool        requireEncryption = false;
-        bool        enableCompression = false;
-        uint32_t    tickRateHz        = 30;
-        uint32_t    maxConnections    = 64;
-        float       aoiCellSize       = 32.0f;
-        float       aoiEnterRadius    = 100.0f;
-        float       aoiExitRadius     = 115.0f;
-        std::string transportName;
-        std::string bindAddress;
-        std::string connectAddress;
-    };
-
-    // Sole reflection metadata entry point for Network.World (called once by metadata owner / test env).
+    // Registers Network metadata plus runtime components (for standalone hosts/tests without ModuleManager).
     void RegisterNetworkWorldMeta(SerializationContext *context);
+    void RegisterNetworkWorldRuntimeComponents(SerializationContext *context);
 
     bool RegisterNetworkWorldSubSystem();
     void UnregisterNetworkWorldSubSystem();

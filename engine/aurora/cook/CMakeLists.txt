@@ -80,13 +80,13 @@ if (COOK_DEFINITIONS)
     target_compile_definitions(AuroraCook.Static PUBLIC ${COOK_DEFINITIONS})
 endif ()
 
-sky_add_library(TARGET Aurora.Cook SHARED
+sky_add_module(TARGET Aurora.Cook
     SOURCES
         module/AuroraCookModule.cpp
     LINK_LIBS
         AuroraCook.Static
     )
-sky_add_dependency(TARGET Aurora.Cook DEPENDENCIES Launcher SandboxEditor AssetTool)
+sky_add_dependency(TARGET Aurora.Cook DEPENDENCIES SandboxEditor AssetTool)
 
 if (SKY_BUILD_TEST)
     file(GLOB_RECURSE TEST_FILES test/*)

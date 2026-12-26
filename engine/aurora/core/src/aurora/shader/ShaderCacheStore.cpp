@@ -193,6 +193,7 @@ namespace sky::aurora {
         case ShaderTarget::SPIRV: return "vulkan";
         case ShaderTarget::MSL: return "metal";
         case ShaderTarget::DXIL: return "d3d12";
+        case ShaderTarget::END: break;
         }
         return "unknown";
     }

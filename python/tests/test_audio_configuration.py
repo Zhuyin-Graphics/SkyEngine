@@ -89,7 +89,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
         )
         for name, backend, develop, tests, static in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix='sky-audio-config-') as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 self.fixture(root)
                 options = [f'-DSKY_BUILD_AUDIO={"ON" if backend else "OFF"}',
                            f'-DSKY_BUILD_TOOL={"ON" if develop else "OFF"}',

@@ -25,10 +25,11 @@ namespace {
     {
         auto application = std::make_unique<sky::GameApplication>();
         application->SetExternalFrameLoop(true);
+        char  app[]       = "SkyLauncher";
         char  rhi[]       = "--rhi";
         char  vulkan[]    = "vulkan";
-        char *arguments[] = {rhi, vulkan};
-        if (!application->Init(2, arguments)) {
+        char *arguments[] = {app, rhi, vulkan};
+        if (!application->Init(3, arguments)) {
             return {};
         }
         return application;

@@ -96,9 +96,11 @@ namespace sky::curve {
             .Member<&CurveKey::tangentIn>("tangentIn")
             .Member<&CurveKey::tangentOut>("tangentOut");
         auto interpolation = context->Register<CurveInterpolation>("CurveInterpolation");
+        interpolation.EnumRange(CurveInterpolation::LINEAR, CurveInterpolation::END);
         for (const auto &entry : detail::INTERPOLATIONS)
             interpolation.Enum(entry.value, entry.label);
         auto wrap = context->Register<CurveWrap>("CurveWrap");
+        wrap.EnumRange(CurveWrap::CLAMP, CurveWrap::END);
         for (const auto &entry : detail::WRAPS)
             wrap.Enum(entry.value, entry.label);
         context->Register<Curve>("Curve")

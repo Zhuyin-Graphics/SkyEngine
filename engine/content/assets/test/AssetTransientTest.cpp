@@ -96,12 +96,12 @@ namespace {
     };
 
     struct TransientWorldReferences {
-        Uuid asset;
+        TaggedAssetRef<"TransientValue"> asset;
     };
 
-    Uuid TransientComponentId(bool supported = true)
+    Uuid TransientComponentId()
     {
-        return Uuid::CreateWithSeed(Fnv1a32(supported ? "TransientReferenceComponent" : "TransientUnsupportedComponent"));
+        return Uuid::CreateWithSeed(Fnv1a32("TransientReferenceComponent"));
     }
 
     class TransientAssetMetadata final : public testing::Environment {
@@ -112,14 +112,7 @@ namespace {
                 ->Register<TransientWorldReferences>("TransientWorldReferences")
                 .Member<&TransientWorldReferences::asset>("asset");
             auto *factory = ComponentFactory::Get();
-            ASSERT_TRUE(factory->RegisterPersistentDataType(TransientComponentId(false), TypeInfoObj<TransientWorldReferences>::Get()->RtInfo()));
-            ASSERT_TRUE(factory->RegisterPersistentDataType(TransientComponentId(), TypeInfoObj<TransientWorldReferences>::Get()->RtInfo(),
-                                                            [](const void *data, std::vector<ComponentAssetReference> &out, std::string &) {
-                                                                const auto id = static_cast<const TransientWorldReferences *>(data)->asset;
-                                                                if (id)
-                                                                    out.push_back({id, "TransientValue"});
-                                                                return true;
-                                                            }));
+            ASSERT_TRUE(factory->RegisterPersistentDataType(TransientComponentId(), TypeInfoObj<TransientWorldReferences>::Get()->RtInfo()));
         }
     };
     const auto *transientAssetMetadata = testing::AddGlobalTestEnvironment(new TransientAssetMetadata());
@@ -136,12 +129,12 @@ namespace {
         {
             return std::static_pointer_cast<TransientValueAsset>(manager.CreateBuildAsset(Uuid::Create(), Name("TransientValue")));
         }
-        AssetPtr MakeWorld(const Uuid &dependency, bool declareRoot = true, bool supported = true)
+        AssetPtr MakeWorld(const Uuid &dependency, bool declareRoot = true)
         {
             WorldCookInput input;
             WorldCookActor actor{Uuid::Create(), "transient actor", {}};
             actor.components.push_back({TypeInfo<TransformComponent>::RegisteredId(), Any(TransformData{})});
-            actor.components.push_back({TransientComponentId(supported), Any(TransientWorldReferences{dependency})});
+            actor.components.push_back({TransientComponentId(), Any(TransientWorldReferences{TaggedAssetRef<"TransientValue">(dependency)})});
             input.actors.push_back(std::move(actor));
             if (declareRoot)
                 input.roots.push_back({dependency, "TransientValue"});
@@ -379,10 +372,7 @@ TEST_F(AssetTransientTest, ValidatesWorldReferencesWithoutCreatingRuntimeCompone
     EXPECT_FALSE(ComponentFactory::Get()->Find(TransientComponentId()));
     const auto missing = MakeWorld(leaf->GetUuid(), false);
     ASSERT_TRUE(missing);
-    EXPECT_FALSE(manager.AdmitTransientProducts(std::array<AssetPtr, 2>{missing, leaf}, ready));
-    const auto unsupported = MakeWorld(leaf->GetUuid(), true, false);
-    ASSERT_TRUE(unsupported);
-    EXPECT_EQ(manager.AdmitTransientProducts(std::array<AssetPtr, 2>{unsupported, leaf}, ready).error, ProductError::Unsupported);
+    EXPECT_EQ(manager.AdmitTransientProducts(std::array<AssetPtr, 2>{missing, leaf}, ready).error, ProductError::InvalidData);
     EXPECT_EQ(ready[0]->GetUuid(), world->GetUuid());
 }
 

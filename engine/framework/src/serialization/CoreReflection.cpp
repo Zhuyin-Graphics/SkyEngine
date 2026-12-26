@@ -77,7 +77,23 @@ namespace sky {
     }
 
     void JsonSaveUuid(const Uuid &uuid, JsonOutputArchive &ar) { ar.SaveValue(uuid.ToString()); }
-    void JsonLoadUuid(Uuid &uuid, JsonInputArchive &ar) { uuid = Uuid::CreateFromString(ar.LoadString()); }
+    void JsonLoadUuid(Uuid &uuid, JsonInputArchive &ar)
+    {
+        const std::string str = ar.LoadString();
+        if (!ar.GetError().empty()) {
+            return;
+        }
+        if (str.empty()) {
+            uuid = Uuid{};
+            return;
+        }
+        Uuid parsed;
+        if (!Uuid::TryParseCanonical(str, parsed)) {
+            ar.SetError("Invalid canonical UUID string");
+            return;
+        }
+        uuid = parsed;
+    }
 
     void BinarySaveUuid(const Uuid &uuid, BinaryOutputArchive &ar)
     {

@@ -98,7 +98,84 @@ namespace sky::particle {
             return space == ParticleSimSpace::WORLD ? GPU_OP_FLAG_WORLD_SPACE : 0u;
         }
 
+        template <typename DescT, typename Fn>
+        bool VisitParticleCurveRefs(DescT &desc, Fn &&visitRef)
+        {
+            auto visitFloat = [&](auto &p) -> bool { return p.mode != ParticleParamMode::CURVE || visitRef(p.curve, p.curveAsset, 1u); };
+            auto visitVec3  = [&](auto &p) -> bool { return p.mode != ParticleParamMode::CURVE || visitRef(p.curve, p.curveAsset, 3u); };
+            auto visitColor = [&](auto &p) -> bool { return p.mode != ParticleColorParamMode::GRADIENT || visitRef(p.gradient, p.curveAsset, 4u); };
+            auto visitOps   = [&](auto &ops) -> bool {
+                for (auto &node : ops) {
+                    if (!node.enabled)
+                        continue;
+                    bool ok = true;
+                    std::visit(
+                        [&](auto &cfg) {
+                            using T = std::decay_t<decltype(cfg)>;
+                            if constexpr (std::is_same_v<T, SpawnRateOp>) {
+                                ok = visitFloat(cfg.rate);
+                            } else if constexpr (std::is_same_v<T, SpawnPerUnitOp>) {
+                                ok = visitFloat(cfg.ratePerMeter);
+                            } else if constexpr (std::is_same_v<T, EmitterRateScaleOp>) {
+                                ok = visitFloat(cfg.rateScale);
+                            } else if constexpr (std::is_same_v<T, InitAttributesOp>) {
+                                ok = visitFloat(cfg.lifetime) && visitFloat(cfg.mass) && visitFloat(cfg.size) && visitColor(cfg.color) &&
+                                     visitFloat(cfg.rotation) && visitFloat(cfg.angularVelocity) && visitFloat(cfg.initialSubUv);
+                            } else if constexpr (std::is_same_v<T, SpawnShapeRingOp>) {
+                                ok = visitFloat(cfg.radiusScale);
+                            } else if constexpr (std::is_same_v<T, InitVelocityLinearOp>) {
+                                ok = visitVec3(cfg.velocity);
+                            } else if constexpr (std::is_same_v<T, InitVelocityRadialOp> || std::is_same_v<T, InitVelocityConeOp>) {
+                                ok = visitFloat(cfg.speed);
+                            } else if constexpr (std::is_same_v<T, InitVelocityTangentialOp>) {
+                                ok = visitFloat(cfg.tangentialSpeed) && visitFloat(cfg.radialSpeed) && visitFloat(cfg.axialSpeed);
+                            } else if constexpr (std::is_same_v<T, GravityForceOp> || std::is_same_v<T, AccelerationForceOp>) {
+                                ok = visitVec3(cfg.acceleration) && visitFloat(cfg.strength);
+                            } else if constexpr (std::is_same_v<T, WindForceOp>) {
+                                ok = visitVec3(cfg.velocity) && visitFloat(cfg.strength);
+                            } else if constexpr (std::is_same_v<T, PointAttractorForceOp>) {
+                                ok = visitFloat(cfg.strength);
+                            } else if constexpr (std::is_same_v<T, VortexForceOp>) {
+                                ok = visitFloat(cfg.tangentialStrength) && visitFloat(cfg.radialPull);
+                            } else if constexpr (std::is_same_v<T, CurlNoiseForceOp>) {
+                                ok = visitFloat(cfg.amplitude);
+                            } else if constexpr (std::is_same_v<T, RadialSpringForceOp>) {
+                                ok = visitFloat(cfg.targetRadius) && visitFloat(cfg.stiffness);
+                            } else if constexpr (std::is_same_v<T, SolveForcesOp>) {
+                                ok = visitFloat(cfg.linearDrag);
+                            } else if constexpr (std::is_same_v<T, SizeOverLifeOp> || std::is_same_v<T, RotationOverLifeOp> ||
+                                                 std::is_same_v<T, VelocityScaleOverLifeOp>) {
+                                ok = visitRef(cfg.curve, cfg.curveAsset, 1u);
+                            } else if constexpr (std::is_same_v<T, ColorOverLifeOp> || std::is_same_v<T, ColorBySpeedOp>) {
+                                ok = visitRef(cfg.gradient, cfg.curveAsset, 4u);
+                            } else if constexpr (std::is_same_v<T, SubUvAnimationOp>) {
+                                if (cfg.mode == ParticleSubUvMode::CURVE)
+                                    ok = visitRef(cfg.frameCurve, cfg.curveAsset, 1u);
+                            }
+                        },
+                        node.payload);
+                    if (!ok)
+                        return false;
+                }
+                return true;
+            };
+            for (auto &em : desc.emitters) {
+                if (!visitOps(em.emitterUpdate) || !visitOps(em.particleSpawn) || !visitOps(em.solverUpdate))
+                    return false;
+            }
+            return true;
+        }
     } // namespace
+
+    void CollectParticleCurveAssetReferences(const ParticleSystemDesc &desc, std::vector<Uuid> &outCurveIds)
+    {
+        (void)VisitParticleCurveRefs(desc, [&](const curve::Curve &, const Uuid &assetId, uint32_t) -> bool {
+            if (assetId && std::find(outCurveIds.begin(), outCurveIds.end(), assetId) == outCurveIds.end()) {
+                outCurveIds.push_back(assetId);
+            }
+            return true;
+        });
+    }
 
     bool ResolveParticleCurveAssets(ParticleSystemDesc               &desc,
                                     const ParticleCurveAssetResolver &resolver,
@@ -106,11 +183,7 @@ namespace sky::particle {
                                     std::string                      &error)
     {
         error.clear();
-        const auto recordDep = [&](const Uuid &id) {
-            if (id && std::find(outDependencies.begin(), outDependencies.end(), id) == outDependencies.end())
-                outDependencies.push_back(id);
-        };
-        const auto resolveInto = [&](curve::Curve &target, const Uuid &assetId, uint32_t expectedChannels) -> bool {
+        return VisitParticleCurveRefs(desc, [&](curve::Curve &target, const Uuid &assetId, uint32_t expectedChannels) -> bool {
             if (!assetId)
                 return true;
             if (!resolver) {
@@ -126,80 +199,10 @@ namespace sky::particle {
             if (!ValidateParticleCurve(loaded, expectedChannels, false, error))
                 return false;
             target = std::move(loaded);
-            recordDep(assetId);
+            if (std::find(outDependencies.begin(), outDependencies.end(), assetId) == outDependencies.end())
+                outDependencies.push_back(assetId);
             return true;
-        };
-        const auto resolveFloat = [&](FloatParam &p) -> bool {
-            return p.mode != ParticleParamMode::CURVE || resolveInto(p.curve, p.curveAsset, 1u);
-        };
-        const auto resolveVec3 = [&](Vec3Param &p) -> bool {
-            return p.mode != ParticleParamMode::CURVE || resolveInto(p.curve, p.curveAsset, 3u);
-        };
-        const auto resolveColor = [&](ColorParam &p) -> bool {
-            return p.mode != ParticleColorParamMode::GRADIENT || resolveInto(p.gradient, p.curveAsset, 4u);
-        };
-
-        auto visitOps = [&](std::vector<ParticleStageOpNode> &ops) -> bool {
-            for (auto &node : ops) {
-                if (!node.enabled)
-                    continue;
-                bool ok = true;
-                std::visit(
-                    [&](auto &cfg) {
-                        using T = std::decay_t<decltype(cfg)>;
-                        if constexpr (std::is_same_v<T, SpawnRateOp>) {
-                            ok = resolveFloat(cfg.rate);
-                        } else if constexpr (std::is_same_v<T, SpawnPerUnitOp>) {
-                            ok = resolveFloat(cfg.ratePerMeter);
-                        } else if constexpr (std::is_same_v<T, EmitterRateScaleOp>) {
-                            ok = resolveFloat(cfg.rateScale);
-                        } else if constexpr (std::is_same_v<T, InitAttributesOp>) {
-                            ok = resolveFloat(cfg.lifetime) && resolveFloat(cfg.mass) && resolveFloat(cfg.size) && resolveColor(cfg.color) &&
-                                 resolveFloat(cfg.rotation) && resolveFloat(cfg.angularVelocity) && resolveFloat(cfg.initialSubUv);
-                        } else if constexpr (std::is_same_v<T, SpawnShapeRingOp>) {
-                            ok = resolveFloat(cfg.radiusScale);
-                        } else if constexpr (std::is_same_v<T, InitVelocityLinearOp>) {
-                            ok = resolveVec3(cfg.velocity);
-                        } else if constexpr (std::is_same_v<T, InitVelocityRadialOp> || std::is_same_v<T, InitVelocityConeOp>) {
-                            ok = resolveFloat(cfg.speed);
-                        } else if constexpr (std::is_same_v<T, InitVelocityTangentialOp>) {
-                            ok = resolveFloat(cfg.tangentialSpeed) && resolveFloat(cfg.radialSpeed) && resolveFloat(cfg.axialSpeed);
-                        } else if constexpr (std::is_same_v<T, GravityForceOp> || std::is_same_v<T, AccelerationForceOp>) {
-                            ok = resolveVec3(cfg.acceleration) && resolveFloat(cfg.strength);
-                        } else if constexpr (std::is_same_v<T, WindForceOp>) {
-                            ok = resolveVec3(cfg.velocity) && resolveFloat(cfg.strength);
-                        } else if constexpr (std::is_same_v<T, PointAttractorForceOp>) {
-                            ok = resolveFloat(cfg.strength);
-                        } else if constexpr (std::is_same_v<T, VortexForceOp>) {
-                            ok = resolveFloat(cfg.tangentialStrength) && resolveFloat(cfg.radialPull);
-                        } else if constexpr (std::is_same_v<T, CurlNoiseForceOp>) {
-                            ok = resolveFloat(cfg.amplitude);
-                        } else if constexpr (std::is_same_v<T, RadialSpringForceOp>) {
-                            ok = resolveFloat(cfg.targetRadius) && resolveFloat(cfg.stiffness);
-                        } else if constexpr (std::is_same_v<T, SolveForcesOp>) {
-                            ok = resolveFloat(cfg.linearDrag);
-                        } else if constexpr (std::is_same_v<T, SizeOverLifeOp> || std::is_same_v<T, RotationOverLifeOp> ||
-                                             std::is_same_v<T, VelocityScaleOverLifeOp>) {
-                            ok = resolveInto(cfg.curve, cfg.curveAsset, 1u);
-                        } else if constexpr (std::is_same_v<T, ColorOverLifeOp> || std::is_same_v<T, ColorBySpeedOp>) {
-                            ok = resolveInto(cfg.gradient, cfg.curveAsset, 4u);
-                        } else if constexpr (std::is_same_v<T, SubUvAnimationOp>) {
-                            if (cfg.mode == ParticleSubUvMode::CURVE)
-                                ok = resolveInto(cfg.frameCurve, cfg.curveAsset, 1u);
-                        }
-                    },
-                    node.payload);
-                if (!ok)
-                    return false;
-            }
-            return true;
-        };
-
-        for (auto &em : desc.emitters) {
-            if (!visitOps(em.emitterUpdate) || !visitOps(em.particleSpawn) || !visitOps(em.solverUpdate))
-                return false;
-        }
-        return true;
+        });
     }
 
     ParticleCompileResult CompileParticleSystem(const ParticleSystemDesc &desc)

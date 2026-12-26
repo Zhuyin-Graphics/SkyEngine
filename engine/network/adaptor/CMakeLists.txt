@@ -1,5 +1,25 @@
 set(CURRENT_FOLDER Engine/Network)
 
+sky_add_library(TARGET Network.Metadata.Static STATIC
+    SOURCES
+        metadata/src/NetworkMetadata.cpp
+        metadata/include/network/world/NetworkMetadata.h
+    PUBLIC_INC
+        metadata/include
+    LINK_LIBS
+        Network
+        Framework
+)
+set_target_properties(Network.Metadata.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+sky_add_module(TARGET Network.Metadata
+    SOURCES
+        metadata/module/NetworkMetadataModule.cpp
+    LINK_LIBS
+        Network.Metadata.Static
+)
+sky_add_dependency(TARGET Network.Metadata DEPENDENCIES Launcher SandboxEditor AssetTool)
+
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
@@ -12,6 +32,7 @@ sky_add_library(TARGET Network.World.Static STATIC
         include
     LINK_LIBS
         Network
+        Network.Metadata.Static
         Framework
 )
 set_target_properties(Network.World.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)

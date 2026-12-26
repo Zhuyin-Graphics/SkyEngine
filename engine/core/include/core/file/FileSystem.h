@@ -7,13 +7,17 @@
 #include <core/archive/BinaryData.h>
 #include <core/archive/StreamArchive.h>
 #include <core/file/FileTransaction.h>
+#include <core/file/PackageFormat.h>
 #include <core/template/ReferenceObject.h>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,6 +50,9 @@ namespace sky {
     // Canonicalizes logical asset/package paths using '/' separators; rejects '..' traversal,
     // leading separators, drive colons, and embedded NUL bytes.
     bool NormalizeLogicalPath(std::string_view raw, std::string &out, bool allowEmpty = false);
+
+    // On Windows, applies extended-length \\?\ (or \\?\UNC\) prefix for paths >= 240 chars.
+    std::filesystem::path ToNativeFsPath(const std::filesystem::path &path);
 
     class IFile;
     class IFileSystem;
@@ -117,6 +124,17 @@ namespace sky {
             return false;
         }
 
+        virtual bool IsLooseNativeFile() const
+        {
+            return false;
+        }
+
+        // Hints that the underlying file size and contents are immutable so range reads can skip stat syscalls.
+        virtual void MarkImmutable(uint64_t knownSize)
+        {
+            (void)knownSize;
+        }
+
         // Thread-safe positional range read for read-only consumers.
         virtual FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const
         {
@@ -138,8 +156,8 @@ namespace sky {
         virtual bool          ReadString(std::string &out)       = 0;
         virtual BinaryDataPtr ReadBin()                          = 0;
 
-        virtual uint64_t    AppendData(const char *data, uint64_t size) = 0;
-        virtual std::string GetPath() const                             = 0;
+        virtual std::optional<uint64_t> AppendData(const char *data, uint64_t size) = 0;
+        virtual std::string             GetPath() const                             = 0;
     };
 
     class NativeFile : public IFile {
@@ -148,13 +166,17 @@ namespace sky {
         ~NativeFile() override;
 
         bool           GetSize(uint64_t &outSize) const override;
+        bool           IsLooseNativeFile() const override { return true; }
+        void           MarkImmutable(uint64_t knownSize) override;
         FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override;
         void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
         bool           ReadBin(std::vector<uint8_t> &out) override;
         BinaryDataPtr  ReadBin() override;
         bool           ReadString(std::string &out) override;
 
-        uint64_t AppendData(const char *data, uint64_t size) override;
+        std::optional<uint64_t> AppendData(const char *data, uint64_t size) override;
+        // Releases any cached mutable read handle; no-op after MarkImmutable().
+        void CloseReadHandle();
 
         IStreamArchivePtr ReadAsArchive() override;
         OStreamArchivePtr WriteAsArchive() override;
@@ -167,9 +189,13 @@ namespace sky {
         bool           EnsureReadHandle() const;
         bool           QueryHandleSize(uint64_t &outSize) const;
         FileReadResult ReadRangeFromHandle(uint64_t offset, uint64_t size, uint8_t *out) const;
+        bool           ReadWholeFileScoped(std::vector<uint8_t> &out) const;
 
         FilePath                                filePath;
-        mutable std::mutex                      handleMutex;
+        mutable std::atomic<bool>               handleReady{false};
+        std::atomic<bool>                       hasImmutableSize{false};
+        std::atomic<uint64_t>                   immutableSize{0};
+        mutable std::shared_mutex               handleMutex;
         mutable std::unique_ptr<PlatformHandle> platformHandle;
     };
 
@@ -233,6 +259,11 @@ namespace sky {
         {
             return nullptr;
         }
+        virtual bool ListFiles(std::vector<std::string> &out) const
+        {
+            (void)out;
+            return false;
+        }
         virtual const FilePath &GetPath() const
         {
             static FilePath path;
@@ -242,8 +273,12 @@ namespace sky {
 
     class NativeFileSystem : public IFileSystem {
     public:
-        explicit NativeFileSystem(const FilePath &root);
+        // Opens a native root without creating missing directories on disk.
+        explicit NativeFileSystem(const FilePath &root, bool readOnly = false);
         ~NativeFileSystem() override = default;
+
+        // Explicitly creates the root directory (if missing) before opening.
+        static NativeFileSystemPtr Create(const FilePath &root);
 
         bool FileExist(const FilePath &path) const override;
         void MakeDir(const FilePath &path) override;
@@ -253,7 +288,7 @@ namespace sky {
 
         bool IsReadOnly() const override
         {
-            return false;
+            return readOnly;
         }
         const FilePath &GetPath() const override
         {
@@ -269,8 +304,8 @@ namespace sky {
         FileOperationStatus FlushDirectory(const FilePath &path) const override;
         FileOperationStatus AcquireFileLock(const FilePath &path, FileLockPtr &out) const override;
         FileOperationStatus RemoveFile(const FilePath &path) const override;
-        bool                IsSubDir(const std::string &path) const;
         FileSystemPtr       CreateSubSystem(const std::string &path, bool createDir) override;
+        bool                ListFiles(std::vector<std::string> &out) const override;
 
         [[nodiscard]] static FileScanResult FilterFiles(const FilePath &path, const std::string &ext);
         // Single-pass variant: walks the tree once and keeps files matching any of `extensions`.
@@ -278,6 +313,7 @@ namespace sky {
 
     private:
         FilePath fsRoot;
+        bool     readOnly = false;
     };
 
     struct PackageVolumeSpec {
@@ -295,8 +331,8 @@ namespace sky {
     // Read-only filesystem backed by one or more `.pkg` volumes; source owns volume I/O.
     class PackageFileSystem : public IFileSystem {
     public:
-        static constexpr uint32_t FORMAT_VERSION = 1;
-        static constexpr uint32_t MAX_VOLUMES    = 999;
+        static constexpr uint32_t FORMAT_VERSION = PKG_FORMAT_VERSION;
+        static constexpr uint32_t MAX_VOLUMES    = PKG_MAX_VOLUMES;
 
         PackageFileSystem(const FileSystemPtr &source, std::string volumePath);
         ~PackageFileSystem() override;
@@ -309,6 +345,7 @@ namespace sky {
         FilePtr         CreateOrOpenFile(const FilePath &path) override;
         bool            IsReadOnly() const override { return true; }
         FileSystemPtr   CreateSubSystem(const std::string &path, bool createDir) override;
+        bool            ListFiles(std::vector<std::string> &out) const override;
         const FilePath &GetPath() const override { return selfPath; }
 
         bool     IsValid() const;

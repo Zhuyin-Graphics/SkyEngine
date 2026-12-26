@@ -5,6 +5,7 @@
 #include <audio/AudioAssetReflection.h>
 #include <audio/AudioBus.h>
 #include <audio/AudioClip.h>
+#include <audio/AudioClipResource.h>
 #include <audio/AudioEngine.h>
 #include <audio/AudioListener.h>
 #include <audio/AudioRegistry.h>
@@ -13,9 +14,12 @@
 #include <audio/AudioWorldHost.h>
 #include <audio/components/AudioCueBankComponent.h>
 #include <audio/components/AudioSourceComponent.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldSignal.h>
+#include <filesystem>
 #include <gtest/gtest.h>
 
 using namespace sky;
@@ -433,4 +437,65 @@ TEST(AudioWorldTest, CueBankHandlesWorldSignalOneShotStateTrackingChildListenerA
     host.Drain();
     registry->UnRegister();
     world.Reset(nullptr);
+}
+
+TEST(AudioWorldTest, SingleShotInMemoryReleasesBulkWhileStreamingPreservesBulk)
+{
+    class ClipCapableEngine final : public AudioEngine {
+    public:
+        bool           OnInitDevice() override { return true; }
+        void           OnShutdownDevice() override {}
+        AudioBus      *CreateBusImpl(const std::string &name) override { return new AudioBus(name); }
+        AudioListener *CreateListenerImpl() override { return nullptr; }
+        AudioSource   *CreateSourceImpl() override { return nullptr; }
+        AudioClip     *CreateClipImpl(const AudioClipDesc &) override { return new TestClip(); }
+    };
+    class ClipCapableFactory final : public AudioRegistry::Impl {
+    public:
+        AudioEngine *CreateAudioEngine() override { return new ClipCapableEngine(); }
+    };
+
+    auto *registry = AudioRegistry::Get();
+    registry->Register(new ClipCapableFactory());
+    ASSERT_TRUE(registry->CreateEngine());
+
+    const auto root = std::filesystem::temp_directory_path() / ("sky_audio_release_bulk_" + Uuid::Create().ToString());
+    std::filesystem::remove_all(root);
+    NativeFileSystemPtr fs  = new NativeFileSystem(FilePath(root.string()));
+    auto               *mgr = AssetManager::Get();
+    ASSERT_TRUE(mgr->ResetRuntimeState());
+    mgr->AddAssetProductBundle(new AssetProductBundle(fs, "audiobulk"));
+
+    const auto saveAndCheck = [&](AudioLoadMode mode, bool expectHasBulkAfter) {
+        const Uuid           id = Uuid::Create();
+        std::vector<uint8_t> encoded(128, 0x33u);
+        auto                 build = std::static_pointer_cast<Asset<AudioClip>>(
+            mgr->CreateBuildAsset(id, Name(AssetTraits<AudioClip>::ASSET_TYPE.data())));
+        ASSERT_NE(build, nullptr);
+        build->Data().desc.source   = "test.ogg";
+        build->Data().desc.loadMode = mode;
+        build->Data().encodedOffset = 0;
+        build->Data().encodedSize   = encoded.size();
+        build->AddBulk(encoded.data(), encoded.size());
+        ASSERT_TRUE(mgr->SaveAsset(build, "audiobulk"));
+
+        auto loaded = mgr->LoadAsset<AudioClip>(id, AssetLoadPolicy::ProductsOnly);
+        ASSERT_NE(loaded, nullptr);
+        loaded->BlockUntilLoaded();
+        ASSERT_TRUE(loaded->IsLoaded());
+        EXPECT_TRUE(loaded->HasBulk());
+
+        auto clip = CreateAudioClipFromAsset(loaded);
+        ASSERT_NE(clip, nullptr);
+        EXPECT_EQ(loaded->HasBulk(), expectHasBulkAfter);
+    };
+
+    saveAndCheck(AudioLoadMode::InMemory, false);
+    saveAndCheck(AudioLoadMode::Streaming, true);
+
+    AssetExecutor::Get()->WaitForAll();
+    ASSERT_TRUE(mgr->ResetRuntimeState());
+    registry->UnRegister();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }

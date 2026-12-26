@@ -20,62 +20,7 @@ namespace sky::phy {
 
     void PhysicsBodyComponent::Reflect(SerializationContext *context)
     {
-        context->Register<PhysicsShapeSource>("PhysicsShapeSource")
-            .Enum(PhysicsShapeSource::Inline, "Inline")
-            .Enum(PhysicsShapeSource::Asset, "Asset");
-        context->Register<BodyKind>("PhysicsBodyKind")
-            .Enum(BodyKind::Static, "Static")
-            .Enum(BodyKind::Dynamic, "Dynamic")
-            .Enum(BodyKind::Kinematic, "Kinematic");
-
-        context->Register<ShapeType>("PhysicsShapeType")
-            .Enum(ShapeType::Box, "Box")
-            .Enum(ShapeType::Sphere, "Sphere")
-            .Enum(ShapeType::Capsule, "Capsule")
-            .Enum(ShapeType::HeightField, "HeightField")
-            .Enum(ShapeType::TriangleMesh, "TriangleMesh")
-            .Enum(ShapeType::ConvexHull, "ConvexHull")
-            .Enum(ShapeType::Compound, "Compound");
-
-        context->Register<CollisionFilter>("PhysicsCollisionFilter").Member<&CollisionFilter::group>("group").Member<&CollisionFilter::mask>("mask");
-
-        context->Register<ShapeDesc>("PhysicsShapeDesc")
-            .Member<&ShapeDesc::type>("type")
-            .Member<&ShapeDesc::pivot>("pivot")
-            .Member<&ShapeDesc::rotation>("rotation")
-            .Member<&ShapeDesc::halfExt>("halfExt")
-            .Member<&ShapeDesc::radius>("radius")
-            .Member<&ShapeDesc::height>("height")
-            .Member<&ShapeDesc::cols>("cols")
-            .Member<&ShapeDesc::rows>("rows")
-            .Member<&ShapeDesc::scaleX>("scaleX")
-            .Member<&ShapeDesc::scaleZ>("scaleZ")
-            .Member<&ShapeDesc::heightScale>("heightScale")
-            .Member<&ShapeDesc::heightOffset>("heightOffset")
-            .Member<&ShapeDesc::minHeight>("minHeight")
-            .Member<&ShapeDesc::maxHeight>("maxHeight")
-            .Member<&ShapeDesc::upAxis>("upAxis")
-            .Member<&ShapeDesc::mesh>("mesh")
-            .Member<&ShapeDesc::samples>("samples")
-            .Member<&ShapeDesc::points>("points")
-            .Member<&ShapeDesc::children>("children");
-
-        context->Register<PhysicsBodyData>("PhysicsBodyData")
-            .Member<&PhysicsBodyData::shapeSource>("shapeSource")
-            .Member<&PhysicsBodyData::collisionAsset>("collisionAsset")
-            .Member<&PhysicsBodyData::materialAsset>("materialAsset")
-            .Member<&PhysicsBodyData::linearDamping>("linearDamping")
-            .Member<&PhysicsBodyData::angularDamping>("angularDamping")
-            .Member<&PhysicsBodyData::mass>("mass")
-            .Member<&PhysicsBodyData::kind>("kind")
-            .Member<&PhysicsBodyData::enableCCD>("enableCCD")
-            .Member<&PhysicsBodyData::gravityEnabled>("gravityEnabled")
-            .Member<&PhysicsBodyData::allowSleep>("allowSleep")
-            .Member<&PhysicsBodyData::isTrigger>("isTrigger")
-            .Member<&PhysicsBodyData::shape>("shape")
-            .Member<&PhysicsBodyData::filter>("filter");
-
-        context->Register<PhysicsBodyComponent>("PhysicsBodyComponent");
+        context->Register<PhysicsBodyComponent>(kPhysicsBodyComponentName);
         ComponentFactory::Get()->RegisterComponent<PhysicsBodyComponent>("PhysicsBody", {Name(PHYSICS_SYSTEM_NAME.data())});
     }
 
@@ -85,14 +30,7 @@ namespace sky::phy {
             error = "Physics body data is null";
             return false;
         }
-        const auto &next = *static_cast<const PhysicsBodyData *>(candidate);
-        if (!std::isfinite(next.mass) || next.mass <= 0 || next.kind >= BodyKind::Count ||
-            next.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(next.linearDamping) || next.linearDamping < 0 ||
-            !std::isfinite(next.angularDamping) || next.angularDamping < 0) {
-            error = "Invalid body authoring properties";
-            return false;
-        }
-        return true;
+        return ValidatePhysicsBodyData(*static_cast<const PhysicsBodyData *>(candidate), error);
     }
 
     bool PhysicsBodyComponent::ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName)
@@ -119,10 +57,9 @@ namespace sky::phy {
 
     bool PhysicsBodyComponent::Apply(const PhysicsBodyData &candidate)
     {
-        if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind >= BodyKind::Count ||
-            candidate.shapeSource > PhysicsShapeSource::Asset || !std::isfinite(candidate.linearDamping) || candidate.linearDamping < 0 ||
-            !std::isfinite(candidate.angularDamping) || candidate.angularDamping < 0) {
-            status = {PhysicsError::InvalidArgument, "Invalid body authoring properties"};
+        std::string validationError;
+        if (!ValidatePhysicsBodyData(candidate, validationError)) {
+            status = {PhysicsError::InvalidArgument, std::move(validationError)};
             return false;
         }
         if (candidate.shapeSource == PhysicsShapeSource::Asset || candidate.materialAsset) {
@@ -160,7 +97,7 @@ namespace sky::phy {
                 auto *shape = pending.back();
                 pending.pop_back();
                 if (shape->type == ShapeType::TriangleMesh && shape->mesh) {
-                    shape->meshData = CreatePhysicsMesh(shape->mesh);
+                    shape->meshData = CreatePhysicsMesh(shape->mesh.GetId());
                     if (!shape->meshData) {
                         status = {PhysicsError::InvalidArgument, "Collision mesh product is unavailable or invalid"};
                         return false;
@@ -280,6 +217,7 @@ namespace sky::phy {
         auto next        = data;
         next.shape       = shape;
         next.shapeSource = PhysicsShapeSource::Inline;
+        next.collisionAsset.Reset();
         return Apply(next);
     }
 
@@ -301,28 +239,6 @@ namespace sky::phy {
                 actor->GetComponent<TransformComponent>()->SetWorldTransform(previous);
                 writingTransform = false;
             }
-        }
-    }
-
-    void PhysicsBodyComponent::CollectAssetReferences(std::vector<ComponentAssetReference> &out) const
-    {
-        if (data.materialAsset)
-            out.push_back({data.materialAsset.GetId(), "PhysicsMaterial"});
-        if (data.shapeSource == PhysicsShapeSource::Asset) {
-            if (data.collisionAsset)
-                out.push_back({data.collisionAsset.GetId(), "PhysicsCollision"});
-            return;
-        }
-        const auto                     type = GetPhysicsMeshAssetType();
-        std::vector<const ShapeDesc *> pending{&data.shape};
-        while (!pending.empty()) {
-            const auto *shape = pending.back();
-            pending.pop_back();
-            if (shape->type == ShapeType::TriangleMesh && shape->mesh)
-                out.push_back({shape->mesh, type});
-            if (shape->type == ShapeType::Compound)
-                for (const auto &child : shape->children)
-                    pending.push_back(&child);
         }
     }
 

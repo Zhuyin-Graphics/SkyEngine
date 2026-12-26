@@ -11,7 +11,7 @@ Editor tooling for vegetation targets the aurora sandbox framework (`engine/sand
 **Non-Goals:**
 
 - Changing core placement/streaming/asset.
-- The render layer (owned by `vegetation-aurora-render`).
+- The render layer (delivered in `2026-12-22-vegetation-aurora-render`).
 
 ## Decisions
 

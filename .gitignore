@@ -50,4 +50,5 @@ __pycache__/
 
 # local sample/demo projects (not tracked in engine repo)
 /projects/
+.sky/locks/
 *.jsonl.lock

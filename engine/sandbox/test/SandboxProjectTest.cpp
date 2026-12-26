@@ -670,7 +670,7 @@ namespace {
                                  "configs/modules_game.json", "export_presets.json"}) {
             EXPECT_TRUE(fs::is_regular_file(target / file)) << file;
         }
-        EXPECT_TRUE(fs::is_regular_file(target / "native/source/src" / (descriptor.modules.front() + ".cpp")));
+        EXPECT_TRUE(fs::is_regular_file(target / "native/source/src" / (descriptor.modules.front().id + ".cpp")));
         sky::ProjectRegistry::Get()->Load();
         ASSERT_EQ(sky::ProjectRegistry::Get()->Recent().size(), 1u);
         EXPECT_EQ(sky::ProjectRegistry::Get()->Recent().front(), path.string());

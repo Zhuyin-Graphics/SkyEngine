@@ -51,6 +51,7 @@ namespace sky::editor {
     class EditorAssetCatalog;
     class AssetBrowserPanel;
     class AssetViewerWidget;
+    class ConfirmDialog;
     class DragGhost;
     class IPanelChrome;
     class SplitterHandle;
@@ -155,6 +156,13 @@ namespace sky::editor {
         // Opens the "New World" create dialog. The callback receives the full
         // world file path.
         void OpenNewWorldDialog(const std::string &location, const std::string &name, std::function<void(const std::string &)> onCreate);
+
+        // Opens a reusable confirmation dialog modal over the shell.
+        void OpenConfirmDialog(const std::string &title, const std::string &message, const std::string &confirmLabel, std::function<void()> onConfirm);
+        bool IsConfirmDialogOpen() const
+        {
+            return confirmOpen;
+        }
 
         // Main-window device DPI. User zoom is applied independently to every
         // surface, including windows whose device DPI differs from the main one.
@@ -433,6 +441,12 @@ namespace sky::editor {
         std::string                              newWorldLocation;
         std::string                              newWorldName;
         std::function<void(const std::string &)> newWorldCreate;
+        ConfirmDialog                           *confirmElement = nullptr;
+        bool                                     confirmOpen    = false;
+        std::string                              confirmTitle;
+        std::string                              confirmMessage;
+        std::string                              confirmLabel;
+        std::function<void()>                    confirmCallback;
         float                                    width        = 1280.0f;
         float                                    height       = 720.0f;
         float                                    headerHeight = 32.0f;

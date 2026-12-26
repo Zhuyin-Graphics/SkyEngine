@@ -764,8 +764,8 @@ def slang_build_identity(source_dir, options):
 
 
 def normalize_usd_macos_runtime(install_dir, options):
-    library = Path(install_dir) / 'lib/libusd_ms.dylib'
-    inspection = subprocess.run(['otool', '-l', str(library)], capture_output=True, text=True, check=False)
+    library = (Path(install_dir) / 'lib/libusd_ms.dylib').as_posix()
+    inspection = subprocess.run(['otool', '-l', library], capture_output=True, text=True, check=False)
     if inspection.returncode:
         print(f'[usd] otool failed ({inspection.returncode}): {inspection.stderr.strip()}')
         return False
@@ -779,7 +779,7 @@ def normalize_usd_macos_runtime(install_dir, options):
         elif in_rpath and line.startswith('path '):
             rpaths.append(line[5:].split(' (offset ', 1)[0])
             in_rpath = False
-    dependency_path = str(Path(options['TBB_DIR']).parent.parent)
+    dependency_path = Path(options['TBB_DIR']).parent.parent.as_posix()
     if any(path not in (dependency_path, '@loader_path', '@loader_path/lib') for path in rpaths):
         print(f'[usd] unexpected runtime search paths: {rpaths}')
         return False
@@ -787,10 +787,10 @@ def normalize_usd_macos_runtime(install_dir, options):
     commands = []
     for path in rpaths:
         if path != '@loader_path':
-            commands.append(['install_name_tool', '-delete_rpath', path, str(library)])
+            commands.append(['install_name_tool', '-delete_rpath', path, library])
     if '@loader_path' not in rpaths:
-        commands.append(['install_name_tool', '-add_rpath', '@loader_path', str(library)])
-    commands.append(['codesign', '--force', '--sign', '-', '--timestamp=none', str(library)])
+        commands.append(['install_name_tool', '-add_rpath', '@loader_path', library])
+    commands.append(['codesign', '--force', '--sign', '-', '--timestamp=none', library])
     for command in commands:
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode:

@@ -220,7 +220,7 @@ namespace {
             ASSERT_FALSE(error);
             products = new NativeFileSystem(FilePath(directory));
             bundle   = Uuid::Create().ToString();
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, bundle));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, bundle));
             data.mesh               = Uuid::Create();
             data.skin               = Uuid::Create();
             data.skeleton           = Uuid::Create();

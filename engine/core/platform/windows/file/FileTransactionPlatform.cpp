@@ -1,9 +1,12 @@
 #include "file/NativeFileOps.h"
 
+#include <core/file/FileSystem.h>
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <vector>
 #include <windows.h>
 
 namespace sky::impl {
@@ -14,6 +17,55 @@ namespace sky::impl {
                               : code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION ? FileOperationError::Busy
                                                                                                 : FileOperationError::IOError;
             return {kind, std::string(operation) + ": " + std::system_category().message(static_cast<int>(code))};
+        }
+
+        // Attempts Windows 10+ POSIX-semantics atomic rename so open FILE_SHARE_DELETE readers do not block replacement.
+        bool TryPosixReplace(const std::filesystem::path &source, const std::filesystem::path &destination, DWORD &outError)
+        {
+            outError = ERROR_NOT_SUPPORTED;
+#if defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS) && defined(FILE_RENAME_FLAG_POSIX_SEMANTICS)
+            const auto   longSource = ToNativeFsPath(source);
+            const HANDLE handle     = CreateFileW(longSource.c_str(),
+                                                  DELETE | SYNCHRONIZE,
+                                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                  nullptr,
+                                                  OPEN_EXISTING,
+                                                  FILE_ATTRIBUTE_NORMAL,
+                                                  nullptr);
+            if (handle == INVALID_HANDLE_VALUE) {
+                outError = GetLastError();
+                return false;
+            }
+            struct HandleGuard {
+                HANDLE h;
+                ~HandleGuard()
+                {
+                    CloseHandle(h);
+                }
+            } guard{handle};
+
+            const auto          longDestination = ToNativeFsPath(destination);
+            const std::wstring &dstPath         = longDestination.native();
+            const size_t        nameBytes       = dstPath.size() * sizeof(wchar_t);
+            const size_t        infoBytes       = sizeof(FILE_RENAME_INFO) + nameBytes;
+            std::vector<uint8_t> buffer(infoBytes, 0);
+            auto                *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+            info->Flags               = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            info->RootDirectory       = nullptr;
+            info->FileNameLength      = static_cast<DWORD>(nameBytes);
+            if (nameBytes != 0) {
+                std::memcpy(info->FileName, dstPath.data(), nameBytes);
+            }
+            if (SetFileInformationByHandle(handle, FileRenameInfoEx, info, static_cast<DWORD>(infoBytes))) {
+                outError = ERROR_SUCCESS;
+                return true;
+            }
+            outError = GetLastError();
+#else
+            (void)source;
+            (void)destination;
+#endif
+            return false;
         }
 
         class NativeLock final : public IFileLock {
@@ -33,7 +85,8 @@ namespace sky::impl {
 
     FileOperationStatus WriteFileExclusive(const std::filesystem::path &resolved, std::span<const uint8_t> bytes)
     {
-        const HANDLE file = CreateFileW(resolved.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const auto   longPath = ToNativeFsPath(resolved);
+        const HANDLE file     = CreateFileW(longPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             return WinError("create exclusive file");
         }
@@ -60,19 +113,32 @@ namespace sky::impl {
     FileOperationStatus ReplaceFileAtomic(const std::filesystem::path &source, const std::filesystem::path &destination,
                                           const NativeFileSystem & /*fs*/, const FilePath & /*to*/)
     {
-        return MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        DWORD posixError = ERROR_SUCCESS;
+        if (TryPosixReplace(source, destination, posixError)) {
+            return {};
+        }
+        if (posixError != ERROR_INVALID_FUNCTION && posixError != ERROR_NOT_SUPPORTED && posixError != ERROR_INVALID_PARAMETER &&
+            posixError != ERROR_BAD_PATHNAME && posixError != ERROR_INVALID_NAME && posixError != ERROR_FILENAME_EXCED_RANGE) {
+            return WinError("atomic replace", posixError);
+        }
+        const auto longSrc = ToNativeFsPath(source);
+        const auto longDst = ToNativeFsPath(destination);
+        return MoveFileExW(longSrc.c_str(), longDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
                    ? FileOperationStatus{}
                    : WinError("atomic replace");
     }
 
     FileOperationStatus InstallFileNoReplace(const std::filesystem::path &source, const std::filesystem::path &destination)
     {
-        return MoveFileExW(source.c_str(), destination.c_str(), 0) ? FileOperationStatus{} : WinError("exclusive file installation");
+        const auto longSrc = ToNativeFsPath(source);
+        const auto longDst = ToNativeFsPath(destination);
+        return MoveFileExW(longSrc.c_str(), longDst.c_str(), 0) ? FileOperationStatus{} : WinError("exclusive file installation");
     }
 
     FileOperationStatus FlushFile(const std::filesystem::path &resolved)
     {
-        const HANDLE file = CreateFileW(resolved.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const auto   longPath = ToNativeFsPath(resolved);
+        const HANDLE file     = CreateFileW(longPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             return WinError("open existing file for flush");
         }
@@ -90,7 +156,8 @@ namespace sky::impl {
 
     FileOperationStatus AcquireFileLock(const std::filesystem::path &resolved, FileLockPtr &out)
     {
-        const HANDLE file = CreateFileW(resolved.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const auto   longPath = ToNativeFsPath(resolved);
+        const HANDLE file     = CreateFileW(longPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             return WinError("acquire file lock");
         }
@@ -99,3 +166,74 @@ namespace sky::impl {
     }
 
 } // namespace sky::impl
+
+namespace sky {
+
+    FileOperationStatus CopyFileExclusive(const std::filesystem::path &src, const std::filesystem::path &dst)
+    {
+        const auto winError = [](const char *operation, DWORD code) -> FileOperationStatus {
+            const auto kind = code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS         ? FileOperationError::AlreadyExists
+                              : code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION ? FileOperationError::Busy
+                                                                                                : FileOperationError::IOError;
+            return {kind, std::string(operation) + ": " + std::system_category().message(static_cast<int>(code))};
+        };
+
+        const auto   longSrc   = ToNativeFsPath(src);
+        const HANDLE srcHandle = CreateFileW(longSrc.c_str(),
+                                             GENERIC_READ,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             nullptr,
+                                             OPEN_EXISTING,
+                                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                                             nullptr);
+        if (srcHandle == INVALID_HANDLE_VALUE) {
+            return winError("open copy source", GetLastError());
+        }
+
+        const auto   longDst   = ToNativeFsPath(dst);
+        const HANDLE dstHandle = CreateFileW(longDst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (dstHandle == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            CloseHandle(srcHandle);
+            return winError("create exclusive copy destination", err);
+        }
+
+        FileOperationStatus  status;
+        std::vector<uint8_t> buffer(64u * 1024u);
+        for (;;) {
+            DWORD bytesRead = 0;
+            if (!ReadFile(srcHandle, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr)) {
+                status = winError("read copy source", GetLastError());
+                break;
+            }
+            if (bytesRead == 0) {
+                break;
+            }
+            DWORD writtenTotal = 0;
+            while (writtenTotal < bytesRead) {
+                DWORD written = 0;
+                if (!WriteFile(dstHandle, buffer.data() + writtenTotal, bytesRead - writtenTotal, &written, nullptr) || written == 0) {
+                    status = winError("write exclusive copy", GetLastError());
+                    break;
+                }
+                writtenTotal += written;
+            }
+            if (!status) {
+                break;
+            }
+        }
+
+        if (status && !FlushFileBuffers(dstHandle)) {
+            status = winError("flush exclusive copy", GetLastError());
+        }
+        if (!CloseHandle(dstHandle) && status) {
+            status = winError("close exclusive copy", GetLastError());
+        }
+        CloseHandle(srcHandle);
+        if (!status) {
+            DeleteFileW(longDst.c_str());
+        }
+        return status;
+    }
+
+} // namespace sky

@@ -1,7 +1,7 @@
 ---
 title: "Game Project Build & Packaging"
 description: "Creating a game project, building its launcher/module, generating platform IDE projects, and the product-bundle packaging model."
-updated: "2026-11-02"
+updated: "2026-12-24"
 ---
 
 ## Game Project Build & Packaging
@@ -238,53 +238,42 @@ the executable under `Contents/MacOS`. Apple DEFAULT selects Metal; explicit bac
 
 ### Packaging ships cooked products
 
-A shipped project packages the target platform's **cooked product bundles** (`product.idx` plus `<uuid>.bin`
-payloads; see [Asset Pipeline](asset-pipeline.md)) together with the game module and engine bundles. The raw
-`assets/` sources are **not** shipped. The runtime loads product bundles only (engine `common`/`tex_*` plus the
-project's cooked bundle) and requires no source catalog.
+A shipped project packages the target platform's **cooked products** (`catalog.bin` plus `<uuid>.bin` `SPRD v3`
+payloads; see [Asset Pipeline](asset-pipeline.md)) together with compiled shaders, configs, and the game/engine modules.
+The raw `assets/` sources are **not** shipped. The runtime mounts packaged products read-only with no source catalog.
 
-The project launcher's `--project <dir>` is a **development** mode: it mounts the project tree (including `assets/`)
-and relies on on-demand cook in the editor. It is a convenience, not the shipping layout.
+The project launcher's `--project <dir>` is a **development** mode (`SKY_DEVELOP=ON`): it mounts the project tree
+(including `assets/`) and relies on on-demand cook in the editor. Shipping builds reject `--project`.
 
 ### Asset cook paths
 
-Assets are authored under `assets/` and shipped as **cooked product bundles** (see [Asset Pipeline](asset-pipeline.md)).
-Cook is performed by `AssetBuilderManager` (builders registered by modules such as `Aurora.Cook`); two entry points exist:
+Assets are authored under `assets/` and shipped as **cooked products** (see [Asset Pipeline](asset-pipeline.md)).
+Cook is performed by `CookEngine` / `AssetBuilderManager` (builders registered by modules such as `Aurora.Cook`); two
+entry points exist:
 
 - **Editor in-process cook**: `AssetCookService` dispatches on-demand and manual cook requests onto `AssetExecutor`'s
-  dedicated `cookPool` off the UI thread (the legacy out-of-process IPC cook worker has been retired).
+  dedicated `cookPool` off the UI thread.
 - **Headless batch CLI (`AssetTool`)**: `tools/asset_tool` with `--project <dir> --engine <bundle> --cook-all --target <t>`
-  (or `--platform <p>`) cooks sources in topological waves into `<project>/products/` with incremental SHA-256 `CookCache`
-  and orphan reclamation (used by `python/package_project.py` before packaging; `--cook-ids`, `--audit-products`,
-  `--export-scene`, and `--migrate` share the same bootstrap).
+  (or `--platform <p>`) cooks sources in topological waves into `<project>/Intermediate/cooked/<target>/` backed by SHA-256
+  content-addressed `AssetDdc` and orphan reclamation. `AssetTool` also owns `--emit-shader-usage`, `pack` (closure
+  pruning + chunked `SKYPGK2` packing), and `audit --package --verify-payloads --shipping`.
 
-### Product bundles in a package
+### Packaged products and `SKYPGK2` delivery
 
-A package ships only the bundles a **distribution** needs (an export preset), so a platform can ship several packages
-without cross-tier UUID conflicts (quality tiers use distinct bundle names, e.g. `tex_low` vs `tex_hd`):
+Each export preset selects a target and packaging mode (`loose` or `pkg`), staged into the platform bundle root:
 
-- Bundles are staged under `products/<bundle>/`:
-  - **Android** → the APK's `assets/products/<bundle>/` (read at runtime via the APK asset filesystem).
-  - **HarmonyOS** → the HAP's `resources/rawfile/products/<bundle>/`.
-  - **iOS** → `<Name>.app/products/<bundle>/`.
-  - **macOS** → `<Name>.app/Contents/Resources/products/<bundle>/`.
-  - **non-bundle desktop** → `products/<bundle>/` beside the launcher.
-- `package`/`generate` invoke the headless worker (`tools/asset_tool` -> `AssetTool
-  --project <dir> --engine <bundle> --cook-all --platform <p>`) to cook into `<Project>/products/`.
-  Android and HarmonyOS share one cook/staging sequence before Gradle/Hvigor;
-  Apple `package` stages into the built unsigned app before collecting its archive;
-  `apple-distribute` stages through the launcher before Xcode signs.
-- `package_project.py` copies `<Project>/products/<bundle>` for each selected bundle and writes
-  **`products/bundles.json`** (`{ platform, distribution, bundles: [...] }`). Selection comes from the preset's
-  `bundles` list, else the cook config's distribution.
-- `GameApplication` reads `products/bundles.json` and mounts **exactly** those bundles (no filesystem enumeration);
-  when the manifest is absent it falls back to `common`. `--project` dev mode skips product bundles.
-- With `assetPackaging: "pkg"` the staged `configs/` and `products/` are packed into `resourceNNN.pkg` volumes plus
-  a `resource.meta` manifest at the bundle root (see the asset pipeline doc). The volumes are read-only
-  `PackageFileSystem`s; product publishing/cook still writes to the native filesystem. `assetPackagingVolumeBytes`
-  sets the per-volume byte limit (0 = single volume). Android keeps the volumes in `assets/` and disables APK
-  compression for them. `shaderCachePackaging: "separate"` moves `products/shaders/` into its own
-  `shader.meta`/`shaderNNN.pkg` group so the shader cache can be distributed or updated independently.
+- **Android** → APK `assets/` (read via `AAsset`, with `.pkg`/`.meta` uncompressed).
+- **HarmonyOS** → HAP `resources/rawfile/`.
+- **iOS** → `<Name>.app/`.
+- **macOS** → `<Name>.app/Contents/Resources/`.
+- **Windows / Linux** → beside the launcher executable.
+- `python/package_project.py` invokes `AssetTool --cook-all --emit-shader-usage` + `ShaderCookTool`,
+  `AssetTool pack` (producing `package.meta` + multi-group `SKYPGK2` volumes such as `baseNNN.pkg`, `shadersNNN.pkg`,
+  and optional chunk/DLC volumes when `assetPackaging: "pkg"`), and `AssetTool audit --package --verify-payloads --shipping`
+  before assembling the platform archive.
+- `GameApplication` mounts `products/catalog.bin` (directly or through the read-only `PackageFileSystem` mounted from
+  `package.meta` by `Platform::GetBundleFileSystem()`), while writable saves/logs go to the isolated
+  `Platform::GetUserDataFileSystem()`.
 
 Missing AssetTool or a failed cook stops the command. Old APK/HAP/IPA/ZIP deliverables are retired before cooking.
 Each export prepares configuration/product staging once; Apple also rebuilds the app directory while reusing

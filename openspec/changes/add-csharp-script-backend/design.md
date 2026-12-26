@@ -1,6 +1,6 @@
 ## Context
 
-This change carries forward Phase 2 (`plugins/script-csharp`) from archived `2026-12-18-add-unified-script-abstraction`, building directly on the delivered `engine/script` contracts (`ScriptBackendRegistry`, `IScriptBackend`, `IScriptRuntime`, `IScriptInstance`, `SkyScriptHostApiV1`, and `ScriptWorldOps`).
+This change carries forward Phase 2 (`plugins/script-csharp`) from archived `2026-12-19-add-unified-script-abstraction`, building directly on the delivered `engine/script` contracts (`ScriptBackendRegistry`, `IScriptBackend`, `IScriptRuntime`, `IScriptInstance`, `SkyScriptHostApiV1`, and `ScriptWorldOps`).
 
 ## Goals / Non-Goals
 

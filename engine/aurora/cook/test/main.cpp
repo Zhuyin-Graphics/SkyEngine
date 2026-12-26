@@ -2,6 +2,7 @@
 #include <animation/assets/SkeletonAssetReflection.h>
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/cook/image/ImageCookSettings.h>
+#include <aurora/cook/mesh/MeshBuildConfig.h>
 #include <content/assets/ContentReflection.h>
 #include <framework/serialization/SerializationContext.h>
 #include <gtest/gtest.h>
@@ -15,5 +16,6 @@ int main(int argc, char **argv)
     sky::animation::RegisterSkeletonAssetTypes(ctx);
     sky::aurora::RegisterAuroraAssetTypes(ctx);
     sky::aurora::cook::RegisterImageCookSettings();
+    sky::aurora::cook::RegisterMeshCookSettings();
     return RUN_ALL_TESTS();
 }

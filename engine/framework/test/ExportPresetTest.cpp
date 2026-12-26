@@ -33,9 +33,11 @@ TEST(ExportPresetTest, JsonRoundTrip)
     android.versionName        = "2.3";
     android.versionCode        = 7;
     android.keystore           = "release";
+    android.cookTarget         = "android";
     android.abis               = {"arm64-v8a"};
-    android.bundles            = {"common", "tex_low"};
     android.worlds             = {"scenes/main.world", "scenes/secondary.world"};
+    android.extraRoots         = {"textures/ui_atlas.png", "prefabs/"};
+    android.chunks             = {{.name = "dlc_city", .roots = {"scenes/secondary.world"}, .pathPrefixes = {"city"}}};
     android.cacheVariables     = {{"CMAKE_BUILD_TYPE", "Release"}, {"STRIP", "ON"}};
     android.compileDefinitions = {"FOO=1"};
     android.compileFlags       = {"-Wall"};
@@ -61,9 +63,13 @@ TEST(ExportPresetTest, JsonRoundTrip)
     EXPECT_EQ(a->bundleId, "com.acme.game");
     EXPECT_EQ(a->orientation, "auto_rotation_landscape");
     EXPECT_EQ(a->versionCode, 7);
-    EXPECT_EQ(a->bundles.size(), 2u);
-    EXPECT_EQ(a->bundles[1], "tex_low");
+    EXPECT_EQ(a->cookTarget, "android");
     EXPECT_EQ(a->worlds, (std::vector<std::string>{"scenes/main.world", "scenes/secondary.world"}));
+    EXPECT_EQ(a->extraRoots, (std::vector<std::string>{"textures/ui_atlas.png", "prefabs/"}));
+    ASSERT_EQ(a->chunks.size(), 1u);
+    EXPECT_EQ(a->chunks[0].name, "dlc_city");
+    EXPECT_EQ(a->chunks[0].roots, (std::vector<std::string>{"scenes/secondary.world"}));
+    EXPECT_EQ(a->chunks[0].pathPrefixes, (std::vector<std::string>{"city"}));
     EXPECT_EQ(a->abis.size(), 1u);
     ASSERT_EQ(a->cacheVariables.size(), 2u);
     EXPECT_EQ(a->cacheVariables[0].key, "CMAKE_BUILD_TYPE");
@@ -188,9 +194,9 @@ TEST(ExportPresetTest, CliFixtureRoundTrip)
         out << R"([ { "name": "Game-android", "platform": "android", "variant": "release", )"
             << R"("bundleId": "com.acme.game", "versionName": "2.3", "versionCode": 7, )"
             << R"("signing": "off", "bundle": true, "team": "TEAM1", "signingIdentity": "id", )"
-            << R"("provisioningProfile": "prof", "bundles": ["common","tex_low"], "abis": ["arm64-v8a"], )"
+            << R"("provisioningProfile": "prof", "cookTarget": "android", "extraRoots": ["audio/click.wav"], "abis": ["arm64-v8a"], )"
             << R"("keystore": "release", "compileSdk": 34, "minSdk": 29, "targetSdk": 33, "ndkVersion": "28.1", )"
-            << R"("cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "STRIP": "ON" }, )"
+            << R"("cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "STRIP": true, "SKY_BUILD_AUDIO": false, "THREADS": 4 }, )"
             << R"("compileDefinitions": ["FOO=1"], "compileFlags": ["-Wall"], "extraConfigureArgs": ["-DOPT=1"], )"
             << R"("extraBuildArgs": ["-j8"] } ])"
             << "\n";
@@ -211,18 +217,23 @@ TEST(ExportPresetTest, CliFixtureRoundTrip)
     EXPECT_EQ(p.team, "TEAM1");
     EXPECT_EQ(p.signingIdentity, "id");
     EXPECT_EQ(p.provisioningProfile, "prof");
-    EXPECT_EQ(p.bundles.size(), 2u);
+    EXPECT_EQ(p.cookTarget, "android");
+    EXPECT_EQ(p.extraRoots, (std::vector<std::string>{"audio/click.wav"}));
     EXPECT_EQ(p.abis.size(), 1u);
     EXPECT_EQ(p.keystore, "release");
     EXPECT_EQ(p.compileSdk, 34);
     EXPECT_EQ(p.minSdk, 29);
     EXPECT_EQ(p.targetSdk, 33);
     EXPECT_EQ(p.ndkVersion, "28.1");
-    ASSERT_EQ(p.cacheVariables.size(), 2u);
+    ASSERT_EQ(p.cacheVariables.size(), 4u);
     EXPECT_EQ(p.cacheVariables[0].key, "CMAKE_BUILD_TYPE");
     EXPECT_EQ(p.cacheVariables[0].value, "Release");
     EXPECT_EQ(p.cacheVariables[1].key, "STRIP");
     EXPECT_EQ(p.cacheVariables[1].value, "ON");
+    EXPECT_EQ(p.cacheVariables[2].key, "SKY_BUILD_AUDIO");
+    EXPECT_EQ(p.cacheVariables[2].value, "OFF");
+    EXPECT_EQ(p.cacheVariables[3].key, "THREADS");
+    EXPECT_EQ(p.cacheVariables[3].value, "4");
     ASSERT_EQ(p.compileDefinitions.size(), 1u);
     EXPECT_EQ(p.compileDefinitions[0], "FOO=1");
     ASSERT_EQ(p.compileFlags.size(), 1u);
@@ -248,8 +259,9 @@ TEST(ExportPresetTest, CliFixtureRoundTrip)
     sky::ExportPresets reloaded;
     ASSERT_TRUE(reloaded.Load(outPath));
     ASSERT_EQ(reloaded.presets.size(), 1u);
-    ASSERT_EQ(reloaded.presets.front().cacheVariables.size(), 2u);
+    ASSERT_EQ(reloaded.presets.front().cacheVariables.size(), 4u);
     EXPECT_EQ(reloaded.presets.front().cacheVariables[1].value, "ON");
+    EXPECT_EQ(reloaded.presets.front().cacheVariables[2].value, "OFF");
 
     std::filesystem::remove_all(root);
 }
@@ -284,7 +296,7 @@ TEST(ExportPresetTest, ShaderEnvironmentsRoundTripTypedOverridesAndCliObjectShap
     EXPECT_EQ(windows[0].minimumVersion, 10500u);
     EXPECT_EQ(windows[0].requiredCapabilities, UINT64_MAX);
     EXPECT_EQ(windows[0].matrixLayout, 1u);
-    EXPECT_EQ(windows[0].options, (std::vector<std::string>{"second", "first"}));
+    EXPECT_EQ(windows[0].options, (std::vector<std::string>{"first", "second"}));
     EXPECT_EQ(windows[1].target, "d3d12");
     ASSERT_EQ(presets.presets[1].shaderEnvironments.size(), 1u);
     EXPECT_EQ(presets.presets[1].shaderEnvironments[0].profile, "metallib_2_3");
@@ -380,6 +392,14 @@ TEST(ExportPresetTest, AssetPackagingDefaultsRoundTripAndValidation)
     EXPECT_EQ(reloaded.presets[0].assetPackagingVolumeBytes, 524288000u);
     EXPECT_EQ(reloaded.presets[0].shaderCachePackaging, "separate");
 
+    reloaded.presets[0].shaderCachePackaging = "none";
+    ASSERT_TRUE(reloaded.Save(path));
+    sky::ExportPresets noneReloaded;
+    ASSERT_TRUE(noneReloaded.Load(path));
+    ASSERT_EQ(noneReloaded.presets.size(), 1u);
+    EXPECT_EQ(noneReloaded.presets[0].shaderCachePackaging, "none");
+    reloaded.presets[0].shaderCachePackaging = "separate";
+
     for (const auto *invalid : {
              R"([{"name":"bad","platform":"linux","assetPackaging":"zip"}])",
              R"([{"name":"bad","platform":"linux","assetPackaging":123}])",
@@ -401,6 +421,75 @@ TEST(ExportPresetTest, AssetPackagingDefaultsRoundTripAndValidation)
     reloaded.presets[0].assetPackaging = "unknown";
     EXPECT_FALSE(reloaded.Save((root / "invalid_save.json").string()));
     EXPECT_FALSE(std::filesystem::exists(root / "invalid_save.json"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(ExportPresetTest, DefaultsOverlayChunksValidationAndTypedCacheVariables)
+{
+    const auto root = std::filesystem::temp_directory_path() / ("sky_defaults_preset_" + sky::Uuid::Create().ToString());
+    std::filesystem::create_directories(root);
+    const auto path = (root / "export_presets.json").string();
+
+    {
+        std::ofstream out(path);
+        out << R"({
+            "defaults": {
+                "assetPackaging": "pkg",
+                "shaderCachePackaging": "separate",
+                "cacheVariables": { "SKY_BUILD_AUDIO": false, "SHARED_FLAG": true }
+            },
+            "presets": [
+                {
+                    "name": "game-macos",
+                    "platform": "macos",
+                    "cookTarget": "macos",
+                    "extraRoots": ["ui/hud.ui"],
+                    "chunks": [{"name": "dlc_1", "roots": ["levels/dlc.world"], "pathPrefixes": ["dlc"]}],
+                    "cacheVariables": { "SHARED_FLAG": false }
+                }
+            ]
+        })";
+    }
+
+    sky::ExportPresets loaded;
+    ASSERT_TRUE(loaded.Load(path));
+    EXPECT_TRUE(loaded.hasDefaults);
+    ASSERT_EQ(loaded.presets.size(), 1u);
+    const auto &p = loaded.presets[0];
+    EXPECT_EQ(p.assetPackaging, "pkg");
+    EXPECT_EQ(p.shaderCachePackaging, "separate");
+    EXPECT_EQ(p.cookTarget, "macos");
+    EXPECT_EQ(p.extraRoots, (std::vector<std::string>{"ui/hud.ui"}));
+    ASSERT_EQ(p.chunks.size(), 1u);
+    EXPECT_EQ(p.chunks[0].name, "dlc_1");
+    ASSERT_EQ(p.cacheVariables.size(), 2u);
+    EXPECT_EQ(p.cacheVariables[0].value, "OFF");
+    EXPECT_EQ(p.cacheVariables[1].value, "OFF");
+
+    ASSERT_TRUE(loaded.Save(path));
+    sky::ExportPresets reloaded;
+    ASSERT_TRUE(reloaded.Load(path));
+    EXPECT_TRUE(reloaded.hasDefaults);
+    ASSERT_EQ(reloaded.presets.size(), 1u);
+    EXPECT_EQ(reloaded.presets[0].chunks, p.chunks);
+
+    // Invalid chunk names ("base", "shaders", uppercase, empty rules) and incompatible shaderTargets fail cleanly.
+    for (const auto *invalid : {
+             R"([{"name":"bad","platform":"linux","chunks":[{"name":"base","roots":["a.world"]}]}])",
+             R"([{"name":"bad","platform":"linux","chunks":[{"name":"shaders","roots":["a.world"]}]}])",
+             R"([{"name":"bad","platform":"linux","chunks":[{"name":"BadCase","roots":["a.world"]}]}])",
+             R"([{"name":"bad","platform":"linux","chunks":[{"name":"dlc"}]}])",
+             R"([{"name":"bad","platform":"linux","shaderTargets":["metal"]}])",
+             R"([{"name":"bad","platform":"linux","cacheVariables":{"X":null}}])",
+         }) {
+        std::ofstream out(path);
+        out << invalid;
+        out.close();
+        EXPECT_FALSE(reloaded.Load(path)) << invalid;
+        EXPECT_EQ(reloaded.presets.size(), 1u);
+    }
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

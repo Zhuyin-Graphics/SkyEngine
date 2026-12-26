@@ -386,7 +386,7 @@ TEST_F(NavigationEditorTest, BuildAndSaveWritesRealScenePathRegistersAssetAndPub
     NativeFileSystemPtr productsFs  = new NativeFileSystem(FilePath((tempDir / "products").string()));
     AssetDataBase::Get()->SetWorkSpaceFs(workspaceFs);
     AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(tempDir.string())));
-    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(productsFs, "editor-test"));
+    AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productsFs, "editor-test"));
 
     // Saving without an active workspace scene path must fail cleanly instead of writing a broken self-referential scene.
     std::string noSceneError;
@@ -443,7 +443,8 @@ TEST_F(NavigationEditorTest, BuildAndSaveWritesRealScenePathRegistersAssetAndPub
     ASSERT_NE(product, nullptr);
     product->BlockUntilLoaded();
     ASSERT_TRUE(product->IsLoaded());
-    EXPECT_EQ(product->Data().tiles.size(), 1u);
+    EXPECT_EQ(product->Data().tileTable.size(), 1u);
+    EXPECT_TRUE(product->Data().tiles.empty());
 
     panel.Tick(0.016f);
     EXPECT_EQ(panel.GetControls().savedAssetUuid, savedUuid.ToString());

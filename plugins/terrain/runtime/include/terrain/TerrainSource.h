@@ -7,6 +7,7 @@
 #include <terrain/TerrainTypes.h>
 
 #include <cstdint>
+#include <string>
 
 namespace sky {
     class SerializationContext;
@@ -73,7 +74,13 @@ namespace sky::terrain {
         static void Reflect(SerializationContext *context);
     };
 
-    // Maps the flat authored source into runtime metadata + generation config.
-    void ToGenerateConfig(const TerrainSourceData &source, TerrainMeta &outMeta, TerrainGenerateConfig &outConfig);
+    // Validates authored terrain source fields fail-closed before conversion or generation.
+    bool ValidateTerrainSource(const TerrainSourceData &source, std::string *outError = nullptr);
+
+    // Maps the flat authored source into runtime metadata + generation config; preserves outputs on failure.
+    bool ToGenerateConfig(const TerrainSourceData &source,
+                          TerrainMeta             &outMeta,
+                          TerrainGenerateConfig   &outConfig,
+                          std::string             *outError = nullptr);
 
 } // namespace sky::terrain

@@ -24,6 +24,18 @@ namespace sky {
         {
             return loadPolicy;
         }
+        void SetAutoReload(bool enabled)
+        {
+            autoReload = enabled;
+        }
+        bool IsAutoReloadEnabled() const
+        {
+            return autoReload;
+        }
+        uint64_t GetBoundGeneration() const
+        {
+            return boundGeneration;
+        }
 
         ComponentPreparation Prepare(const Uuid &id, std::string &error)
         {
@@ -37,6 +49,11 @@ namespace sky {
         }
 
         ComponentPreparation Prepare(const AssetRef<AssetT> &ref, std::string &error)
+        {
+            return Prepare(ref.GetId(), error);
+        }
+
+        ComponentPreparation Prepare(const SoftAssetRef<AssetT> &ref, std::string &error)
         {
             return Prepare(ref.GetId(), error);
         }
@@ -71,17 +88,24 @@ namespace sky {
             return Poll(ref.GetId(), error);
         }
 
+        ComponentPreparation Poll(const SoftAssetRef<AssetT> &ref, std::string &error)
+        {
+            return Poll(ref.GetId(), error);
+        }
+
         void Request(const Uuid &id)
         {
             if (!id) {
                 Reset();
                 return;
             }
-            if (requestedId == id && (asset || pendingRequest || failed)) {
+            const uint64_t currentGen = AssetManager::Get()->GetAssetGeneration(id);
+            if (requestedId == id && (asset || pendingRequest || failed) && (!autoReload || boundGeneration == currentGen)) {
                 return;
             }
             Reset();
-            requestedId = id;
+            requestedId     = id;
+            boundGeneration = currentGen;
             if (const auto cached = AssetManager::Get()->FindAsset<AssetT>(id); cached && cached->IsLoaded()) {
                 asset = cached;
                 return;
@@ -94,14 +118,25 @@ namespace sky {
             Request(ref.GetId());
         }
 
-        // Invokes onLoaded once when the requested asset reaches LOADED; preserves error state on failure.
+        void Request(const SoftAssetRef<AssetT> &ref)
+        {
+            Request(ref.GetId());
+        }
+
+        // Invokes onLoaded once when the requested asset reaches LOADED; automatically reloads on per-UUID generation changes.
         template <typename Fn>
         bool ConsumeIfReady(Fn &&onLoaded, std::string *outError = nullptr)
         {
-            if (applied || !requestedId) {
+            if (!requestedId) {
+                return false;
+            }
+            if (applied && (!autoReload || AssetManager::Get()->GetAssetGeneration(requestedId) == boundGeneration)) {
                 return false;
             }
             Advance();
+            if (applied) {
+                return false;
+            }
             if (failed) {
                 if (outError != nullptr) {
                     *outError = lastErrorMessage;
@@ -118,6 +153,9 @@ namespace sky {
 
         bool HasPending() const
         {
+            if (autoReload && requestedId && AssetManager::Get()->GetAssetGeneration(requestedId) != boundGeneration) {
+                return true;
+            }
             return !applied && !failed && (pendingRequest != nullptr || asset != nullptr);
         }
 
@@ -145,16 +183,31 @@ namespace sky {
         {
             pendingRequest.reset();
             asset.reset();
-            requestedId = {};
-            applied     = false;
-            failed      = false;
-            lastError   = AssetLoadError::None;
+            requestedId     = {};
+            boundGeneration = 0;
+            applied         = false;
+            failed          = false;
+            lastError       = AssetLoadError::None;
             lastErrorMessage.clear();
         }
 
     private:
         void Advance()
         {
+            if (autoReload && requestedId) {
+                const uint64_t currentGen = AssetManager::Get()->GetAssetGeneration(requestedId);
+                if (currentGen != boundGeneration) {
+                    const Uuid id = requestedId;
+                    Reset();
+                    requestedId     = id;
+                    boundGeneration = currentGen;
+                    if (const auto cached = AssetManager::Get()->FindAsset<AssetT>(id); cached && cached->IsLoaded()) {
+                        asset = cached;
+                    } else {
+                        pendingRequest = AssetManager::Get()->LoadAssetAsync(id, loadPolicy);
+                    }
+                }
+            }
             if (failed) {
                 return;
             }
@@ -187,11 +240,13 @@ namespace sky {
 
         AssetLoadPolicy                   loadPolicy = AssetLoadPolicy::ProductsOnly;
         Uuid                              requestedId;
+        uint64_t                          boundGeneration = 0;
         std::shared_ptr<AssetLoadRequest> pendingRequest;
         Ptr                               asset;
-        bool                              applied   = false;
-        bool                              failed    = false;
-        AssetLoadError                    lastError = AssetLoadError::None;
+        bool                              autoReload = true;
+        bool                              applied    = false;
+        bool                              failed     = false;
+        AssetLoadError                    lastError  = AssetLoadError::None;
         std::string                       lastErrorMessage;
     };
 

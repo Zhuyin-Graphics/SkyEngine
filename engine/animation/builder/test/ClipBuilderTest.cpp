@@ -35,16 +35,18 @@ TEST(AnimationBuilderTest, AnimJsonAndLegacyClipCookWithAclAndTransactionalRecoo
     std::error_code error;
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-clip-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
+    ASSERT_TRUE(std::filesystem::create_directories(root, error));
+    ASSERT_FALSE(error);
     {
         CounterPtr<ClipProductFileSystem> filesystem = new ClipProductFileSystem(FilePath(root));
         auto                             *manager    = AssetManager::Get();
-        manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, "transactional-clip"));
+        manager->AddAssetProductBundle(new AssetProductBundle(filesystem, "transactional-clip"));
 
         // Cook a skeleton product so ClipBuilder can run hierarchical ACL2 compression on `.anim`.
         const Uuid skelId = Uuid::Create();
         {
             AssetBuildRequest skelReq;
-            skelReq.bundle = skelReq.target = "transactional-clip";
+            skelReq.target = "transactional-clip";
             skelReq.assetInfo               = new AssetSourceInfo;
             skelReq.assetInfo->uuid         = skelId;
             skelReq.assetInfo->path         = "hero.skeleton";
@@ -63,8 +65,7 @@ TEST(AnimationBuilderTest, AnimJsonAndLegacyClipCookWithAclAndTransactionalRecoo
 
         const auto        id = Uuid::Create();
         AssetBuildRequest request;
-        request.bundle          = "transactional-clip";
-        request.target          = request.bundle;
+        request.target          = "transactional-clip";
         request.assetInfo       = new AssetSourceInfo;
         request.assetInfo->uuid = id;
         request.assetInfo->path = "walk.anim";
@@ -128,6 +129,40 @@ TEST(AnimationBuilderTest, AnimJsonAndLegacyClipCookWithAclAndTransactionalRecoo
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         EXPECT_EQ(manager->LoadAsset<AnimationClip>(id).get(), second.get());
         filesystem->failCommit = false;
+
+        // GatherBuildInputs declares skeletonUuid as upstreamProducts.
+        BuildInputManifest manifest;
+        SourceReadView     view{filesystem, FilePath("walk.anim"), "workspace", id, nullptr};
+        ASSERT_TRUE(builder.GatherBuildInputs(view, manifest));
+        ASSERT_EQ(manifest.upstreamProducts.size(), 1u);
+        EXPECT_EQ(manifest.upstreamProducts[0], skelId);
+
+        // Fail-closed: referencing an unresolvable non-null skeletonUuid MUST fail cook.
+        {
+            AnimationClip missingSkelClip(Name("orphan"));
+            missingSkelClip.SetFrameRate(30.f);
+            missingSkelClip.SetSourceFrameCount(10);
+            std::string      json;
+            AnimAclBuildHint hint;
+            hint.enabled = true;
+            ASSERT_TRUE(WriteAnimJsonSource(missingSkelClip, Uuid::Create(), hint, json));
+            AssetBuildRequest failReq;
+            failReq.target          = "transactional-clip";
+            failReq.target          = "transactional-clip";
+            failReq.assetInfo       = new AssetSourceInfo;
+            failReq.assetInfo->uuid = Uuid::Create();
+            failReq.assetInfo->path = "orphan.anim";
+            failReq.assetInfo->ext  = ".anim";
+            failReq.file            = filesystem->CreateOrOpenFile("orphan.anim");
+            auto out                = failReq.file->WriteAsArchive();
+            ASSERT_TRUE(out->SaveRaw(json.data(), json.size()));
+            out->Flush();
+
+            AssetBuildResult failRes{};
+            builder.Request(failReq, failRes);
+            EXPECT_EQ(failRes.retCode, AssetBuildRetCode::FAILED);
+            EXPECT_NE(failRes.error.find("skeleton"), std::string::npos);
+        }
 
         AssetExecutor::Get()->WaitForAll();
     }

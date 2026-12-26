@@ -281,10 +281,9 @@ namespace sky {
         SET_REPLICATED();
 
         ComponentFactory::Get()->RegisterComponent<TransformComponent>(*context, "Base");
-        const bool references = ComponentFactory::Get()->RegisterPersistentDataType(
-            TypeInfo<TransformComponent>::RegisteredId(), TypeInfoObj<TransformData>::Get()->RtInfo(),
-            [](const void *, std::vector<ComponentAssetReference> &, std::string &) { return true; });
-        SKY_ASSERT(references)
+        const bool persistent =
+            ComponentFactory::Get()->RegisterPersistentDataType(TypeInfo<TransformComponent>::RegisteredId(), TypeInfoObj<TransformData>::Get()->RtInfo());
+        SKY_ASSERT(persistent)
     }
 
     TransformComponent::~TransformComponent()

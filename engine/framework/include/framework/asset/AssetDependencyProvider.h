@@ -12,31 +12,19 @@
 
 namespace sky {
 
-    // Read-only view over the asset dependency graph.
-    // Forward edges come from product headers (runtime) or source dependencies (editor);
-    // reverse edges are obtained by inverting the forward graph.
-    class IAssetDependencyProvider {
-    public:
-        virtual ~IAssetDependencyProvider() = default;
-
-        virtual std::vector<Uuid> Dependencies(const Uuid &id) const = 0;
-        virtual std::vector<Uuid> Dependents(const Uuid &id) const = 0;
-        virtual void ForEach(const std::function<void(const Uuid &, const std::vector<Uuid> &)> &fn) const = 0;
-    };
-
     // Thread-safe concrete graph: stores deduplicated forward edges, lazily builds reverse edges,
     // and computes dependency-first topological waves via Kahn's algorithm.
-    class AssetDependencyGraph : public IAssetDependencyProvider {
+    class AssetDependencyGraph {
     public:
-        AssetDependencyGraph() = default;
-        ~AssetDependencyGraph() override = default;
+        AssetDependencyGraph()  = default;
+        ~AssetDependencyGraph() = default;
 
         void Clear();
         void Add(const Uuid &id, const std::vector<Uuid> &dependencies);
 
-        std::vector<Uuid> Dependencies(const Uuid &id) const override;
-        std::vector<Uuid> Dependents(const Uuid &id) const override;
-        void ForEach(const std::function<void(const Uuid &, const std::vector<Uuid> &)> &fn) const override;
+        std::vector<Uuid> Dependencies(const Uuid &id) const;
+        std::vector<Uuid> Dependents(const Uuid &id) const;
+        void              ForEach(const std::function<void(const Uuid &, const std::vector<Uuid> &)> &fn) const;
 
         // Groups all registered nodes into parallel waves where dependencies strictly precede dependents.
         // Returns false and populates outCycleNodes when a dependency cycle exists.

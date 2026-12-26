@@ -5,23 +5,17 @@
 
 #pragma once
 
-#include <aurora/cook/mesh/MeshBuildConfig.h>
-#include <framework/asset/AssetBuilder.h>
+#include <aurora/cook/mesh/AuroraMeshBuilderBase.h>
 
-#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace sky::aurora {
 
-    class AuroraProceduralMeshBuilder : public AssetBuilder {
+    class AuroraProceduralMeshBuilder : public AuroraMeshBuilderBase {
     public:
-        explicit AuroraProceduralMeshBuilder(std::shared_ptr<cook::MeshBuildPresets> config = std::make_shared<cook::MeshBuildPresets>())
-            : presets(config ? std::move(config) : std::make_shared<cook::MeshBuildPresets>())
-        {
-        }
-
+        AuroraProceduralMeshBuilder()           = default;
         ~AuroraProceduralMeshBuilder() override = default;
 
         const std::vector<std::string> &GetExtensions() const override
@@ -37,16 +31,11 @@ namespace sky::aurora {
             return false;
         }
         std::string_view QueryType(const std::string &) const override;
-        std::vector<FilePath> ConfigurationFiles() const override
-        {
-            return {FilePath("mesh_build_presets.json")};
-        }
-        void LoadConfig(const FileSystemPtr &cfg) override;
+
         void Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
 
     private:
-        std::vector<std::string>                extensions = {".skymesh"};
-        std::shared_ptr<cook::MeshBuildPresets> presets;
+        std::vector<std::string> extensions = {".skymesh"};
     };
 
 } // namespace sky::aurora

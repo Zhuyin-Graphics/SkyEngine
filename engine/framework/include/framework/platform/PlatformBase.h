@@ -44,6 +44,8 @@ namespace sky {
         {
             return {};
         }
+        // Per-user writable application data directory (isolated from read-only bundle root).
+        virtual std::string GetUserDataPath() const;
         // Machine-local writable non-roaming cache directory (trailing separator); empty if unavailable.
         virtual std::string GetCachePath() const;
         virtual void *GetMainWinHandle() const
@@ -71,6 +73,7 @@ namespace sky {
             return PlatformType::UNDEFINED;
         }
         virtual FileSystemPtr GetBundleFileSystem();
+        virtual FileSystemPtr GetUserDataFileSystem();
         virtual char         *GetClipBoardText()
         {
             return nullptr;
@@ -164,6 +167,10 @@ namespace sky {
         FileSystemPtr cachedBundleFileSystem;
         std::string   cachedBundlePath;
         bool          bundleFileSystemCached = false;
+        std::mutex    userDataFileSystemMutex;
+        FileSystemPtr cachedUserDataFileSystem;
+        std::string   cachedUserDataPath;
+        bool          userDataFileSystemCached = false;
     };
 
     class Platform : public Singleton<Platform> {
@@ -179,6 +186,7 @@ namespace sky {
         std::string GetInternalPath() const;
         std::string GetBundlePath() const;
         std::string GetUserConfigPath() const;
+        std::string GetUserDataPath() const;
         std::string GetCachePath() const;
 
         void                *GetMainWinHandle() const;
@@ -186,6 +194,7 @@ namespace sky {
         AdaptivePerfManager *GetPerformanceManager() const;
         std::string          GetEnvVariable(const std::string &env) const;
         FileSystemPtr        GetBundleFileSystem() const;
+        FileSystemPtr        GetUserDataFileSystem() const;
 
         char *GetClipBoardText() const;
         void  FreeClipBoardText(char *text);

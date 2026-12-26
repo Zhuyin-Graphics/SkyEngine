@@ -7,11 +7,14 @@ else ()
 endif ()
 sky_add_test(TARGET JoltPhysicsTest
     SOURCES ${TEST_SOURCES}
-    INCS ../shared ../adaptor/src/assets ../adaptor/src/backend ../render
+    INCS ../shared ../adaptor/src/backend ../render
     LIBS ${JOLT_TEST_LIBS}
     WORKING_DIR $<TARGET_FILE_DIR:JoltPhysicsTest>
 )
-add_dependencies(JoltPhysicsTest JoltPhysicsModule JoltPhysicsRenderModule JoltPhysics.Builder)
+add_dependencies(JoltPhysicsTest JoltPhysics.Metadata JoltPhysicsModule JoltPhysicsRenderModule)
+if (TARGET JoltPhysics.Builder)
+    add_dependencies(JoltPhysicsTest JoltPhysics.Builder)
+endif ()
 if (NOT SKY_MODULE_PACKAGING STREQUAL "static")
     add_test(NAME JoltPhysicsModuleLifecycle COMMAND JoltPhysicsTest --module-lifecycle
         WORKING_DIRECTORY $<TARGET_FILE_DIR:JoltPhysicsTest>)

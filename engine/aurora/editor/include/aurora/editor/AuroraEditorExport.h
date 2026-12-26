@@ -1,6 +1,8 @@
 #pragma once
 
-#if defined(_WIN32)
+#if defined(SKY_MODULE_STATIC)
+    #define AURORA_EDITOR_API
+#elif defined(_WIN32)
     #if defined(AURORA_EDITOR_IMPLEMENTATION)
         #define AURORA_EDITOR_API __declspec(dllexport)
     #else

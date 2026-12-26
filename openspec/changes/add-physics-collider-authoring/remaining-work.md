@@ -24,7 +24,7 @@ The delivered slice includes versioned `.collision` / `.physmat` products, compo
 
 ## Adjacent existing follow-up
 
-`refactor-asset-tool-module-config` already contains the deferred shared manifest parser and AssetTool cook/audit module-selection design. Its implementation tasks remain unchecked. The present checkpoint includes the existing Jolt builder registration needed by physical assets; it does not implement configuration-driven module loading or claim that hardcoded host module selection has been removed.
+`2026-12-19-refactor-asset-tool-module-config` (now archived and delivered, along with `2026-12-23-refactor-asset-vfs-identity-and-metadata-roles` pure metadata separation) provides the shared manifest parser and AssetTool cook/audit module-selection contracts. The present checkpoint includes the Jolt builder registration needed by physical assets; remaining tasks in this change focus on authoring UI and collision-mesh preview/workflow polish.
 
 ## Completion boundary
 

@@ -29,11 +29,14 @@ namespace sky::vegetation {
 
     bool VegetationCellTask::DoWork()
     {
+        bool ok           = false;
         cell.densityScale = densityScale;
         if (provider != nullptr) {
             cell.bounds = provider->GetCellBounds(cell.cellX, cell.cellY);
         }
-        if (hasInstances) {
+        if (populator) {
+            ok = populator(cell.cellX, cell.cellY, densityScale, cell);
+        } else if (hasInstances) {
             cell.instances = instances;
             if (!cell.instances.empty()) {
                 AABB b(cell.instances[0].position, cell.instances[0].position);
@@ -42,26 +45,24 @@ namespace sky::vegetation {
                 }
                 cell.bounds = b;
             }
-            finished.store(true);
-            return true;
-        }
-
-        if (provider == nullptr || config == nullptr || palette == nullptr) {
-            return false;
-        }
-        GenerateCellInstances(*provider, *config, *palette, cell.cellX, cell.cellY, densityScale, cell.instances);
-        if (!cell.instances.empty()) {
-            float minY = cell.instances[0].position.y;
-            float maxY = minY;
-            for (const auto &inst : cell.instances) {
-                minY = std::min(minY, inst.position.y);
-                maxY = std::max(maxY, inst.position.y);
+            ok = true;
+        } else if (provider != nullptr && config != nullptr && palette != nullptr) {
+            GenerateCellInstances(*provider, *config, *palette, cell.cellX, cell.cellY, densityScale, cell.instances);
+            if (!cell.instances.empty()) {
+                float minY = cell.instances[0].position.y;
+                float maxY = minY;
+                for (const auto &inst : cell.instances) {
+                    minY = std::min(minY, inst.position.y);
+                    maxY = std::max(maxY, inst.position.y);
+                }
+                cell.bounds.min.y = minY;
+                cell.bounds.max.y = maxY;
             }
-            cell.bounds.min.y = minY;
-            cell.bounds.max.y = maxY;
+            ok = true;
         }
-        finished.store(true);
-        return true;
+        succeeded.store(ok, std::memory_order_release);
+        finished.store(true, std::memory_order_release);
+        return ok;
     }
 
     VegetationSystem::VegetationSystem()
@@ -140,22 +141,48 @@ namespace sky::vegetation {
 
     void VegetationSystem::SetSurfaceProvider(IVegetationSurfaceProvider *provider)
     {
-        if (surfaceProvider == provider) {
-            return;
+        if (surfaceProvider != provider) {
+            if (surfaceProvider != nullptr) {
+                surfaceProvider->RemoveSurfaceListener(this);
+            }
+            surfaceProvider = provider;
+            if (surfaceProvider != nullptr) {
+                surfaceProvider->AddSurfaceListener(this);
+            }
         }
-        if (surfaceProvider != nullptr) {
-            surfaceProvider->RemoveSurfaceListener(this);
-        }
-        surfaceProvider = provider;
-        if (surfaceProvider != nullptr) {
-            surfaceProvider->AddSurfaceListener(this);
-        }
+        CancelPending();
+        UnloadAllCells();
+        failedCells.clear();
+        ++surfaceGeneration;
         RebuildInstancesByCell();
+    }
+
+    void VegetationSystem::SetPalette(const VegetationPalette &inPalette)
+    {
+        palette    = inPalette;
+        hasPalette = true;
+        CancelPending();
+        UnloadAllCells();
+        failedCells.clear();
+        ++surfaceGeneration;
+    }
+
+    void VegetationSystem::SetPlacementConfig(const VegetationPlacementConfig &inConfig)
+    {
+        config = inConfig;
+        CancelPending();
+        UnloadAllCells();
+        failedCells.clear();
+        ++surfaceGeneration;
     }
 
     void VegetationSystem::SetInstances(const std::vector<VegetationInstance> &inInstances)
     {
         instances = inInstances;
+        CancelPending();
+        UnloadAllCells();
+        failedCells.clear();
+        ++surfaceGeneration;
         RebuildInstancesByCell();
     }
 
@@ -191,6 +218,17 @@ namespace sky::vegetation {
         pendingCells.clear();
     }
 
+    void VegetationSystem::UnloadAllCells()
+    {
+        if (renderAdaptor) {
+            for (const auto &[key, cell] : loadedCells) {
+                (void)key;
+                renderAdaptor->OnCellUnloaded(cell.cellX, cell.cellY);
+            }
+        }
+        loadedCells.clear();
+    }
+
     void VegetationSystem::OnAttachToWorld(World &world)
     {
         attachedWorld = &world;
@@ -209,6 +247,8 @@ namespace sky::vegetation {
         (void)world;
         CancelPending();
         loadedCells.clear();
+        failedCells.clear();
+        ++surfaceGeneration;
         if (renderAdaptor) {
             renderAdaptor->OnWorldDetached();
         }
@@ -227,6 +267,11 @@ namespace sky::vegetation {
     bool VegetationSystem::IsCellLoaded(int32_t cellX, int32_t cellY) const
     {
         return loadedCells.count(MakeCellKey(cellX, cellY)) != 0;
+    }
+
+    bool VegetationSystem::IsCellFailed(int32_t cellX, int32_t cellY) const
+    {
+        return failedCells.count(MakeCellKey(cellX, cellY)) != 0;
     }
 
     float VegetationSystem::DensityScaleAt(float distanceSq) const
@@ -264,6 +309,7 @@ namespace sky::vegetation {
                     iter->second->ResetTask();
                     pendingCells.erase(iter);
                 }
+                failedCells.erase(key);
             }
         }
     }
@@ -320,7 +366,7 @@ namespace sky::vegetation {
         for (int32_t y = focusY - radius; y <= focusY + radius; ++y) {
             for (int32_t x = focusX - radius; x <= focusX + radius; ++x) {
                 const uint64_t key = MakeCellKey(x, y);
-                if (loadedCells.count(key) != 0 || pendingCells.count(key) != 0) {
+                if (loadedCells.count(key) != 0 || pendingCells.count(key) != 0 || failedCells.count(key) != 0) {
                     continue;
                 }
 
@@ -332,12 +378,17 @@ namespace sky::vegetation {
                     continue;
                 }
 
-                auto task = CounterPtr<VegetationCellTask>(new VegetationCellTask());
+                auto       task        = CounterPtr<VegetationCellTask>(new VegetationCellTask());
                 const auto instancesIt = instancesByCell.find(key);
-                const std::vector<VegetationInstance> *instances = instancesIt != instancesByCell.end() ? &instancesIt->second : nullptr;
-                task->Setup(surfaceProvider, &config, &palette, x, y, DensityScaleAt(distanceSq), instances);
-                task->StartAsync();
+                const std::vector<VegetationInstance> *cellInstances =
+                    instancesIt != instancesByCell.end() ? &instancesIt->second : nullptr;
+                task->Setup(surfaceProvider, &config, &palette, x, y, DensityScaleAt(distanceSq), cellInstances, cellPopulator, surfaceGeneration);
                 pendingCells.emplace(key, task);
+                if (taskSubmitter) {
+                    taskSubmitter(task);
+                } else {
+                    task->StartAsync();
+                }
             }
         }
 
@@ -349,13 +400,22 @@ namespace sky::vegetation {
                 continue;
             }
 
-            const VegetationCell cell = iter->second->GetCell();
-            loadedCells.emplace(iter->first, cell);
-            if (renderAdaptor) {
-                renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances, cell.bounds, cell.densityScale});
+            if (iter->second->GetGeneration() != surfaceGeneration) {
+                iter = pendingCells.erase(iter);
+                continue;
+            }
+
+            if (iter->second->Succeeded()) {
+                const VegetationCell cell = iter->second->GetCell();
+                loadedCells.emplace(iter->first, cell);
+                if (renderAdaptor) {
+                    renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances, cell.bounds, cell.densityScale});
+                }
+                ++applied;
+            } else {
+                failedCells.insert(iter->first);
             }
             iter = pendingCells.erase(iter);
-            ++applied;
         }
     }
 

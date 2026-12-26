@@ -1,178 +1,326 @@
 //
-// Created by blues on 2026/10/2.
+// Stage 3 CookConfig (cook_targets.jsonc) and reflection-driven CookSettingsCodec tests.
 //
 
 #include <gtest/gtest.h>
 
+#include <core/file/FileSystem.h>
+#include <core/type/TypeInfoObj.h>
+#include <framework/asset/AssetBuilder.h>
 #include <framework/asset/CookConfig.h>
+#include <framework/asset/CookSettingsCodec.h>
+#include <framework/serialization/SerializationContext.h>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace sky;
 
-TEST(CookConfigTest, ProjectConfigAndResolution)
+namespace {
+
+    enum class CodecTestMode : uint8_t {
+        FAST = 0,
+        BALANCED,
+        HIGH,
+        END
+    };
+
+    struct CodecTestSettings {
+        CodecTestMode mode    = CodecTestMode::BALANCED;
+        uint32_t      maxSize = 1024;
+        float         ratio   = 0.5f;
+        bool          mips    = true;
+        std::string   tag     = "default";
+        Uuid          matId;
+    };
+
+    class CookSettingsCodecTest : public ::testing::Test {
+    public:
+        static void SetUpTestSuite()
+        {
+            auto *ctx = SerializationContext::Get();
+            ctx->Register<CodecTestMode>("CodecTestMode")
+                .Enum(CodecTestMode::FAST, "FAST")
+                .Enum(CodecTestMode::BALANCED, "BALANCED")
+                .Enum(CodecTestMode::HIGH, "HIGH");
+
+            ctx->Register<CodecTestSettings>("CodecTestSettings")
+                .Member<&CodecTestSettings::mode>("mode")
+                .Member<&CodecTestSettings::maxSize>("maxSize")
+                .Member<&CodecTestSettings::ratio>("ratio")
+                .Member<&CodecTestSettings::mips>("mips")
+                .Member<&CodecTestSettings::tag>("tag")
+                .Member<&CodecTestSettings::matId>("matId");
+        }
+    };
+
+    class CodecTestBuilder final : public AssetBuilder {
+    public:
+        const std::vector<std::string> &GetExtensions() const override
+        {
+            static const std::vector<std::string> exts{".ctest"};
+            return exts;
+        }
+        std::string_view GetSettingsDomain() const override
+        {
+            return "ctest";
+        }
+        const TypeInfoRT *GetSettingsType() const override
+        {
+            return TypeInfoObj<CodecTestSettings>::Get()->RtInfo();
+        }
+        Any MakeDefaultSettings() const override
+        {
+            return Any(CodecTestSettings{});
+        }
+        bool ValidateSettings(const Any &settings, std::string &error) const override
+        {
+            const auto *s = settings.GetAsConst<CodecTestSettings>();
+            if (s == nullptr) {
+                error = "Invalid settings type";
+                return false;
+            }
+            if (static_cast<uint8_t>(s->mode) >= static_cast<uint8_t>(CodecTestMode::END)) {
+                error = "CodecTestMode out of range";
+                return false;
+            }
+            if (!std::isfinite(s->ratio) || s->ratio <= 0.0f || s->ratio >= 1.0f) {
+                error = "ratio must be in (0, 1)";
+                return false;
+            }
+            return true;
+        }
+    };
+
+} // namespace
+
+TEST(CookConfigTest, ParseExtendsAbstractShaderAndResolution)
 {
-    CookConfig config;
+    CookConfig  config;
+    std::string err;
 
     const std::string json = R"({
-        // comments are allowed (JSONC)
-        "platforms": { "windows": "pc_bc", "ios": "mobile_astc" },
+        // JSONC comments are supported
         "targets": {
-            "pc_bc": { "bundle": "tex_pc", "texture": { "format": "bc7", "mips": true } },
-            "mobile_astc": { "bundle": "tex_mobile" }
+            "base": {
+                "abstract": true,
+                "shader": { "targets": ["SPIRV"], "spirv": "1.3" },
+                "image": { "encode": "NONE", "maxSize": 2048, "generateMip": true },
+                "mesh": { "optimize": true, "lodLevels": 2 }
+            },
+            "pc_base": {
+                "abstract": true,
+                "extends": "base",
+                "image": { "encode": "BC7" }
+            },
+            "windows": {
+                "extends": "pc_base",
+                "shader": { "targets": ["SPIRV", "DXIL"] }
+            },
+            "android": {
+                "extends": "base",
+                "image": { "encode": "ASTC", "block": 4, "maxSize": 1024 }
+            }
         }
     })";
 
-    ASSERT_TRUE(config.Parse(json));
+    ASSERT_TRUE(config.Parse(json, &err)) << err;
+    EXPECT_FALSE(config.IsConcreteTarget("base"));
+    EXPECT_FALSE(config.IsConcreteTarget("pc_base"));
+    EXPECT_TRUE(config.IsConcreteTarget("windows"));
+    EXPECT_TRUE(config.IsConcreteTarget("WINDOWS"));
+    EXPECT_TRUE(config.IsConcreteTarget("android"));
+    EXPECT_EQ(config.ResolveCanonicalTarget("ANDROID"), "android");
+    EXPECT_EQ(config.GetConcreteTargets(), (std::vector<std::string>{"android", "windows"}));
 
-    EXPECT_EQ(config.ResolveTargetForPlatform("windows"), "pc_bc");
-    EXPECT_EQ(config.ResolveTargetForPlatform("ios"), "mobile_astc");
-    EXPECT_EQ(config.ResolveTargetForPlatform("linux"), "");
+    // Shader config inherits spirv from base while overriding targets.
+    const auto winShader = config.ResolveShaderConfig("windows");
+    EXPECT_EQ(winShader.targets, (std::vector<std::string>{"SPIRV", "DXIL"}));
+    EXPECT_EQ(winShader.spirv, "1.3");
 
-    const auto *pc = config.FindTarget("pc_bc");
-    ASSERT_NE(pc, nullptr);
-    EXPECT_EQ(pc->bundle, "tex_pc");
+    // Domain JSON merges root->leaf.
+    std::string winImg;
+    ASSERT_TRUE(config.ResolveMergedDomainJson("windows", "image", winImg, &err)) << err;
+    EXPECT_NE(winImg.find("\"BC7\""), std::string::npos);
+    EXPECT_NE(winImg.find("2048"), std::string::npos);
 
-    // Asset-level override wins.
-    EXPECT_EQ(config.ResolveTarget(R"({"targets":["mobile_astc"]})"), "mobile_astc");
+    std::string andImg;
+    ASSERT_TRUE(config.ResolveMergedDomainJson("android", "image", andImg, &err)) << err;
+    EXPECT_NE(andImg.find("\"ASTC\""), std::string::npos);
+    EXPECT_NE(andImg.find("1024"), std::string::npos);
 
-    // No preset/override -> primary bundle.
-    EXPECT_EQ(config.ResolveTarget(""), "common");
-
-    // Active platform preset applies when the asset has no override.
+    // Target resolution order: asset override -> active platform -> all concrete targets.
+    EXPECT_EQ(config.GetTargets("", ""), (std::vector<std::string>{"android", "windows"}));
     config.SetActivePlatform("windows");
-    EXPECT_EQ(config.ResolveTarget(R"({})"), "pc_bc");
+    EXPECT_EQ(config.ResolveTarget(""), "windows");
+    EXPECT_EQ(config.ResolveTarget(R"({"targets":["android"]})"), "android");
+    EXPECT_EQ(config.GetTargets("", "ANDROID"), (std::vector<std::string>{"android"}));
 }
 
-TEST(CookConfigTest, BundlesAndPresets)
+TEST(CookConfigTest, RejectsUnknownTopLevelKeysCyclesAndPreservesPreviousState)
 {
-    CookConfig config;
+    CookConfig  config;
+    std::string err;
+    ASSERT_TRUE(config.Parse(R"({"targets":{"windows":{"image":{"encode":"BC7"}}}})", &err)) << err;
 
-    const std::string json = R"({
-        "bundles": ["common", "tex_pc", "tex_mobile", "tex_low", "tex_hd"],
-        "presets": { "windows": ["common", "tex_pc"], "ios": ["common", "tex_mobile"] },
-        "distributions": { "game-normal": ["common", "tex_low"], "game-hd": ["common", "tex_hd"] }
+    // Unknown top-level keys (such as legacy bundles/presets) fail closed.
+    EXPECT_FALSE(config.Parse(R"({"bundles":["common"],"targets":{"windows":{}}})", &err));
+    EXPECT_EQ(config.GetConcreteTargets(), (std::vector<std::string>{"windows"}));
+
+    // Cyclic extends fails transactionally.
+    EXPECT_FALSE(config.Parse(R"({"targets":{"a":{"extends":"b"},"b":{"extends":"a"}}})", &err));
+    EXPECT_EQ(config.GetConcreteTargets(), (std::vector<std::string>{"windows"}));
+
+    // Unknown extends target fails transactionally.
+    EXPECT_FALSE(config.Parse(R"({"targets":{"a":{"extends":"missing"}}})", &err));
+    EXPECT_EQ(config.GetConcreteTargets(), (std::vector<std::string>{"windows"}));
+
+    // Unknown shader sub-key fails transactionally.
+    EXPECT_FALSE(config.Parse(R"({"targets":{"windows":{"shader":{"targets":["SPIRV"],"extra":1}}}})", &err));
+    EXPECT_EQ(config.GetConcreteTargets(), (std::vector<std::string>{"windows"}));
+}
+
+TEST(CookConfigTest, LayeredEngineAndProjectDeepMerge)
+{
+    std::error_code ec;
+    const auto      root = std::filesystem::temp_directory_path(ec) / ("sky-cookcfg-layered-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    std::filesystem::create_directories(root / "engine" / "configs", ec);
+    std::filesystem::create_directories(root / "project" / "configs", ec);
+
+    std::ofstream(root / "engine" / "configs" / "cook_targets.jsonc") << R"({
+      "targets": {
+        "base": { "abstract": true, "image": { "encode": "NONE", "maxSize": 2048, "srgb": true } },
+        "windows": { "extends": "base", "image": { "encode": "BC7" } },
+        "android": { "extends": "base", "image": { "encode": "ASTC", "block": 4, "maxSize": 1024 } }
+      }
+    })";
+    std::ofstream(root / "project" / "configs" / "cook_targets.jsonc") << R"({
+      "targets": {
+        "windows": { "image": { "maxSize": 4096 } },
+        "android_hd": { "extends": "android", "image": { "maxSize": 2048 } }
+      }
     })";
 
-    ASSERT_TRUE(config.Parse(json));
-    EXPECT_EQ(config.GetBundles().size(), 5U);
+    NativeFileSystemPtr engineCfg  = new NativeFileSystem(FilePath(root / "engine" / "configs"));
+    NativeFileSystemPtr projectCfg = new NativeFileSystem(FilePath(root / "project" / "configs"));
 
-    const auto win = config.GetPresetBundles("windows");
-    ASSERT_EQ(win.size(), 2U);
-    EXPECT_EQ(win[1], "tex_pc");
+    CookConfig  cfg;
+    std::string err;
+    ASSERT_TRUE(cfg.LoadLayered(engineCfg, projectCfg, &err)) << err;
+    EXPECT_EQ(cfg.GetConcreteTargets(), (std::vector<std::string>{"android", "android_hd", "windows"}));
 
-    EXPECT_TRUE(config.GetPresetBundles("linux").empty());
+    std::string winImg;
+    ASSERT_TRUE(cfg.ResolveMergedDomainJson("windows", "image", winImg, &err)) << err;
+    EXPECT_NE(winImg.find("\"BC7\""), std::string::npos);
+    EXPECT_NE(winImg.find("4096"), std::string::npos);
+    EXPECT_NE(winImg.find("true"), std::string::npos);
 
-    // Two distributions on the same platform pick different bundles (normal vs HD).
-    const auto normal = config.GetDistributionBundles("game-normal");
-    ASSERT_EQ(normal.size(), 2U);
-    EXPECT_EQ(normal[1], "tex_low");
-    const auto hd = config.GetDistributionBundles("game-hd");
-    ASSERT_EQ(hd.size(), 2U);
-    EXPECT_EQ(hd[1], "tex_hd");
-    EXPECT_TRUE(config.GetDistributionBundles("unknown").empty());
+    std::string hdImg;
+    ASSERT_TRUE(cfg.ResolveMergedDomainJson("android_hd", "image", hdImg, &err)) << err;
+    EXPECT_NE(hdImg.find("\"ASTC\""), std::string::npos);
+    EXPECT_NE(hdImg.find("2048"), std::string::npos);
+
+    std::filesystem::remove_all(root, ec);
 }
 
 TEST(CookConfigTest, AssetTargetSettingsOverride)
 {
     CookConfig config;
+    ASSERT_TRUE(config.Parse(R"({"targets":{"windows":{},"android":{}}})"));
 
-    // Sparse per-target overrides; non-scalar values and unknown targets are ignored.
     const std::string cook = R"({
-        "targets": ["common", "tex_mobile"],
+        "targets": ["windows", "android"],
         "settings": {
-            "tex_mobile": { "encode": "ASTC", "block": 4, "maxSize": 512, "generateMip": false, "extra": { "nested": 1 } },
-            "tex_pc": { "quality": "SLOW" }
+            "android": { "encode": "ASTC", "block": 4, "maxSize": 512, "generateMip": false, "extra": { "nested": 1 } },
+            "windows": { "quality": "SLOW" }
         }
     })";
 
     const auto targets = config.GetTargets(cook);
     ASSERT_EQ(targets.size(), 2u);
 
-    const auto mobile = config.GetTargetSettings(cook, "tex_mobile");
+    const auto mobile = config.GetTargetSettings(cook, "android");
     EXPECT_EQ(mobile.at("encode"), "ASTC");
     EXPECT_EQ(mobile.at("block"), "4");
     EXPECT_EQ(mobile.at("maxSize"), "512");
     EXPECT_EQ(mobile.at("generateMip"), "false");
-    EXPECT_EQ(mobile.count("extra"), 0u); // non-scalar ignored
+    EXPECT_EQ(mobile.count("extra"), 0u);
 
-    const auto pc = config.GetTargetSettings(cook, "tex_pc");
+    const auto pc = config.GetTargetSettings(cook, "windows");
     EXPECT_EQ(pc.at("quality"), "SLOW");
-
     EXPECT_TRUE(config.GetTargetSettings(cook, "unknown").empty());
-    EXPECT_TRUE(config.GetTargetSettings("", "tex_mobile").empty());
+    EXPECT_TRUE(config.GetTargetSettings("", "android").empty());
 }
 
-TEST(CookConfigTest, TargetInheritanceCaseInsensitiveAndClearDistributions)
+TEST_F(CookSettingsCodecTest, StrictValidationCanonicalBytesAndDiff)
 {
-    CookConfig config;
+    const TypeInfoRT *rtType   = TypeInfoObj<CodecTestSettings>::Get()->RtInfo();
+    ASSERT_NE(rtType, nullptr);
+    const TypeNode   *typeNode = GetTypeNode(rtType->registeredId);
+    ASSERT_NE(typeNode, nullptr);
 
-    const std::string json = R"({
-        "platforms": { "Android": "android", "HarmonyOS": "harmonyos" },
-        "targets": {
-            "android": {
-                "platform": "android",
-                "bundle": "tex_mobile",
-                "texture": { "encode": "ASTC", "maxSize": 1024, "mips": true }
-            },
-            "android_hd": {
-                "extends": "android",
-                "platform": "android",
-                "bundle": "tex_mobile_hd",
-                "texture": { "maxSize": 2048 }
-            },
-            "harmonyos": {
-                "extends": "android",
-                "platform": "harmonyos",
-                "bundle": "tex_mobile"
-            }
-        },
-        "presets": { "Android": ["common", "tex_mobile"], "HarmonyOS": ["common", "tex_mobile"] },
-        "distributions": { "dist-a": ["common"] }
-    })";
-    ASSERT_TRUE(config.Parse(json));
+    const Uuid        mat = Uuid::Create();
+    Any               a(CodecTestSettings{});
+    std::string       err;
+    const std::string validJson = R"({"mode":"HIGH","maxSize":2048,"ratio":0.25,"mips":false,"tag":"hero","matId":")" + mat.ToString() + R"("})";
+    ASSERT_TRUE(cook_settings::ApplyJsonObject(typeNode, validJson, a, false, err)) << err;
+    const auto *sa = a.GetAsConst<CodecTestSettings>();
+    ASSERT_NE(sa, nullptr);
+    EXPECT_EQ(sa->mode, CodecTestMode::HIGH);
+    EXPECT_EQ(sa->maxSize, 2048u);
+    EXPECT_FLOAT_EQ(sa->ratio, 0.25f);
+    EXPECT_FALSE(sa->mips);
+    EXPECT_EQ(sa->tag, "hero");
+    EXPECT_EQ(sa->matId, mat);
 
-    EXPECT_EQ(config.ResolveTargetForPlatform("android"), "android");
-    EXPECT_EQ(config.ResolveTargetForPlatform("ANDROID"), "android");
-    EXPECT_EQ(config.ResolveTargetForPlatform("harmonyos"), "harmonyos");
-    EXPECT_EQ(config.GetPresetBundles("android").size(), 2U);
-    EXPECT_EQ(config.GetPresetBundles("HARMONYOS").size(), 2U);
-    ASSERT_NE(config.FindTarget("ANDROID_HD"), nullptr);
-    EXPECT_EQ(config.ResolveBundleForTarget("android_hd"), "tex_mobile_hd");
+    // Unknown key, bad enum name, END sentinel, and wrong scalar type must fail closed.
+    Any probe(CodecTestSettings{});
+    EXPECT_FALSE(cook_settings::ApplyJsonObject(typeNode, R"({"meshlets":true})", probe, false, err));
+    EXPECT_FALSE(cook_settings::ApplyJsonObject(typeNode, R"({"mode":"BOGUS"})", probe, false, err));
+    EXPECT_FALSE(cook_settings::ApplyJsonObject(typeNode, R"({"mode":"END"})", probe, false, err));
+    EXPECT_FALSE(cook_settings::ApplyJsonObject(typeNode, R"({"maxSize":"2048"})", probe, false, err));
+    EXPECT_TRUE(cook_settings::ApplyJsonObject(typeNode, R"({"maxSize":"2048"})", probe, true, err));
 
-    const auto hdTex = config.ResolveTargetDomainSettings("android_hd", "texture");
-    EXPECT_EQ(hdTex.at("encode"), "ASTC");
-    EXPECT_EQ(hdTex.at("maxSize"), "2048");
-    EXPECT_EQ(hdTex.at("mips"), "true");
+    // Canonical bytes normalize -0.0f to +0.0f and are order-independent.
+    CodecTestSettings s1;
+    s1.ratio = 0.0f;
+    CodecTestSettings s2;
+    s2.ratio = -0.0f;
+    std::vector<uint8_t> b1;
+    std::vector<uint8_t> b2;
+    ASSERT_TRUE(cook_settings::SerializeCanonicalBytes(typeNode, Any(s1), b1));
+    ASSERT_TRUE(cook_settings::SerializeCanonicalBytes(typeNode, Any(s2), b2));
+    EXPECT_EQ(b1, b2);
 
-    // GetTargets filters by exact target name or platform name.
-    const auto exactTarget = config.GetTargets("", "android_hd");
-    ASSERT_EQ(exactTarget.size(), 1U);
-    EXPECT_EQ(exactTarget[0], "android_hd");
-    const auto androidTargets = config.GetTargets("", "android");
-    ASSERT_EQ(androidTargets.size(), 1U);
-    EXPECT_EQ(androidTargets[0], "android");
-    const auto harmonyTargets = config.GetTargets("", "harmonyos");
-    ASSERT_EQ(harmonyTargets.size(), 1U);
-    EXPECT_EQ(harmonyTargets[0], "harmonyos");
+    // ValidateDomains enforces registered builder schemas across concrete targets.
+    std::vector<std::unique_ptr<AssetBuilder>> builders;
+    builders.emplace_back(std::make_unique<CodecTestBuilder>());
 
-    // GetEffectiveTargetSettings merges inherited domainSettings (case-insensitive domain) + sparse overrides.
-    const auto merged = config.GetEffectiveTargetSettings(R"({"settings":{"android_hd":{"maxSize":512,"quality":"FAST"}}})", "android_hd", "Texture");
-    EXPECT_EQ(merged.at("encode"), "ASTC");
-    EXPECT_EQ(merged.at("maxSize"), "512");
-    EXPECT_EQ(merged.at("quality"), "FAST");
-    EXPECT_EQ(merged.at("mips"), "true");
+    CookConfig goodCfg;
+    ASSERT_TRUE(goodCfg.Parse(R"({"targets":{"windows":{"ctest":{"mode":"FAST","ratio":0.4}}}})", &err)) << err;
+    EXPECT_TRUE(goodCfg.ValidateDomains(builders, err)) << err;
 
-    // Cyclic extends must fail without clobbering previously valid config.
-    const std::string cyclic = R"({
-        "targets": {
-            "a": { "extends": "b" },
-            "b": { "extends": "a" }
-        }
-    })";
-    EXPECT_FALSE(config.Parse(cyclic));
-    EXPECT_EQ(config.ResolveTargetForPlatform("android"), "android");
-    EXPECT_EQ(config.GetDistributionBundles("dist-a").size(), 1U);
+    CookConfig badUnknown;
+    ASSERT_TRUE(badUnknown.Parse(R"({"targets":{"windows":{"ctest":{"unknownField":1}}}})", &err)) << err;
+    EXPECT_FALSE(badUnknown.ValidateDomains(builders, err));
 
-    // Re-parsing without distributions must clear stale distributions.
-    ASSERT_TRUE(config.Parse(R"({"bundles":["common"]})"));
-    EXPECT_TRUE(config.GetDistributionBundles("dist-a").empty());
+    CookConfig badRange;
+    ASSERT_TRUE(badRange.Parse(R"({"targets":{"windows":{"ctest":{"ratio":1.5}}}})", &err)) << err;
+    EXPECT_FALSE(badRange.ValidateDomains(builders, err));
+
+    // DiffSettings returns only fields differing from baseline.
+    const auto baseline = builders[0]->MakeBaselineSettings(goodCfg, "windows");
+    auto       edited   = *baseline.GetAsConst<CodecTestSettings>();
+    edited.maxSize      = 512;
+    edited.mips         = false;
+    const auto diff     = builders[0]->DiffSettings(goodCfg, "windows", Any(edited));
+    EXPECT_EQ(diff.size(), 2u);
+    EXPECT_EQ(diff.at("maxSize"), "512");
+    EXPECT_EQ(diff.at("mips"), "false");
 }

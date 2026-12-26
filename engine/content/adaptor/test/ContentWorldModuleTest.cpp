@@ -101,15 +101,16 @@ TEST(ContentWorldModuleTest, ProductLoadingAndMalformedProductsPreserveThePrevio
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root));
     auto               *manager    = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
-    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, "content-world-test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(filesystem, "content-world-test"));
     const auto id    = Uuid::Create();
     auto       asset = manager->CreateBuildAsset(id, Name("World"));
     ASSERT_TRUE(asset);
     ASSERT_TRUE(manager->SaveAsset(asset, "content-world-test"));
     asset.reset();
-    ProductIndex index;
-    index.Upsert("worlds/main.world", id);
-    ASSERT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
+    AssetCatalog catalog;
+    ASSERT_TRUE(AssetCatalog::Load(filesystem, catalog));
+    ASSERT_TRUE(catalog.SetPath(id, "worlds/main.world"));
+    ASSERT_TRUE(AssetCatalog::SaveAtomic(filesystem, catalog));
     manager->RefreshProductIndex();
     WorldPtr    world;
     std::string error;
@@ -160,7 +161,7 @@ TEST(ContentWorldModuleTest, WorldProductWithMissingDeclaredDependencyLoadsWitho
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root));
     auto               *manager    = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
-    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, "content-world-stream"));
+    manager->AddAssetProductBundle(new AssetProductBundle(filesystem, "content-world-stream"));
 
     const Uuid worldId       = Uuid::Create();
     const Uuid missingCellId = Uuid::Create();
@@ -171,9 +172,10 @@ TEST(ContentWorldModuleTest, WorldProductWithMissingDeclaredDependencyLoadsWitho
     ASSERT_TRUE(manager->SaveAsset(worldAsset, "content-world-stream"));
     worldAsset.reset();
 
-    ProductIndex index;
-    index.Upsert("worlds/streamed.world", worldId);
-    ASSERT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
+    AssetCatalog catalog;
+    ASSERT_TRUE(AssetCatalog::Load(filesystem, catalog));
+    ASSERT_TRUE(catalog.SetPath(worldId, "worlds/streamed.world"));
+    ASSERT_TRUE(AssetCatalog::SaveAtomic(filesystem, catalog));
     manager->RefreshProductIndex();
 
     AssetProductInspection inspection;

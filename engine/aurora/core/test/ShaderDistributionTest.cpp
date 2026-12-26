@@ -6,6 +6,7 @@
 #include <aurora/shader/ShaderResolver.h>
 #include <aurora/shader/ShaderUsage.h>
 #include <cstdlib>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <map>
 #include <set>
@@ -16,13 +17,23 @@ using namespace sky::aurora;
 TEST(ShaderDistribution, RelocatedProductsResolveWithoutSourcesOrCompiler)
 {
     const char      *packageRoot = std::getenv("SKY_SHADER_PACKAGE_ROOT");
+    const char      *reqEnv      = std::getenv("SKY_SHADER_PACKAGE_REQUIREMENTS");
     NativeFileSystem products{FilePath(packageRoot ? packageRoot : SHADER_TEST_PACKAGE_ROOT)};
-    if (!products.FileExist("requirements.json")) {
+    std::vector<ShaderUsageEntry> requirements;
+    if (reqEnv != nullptr && *reqEnv != '\0') {
+        const std::filesystem::path reqPath(reqEnv);
+        NativeFileSystem            reqFs{FilePath(reqPath.parent_path())};
+        if (!reqFs.FileExist(reqPath.filename().string())) {
+            GTEST_SKIP() << "Run python/tests/run_shader_package_tests.py to prepare the real project cook fixture";
+        }
+        EXPECT_FALSE(products.FileExist("requirements.json"));
+        ASSERT_TRUE(ShaderUsageCollector::Load(reqFs, reqPath.filename().string(), requirements));
+    } else if (products.FileExist("requirements.json")) {
+        ASSERT_TRUE(ShaderUsageCollector::Load(products, "requirements.json", requirements));
+    } else {
         GTEST_SKIP() << "Run python/tests/run_shader_package_tests.py to prepare the real project cook fixture";
     }
     ASSERT_EQ(ShaderCompilerFactory::Get().GetCompiler(), nullptr);
-    std::vector<ShaderUsageEntry> requirements;
-    ASSERT_TRUE(ShaderUsageCollector::Load(products, "requirements.json", requirements));
     ASSERT_GE(requirements.size(), 11u);
     ShaderFileSystem                          emptySources;
     ShaderResolver                            resolver(&products, nullptr, emptySources, 0, 0, ShaderResolveMode::PRODUCTS);

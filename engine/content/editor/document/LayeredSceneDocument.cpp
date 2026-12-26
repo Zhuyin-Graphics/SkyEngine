@@ -1279,7 +1279,7 @@ namespace sky::editor {
         if (!impl->stage) {
             return nullptr;
         }
-        const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(name.c_str()));
+        const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(name.c_str()));
         if (!schema || !schema->configType) {
             return nullptr;
         }

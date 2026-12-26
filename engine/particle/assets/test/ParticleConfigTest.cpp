@@ -6,6 +6,7 @@
 
 #include <content/assets/WorldAsset.h>
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <gtest/gtest.h>
@@ -27,7 +28,7 @@ TEST(ParticleConfigTest, MetadataOnlyDefaultsTypedFieldsAndClear)
 {
     using namespace sky;
     using namespace sky::particle;
-    const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
+    const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
     ASSERT_NE(schema, nullptr);
     ASSERT_EQ(schema->configType, TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo());
     EXPECT_FALSE(WorldSubSystemRegistry::Get().IsRegistered(Name("Particle")));
@@ -111,11 +112,11 @@ TEST(ParticleConfigTest, ValidatorRejectsNonFiniteCapacityAndCrossFieldWithoutCh
     ASSERT_TRUE(EncodeWorldConfigField(valid, "cullDistance", fields[1].value, error));
     EXPECT_FALSE(DecodeWorldConfigFields("Particle", TypeInfo<ParticleWorldConfig>::RegisteredId(), false, fields, output, error));
     EXPECT_FLOAT_EQ(output.config.GetAsConst<ParticleWorldConfig>()->lodEnd, 120.F);
-    std::vector<AssetProductReference> references{{Uuid::Create(), "sentinel"}};
-    const auto                        *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
-    EXPECT_FALSE(schema->collectAssetReferences(Any(uint32_t(3)), references, error));
-    ASSERT_EQ(references.size(), 1U);
-    EXPECT_EQ(references.front().type, "sentinel");
-    EXPECT_TRUE(schema->collectAssetReferences(output.config, references, error));
+    const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
+    ASSERT_NE(schema, nullptr);
+    EXPECT_FALSE(schema->validate(Any(uint32_t(3)), error));
+    EXPECT_TRUE(schema->validate(output.config, error));
+    std::vector<AssetProductReference> references;
+    EXPECT_TRUE(CollectReflectedAssetReferences(schema->configType, output.config.Data(), references));
     EXPECT_TRUE(references.empty());
 }

@@ -93,12 +93,11 @@ namespace {
             std::filesystem::create_directories(root / "assets", error);
             ASSERT_FALSE(error);
             CookConfig config;
-            ASSERT_TRUE(config.Parse(R"({"bundles":["common"],"platforms":{"windows":"common"},
-                                        "targets":{"common":{"bundle":"common"}},"presets":{"windows":["common"]}})"));
+            ASSERT_TRUE(config.Parse(R"({"targets":{"windows":{}}})"));
             config.SetActivePlatform("windows");
             AssetBuilderManager::Get()->SetCookConfig(config);
-            source   = new NativeFileSystem(FilePath(root / "assets"));
-            products = new NativeFileSystem(FilePath(root / "products"));
+            source   = NativeFileSystem::Create(FilePath(root / "assets"));
+            products = NativeFileSystem::Create(FilePath(root / "products"));
             AssetDataBase::Get()->SetWorkSpaceFs(source);
             ASSERT_NO_FATAL_FAILURE(WriteParticleSource());
             ASSERT_NO_FATAL_FAILURE(ReopenProducts());
@@ -149,7 +148,7 @@ namespace {
             AssetExecutor::Get()->WaitForAll();
             ASSERT_TRUE(AssetManager::Get()->ResetRuntimeState());
             AssetManager::Get()->SetSourceCatalog(AssetDataBase::Get());
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, "common"));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, "windows"));
         }
 
         void WriteParticleSource()

@@ -9,12 +9,18 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace sky {
     class SerializationContext;
 } // namespace sky
 
 namespace sky::ai {
+
+    inline constexpr std::string_view kNavObstacleComponentName       = "NavObstacleComponent";
+    inline constexpr std::string_view kNavModifierVolumeComponentName = "NavModifierVolumeComponent";
+    inline constexpr std::string_view kNavOffMeshLinkComponentName    = "NavOffMeshLinkComponent";
+    inline constexpr std::string_view kNavAgentComponentName          = "NavAgentComponent";
 
     struct NavObstacleData {
         NaviObstacleShape shape       = NaviObstacleShape::Cylinder;
@@ -56,5 +62,6 @@ namespace sky::ai {
     bool ValidateNavAgentData(const NavAgentData &data, std::string &error);
 
     void RegisterNavigationSharedMeta(SerializationContext *context);
+    void RegisterNavigationMetadata(SerializationContext *context);
 
 } // namespace sky::ai

@@ -12,6 +12,7 @@ namespace sky::animation {
             return kExts;
         }
         std::string_view QueryType(const std::string &ext) const override;
+        ProductStatus    GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const override;
         void             Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
     };
 

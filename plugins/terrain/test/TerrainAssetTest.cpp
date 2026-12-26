@@ -23,13 +23,13 @@ namespace {
     FileSystemPtr CreateTestFileSystem()
     {
         const auto dir = (std::filesystem::temp_directory_path() / "sky_terrain_asset_test").string();
-        return new NativeFileSystem(FilePath(dir));
+        return NativeFileSystem::Create(FilePath(dir));
     }
 
-    TerrainAssetData BuildSampleData()
+    TerrainAssetData BuildSampleData(std::vector<uint8_t> *outBulk = nullptr)
     {
         TerrainAssetData data;
-        data.version              = 1;
+        data.version              = TerrainAssetData::CURRENT_VERSION;
         data.meta.tileSize        = 4;
         data.meta.resolution      = 1.f;
         data.meta.heightFormat    = TerrainHeightFormat::R32_SFLOAT;
@@ -47,13 +47,24 @@ namespace {
         info.minHeight = -1.f;
         info.maxHeight = 3.f;
         info.lodCount  = 3;
+        info.hasData   = true;
         data.manifest.push_back(info);
+
+        TerrainTileInfo hole;
+        hole.coord     = TerrainTileCoord{1, 0};
+        hole.bounds    = AABB(Vector3(14.f, 0.f, -20.f), Vector3(18.f, 0.f, -16.f));
+        hole.minHeight = 0.f;
+        hole.maxHeight = 0.f;
+        hole.lodCount  = 0;
+        hole.hasData   = false;
+        data.manifest.push_back(hole);
 
         TerrainTilePayload tile;
         tile.coord = TerrainTileCoord{0, 0};
         for (uint32_t lod = 0; lod < data.meta.lodCount; ++lod) {
             TerrainLodPayload lodPayload;
-            lodPayload.height.resize(static_cast<size_t>(data.meta.GetLodVertexCount(lod)) * sizeof(float), 0);
+            lodPayload.height.resize(static_cast<size_t>(data.meta.GetLodVertexCount(lod)) * sizeof(float),
+                                     static_cast<uint8_t>(lod + 1u));
             if (lod == 0) {
                 lodPayload.splat.push_back({1, 2, 3, 4, 5, 6, 7, 8});
                 lodPayload.splat.push_back({9, 10});
@@ -62,6 +73,9 @@ namespace {
         }
         data.tiles.push_back(std::move(tile));
 
+        if (outBulk != nullptr) {
+            EXPECT_TRUE(PackTerrainBulk(data, *outBulk));
+        }
         return data;
     }
 
@@ -69,7 +83,13 @@ namespace {
 
 TEST(TerrainAssetTest, SaveLoadRoundTrip)
 {
-    const auto src = BuildSampleData();
+    std::vector<uint8_t> bulk;
+    const auto           rawTiles = BuildSampleData().tiles;
+    const auto           src      = BuildSampleData(&bulk);
+    ASSERT_TRUE(src.tiles.empty());
+    ASSERT_EQ(src.tileSlices.size(), 1u);
+    EXPECT_TRUE(src.ValidateBulk(bulk.size()));
+    EXPECT_FALSE(src.ValidateBulk(bulk.size() - 1u));
 
     auto fs   = CreateTestFileSystem();
     auto file = fs->CreateOrOpenFile(FilePath("terrain.bin"));
@@ -79,6 +99,7 @@ TEST(TerrainAssetTest, SaveLoadRoundTrip)
         auto                oa = file->WriteAsArchive();
         BinaryOutputArchive archive(*oa);
         src.Save(archive);
+        ASSERT_TRUE(archive.IsValid());
     }
 
     TerrainAssetData dst;
@@ -86,9 +107,10 @@ TEST(TerrainAssetTest, SaveLoadRoundTrip)
         auto               ia = file->ReadAsArchive();
         BinaryInputArchive archive(*ia);
         dst.Load(archive);
+        ASSERT_TRUE(archive.IsValid());
     }
 
-    EXPECT_EQ(dst.version, 1u);
+    EXPECT_EQ(dst.version, TerrainAssetData::CURRENT_VERSION);
     EXPECT_EQ(dst.meta.tileSize, 4u);
     EXPECT_EQ(dst.meta.heightFormat, TerrainHeightFormat::R32_SFLOAT);
     EXPECT_EQ(dst.meta.layerCount, 5u);
@@ -97,22 +119,31 @@ TEST(TerrainAssetTest, SaveLoadRoundTrip)
     EXPECT_FLOAT_EQ(dst.meta.origin.x, 10.f);
     EXPECT_FLOAT_EQ(dst.meta.origin.z, -20.f);
 
-    ASSERT_EQ(dst.manifest.size(), 1u);
+    ASSERT_EQ(dst.manifest.size(), 2u);
     EXPECT_EQ(dst.manifest[0].coord.x, 0);
     EXPECT_EQ(dst.manifest[0].lodCount, 3u);
+    EXPECT_TRUE(dst.manifest[0].hasData);
     EXPECT_FLOAT_EQ(dst.manifest[0].minHeight, -1.f);
     EXPECT_FLOAT_EQ(dst.manifest[0].bounds.max.y, 3.f);
+    EXPECT_EQ(dst.manifest[1].coord.x, 1);
+    EXPECT_FALSE(dst.manifest[1].hasData);
 
-    ASSERT_EQ(dst.tiles.size(), 1u);
-    EXPECT_EQ(dst.tiles[0].coord, src.tiles[0].coord);
-    ASSERT_EQ(dst.tiles[0].lods.size(), 3u);
-    for (uint32_t lod = 0; lod < dst.tiles[0].lods.size(); ++lod) {
-        EXPECT_EQ(dst.tiles[0].lods[lod].height, src.tiles[0].lods[lod].height);
+    EXPECT_TRUE(dst.tiles.empty());
+    ASSERT_EQ(dst.tileSlices.size(), 1u);
+    EXPECT_EQ(dst.tileSlices[0].coord, rawTiles[0].coord);
+    ASSERT_EQ(dst.tileSlices[0].lods.size(), 3u);
+    EXPECT_TRUE(dst.ValidateBulk(bulk.size()));
+
+    auto asset = std::make_shared<Asset<TerrainAsset>>();
+    asset->Data() = dst;
+    asset->AddBulk(bulk.data(), bulk.size());
+
+    for (uint32_t lod = 0; lod < rawTiles[0].lods.size(); ++lod) {
+        TerrainLodPayload loadedLod;
+        ASSERT_TRUE(ReadTerrainTileLodFromBulk(*asset, dst.tileSlices[0], lod, loadedLod));
+        EXPECT_EQ(loadedLod.height, rawTiles[0].lods[lod].height);
+        EXPECT_EQ(loadedLod.splat, rawTiles[0].lods[lod].splat);
     }
-    ASSERT_EQ(dst.tiles[0].lods[0].splat.size(), 2u);
-    EXPECT_EQ(dst.tiles[0].lods[0].splat[0], src.tiles[0].lods[0].splat[0]);
-    EXPECT_EQ(dst.tiles[0].lods[0].splat[1], src.tiles[0].lods[0].splat[1]);
-    EXPECT_TRUE(dst.tiles[0].lods[1].splat.empty());
 }
 
 TEST(TerrainAssetTest, AddressTileLod)
@@ -151,20 +182,30 @@ TEST(TerrainAssetTest, RejectsInvalidVersionEnumAndOversizedCountsWithoutClobber
     };
 
     const auto expectRejectedPreservesValid = [](const std::vector<char> &bytes) {
-        auto               existing = BuildSampleData();
-        IMemoryArchive     stream(bytes.data(), bytes.size());
-        BinaryInputArchive archive(stream);
+        std::vector<uint8_t> bulk;
+        auto                 existing = BuildSampleData(&bulk);
+        IMemoryArchive       stream(bytes.data(), bytes.size());
+        BinaryInputArchive   archive(stream);
         existing.Load(archive);
         EXPECT_FALSE(archive.IsValid());
-        EXPECT_EQ(existing.tiles.size(), 1u);
-        EXPECT_EQ(existing.manifest.size(), 1u);
+        EXPECT_EQ(existing.tileSlices.size(), 1u);
+        EXPECT_EQ(existing.manifest.size(), 2u);
     };
 
-    const auto validBytes = encode(BuildSampleData());
+    std::vector<uint8_t> bulk;
+    const auto           validBytes = encode(BuildSampleData(&bulk));
 
-    // Invalid version.
+    // Legacy v1 version must be rejected cleanly.
     {
-        auto bad = validBytes;
+        auto           bad        = validBytes;
+        const uint32_t badVersion = 1;
+        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Future invalid version.
+    {
+        auto           bad        = validBytes;
         const uint32_t badVersion = 99;
         std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
         expectRejectedPreservesValid(bad);
@@ -172,7 +213,7 @@ TEST(TerrainAssetTest, RejectsInvalidVersionEnumAndOversizedCountsWithoutClobber
 
     // Out-of-range TerrainHeightFormat::END (at offset 4 + 4 + 4 = 12).
     {
-        auto bad = validBytes;
+        auto          bad       = validBytes;
         const uint8_t badFormat = static_cast<uint8_t>(TerrainHeightFormat::END);
         std::memcpy(bad.data() + 12, &badFormat, sizeof(badFormat));
         expectRejectedPreservesValid(bad);
@@ -180,7 +221,7 @@ TEST(TerrainAssetTest, RejectsInvalidVersionEnumAndOversizedCountsWithoutClobber
 
     // Oversized manifest count (at offset 4 + 4 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 4 + 12 = 49).
     {
-        auto bad = validBytes;
+        auto           bad  = validBytes;
         const uint32_t huge = std::numeric_limits<uint32_t>::max();
         std::memcpy(bad.data() + 49, &huge, sizeof(huge));
         expectRejectedPreservesValid(bad);

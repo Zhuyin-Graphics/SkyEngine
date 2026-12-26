@@ -139,11 +139,13 @@ TEST(RendererModule, CookSessionRecreationKeepsDefinitionOwnedMaterialPresets)
 {
     struct ConfigDirectory {
         std::filesystem::path path;
-        bool                  loaded = false;
+        CookConfig            previousConfig;
+        bool                  savedConfig = false;
         ~ConfigDirectory()
         {
-            if (loaded)
-                AssetBuilderManager::Get()->LoadBuildConfigs({});
+            if (savedConfig) {
+                AssetBuilderManager::Get()->SetCookConfig(std::move(previousConfig));
+            }
             std::error_code error;
             if (!path.empty())
                 std::filesystem::remove_all(path, error);
@@ -153,10 +155,11 @@ TEST(RendererModule, CookSessionRecreationKeepsDefinitionOwnedMaterialPresets)
     std::error_code error;
     directory.path = std::filesystem::temp_directory_path(error) / ("sky-cook-definition-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
-    FileSystemPtr config   = new NativeFileSystem(FilePath(directory.path));
-    const auto    material = Uuid::Create();
-    const auto    json     = "{\"defaultBundle\":\"common\",\"bundles\":{\"common\":{\"defaultMaterial\":\"" + material.ToString() + "\"}}}";
-    ASSERT_TRUE(config->WriteFileExclusive("mesh_build_presets.json", {reinterpret_cast<const uint8_t *>(json.data()), json.size()}));
+    directory.previousConfig = AssetBuilderManager::Get()->GetCookConfig();
+    directory.savedConfig    = true;
+    const auto material      = Uuid::Create();
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse("{\"targets\":{\"windows\":{\"mesh\":{\"defaultMaterial\":\"" + material.ToString() + "\"}}}}"));
     auto *registry = phy::MeshAuthoringCompilerRegistry::Get();
     EXPECT_FALSE(registry->Acquire());
     for (uint32_t iteration = 0; iteration < 2; ++iteration) {
@@ -166,19 +169,18 @@ TEST(RendererModule, CookSessionRecreationKeepsDefinitionOwnedMaterialPresets)
         ASSERT_TRUE(manager.LoadModules({}));
         EXPECT_FALSE(manager.IsModuleInitialized("Aurora.Render"));
         if (!iteration) {
-            AssetBuilderManager::Get()->LoadBuildConfigs(config);
-            directory.loaded = true;
+            AssetBuilderManager::Get()->SetCookConfig(cookCfg);
         }
         auto compiler = registry->Acquire();
         ASSERT_TRUE(compiler);
         std::vector<Uuid> slots;
-        const auto        status = compiler->ResolveMaterials("common", 2, {}, slots);
+        const auto        status = compiler->ResolveMaterials("windows", 2, {}, slots);
         ASSERT_TRUE(status) << status.message;
         EXPECT_EQ(slots, (std::vector<Uuid>{material, material}));
         manager.UnLoadModules();
         EXPECT_FALSE(registry->Acquire());
         slots.clear();
-        EXPECT_TRUE(compiler->ResolveMaterials("common", 1, {}, slots));
+        EXPECT_TRUE(compiler->ResolveMaterials("windows", 1, {}, slots));
         EXPECT_EQ(slots, (std::vector<Uuid>{material}));
     }
 }

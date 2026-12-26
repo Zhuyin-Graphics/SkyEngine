@@ -7,8 +7,10 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace sky {
     // The SHA-256 message length is limited to UINT64_MAX / 8 bytes.
     std::array<uint8_t, 32> Sha256(std::span<const uint8_t> bytes);
+    std::string             Sha256Hex(std::span<const uint8_t> bytes);
 } // namespace sky

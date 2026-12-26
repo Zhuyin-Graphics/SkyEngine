@@ -19,7 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = REPO_ROOT / "configs" / "export_preset.schema.json"
 PACKAGE_SCRIPTS = (
     REPO_ROOT / "python" / "package_project.py",
-    REPO_ROOT / "python" / "pkg_archive.py",
+    REPO_ROOT / "python" / "package_gates.py",
+    REPO_ROOT / "python" / "apple_distribution.py",
 )
 
 # preset.get('key') / preset.get("key") and preset['key'] / preset["key"]

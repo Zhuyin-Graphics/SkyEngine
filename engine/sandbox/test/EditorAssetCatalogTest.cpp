@@ -9,6 +9,7 @@
 #include <editor/core/asset/AssetThumbnailProvider.h>
 #include <editor/core/asset/EditorAssetCatalog.h>
 #include <editor/core/asset/EditorAssetEditor.h>
+#include <editor/core/command/CommandService.h>
 #include <editor/core/document/SceneDocumentBackendRegistry.h>
 
 #include <framework/asset/AssetBuilderManager.h>
@@ -28,10 +29,12 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,9 +50,7 @@ namespace {
 
     class TextBuilder : public sky::AssetBuilder {
     public:
-        TextBuilder()
-        {
-        }
+        TextBuilder() = default;
 
         const std::vector<std::string> &GetExtensions() const override
         {
@@ -62,11 +63,9 @@ namespace {
             return ext == ".txt" ? std::string_view("Text") : std::string_view{};
         }
 
-        std::vector<std::pair<std::string, std::string>> DescribeSettings(const sky::ProductBundleKey &,
-                                                                          const sky::BuildSettingsOverride &override) const override
+        std::string_view GetSettingsDomain() const override
         {
-            const auto it = override.find("maxSize");
-            return {{"maxSize", it != override.end() ? it->second : std::string("0")}};
+            return "text";
         }
 
         const sky::TypeInfoRT *GetSettingsType() const override
@@ -74,24 +73,9 @@ namespace {
             return sky::TypeInfoObj<TestCookSettings>::Get()->RtInfo();
         }
 
-        sky::Any MakeSettings(const sky::ProductBundleKey &, const sky::BuildSettingsOverride &override) const override
+        sky::Any MakeDefaultSettings() const override
         {
-            TestCookSettings settings;
-            const auto       it = override.find("maxSize");
-            if (it != override.end()) {
-                settings.maxSize = static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 10));
-            }
-            return sky::Any(settings);
-        }
-
-        sky::BuildSettingsOverride DiffSettings(const sky::ProductBundleKey &, const sky::Any &edited) const override
-        {
-            sky::BuildSettingsOverride out;
-            const auto                *values = edited.GetAsConst<TestCookSettings>();
-            if (values != nullptr && values->maxSize != 0) {
-                out["maxSize"] = std::to_string(values->maxSize);
-            }
-            return out;
+            return sky::Any(TestCookSettings{});
         }
     };
 
@@ -485,8 +469,7 @@ TEST(EditorAssetCatalog, CookTargetsAndPerTargetState)
     manager->RegisterBuilder(builder);
 
     sky::CookConfig cookConfig;
-    cookConfig.Parse(R"({"bundles":["common","tex_pc"],"presets":{"windows":["common","tex_pc"]}})");
-    cookConfig.SetActivePlatform("windows");
+    ASSERT_TRUE(cookConfig.Parse(R"({"targets":{"windows":{},"android":{}}})"));
     manager->SetCookConfig(std::move(cookConfig));
 
     sky::FileSystemPtr workSpace = new sky::NativeFileSystem(sky::FilePath(root.string()));
@@ -500,19 +483,18 @@ TEST(EditorAssetCatalog, CookTargetsAndPerTargetState)
     EditorAssetItem item;
     ASSERT_TRUE(catalog->FindByPath("Project/a.txt", item));
 
-    // Targets fall back to the active platform's preset bundles.
+    // When activePlatform is unset, targets resolve to all concrete declared targets (sorted).
     const auto config = catalog->GetCookConfig(item.uuid);
-    EXPECT_EQ(config.activePlatform, "windows");
     ASSERT_EQ(config.targets.size(), 2u);
-    EXPECT_EQ(config.targets[0], "common");
-    EXPECT_EQ(config.targets[1], "tex_pc");
+    EXPECT_EQ(config.targets[0], "android");
+    EXPECT_EQ(config.targets[1], "windows");
 
-    // Per-(uuid, bundle) state: common ready, tex_pc failed -> aggregate failed.
-    catalog->OnBuildFinished(item.uuid, "common", true, "");
-    catalog->OnBuildFinished(item.uuid, "tex_pc", false, "boom");
+    // Per-(uuid, target) state: android ready, windows failed -> aggregate failed.
+    catalog->OnBuildFinished(item.uuid, "android", true, "");
+    catalog->OnBuildFinished(item.uuid, "windows", false, "boom");
 
-    EXPECT_EQ(catalog->GetCookState(item.uuid, "common"), AssetCookState::Ready);
-    EXPECT_EQ(catalog->GetCookState(item.uuid, "tex_pc"), AssetCookState::Failed);
+    EXPECT_EQ(catalog->GetCookState(item.uuid, "android"), AssetCookState::Ready);
+    EXPECT_EQ(catalog->GetCookState(item.uuid, "windows"), AssetCookState::Failed);
     EXPECT_EQ(catalog->GetCookState(item.uuid), AssetCookState::Failed);
     std::string error;
     EXPECT_TRUE(catalog->GetCookError(item.uuid, error));
@@ -520,9 +502,9 @@ TEST(EditorAssetCatalog, CookTargetsAndPerTargetState)
 
     const auto infos = catalog->GetTargetInfos(item.uuid);
     ASSERT_EQ(infos.size(), 2u);
-    EXPECT_EQ(infos[0].target, "common");
+    EXPECT_EQ(infos[0].target, "android");
     EXPECT_EQ(infos[0].state, AssetCookState::Ready);
-    EXPECT_EQ(infos[1].target, "tex_pc");
+    EXPECT_EQ(infos[1].target, "windows");
     EXPECT_EQ(infos[1].state, AssetCookState::Failed);
 
     manager->SetCookConfig(sky::CookConfig{});
@@ -610,8 +592,13 @@ TEST(EditorAssetCatalog, CookOverrideReadWrite)
     manager->RegisterBuilder(builder);
 
     sky::CookConfig cookConfig;
-    cookConfig.Parse(R"({"bundles":["common","tex_pc"],"presets":{"windows":["common","tex_pc"]}})");
-    cookConfig.SetActivePlatform("windows");
+    ASSERT_TRUE(cookConfig.Parse(R"({
+      "targets": {
+        "base": { "abstract": true, "text": { "maxSize": 1024 } },
+        "windows": { "extends": "base", "text": { "maxSize": 2048 } },
+        "android": { "extends": "base" }
+      }
+    })"));
     manager->SetCookConfig(std::move(cookConfig));
 
     sky::FileSystemPtr workSpace = new sky::NativeFileSystem(sky::FilePath(root.string()));
@@ -625,28 +612,33 @@ TEST(EditorAssetCatalog, CookOverrideReadWrite)
     EditorAssetItem item;
     ASSERT_TRUE(catalog->FindByPath("Project/a.txt", item));
 
-    // Reflected settings round-trip: effective object + preset baseline.
-    auto settings = catalog->GetCookSettings(item.uuid, "tex_pc");
-    ASSERT_TRUE(settings.IsValid());
-    const auto *values = settings.object.GetAsConst<TestCookSettings>();
-    ASSERT_NE(values, nullptr);
-    EXPECT_EQ(values->maxSize, 0u); // no override yet -> default
+    // Inherited target baselines reflect cook_targets.jsonc inheritance (windows=2048, android=1024).
+    auto winSettings = catalog->GetCookSettings(item.uuid, "windows");
+    ASSERT_TRUE(winSettings.IsValid());
+    ASSERT_NE(winSettings.object.GetAsConst<TestCookSettings>(), nullptr);
+    ASSERT_NE(winSettings.baseline.GetAsConst<TestCookSettings>(), nullptr);
+    EXPECT_EQ(winSettings.object.GetAsConst<TestCookSettings>()->maxSize, 2048u);
+    EXPECT_EQ(winSettings.baseline.GetAsConst<TestCookSettings>()->maxSize, 2048u);
+
+    auto androidSettings = catalog->GetCookSettings(item.uuid, "android");
+    ASSERT_TRUE(androidSettings.IsValid());
+    EXPECT_EQ(androidSettings.baseline.GetAsConst<TestCookSettings>()->maxSize, 1024u);
 
     // Edit the reflected object and persist -> sparse override written.
-    settings.object.GetAs<TestCookSettings>()->maxSize = 512;
-    ASSERT_TRUE(catalog->ApplyCookSettings(item.uuid, "tex_pc", settings.object));
+    winSettings.object.GetAs<TestCookSettings>()->maxSize = 512;
+    ASSERT_TRUE(catalog->ApplyCookSettings(item.uuid, "windows", winSettings.object));
     EXPECT_NE(db->GetCookJson(item.uuid).find("maxSize"), std::string::npos);
 
-    // Re-read reflects the override.
-    settings = catalog->GetCookSettings(item.uuid, "tex_pc");
-    ASSERT_TRUE(settings.IsValid());
-    ASSERT_NE(settings.object.GetAsConst<TestCookSettings>(), nullptr);
-    EXPECT_EQ(settings.object.GetAsConst<TestCookSettings>()->maxSize, 512u);
+    // Re-read reflects the override while keeping inherited baseline intact.
+    winSettings = catalog->GetCookSettings(item.uuid, "windows");
+    ASSERT_TRUE(winSettings.IsValid());
+    EXPECT_EQ(winSettings.object.GetAsConst<TestCookSettings>()->maxSize, 512u);
+    EXPECT_EQ(winSettings.baseline.GetAsConst<TestCookSettings>()->maxSize, 2048u);
 
     // Effective display via GetTargetInfos reflects the override.
     bool foundOverride = false;
     for (const auto &info : catalog->GetTargetInfos(item.uuid)) {
-        if (info.target != "tex_pc") {
+        if (info.target != "windows") {
             continue;
         }
         for (const auto &s : info.settings) {
@@ -664,10 +656,10 @@ TEST(EditorAssetCatalog, CookOverrideReadWrite)
         EXPECT_NE(text.find("maxSize"), std::string::npos);
     }
 
-    // Reset (edit back to the preset default) removes the override key.
-    settings                                           = catalog->GetCookSettings(item.uuid, "tex_pc");
-    settings.object.GetAs<TestCookSettings>()->maxSize = 0;
-    ASSERT_TRUE(catalog->ApplyCookSettings(item.uuid, "tex_pc", settings.object));
+    // Reset (edit back to the inherited target baseline 2048) removes the override key.
+    winSettings                                           = catalog->GetCookSettings(item.uuid, "windows");
+    winSettings.object.GetAs<TestCookSettings>()->maxSize = 2048;
+    ASSERT_TRUE(catalog->ApplyCookSettings(item.uuid, "windows", winSettings.object));
     EXPECT_EQ(db->GetCookJson(item.uuid).find("maxSize"), std::string::npos);
 
     manager->SetCookConfig(sky::CookConfig{});
@@ -688,7 +680,7 @@ TEST_F(GeneratedSourceSave, GenericCookRejectsSceneBackendsWithoutExportingAnImp
     for (const bool configured : {false, true}) {
         sky::CookConfig config;
         if (configured)
-            EXPECT_TRUE(config.Parse(R"({"targets":{"test":{"bundle":"common"}}})"));
+            EXPECT_TRUE(config.Parse(R"({"targets":{"test":{}}})"));
         builders->SetCookConfig(std::move(config));
         for (const bool all : {false, true}) {
             const std::string path    = std::string(configured ? "configured-" : "unconfigured-") + (all ? "all" : "one") + ".scene-export-test";
@@ -736,11 +728,11 @@ TEST_F(GeneratedSourceSave, TargetInfosChecksResolvedBundleAndSkippedIsReady)
     auto      *builders = sky::AssetBuilderManager::Get();
     const auto prevCfg  = builders->GetCookConfig();
     sky::CookConfig cfg;
-    ASSERT_TRUE(cfg.Parse(R"({"targets":{"pc_target":{"bundle":"tex_pc_stage3"}}})"));
+    ASSERT_TRUE(cfg.Parse(R"({"targets":{"pc_target":{}}})"));
     builders->SetCookConfig(cfg);
 
-    sky::NativeFileSystemPtr bundleFs = new sky::NativeFileSystem(sky::FilePath(root / "products_tex_pc_stage3"));
-    sky::AssetManager::Get()->AddAssetProductBundle(new sky::AssetProductBundle(bundleFs, "tex_pc_stage3"));
+    sky::NativeFileSystemPtr bundleFs = new sky::NativeFileSystem(sky::FilePath(root / "products_pc_target"));
+    sky::AssetManager::Get()->AddAssetProductBundle(new sky::AssetProductBundle(bundleFs, "pc_target"));
     std::vector<uint8_t> encoded;
     const std::string    payload = "ok";
     ASSERT_TRUE(sky::ProductCodec::EncodePayload(id, "T1", {},
@@ -765,4 +757,245 @@ TEST_F(GeneratedSourceSave, TargetInfosChecksResolvedBundleAndSkippedIsReady)
     EXPECT_EQ(infos[0].state, AssetCookState::Ready);
 
     builders->SetCookConfig(prevCfg);
+}
+
+TEST(EditorAssetCatalog, AssetCookServiceUsesCookEngineDdcAndRefreshFromDiskReloadsConfig)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path  root = fs::temp_directory_path(ec) / ("sky-editor-cook-ddc-" + sky::Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    fs::create_directories(root / "assets", ec);
+    fs::create_directories(root / "configs", ec);
+    std::ofstream(root / "assets" / "note.edcook") << "payload-v1";
+    std::ofstream(root / "configs" / "cook_targets.jsonc") << R"({"targets":{"windows":{"text":{"maxSize":1024}}}})";
+
+    class EditorDdcBuilder final : public sky::AssetBuilder {
+    public:
+        std::atomic<uint32_t> buildCalls{0};
+        const std::vector<std::string> &GetExtensions() const override
+        {
+            static const std::vector<std::string> exts{".edcook"};
+            return exts;
+        }
+        std::string_view QueryType(const std::string &) const override
+        {
+            return "EditorCookTestAsset";
+        }
+        std::string_view GetSettingsDomain() const override
+        {
+            return "text";
+        }
+        const sky::TypeInfoRT *GetSettingsType() const override
+        {
+            return sky::TypeInfoObj<TestCookSettings>::Get()->RtInfo();
+        }
+        sky::Any MakeDefaultSettings() const override
+        {
+            return sky::Any(TestCookSettings{});
+        }
+        void Request(const sky::AssetBuildRequest &req, sky::AssetBuildResult &res) override
+        {
+            buildCalls.fetch_add(1, std::memory_order_acq_rel);
+            std::string body;
+            if (!req.file || !req.file->ReadString(body)) {
+                res.retCode = sky::AssetBuildRetCode::FAILED;
+                return;
+            }
+            sky::AssetProductData prod;
+            prod.uuid    = req.assetInfo->uuid;
+            prod.type    = "EditorCookTestAsset";
+            prod.payload.assign(body.begin(), body.end());
+            if (const auto st = sky::AssetManager::Get()->SaveProductData(std::span(&prod, 1), req.target, req.publication); !st) {
+                res.retCode = sky::AssetBuildRetCode::FAILED;
+                res.error   = st.Describe();
+                return;
+            }
+            res.retCode = sky::AssetBuildRetCode::SUCCESS;
+        }
+    };
+
+    auto *builders   = sky::AssetBuilderManager::Get();
+    auto *db         = sky::AssetDataBase::Get();
+    auto *assets     = sky::AssetManager::Get();
+    auto *catalog    = EditorAssetCatalog::Get();
+    const auto prevCfg = builders->GetCookConfig();
+    const auto prevWs  = builders->GetWorkSpaceFs();
+    const auto prevEng = builders->GetEngineFs();
+    const auto prevDbW = db->GetWorkSpaceFs();
+
+    auto *builder = new EditorDdcBuilder();
+    builders->RegisterBuilder(builder);
+
+    sky::NativeFileSystemPtr projFs = new sky::NativeFileSystem(sky::FilePath(root));
+    db->Reset();
+    db->SetLockFileSystem(projFs->CreateSubSystem(".sky/locks", true));
+    db->SetWorkSpaceFs(projFs->CreateSubSystem("assets", true));
+    assets->SetSourceCatalog(db);
+    builders->SetEngineFs({});
+    std::string cfgErr;
+    ASSERT_TRUE(builders->SetWorkSpaceFs(projFs, &cfgErr)) << cfgErr;
+    builders->SetActivePlatform("windows");
+    ASSERT_TRUE(db->RebuildCacheFromScan().Succeeded());
+    catalog->Refresh();
+
+    EditorAssetItem item;
+    ASSERT_TRUE(catalog->FindByPath("Project/note.edcook", item));
+
+    // Cold CookAll runs CookEngine asynchronously and builds once.
+    AssetCookService::Get()->RequestCookAll();
+    AssetCookService::Get()->Drain();
+    AssetCookService::Get()->Shutdown();
+    EXPECT_EQ(builder->buildCalls.load(), 1u);
+    EXPECT_EQ(catalog->GetCookState(item.uuid, "windows"), AssetCookState::Ready);
+    EXPECT_TRUE(catalog->HasProduct(item.uuid, "windows"));
+
+    // Warm CookAll hits DDC -> zero additional builder invocations!
+    AssetCookService::Get()->RequestCookAll();
+    AssetCookService::Get()->Drain();
+    AssetCookService::Get()->Shutdown();
+    EXPECT_EQ(builder->buildCalls.load(), 1u);
+    EXPECT_EQ(catalog->GetCookState(item.uuid, "windows"), AssetCookState::Ready);
+
+    // Externally add a file + edit cook_targets.jsonc -> RefreshFromDisk picks up both and clears stale Ready state.
+    std::ofstream(root / "assets" / "external.edcook") << "payload-v2";
+    std::ofstream(root / "configs" / "cook_targets.jsonc") << R"({"targets":{"windows":{"text":{"maxSize":4096}}}})";
+    std::string refreshErr;
+    ASSERT_TRUE(catalog->RefreshFromDisk(&refreshErr)) << refreshErr;
+
+    EditorAssetItem externalItem;
+    EXPECT_TRUE(catalog->FindByPath("Project/external.edcook", externalItem));
+    EXPECT_EQ(catalog->GetCookState(item.uuid, "windows"), AssetCookState::NotCooked);
+    const auto reloadedSettings = catalog->GetCookSettings(item.uuid, "windows");
+    ASSERT_TRUE(reloadedSettings.IsValid());
+    EXPECT_EQ(reloadedSettings.baseline.GetAsConst<TestCookSettings>()->maxSize, 4096u);
+
+    AssetCookService::Get()->Shutdown();
+    builders->UnRegisterBuilder(builder);
+    builders->SetEngineFs(prevEng);
+    if (prevWs) {
+        (void)builders->SetWorkSpaceFs(prevWs);
+    }
+    builders->SetCookConfig(prevCfg);
+    assets->SetSourceCatalog(nullptr);
+    (void)assets->ResetRuntimeState();
+    db->Reset();
+    db->SetWorkSpaceFs(prevDbW);
+    fs::remove_all(root, ec);
+}
+
+TEST(EditorAssetCatalog, MutationUndoRedoAndCatalogDependentsPreflight)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path  root = fs::temp_directory_path(ec) / ("sky-editor-mut-undo-" + sky::Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    fs::create_directories(root / "assets", ec);
+    fs::create_directories(root / "engine" / "assets", ec);
+    fs::create_directories(root / "cooked", ec);
+    std::ofstream(root / "assets" / "hero.txt") << "hero-bytes";
+    std::ofstream(root / "assets" / "level.txt") << "level-bytes";
+    std::ofstream(root / "engine" / "assets" / "builtin.txt") << "engine-bytes";
+
+    auto *builders = sky::AssetBuilderManager::Get();
+    auto *db       = sky::AssetDataBase::Get();
+    auto *assets   = sky::AssetManager::Get();
+    auto *catalog  = EditorAssetCatalog::Get();
+    auto *mutation = AssetMutationService::Get();
+
+    auto *builder = new TextBuilder();
+    builders->RegisterBuilder(builder);
+    db->Reset();
+    db->SetEngineFs(new sky::NativeFileSystem(sky::FilePath(root / "engine")));
+    db->SetWorkSpaceFs(new sky::NativeFileSystem(sky::FilePath(root / "assets")));
+    ASSERT_TRUE(db->RebuildCacheFromScan().Succeeded());
+    catalog->Refresh();
+
+    EditorAssetItem hero, level, builtin;
+    ASSERT_TRUE(catalog->FindByPath("Project/hero.txt", hero));
+    ASSERT_TRUE(catalog->FindByPath("Project/level.txt", level));
+    ASSERT_TRUE(catalog->FindByPath("Engine/builtin.txt", builtin));
+
+    // Read-only engine assets refuse Move/Duplicate/Delete commands.
+    EXPECT_EQ(mutation->MakeMoveCommand("Engine/builtin.txt", "Engine/moved.txt"), nullptr);
+    EXPECT_EQ(mutation->MakeDuplicateCommand("Engine/builtin.txt", "Engine/copy.txt"), nullptr);
+    EXPECT_EQ(mutation->MakeDeleteCommand(builtin.uuid), nullptr);
+
+    // Persist cook metadata and a generated child on hero.
+    ASSERT_TRUE(db->SetCookJson(hero.uuid, R"({"settings":{"windows":{"maxSize":"256"}}})"));
+    const std::array<sky::GeneratedAssetDescriptor, 1> genDesc{{{"mesh_0", "Text"}}};
+    sky::GeneratedAssetManifest                        genManifest;
+    ASSERT_TRUE(db->UpdateGeneratedProducts(hero.uuid, genDesc, {{"default", "mesh_0"}}, genManifest));
+    ASSERT_EQ(genManifest.records.size(), 1u);
+    const sky::Uuid childMeshId = genManifest.records[0].uuid;
+
+    // Publish SCAT v1 catalog.bin where `level` depends on hero's generated child `childMeshId`.
+    sky::NativeFileSystemPtr cookedFs = new sky::NativeFileSystem(sky::FilePath(root / "cooked"));
+    assets->MountOrReplaceProductBundle(cookedFs, "windows");
+    sky::AssetProductData levelProd;
+    levelProd.uuid         = level.uuid;
+    levelProd.type         = "Text";
+    levelProd.dependencies = {childMeshId};
+    levelProd.payload      = {'o', 'k'};
+    ASSERT_TRUE(assets->SaveProductData(std::span(&levelProd, 1), "windows"));
+    catalog->Refresh();
+
+    // Pre-delete check catches runtime catalog.bin reference through generated child!
+    const auto preflight = mutation->CheckDelete(hero.uuid);
+    ASSERT_EQ(preflight.dependents.size(), 1u);
+    EXPECT_EQ(preflight.dependents[0], level.uuid);
+    ASSERT_EQ(preflight.dependentPaths.size(), 1u);
+    EXPECT_EQ(preflight.dependentPaths[0], "Project/level.txt");
+
+    // 1. Move Undo/Redo preserves UUID and cookJson.
+    CommandService commands;
+    ASSERT_TRUE(commands.Execute(mutation->MakeMoveCommand("Project/hero.txt", "Project/hero_renamed.txt")));
+    EditorAssetItem moved;
+    ASSERT_TRUE(catalog->FindByPath("Project/hero_renamed.txt", moved));
+    EXPECT_EQ(moved.uuid, hero.uuid);
+    ASSERT_TRUE(commands.Undo());
+    ASSERT_TRUE(catalog->FindByPath("Project/hero.txt", moved));
+    EXPECT_EQ(moved.uuid, hero.uuid);
+    ASSERT_TRUE(commands.Redo());
+    ASSERT_TRUE(catalog->FindByPath("Project/hero_renamed.txt", moved));
+    ASSERT_TRUE(commands.Undo());
+
+    // 2. Duplicate Undo/Redo preserves duplicate UUID across Redo.
+    ASSERT_TRUE(commands.Execute(mutation->MakeDuplicateCommand("Project/hero.txt", "Project/hero_copy.txt")));
+    EditorAssetItem dup;
+    ASSERT_TRUE(catalog->FindByPath("Project/hero_copy.txt", dup));
+    EXPECT_NE(dup.uuid, hero.uuid);
+    ASSERT_TRUE(commands.Undo());
+    EXPECT_FALSE(catalog->FindByPath("Project/hero_copy.txt", dup));
+    ASSERT_TRUE(commands.Redo());
+    EditorAssetItem dupRedo;
+    ASSERT_TRUE(catalog->FindByPath("Project/hero_copy.txt", dupRedo));
+    EXPECT_EQ(dupRedo.uuid, dup.uuid);
+    ASSERT_TRUE(commands.Undo());
+
+    // 3. Delete Undo/Redo restores original bytes, UUID, cookJson, and generated children.
+    ASSERT_TRUE(commands.Execute(mutation->MakeDeleteCommand(hero.uuid)));
+    EXPECT_FALSE(catalog->Find(hero.uuid, moved));
+    EXPECT_FALSE(fs::exists(root / "assets" / "hero.txt"));
+    ASSERT_TRUE(commands.Undo());
+    ASSERT_TRUE(catalog->FindByPath("Project/hero.txt", moved));
+    EXPECT_EQ(moved.uuid, hero.uuid);
+    EXPECT_NE(db->GetCookJson(hero.uuid).find("256"), std::string::npos);
+    sky::GeneratedAssetRecord restoredChild;
+    EXPECT_TRUE(db->GetGenerated(childMeshId, restoredChild));
+    EXPECT_TRUE(restoredChild.active);
+    {
+        std::ifstream in(root / "assets" / "hero.txt", std::ios::binary);
+        const std::string body((std::istreambuf_iterator<char>(in)), {});
+        EXPECT_EQ(body, "hero-bytes");
+    }
+    ASSERT_TRUE(commands.Redo());
+    EXPECT_FALSE(catalog->Find(hero.uuid, moved));
+
+    builders->UnRegisterBuilder(builder);
+    (void)assets->ResetRuntimeState();
+    db->Reset();
+    db->SetEngineFs({});
+    db->SetWorkSpaceFs({});
+    fs::remove_all(root, ec);
 }

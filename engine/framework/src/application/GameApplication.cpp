@@ -32,10 +32,10 @@ static const char *CONFIG_PATH = "configs/modules_game.json";
 
 namespace sky {
 
-    FilePtr OpenGameConfig(const FileSystemPtr &workFs, const FileSystemPtr &bundleFs)
+    FilePtr OpenGameConfig(const FileSystemPtr &workFs, const FileSystemPtr &bundleFs, bool allowWorkOverride)
     {
         MultiFileSystem configs;
-        if (workFs != nullptr) {
+        if (allowWorkOverride && workFs != nullptr) {
             configs.AddFileSystem(workFs);
         }
         if (bundleFs != nullptr) {
@@ -61,43 +61,55 @@ namespace sky {
     }
 
     namespace {
-        // Product bundles are packaged under `products/<bundle>/` with a
-        // `products/bundles.json` manifest (see the add-packaged-asset-bundles
-        // change). Mount exactly the listed bundles; fall back to `common` when the
-        // manifest is absent (e.g. a dev/source run).
-        bool MountProductBundles(const FileSystemPtr &root)
+        std::string HostDefaultCookTarget()
+        {
+#if defined(_WIN32)
+            return "windows";
+#elif defined(__APPLE__)
+#if defined(SKY_PLATFORM_IOS)
+            return "ios";
+#else
+            return "macos";
+#endif
+#elif defined(SKY_PLATFORM_ANDROID)
+            return "android";
+#elif defined(SKY_PLATFORM_OHOS)
+            return "harmonyos";
+#else
+            return "linux";
+#endif
+        }
+
+        // Packaged builds mount read-only `products/catalog.bin` directly (zero `bundles.json`);
+        // dev `--project` runs mount `<project>/Intermediate/cooked/<hostTarget>/`.
+        bool MountProductBundles(const FileSystemPtr &root, bool devProject = false)
         {
             if (root == nullptr) {
                 LOG_E(TAG, "bundle filesystem is unavailable; cannot mount product bundles");
                 return false;
             }
-            std::vector<std::string> bundles;
-            if (FilePtr manifest = root->OpenFile("products/bundles.json")) {
-                std::string text;
-                if (manifest->ReadString(text)) {
-                    rapidjson::Document document;
-                    document.Parse(text.c_str());
-                    if (!document.HasParseError() && document.HasMember("bundles") && document["bundles"].IsArray()) {
-                        for (const auto &entry : document["bundles"].GetArray()) {
-                            if (entry.IsString()) {
-                                bundles.emplace_back(entry.GetString());
-                            }
-                        }
-                    }
+            if (devProject) {
+                const std::string target   = HostDefaultCookTarget();
+                const auto        cookedFs = root->CreateSubSystem((FilePath("Intermediate/cooked") / target).GetStr(), false);
+                if (cookedFs != nullptr && cookedFs->FileExist("catalog.bin")) {
+                    AssetManager::Get()->MountOrReplaceProductBundle(cookedFs, target);
+                    LOG_I(TAG, "mounted dev cooked target '%s'", target.c_str());
+                    return true;
                 }
+                LOG_E(TAG, "dev cooked target 'Intermediate/cooked/%s/catalog.bin' is unavailable", target.c_str());
+                return false;
             }
-            if (bundles.empty()) {
-                bundles.emplace_back("common");
+            if (!root->FileExist("products/catalog.bin")) {
+                LOG_E(TAG, "packaged product catalog 'products/catalog.bin' is missing");
+                return false;
             }
-            for (const auto &key : bundles) {
-                const auto bundleFs = root->CreateSubSystem("products/" + key, false);
-                if (bundleFs == nullptr) {
-                    LOG_E(TAG, "product bundle unavailable: %s", key.c_str());
-                    continue;
-                }
-                AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(bundleFs, key));
-                LOG_I(TAG, "mounted product bundle '%s'", key.c_str());
+            const auto productsFs = root->CreateSubSystem("products", false);
+            if (productsFs == nullptr) {
+                LOG_E(TAG, "cannot open packaged products filesystem");
+                return false;
             }
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productsFs, HostDefaultCookTarget()));
+            LOG_I(TAG, "mounted packaged products catalog");
             return true;
         }
 
@@ -114,17 +126,19 @@ namespace sky {
 
     bool GameApplication::Init(int argc, char **argv)
     {
-        // Product bundles are a packaged-build concern; `--project` dev mode mounts
-        // the project tree (source assets) later in ParseStartArgs.
-        const bool mountBundles = !HasProjectArg(argc, argv);
-#if defined(SKY_PLATFORM_ANDROID) || defined(SKY_PLATFORM_IOS) || defined(SKY_PLATFORM_OHOS)
-        // Mobile work files stay in writable app data; configs/products come from the bundle FS.
-        const auto workRoot = Platform::Get()->GetInternalPath();
-#else
-        const auto workRoot = Platform::Get()->GetBundlePath();
+        const bool hasProjectArg = HasProjectArg(argc, argv);
+#if !SKY_DEVELOP
+        if (hasProjectArg) {
+            LOG_E(TAG, "--project override is disabled in shipping builds");
+            return false;
+        }
 #endif
-        workFs = new NativeFileSystem(workRoot);
-        AssetManager::Get()->SetWorkFileSystem(workFs);
+        const bool mountBundles = !hasProjectArg;
+        // Writable user data is strictly isolated from the read-only bundle root on all 6 platforms.
+        workFs = Platform::Get()->GetUserDataFileSystem();
+        if (workFs != nullptr) {
+            AssetManager::Get()->SetWorkFileSystem(workFs);
+        }
         if (mountBundles && !MountProductBundles(Platform::Get()->GetBundleFileSystem())) {
             return false;
         }
@@ -140,6 +154,7 @@ namespace sky {
 
     void GameApplication::ParseStartArgs()
     {
+#if SKY_DEVELOP
         // `--project <path>`: mount the project directory as the work file system
         // (so its configs/ and assets/ resolve) and remember its descriptor.
         const auto &values = arguments.values;
@@ -191,6 +206,7 @@ namespace sky {
                 arguments.args.emplace_back(arguments.values.back().c_str());
             }
         }
+#endif
     }
 
     void GameApplication::PreTick()
@@ -226,7 +242,7 @@ namespace sky {
         if (defaultScene.empty()) {
             return true;
         }
-        if (hasProject && !MountProductBundles(workFs)) {
+        if (hasProject && !MountProductBundles(workFs, true)) {
             return false;
         }
         std::string error;
@@ -251,13 +267,18 @@ namespace sky {
         // Project modules come from the descriptor, so a project still loads its
         // module even without a configs/modules_game.json.
         if (hasProject) {
-            for (const auto &id : project.modules) {
+            for (const auto &id : project.EnabledModules()) {
                 moduleManager->RegisterModule(ModuleInfo{id, {}});
             }
         }
 
         std::string   json;
-        const FilePtr file = OpenGameConfig(workFs, Platform::Get()->GetBundleFileSystem());
+#if SKY_DEVELOP
+        const bool    allowWorkOverride = hasProject;
+#else
+        const bool    allowWorkOverride = false;
+#endif
+        const FilePtr file = OpenGameConfig(workFs, Platform::Get()->GetBundleFileSystem(), allowWorkOverride);
         if (!file || !file->ReadString(json)) {
             LOG_E(TAG, "Load Config Failed: %s", CONFIG_PATH);
             return false;

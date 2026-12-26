@@ -8,20 +8,6 @@ namespace sky::particle {
         constexpr uint32_t MAGIC   = 0x50454350u; // 'PECP'
         constexpr uint32_t VERSION = 8u;
 
-        void SaveVec3(BinaryOutputArchive &ar, const Vector3 &v)
-        {
-            ar.SaveValue(v.x);
-            ar.SaveValue(v.y);
-            ar.SaveValue(v.z);
-        }
-
-        void LoadVec3(BinaryInputArchive &ar, Vector3 &v)
-        {
-            ar.LoadValue(v.x);
-            ar.LoadValue(v.y);
-            ar.LoadValue(v.z);
-        }
-
         void SaveVec4(BinaryOutputArchive &ar, const Vector4 &v)
         {
             ar.SaveValue(v.x);

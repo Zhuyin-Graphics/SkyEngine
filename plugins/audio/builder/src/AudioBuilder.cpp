@@ -7,16 +7,59 @@
 #include "AudioDecoder.h"
 #include <audio/AudioClipAsset.h>
 #include <audio/AudioImport.h>
-#include <framework/asset/AssetManager.h>
-
 #include <core/logger/Logger.h>
+#include <core/type/TypeInfo.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/CookSettingsCodec.h>
+#include <framework/serialization/PropertyCommon.h>
+#include <framework/serialization/SerializationContext.h>
 
 static const char *TAG = "AudioBuilder";
 
 namespace sky::builder {
 
+    void RegisterAudioCookSettings()
+    {
+        auto *context = SerializationContext::Get();
+        context->Register<AudioCookSettings>("AudioCookSettings")
+            .Member<&AudioCookSettings::defaultLoadMode>("defaultLoadMode")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Load Mode")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(0))
+            .Member<&AudioCookSettings::defaultBus>("defaultBus")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Default Bus")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(1))
+            .Member<&AudioCookSettings::loop>("loop")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Loop")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(2));
+    }
+
+    const TypeInfoRT *AudioBuilder::GetSettingsType() const
+    {
+        return TypeInfoObj<AudioCookSettings>::Get()->RtInfo();
+    }
+
+    bool AudioBuilder::ValidateSettings(const Any &settings, std::string &error) const
+    {
+        error.clear();
+        const auto *cfg = settings.GetAsConst<AudioCookSettings>();
+        if (cfg == nullptr) {
+            error = "Audio cook settings type mismatch";
+            return false;
+        }
+        if (cfg->defaultLoadMode >= AudioLoadMode::END) {
+            error = "Audio defaultLoadMode is out of range";
+            return false;
+        }
+        if (cfg->defaultBus.empty()) {
+            error = "Audio defaultBus must not be empty";
+            return false;
+        }
+        return true;
+    }
+
     std::string_view AudioBuilder::QueryType(const std::string &ext) const
     {
+        (void)ext;
         return AssetTraits<AudioClip>::ASSET_TYPE;
     }
 
@@ -28,6 +71,12 @@ namespace sky::builder {
             result.error = "Audio cook requires an identified source file";
             return;
         }
+
+        AudioCookSettings cfg;
+        if (!ResolveRequestSettings(request, cfg, result.error)) {
+            return;
+        }
+
         std::vector<uint8_t> raw;
         if (!request.file->ReadBin(raw) || raw.empty()) {
             LOG_W(TAG, "Empty audio source: %s", request.assetInfo->path.GetStr().c_str());
@@ -35,19 +84,16 @@ namespace sky::builder {
             return;
         }
 
-        auto      *manager = AssetManager::Get();
-        const auto asset   = std::static_pointer_cast<Asset<AudioClip>>(
-            manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<AudioClip>::ASSET_TYPE.data())));
+        const auto asset = CreateProduct<AudioClip>(request, result);
         if (!asset) {
-            result.error = "Audio asset handler is unavailable";
             return;
         }
         auto &data = asset->Data();
 
         data.desc.source     = request.assetInfo->path.GetStr();
-        data.desc.loadMode   = AudioLoadMode::InMemory;
-        data.desc.defaultBus = audio::SFX_BUS;
-        data.desc.loop       = false;
+        data.desc.loadMode   = cfg.defaultLoadMode;
+        data.desc.defaultBus = cfg.defaultBus;
+        data.desc.loop       = cfg.loop;
 
         if (!DecodeAudioClipMetadata(raw, data.desc)) {
             LOG_W(TAG, "Unsupported audio source: %s", data.desc.source.c_str());
@@ -55,13 +101,11 @@ namespace sky::builder {
             return;
         }
 
-        data.rawData.storage = std::move(raw);
+        data.encodedOffset = 0;
+        data.encodedSize   = raw.size();
+        asset->AddBulk(raw.data(), raw.size());
 
-        if (const auto saved = manager->SaveAsset(asset, request.bundle.empty() ? request.target : request.bundle, request.publication); !saved) {
-            result.error = saved.Describe();
-            return;
-        }
-        result.retCode = AssetBuildRetCode::SUCCESS;
+        FinishProduct(asset, request, result);
     }
 
 } // namespace sky::builder

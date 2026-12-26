@@ -165,6 +165,42 @@ namespace sky {
         return base + "SkyEngine/";
     }
 
+    std::string LinuxPlatform::GetUserDataPath() const
+    {
+        const char *xdg = std::getenv("XDG_DATA_HOME");
+        std::string base;
+        if (xdg != nullptr && xdg[0] != '\0') {
+            base = xdg;
+        } else {
+            const char *home = std::getenv("HOME");
+            if (home == nullptr || home[0] == '\0') {
+                return {};
+            }
+            base = std::string(home) + "/.local/share";
+        }
+        std::string                   exeName = "SkyGame";
+        std::array<char, PATH_MAX + 1> buffer{};
+        const ssize_t                  length = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+        if (length > 0) {
+            buffer[static_cast<size_t>(length)] = '\0';
+            const auto stem = std::filesystem::path(buffer.data()).stem().string();
+            if (!stem.empty()) {
+                exeName = stem;
+            }
+        }
+        const std::filesystem::path dataDir = std::filesystem::path(base) / "SkyEngine" / exeName;
+        std::error_code             ec;
+        std::filesystem::create_directories(dataDir, ec);
+        if (ec) {
+            return {};
+        }
+        std::string result = dataDir.string();
+        if (!result.empty() && result.back() != '/') {
+            result += '/';
+        }
+        return result;
+    }
+
     std::string LinuxPlatform::GetCachePath() const
     {
         const char *xdg = std::getenv("XDG_CACHE_HOME");
