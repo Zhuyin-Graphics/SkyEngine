@@ -369,6 +369,14 @@
                             {
                                 "stage": "fragment",
                                 "name": "FSMain"
+                            },
+                            {
+                                "stage": "vertex",
+                                "name": "VSMainAlphaTest"
+                            },
+                            {
+                                "stage": "fragment",
+                                "name": "FSMainAlphaTest"
                             }
                         ],
                         "variants": [

@@ -135,7 +135,11 @@ float SampleDirectionalShadow(float3 worldPosition,
     if (receiveShadowFlag < 0.5 || gSceneLighting.shadowControl.x < 0.5)
         return 1.0;
 
-    float3 camPos = gOpaquePass.cameraPosition.xyz;
+#ifndef AURORA_SHADOW_CAMERA_POSITION
+#define AURORA_SHADOW_CAMERA_POSITION gOpaquePass.cameraPosition.xyz
+#endif
+
+    float3 camPos = AURORA_SHADOW_CAMERA_POSITION;
     float3 camFwd = gSceneLighting.shadowCameraForward.xyz;
     float  maxDist = gSceneLighting.shadowCameraForward.w;
     float  viewDepth = dot(worldPosition - camPos, camFwd);

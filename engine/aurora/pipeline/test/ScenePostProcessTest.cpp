@@ -166,6 +166,8 @@ TEST(ScenePostProcessTest, PhotorealismMaterialAndPostProcessShadersCompileAcros
         {"aurora/materials/BuildingFacade.slang", "FSMain", ShaderStageFlagBit::FS},
         {"aurora/materials/Water.slang", "VSMain", ShaderStageFlagBit::VS},
         {"aurora/materials/Water.slang", "FSMain", ShaderStageFlagBit::FS},
+        {"aurora/materials/Shadow.slang", "VSMainAlphaTest", ShaderStageFlagBit::VS},
+        {"aurora/materials/Shadow.slang", "FSMainAlphaTest", ShaderStageFlagBit::FS},
         {"aurora/pipeline/Gtao.slang", "VSMain", ShaderStageFlagBit::VS},
         {"aurora/pipeline/Gtao.slang", "FSGtao", ShaderStageFlagBit::FS},
         {"aurora/pipeline/Gtao.slang", "FSComposite", ShaderStageFlagBit::FS},
