@@ -341,7 +341,7 @@ namespace sky::aurora {
             }
             if (items.size() >= 2) {
                 TransientHeapPlanOptions planOpts;
-                planOpts.maxBlockBytes   = std::min<uint64_t>(64ull * 1024 * 1024, limits.bytes);
+                planOpts.maxBlockBytes   = std::min<uint64_t>(128ull * 1024 * 1024, limits.bytes);
                 planOpts.requireAliasing = true;
                 heapPlan                 = PlanTransientHeaps(items, planOpts);
             }

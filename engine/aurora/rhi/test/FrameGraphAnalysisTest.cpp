@@ -1311,3 +1311,39 @@ TEST(FrameGraphExpressiveness, ClearImagePassCullingAndExpandedFormats)
     msaaRg32.images[2].descriptor.samples = SampleCount::X4;
     EXPECT_TRUE(std::holds_alternative<FrameError>(AnalyzeFrameGraph(FrozenFrameGraph(1, msaaRg32))));
 }
+
+TEST(FrameResourceUses, HoistedReadOnlyBindingGroupsDeduplicateAcrossRasterDraws)
+{
+    FrameGraphData data;
+    data.images.push_back(ColorTarget());
+    data.buffers.push_back(
+        {BufferPtr(new AnalysisBuffer(BufferUsageFlagBit::STORAGE, 64)), 64, CopyBufferState::COMMON, CopyBufferState::COMMON, true});
+
+    const auto         shader = RasterStorageShader();
+    RasterBindingDraft draft;
+    draft.storage.push_back({0, 0, {{1, 0}, 0, 64}});
+    const auto frozen = FreezeRasterBindingGroup(shader, 0, std::move(draft));
+    ASSERT_TRUE(std::holds_alternative<FrameBindingGroupUse>(frozen));
+    const auto &groupUse = std::get<FrameBindingGroupUse>(frozen);
+
+    FrameRasterPass pass;
+    pass.color                    = {1, 0};
+    pass.sideEffect               = true;
+    constexpr uint32_t kDrawCount = 64;
+    pass.draws.reserve(kDrawCount);
+    for (uint32_t i = 0; i < kDrawCount; ++i) {
+        RasterDraw draw;
+        draw.shader         = shader;
+        draw.command        = {3, 1, 0, 0};
+        draw.scissor.extent = {8, 8};
+        draw.groups[0]      = groupUse;
+        pass.draws.push_back(std::move(draw));
+    }
+    data.passes.push_back(std::move(pass));
+
+    const auto analyzed = AnalyzeFrameGraph(FrozenFrameGraph(1, data));
+    ASSERT_TRUE(std::holds_alternative<FrameGraphAnalysis>(analyzed));
+    const auto &uses = std::get<FrameGraphAnalysis>(analyzed).passResourceUses;
+    ASSERT_EQ(uses.size(), 1u);
+    EXPECT_EQ(uses[0].buffers.size(), 1u);
+}

@@ -377,7 +377,10 @@ namespace sky::aurora {
             info.parallelNum                     = init.encodeWorkers;
             info.gpuProfiling                    = init.gpuProfiling;
             info.deviceEpoch                     = session->GetEpoch();
-            info.allocations.stagingBytes        = init.maxUploadBytesPerFrame;
+            // Reserve default feature staging headroom above ResourceUploader's per-frame upload budget.
+            const uint64_t featureStagingReserve = info.allocations.stagingBytes;
+            info.allocations.stagingBytes =
+                init.maxUploadBytesPerFrame > UINT64_MAX - featureStagingReserve ? UINT64_MAX : init.maxUploadBytesPerFrame + featureStagingReserve;
             info.allocations.resourceDescriptors = init.resourceDescriptors;
             info.allocations.samplerDescriptors  = init.samplerDescriptors;
             info.allocations.descriptorSets      = init.descriptorSets;

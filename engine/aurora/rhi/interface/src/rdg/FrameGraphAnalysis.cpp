@@ -586,12 +586,14 @@ namespace sky::aurora {
                 declarationsRemaining -= count;
                 return true;
             }
-            bool CountGroups(const FrameBindingGroups &groups)
+            bool CountGroups(const FrameBindingGroups &groups, std::unordered_set<const FrameBindingGroup *> *seenHoisted = nullptr)
             {
                 for (const auto &use : groups) {
                     if (!ChargeDeclarations(use.bufferUses.size()) || !ChargeDeclarations(use.imageUses.size()))
                         return false;
                     if (use.group) {
+                        if (seenHoisted && use.bufferUses.empty() && use.imageUses.empty() && !seenHoisted->insert(use.group.get()).second)
+                            continue;
                         const auto &group = use.group->GetData();
                         if (!ChargeDeclarations(group.buffers.size()) || !ChargeDeclarations(group.images.size()) ||
                             !ChargeDeclarations(group.samplers.size()))
@@ -633,10 +635,11 @@ namespace sky::aurora {
                 }
                 if (!ChargeDeclarations(attachments) || !ChargeDeclarations(pass.draws.size()))
                     return false;
+                std::unordered_set<const FrameBindingGroup *> seenHoisted;
                 for (const auto &draw : pass.draws)
                     if (!ChargeDeclarations(draw.vertices.size()) || !ChargeDeclarations(draw.attributes.size()) ||
                         !ChargeDeclarations(draw.blendStates.size()) || !ChargeDeclarations((draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)) ||
-                        !CountGroups(draw.groups))
+                        !CountGroups(draw.groups, &seenHoisted))
                         return false;
                 return true;
             }
@@ -943,25 +946,52 @@ namespace sky::aurora {
                 return {};
             }
 
+            struct HoistedGroupKey {
+                const FrameBindingGroup *group                                     = nullptr;
+                const Shader            *shader                                    = nullptr;
+                uint32_t                 set                                       = 0;
+                bool                     operator==(const HoistedGroupKey &) const = default;
+            };
+            struct HoistedGroupKeyHash {
+                size_t operator()(const HoistedGroupKey &k) const noexcept
+                {
+                    size_t h = std::hash<const void *>{}(k.group);
+                    h ^= std::hash<const void *>{}(k.shader) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                    h ^= std::hash<uint32_t>{}(k.set) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                    return h;
+                }
+            };
+            struct HoistedGroupResult {
+                uint32_t matchedMask        = 0;
+                uint32_t matchedUniformMask = 0;
+            };
+            using PassGroupCache = std::unordered_map<HoistedGroupKey, HoistedGroupResult, HoistedGroupKeyHash>;
+
             std::optional<FrameError> CollectDraw(const RasterDraw           &draw,
                                                   const FrameRasterPass      &raster,
                                                   const ResolvedRasterColors &colors,
                                                   Extent2D                    extent,
-                                                  Accesses                   &access)
+                                                  Accesses                   &access,
+                                                  PassGroupCache             &seenGroups)
             {
                 if (const auto error = ValidateRasterGroupsCached(draw.shader.Get(), draw.groups))
                     return *error;
 
-                size_t bufferCount       = 0;
-                size_t sampledImageCount = 0;
-                size_t inputAttCount     = 0;
-                size_t samplerCount      = 0;
+                size_t bufferCount         = 0;
+                size_t uncachedBufferCount = 0;
+                size_t sampledImageCount   = 0;
+                size_t inputAttCount       = 0;
+                size_t samplerCount        = 0;
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     const auto &use = draw.groups[set];
                     if (!use.group)
                         continue;
                     const auto &g = use.group->GetData();
                     bufferCount += g.buffers.size();
+                    const bool hoistedCached = use.bufferUses.empty() && use.imageUses.empty() &&
+                                               seenGroups.contains(HoistedGroupKey{use.group.get(), draw.shader.Get(), set});
+                    if (!hoistedCached)
+                        uncachedBufferCount += g.buffers.size();
                     for (const auto &img : g.images) {
                         if (img.kind == FrameImageBindingKind::INPUT_ATTACHMENT)
                             ++inputAttCount;
@@ -971,7 +1001,8 @@ namespace sky::aurora {
                     samplerCount += g.samplers.size();
                 }
 
-                if (const auto error = ChargeAccessWork(draw.vertices.size() + bufferCount + (draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)))
+                if (const auto error =
+                        ChargeAccessWork(draw.vertices.size() + uncachedBufferCount + (draw.indexed ? 1 : 0) + (draw.indirect ? 1 : 0)))
                     return *error;
                 auto readBuffer = [&](const RasterBufferRange &range, FrameBufferUseKind kind, uint64_t extra = 0,
                                       ShaderStageFlags stages = ShaderStageFlagBit::VS, const ShaderResource *resource = nullptr) {
@@ -996,9 +1027,8 @@ namespace sky::aurora {
                 if (!draw.shader || (!indirect && !draw.indexed && (!draw.command.vertexCount || !draw.command.instanceCount)))
                     return Invalid("Invalid raster draw");
                 if (draw.vertices.size() > MAX_VERTEX_BINDINGS || draw.attributes.size() > 16 ||
-                    bufferCount + sampledImageCount + samplerCount > 32 ||
-                    draw.depth.compare >= CompareOp::END || (draw.depth.write && !draw.depth.test) ||
-                    ((draw.depth.test || draw.depth.write) && !raster.depth))
+                    bufferCount + sampledImageCount + samplerCount > MAX_SHADER_SETS * 32 || draw.depth.compare >= CompareOp::END ||
+                    (draw.depth.write && !draw.depth.test) || ((draw.depth.test || draw.depth.write) && !raster.depth))
                     return Invalid("Invalid raster input budget or depth state");
                 if (draw.depth.test && raster.depth->load == LoadOp::DONT_CARE)
                     return Invalid("Depth test reads undefined depth");
@@ -1087,6 +1117,17 @@ namespace sky::aurora {
                     const auto &use = draw.groups[set];
                     if (!use.group)
                         continue;
+                    // Hoisted read-only groups share identical pass accesses and validation across draws in one raster pass.
+                    const bool canCacheGroup = use.bufferUses.empty() && use.imageUses.empty();
+                    if (canCacheGroup) {
+                        if (const auto cached = seenGroups.find(HoistedGroupKey{use.group.get(), draw.shader.Get(), set});
+                            cached != seenGroups.end()) {
+                            matchedMask[set]        = cached->second.matchedMask;
+                            matchedUniformMask[set] = cached->second.matchedUniformMask;
+                            continue;
+                        }
+                    }
+                    const bool hadDeferredError = deferredBindingError.has_value();
                     for (const auto &overrideUse : use.bufferUses)
                         if (overrideUse.access != FrameAccessMode::READ)
                             recordBindingError(Invalid("Raster buffer group use must be read-only"));
@@ -1224,6 +1265,10 @@ namespace sky::aurora {
                         const auto *resource = shaderInfo.lookup.Find(set, binding.binding);
                         if (resource && resource->type == ShaderResourceType::SAMPLER)
                             matchedMask[set] |= (1u << binding.binding);
+                    }
+                    if (canCacheGroup && !hadDeferredError && !deferredBindingError) {
+                        seenGroups.emplace(HoistedGroupKey{use.group.get(), draw.shader.Get(), set},
+                                           HoistedGroupResult{matchedMask[set], matchedUniformMask[set]});
                     }
                 }
 
@@ -1665,8 +1710,9 @@ namespace sky::aurora {
                         {input.image, view.range, FrameImageUseKind::INPUT_ATTACHMENT, FrameAccessMode::READ, ShaderStageFlagBit::FS});
                 }
 
+                PassGroupCache seenGroups;
                 for (const auto &draw : raster.draws) {
-                    if (auto error = CollectDraw(draw, raster, colors, extent, access))
+                    if (const auto error = CollectDraw(draw, raster, colors, extent, access, seenGroups))
                         return error;
                 }
 

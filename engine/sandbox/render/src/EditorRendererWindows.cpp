@@ -108,6 +108,8 @@ namespace sky::editor {
         init.prepareWorkers                        = prepareWorkersOverride.value_or(defaultPrepare);
         init.encodeWorkers                         = encodeWorkersOverride.value_or(defaultEncode);
         init.transientAliasingMode                 = aliasingModeOverride.value_or(aurora::TransientAliasingMode::HEAP);
+        // Match desktop AuroraModule + PIE dual-viewport budget so 1080p/1440p editor + PIE stay safely inside pool.
+        init.transientPoolBytes = 768ull * 1024 * 1024;
         // Large streamed worlds with multi-cascade CSM easily exceed smaller descriptor budgets.
         init.resourceDescriptors                   = resourceDescriptorsOverride.value_or(16384u);
         init.samplerDescriptors                    = samplerDescriptorsOverride.value_or(2048u);

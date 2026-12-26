@@ -1375,12 +1375,20 @@ TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAlia
         const auto    *source   = provider.get();
         AuroraModule   module(std::move(provider), {});
         StartArguments args;
-        args.args = {"AuroraModuleLifecycleTest", "--aurora-prepare-workers", "3", "--aurora-encode-workers", "4",
-                     "--aurora-transient-aliasing", "heap"};
+        args.args = {"AuroraModuleLifecycleTest",
+                     "--aurora-prepare-workers",
+                     "3",
+                     "--aurora-encode-workers",
+                     "4",
+                     "--aurora-transient-aliasing",
+                     "heap",
+                     "--aurora-transient-pool-mb",
+                     "1024"};
         ASSERT_TRUE(module.Init(args));
         EXPECT_EQ(source->configuration.prepareWorkers, 3u);
         EXPECT_EQ(source->configuration.encodeWorkers, 4u);
         EXPECT_EQ(source->configuration.transientAliasingMode, TransientAliasingMode::HEAP);
+        EXPECT_EQ(source->configuration.transientPoolBytes, 1024ull * 1024 * 1024);
         module.Shutdown();
     }
     {
@@ -1393,9 +1401,10 @@ TEST_F(AuroraModuleLifecycleTest, DefaultWorkersAndCliOverridesForWorkersAndAlia
         EXPECT_EQ(source->configuration.transientAliasingMode, TransientAliasingMode::OBJECT);
         module.Shutdown();
     }
-    for (const auto &badArgs : {std::vector<const char *>{"t", "--aurora-prepare-workers", "0"},
-                                std::vector<const char *>{"t", "--aurora-encode-workers", "65"},
-                                std::vector<const char *>{"t", "--aurora-transient-aliasing", "invalid"}}) {
+    for (const auto &badArgs :
+         {std::vector<const char *>{"t", "--aurora-prepare-workers", "0"}, std::vector<const char *>{"t", "--aurora-encode-workers", "65"},
+          std::vector<const char *>{"t", "--aurora-transient-aliasing", "invalid"}, std::vector<const char *>{"t", "--aurora-transient-pool-mb", "8"},
+          std::vector<const char *>{"t", "--aurora-transient-pool-mb", "4097"}}) {
         auto           provider = std::make_unique<HostProvider>();
         AuroraModule   module(std::move(provider), {});
         StartArguments args;

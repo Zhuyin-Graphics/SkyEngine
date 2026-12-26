@@ -149,6 +149,10 @@ namespace sky::aurora {
         const auto [defaultPrepare, defaultEncode] = ResolveDefaultRendererWorkers();
         rendererConfig.prepareWorkers              = defaultPrepare;
         rendererConfig.encodeWorkers               = defaultEncode;
+#if !defined(SKY_PLATFORM_ANDROID) && !defined(SKY_PLATFORM_IOS) && !defined(SKY_PLATFORM_OHOS)
+        // Desktop HDR + CSM + TSAA + post-process at QHD/4K (including resize overlap) needs > 256 MiB.
+        rendererConfig.transientPoolBytes = 512ull * 1024 * 1024;
+#endif
         shaderUsagePath   = {};
         shaderCacheConfig = {};
         ParseShaderCacheHostArgs(args, shaderCacheConfig);
@@ -166,7 +170,8 @@ namespace sky::aurora {
             {"--aurora-encode-workers", &RendererInitInfo::encodeWorkers, 64u, "[1, 64]"},
         }};
         std::array<bool, budgets.size()> seen{};
-        bool                             seenAliasing = false;
+        bool                                seenAliasing      = false;
+        bool                                seenTransientPool = false;
         for (size_t i = 1; i < args.args.size(); ++i) {
             if (!args.args[i])
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Renderer argument is null"};
@@ -184,6 +189,19 @@ namespace sky::aurora {
                     rendererConfig.transientAliasingMode = TransientAliasingMode::HEAP;
                 else
                     return RendererError{RendererErrorCode::INVALID_ARGUMENT, "--aurora-transient-aliasing must be 'object' or 'heap'"};
+                continue;
+            }
+            if (name == "--aurora-transient-pool-mb") {
+                if (seenTransientPool || name != argument || i + 1 == args.args.size() || !args.args[i + 1])
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT,
+                                         "--aurora-transient-pool-mb requires one separate decimal integer argument without duplicates"};
+                seenTransientPool = true;
+                const std::string_view value(args.args[++i]);
+                uint32_t               megabytes = 0;
+                const auto             parsed    = std::from_chars(value.data(), value.data() + value.size(), megabytes);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || megabytes < 16u || megabytes > 4096u)
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "--aurora-transient-pool-mb must be a decimal integer in [16, 4096]"};
+                rendererConfig.transientPoolBytes = static_cast<uint64_t>(megabytes) * 1024ull * 1024ull;
                 continue;
             }
             for (size_t index = 0; index < budgets.size(); ++index) {
