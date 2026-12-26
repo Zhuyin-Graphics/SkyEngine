@@ -33,19 +33,53 @@ namespace sky::aurora {
         uint32_t maxSteps        = 32;
     };
 
+    struct SceneGodRaysSettings {
+        bool     enabled       = false;
+        float    intensity     = 0.85f;
+        float    density       = 0.030f;
+        float    anisotropy    = 0.76f;
+        float    maxDistance   = 56.f;
+        float    heightFalloff = 0.12f;
+        float    baseHeight    = 0.f;
+        uint32_t steps         = 32;
+        Vector3  tint          = {1.0f, 0.96f, 0.85f};
+    };
+
+    struct SceneColorGradingSettings {
+        bool    enabled          = false;
+        float   contrast         = 1.0f;
+        float   saturation       = 1.0f;
+        float   vibrance         = 0.0f;
+        float   temperature      = 0.0f;
+        float   tint             = 0.0f;
+        Vector3 shadowTint       = {1.0f, 1.0f, 1.0f};
+        Vector3 midtoneTint      = {1.0f, 1.0f, 1.0f};
+        Vector3 highlightTint    = {1.0f, 1.0f, 1.0f};
+        float   shadowBalance    = 0.0f;
+        float   vignette         = 0.0f;
+        float   vignetteSoftness = 0.65f;
+    };
+
     struct ScenePostProcessSettings {
-        SceneGtaoSettings gtao;
-        SceneSsrSettings  ssr;
+        SceneGtaoSettings         gtao;
+        SceneSsrSettings          ssr;
+        SceneGodRaysSettings      godRays;
+        SceneColorGradingSettings colorGrading;
 
         bool AnyEnabled() const noexcept
         {
-            return gtao.enabled || ssr.enabled;
+            return gtao.enabled || ssr.enabled || godRays.enabled || colorGrading.enabled;
+        }
+
+        bool RequiresSceneDepth() const noexcept
+        {
+            return gtao.enabled || ssr.enabled || godRays.enabled;
         }
     };
 
     std::optional<RendererError> ValidateScenePostProcessSettings(const ScenePostProcessSettings &settings);
 
-    // Owned per-output post-process settings extension (GTAO, Hi-Z SSR).
+    // Owned per-output post-process settings extension (GTAO, Hi-Z SSR, GodRays, ColorGrading).
     FrameExtensionPayload ScenePostProcessInput(Name feature, ViewportId output, const ScenePostProcessSettings &settings);
 
     // CPU reference evaluators matching Gtao.slang and Ssr.slang for deterministic testing.

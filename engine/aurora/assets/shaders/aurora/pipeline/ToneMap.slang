@@ -123,9 +123,63 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position
 
 float4 FSMain(float4 position : SV_Position) : SV_Target
 {
-    float3 color = max(gHdrColor.SampleLevel(gHdrSampler, position.xy * gToneMap.display.xy, 0).rgb, 0);
+    float2 uv = position.xy * gToneMap.display.xy;
+    float3 color = max(gHdrColor.SampleLevel(gHdrSampler, uv, 0).rgb, 0);
     color *= exp2(gToneMap.display.z);
+
+    // Optional pre-tonemap scene-referred balance and filmic log contrast (disabled when gradeParams.w <= 0.5).
+    const bool gradeEnabled = gToneMap.gradeParams.w > 0.5;
+    if (gradeEnabled) {
+        const float temp = gToneMap.gradeBalance.x;
+        const float tintShift = gToneMap.gradeBalance.y;
+        float3 wb = float3(
+            1.0 + temp * 0.14 + tintShift * 0.05,
+            1.0 - tintShift * 0.07,
+            1.0 - temp * 0.14 + tintShift * 0.05);
+        wb /= max(dot(wb, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+        color *= max(wb, 0.2);
+
+        const float contrast = gToneMap.gradeParams.x;
+        if (abs(contrast - 1.0) > 1e-4) {
+            color = 0.18 * pow(max(color, 1e-6) / 0.18, contrast);
+        }
+    }
+
     color = gToneMap.mode == 2 ? FilmicCalibrated(color) : gToneMap.mode == 1 ? ACESFitted(color) : color / (1 + color);
+
+    // Optional post-tonemap display-referred 3-way split tone, selective vibrance, and optical lens vignette.
+    if (gradeEnabled) {
+        const float3 lumaWeights = float3(0.2126, 0.7152, 0.0722);
+        const float luma = dot(color, lumaWeights);
+        const float pLuma = sqrt(saturate(luma));
+        const float wShadow = pow(saturate(1.0 - smoothstep(0.0, 0.55, pLuma)), 1.35);
+        const float wHigh = pow(saturate(smoothstep(0.40, 0.96, pLuma)), 1.35);
+        const float wMid = saturate(1.0 - wShadow - wHigh);
+        const float3 zoneTint = wShadow * gToneMap.gradeShadows.rgb
+                              + wMid * gToneMap.gradeMidtones.rgb
+                              + wHigh * gToneMap.gradeHighlights.rgb;
+        color *= zoneTint;
+        color = max(color + wShadow * (gToneMap.gradeBalance.z * 0.035), 0.0);
+
+        const float maxC = max(color.r, max(color.g, color.b));
+        const float minC = min(color.r, min(color.g, color.b));
+        const float satEst = (maxC - minC) / max(maxC, 1e-4);
+        const float highlightGuard = 1.0 - smoothstep(0.65, 0.98, luma);
+        const float effSat = gToneMap.gradeParams.y + gToneMap.gradeParams.z * (1.0 - satEst) * highlightGuard;
+        const float gradedLuma = dot(color, lumaWeights);
+        color = max(lerp(float3(gradedLuma), color, max(effSat, 0.0)), 0.0);
+
+        const float vignetteStrength = gToneMap.gradeBalance.w;
+        if (vignetteStrength > 1e-4) {
+            float2 centered = (uv - 0.5) * float2(1.15, 1.0);
+            float r2 = dot(centered, centered);
+            float soft = max(gToneMap.gradeShadows.w, 0.1);
+            float vig = 1.0 - vignetteStrength * smoothstep(0.18 * soft, 0.72 + 0.35 * soft, r2);
+            color *= saturate(vig);
+        }
+        color = saturate(color);
+    }
+
     if (gToneMap.display.w > 0)
         color = select(color <= .0031308, color * 12.92, 1.055 * pow(color, 1 / 2.4) - .055);
     return float4(color, 1);

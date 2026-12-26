@@ -585,11 +585,7 @@ namespace sky::aurora {
                     } else if (IsScenePostProcessInput(payload)) {
                         if (const auto error = ValidateScenePostProcessInput(payload))
                             return FrameError{FrameErrorCode::INVALID_ARGUMENT, error->message};
-                        uint32_t gtaoFlag = 0, ssrFlag = 0;
-                        std::memcpy(&gtaoFlag, payload.bytes.data() + sizeof(uint32_t), sizeof(uint32_t));
-                        std::memcpy(&ssrFlag, payload.bytes.data() + 8 * sizeof(uint32_t), sizeof(uint32_t));
-                        postRequirements.gtao |= gtaoFlag != 0u;
-                        postRequirements.ssr |= ssrFlag != 0u;
+                        ScenePostProcessRenderer::AccumulateRequirements(payload, postRequirements);
                     } else if (payload.bytes.size() == sizeof(SceneInput)) {
                         SceneInput input;
                         std::memcpy(&input, payload.bytes.data(), sizeof(input));
@@ -641,7 +637,7 @@ namespace sky::aurora {
                     if (const auto *error = std::get_if<FrameError>(&prepared))
                         return *error;
                 }
-                if (postRequirements.gtao || postRequirements.ssr) {
+                if (postRequirements.gtao || postRequirements.ssr || postRequirements.godRays) {
                     const auto prepared = postProcessRenderer.Prepare(context, shaders, postRequirements);
                     if (const auto *error = std::get_if<FrameError>(&prepared))
                         return *error;
@@ -867,8 +863,10 @@ namespace sky::aurora {
                         }
                     }
                 }
+                ScenePostProcessRenderer::GodRaysLightingInput godRaysLighting{};
                 if (litDraw != nullptr) {
-                    const auto result = BuildLighting(context, view, litDraw->draw.shader->GetDevice()->GetAPI(), lighting, pipelineValues);
+                    const auto result =
+                        BuildLighting(context, view, litDraw->draw.shader->GetDevice()->GetAPI(), lighting, pipelineValues, &godRaysLighting);
                     if (std::holds_alternative<FrameError>(result)) {
                         return result;
                     }
@@ -883,14 +881,14 @@ namespace sky::aurora {
                     return bound;
                 }
                 orientDepth(pass.draws);
-                if (temporal || !selected.empty() || !decals.empty() || postSettings.gtao.enabled || postSettings.ssr.enabled ||
+                if (temporal || !selected.empty() || !decals.empty() || postSettings.RequiresSceneDepth() ||
                     HasSceneExtensions(context, view.view.output, true) || transparentNeedsDepth ||
                     std::ranges::any_of(pass.draws, [](const auto &draw) { return draw.depth.test || draw.depth.write; })) {
                     Image::Descriptor depth;
                     depth.format = PixelFormat::D32;
                     depth.extent = {.width = target->output.extent.width, .height = target->output.extent.height, .depth = 1};
                     depth.usage  = ImageUsageFlagBit::DEPTH_STENCIL;
-                    if (temporal || !selected.empty() || !decals.empty() || postSettings.gtao.enabled || postSettings.ssr.enabled ||
+                    if (temporal || !selected.empty() || !decals.empty() || postSettings.RequiresSceneDepth() ||
                         HasSceneExtensions(context, view.view.output, true, true) || transparentUsesSceneDepth)
                         depth.usage |= ImageUsageFlagBit::SAMPLED;
                     const auto image = context.CreateImage(depth);
@@ -911,6 +909,32 @@ namespace sky::aurora {
                     if (std::holds_alternative<FrameError>(decalResult)) {
                         return decalResult;
                     }
+                }
+                const float temporalPhase =
+                    temporalSession ? std::fmod(static_cast<float>(context.GetInputs().prepared->packetSequence % 64u) * 0.61803399f, 1.f) : 0.f;
+                // Run GTAO + directional contact shadows on opaque lighting before weather/fog and before TSAA.
+                if (hdr && postSettings.gtao.enabled) {
+                    const Matrix4 &gtaoProj = temporalSession ? temporalSession->projection : view.view.projection;
+                    Vector4        sunContactView{0.f, 0.f, 0.f, 0.f};
+                    if (godRaysLighting.valid) {
+                        const Matrix4 &vm = view.view.view;
+                        const Vector3 &d  = godRaysLighting.toSun;
+                        Vector3        sv{
+                            vm.v[0] * d.x + vm.v[4] * d.y + vm.v[8] * d.z,
+                            vm.v[1] * d.x + vm.v[5] * d.y + vm.v[9] * d.z,
+                            vm.v[2] * d.x + vm.v[6] * d.y + vm.v[10] * d.z,
+                        };
+                        const float svLen = std::sqrt(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z);
+                        if (svLen > 1e-5f) {
+                            sv             = sv * (1.f / svLen);
+                            sunContactView = {sv.x, sv.y, sv.z, 0.58f};
+                        }
+                    }
+                    const auto aoColor = postProcessRenderer.RenderGtao(context, color, sceneDepth, target->output.extent, gtaoProj,
+                                                                        view.view.depthMode, postSettings.gtao, temporalPhase, sunContactView);
+                    if (const auto *error = std::get_if<FrameError>(&aoColor))
+                        return *error;
+                    color = std::get<GraphImageHandle>(aoColor);
                 }
                 GraphImageHandle temporalResponse;
                 bool             unknownResponse = false;
@@ -948,6 +972,16 @@ namespace sky::aurora {
                                                                  mediumLighting, settings.referenceMedium != 0, temporalResponse);
                     std::holds_alternative<FrameError>(extensions)) {
                     return extensions;
+                }
+                // Run 3D CSM Volumetric GodRays before TSAA so temporal jitter accumulates into smooth shafts.
+                if (hdr && postSettings.godRays.enabled) {
+                    godRaysLighting.framePhase = temporalPhase;
+                    const auto rayColor =
+                        postProcessRenderer.RenderGodRays(context, color, sceneDepth, target->output.extent, params.viewProjection,
+                                                          view.view.cameraPosition, view.view.depthMode, postSettings.godRays, godRaysLighting);
+                    if (const auto *error = std::get_if<FrameError>(&rayColor))
+                        return *error;
+                    color = std::get<GraphImageHandle>(rayColor);
                 }
                 auto       overlayDepth      = sceneDepth;
                 bool       overlayDepthBuilt = false;
@@ -1100,13 +1134,20 @@ namespace sky::aurora {
                     }
                 }
                 if (hdr) {
-                    if (postSettings.AnyEnabled()) {
-                        const auto postColor =
-                            postProcessRenderer.Render(context, color, sceneDepth, target->output.extent, hdrColorFormat, params.viewProjection,
-                                                       view.view.projection, view.view.cameraPosition, view.view.depthMode, postSettings);
-                        if (const auto *error = std::get_if<FrameError>(&postColor))
+                    if (postSettings.ssr.enabled) {
+                        GraphImageHandle postDepth = sceneDepth;
+                        Matrix4          postVp    = params.viewProjection;
+                        if (temporalSession) {
+                            if (const auto stableReady = ensureStableDepth(); std::holds_alternative<FrameError>(stableReady))
+                                return stableReady;
+                            postDepth = overlayDepth;
+                            postVp    = stableProjection;
+                        }
+                        const auto ssrColor = postProcessRenderer.RenderSsr(context, color, postDepth, target->output.extent, hdrColorFormat, postVp,
+                                                                            view.view.cameraPosition, view.view.depthMode, postSettings.ssr);
+                        if (const auto *error = std::get_if<FrameError>(&ssrColor))
                             return *error;
-                        color = std::get<GraphImageHandle>(postColor);
+                        color = std::get<GraphImageHandle>(ssrColor);
                     }
                     if (settings.bloom.enabled && settings.bloom.intensity > 0.f) {
                         const auto bloomed =
@@ -1115,7 +1156,7 @@ namespace sky::aurora {
                             return *error;
                         color = std::get<GraphImageHandle>(bloomed);
                     }
-                    rendered = ToneMap(context, *target, color, settings);
+                    rendered = ToneMap(context, *target, color, settings, postSettings.colorGrading);
                     if (std::holds_alternative<FrameError>(rendered))
                         return rendered;
                 }
@@ -1691,8 +1732,11 @@ namespace sky::aurora {
                 return FrameOperationComplete{};
             }
 
-            FrameOperationResult
-            ToneMap(FrameGraphBuildContext &context, const FrameRenderTarget &target, GraphImageHandle color, const SceneViewSettings &settings)
+            FrameOperationResult ToneMap(FrameGraphBuildContext          &context,
+                                         const FrameRenderTarget         &target,
+                                         GraphImageHandle                 color,
+                                         const SceneViewSettings         &settings,
+                                         const SceneColorGradingSettings &colorGrading)
             {
                 if (!toneMapShader)
                     return FrameError{FrameErrorCode::INVALID_ARGUMENT, "ToneMap program was not prepared before graph construction"};
@@ -1707,12 +1751,20 @@ namespace sky::aurora {
                     }
                     toneMapSampler = std::get<SamplerPtr>(created);
                 }
-                const auto                  format = target.output.format;
-                const bool                  srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
-                const shared::ToneMapParams params{static_cast<uint32_t>(settings.toneMap),
-                                                   {1.f / static_cast<float>(target.output.extent.width),
-                                                    1.f / static_cast<float>(target.output.extent.height), SceneExposureLog2(settings),
-                                                    srgb ? 0.f : 1.f}};
+                const auto            format = target.output.format;
+                const bool            srgb   = format == PixelFormat::RGBA8_SRGB || format == PixelFormat::BGRA8_SRGB;
+                shared::ToneMapParams params{};
+                params.mode    = static_cast<uint32_t>(settings.toneMap);
+                params.display = {1.f / static_cast<float>(target.output.extent.width), 1.f / static_cast<float>(target.output.extent.height),
+                                  SceneExposureLog2(settings), srgb ? 0.f : 1.f};
+                if (colorGrading.enabled) {
+                    params.gradeParams     = {colorGrading.contrast, colorGrading.saturation, colorGrading.vibrance, 1.f};
+                    params.gradeBalance    = {colorGrading.temperature, colorGrading.tint, colorGrading.shadowBalance, colorGrading.vignette};
+                    params.gradeShadows    = {colorGrading.shadowTint.x, colorGrading.shadowTint.y, colorGrading.shadowTint.z,
+                                              colorGrading.vignetteSoftness};
+                    params.gradeMidtones   = {colorGrading.midtoneTint.x, colorGrading.midtoneTint.y, colorGrading.midtoneTint.z, 0.f};
+                    params.gradeHighlights = {colorGrading.highlightTint.x, colorGrading.highlightTint.y, colorGrading.highlightTint.z, 0.f};
+                }
                 PassResourceBindings        bindings(shared::GetToneMapPassReflection());
                 auto                        result = bindings.UniformData(shared::ToneMapPassBindings::gToneMap, params);
                 if (std::holds_alternative<FrameError>(result)) {
@@ -1910,11 +1962,12 @@ namespace sky::aurora {
                 }
                 return values;
             }
-            FrameOperationResult BuildLighting(FrameGraphBuildContext &context,
-                                               const PreparedViewData &view,
-                                               API                     backend,
-                                               PassResourceBindings   &bindings,
-                                               const ShaderVariant    &pipelineValues)
+            FrameOperationResult BuildLighting(FrameGraphBuildContext                         &context,
+                                               const PreparedViewData                         &view,
+                                               API                                             backend,
+                                               PassResourceBindings                           &bindings,
+                                               const ShaderVariant                            &pipelineValues,
+                                               ScenePostProcessRenderer::GodRaysLightingInput *outGodRays = nullptr)
             {
                 shared::SceneLightingParams params{};
                 params.shadowViewProjection0    = RenderIdentityMatrix();
@@ -2050,6 +2103,30 @@ namespace sky::aurora {
                 if (const auto res = bindings.Sampler(shared::SceneLightingPassBindings::gShadowSampler, shadowSampler);
                     std::holds_alternative<FrameError>(res)) {
                     return res;
+                }
+                if (outGodRays != nullptr && clustered.directionalCount > 0u) {
+                    const uint32_t sunIdx  = clustered.shadowLightIndex != 0u ? (clustered.shadowLightIndex - 1u) : 0u;
+                    const size_t   baseIdx = static_cast<size_t>(sunIdx) * 4u;
+                    if (baseIdx + 3u < clustered.lights.size()) {
+                        const Vector4 &dirKind  = clustered.lights[baseIdx + 1u];
+                        const Vector4 &colInt   = clustered.lights[baseIdx + 2u];
+                        const Vector4 &coneFlag = clustered.lights[baseIdx + 3u];
+                        Vector3        toSun{-dirKind.x, -dirKind.y, -dirKind.z};
+                        const float    len = std::sqrt(toSun.x * toSun.x + toSun.y * toSun.y + toSun.z * toSun.z);
+                        if (len > 1e-5f) {
+                            toSun = toSun * (1.f / len);
+                        }
+                        const float intensityScale = coneFlag.z > 0.5f ? coneFlag.w : 1.f;
+                        outGodRays->valid          = true;
+                        outGodRays->toSun          = toSun;
+                        outGodRays->sunColor       = {colInt.x, colInt.y, colInt.z};
+                        outGodRays->sunIntensity   = colInt.w * intensityScale;
+                        outGodRays->hasShadow      = shadowPlan.has_value();
+                        outGodRays->shadowMap      = shadowHandle;
+                        outGodRays->shadowSampler  = shadowSampler;
+                        outGodRays->shadowPlan     = shadowPlan;
+                        outGodRays->backend        = backend;
+                    }
                 }
                 const auto uploadStorage = [&](const auto &slot, const std::vector<Vector4> &data) -> FrameOperationResult {
                     auto uploaded = context.Upload(std::as_bytes(std::span{data}), BufferUsageFlagBit::STORAGE);

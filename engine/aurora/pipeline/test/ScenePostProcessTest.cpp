@@ -53,8 +53,10 @@ TEST(ScenePostProcessTest, ValidatesPostProcessWireInputs)
 {
     auto                     feature = CreateSceneRenderFeature(Name("scene"), TestShaderSources());
     ScenePostProcessSettings settings;
-    settings.gtao.enabled = true;
-    settings.ssr.enabled  = true;
+    settings.gtao.enabled         = true;
+    settings.ssr.enabled          = true;
+    settings.godRays.enabled      = true;
+    settings.colorGrading.enabled = true;
 
     EXPECT_FALSE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, settings)).has_value());
 
@@ -65,6 +67,27 @@ TEST(ScenePostProcessTest, ValidatesPostProcessWireInputs)
     auto badSsr          = settings;
     badSsr.ssr.intensity = 1.5f;
     EXPECT_TRUE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, badSsr)).has_value());
+
+    auto badGodRays          = settings;
+    badGodRays.godRays.steps = 4;
+    EXPECT_TRUE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, badGodRays)).has_value());
+
+    badGodRays                    = settings;
+    badGodRays.godRays.anisotropy = 0.995f;
+    EXPECT_TRUE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, badGodRays)).has_value());
+
+    auto badGrade                  = settings;
+    badGrade.colorGrading.contrast = 0.1f;
+    EXPECT_TRUE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, badGrade)).has_value());
+
+    badGrade                         = settings;
+    badGrade.colorGrading.shadowTint = {-0.1f, 1.f, 1.f};
+    EXPECT_TRUE(feature->Validate(ScenePostProcessInput(Name("scene"), {0, 1}, badGrade)).has_value());
+
+    ScenePostProcessSettings gradeOnly;
+    gradeOnly.colorGrading.enabled = true;
+    EXPECT_TRUE(gradeOnly.AnyEnabled());
+    EXPECT_FALSE(gradeOnly.RequiresSceneDepth());
 }
 
 TEST(ScenePostProcessTest, GtaoDarkensConcaveCornerRelativeToFlatSurface)
@@ -148,6 +171,11 @@ TEST(ScenePostProcessTest, PhotorealismMaterialAndPostProcessShadersCompileAcros
         {"aurora/pipeline/Gtao.slang", "FSComposite", ShaderStageFlagBit::FS},
         {"aurora/pipeline/Ssr.slang", "VSMain", ShaderStageFlagBit::VS},
         {"aurora/pipeline/Ssr.slang", "FSSsr", ShaderStageFlagBit::FS},
+        {"aurora/pipeline/GodRays.slang", "VSMain", ShaderStageFlagBit::VS},
+        {"aurora/pipeline/GodRays.slang", "FSGodRays", ShaderStageFlagBit::FS},
+        {"aurora/pipeline/GodRays.slang", "FSComposite", ShaderStageFlagBit::FS},
+        {"aurora/pipeline/ToneMap.slang", "VSMain", ShaderStageFlagBit::VS},
+        {"aurora/pipeline/ToneMap.slang", "FSMain", ShaderStageFlagBit::FS},
     };
 
 #if defined(_WIN32)

@@ -1,5 +1,5 @@
 // Generated from aurora/pipeline/ToneMapPass.h; do not edit.
-// Inputs: 9fe96aa87f4f296154166f9916dc1dbaab86f87e724a8119e3647659dc917677; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: fc79b0bb62fb39f9192d7debce6c9a5e95f97a59bd614af7bf15af864561d3e2; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -14,6 +14,11 @@ struct ToneMapParams
 {
     [AuroraField("mode")] uint mode;
     [AuroraField("display")] float4 display;
+    [AuroraField("gradeParams")] float4 gradeParams;
+    [AuroraField("gradeBalance")] float4 gradeBalance;
+    [AuroraField("gradeShadows")] float4 gradeShadows;
+    [AuroraField("gradeMidtones")] float4 gradeMidtones;
+    [AuroraField("gradeHighlights")] float4 gradeHighlights;
 };
 [AuroraResource(1, 0, "aurora/pipeline/ToneMapPass.h")]
 [[vk::binding(0, 1)]] ConstantBuffer<ToneMapParams> gToneMap

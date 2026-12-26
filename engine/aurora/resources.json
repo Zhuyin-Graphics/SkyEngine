@@ -131,6 +131,10 @@
                     {
                         "source": "pipeline/shaders/SsrPass.h",
                         "include": "aurora/pipeline/SsrPass.h"
+                    },
+                    {
+                        "source": "pipeline/shaders/GodRaysPass.h",
+                        "include": "aurora/pipeline/GodRaysPass.h"
                     }
                 ],
                 "programs": [
@@ -606,6 +610,14 @@
                         "entries": [
                             {"stage": "vertex", "name": "VSMain"},
                             {"stage": "fragment", "name": "FSSsr"}
+                        ]
+                    },
+                    {
+                        "path": "aurora/pipeline/GodRays.slang",
+                        "entries": [
+                            {"stage": "vertex", "name": "VSMain"},
+                            {"stage": "fragment", "name": "FSGodRays"},
+                            {"stage": "fragment", "name": "FSComposite"}
                         ]
                     }
                 ]

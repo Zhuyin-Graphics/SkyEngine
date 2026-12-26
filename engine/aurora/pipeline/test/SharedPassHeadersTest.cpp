@@ -1,17 +1,17 @@
 #include "BloomPass.h"
 #include "FacadeMaterialBlock.h"
 #include "GlobalBlock.h"
+#include "GodRaysPass.h"
 #include "GpuCullPass.h"
 #include "GtaoPass.h"
 #include "HiZPass.h"
+#include "InstanceBatch.h"
 #include "MaterialBlock.h"
 #include "OpaquePass.h"
 #include "PbrMaterialBlock.h"
 #include "SceneBatch.h"
 #include "SceneCopyPass.h"
 #include "SceneDecalPass.h"
-#include "SsrPass.h"
-#include "WaterMaterialBlock.h"
 #include "SceneEnvironmentPass.h"
 #include "SceneGiPass.h"
 #include "SceneLightingPass.h"
@@ -23,11 +23,12 @@
 #include "ShaderSourcesFixture.h"
 #include "ShadowPass.h"
 #include "SharedShaderFixture.h"
-#include "InstanceBatch.h"
 #include "SkinningBatch.h"
+#include "SsrPass.h"
 #include "TextureToScreenPass.h"
 #include "ToneMapPass.h"
 #include "TransparentPass.h"
+#include "WaterMaterialBlock.h"
 #include <algorithm>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderFileSystem.h>
@@ -120,9 +121,10 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
         {.header     = "TextureToScreenPass.h",
          .schema     = shared::GetTextureToScreenPassReflection(),
          .expression = "gSourceTexture.Sample(gSourceSampler, uv) * gTextureToScreen.Misc"},
-        {.header     = "SceneLightingPass.h",
-         .schema     = shared::GetSceneLightingPassReflection(),
-         .expression = "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, float3(uv, 0)) + gSceneLights[0] + gLightClusters[0]"},
+        {.header = "SceneLightingPass.h",
+         .schema = shared::GetSceneLightingPassReflection(),
+         .expression =
+             "gSceneLighting.positions[uint(uv.x) % 8] + gShadowImage.Sample(gShadowSampler, float3(uv, 0)) + gSceneLights[0] + gLightClusters[0]"},
         {.header = "SceneEnvironmentPass.h",
          .schema = shared::GetSceneEnvironmentPassReflection(),
          .expression =
@@ -137,7 +139,8 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
          .expression = "mul(gShadowPass.lightViewProjection, float4(uv, 0, 1))"},
         {.header     = "ToneMapPass.h",
          .schema     = shared::GetToneMapPassReflection(),
-         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display + float(gToneMap.mode)"},
+         .expression = "gHdrColor.Sample(gHdrSampler, uv) * gToneMap.display + float(gToneMap.mode) + gToneMap.gradeParams + "
+                       "gToneMap.gradeBalance + gToneMap.gradeShadows + gToneMap.gradeMidtones + gToneMap.gradeHighlights"},
         {.header     = "BloomPass.h",
          .schema     = shared::GetBloomPassReflection(),
          .expression = "gBloomSource.Load(int3(0, 0, 0)) * gBloom.texelSize + gBloomSecondary.Sample(gBloomSampler, uv) * gBloom.curve + "
@@ -174,12 +177,19 @@ TEST_P(SharedPassHeaders, EveryDeclarationMatchesNativeCppLayoutAndResourceShape
          .expression = "gWaterMaterial.shallowColor + gWaterMaterial.deepColor + gWaterMaterial.waveParams + gWaterMaterial.surfaceParams"},
         {.header     = "GtaoPass.h",
          .schema     = shared::GetGtaoPassReflection(),
-         .expression = "mul(gGtao.inverseProjection, gGtao.viewport) + gGtao.params + gGtao.sampling + gGtaoDepth.Load(int3(0, 0, 0)) + "
-                       "gGtaoColor.Load(int3(0, 0, 0)) + gGtaoAo.Load(int3(0, 0, 0))"},
+         .expression = "mul(gGtao.projection, mul(gGtao.inverseProjection, gGtao.viewport)) + gGtao.params + gGtao.sampling + gGtao.sunContact + "
+                       "gGtaoDepth.Load(int3(0, 0, 0)) + gGtaoAo.Load(int3(0, 0, 0))"},
         {.header     = "SsrPass.h",
          .schema     = shared::GetSsrPassReflection(),
          .expression = "mul(gSsr.viewProjection, mul(gSsr.inverseViewProjection, gSsr.cameraPosition)) + gSsr.viewport + gSsr.tuning + "
                        "gSsrColor.Sample(gSsrSampler, uv) + gSsrHiZ.Sample(gSsrSampler, uv)"},
+        {.header     = "GodRaysPass.h",
+         .schema     = shared::GetGodRaysPassReflection(),
+         .expression = "mul(gGodRays.inverseViewProjection, gGodRays.cameraPosition) + mul(gGodRays.shadowViewProjection0, gGodRays.viewport) + "
+                       "mul(gGodRays.shadowViewProjection1, gGodRays.sunDirection) + mul(gGodRays.shadowViewProjection2, gGodRays.sunColor) + "
+                       "mul(gGodRays.shadowViewProjection3, gGodRays.volumeParams) + gGodRays.tuning + gGodRays.shadowCascadeSplits + "
+                       "gGodRays.shadowCameraForward + gGodRays.shadowControl + gGodRaysDepth.Load(int3(0, 0, 0)) + "
+                       "gGodRaysShadow.SampleLevel(gGodRaysShadowSampler, float3(uv, 0.0), 0.0) + gGodRaysShafts.Load(int3(0, 0, 0))"},
     };
     ShaderFileSystem files;
     files.AddSearchPath(AURORA_SHADER_ASSET_DIR);
