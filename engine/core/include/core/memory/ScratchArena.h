@@ -224,9 +224,38 @@ namespace sky {
         ScratchArena    scratchBanks[kScratchBankCount];
         FrameSlotCursor frameCursors[kMaxRingInstances][kMaxFrameSlots]{};
 
+        ThreadMemoryContext() noexcept = default;
+        ~ThreadMemoryContext() noexcept;
+
+        ThreadMemoryContext(const ThreadMemoryContext &)            = delete;
+        ThreadMemoryContext &operator=(const ThreadMemoryContext &) = delete;
+
         static ThreadMemoryContext &Current() noexcept;
         static void                 FlushCurrentThread() noexcept;
     };
+
+    namespace detail {
+#if SKY_USE_CUSTOM_MEMORY
+        inline uint32_t GetCurrentThreadSlotId() noexcept
+        {
+            return SkyMem_GetThreadSlotId();
+        }
+
+        inline uint32_t RegisterThreadDetachHook(SkyMemThreadDetachFn fn, void *userData) noexcept
+        {
+            return SkyMem_RegisterThreadDetachHook(fn, userData);
+        }
+
+        inline void UnregisterThreadDetachHook(uint32_t hookId) noexcept
+        {
+            SkyMem_UnregisterThreadDetachHook(hookId);
+        }
+#else
+        uint32_t GetCurrentThreadSlotId() noexcept;
+        uint32_t RegisterThreadDetachHook(SkyMemThreadDetachFn fn, void *userData) noexcept;
+        void     UnregisterThreadDetachHook(uint32_t hookId) noexcept;
+#endif
+    } // namespace detail
 
     // Acquires a scratch scope using a bank that does not alias conflict.
     ScratchScope AcquireScratch(const ScratchArena *conflict = nullptr) noexcept;

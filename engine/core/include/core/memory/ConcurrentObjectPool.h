@@ -6,6 +6,7 @@
 
 #include <core/memory/Memory.h>
 #include <core/memory/MemorySanitizer.h>
+#include <core/memory/ScratchArena.h>
 #include <core/platform/Platform.h>
 #include <core/template/SpinLock.h>
 #include <core/util/Memory.h>
@@ -33,16 +34,13 @@ namespace sky {
         explicit ConcurrentObjectPool(MemoryTag inTag = MemoryTag::Core) noexcept
             : tag(inTag)
         {
-#if SKY_USE_CUSTOM_MEMORY
-            detachHookId = SkyMem_RegisterThreadDetachHook(&OnThreadDetachTrampoline, this);
-#endif
+            detachHookId = detail::RegisterThreadDetachHook(&OnThreadDetachTrampoline, this);
         }
 
         ~ConcurrentObjectPool() noexcept
         {
-#if SKY_USE_CUSTOM_MEMORY
             if (detachHookId != 0u) {
-                SkyMem_UnregisterThreadDetachHook(detachHookId);
+                detail::UnregisterThreadDetachHook(detachHookId);
                 detachHookId = 0u;
             }
 
@@ -78,7 +76,6 @@ namespace sky {
                 ReleaseSlabToChunkPool(orphan);
                 orphan = nextOrphan;
             }
-#endif
         }
 
         ConcurrentObjectPool(const ConcurrentObjectPool &)            = delete;
@@ -86,8 +83,7 @@ namespace sky {
 
         void *AllocateRaw() noexcept
         {
-#if SKY_USE_CUSTOM_MEMORY
-            const uint32_t tid    = SkyMem_GetThreadSlotId();
+            const uint32_t tid    = detail::GetCurrentThreadSlotId();
             ThreadBucket  *bucket = GetOrCreateBucket(tid);
             if (bucket == nullptr) [[unlikely]] {
                 return nullptr;
@@ -100,9 +96,6 @@ namespace sky {
             }
 
             return AllocateSlow(bucket, tid);
-#else
-            return MemoryManager::Alloc(sizeof(T), alignof(T), tag);
-#endif
         }
 
         void DeallocateRaw(void *ptr) noexcept
@@ -110,9 +103,8 @@ namespace sky {
             if (ptr == nullptr) {
                 return;
             }
-#if SKY_USE_CUSTOM_MEMORY
             auto          *slab = reinterpret_cast<SlabHeader *>(reinterpret_cast<uintptr_t>(ptr) & ~(kSlabBytes - 1u));
-            const uint32_t tid  = SkyMem_GetThreadSlotId();
+            const uint32_t tid  = detail::GetCurrentThreadSlotId();
 
             if (slab->ownerThreadId.load(std::memory_order_acquire) == tid) [[likely]] {
                 auto *node      = static_cast<FreeNode *>(ptr);
@@ -144,9 +136,6 @@ namespace sky {
             do {
                 node->next = static_cast<FreeNode *>(head);
             } while (!slab->remoteFree.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_relaxed));
-#else
-            MemoryManager::Free(ptr);
-#endif
         }
 
         template <typename... Args>
@@ -171,7 +160,6 @@ namespace sky {
         // Reclaims completely empty orphaned slabs back to ChunkPool.
         uint32_t TrimOrphans() noexcept
         {
-#if SKY_USE_CUSTOM_MEMORY
             SlabHeader *toFree = nullptr;
             uint32_t    freed  = 0;
 
@@ -197,22 +185,14 @@ namespace sky {
                 toFree = next;
             }
             return freed;
-#else
-            return 0u;
-#endif
         }
 
         uint32_t GetActiveSlabCount() const noexcept
         {
-#if SKY_USE_CUSTOM_MEMORY
             return activeSlabCount.load(std::memory_order_relaxed);
-#else
-            return 0u;
-#endif
         }
 
     private:
-#if SKY_USE_CUSTOM_MEMORY
         static constexpr uint32_t kFastBucketMask = 127u;
 
         struct FreeNode {
@@ -250,7 +230,7 @@ namespace sky {
         {
             auto *self = static_cast<ConcurrentObjectPool<T> *>(userData);
             if (self != nullptr) {
-                self->OnThreadDetach(SkyMem_GetThreadSlotId());
+                self->OnThreadDetach(detail::GetCurrentThreadSlotId());
             }
         }
 
@@ -436,6 +416,7 @@ namespace sky {
             slab->allocatedCount = 0u;
 
             uint8_t *base = static_cast<uint8_t *>(raw) + kDataBaseOffset;
+            static_cast<void>(base);
             SKY_ASAN_POISON(base, static_cast<size_t>(kSlabCapacity) * kSlotStride);
             activeSlabCount.fetch_add(1u, std::memory_order_relaxed);
             return slab;
@@ -536,8 +517,7 @@ namespace sky {
 
         SpinLock                    orphanLock;
         SlabHeader                 *orphanHead = nullptr;
-#endif
-        MemoryTag tag = MemoryTag::Core;
+        MemoryTag                   tag        = MemoryTag::Core;
     };
 
 } // namespace sky

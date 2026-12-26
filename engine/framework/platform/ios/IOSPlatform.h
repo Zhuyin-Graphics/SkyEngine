@@ -91,8 +91,9 @@ namespace sky {
         void                 *nativeApp        = nullptr; // UIApplication
         void                 *displayLink      = nullptr; // CADisplayLink
         void                 *linkTarget       = nullptr; // SkyDisplayLinkTarget
-        void                 *windowScene      = nullptr; // UIWindowScene, owned while connected
-        void                 *textInputDialog  = nullptr; // SkyIOSNativeTextInputHandle, owned
+        void                 *windowScene           = nullptr; // UIWindowScene, owned while connected
+        void                 *textInputDialog       = nullptr; // SkyIOSNativeTextInputHandle, owned
+        void                 *memoryWarningObserver = nullptr; // NSObject notification observer, owned
         ios::FrameState       frameState;
         bool                  textInputEnabled = false;
         bool                  destroying       = false;

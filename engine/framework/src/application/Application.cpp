@@ -9,6 +9,7 @@
 
 #include <core/environment/Environment.h>
 #include <core/logger/Logger.h>
+#include <core/memory/Memory.h>
 
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetManager.h>
@@ -118,6 +119,13 @@ namespace sky {
         // process args
         ParseStartArgs();
 
+        for (const auto &arg : arguments.values) {
+            if (arg == "--mem-stomp") {
+                MemoryManager::SetStompGuardEnabled(true);
+                break;
+            }
+        }
+
         // load configs
         if (!LoadConfigs()) {
             LOG_E(TAG, "Load Configs Failed");
@@ -214,6 +222,8 @@ namespace sky {
             SKY_PROFILE_NAME("Module Tick")
             moduleManager->Tick(delta);
         }
+
+        MemoryManager::TickFrame();
     }
 
     void Application::Mainloop()

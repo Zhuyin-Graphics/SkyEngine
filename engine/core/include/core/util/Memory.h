@@ -7,6 +7,13 @@
 #include <cstdint>
 #ifdef _MSC_VER
     #include <intrin.h>
+    // Windows <winnt.h> defines BitScanReverse/BitScanForward macros that collide with sky::BitScanReverse.
+    #ifdef BitScanReverse
+        #undef BitScanReverse
+    #endif
+    #ifdef BitScanForward
+        #undef BitScanForward
+    #endif
 #endif
 
 namespace sky {
@@ -27,7 +34,7 @@ namespace sky {
     {
 #ifdef _MSC_VER
         unsigned long pos;
-        if (_BitScanForward(&pos, bitMap)) {
+        if (::_BitScanForward(&pos, bitMap)) {
             return static_cast<uint8_t>(pos);
         }
         return UINT8_MAX;
@@ -50,7 +57,7 @@ namespace sky {
     {
 #ifdef _MSC_VER
         unsigned long pos;
-        if (_BitScanReverse(&pos, bitMap)) {
+        if (::_BitScanReverse(&pos, bitMap)) {
             return static_cast<uint8_t>(pos);
         }
 #elif defined __GNUC__ || defined __clang__
@@ -73,7 +80,7 @@ namespace sky {
     {
 #ifdef _MSC_VER
         unsigned long pos;
-        if (_BitScanForward64(&pos, bitMap)) {
+        if (::_BitScanForward64(&pos, bitMap)) {
             return static_cast<uint8_t>(pos);
         }
         return UINT8_MAX;
@@ -96,7 +103,7 @@ namespace sky {
     {
 #ifdef _MSC_VER
         unsigned long pos;
-        if (_BitScanReverse64(&pos, bitMap)) {
+        if (::_BitScanReverse64(&pos, bitMap)) {
             return static_cast<uint8_t>(pos);
         }
 #elif defined __GNUC__ || defined __clang__

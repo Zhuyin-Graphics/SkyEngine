@@ -135,6 +135,16 @@ namespace sky {
         SkyMem_UnregisterReclaimListener(listenerId);
     }
 
+    void MemoryManager::SetStompGuardEnabled(bool enabled) noexcept
+    {
+        SkyMem_SetStompGuardEnabled(enabled ? 1 : 0);
+    }
+
+    bool MemoryManager::IsStompGuardEnabled() noexcept
+    {
+        return SkyMem_IsStompGuardEnabled() != 0;
+    }
+
     std::string MemoryManager::FormatDump(bool byTag)
     {
         SkyMem_FoldStats();

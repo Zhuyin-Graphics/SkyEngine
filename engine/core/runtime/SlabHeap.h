@@ -127,12 +127,12 @@ namespace sky::detail {
 
         void SetStompGuardEnabled(bool enabled) noexcept
         {
-            stompGuardEnabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            stompGuardEnabled.store(enabled ? 1u : 0u, std::memory_order_release);
         }
 
         bool IsStompGuardEnabled() const noexcept
         {
-            return stompGuardEnabled.load(std::memory_order_relaxed) != 0u;
+            return stompGuardEnabled.load(std::memory_order_acquire) != 0u;
         }
 
         // Exposed for internal unit testing of reciprocal division and class lookup.

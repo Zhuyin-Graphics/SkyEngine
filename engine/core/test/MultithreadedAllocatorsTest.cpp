@@ -329,20 +329,14 @@ TEST(ConcurrentObjectPoolTest, SixteenThreadProducerConsumerAndOrphanAdoption)
         });
         shortLived.join();
     }
-#if SKY_USE_CUSTOM_MEMORY
     ASSERT_GE(pool.GetActiveSlabCount(), 1u);
-#endif
 
     for (uint64_t i = 0; i < 256; ++i) {
         ASSERT_EQ(orphaned[i]->magic, 0xCAFEBABEULL);
         ASSERT_EQ(orphaned[i]->seq, i);
         pool.Free(orphaned[i]);
     }
-#if SKY_USE_CUSTOM_MEMORY
     ASSERT_GE(pool.TrimOrphans(), 1u);
-#else
-    ASSERT_EQ(pool.TrimOrphans(), 0u);
-#endif
     ASSERT_EQ(pool.GetActiveSlabCount(), 0u);
 
     // Phase 2: 16 threads concurrent producer-consumer MPSC remote free stress.

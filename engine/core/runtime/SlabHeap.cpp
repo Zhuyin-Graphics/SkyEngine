@@ -654,14 +654,25 @@ namespace sky::detail {
 
     void *SlabHeap::AllocStompGuard(size_t size, size_t alignment, uint16_t meta, ThreadHeapState &tls) noexcept
     {
-        const auto   info         = VirtualMemory::QuerySystemInfo();
-        const size_t pageSize     = static_cast<size_t>(info.pageSize);
-        const size_t effectiveSz  = std::max<size_t>(size, 1);
-        const size_t reqAlign     = std::max<size_t>(alignment, 1);
-        const size_t dataBytes    = Align(effectiveSz + reqAlign, pageSize);
-        const size_t reserveBytes = Align<size_t>(dataBytes + pageSize, 65536u); // trailing guard page + 64 KiB PageMap isolation
+        const auto   info        = VirtualMemory::QuerySystemInfo();
+        const size_t pageSize    = static_cast<size_t>(info.pageSize);
+        const size_t effectiveSz = std::max<size_t>(size, 1u);
+        const size_t reqAlign    = std::max<size_t>(alignment, 1u);
+        if (pageSize == 0u || effectiveSz > SIZE_MAX - (pageSize - 1u)) {
+            return nullptr;
+        }
+        const size_t dataBytes = Align(effectiveSz, pageSize);
+        if (dataBytes > SIZE_MAX - pageSize) {
+            return nullptr;
+        }
+        const size_t rawReserve = dataBytes + pageSize;
+        if (rawReserve > SIZE_MAX - (65536u - 1u)) {
+            return nullptr;
+        }
+        const size_t reserveBytes = Align<size_t>(rawReserve, 65536u);
+        const size_t reserveAlign = std::max<size_t>(reqAlign, 65536u);
 
-        void *base = VirtualMemory::Reserve(reserveBytes, std::max<size_t>(reqAlign, 65536));
+        void *base = VirtualMemory::Reserve(reserveBytes, reserveAlign);
         if (base == nullptr) {
             return nullptr;
         }
@@ -670,7 +681,7 @@ namespace sky::detail {
             return nullptr;
         }
 
-        // Right-align userPtr immediately before the trailing guard page so overruns fault instantly.
+        // Right-align userPtr immediately before the trailing PageAccess::NONE guard page.
         const uintptr_t guardAddr = reinterpret_cast<uintptr_t>(base) + dataBytes;
         const uintptr_t userAddr  = (guardAddr - effectiveSz) & ~(static_cast<uintptr_t>(reqAlign) - 1u);
         void           *userPtr   = reinterpret_cast<void *>(userAddr);
@@ -715,7 +726,7 @@ namespace sky::detail {
         }
 
         const uint16_t meta = PackAllocMeta(moduleId, tagId);
-        if (stompGuardEnabled.load(std::memory_order_relaxed) != 0u) [[unlikely]] {
+        if (stompGuardEnabled.load(std::memory_order_acquire) != 0u) [[unlikely]] {
             return AllocStompGuard(size, alignment, meta, tls);
         }
 
@@ -853,6 +864,9 @@ namespace sky::detail {
 
     void *SlabHeap::Realloc(void *ptr, size_t newSize, size_t alignment, uint8_t moduleId, uint8_t tagId, ThreadHeapState &tls) noexcept
     {
+        if (alignment != 0u && (alignment & (alignment - 1u)) != 0u) {
+            return nullptr;
+        }
         if (ptr == nullptr) {
             return Alloc(newSize, alignment, moduleId, tagId, tls);
         }
@@ -864,7 +878,7 @@ namespace sky::detail {
         const size_t effectiveAlign = alignment == 0 ? 8 : alignment;
         const size_t oldSize        = UsableSize(ptr);
         const bool   alignedOk      = (reinterpret_cast<uintptr_t>(ptr) & (effectiveAlign - 1u)) == 0u;
-        if (alignedOk && newSize <= oldSize && newSize >= (oldSize / 2u) && stompGuardEnabled.load(std::memory_order_relaxed) == 0u) {
+        if (alignedOk && newSize <= oldSize && newSize >= (oldSize / 2u) && stompGuardEnabled.load(std::memory_order_acquire) == 0u) {
             return ptr;
         }
 

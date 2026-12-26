@@ -102,6 +102,9 @@ namespace sky {
 
         inline void *SystemAlignedRealloc(void *ptr, size_t newSize, size_t alignment) noexcept
         {
+            if (alignment != 0u && (alignment & (alignment - 1u)) != 0u) {
+                return nullptr;
+            }
             if (ptr == nullptr) {
                 return SystemAlignedAlloc(newSize, alignment);
             }
@@ -260,6 +263,8 @@ namespace sky {
         static uint8_t           RegisterCustomTag(const char *name) noexcept;
         static uint32_t          RegisterReclaimListener(IMemoryReclaimListener *listener) noexcept;
         static void              UnregisterReclaimListener(uint32_t listenerId) noexcept;
+        static void              SetStompGuardEnabled(bool enabled) noexcept;
+        static bool              IsStompGuardEnabled() noexcept;
         static std::string       FormatDump(bool byTag = false);
 #else
         static void TickFrame() noexcept
@@ -302,6 +307,15 @@ namespace sky {
 
         static void UnregisterReclaimListener(uint32_t) noexcept
         {
+        }
+
+        static void SetStompGuardEnabled(bool) noexcept
+        {
+        }
+
+        static bool IsStompGuardEnabled() noexcept
+        {
+            return false;
         }
 
         static std::string FormatDump(bool = false)
