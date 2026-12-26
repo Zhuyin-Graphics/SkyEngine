@@ -404,6 +404,12 @@ namespace sky::editor {
         shell.RegisterPanelView("viewport", [this, texture = renderer.GetSceneTextureId()]() {
             auto image           = std::make_unique<SceneViewport>(viewportController);
             image->extentChanged = [this](Vector2 extent) {
+                if (fixedSceneExtent.has_value()) {
+                    viewportManager.SetSize("viewport", fixedSceneExtent->width, fixedSceneExtent->height);
+                    viewportController->SetPickImageExtent(fixedSceneExtent->width, fixedSceneExtent->height);
+                    renderer.SetSceneExtent(*fixedSceneExtent);
+                    return;
+                }
                 const uint32_t width  = static_cast<uint32_t>(std::clamp(extent.x, 1.f, 4096.f));
                 const uint32_t height = static_cast<uint32_t>(std::clamp(extent.y, 1.f, 4096.f));
                 viewportManager.SetSize("viewport", width, height);

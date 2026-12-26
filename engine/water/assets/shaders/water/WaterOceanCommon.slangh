@@ -1,0 +1,450 @@
+// Created on 2026/12/22.
+#ifndef WATER_OCEAN_COMMON_SLANGH
+#define WATER_OCEAN_COMMON_SLANGH
+
+static const float WATER_PI = 3.14159265359;
+// Cascade UV rotation constants matching WaterRenderFeature.cpp (+29 deg, -41 deg).
+static const float kC1Cos = 0.8746197;
+static const float kC1Sin = 0.4848096;
+static const float kC2Cos = 0.7547096;
+static const float kC2Sin = -0.6560590;
+
+float2 Rotate2D(float2 v, float c, float s)
+{
+    return float2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+float SafePow(float x, float y)
+{
+    return x > 1e-6 ? pow(x, y) : 0.0;
+}
+
+float2 SafeNormalize2(float2 v, float2 fallback)
+{
+    float lenSq = dot(v, v);
+    return lenSq > 1e-8 ? v * rsqrt(lenSq) : fallback;
+}
+
+float3 SafeNormalize3(float3 v, float3 fallback)
+{
+    float lenSq = dot(v, v);
+    return lenSq > 1e-8 ? v * rsqrt(lenSq) : fallback;
+}
+
+float2 OctSignNotZero(float2 v)
+{
+    return float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+float2 OctEncodeNormal(float3 n)
+{
+    float lenSq = dot(n, n);
+    n = lenSq > 1e-8 ? n * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-8);
+    if (n.z < 0.0)
+        n.xy = (1.0 - abs(n.yx)) * OctSignNotZero(n.xy);
+    return n.xy;
+}
+
+float3 OctDecodeNormal(float2 e)
+{
+    float3 v = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * OctSignNotZero(v.xy);
+    float lenSq = dot(v, v);
+    return lenSq > 1e-8 ? v * rsqrt(lenSq) : float3(0.0, 1.0, 0.0);
+}
+
+float PackBodyAuxR(float bodyIdx, bool isThinWall)
+{
+    return (floor(bodyIdx + 0.5) + (isThinWall ? 8.0 : 0.0) + 0.5) / 16.0;
+}
+
+#ifdef WATER_OCEAN_DEPTH_HELPERS
+struct WhirlpoolEvalResult {
+    float  heightOffset;
+    float2 slopeXZ;
+    float  foam;
+    float  fftAttenuation;
+    float  mist;
+    bool   insideOuter;
+};
+
+float SmoothstepDerivShared(float edge0, float edge1, float x)
+{
+    float denom = edge1 - edge0;
+    if (abs(denom) <= 1e-6)
+        return 0.0;
+    float t = (x - edge0) / denom;
+    if (t <= 0.0 || t >= 1.0)
+        return 0.0;
+    return (6.0 * t * (1.0 - t)) / denom;
+}
+
+float BreakingAmpPhaseShared(float p)
+{
+    return smoothstep(0.0, 0.30, p) * (1.0 - smoothstep(0.70, 1.0, p));
+}
+
+WhirlpoolEvalResult EvalWhirlpoolFunnel(uint idx, float2 worldXZ, float t)
+{
+    WhirlpoolEvalResult r;
+    r.heightOffset   = 0.0;
+    r.slopeXZ        = float2(0.0, 0.0);
+    r.foam           = 0.0;
+    r.fftAttenuation = 1.0;
+    r.mist           = 0.0;
+    r.insideOuter    = false;
+
+    float4 geom   = gWaterDepthParams.whirlpoolGeom[idx];
+    float4 spd    = gWaterDepthParams.whirlpoolSeamAndSpeed[idx];
+    float4 spiral = gWaterDepthParams.whirlpoolSpiralAndFlags[idx];
+    float4 extra  = gWaterDepthParams.whirlpoolFoamAndSeed[idx];
+
+    uint modeFlags = (uint)(extra.w + 0.5);
+    if ((modeFlags & 1u) == 0u)
+        return r;
+    bool isPolar = (modeFlags & 2u) != 0u;
+
+    float outerR = geom.z;
+    float coreR  = geom.w;
+    float seamR  = spd.x;
+    if (!(coreR > 0.0 && coreR < seamR && seamR < outerR))
+        return r;
+
+    float2 d    = worldXZ - geom.xy;
+    float  dist = length(d);
+    if (dist >= outerR)
+        return r;
+
+    r.insideOuter   = true;
+    float env       = 1.0 - smoothstep(coreR, outerR, dist);
+    float dEnvDr    = SmoothstepDerivShared(outerR, coreR, dist);
+    float funnel    = env > 1e-6 ? SafePow(env, 1.75) : 0.0;
+    float dFunnelDr = env > 1e-6 ? (1.75 * SafePow(env, 0.75) * dEnvDr) : 0.0;
+    float draw      = spd.w;
+    float height    = -draw * funnel;
+    float dHdr      = -draw * dFunnelDr;
+    float dHdTh     = 0.0;
+
+    float spiralFoam = 0.0;
+    if (isPolar) {
+        if (dist > 1e-4) {
+            float spiralEnv    = 1.0 - smoothstep(coreR, seamR, dist);
+            float dSpiralEnvDr = SmoothstepDerivShared(seamR, coreR, dist);
+            float coreFade     = smoothstep(0.0, coreR, dist);
+            float dCoreFadeDr  = SmoothstepDerivShared(0.0, coreR, dist);
+            if (spiralEnv > 0.0) {
+                float theta   = atan2(d.y, d.x);
+                float rLogMin = coreR * 0.5;
+                float logR    = log(max(dist, rLogMin));
+                float signDir = spd.y >= 0.0 ? 1.0 : -1.0;
+                float omega   = (1.6 + 0.15 * abs(spd.y)) * signDir;
+                float phase   = spiral.x * theta + spiral.y * logR - omega * t + extra.z * 0.73;
+                float sPh, cPh;
+                sincos(phase, sPh, cPh);
+                float wVal    = sPh + 0.35 * sin(2.0 * phase + 1.1);
+                float dwDph   = cPh + 0.70 * cos(2.0 * phase + 1.1);
+                float dLogRDr = dist > rLogMin ? (1.0 / dist) : 0.0;
+                float envProd = spiralEnv * coreFade;
+                float dProdDr = dSpiralEnvDr * coreFade + spiralEnv * dCoreFadeDr;
+
+                height += spiral.z * envProd * wVal;
+                dHdr += spiral.z * (dProdDr * wVal + envProd * dwDph * spiral.y * dLogRDr);
+                dHdTh += spiral.z * envProd * dwDph * spiral.x;
+                spiralFoam = saturate(0.5 + 0.5 * (wVal / 1.35)) * envProd;
+            }
+        }
+        r.fftAttenuation = lerp(0.20, 1.0, smoothstep(coreR, seamR, dist));
+        r.mist           = saturate(extra.y * (1.0 - smoothstep(coreR, seamR, dist)));
+    }
+
+    r.heightOffset = height;
+    if (dist > 1e-4) {
+        float  invD   = 1.0 / dist;
+        float2 rHat   = d * invD;
+        float2 tHat   = float2(-rHat.y, rHat.x);
+        r.slopeXZ     = rHat * dHdr + tHat * (dHdTh * invD);
+    }
+    r.foam = saturate(extra.x * (env * 0.55 + spiralFoam * 0.45));
+    return r;
+}
+
+WhirlpoolEvalResult EvalWhirlpoolFunnelSum(float2 worldXZ, float t)
+{
+    WhirlpoolEvalResult total;
+    total.heightOffset   = 0.0;
+    total.slopeXZ        = float2(0.0, 0.0);
+    total.foam           = 0.0;
+    total.fftAttenuation = 1.0;
+    total.mist           = 0.0;
+    total.insideOuter    = false;
+
+    uint count = min((uint)(gWaterDepthParams.anomalyMeta.z + 0.5), 4u);
+    for (uint i = 0u; i < count; ++i) {
+        WhirlpoolEvalResult s = EvalWhirlpoolFunnel(i, worldXZ, t);
+        if (!s.insideOuter)
+            continue;
+        total.insideOuter    = true;
+        total.heightOffset  += s.heightOffset;
+        total.slopeXZ       += s.slopeXZ;
+        total.foam           = max(total.foam, s.foam);
+        total.fftAttenuation = min(total.fftAttenuation, s.fftAttenuation);
+        total.mist           = max(total.mist, s.mist);
+    }
+    return total;
+}
+
+void EvalGerstnerShared(float3 pos,
+                        float4 dirAndKAndPhase,
+                        float4 qAmpAndWa,
+                        float  steepness,
+                        inout float3 disp,
+                        inout float3 tangentX,
+                        inout float3 tangentZ,
+                        inout float  crestSum)
+{
+    if (qAmpAndWa.y <= 1e-5)
+        return;
+    float phase = dirAndKAndPhase.z * (dirAndKAndPhase.x * pos.x + dirAndKAndPhase.y * pos.z) + dirAndKAndPhase.w;
+    float s, c;
+    sincos(phase, s, c);
+
+    float qAmp = qAmpAndWa.x;
+    float amp  = qAmpAndWa.y;
+    float qWa  = qAmpAndWa.z;
+    float wa   = qAmpAndWa.w;
+
+    disp += float3(qAmp * dirAndKAndPhase.x * c, amp * s, qAmp * dirAndKAndPhase.y * c);
+    float dxdzS = dirAndKAndPhase.x * dirAndKAndPhase.y * qWa * s;
+    float dxdxS = dirAndKAndPhase.x * dirAndKAndPhase.x * qWa * s;
+    float dzdzS = dirAndKAndPhase.y * dirAndKAndPhase.y * qWa * s;
+    tangentX += float3(-dxdxS, dirAndKAndPhase.x * wa * c, -dxdzS);
+    tangentZ += float3(-dxdzS, dirAndKAndPhase.y * wa * c, -dzdzS);
+    crestSum += max(0.0, s) * steepness;
+}
+
+void EvalOceanBaseDisplacement(float3 pos,
+                               bool   useFft,
+                               uint   bodyType,
+                               float  camDist,
+                               float  t,
+                               inout float3 disp,
+                               inout float3 tangentX,
+                               inout float3 tangentZ,
+                               inout float  crestSum)
+{
+    if (useFft) {
+        float3 invL  = gWaterDepthParams.fftCascadeInvLengths.xyz;
+        float2 uv0   = pos.xz * invL.x;
+        float4 d0    = gFftDisp0.SampleLevel(gFlowSampler, uv0, 0.0);
+        float  c1Att = 1.0 - smoothstep(220.0, 640.0, camDist);
+        float  c2Att = 1.0 - smoothstep(55.0, 185.0, camDist);
+        float4 d1    = 0.0;
+        if (c1Att > 0.01) {
+            d1    = gFftDisp1.SampleLevel(gFlowSampler, Rotate2D(pos.xz, kC1Cos, -kC1Sin) * invL.y, 0.0);
+            d1.xz = Rotate2D(d1.xz, kC1Cos, kC1Sin);
+        }
+        float4 d2 = 0.0;
+        if (c2Att > 0.01) {
+            d2    = gFftDisp2.SampleLevel(gFlowSampler, Rotate2D(pos.xz, kC2Cos, -kC2Sin) * invL.z, 0.0);
+            d2.xz = Rotate2D(d2.xz, kC2Cos, kC2Sin);
+        }
+        disp += d0.xyz + d1.xyz * c1Att + d2.xyz * c2Att;
+        crestSum += d0.w + d1.w * c1Att + d2.w * c2Att;
+    } else {
+        uint waveCount = min((uint)gWaterDepthParams.surfaceLevel.z, 4u);
+        for (uint i = 0u; i < waveCount; ++i) {
+            EvalGerstnerShared(pos,
+                               gWaterDepthParams.waveDirections[i],
+                               gWaterDepthParams.waveParams[i],
+                               gWaterDepthParams.waveSteepness[i],
+                               disp,
+                               tangentX,
+                               tangentZ,
+                               crestSum);
+        }
+        float geoDetailAtt = 1.0 - smoothstep(45.0, 140.0, camDist);
+        if (bodyType == 0u && waveCount > 0u && geoDetailAtt > 0.01) {
+            float baseAmp = (gWaterDepthParams.waveParams[0].y + gWaterDepthParams.waveParams[1].y) * 0.5;
+            float chopAmp = clamp(baseAmp * 0.24, 0.0, 0.075) * geoDetailAtt;
+            if (chopAmp > 1e-4) {
+                float2 d0      = gWaterDepthParams.waveDirections[0].xy;
+                float  d0LenSq = dot(d0, d0);
+                d0             = d0LenSq > 1e-6 ? d0 * rsqrt(d0LenSq) : float2(1.0, 0.0);
+                static const float2 rotCosSin[4] = {
+                    float2(0.77757, 0.62879),
+                    float2(0.60582, -0.79560),
+                    float2(0.03079, 0.99953),
+                    float2(-0.20755, -0.97822),
+                };
+                static const float ks[4]        = {0.546364, 0.923998, 1.532484, 2.513274};
+                static const float omegas[4]    = {2.662619, 3.760638, 5.206366, 7.213019};
+                static const float ampScales[4] = {1.00, 0.68, 0.44, 0.28};
+                float dummyCrest = 0.0;
+                for (uint sIdx = 0u; sIdx < 4u; ++sIdx) {
+                    float2 cs   = rotCosSin[sIdx];
+                    float2 sDir = float2(d0.x * cs.x - d0.y * cs.y, d0.x * cs.y + d0.y * cs.x);
+                    float  k    = ks[sIdx];
+                    float  amp  = chopAmp * ampScales[sIdx];
+                    float  wa   = k * amp;
+                    float  q    = 0.26 / max(wa * 6.0, 1e-4);
+                    EvalGerstnerShared(pos,
+                                       float4(sDir.x, sDir.y, k, (float)sIdx * 1.73 - omegas[sIdx] * t),
+                                       float4(q * amp, amp, q * wa, wa),
+                                       0.26,
+                                       disp,
+                                       tangentX,
+                                       tangentZ,
+                                       dummyCrest);
+                }
+            }
+        }
+    }
+}
+
+float EvalBreakingRibbonCurlBlend(uint idx, float2 uv)
+{
+    float4 bwShape = gWaterDepthParams.breakingShape[idx];
+    float  halfL   = max(bwShape.x * 0.5, 0.1);
+    float  halfW   = max(bwShape.y * 0.5, 0.5);
+    float  overlap = max(0.30, min(halfL, halfW) * 0.025);
+    float  cCoord  = (uv.x * 2.0 - 1.0) * (halfL + overlap);
+    float  sCoord  = (uv.y * 2.0 - 1.0) * (halfW + overlap);
+    float  envC    = 1.0 - smoothstep(0.68, 0.96, abs(cCoord) / halfL);
+    float  envS    = 1.0 - smoothstep(0.84, 1.0, abs(sCoord) / (0.94 * halfW));
+    return envC * envS;
+}
+
+float2 CatmullRom2D(float2 p0, float2 p1, float2 p2, float2 p3, float t)
+{
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * ((2.0 * p1) +
+                  (-p0 + p2) * t +
+                  (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+float3 EvalBreakingWaveRibbonPos(uint idx, float2 uv, bool useFft, uint bodyType, float baseElev, float t, out float outFoam, out float outLipMask, out float2 outBaseXZ)
+{
+    float4 posDir = gWaterDepthParams.breakingPosAndDir[idx];
+    float4 shape  = gWaterDepthParams.breakingShape[idx];
+    float4 timing = gWaterDepthParams.breakingTiming[idx];
+    float4 fSpray = gWaterDepthParams.breakingFoamAndSpray[idx];
+
+    float2 centerXZ    = posDir.xy;
+    float2 rawDir      = posDir.zw;
+    float  dLenSq      = dot(rawDir, rawDir);
+    float2 dir         = dLenSq > 1e-8 ? rawDir * rsqrt(dLenSq) : float2(1.0, 0.0);
+    float2 right       = float2(-dir.y, dir.x);
+    float  crestLength = max(shape.x, 0.2);
+    float  wavelength  = max(shape.y, 0.5);
+    float  waveHeight  = shape.z;
+    float  curlStr     = shape.w;
+    float  p           = saturate(timing.x);
+
+    float  halfL   = max(crestLength * 0.5, 0.1);
+    float  halfW   = max(wavelength * 0.5, 0.5);
+    float  overlap = max(0.30, min(halfL, halfW) * 0.025);
+    float  c       = (uv.x * 2.0 - 1.0) * (halfL + overlap);
+    float  sBase   = (uv.y * 2.0 - 1.0) * (halfW + overlap);
+    float2 baseXZ  = centerXZ + right * c + dir * sBase;
+    outBaseXZ      = baseXZ;
+    float3 refPos  = float3(baseXZ.x, baseElev, baseXZ.y);
+    float  camD    = length(refPos - gWaterDepthParams.camera.xyz);
+
+    float3 bDisp = 0.0, bTx = float3(1.0, 0.0, 0.0), bTz = float3(0.0, 0.0, 1.0);
+    float  bCrest = 0.0;
+    EvalOceanBaseDisplacement(refPos, useFft, bodyType, camD, t, bDisp, bTx, bTz, bCrest);
+    WhirlpoolEvalResult wpSum = EvalWhirlpoolFunnelSum(baseXZ, t);
+    float3 seamPos = refPos + bDisp * wpSum.fftAttenuation + float3(0.0, wpSum.heightOffset, 0.0);
+
+    // Plateau crest envelope keeps uniform ridge across middle ~68% and tapers C1-smoothly to 0 at |c| >= 0.96 * halfL.
+    float envC  = 1.0 - smoothstep(0.68, 0.96, abs(c) / halfL);
+    float envS  = 1.0 - smoothstep(0.84, 1.0, abs(sBase) / (0.94 * halfW));
+    float env   = envC * envS;
+
+    float pLocal     = saturate(p + (uv.x - 0.5) * 0.32);
+    float ampPhase   = BreakingAmpPhaseShared(pLocal);
+    float curlPhase  = smoothstep(0.22, 0.62, pLocal) * (1.0 - smoothstep(0.86, 1.0, pLocal));
+    float plungeDrop = smoothstep(0.54, 0.86, pLocal);
+
+    float v         = saturate(uv.y);
+    float W         = halfW;
+    float H         = waveHeight * ampPhase;
+    float throwDist = min(0.28 * W, H * (0.28 * clamp(curlStr, 0.4, 1.8) + 0.08));
+    float lipThick  = clamp(timing.y, 0.15, 1.5) * 0.08 * H;
+
+    // C1-continuous thin-lip compact upper-crescent 8-knot Catmull-Rom profile.
+    float2 P0 = float2(-W, 0.0);
+    float2 P1 = lerp(float2(-0.50 * W, 0.30 * H), float2(-0.42 * W, 0.34 * H), curlPhase);
+    float2 P2 = lerp(float2(-0.08 * W, 1.00 * H), float2(0.10 * W, 1.00 * H), curlPhase);
+    float2 P3 = lerp(float2(0.16 * W, 0.72 * H), float2(0.10 * W + throwDist, (0.82 - 0.12 * plungeDrop) * H), curlPhase);
+    float2 P4 = lerp(float2(0.32 * W, 0.42 * H), float2(0.10 * W + 0.56 * throwDist, (0.83 - 0.10 * plungeDrop) * H - lipThick), curlPhase);
+    float2 P5 = lerp(float2(0.52 * W, 0.14 * H), float2(0.19 * W, 0.52 * H), curlPhase);
+    float2 P6 = lerp(float2(0.74 * W, -0.02 * H), float2(0.54 * W, -0.02 * H), curlPhase);
+    float2 P7 = float2(W, 0.0);
+    float2 Pm1 = float2(2.0 * P0.x - P1.x, 0.0);
+    float2 P8  = float2(2.0 * P7.x - P6.x, 0.0);
+
+    float  st  = v * 7.0;
+    int    seg = clamp((int)floor(st), 0, 6);
+    float  lt  = st - (float)seg;
+    float2 pCurve;
+    if (seg == 0)      pCurve = CatmullRom2D(Pm1, P0, P1, P2, lt);
+    else if (seg == 1) pCurve = CatmullRom2D(P0,  P1, P2, P3, lt);
+    else if (seg == 2) pCurve = CatmullRom2D(P1,  P2, P3, P4, lt);
+    else if (seg == 3) pCurve = CatmullRom2D(P2,  P3, P4, P5, lt);
+    else if (seg == 4) pCurve = CatmullRom2D(P3,  P4, P5, P6, lt);
+    else if (seg == 5) pCurve = CatmullRom2D(P4,  P5, P6, P7, lt);
+    else               pCurve = CatmullRom2D(P5,  P6, P7, P8, lt);
+
+    float sFinal = lerp(sBase, pCurve.x, env);
+    float yFinal = pCurve.y * env;
+
+    outLipMask = saturate(smoothstep(0.36, 0.45, v) * (1.0 - smoothstep(0.50, 0.60, v)) * envC);
+    outFoam    = saturate(fSpray.x * (0.30 + 0.70 * ampPhase) * curlPhase * outLipMask);
+
+    return seamPos + float3(dir.x * (sFinal - sBase), yFinal, dir.y * (sFinal - sBase));
+}
+
+float EvalBreakingWaveFoamTrail(float2 worldXZ)
+{
+    uint count = min((uint)(gWaterDepthParams.anomalyMeta.w + 0.5), 8u);
+    float maxFoam = 0.0;
+    for (uint i = 0u; i < count; ++i) {
+        float4 timing = gWaterDepthParams.breakingTiming[i];
+        uint   flags  = (uint)(timing.w + 0.5);
+        if ((flags & 3u) != 3u) // enabled + PLUNGING_RIBBON
+            continue;
+        float trailLen = timing.z;
+        if (trailLen <= 0.01)
+            continue;
+
+        float4 posDir = gWaterDepthParams.breakingPosAndDir[i];
+        float4 shape  = gWaterDepthParams.breakingShape[i];
+        float4 fSpray = gWaterDepthParams.breakingFoamAndSpray[i];
+
+        float2 rawDir = posDir.zw;
+        float  dLenSq = dot(rawDir, rawDir);
+        float2 dir    = dLenSq > 1e-8 ? rawDir * rsqrt(dLenSq) : float2(1.0, 0.0);
+        float2 right  = float2(-dir.y, dir.x);
+        float2 rel    = worldXZ - posDir.xy;
+        float  s      = dot(rel, dir);
+        float  c      = dot(rel, right);
+        float  halfL  = max(shape.x * 0.5, 0.1);
+        if (abs(c) >= halfL || s > 0.5 || s < -trailLen)
+            continue;
+
+        float p            = saturate(timing.x);
+        float plungeActive = smoothstep(0.45, 0.65, p) * (1.0 - smoothstep(0.88, 1.0, p));
+        float crestMask    = 1.0 - smoothstep(0.68 * halfL, 0.96 * halfL, abs(c));
+        float trailU       = saturate((-s) / trailLen);
+        float decay        = (1.0 - trailU) * (1.0 - trailU);
+        maxFoam            = max(maxFoam, saturate(fSpray.x * (0.35 + 0.65 * plungeActive) * crestMask * decay));
+    }
+    return maxFoam;
+}
+#endif
+#endif

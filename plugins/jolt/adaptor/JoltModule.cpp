@@ -14,6 +14,9 @@
 #include <jolt/PhysicsSystem.h>
 #include <jolt/components/PhysicsBodyComponent.h>
 #include <physics/PhysicsBackendRegistry.h>
+#ifdef JOLT_HAS_WATER_BRIDGE
+    #include <jolt/water/JoltWaterBodyResolver.h>
+#endif
 
 namespace sky::phy {
     static PhysicsStatus ReadConfig(const Any &config, PhysicsWorldDesc &world, PhysicsStepConfig &step)
@@ -79,11 +82,24 @@ namespace sky::phy {
             if (!worldRegistered) {
                 LOG_E("Jolt", "Physics subsystem registration failed");
                 Shutdown();
+                return;
             }
+#ifdef JOLT_HAS_WATER_BRIDGE
+            waterBridgeRegistered = RegisterJoltWaterBridge();
+            if (!waterBridgeRegistered) {
+                LOG_W("Jolt", "JoltWaterBodyResolver registration skipped (provider already owned)");
+            }
+#endif
         }
         void Shutdown() override
         {
             if (started) {
+#ifdef JOLT_HAS_WATER_BRIDGE
+                if (waterBridgeRegistered) {
+                    UnregisterJoltWaterBridge();
+                    waterBridgeRegistered = false;
+                }
+#endif
                 if (worldRegistered) {
                     WorldSubSystemRegistry::Get().Unregister(Name(PHYSICS_SYSTEM_NAME.data()));
                     worldRegistered = false;
@@ -96,8 +112,9 @@ namespace sky::phy {
 
     private:
         std::unique_ptr<JoltBackend> backend;
-        bool                         started         = false;
-        bool                         worldRegistered = false;
+        bool                         started               = false;
+        bool                         worldRegistered       = false;
+        bool                         waterBridgeRegistered = false;
     };
 } // namespace sky::phy
 REGISTER_MODULE_TAGGED(sky::phy::JoltPhysicsModule)

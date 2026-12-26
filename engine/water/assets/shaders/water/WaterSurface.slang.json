@@ -1,0 +1,1 @@
+{"entries":["VSMain","VSReactive","FSMain","FSReactive"],"sources":[{"name":"water","width":2}],"variants":[{"key":"AURORA_TILE_LOCAL_READ","source":"water","width":1,"type":"bool","default":false},{"key":"WATER_DEBUG_VIEW","source":"water","width":1,"type":"bool","default":false}]}

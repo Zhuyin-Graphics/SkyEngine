@@ -135,6 +135,33 @@
       ]
     },
     {
+      "name": "Water.Metadata",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": []
+    },
+    {
+      "name": "Water.World",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata"
+      ],
+      "optionalDependencies": [
+        "Weather.World"
+      ]
+    },
+    {
+      "name": "Water.Render",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata",
+        "Water.World",
+        "Aurora.Render"
+      ],
+      "optionalDependencies": [
+        "Weather.World"
+      ]
+    },
+    {
       "name": "Audio.Metadata",
       "dependencies": []
     },

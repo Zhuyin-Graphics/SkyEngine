@@ -278,6 +278,11 @@ namespace sky::editor {
         std::vector<PendingHostCapture>         pendingHostCaptures;
         std::optional<PendingHostPlayStep>      pendingHostPlayStep;
         uint32_t                                screenshotFrame       = 60;
+        uint32_t                                screenshotCount       = 1;
+        uint32_t                                screenshotInterval    = 1;
+        uint32_t                                screenshotCaptured    = 0;
+        uint64_t                                nextScreenshotFrame   = 60;
+        std::optional<sky::aurora::Extent2D>    fixedSceneExtent;
         uint32_t                                tickCount             = 0;
         uint64_t                                completedRenderFrames = 0;
         std::chrono::steady_clock::time_point   screenshotStarted;

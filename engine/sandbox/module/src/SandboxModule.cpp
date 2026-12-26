@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -132,6 +133,8 @@ namespace sky::editor {
             std::string cameraTour;
             std::string cameraTourOut;
             uint32_t    screenshotFrame      = 60;
+            uint32_t    screenshotCount      = 1;
+            uint32_t    screenshotInterval   = 1;
             uint32_t    gpuProfileFrames     = 0;
             uint32_t    gpuProfileWarmup     = 120;
             bool        play                 = false;
@@ -140,7 +143,8 @@ namespace sky::editor {
             bool        quitAfterCameraTour  = false;
             bool        gpuProfileValidation = false;
             bool        valid                = true;
-            std::string error;
+            std::string                                  error;
+            std::optional<sky::aurora::Extent2D>         screenshotExtent;
             std::optional<uint32_t>                     prepareWorkers;
             std::optional<uint32_t>                     encodeWorkers;
             std::optional<aurora::TransientAliasingMode> aliasingMode;
@@ -148,6 +152,25 @@ namespace sky::editor {
             std::optional<uint32_t>                     samplerDescriptors;
             std::optional<uint32_t>                     descriptorSets;
         };
+
+        bool ParseExtentArg(std::string_view text, sky::aurora::Extent2D &out)
+        {
+            const size_t sep = text.find_first_of("xX");
+            if (sep == std::string_view::npos || sep == 0u || sep + 1u >= text.size()) {
+                return false;
+            }
+            const auto parseDim = [](std::string_view s, uint32_t &val) {
+                const auto r = std::from_chars(s.data(), s.data() + s.size(), val);
+                return r.ec == std::errc{} && r.ptr == s.data() + s.size() && val >= 64u && val <= 4096u;
+            };
+            uint32_t w = 0;
+            uint32_t h = 0;
+            if (!parseDim(text.substr(0, sep), w) || !parseDim(text.substr(sep + 1), h)) {
+                return false;
+            }
+            out = sky::aurora::Extent2D{w, h};
+            return true;
+        }
 
         StartupOptions ParseStartupOptions(const sky::StartArguments &args)
         {
@@ -159,8 +182,11 @@ namespace sky::editor {
             options.allow_unrecognised_options();
             options.add_options()("w,world", "World (.world) to open on startup", sky::CmdValue<std::string>());
             options.add_options()("asset", "Asset UUID to open on startup", sky::CmdValue<std::string>());
-            options.add_options()("screenshot", "Write the scene viewport to a .png", sky::CmdValue<std::string>());
+            options.add_options()("screenshot", "Write the scene viewport to a .png or frame directory", sky::CmdValue<std::string>());
             options.add_options()("screenshot-frame", "Completed render frames before --screenshot", sky::CmdValue<std::string>());
+            options.add_options()("screenshot-count", "Number of frames to capture (>= 2 writes frame_XXXX.png sequence)", sky::CmdValue<std::string>());
+            options.add_options()("screenshot-interval", "Completed render frames between sequence captures", sky::CmdValue<std::string>());
+            options.add_options()("screenshot-extent", "Fixed offscreen viewport extent (e.g. 1280x720)", sky::CmdValue<std::string>());
             options.add_options()("quit-after-screenshot", "Exit after screenshot completion or timeout");
             options.add_options()("gpu-profile-frames", "Completed scene frames to measure", sky::CmdValue<std::string>());
             options.add_options()("gpu-profile-warmup", "Completed scene frames before GPU measurement", sky::CmdValue<std::string>());
@@ -216,6 +242,21 @@ namespace sky::editor {
                  !readCount("gpu-profile-warmup", 0u, startup.gpuProfileWarmup))) {
                 startup.valid = false;
                 startup.error = "Invalid GPU profile options: require frames in [1,10000] and optional warmup in [0,10000]";
+            }
+            if (startup.valid &&
+                (!readCount("screenshot-count", 1u, startup.screenshotCount) ||
+                 !readCount("screenshot-interval", 1u, startup.screenshotInterval))) {
+                startup.valid = false;
+                startup.error = "Invalid screenshot options: require count and interval >= 1";
+            }
+            if (startup.valid && result.count("screenshot-extent") != 0u) {
+                sky::aurora::Extent2D extent{};
+                if (!ParseExtentArg(result["screenshot-extent"].as<std::string>(), extent)) {
+                    startup.valid = false;
+                    startup.error = "Invalid screenshot extent";
+                } else {
+                    startup.screenshotExtent = extent;
+                }
             }
             startup.gpuProfileValidation = result.count("gpu-profile-validation") != 0u;
             startup.quitAfterGpuProfile  = result.count("quit-after-gpu-profile") != 0u;
@@ -491,6 +532,14 @@ namespace sky::editor {
             startupAsset          = startup.asset;
             screenshotPath        = startup.screenshot;
             screenshotFrame       = startup.screenshotFrame;
+            screenshotCount       = startup.screenshotCount;
+            screenshotInterval    = startup.screenshotInterval;
+            screenshotCaptured    = 0u;
+            nextScreenshotFrame   = startup.screenshotFrame;
+            fixedSceneExtent      = startup.screenshotExtent;
+            if (fixedSceneExtent.has_value()) {
+                renderer.SetSceneExtent(*fixedSceneExtent);
+            }
             quitAfterScreenshot   = startup.quitAfterScreenshot;
             completedRenderFrames = 0;
             screenshotRequested   = false;
@@ -695,11 +744,26 @@ namespace sky::editor {
         if (screenshotPath.empty() || pixels.extent.width == 0u || pixels.extent.height == 0u) {
             return;
         }
+        std::string targetFile = screenshotPath;
+        if (screenshotCount > 1u) {
+            std::error_code dirEc;
+            std::filesystem::create_directories(std::filesystem::path(screenshotPath), dirEc);
+            char nameBuf[32];
+            std::snprintf(nameBuf, sizeof(nameBuf), "frame_%04u.png", screenshotCaptured);
+            targetFile = (std::filesystem::path(screenshotPath) / nameBuf).string();
+        }
         if (pixels.format == sky::aurora::PixelFormat::RGBA8_UNORM &&
-            WriteScreenshotPng(screenshotPath, pixels.extent.width, pixels.extent.height, pixels.bytes)) {
-            LOG_I(TAG, "screenshot written: %s (%ux%u)", screenshotPath.c_str(), pixels.extent.width, pixels.extent.height);
+            WriteScreenshotPng(targetFile, pixels.extent.width, pixels.extent.height, pixels.bytes)) {
+            LOG_I(TAG, "screenshot written: %s (%ux%u)", targetFile.c_str(), pixels.extent.width, pixels.extent.height);
         } else {
-            LOG_E(TAG, "failed to write RGBA8 screenshot: %s", screenshotPath.c_str());
+            LOG_E(TAG, "failed to write RGBA8 screenshot: %s", targetFile.c_str());
+        }
+        ++screenshotCaptured;
+        if (screenshotCaptured < screenshotCount) {
+            screenshotRequested = false;
+            nextScreenshotFrame = completedRenderFrames + screenshotInterval;
+            screenshotStarted   = std::chrono::steady_clock::now();
+            return;
         }
         screenshotPath.clear();
         if (quitAfterScreenshot) {
@@ -1364,7 +1428,8 @@ namespace sky::editor {
             if (auto *system = Interface<ISystemNotify>::Get()->GetApi())
                 system->SetExit();
         }
-        if (!screenshotPath.empty() && !screenshotRequested && completedRenderFrames >= screenshotFrame) {
+        if (!screenshotPath.empty() && !screenshotRequested && screenshotCaptured < screenshotCount &&
+            completedRenderFrames >= nextScreenshotFrame) {
             renderer.RequestSceneReadback();
             screenshotRequested = true;
             LOG_I(TAG, "scene readback requested after %llu completed frames", static_cast<unsigned long long>(completedRenderFrames));
@@ -1656,11 +1721,14 @@ namespace sky::editor {
         mouseBinder.Reset();
         keyBinder.Reset();
         projectLock.Release();
+        hubTarget.reset();
+        shellTarget.reset();
         hubView = nullptr;
         browser = nullptr;
         hubContext.reset();
         shell.SetPreferences(nullptr, {});
         shell.SetPreferencesPersistence(nullptr);
+        shell.Shutdown();
         preferencePersistence.reset();
         projectPreferencePersistence.reset();
         ProjectEditorSettings::Get()->SetReady(false);

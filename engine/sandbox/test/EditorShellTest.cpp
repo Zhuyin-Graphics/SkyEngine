@@ -36,6 +36,7 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/CookConfig.h>
+#include <framework/platform/PlatformBase.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <fstream>
@@ -1959,6 +1960,80 @@ TEST(EditorShellTest, ReflectionDemoPanelsConsumeProcessMetadata)
     auto reopened = sky::editor::CreateReflectionDemoPanel(nullptr, "Reopened");
     ASSERT_NE(reopened, nullptr);
     EXPECT_EQ(context->FindType("ReflectionDemoObject"), node);
+}
+
+TEST(EditorShellTest, ShutdownReleasesPanelTexturesBeforeTextSystemDestruction)
+{
+    class TrackingTextureRegistry final : public sky::ui::IUITextureRegistry {
+    public:
+        sky::ui::UITextureId RegisterTexture(const sky::ui::UIImageData &image) override
+        {
+            return RegisterTextureAs(nextId++, image);
+        }
+
+        sky::ui::UITextureId RegisterTextureAs(sky::ui::UITextureId id, const sky::ui::UIImageData &image) override
+        {
+            registered.push_back(id);
+            if (image.width == 18u && image.height == 18u) {
+                panelIcons.push_back(id);
+            }
+            return id;
+        }
+
+        void UpdateTexture(sky::ui::UITextureId, const sky::ui::UIImageData &) override
+        {
+        }
+
+        void ReleaseTexture(sky::ui::UITextureId id) override
+        {
+            released.push_back(id);
+        }
+
+        std::vector<sky::ui::UITextureId> registered;
+        std::vector<sky::ui::UITextureId> panelIcons;
+        std::vector<sky::ui::UITextureId> released;
+
+    private:
+        sky::ui::UITextureId nextId = 1;
+    };
+
+    const bool platformInitialized = sky::Platform::Get()->GetImpl() == nullptr && sky::Platform::Get()->Init({});
+    struct PlatformGuard {
+        bool owned = false;
+        ~PlatformGuard()
+        {
+            if (owned) {
+                sky::Platform::Get()->Shutdown();
+            }
+        }
+    } platformGuard{platformInitialized};
+
+    EditorShell shell;
+    {
+        sky::ui::UIBuiltinFontProvider font;
+        TrackingTextureRegistry        textures;
+        sky::ui::UITextSystem          text(&font, &textures);
+        LayoutModel                    layout;
+        PanelRegistry                  registry;
+        registry.Register(PanelInfo{"refldemo", "Reflection Demo", 0.0f, 0.0f, nullptr});
+        layout.SetDefault({"refldemo"});
+
+        shell.SetTextSystem(&text);
+        shell.SetPanelRegistry(&registry);
+        shell.SetLayout(&layout);
+        shell.RegisterBuiltinPanelViews();
+        shell.Rebuild();
+
+        sky::ui::UIPaintContext paint;
+        paint.Begin({0.0f, 0.0f, 640.0f, 480.0f});
+        shell.PaintSurface(0, paint, 640.0f, 480.0f);
+
+        ASSERT_FALSE(textures.panelIcons.empty());
+        shell.Shutdown();
+        for (const auto id : textures.panelIcons) {
+            EXPECT_NE(std::find(textures.released.begin(), textures.released.end(), id), textures.released.end());
+        }
+    }
 }
 
 TEST(EditorShellTest, TwoTimesAssetBrowserUsesThemeTextAndMatchingTreeAndTileHits)

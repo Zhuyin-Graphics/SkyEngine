@@ -137,7 +137,8 @@
         "Weather.Render",
         "Weather.Editor",
         "Terrain.AuroraRender",
-        "SkyUsd.Editor"
+        "SkyUsd.Editor",
+        "Water.Editor"
       ]
     },
     {
@@ -265,6 +266,42 @@
       "dependencies": [
         "Weather.Metadata",
         "Weather.World"
+      ]
+    },
+    {
+      "name": "Water.Metadata",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": []
+    },
+    {
+      "name": "Water.World",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata"
+      ],
+      "optionalDependencies": [
+        "Weather.World"
+      ]
+    },
+    {
+      "name": "Water.Render",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata",
+        "Water.World",
+        "Aurora.Render"
+      ],
+      "optionalDependencies": [
+        "Weather.World"
+      ]
+    },
+    {
+      "name": "Water.Editor",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata",
+        "Water.World",
+        "Water.Render"
       ]
     },
     {
