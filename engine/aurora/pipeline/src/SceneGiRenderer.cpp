@@ -185,9 +185,30 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI requires a frozen scene geometry resolver"};
             const auto           started = std::chrono::steady_clock::now();
             SceneGiGeometryStats stats;
-            auto                 built =
-                geometryCache.Update(view.sceneGeometry, *resolver,
-                                     history.geometry && history.geometry->scene == view.view.scene ? history.geometry->data : nullptr, stats);
+            std::span<const PreparedDrawPacket> drawInput = view.sceneGeometry;
+            std::vector<PreparedDrawPacket>     expandedDraws;
+            const bool                          hasInstanced =
+                view.instances && std::ranges::any_of(view.sceneGeometry, [](const auto &d) { return d.instances != UINT32_MAX; });
+            if (hasInstanced) {
+                expandedDraws.reserve(view.sceneGeometry.size());
+                for (const auto &draw : view.sceneGeometry) {
+                    if (draw.instances == UINT32_MAX || draw.instances >= view.instances->size() || !(*view.instances)[draw.instances]) {
+                        expandedDraws.push_back(draw);
+                        continue;
+                    }
+                    const auto    &instData     = *(*view.instances)[draw.instances];
+                    const uint32_t maxInstances = geometryCache.GetOptions().maxInstances;
+                    for (uint32_t idx = 0; idx < instData.transforms.size() && expandedDraws.size() < maxInstances; ++idx) {
+                        PreparedDrawPacket expanded = draw;
+                        expanded.world              = draw.world * instData.transforms[idx];
+                        expanded.instances          = idx;
+                        expandedDraws.push_back(expanded);
+                    }
+                }
+                drawInput = expandedDraws;
+            }
+            auto built = geometryCache.Update(
+                drawInput, *resolver, history.geometry && history.geometry->scene == view.view.scene ? history.geometry->data : nullptr, stats);
             if (const auto *error = std::get_if<RendererError>(&built))
                 return FrameError{error->code == RendererErrorCode::OUT_OF_MEMORY      ? FrameErrorCode::OUT_OF_MEMORY
                                   : error->code == RendererErrorCode::INVALID_ARGUMENT ? FrameErrorCode::INVALID_ARGUMENT
@@ -613,9 +634,14 @@ namespace sky::aurora {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GI scene geometry was not prepared"};
             auto &history = found->second;
             if (history.RequiresReset(view.view.scene, effectiveSettings)) {
+                const bool keepVct = history.scene == view.view.scene && history.settings.method == effectiveSettings.method &&
+                                     effectiveSettings.method == SceneGiMethod::VCT &&
+                                     history.settings.vctResolution == effectiveSettings.vctResolution;
                 auto geometry    = std::move(history.geometry);
+                auto vct         = keepVct ? std::move(history.vct) : SceneVctRenderer{};
                 history          = {};
                 history.geometry = std::move(geometry);
+                history.vct      = std::move(vct);
             }
             history.scene    = view.view.scene;
             history.settings = effectiveSettings;
@@ -626,19 +652,22 @@ namespace sky::aurora {
             PassResourceBindings resources(shared::GetSceneGiPassReflection());
             if (const auto result = resources.Sampler(Slots::gGiSampler, sampler); std::holds_alternative<FrameError>(result))
                 return result;
-            if (usesProbes || history.vct.NeedsUpdate(settings, history.geometry->data, params)) {
+            if (usesProbes || history.vct.NeedsUpdate(effectiveSettings, history.geometry->data, params)) {
                 if (const auto result = UploadGeometry(context, *history.geometry, resources, usesVct); std::holds_alternative<FrameError>(result))
                     return result;
             }
             bool cacheChanged = false;
             if (usesVct) {
-                params.vct         = {cachedVct ? 0.f : 1.f, float(settings.vctResolution), 0, 0};
-                params.vctTracing  = {float(settings.vctConeCount), std::log2(float(settings.vctResolution)), 0, 0};
-                params.vctExtent   = {float(settings.countX - 1) * settings.spacing, float(settings.countY - 1) * settings.spacing,
-                                      float(settings.countZ - 1) * settings.spacing, 0};
-                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(settings.vctResolution);
-                cacheChanged       = history.vct.HasContentChanges(settings, history.geometry->data, params);
-                if (const auto result = history.vct.Build(context, settings, history.geometry->data, params, resources, programs.vct, vctImages);
+                params.vct         = {cachedVct ? 0.f : 1.f, float(effectiveSettings.vctResolution), 0, 0};
+                params.vctTracing  = {float(effectiveSettings.vctConeCount), std::log2(float(effectiveSettings.vctResolution)),
+                                     effectiveSettings.followCamera ? 1.f : 0.f, 0};
+                params.vctExtent   = {float(effectiveSettings.countX - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countY - 1) * effectiveSettings.spacing,
+                                      float(effectiveSettings.countZ - 1) * effectiveSettings.spacing, 0};
+                params.vctExtent.w = std::max({params.vctExtent.x, params.vctExtent.y, params.vctExtent.z}) / float(effectiveSettings.vctResolution);
+                cacheChanged       = history.vct.HasContentChanges(effectiveSettings, history.geometry->data, params);
+                if (const auto result =
+                        history.vct.Build(context, effectiveSettings, history.geometry->data, params, resources, programs.vct, vctImages);
                     std::holds_alternative<FrameError>(result))
                     return result;
                 if (cachedVct) {

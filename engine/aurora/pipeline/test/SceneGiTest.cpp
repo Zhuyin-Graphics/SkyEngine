@@ -131,6 +131,11 @@ TEST(SceneVct, ResolutionMethodAndFullUpdateHaveExplicitBoundaries)
     settings.method             = SceneGiMethod::VCT;
     settings.vctForceFullUpdate = 2;
     EXPECT_TRUE(ValidateSceneGi(settings));
+    settings.vctForceFullUpdate = 0;
+    settings.followCamera       = 1;
+    EXPECT_FALSE(ValidateSceneGi(settings));
+    settings.followCamera = 2;
+    EXPECT_TRUE(ValidateSceneGi(settings));
 }
 
 TEST(SceneVct, DirtyBoundsCoverRoundedVoxelCentersAtLargeOrigins)

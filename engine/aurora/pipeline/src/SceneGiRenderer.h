@@ -106,7 +106,14 @@ namespace sky::aurora {
         std::map<std::pair<uint32_t, uint32_t>, History>                  histories, pendingHistories;
         uint64_t                                                          pendingSequence = 0;
         SamplerPtr                                                        sampler;
-        SceneGiGeometryCache                                              geometryCache;
+        SceneGiGeometryCache                                              geometryCache{SceneGiGeometryOptions{
+                                                         .maxSourceTriangles     = 4194304,
+                                                         .maxBuiltTriangles      = 524288,
+                                                         .maxInstances           = 8192,
+                                                         .proxyDecimateThreshold = 4096,
+                                                         .proxyGridResolution    = 32,
+                                                         .skipNonOpaque          = true,
+        }};
         std::map<const SceneGiMesh *, std::shared_ptr<const MeshStaging>> meshStaging;
     };
 } // namespace sky::aurora

@@ -14,6 +14,7 @@
 #include <aurora/shader/ShaderVariant.h>
 #include <cctype>
 #include <cmath>
+#include <core/math/Vector4.h>
 #include <core/name/Name.h>
 #include <core/util/Uuid.h>
 #include <map>
@@ -82,8 +83,9 @@ namespace sky::aurora {
         ShaderDataValue value;
     };
     struct RenderMaterialImage {
-        Name              name;
-        RenderResourceKey resource;
+        Name                   name;
+        RenderResourceKey      resource;
+        std::optional<Vector4> averageColor;
     };
     struct RenderMaterialSampler {
         Name                name;

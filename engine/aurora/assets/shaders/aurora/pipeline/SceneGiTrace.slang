@@ -98,6 +98,85 @@ float3 GiWorldNormal(float3 a, float3 b, float3 c, float3 inverse0, float3 inver
     return scale > 0 ? normalize(normal / scale) : float3(0);
 }
 
+float3 GiUnpackEmissive(float packedVal)
+{
+    uint packed = (uint)packedVal;
+    if (packed == 0u) return float3(0, 0, 0);
+    float scale = float((packed >> 18) & 63u) / 63.0;
+    return float3(float(packed & 63u), float((packed >> 6) & 63u), float((packed >> 12) & 63u)) * scale;
+}
+
+float GiShadowTransmittanceMesh(uint instance, float3 origin, float3 direction, float minimum, float maximum, inout uint foliageHits)
+{
+    float4 r0 = gGiInstances[instance * 5], r1 = gGiInstances[instance * 5 + 1], r2 = gGiInstances[instance * 5 + 2];
+    origin = float3(dot(r0, float4(origin, 1)), dot(r1, float4(origin, 1)), dot(r2, float4(origin, 1)));
+    direction = float3(dot(r0.xyz, direction), dot(r1.xyz, direction), dot(r2.xyz, direction));
+    uint nodeBase = (uint)gGiInstances[instance * 5 + 3].w;
+    uint triangleBase = (uint)gGiInstances[instance * 5 + 4].x;
+    float rawOpacity = gGiInstances[instance * 5 + 4].y;
+    float opacity = rawOpacity > 0.001 ? rawOpacity : 1.0;
+    bool translucent = opacity < 0.99;
+    float transmittance = 1.0;
+    uint stack[64]; uint size = 1; stack[0] = 0;
+    while (size != 0) {
+        uint node = nodeBase + stack[--size];
+        float4 low = gGiNodes[node * 3], high = gGiNodes[node * 3 + 1];
+        uint count = (uint)gGiNodes[node * 3 + 2].x;
+        if (!GiBox(origin, direction, low.xyz, high.xyz, maximum)) continue;
+        if (count == 0) {
+            stack[size++] = (uint)high.w;
+            stack[size++] = (uint)low.w;
+        } else {
+            for (uint index = (uint)low.w; index < (uint)low.w + count; ++index) {
+                uint triangle = triangleBase + index;
+                float3 a = gGiTriangles[triangle * 3].xyz;
+                float3 e1 = gGiTriangles[triangle * 3 + 1].xyz - a;
+                float3 e2 = gGiTriangles[triangle * 3 + 2].xyz - a;
+                float3 p = cross(direction, e2);
+                float determinant = dot(e1, p);
+                if (abs(determinant) <= GI_FLOAT_ERROR * dot(abs(e1), abs(p))) continue;
+                float3 delta = origin - a;
+                float u = dot(delta, p) / determinant;
+                float3 q = cross(delta, e1);
+                float v = dot(direction, q) / determinant;
+                float t = dot(e2, q) / determinant;
+                if (u >= -GI_FLOAT_ERROR && v >= -GI_FLOAT_ERROR && u + v <= 1 + GI_FLOAT_ERROR && t >= minimum && t < maximum) {
+                    if (!translucent) return 0.0;
+                    transmittance *= (1.0 - opacity * 0.58);
+                    ++foliageHits;
+                    // Count at most one attenuation per leaf-card instance to approximate sparse foliage transmittance.
+                    return transmittance;
+                }
+            }
+        }
+    }
+    return transmittance;
+}
+
+float GiShadowTransmittance(float3 origin, float3 direction, float minimum, float maximum)
+{
+    if (gSceneGi.trace.z == 0) return 1.0;
+    float transmittance = 1.0;
+    uint foliageHits = 0;
+    uint stack[64]; uint size = 1; stack[0] = 0;
+    while (size != 0) {
+        uint node = stack[--size];
+        float4 low = gGiNodes[node * 3], high = gGiNodes[node * 3 + 1];
+        uint count = (uint)gGiNodes[node * 3 + 2].x;
+        if (!GiBox(origin, direction, low.xyz, high.xyz, maximum)) continue;
+        if (count == 0) {
+            stack[size++] = (uint)high.w;
+            stack[size++] = (uint)low.w;
+        } else {
+            for (uint index = (uint)low.w; index < (uint)low.w + count; ++index) {
+                transmittance *= GiShadowTransmittanceMesh(index, origin, direction, minimum, maximum, foliageHits);
+                if (transmittance <= 0.05 || foliageHits >= 6u) return 0.0;
+            }
+        }
+    }
+    return transmittance;
+}
+
 float3 GiSurfaceRadiance(float3 point, float3 normal, float3 albedo, float outgoingTransmission)
 {
     float3 radiance = 0;
@@ -115,11 +194,44 @@ float3 GiSurfaceRadiance(float3 point, float3 normal, float3 albedo, float outgo
                                              max(gSceneGi.cones[i].x - gSceneGi.cones[i].y, 1e-5));
         if (attenuation <= 0) continue;
         float shadowDistance = kind == 1 ? gSceneGi.countsDistance.w : max(0, d - 0.002);
-        uint blocker, blockerInstance; bool shadowFront;
-        if (GiTrace(point + normal * 0.002, light, 0.001, true, shadowDistance, blocker, blockerInstance, shadowFront)) continue;
+        float visibility = GiShadowTransmittance(point + normal * 0.002, light, 0.001, shadowDistance);
+        if (visibility <= 0.001) continue;
         float scale = physical ? gSceneGi.cones[i].w : GI_PI;
-        radiance += albedo * gSceneGi.colors[i].rgb * (gSceneGi.colors[i].w * scale * cosine * attenuation / GI_PI)
+        radiance += albedo * gSceneGi.colors[i].rgb * (gSceneGi.colors[i].w * scale * cosine * attenuation * visibility / GI_PI)
             * SurfaceDiffuseTransmission(cosine) * outgoingTransmission;
+    }
+    return radiance;
+}
+
+float3 GiFoliageRadiance(float3 point, float3 normal, float3 albedo, float outgoingTransmission)
+{
+    float3 radiance = 0;
+    for (uint i = 0; i < (uint)gSceneGi.lightCount.x; ++i) {
+        float kind = gSceneGi.directions[i].w;
+        float3 delta = gSceneGi.positions[i].xyz - point;
+        float d2 = dot(delta, delta), d = sqrt(d2);
+        float3 light = kind == 1 ? -gSceneGi.directions[i].xyz : delta / max(d, 1e-5);
+        bool physical = gSceneGi.cones[i].z > 0.5;
+        float attenuation = kind == 1 ? 1 : physical ? SurfacePunctualAttenuation(d2, gSceneGi.positions[i].w)
+            : pow(saturate(1 - d / max(gSceneGi.positions[i].w, 1e-5)), 2);
+        if (kind == 2) attenuation *= saturate((dot(-light, gSceneGi.directions[i].xyz) - gSceneGi.cones[i].y) /
+                                             max(gSceneGi.cones[i].x - gSceneGi.cones[i].y, 1e-5));
+        if (attenuation <= 0) continue;
+        float shadowDistance = kind == 1 ? gSceneGi.countsDistance.w : max(0, d - 0.002);
+        float scale = physical ? gSceneGi.cones[i].w : GI_PI;
+        float3 lightIrr = gSceneGi.colors[i].rgb * (gSceneGi.colors[i].w * scale * attenuation / GI_PI);
+        float frontCos = saturate(dot(normal, light));
+        if (frontCos > 0) {
+            float vis = GiShadowTransmittance(point + normal * 0.04, light, 0.005, shadowDistance);
+            if (vis > 0.001)
+                radiance += albedo * lightIrr * (frontCos * vis) * SurfaceDiffuseTransmission(frontCos) * outgoingTransmission;
+        }
+        float backCos = saturate(dot(-normal, light));
+        if (backCos > 0) {
+            float vis = GiShadowTransmittance(point - normal * 0.04, light, 0.005, shadowDistance);
+            if (vis > 0.001)
+                radiance += (albedo * float3(1.18, 1.32, 0.48)) * lightIrr * (backCos * 0.65 * vis) * outgoingTransmission;
+        }
     }
     return radiance;
 }

@@ -70,3 +70,12 @@ float3 SampleSceneGi(float3 position, float3 normal)
     }
     return total > 1e-6 ? max(sum / total, 0) * gSceneGi.controls.x : float3(0);
 }
+float4 SampleSceneGiWithOcclusion(float3 position, float3 normal)
+{
+    if (gSceneGi.controls.x <= 0) return 0;
+    if (gSceneGi.vct.x > 0.5) {
+        float4 vct = SampleSceneVctWithOcclusion(position, normal);
+        return float4(vct.rgb * gSceneGi.controls.x, vct.a);
+    }
+    return float4(SampleSceneGi(position, normal), 0.0);
+}

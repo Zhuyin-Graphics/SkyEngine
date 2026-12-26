@@ -11,8 +11,8 @@ namespace sky::aurora {
     std::optional<RendererError> ValidateSceneGi(const SceneGiSettings &value)
     {
         const auto invalid = [](const char *message) { return RendererError{RendererErrorCode::INVALID_ARGUMENT, message}; };
-        if (value.enabled > 1)
-            return invalid("GI enabled flag must be zero or one");
+        if (value.enabled > 1 || value.followCamera > 1)
+            return invalid("GI enabled and follow-camera flags must be zero or one");
         if (value.method >= SceneGiMethod::END || (value.vctResolution != 32 && value.vctResolution != 64) || value.vctForceFullUpdate > 1 ||
             (value.vctConeCount != 4 && value.vctConeCount != 7))
             return invalid("GI method, VCT resolution (32 or 64) cone count (4 or 7) or full-update flag is invalid");

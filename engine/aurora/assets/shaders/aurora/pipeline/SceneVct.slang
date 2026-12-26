@@ -42,6 +42,8 @@ void VctMesh(uint instance, float3 center, float3 halfSize, inout float closest,
     float3 localHalf = float3(dot(abs(r0.xyz), halfSize), dot(abs(r1.xyz), halfSize), dot(abs(r2.xyz), halfSize));
     uint nodeBase = (uint)gGiInstances[instance * 5 + 3].w;
     uint triangleBase = (uint)gGiInstances[instance * 5 + 4].x;
+    bool isFoliage = gGiInstances[instance * 5 + 4].z > 0.5;
+    float foliageBias = isFoliage ? gSceneGi.vctExtent.w * 0.15 : 0.0;
     uint stack[64]; uint size = 1; stack[0] = 0;
     while (size != 0) {
         uint node = nodeBase + stack[--size];
@@ -61,16 +63,19 @@ void VctMesh(uint instance, float3 center, float3 halfSize, inout float closest,
                     gGiTriangles[triangle * 3 + 2].xyz, r0.xyz, r1.xyz, r2.xyz);
                 if (!any(normal)) continue;
                 float offset = dot(a, normal);
+                float metric = abs(offset) + foliageBias;
                 [branch]
-                if (abs(offset) > closest) continue;
+                if (metric > closest) continue;
                 uint3 rgb = (uint3)round(saturate(gGiInstances[instance * 5 + 3].rgb) * 255);
-                float4 candidate = float4(GiOctEncode(normal), float(rgb.x | (rgb.y << 8) | (rgb.z << 16)), offset / gSceneGi.vctExtent.w + 2);
+                float encodedOffset = offset / gSceneGi.vctExtent.w + 2;
+                float4 candidate = float4(GiOctEncode(normal), float(rgb.x | (rgb.y << 8) | (rgb.z << 16)),
+                    isFoliage ? -encodedOffset : encodedOffset);
                 // Coplanar ties must not depend on TLAS traversal or transient instance packing order.
                 bool earlier = candidate.z < surface.z || (candidate.z == surface.z &&
                     (candidate.x < surface.x || (candidate.x == surface.x &&
                     (candidate.y < surface.y || (candidate.y == surface.y && candidate.w < surface.w)))));
-                if (abs(offset) == closest && !earlier) continue;
-                closest = abs(offset);
+                if (metric == closest && !earlier) continue;
+                closest = metric;
                 surface = candidate;
             }
         }
@@ -104,11 +109,17 @@ float4 FSRelight(float4 position : SV_Position) : SV_Target
     float4 surface = gVctSource.Load(int3((int2)position.xy, 0));
     if (surface.w == 0) return 0;
     uint n = (uint)gSceneGi.vct.z;
+    bool isFoliage = surface.w < 0;
     float3 normal = GiOctDecode(surface.xy);
     float3 point = gSceneGi.originSpacing.xyz + (float3(VctCell((uint2)position.xy, n)) + 0.5) * gSceneGi.vctExtent.xyz / n;
-    point += normal * ((surface.w - 2) * gSceneGi.vctExtent.w);
+    point += normal * ((abs(surface.w) - 2) * gSceneGi.vctExtent.w);
     uint packed = (uint)surface.z;
     float3 albedo = float3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255) / 255;
+    if (isFoliage) {
+        float3 radiance = GiFoliageRadiance(point, normal, albedo, SURFACE_DIFFUSE_AVERAGE_TRANSMISSION);
+        float opacity = 0.55;
+        return float4(radiance * opacity, opacity);
+    }
     float3 radiance = GiSurfaceRadiance(point, normal, albedo, SURFACE_DIFFUSE_AVERAGE_TRANSMISSION);
     return float4(radiance, 1);
 }

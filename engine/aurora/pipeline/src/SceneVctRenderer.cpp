@@ -78,15 +78,19 @@ namespace sky::aurora {
         };
         std::map<SceneGiInstanceKey, const SceneGiInstance *> old;
         for (const auto &instance : previous->contributors)
-            old.emplace(GetSceneGiInstanceKey(instance.source), &instance);
+            if (!instance.skipped)
+                old.emplace(GetSceneGiInstanceKey(instance.source), &instance);
         for (const auto &instance : current.contributors) {
+            if (instance.skipped)
+                continue;
             const auto found = old.find(GetSceneGiInstanceKey(instance.source));
             if (found == old.end()) {
                 mark(instance.bounds);
                 continue;
             }
             const auto &before = *found->second;
-            if (before.mesh != instance.mesh || before.albedo != instance.albedo ||
+            if (before.mesh != instance.mesh || before.albedo != instance.albedo || before.opacity != instance.opacity ||
+                before.translucency != instance.translucency || before.emissive != instance.emissive ||
                 !std::equal(std::begin(before.source.world.v), std::end(before.source.world.v), std::begin(instance.source.world.v))) {
                 mark(before.bounds);
                 mark(instance.bounds);

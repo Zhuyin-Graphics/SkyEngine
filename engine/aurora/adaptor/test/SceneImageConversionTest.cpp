@@ -84,6 +84,69 @@ TEST(SceneImageConversion, CompleteEnvironmentMipChainKeepsAllCookedBytes)
     EXPECT_EQ(payload.bytes.size(), 174764u);
 }
 
+TEST(SceneImageConversion, MaterialImagesComputeLinearAverageColorAcrossFormats)
+{
+    // RGBA8_SRGB 2x2 single mip: (128, 255, 0, 128) -> linear ~(0.2159, 1.0, 0.0, 0.502).
+    Asset<Texture> srgbAsset;
+    srgbAsset.SetUuid(Uuid::CreateWithSeed(901));
+    auto &srgb               = srgbAsset.Data();
+    srgb.format              = PixelFormat::RGBA8_SRGB;
+    srgb.width               = 2;
+    srgb.height              = 2;
+    srgb.mipLevels           = 1;
+    srgb.rawData             = {128, 255, 0, 128, 128, 255, 0, 128, 128, 255, 0, 128, 128, 255, 0, 128};
+    srgb.dataSize            = static_cast<uint32_t>(srgb.rawData.size());
+    srgb.slices              = {{0, static_cast<uint32_t>(srgb.rawData.size()), 0}};
+    const auto srgbConverted = ConvertSceneImage(srgbAsset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(srgbConverted));
+    const auto &srgbAvg = std::get<RenderResourcePayload>(srgbConverted).metadata.averageColor;
+    ASSERT_TRUE(srgbAvg.has_value());
+    EXPECT_NEAR(srgbAvg->x, 0.21586f, 0.01f);
+    EXPECT_NEAR(srgbAvg->y, 1.0f, 0.01f);
+    EXPECT_NEAR(srgbAvg->z, 0.0f, 0.01f);
+    EXPECT_NEAR(srgbAvg->w, 128.f / 255.f, 0.01f);
+
+    // BC7_UNORM mode 6 1x1 block: mode bit 6 (0x40), endpoints R=0x40(128), G=0x7f(255), B=0x00(0), A=0x40(128), p0=p1=1, index=0.
+    // Mode 6 layout: 7 mode bits (0x40) | R0(7) R1(7) G0(7) G1(7) B0(7) B1(7) A0(7) A1(7) | P0(1) P1(1) | indices(63)
+    Asset<Texture> bc7Asset;
+    bc7Asset.SetUuid(Uuid::CreateWithSeed(902));
+    auto &bc7     = bc7Asset.Data();
+    bc7.format    = PixelFormat::BC7_UNORM_BLOCK;
+    bc7.width     = 1;
+    bc7.height    = 1;
+    bc7.mipLevels = 1;
+    bc7.rawData.assign(16, 0);
+    uint32_t   bitPos    = 0;
+    const auto writeBits = [&](uint32_t val, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if ((val >> i) & 1u)
+                bc7.rawData[bitPos >> 3] |= static_cast<uint8_t>(1u << (bitPos & 7u));
+            ++bitPos;
+        }
+    };
+    writeBits(0x40u, 7); // mode 6
+    writeBits(64u, 7);
+    writeBits(64u, 7); // R0, R1 -> (64<<1)|0 = 128
+    writeBits(127u, 7);
+    writeBits(127u, 7); // G0, G1 -> (127<<1)|1 = 255 (with p=1)
+    writeBits(0u, 7);
+    writeBits(0u, 7); // B0, B1 -> 0 or 1
+    writeBits(64u, 7);
+    writeBits(64u, 7); // A0, A1 -> 129 (with p=1)
+    writeBits(1u, 1);
+    writeBits(1u, 1); // P0=1, P1=1
+    bc7.dataSize            = 16;
+    bc7.slices              = {{0, 16, 0}};
+    const auto bc7Converted = ConvertSceneImage(bc7Asset, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(bc7Converted));
+    const auto &bc7Avg = std::get<RenderResourcePayload>(bc7Converted).metadata.averageColor;
+    ASSERT_TRUE(bc7Avg.has_value());
+    EXPECT_NEAR(bc7Avg->x, 129.f / 255.f, 0.01f);
+    EXPECT_NEAR(bc7Avg->y, 1.0f, 0.01f);
+    EXPECT_NEAR(bc7Avg->z, 1.f / 255.f, 0.01f);
+    EXPECT_NEAR(bc7Avg->w, 129.f / 255.f, 0.01f);
+}
+
 TEST(SceneImageConversion, OwnsReorderedMipBytesAndRejectsInvalidRadianceOrSlices)
 {
     Asset<Texture> asset;

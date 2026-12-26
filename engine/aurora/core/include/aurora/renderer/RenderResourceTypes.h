@@ -5,6 +5,7 @@
 #include <aurora/renderer/RendererTypes.h>
 #include <bit>
 #include <cmath>
+#include <core/math/Vector4.h>
 #include <core/name/Name.h>
 #include <core/shapes/AABB.h>
 #include <core/util/Uuid.h>
@@ -121,6 +122,7 @@ namespace sky::aurora {
         std::vector<float>               lodDistances;
         std::optional<RenderImageLayout> image;
         std::vector<uint32_t>            lodSectionCounts;
+        std::optional<Vector4>           averageColor;
     };
 
     inline bool IsValidRenderResourceMetadata(const RenderResourceMetadata &metadata)

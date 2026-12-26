@@ -21,7 +21,10 @@ float4 FSTrace(float4 position : SV_Position) : SV_Target
     if (!any(normal)) return float4(0, 0, 0, -distance);
     float3 point = origin + direction * distance;
     float3 albedo = gGiInstances[instance * 5 + 3].rgb;
-    float3 radiance = GiSurfaceRadiance(point, normal, albedo, SurfaceDiffuseTransmission(saturate(dot(normal, -direction))));
+    bool isFoliage = gGiInstances[instance * 5 + 4].z > 0.5;
+    float outTrans = SurfaceDiffuseTransmission(saturate(dot(normal, -direction)));
+    float3 radiance = isFoliage ? GiFoliageRadiance(point, normal, albedo, outTrans) : GiSurfaceRadiance(point, normal, albedo, outTrans);
+    radiance += GiUnpackEmissive(gGiInstances[instance * 5 + 4].w);
     return float4(radiance, distance);
 }
 float4 FSVctVisibility(float4 position : SV_Position) : SV_Target

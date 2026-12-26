@@ -435,3 +435,73 @@ TEST(SceneGiGeometry, RecentCacheEvictsBySourceTriangleBudget)
     ASSERT_TRUE(current);
     EXPECT_EQ(stats.builtMeshes, 1);
 }
+
+TEST(SceneGiGeometry, ProxyDecimationFitsHighPolyMeshesAndSkipsTransparent)
+{
+    // Build a 32x32 subdivided grid (2048 triangles) to exercise spatial vertex-grid GI proxy decimation.
+    auto                  grid = std::make_shared<TriangleMesh>();
+    const uint32_t        N    = 32;
+    std::vector<Vector3>  pts;
+    std::vector<uint32_t> idx;
+    pts.reserve((N + 1) * (N + 1));
+    for (uint32_t z = 0; z <= N; ++z)
+        for (uint32_t x = 0; x <= N; ++x)
+            pts.push_back({float(x), std::sin(float(x) * 0.2f) * 0.5f, float(z)});
+    idx.reserve(N * N * 6);
+    for (uint32_t z = 0; z < N; ++z)
+        for (uint32_t x = 0; x < N; ++x) {
+            const uint32_t v0 = z * (N + 1) + x;
+            idx.insert(idx.end(), {v0, v0 + 1, v0 + N + 2, v0, v0 + N + 2, v0 + N + 1});
+        }
+    grid->position.resize(pts.size() * sizeof(Vector3));
+    grid->indexRaw.resize(idx.size() * sizeof(uint32_t));
+    std::memcpy(grid->position.data(), pts.data(), grid->position.size());
+    std::memcpy(grid->indexRaw.data(), idx.data(), grid->indexRaw.size());
+    grid->AddView(0, static_cast<uint32_t>(pts.size()), 0, static_cast<uint32_t>(idx.size()), {{0, -1, 0}, {float(N), 1, float(N)}});
+
+    auto transparent = std::make_shared<RenderMaterialData>();
+    transparent->techniques.push_back({.tag = Name("transparent")});
+
+    struct MixedResolver : ISceneGeometryResolver {
+        MixedResolver(std::shared_ptr<TriangleMesh> m, std::shared_ptr<RenderMaterialData> o, std::shared_ptr<RenderMaterialData> t)
+            : mesh(std::move(m)), opaqueMat(std::move(o)), transMat(std::move(t))
+        {
+        }
+        std::shared_ptr<TriangleMesh>       mesh;
+        std::shared_ptr<RenderMaterialData> opaqueMat;
+        std::shared_ptr<RenderMaterialData> transMat;
+        SceneGeometryResult                 Resolve(std::span<const PreparedDrawPacket> draws) const override
+        {
+            std::vector<ResolvedSceneGeometry> out;
+            for (const auto &d : draws)
+                out.push_back({d, mesh, d.material.resource.revision == 2 ? transMat : opaqueMat});
+            return out;
+        }
+    } resolver{grid, Material(), transparent};
+
+    SceneGiGeometryCache cache(SceneGiGeometryOptions{
+        .maxSourceTriangles     = 8192,
+        .maxBuiltTriangles      = 1024,
+        .maxInstances           = 64,
+        .proxyDecimateThreshold = 512,
+        .proxyGridResolution    = 12,
+        .skipNonOpaque          = true,
+    });
+    SceneGiGeometryStats stats;
+    const auto           opaqueDraw      = Draw(0);
+    auto                 waterDraw       = Draw(1);
+    waterDraw.material.resource.revision = 2;
+    const auto built                     = cache.Update(std::array{opaqueDraw, waterDraw}, resolver, {}, stats);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneGiGeometry>>(built));
+    const auto &geo = std::get<std::shared_ptr<const SceneGiGeometry>>(built);
+    ASSERT_EQ(geo->contributors.size(), 2u);
+    EXPECT_FALSE(geo->contributors[0].skipped);
+    EXPECT_TRUE(geo->contributors[1].skipped);
+    EXPECT_GT(geo->triangleCount, 0u);
+    EXPECT_LE(geo->triangleCount, 1024u);
+    EXPECT_LT(geo->triangleCount, 2048u);
+    // Unchanged frame fast-path still hits cleanly when transparent contributors are present.
+    const auto cached = cache.Update(std::array{opaqueDraw, waterDraw}, resolver, geo, stats);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneGiGeometry>>(cached));
+    EXPECT_EQ(std::get<std::shared_ptr<const SceneGiGeometry>>(cached), geo);
+}

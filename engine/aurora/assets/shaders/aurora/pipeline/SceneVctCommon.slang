@@ -31,7 +31,7 @@ float4 VctSampleLevel(float3 uvw, uint level)
     default: return VctFetchPair(gVct6, uv0, uv1, blend);
     }
 }
-float3 VctCone(float3 origin, float3 direction)
+float4 VctConeEx(float3 origin, float3 direction)
 {
     float cell = gSceneGi.vctExtent.w, distance = 1;
     float3 start = (origin - gSceneGi.originSpacing.xyz) / gSceneGi.vctExtent.xyz;
@@ -51,23 +51,36 @@ float3 VctCone(float3 origin, float3 direction)
         accumulated += (1 - accumulated.a) * value;
         distance += max(1.0, diameter * 0.5);
     }
-    return accumulated.rgb;
+    return accumulated;
 }
-float3 SampleSceneVct(float3 position, float3 normal)
+float3 VctCone(float3 origin, float3 direction)
+{
+    return VctConeEx(origin, direction).rgb;
+}
+float4 SampleSceneVctWithOcclusion(float3 position, float3 normal)
 {
     float3 uvw = (position - gSceneGi.originSpacing.xyz) / gSceneGi.vctExtent.xyz;
     if (any(uvw < 0) || any(uvw > 1)) return 0;
+    float edgeFade = 1.0;
+    if (gSceneGi.vctTracing.z > 0.5) {
+        float edgeDist = min(min(min(uvw.x, 1.0 - uvw.x), min(uvw.y, 1.0 - uvw.y)), min(uvw.z, 1.0 - uvw.z));
+        edgeFade = smoothstep(0.0, 0.12, edgeDist);
+    }
     float3 tangent = normalize(cross(abs(normal.z) < 0.9 ? float3(0, 0, 1) : float3(0, 1, 0), normal));
     float3 bitangent = cross(normal, tangent);
     float3 origin = position + normal * max(gSceneGi.controls.y, 1.5 * gSceneGi.vctExtent.w);
-    float3 sum = VctCone(origin, normal) * 0.25;
+    float4 sum = VctConeEx(origin, normal) * 0.25;
     float3 ring0 = tangent * 0.81649658;
     float3 ring1 = (tangent * -0.5 + bitangent * 0.86602540) * 0.81649658;
     float3 ring2 = (tangent * -0.5 - bitangent * 0.86602540) * 0.81649658;
     float3 axis = normal * 0.57735027;
     float weight = gSceneGi.vctTracing.x < 5 ? 0.25 : 0.125;
-    sum += (VctCone(origin, axis + ring0) + VctCone(origin, axis + ring1) + VctCone(origin, axis + ring2)) * weight;
+    sum += (VctConeEx(origin, axis + ring0) + VctConeEx(origin, axis + ring1) + VctConeEx(origin, axis + ring2)) * weight;
     if (gSceneGi.vctTracing.x > 5)
-        sum += (VctCone(origin, axis - ring0) + VctCone(origin, axis - ring1) + VctCone(origin, axis - ring2)) * 0.125;
-    return max(sum, 0);
+        sum += (VctConeEx(origin, axis - ring0) + VctConeEx(origin, axis - ring1) + VctConeEx(origin, axis - ring2)) * 0.125;
+    return float4(max(sum.rgb, 0) * edgeFade, saturate(sum.a) * edgeFade);
+}
+float3 SampleSceneVct(float3 position, float3 normal)
+{
+    return SampleSceneVctWithOcclusion(position, normal).rgb;
 }

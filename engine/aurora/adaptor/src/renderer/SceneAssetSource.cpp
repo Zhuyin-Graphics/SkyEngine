@@ -1113,7 +1113,9 @@ namespace sky::aurora {
                             pending = true;
                             return {};
                         }
-                        technique.parameters.images.push_back({name, (*ready)->resource});
+                        RenderMaterialImage imageBinding{name, (*ready)->resource};
+                        imageBinding.averageColor = (*ready)->metadata.averageColor;
+                        technique.parameters.images.push_back(std::move(imageBinding));
                         if (std::none_of(images.begin(), images.end(), [&](const auto &existing) { return existing == *ready; }))
                             images.push_back(*ready);
                     } else {
