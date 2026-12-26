@@ -23,12 +23,8 @@ int main(int argc, char **argv)
     sky::Environment::Get();
     auto *ctx = sky::SerializationContext::Get();
     sky::RegisterWorldAssets(ctx);
-    sky::ai::NaviMeshData::Reflect(ctx);
-    sky::ai::NaviMeshSourceData::Reflect(ctx);
-    sky::ai::NavigationSubSystemConfig::Reflect(ctx);
-    sky::ai::RegisterNavigationSharedMeta(ctx);
+    sky::ai::RegisterNavigationMetadata(ctx);
     sky::ai::RegisterNavigationComponents(ctx);
-    sky::AssetManager::Get()->RegisterAssetHandler<sky::ai::NaviMesh>();
     sky::TaskExecutor::Get();
 
     const int result = RUN_ALL_TESTS();

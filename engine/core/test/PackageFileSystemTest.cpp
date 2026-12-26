@@ -4,6 +4,8 @@
 
 #include <core/file/FileSystem.h>
 #include <core/file/MultiFileSystem.h>
+#include <core/file/PackageFormat.h>
+#include <core/file/PackageWriter.h>
 #include <core/util/Uuid.h>
 
 #include "PackageTestWriter.h"
@@ -144,7 +146,7 @@ TEST(PackageFileSystemTest, EnforcesReadOnlyBoundary)
 
     const auto file = pkgFs->OpenFile(FilePath("configs/a.txt"));
     ASSERT_NE(file, nullptr);
-    EXPECT_EQ(file->AppendData("more", 4), 0u);
+    EXPECT_FALSE(file->AppendData("more", 4).has_value());
     EXPECT_EQ(file->WriteAsArchive(), nullptr);
 }
 
@@ -156,11 +158,24 @@ TEST(PackageFileSystemTest, RejectsCorruptAndTruncatedContainers)
     sky_test::WritePackageVolume(tmp.root / "bad_magic.pkg", "a.txt", "x", 1, 1, 0x1234, false);
     EXPECT_FALSE(OpenPkg(tmp.root, "bad_magic.pkg")->IsValid());
 
-    // Unsupported version.
+    // Unsupported version (including retired SKYPGK1 v1).
     sky_test::PackageVolumeOptions opts;
-    opts.version = 2;
+    opts.version = 1;
     sky_test::WritePackageVolume(tmp.root / "bad_ver.pkg", {{.path = "a.txt", .payload = "x"}}, opts);
     EXPECT_FALSE(OpenPkg(tmp.root, "bad_ver.pkg")->IsValid());
+
+    opts               = {};
+    opts.version       = 1;
+    opts.legacyV1Magic = true;
+    sky_test::WritePackageVolume(tmp.root / "legacy_v1.pkg", {{.path = "a.txt", .payload = "x"}}, opts);
+    EXPECT_FALSE(OpenPkg(tmp.root, "legacy_v1.pkg")->IsValid());
+
+    // Case-colliding entries rejected across volumes/within volume.
+    sky_test::WritePackageVolume(tmp.root / "case_dup.pkg", {
+        {.path = "products/Foo.bin", .payload = "1"},
+        {.path = "products/foo.bin", .payload = "2"},
+    });
+    EXPECT_FALSE(OpenPkg(tmp.root, "case_dup.pkg")->IsValid());
 
     // Corrupt TOC CRC.
     opts             = {};
@@ -244,9 +259,8 @@ TEST(PackageFileSystemTest, MultiFileSystemSubSystemAndIdentity)
     EXPECT_EQ(text, "from-v2");
 }
 
-// Optional cross-language check: generate a fixture with
-// `python3 python/package_project.py` / pack_runtime and run with
-// SKY_PKG_FIXTURE=<bundle-root>.
+// Optional cross-language check: generate a fixture with `AssetTool pack`
+// and run with SKY_PKG_FIXTURE=<bundle-root>.
 TEST(PackageFileSystemTest, ReadsPythonFixture)
 {
     const char *root = std::getenv("SKY_PKG_FIXTURE");
@@ -254,7 +268,8 @@ TEST(PackageFileSystemTest, ReadsPythonFixture)
         GTEST_SKIP() << "SKY_PKG_FIXTURE not set";
     }
 
-    const auto pkgFs = OpenPkg(root, "resource001.pkg");
+    const char *volumeName = std::getenv("SKY_PKG_VOLUME");
+    const auto  pkgFs      = OpenPkg(root, volumeName != nullptr ? volumeName : "base001.pkg");
     ASSERT_TRUE(pkgFs->IsValid());
     const char *entry = std::getenv("SKY_PKG_ENTRY");
     const auto  file  = pkgFs->OpenFile(FilePath(entry != nullptr ? entry : "configs/probe.txt"));
@@ -322,4 +337,130 @@ TEST(PackageFileSystemTest, ConcurrentReadRangeAndLogicalPathNormalization)
     const FilePath p2(std::filesystem::path("a/b/c.bin"));
     EXPECT_EQ(p1, p2);
     EXPECT_EQ(std::hash<FilePath>{}(p1), std::hash<FilePath>{}(p2));
+}
+
+TEST(PackageWriterTest, WritesMultiGroupSplitVolumesAndRejectsCaseCollisionsAndSymlinks)
+{
+    ScopedTempDir tmp;
+    const auto    stage = tmp.root / "stage";
+    const auto    out   = tmp.root / "out";
+    std::filesystem::create_directories(stage / "configs");
+    std::filesystem::create_directories(stage / "products/shaders");
+    std::ofstream(stage / "configs/modules_game.json", std::ios::binary) << "{\"modules\":[]}";
+    std::ofstream(stage / "products/a.bin", std::ios::binary) << std::string(120, 'A');
+    std::ofstream(stage / "products/big.bin", std::ios::binary) << std::string(512, 'B');
+    std::ofstream(stage / "products/shaders/distribution.json", std::ios::binary) << "{\"formatVersion\":2}";
+
+    // Collect entries cleanly and split into base + shaders groups with volume cap forcing multi-volume + oversized solo volume.
+    std::vector<PackageWriteEntry> allEntries;
+    std::string                    err;
+    ASSERT_TRUE(CollectDirectoryPackageEntries(stage, {"configs", "products"}, allEntries, err)) << err;
+    ASSERT_EQ(allEntries.size(), 4u);
+
+    PackageWriteOptions opts;
+    opts.outputDir        = out;
+    opts.packageId        = "com.skyengine.test";
+    opts.volumeLimitBytes = 256u;
+    PackageWriteGroup baseGroup{"base", {}};
+    PackageWriteGroup shaderGroup{"shaders", {}};
+    for (auto &e : allEntries) {
+        if (e.logicalPath.starts_with("products/shaders/")) {
+            shaderGroup.entries.push_back(e);
+        } else {
+            baseGroup.entries.push_back(e);
+        }
+    }
+    opts.groups = {baseGroup, shaderGroup};
+
+    const auto written = WritePackage(opts);
+    ASSERT_TRUE(written.ok) << written.error;
+    ASSERT_TRUE(std::filesystem::is_regular_file(out / PKG_META_FILENAME));
+    ASSERT_EQ(written.groups.size(), 2u);
+    EXPECT_GT(written.groups[0].volumes.size(), 1u);
+    EXPECT_EQ(written.groups[1].volumes.size(), 1u);
+
+    // Mount all written groups via PackageFileSystem::Create.
+    std::vector<PackageGroupSpec> specs;
+    for (const auto &g : written.groups) {
+        PackageGroupSpec gs;
+        gs.name              = g.name;
+        gs.expectedPackageId = g.packageId;
+        gs.checkPackageId    = true;
+        for (const auto &v : g.volumes) {
+            gs.volumes.push_back({v.file, v.size});
+        }
+        specs.push_back(std::move(gs));
+    }
+    const auto pkgFs = PackageFileSystem::Create(FileSystemPtr(new NativeFileSystem(FilePath(out.string()), true)), specs);
+    ASSERT_NE(pkgFs, nullptr);
+    std::string text;
+    ASSERT_TRUE(pkgFs->OpenFile("configs/modules_game.json")->ReadString(text));
+    EXPECT_EQ(text, "{\"modules\":[]}");
+    ASSERT_TRUE(pkgFs->OpenFile("products/big.bin")->ReadString(text));
+    EXPECT_EQ(text, std::string(512, 'B'));
+    ASSERT_TRUE(pkgFs->OpenFile("products/shaders/distribution.json")->ReadString(text));
+    EXPECT_EQ(text, "{\"formatVersion\":2}");
+
+    // Case-insensitive collision across groups fails without publishing package.meta.
+    const auto          badCaseOut = tmp.root / "bad_case";
+    PackageWriteOptions badCaseOpts;
+    badCaseOpts.outputDir = badCaseOut;
+    badCaseOpts.packageId = "com.skyengine.test";
+    badCaseOpts.groups    = {
+        {"base", {{.logicalPath = "products/Asset.bin", .memoryBytes = {1, 2}, .useMemory = true}}},
+        {"dlc", {{.logicalPath = "products/asset.bin", .memoryBytes = {3, 4}, .useMemory = true}}},
+    };
+    const auto badCaseRes = WritePackage(badCaseOpts);
+    EXPECT_FALSE(badCaseRes.ok);
+    EXPECT_FALSE(std::filesystem::exists(badCaseOut / PKG_META_FILENAME));
+
+    // >999 volumes fails cleanly without leaving package.meta.
+    const auto          manyOut = tmp.root / "too_many";
+    PackageWriteOptions manyOpts;
+    manyOpts.outputDir        = manyOut;
+    manyOpts.packageId        = "com.skyengine.test";
+    manyOpts.volumeLimitBytes = 64u;
+    PackageWriteGroup manyGroup{"base", {}};
+    for (int i = 0; i < 1005; ++i) {
+        manyGroup.entries.push_back({.logicalPath = "products/f_" + std::to_string(i) + ".bin",
+                                     .memoryBytes = std::vector<uint8_t>(32u, 0x5Au),
+                                     .useMemory   = true});
+    }
+    manyOpts.groups = {std::move(manyGroup)};
+    const auto manyRes = WritePackage(manyOpts);
+    EXPECT_FALSE(manyRes.ok);
+    EXPECT_FALSE(std::filesystem::exists(manyOut / PKG_META_FILENAME));
+
+    // RemoveStalePackages cleans package.meta and *.pkg.
+    ASSERT_TRUE(RemoveStalePackages(out));
+    EXPECT_FALSE(std::filesystem::exists(out / PKG_META_FILENAME));
+    EXPECT_FALSE(std::filesystem::exists(out / "base001.pkg"));
+}
+
+TEST(NativeFileSystemTest, ReadOnlyModeRejectsMutationsAndPropagatesToSubSystems)
+{
+    ScopedTempDir tmp;
+    std::filesystem::create_directories(tmp.root / "sub");
+    std::ofstream(tmp.root / "sub/hello.txt", std::ios::binary) << "read-only-ok";
+
+    FileSystemPtr ro = new NativeFileSystem(FilePath(tmp.root.string()), true);
+    EXPECT_TRUE(ro->IsReadOnly());
+    EXPECT_EQ(ro->CreateOrOpenFile("new.txt"), nullptr);
+    EXPECT_EQ(ro->CreateSubSystem("missing_dir", true), nullptr);
+    EXPECT_FALSE(std::filesystem::exists(tmp.root / "missing_dir"));
+    const uint8_t bytes[2] = {1, 2};
+    EXPECT_EQ(ro->WriteFileExclusive("x.bin", bytes).error, FileOperationError::Unsupported);
+    EXPECT_EQ(ro->ReplaceFileAtomic("a", "b").error, FileOperationError::Unsupported);
+    EXPECT_EQ(ro->InstallFileNoReplace("a", "b").error, FileOperationError::Unsupported);
+    EXPECT_EQ(ro->RemoveFile("sub/hello.txt").error, FileOperationError::Unsupported);
+    FileLockPtr lock;
+    EXPECT_EQ(ro->AcquireFileLock("lock", lock).error, FileOperationError::Unsupported);
+
+    const auto sub = ro->CreateSubSystem("sub", false);
+    ASSERT_NE(sub, nullptr);
+    EXPECT_TRUE(sub->IsReadOnly());
+    std::string text;
+    ASSERT_TRUE(sub->OpenFile("hello.txt")->ReadString(text));
+    EXPECT_EQ(text, "read-only-ok");
+    EXPECT_EQ(sub->CreateOrOpenFile("nope.txt"), nullptr);
 }

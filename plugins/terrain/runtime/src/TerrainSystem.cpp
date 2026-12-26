@@ -21,27 +21,48 @@ namespace sky::terrain {
 
     bool TerrainTileLoadTask::DoWork()
     {
-        if (source == nullptr) {
-            return false;
+        bool ok = false;
+        if (sourceAsset != nullptr) {
+            ok = bulkReader ? bulkReader(sourceAsset, bulkDesc, lod, copy)
+                            : ReadTerrainTileLodFromBulk(*sourceAsset, bulkDesc, lod, copy);
+        } else if (source != nullptr) {
+            const TerrainLodPayload *payload = source->GetLod(lod);
+            if (payload != nullptr) {
+                copy = *payload;
+                ok   = true;
+            }
         }
+        succeeded.store(ok, std::memory_order_release);
+        finished.store(true, std::memory_order_release);
+        return ok;
+    }
 
-        const TerrainLodPayload *payload = source->GetLod(lod);
-        if (payload == nullptr) {
-            return false;
+    void TerrainSystem::SubmitTask(const CounterPtr<Task> &task)
+    {
+        if (taskSubmitter) {
+            taskSubmitter(task);
+        } else {
+            task->StartAsync();
         }
-
-        copy = *payload;
-        finished.store(true);
-        return true;
     }
 
     bool TerrainSystem::Setup(const TerrainAssetData &data)
     {
+        for (auto &entry : pendingLoads) {
+            entry.second->ResetTask();
+        }
+        for (auto &entry : pendingGenerates) {
+            entry.second->ResetTask();
+        }
         field.Clear();
         loadedTiles.clear();
         loadedLodData.clear();
         pendingLoads.clear();
+        failedLoads.clear();
+        ++assetGeneration;
+        sourceAsset.reset();
         availableTiles.clear();
+        availableBulkTiles.clear();
         generatedTiles.clear();
         pendingGenerates.clear();
         renderPendingAdded.clear();
@@ -69,6 +90,22 @@ namespace sky::terrain {
         return true;
     }
 
+    bool TerrainSystem::Setup(const TerrainAssetPtr &asset)
+    {
+        if (!asset) {
+            return false;
+        }
+        const TerrainAssetData &data = asset->Data();
+        Setup(data);
+        sourceAsset = asset;
+        for (const auto &tileSlice : data.tileSlices) {
+            if (holeTiles.count(tileSlice.coord) == 0) {
+                availableBulkTiles[tileSlice.coord] = tileSlice;
+            }
+        }
+        return true;
+    }
+
     void TerrainSystem::OnTerrainChanged()
     {
         for (auto &entry : pendingLoads) {
@@ -79,6 +116,8 @@ namespace sky::terrain {
         }
         pendingLoads.clear();
         pendingGenerates.clear();
+        failedLoads.clear();
+        ++assetGeneration;
         for (const auto &key : loadedTiles) {
             pendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
             renderPendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
@@ -107,12 +146,17 @@ namespace sky::terrain {
         return loadedTiles.find(TileLodKey{coord, lod}) != loadedTiles.end();
     }
 
+    bool TerrainSystem::IsTileLoadFailed(const TerrainTileCoord &coord, uint32_t lod) const
+    {
+        return failedLoads.find(TileLodKey{coord, lod}) != failedLoads.end();
+    }
+
     void TerrainSystem::UpdateStreaming()
     {
         if (!streamingEnabled || !hasData) {
             return;
         }
-        if (availableTiles.empty() && !generationEnabled) {
+        if (availableTiles.empty() && availableBulkTiles.empty() && !generationEnabled) {
             return;
         }
 
@@ -163,15 +207,15 @@ namespace sky::terrain {
                     if (holeTiles.count(coord) != 0) {
                         continue;
                     }
-                    if (availableTiles.count(coord) != 0 || generatedTiles.count(coord) != 0 ||
-                        pendingGenerates.count(coord) != 0) {
+                    if (availableTiles.count(coord) != 0 || availableBulkTiles.count(coord) != 0 ||
+                        generatedTiles.count(coord) != 0 || pendingGenerates.count(coord) != 0) {
                         continue;
                     }
 
                     auto task = CounterPtr<TerrainTileGenerateTask>(new TerrainTileGenerateTask());
-                    task->Setup(&generateConfig, &meta, coord);
-                    task->StartAsync();
+                    task->Setup(&generateConfig, &meta, coord, assetGeneration);
                     pendingGenerates.emplace(coord, task);
+                    SubmitTask(task);
                 }
             }
         }
@@ -184,13 +228,15 @@ namespace sky::terrain {
                 continue;
             }
 
-            TerrainTilePayload payload = iter->second->GetPayload();
-            auto [ins, inserted] = generatedTiles.emplace(iter->first, std::move(payload));
-            if (inserted) {
-                availableTiles[iter->first] = &ins->second;
+            if (iter->second->GetGeneration() == assetGeneration && iter->second->Succeeded()) {
+                TerrainTilePayload payload = iter->second->GetPayload();
+                auto [ins, inserted]       = generatedTiles.emplace(iter->first, std::move(payload));
+                if (inserted) {
+                    availableTiles[iter->first] = &ins->second;
+                }
+                ++generated;
             }
             iter = pendingGenerates.erase(iter);
-            ++generated;
         }
 
         // Scan each LOD's annulus and start async prefetches.
@@ -207,12 +253,16 @@ namespace sky::terrain {
                     const TerrainTileCoord coord{x, y};
                     const TileLodKey       key{coord, q};
 
-                    if (loadedTiles.count(key) != 0 || pendingLoads.count(key) != 0) {
+                    if (loadedTiles.count(key) != 0 || pendingLoads.count(key) != 0 || failedLoads.count(key) != 0) {
                         continue;
                     }
 
-                    const auto iter = availableTiles.find(coord);
-                    if (iter == availableTiles.end() || iter->second->GetLodCount() <= q) {
+                    const auto iter         = availableTiles.find(coord);
+                    const bool hasMemoryLod = (iter != availableTiles.end() && iter->second->GetLodCount() > q);
+                    const auto bulkIter     = hasMemoryLod ? availableBulkTiles.end() : availableBulkTiles.find(coord);
+                    const bool hasBulkLod   = (!hasMemoryLod && sourceAsset != nullptr &&
+                                               bulkIter != availableBulkTiles.end() && bulkIter->second.GetLodCount() > q);
+                    if (!hasMemoryLod && !hasBulkLod) {
                         continue;
                     }
 
@@ -222,9 +272,13 @@ namespace sky::terrain {
                     }
 
                     auto task = CounterPtr<TerrainTileLoadTask>(new TerrainTileLoadTask());
-                    task->Setup(iter->second, q);
-                    task->StartAsync();
+                    if (hasMemoryLod) {
+                        task->Setup(iter->second, q, assetGeneration);
+                    } else {
+                        task->SetupBulk(sourceAsset, bulkIter->second, q, tileLodReader, assetGeneration);
+                    }
                     pendingLoads.emplace(key, task);
+                    SubmitTask(task);
                 }
             }
         }
@@ -248,21 +302,40 @@ namespace sky::terrain {
                 continue;
             }
 
-            bool ok = true;
-            if (key.lod == 0) {
-                ok = field.AddTile(key.coord, iter->second->GetCopy());
+            if (iter->second->GetGeneration() != assetGeneration) {
+                iter = pendingLoads.erase(iter);
+                continue;
             }
+
+            bool ok           = iter->second->Succeeded();
+            bool addedToField = false;
             if (ok) {
-                TerrainRenderTileLodData decoded;
-                if (DecodeTileLodData(key.coord, key.lod, iter->second->GetCopy(), decoded)) {
-                    loadedLodData[key] = std::move(decoded);
-                    renderPendingAdded.push_back(key);
+                if (key.lod == 0) {
+                    ok           = field.AddTile(key.coord, iter->second->GetCopy());
+                    addedToField = ok;
                 }
-                loadedTiles.insert(key);
-                pendingAdded.push_back(TerrainTileLodRef{key.coord, key.lod});
+                if (ok) {
+                    TerrainRenderTileLodData decoded;
+                    if (DecodeTileLodData(key.coord, key.lod, iter->second->GetCopy(), decoded)) {
+                        loadedLodData[key] = std::move(decoded);
+                        renderPendingAdded.push_back(key);
+                        loadedTiles.insert(key);
+                        pendingAdded.push_back(TerrainTileLodRef{key.coord, key.lod});
+                    } else {
+                        if (addedToField) {
+                            field.RemoveTile(key.coord);
+                        }
+                        ok = false;
+                    }
+                }
+            }
+
+            if (ok) {
+                ++applied;
+            } else {
+                failedLoads.insert(key);
             }
             iter = pendingLoads.erase(iter);
-            ++applied;
         }
     }
 
@@ -287,13 +360,17 @@ namespace sky::terrain {
                                           const TerrainLodPayload &payload,
                                           TerrainRenderTileLodData &outData) const
     {
-        const TerrainMeta &meta       = field.GetMeta();
-        const uint32_t     vertSize   = meta.GetLodVertexSize(lod);
-        const uint32_t     vertCount  = vertSize * vertSize;
-        const uint32_t     sampleSize = meta.GetHeightSampleSize();
-        if (vertSize < 2u || payload.height.size() < static_cast<size_t>(vertCount) * sampleSize) {
+        const TerrainMeta &meta        = field.GetMeta();
+        const uint32_t     vertSize    = meta.GetLodVertexSize(lod);
+        const uint64_t     vertCount64 = static_cast<uint64_t>(vertSize) * vertSize;
+        const uint32_t     sampleSize  = meta.GetHeightSampleSize();
+        if (!IsValidTerrainHeightFormat(meta.heightFormat) || sampleSize == 0u || vertSize < 2u ||
+            vertCount64 > std::numeric_limits<uint32_t>::max() ||
+            vertCount64 > std::numeric_limits<size_t>::max() / sampleSize ||
+            payload.height.size() < static_cast<size_t>(vertCount64) * sampleSize) {
             return false;
         }
+        const uint32_t vertCount = static_cast<uint32_t>(vertCount64);
 
         outData            = {};
         outData.coord      = coord;
@@ -449,6 +526,26 @@ namespace sky::terrain {
                 }
             }
 
+            for (auto iter = pendingLoads.begin(); iter != pendingLoads.end();) {
+                if (iter->first.coord == c) {
+                    iter->second->ResetTask();
+                    iter = pendingLoads.erase(iter);
+                } else {
+                    ++iter;
+                }
+            }
+            if (const auto genTask = pendingGenerates.find(c); genTask != pendingGenerates.end()) {
+                genTask->second->ResetTask();
+                pendingGenerates.erase(genTask);
+            }
+            for (auto iter = failedLoads.begin(); iter != failedLoads.end();) {
+                if (iter->coord == c) {
+                    iter = failedLoads.erase(iter);
+                } else {
+                    ++iter;
+                }
+            }
+
             const auto gen = generatedTiles.find(c);
             if (gen != generatedTiles.end()) {
                 availableTiles.erase(c);
@@ -528,6 +625,8 @@ namespace sky::terrain {
         }
         pendingLoads.clear();
         pendingGenerates.clear();
+        failedLoads.clear();
+        ++assetGeneration;
         loadedTiles.clear();
         loadedLodData.clear();
         renderPendingAdded.clear();
@@ -536,6 +635,8 @@ namespace sky::terrain {
         renderConfigDirty  = false;
         generatedTiles.clear();
         availableTiles.clear();
+        availableBulkTiles.clear();
+        sourceAsset.reset();
         field.Clear();
         hasData = false;
     }

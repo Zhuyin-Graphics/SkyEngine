@@ -2,6 +2,7 @@
 // Created by Zach Lee on 2021/12/9.
 //
 
+#include <algorithm>
 #include <array>
 #include <core/logger/Logger.h>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -2566,6 +2568,58 @@ TEST(SerializationTest, AssetRefPodInvariantsTypeSafetyAndRuntimeInfo)
     const AssetRefInfo *elemRefInfo = GetAssetRefInfo(vecInfo->containerInfo->valueTypeInfo);
     ASSERT_NE(elemRefInfo, nullptr);
     EXPECT_EQ(elemRefInfo->assetType, "TestAudioClip");
+    EXPECT_FALSE(elemRefInfo->isSoft);
     EXPECT_EQ(vecInfo->containerInfo->GetValueTypeId(), concreteInfo->registeredId);
+
+    // SoftAssetRef<T> and TaggedSoftAssetRef share binary layout with distinct RTTI and isSoft metadata.
+    using SoftAudioRef = SoftAssetRef<CustomAudioAssetRefTarget>;
+    using SoftAudioTag = TaggedSoftAssetRef<"TestAudioClip">;
+    static_assert(sizeof(SoftAudioRef) == sizeof(Uuid));
+    static_assert(std::is_standard_layout_v<SoftAudioRef>);
+    static_assert(std::is_trivially_copyable_v<SoftAudioRef>);
+    static_assert(IsSoftAssetRefV<SoftAudioRef>);
+    static_assert(IsSoftAssetRefV<SoftAudioTag>);
+    static_assert(!IsAssetRefV<SoftAudioRef>);
+    static_assert(IsAnyAssetRefV<SoftAudioRef>);
+    static_assert(!std::is_convertible_v<SoftAudioRef, AudioRef>);
+
+    const TypeInfoRT   *softInfo    = TypeInfo<SoftAudioRef>::RtInfo();
+    const TypeInfoRT   *softTagInfo = TypeInfo<SoftAudioTag>::RtInfo();
+    const AssetRefInfo *sRefInfo    = GetAssetRefInfo(softInfo);
+    ASSERT_NE(sRefInfo, nullptr);
+    EXPECT_EQ(sRefInfo->assetType, "TestAudioClip");
+    EXPECT_TRUE(sRefInfo->isSoft);
+    EXPECT_EQ(softInfo->registeredId, softTagInfo->registeredId);
+    EXPECT_EQ(softInfo->registeredId, MakeSoftAssetRefTypeId("TestAudioClip"));
+    EXPECT_NE(softInfo->registeredId, concreteInfo->registeredId);
+
+    struct SoftAndStrongHolder {
+        SoftAudioRef softOnly;
+        SoftAudioTag sharedSoft;
+        AudioRef     sharedStrong;
+    };
+    SerializationContext::Get()
+        ->Register<SoftAndStrongHolder>("SoftAndStrongHolder")
+        .Member<&SoftAndStrongHolder::softOnly>("softOnly")
+        .Member<&SoftAndStrongHolder::sharedSoft>("sharedSoft")
+        .Member<&SoftAndStrongHolder::sharedStrong>("sharedStrong");
+
+    const Uuid          softId   = Uuid::CreateWithSeed(101);
+    const Uuid          sharedId = Uuid::CreateWithSeed(102);
+    SoftAndStrongHolder holder{SoftAudioRef(softId), SoftAudioTag(sharedId), AudioRef(sharedId)};
+    std::vector<AssetProductReference> collected;
+    ASSERT_TRUE(CollectReflectedAssetReferences(TypeInfo<SoftAndStrongHolder>::RtInfo(), &holder, collected));
+    ASSERT_EQ(collected.size(), 2u);
+    for (const auto &ref : collected) {
+        if (ref.uuid == softId) {
+            EXPECT_TRUE(ref.isSoft);
+            EXPECT_EQ(ref.type, "TestAudioClip");
+        } else {
+            EXPECT_EQ(ref.uuid, sharedId);
+            // Strong reference takes precedence over soft reference for the same UUID.
+            EXPECT_FALSE(ref.isSoft);
+            EXPECT_EQ(ref.type, "TestAudioClip");
+        }
+    }
 }
 

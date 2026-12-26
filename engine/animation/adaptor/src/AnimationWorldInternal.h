@@ -161,9 +161,12 @@ namespace sky::animation {
         uint32_t             lodTickCounter            = 0;
         uint64_t             seenTick                  = 0;
         uint64_t             dynamicSocketVersion      = 0;
-        uint64_t             observedSkelSerial        = 0;
-        uint64_t             observedClipSerial        = 0;
-        uint64_t             observedMgrSerial         = 0;
+        uint64_t                             observedSkelSerial = 0;
+        uint64_t                             observedClipSerial = 0;
+        uint64_t                             observedMgrSerial  = 0;
+        uint64_t                             observedSkelGen    = 0;
+        uint64_t                             observedAnimGen    = 0;
+        std::vector<std::pair<Uuid, uint64_t>> observedGraphClipGens;
 
         uint64_t                    poseRevision = 0;
         std::vector<Matrix4>        frozenModels;

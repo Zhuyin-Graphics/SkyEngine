@@ -45,10 +45,10 @@ namespace {
             ADD_FAILURE() << "Unexpected binary read";
             return {};
         }
-        uint64_t AppendData(const char *, uint64_t) override
+        std::optional<uint64_t> AppendData(const char *, uint64_t) override
         {
             ADD_FAILURE() << "Read-only package";
-            return 0;
+            return std::nullopt;
         }
         std::string GetPath() const override
         {

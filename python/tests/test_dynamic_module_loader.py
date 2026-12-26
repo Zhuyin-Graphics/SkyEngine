@@ -77,7 +77,13 @@ class AppleDynamicModuleLoaderTest(unittest.TestCase):
                 (conditions / "TargetConditionals.h").write_text("#pragma once\n#define TARGET_OS_IPHONE 1\n", encoding="ascii")
                 command.extend(["-I", str(conditions)])
             executable = executable_dir / "Probe"
-            command.extend([str(host_source), str(ROOT / "engine/core/src/util/DynamicModule.cpp"), "-o", str(executable)])
+            command.extend([
+                str(host_source),
+                str(ROOT / "engine/core/src/util/DynamicModule.cpp"),
+                str(ROOT / "engine/core/src/environment/Environment.cpp"),
+                "-o",
+                str(executable),
+            ])
             subprocess.run(command, check=True, capture_output=True)
             result = subprocess.run([str(executable)], cwd=unrelated_dir, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

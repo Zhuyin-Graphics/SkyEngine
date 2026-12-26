@@ -2,7 +2,8 @@
 // Created on 2026/10/27.
 //
 
-#include "PhysicsAssets.h"
+#include <jolt/PhysicsAssets.h>
+#include <jolt/PhysicsMetadata.h>
 #include <content/assets/ContentReflection.h>
 #include <framework/application/ModuleManager.h>
 #include <framework/serialization/SerializationContext.h>
@@ -29,8 +30,9 @@ namespace {
         std::unique_ptr<IPhysicsWorld> retained;
         for (int cycle = 0; cycle < 2; ++cycle) {
             ModuleManager manager;
-            manager.RegisterModule({"JoltPhysicsModule", {}});
-            manager.RegisterModule({"JoltPhysicsRenderModule", {}});
+            manager.RegisterModule({"JoltPhysics.Metadata", {}});
+            manager.RegisterModule({"JoltPhysicsModule", {"JoltPhysics.Metadata"}});
+            manager.RegisterModule({"JoltPhysicsRenderModule", {"JoltPhysicsModule"}});
             manager.TopoSort();
             if (!manager.LoadModules({})) {
                 std::cerr << "Module loading failed\n";
@@ -112,10 +114,9 @@ int main(int argc, char *argv[])
     if (argc == 2 && std::string_view(argv[1]) == "--module-lifecycle") {
         return RunModuleLifecycle();
     }
-    sky::phy::RegisterPhysicsAssets();
     testing::InitGoogleTest(&argc, argv);
     sky::content::RegisterContentAssets(sky::SerializationContext::Get());
+    sky::phy::RegisterPhysicsMetadata(sky::SerializationContext::Get());
     sky::phy::PhysicsBodyComponent::Reflect(sky::SerializationContext::Get());
-    sky::phy::PhysicsSubSystemConfig::Reflect(sky::SerializationContext::Get());
     return RUN_ALL_TESTS();
 }

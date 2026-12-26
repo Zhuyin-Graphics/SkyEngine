@@ -2,6 +2,7 @@
 // Created on 2026/12/03.
 //
 
+#include <particle/world/ParticleComponentData.h>
 #include <particle/world/ParticleWorldConfig.h>
 
 #include <framework/serialization/PropertyCommon.h>
@@ -48,27 +49,8 @@ namespace sky::particle {
                 .VerifyAllMembersRegistered();
         if (!reflection.GetStatus())
             return false;
-        WorldSubSystemRegistration schema;
-        schema.configType        = TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo();
-        schema.makeDefaultConfig = [] { return Any(std::in_place_type<ParticleWorldConfig>); };
-        schema.validate          = [](const Any &config, std::string &error) {
-            const auto *value = config.GetAsConst<ParticleWorldConfig>();
-            if (!value) {
-                error = "Particle World config requires its exact persistent data type";
-                return false;
-            }
-            return ValidateParticleWorldConfig(*value, error);
-        };
-        schema.collectAssetReferences = [](const Any &config, std::vector<AssetProductReference> &out, std::string &error) {
-            const auto *value = config.GetAsConst<ParticleWorldConfig>();
-            if (!value || !ValidateParticleWorldConfig(*value, error)) {
-                if (!value)
-                    error = "Particle World config requires its exact persistent data type";
-                return false;
-            }
-            out.clear();
-            return true;
-        };
-        return WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Particle"), std::move(schema));
+        if (!RegisterParticleComponentMetadata(context))
+            return false;
+        return WorldSubSystemRegistry::Get().RegisterPersistentSchema<ParticleWorldConfig>(Name("Particle"), &ValidateParticleWorldConfig);
     }
 } // namespace sky::particle

@@ -11,10 +11,10 @@ int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
     sky::content::RegisterContentAssets(sky::SerializationContext::Get());
-    sky::particle::ParticleComponent::Reflect(sky::SerializationContext::Get());
-    sky::particle::ParticleCueComponent::Reflect(sky::SerializationContext::Get());
     sky::particle::RegisterParticleAssets(sky::SerializationContext::Get());
     if (!sky::particle::RegisterParticleWorldConfig(sky::SerializationContext::Get()))
         return 1;
+    sky::particle::ParticleComponent::Reflect(sky::SerializationContext::Get());
+    sky::particle::ParticleCueComponent::Reflect(sky::SerializationContext::Get());
     return RUN_ALL_TESTS();
 }

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -121,12 +122,17 @@ class ModuleResourcesTest(unittest.TestCase):
         root_cmake = (repository / 'CMakeLists.txt').read_text()
         block = root_cmake[root_cmake.index('get_property(module_resource_configs'):root_cmake.index('if(SKY_BUILD_TEST)',
                             root_cmake.index('get_property(module_resource_configs'))]
-        cases = [('', None, False), ('Release', None, False), ('Develop', None, True)]
-        if shutil.which('ninja'):
-            cases += [('Release', 'Ninja Multi-Config', False), ('Develop', 'Ninja Multi-Config', True)]
+        if os.name == 'nt' and shutil.which('ninja'):
+            cases = [('', 'Ninja', False), ('Release', 'Ninja', False), ('Develop', 'Ninja', True),
+                     ('Release', 'Ninja Multi-Config', False), ('Develop', 'Ninja Multi-Config', True)]
+        else:
+            cases = [('', None, False), ('Release', None, False), ('Develop', None, True)]
+            if shutil.which('ninja'):
+                cases += [('Release', 'Ninja Multi-Config', False), ('Develop', 'Ninja Multi-Config', True)]
         for configuration, generator, custom_develop_output in cases:
             with self.subTest(configuration=configuration, generator=generator):
-                source = self.root / ('cmake-' + (configuration or 'default') + ('-multi' if generator else ''))
+                gen_suffix = ('-' + generator.lower().replace(' ', '-')) if generator else ''
+                source = self.root / ('cmake-' + (configuration or 'default') + gen_suffix)
                 source.mkdir()
                 output = source / 'native-libraries' if configuration else source / 'build/runtime-resources'
                 develop_output = source / 'explicit-develop-output'
@@ -144,14 +150,19 @@ class ModuleResourcesTest(unittest.TestCase):
                     'add_library(Aurora.Render SHARED IMPORTED GLOBAL)\n'
                     'set_target_properties(Aurora.Render PROPERTIES IMPORTED_LOCATION "' + (output / 'libAurora.Render.so').as_posix() + '")\n'
                     + block, encoding='utf-8')
-                configure = ['cmake', '-S', str(source), '-B', str(source / 'build'), '-DCMAKE_BUILD_TYPE=' + configuration]
+                configure = [
+                    'cmake', '-S', str(source), '-B', str(source / 'build'),
+                    '-DCMAKE_BUILD_TYPE=' + configuration,
+                    '-DCMAKE_CONFIGURATION_TYPES=Debug;Release;Develop;RelWithDebInfo;MinSizeRel',
+                    '-DPython3_EXECUTABLE=' + sys.executable,
+                ]
                 if generator:
                     configure += ['-G', generator]
                 subprocess.run(configure, check=True, capture_output=True)
                 result = subprocess.run(['cmake', '--build', str(source / 'build'), '--config', configuration or 'Debug',
                                          '--target', 'ShaderResources.Stage'], capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                multi_config = (source / 'build/generator-mode.txt').read_text() == '1'
+                multi_config = (source / 'build/generator-mode.txt').read_text(encoding='utf-8') == '1'
                 if custom_develop_output:
                     output = develop_output
                 elif configuration and multi_config:

@@ -20,8 +20,7 @@ namespace sky::ai {
     enum class NaviMeshExportMode : uint32_t { Tiled = 0, Full, END };
 
     struct NaviMeshBuildParams {
-        static constexpr uint32_t VERSION_V1      = 1;
-        static constexpr uint32_t CURRENT_VERSION = 2;
+        static constexpr uint32_t CURRENT_VERSION = 3;
 
         NaviAgentConfig    agent;
         NaviMeshResolution resolution;
@@ -40,14 +39,28 @@ namespace sky::ai {
         std::vector<uint8_t> data;
     };
 
-    // Backend-agnostic nav mesh asset payload. Tiled mode carries addressable per-tile blobs plus build
-    // params so a pager can load a subset; Full mode carries one monolithic blob.
+    // Compact v3 header entry locating one tile Detour blob inside the SPRD product bulk section.
+    struct NaviMeshTileBulkEntry {
+        int32_t  tx         = 0;
+        int32_t  ty         = 0;
+        uint32_t layer      = 0;
+        uint64_t bulkOffset = 0;
+        uint64_t bulkSize   = 0;
+    };
+
+    // Backend-agnostic nav mesh asset v3 header + transient build payloads (Detour blobs live in SPRD bulk).
     struct NaviMeshData {
-        NaviMeshExportMode               mode = NaviMeshExportMode::Tiled;
-        NaviMeshBuildParams              params;
-        std::vector<NaviMeshTilePayload> tiles;
-        std::vector<uint8_t>             fullData;
-        std::vector<NaviOffMeshLink>     offMeshLinks;
+        NaviMeshExportMode                 mode = NaviMeshExportMode::Tiled;
+        NaviMeshBuildParams                params;
+        std::vector<NaviMeshTileBulkEntry> tileTable;
+        uint64_t                           fullDataOffset = 0;
+        uint64_t                           fullDataSize   = 0;
+        std::vector<NaviOffMeshLink>       offMeshLinks;
+        // Transient build/in-memory blobs packed into bulk via PackNaviMeshBulk; not serialized in v3 headers.
+        std::vector<NaviMeshTilePayload>   tiles;
+        std::vector<uint8_t>               fullData;
+
+        bool ValidateBulk(uint64_t bulkSize) const;
 
         void Load(BinaryInputArchive &archive);
         void Save(BinaryOutputArchive &archive) const;

@@ -75,8 +75,16 @@ class AppleExportTest(AppleProjectFixture, unittest.TestCase):
                             self.make_app(platform, configuration)
                         return SimpleNamespace(returncode=0)
 
+                    def fake_deploy(engine, proj, preset, dest, pkg_id, development=None, descriptor=None):
+                        (dest / 'configs').mkdir(parents=True, exist_ok=True)
+                        (dest / 'products').mkdir(parents=True, exist_ok=True)
+                        (dest / 'configs/modules_game.json').write_text('{"modules":[]}', encoding='utf-8')
+                        (dest / 'products/catalog.bin').write_bytes(b'SCAT')
+                        return True
+
                     with mock.patch.object(PACKAGE, 'run_cook', return_value=True), \
                             mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
+                            mock.patch.object(PACKAGE, 'deploy_runtime_resources', side_effect=fake_deploy), \
                             mock.patch.object(PACKAGE.subprocess, 'run', side_effect=native), \
                             mock.patch('builtins.print'):
                         self.assertEqual(PACKAGE.cmd_package(self.arguments()), 0)
@@ -169,7 +177,7 @@ class AppleExportTest(AppleProjectFixture, unittest.TestCase):
 
                 with mock.patch.object(PACKAGE, 'run_cook', return_value=True), \
                         mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
-                        mock.patch.object(PACKAGE, 'stage_runtime_resources') as stage, \
+                        mock.patch.object(PACKAGE, 'deploy_runtime_resources') as stage, \
                         mock.patch.object(PACKAGE.subprocess, 'run', side_effect=native), \
                         mock.patch('builtins.print'):
                     self.assertEqual(PACKAGE.cmd_package(self.arguments()), 1)
@@ -221,10 +229,10 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
         output = self.project / 'build' / platform / 'distribution'
         receipt = self.project / 'build' / platform / 'apple-stage/Debug.json'
 
-        def stage(engine, project, preset, destination, development):
+        def stage(engine, project, preset, destination, package_id, development=None, descriptor=None):
             self.events.append('stage')
             for relative, data in {'configs/modules_game.json': b'{"modules":[]}',
-                                   'products/bundles.json': b'{"bundles":[]}'}.items():
+                                   'products/catalog.bin': b'SCAT'}.items():
                 path = destination / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
@@ -234,7 +242,7 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
             self.assertFalse(build)
             self.assertTrue(archive_resources)
             (self.project / 'build' / platform / 'AppleExport.xcodeproj').mkdir(parents=True, exist_ok=True)
-            shader = self.project / 'products/shaders/Selected/distribution.json'
+            shader = self.project / 'Intermediate/shaders/Selected/distribution.json'
             shader.parent.mkdir(parents=True, exist_ok=True)
             shader.write_text('{}')
 
@@ -311,9 +319,10 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
                 self.events.append('inspect')
                 with zipfile.ZipFile(command[-2]) as archive:
                     archive.extractall(command[-1])
-                    for info in archive.infolist():
-                        path = Path(command[-1]) / info.filename
-                        path.chmod(info.external_attr >> 16 & 0o777)
+                    if os.name != 'nt':
+                        for info in archive.infolist():
+                            path = Path(command[-1]) / info.filename
+                            path.chmod(info.external_attr >> 16 & 0o777)
                 return SimpleNamespace(returncode=0, stdout='', stderr='')
             if command[:5] == ['xcrun', 'devicectl', 'device', 'install', 'app']:
                 self.events.append('install')
@@ -331,7 +340,7 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
         with mock.patch.object(PACKAGE.sys, 'platform', 'darwin'), \
                 mock.patch.object(PACKAGE.shutil, 'which', side_effect=lambda name: '/installed/' + name), \
                 mock.patch.object(PACKAGE, '_prepare', side_effect=prepare), \
-                mock.patch.object(PACKAGE, 'stage_runtime_resources', side_effect=stage), \
+                mock.patch.object(PACKAGE, 'deploy_runtime_resources', side_effect=stage), \
                 mock.patch.object(PACKAGE.subprocess, 'run', side_effect=native), \
                 mock.patch('builtins.print'):
             result = PACKAGE.cmd_apple_distribute(args)
@@ -397,7 +406,7 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
         self.assertEqual(objects.read_bytes(), b'compiled object')
         self.assertEqual(other.read_bytes(), b'other configuration')
         actual = output / 'Application.xcarchive/Products/Applications/AppleExport.app'
-        self.assertTrue((actual / 'Contents/Resources/products/bundles.json').is_file())
+        self.assertTrue((actual / 'Contents/Resources/products/catalog.bin').is_file())
         self.assertFalse((actual / 'Contents/MacOS/products').exists())
 
     def test_failures_and_adhoc_signatures_retire_old_and_partial_deliverables(self):
@@ -457,11 +466,13 @@ class AppleDistributionTest(AppleProjectFixture, unittest.TestCase):
         for override in ({}, {'CONFIGURATION': 'Release'}, {'UNLOCALIZED_RESOURCES_FOLDER_PATH': '../Outside.app'},
                          {'UNLOCALIZED_RESOURCES_FOLDER_PATH': 'unowned-directory'}):
             with self.subTest(environment=override), mock.patch.dict(os.environ, environment | override), \
-                    mock.patch.object(PACKAGE, 'stage_runtime_resources') as stage:
+                    mock.patch.object(PACKAGE, 'deploy_runtime_resources') as stage:
                 self.assertEqual(PACKAGE.cmd_stage_runtime(args), 1)
                 stage.assert_not_called()
 
     def test_archive_post_build_command_is_attached_by_the_launcher_directory(self):
+        if os.name == 'nt':
+            self.skipTest('Ninja + C compiler Apple target-directory contract runs on POSIX')
         if not shutil.which('cmake') or not shutil.which('ninja'):
             self.skipTest('CMake and Ninja are required for the target-directory contract')
         native = (self.project / 'native/CMakeLists.txt').read_text()

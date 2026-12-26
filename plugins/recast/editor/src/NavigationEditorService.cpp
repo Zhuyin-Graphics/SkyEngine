@@ -524,9 +524,19 @@ namespace sky::ai {
                 outError = "Navigation asset handler is unavailable";
                 return false;
             }
-            std::static_pointer_cast<Asset<NaviMesh>>(product)->Data() = lastBuiltData;
+            auto navAsset = std::static_pointer_cast<Asset<NaviMesh>>(product);
+            NaviMeshData         packed = lastBuiltData;
+            std::vector<uint8_t> bulk;
+            if (!PackNaviMeshBulk(packed, bulk)) {
+                outError = "Failed to pack navigation mesh bulk payloads";
+                return false;
+            }
+            navAsset->Data() = std::move(packed);
+            if (!bulk.empty()) {
+                navAsset->AddBulk(bulk.data(), bulk.size());
+            }
 
-            ProductBundleKey bundleKey = AssetBuilderManager::Get()->GetCookConfig().ResolveBundleForTarget({});
+            ProductBundleKey bundleKey = AssetBuilderManager::Get()->GetCookConfig().ResolveTarget({});
             ProductStatus    saved     = manager->SaveAsset(product, bundleKey);
             if (!saved && saved.error == ProductError::NotFound && !bundleKey.empty()) {
                 saved = manager->SaveAsset(product, {});

@@ -15,7 +15,9 @@
 #include <core/async/Task.h>
 
 #include <atomic>
+#include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sky::vegetation {
@@ -28,27 +30,45 @@ namespace sky::vegetation {
         float                           densityScale = 1.f;
     };
 
+    using TaskSubmitFn   = std::function<void(const CounterPtr<Task> &)>;
+    using CellPopulateFn = std::function<bool(int32_t, int32_t, float, VegetationCell &)>;
+
     // Off-thread cell population (deterministic placement).
     class VegetationCellTask : public Task {
     public:
-        void Setup(const IVegetationSurfaceProvider *inProvider, const VegetationPlacementConfig *inConfig,
-                   const VegetationPalette *inPalette, int32_t inCellX, int32_t inCellY, float inDensityScale,
-                   const std::vector<VegetationInstance> *inInstances = nullptr)
+        void Setup(const IVegetationSurfaceProvider      *inProvider,
+                   const VegetationPlacementConfig       *inConfig,
+                   const VegetationPalette               *inPalette,
+                   int32_t                                inCellX,
+                   int32_t                                inCellY,
+                   float                                  inDensityScale,
+                   const std::vector<VegetationInstance> *inInstances  = nullptr,
+                   CellPopulateFn                         inPopulator  = {},
+                   uint64_t                               inGeneration = 0u)
         {
             provider     = inProvider;
             config       = inConfig;
             palette      = inPalette;
             densityScale = inDensityScale;
+            populator    = std::move(inPopulator);
+            generation   = inGeneration;
+            instances.clear();
+            hasInstances = false;
+            cell         = {};
             cell.cellX   = inCellX;
             cell.cellY   = inCellY;
             if (inInstances != nullptr) {
                 instances    = *inInstances;
                 hasInstances = true;
             }
+            succeeded.store(false, std::memory_order_relaxed);
+            finished.store(false, std::memory_order_relaxed);
         }
 
         const VegetationCell &GetCell() const { return cell; }
-        bool                  IsFinished() const { return finished.load(); }
+        uint64_t              GetGeneration() const { return generation; }
+        bool                  IsFinished() const { return finished.load(std::memory_order_acquire); }
+        bool                  Succeeded() const { return succeeded.load(std::memory_order_acquire); }
 
     protected:
         bool DoWork() override;
@@ -58,15 +78,21 @@ namespace sky::vegetation {
         const VegetationPlacementConfig  *config       = nullptr;
         const VegetationPalette          *palette      = nullptr;
         float                             densityScale = 1.f;
+        CellPopulateFn                    populator;
+        uint64_t                          generation   = 0u;
         std::vector<VegetationInstance>   instances;
-        bool                              hasInstances  = false;
+        bool                              hasInstances = false;
         VegetationCell                    cell;
         std::atomic_bool                  finished{false};
+        std::atomic_bool                  succeeded{false};
     };
 
     // Per-world vegetation runtime: owns the palette/config and pages cells around a focus position.
     class VegetationSystem : public IWorldSubSystem, public IVegetationSurfaceListener, public IVegetationSystem {
     public:
+        using TaskSubmitFn   = sky::vegetation::TaskSubmitFn;
+        using CellPopulateFn = sky::vegetation::CellPopulateFn;
+
         VegetationSystem();
         ~VegetationSystem() override;
 
@@ -79,15 +105,15 @@ namespace sky::vegetation {
         // IVegetationSurfaceListener: invalidate cells overlapping a changed surface region.
         void OnVegetationSurfaceChanged(const AABB &region) override;
 
-        void SetPalette(const VegetationPalette &inPalette) override
-        {
-            palette    = inPalette;
-            hasPalette = true;
-        }
-        void SetPlacementConfig(const VegetationPlacementConfig &inConfig) override { config = inConfig; }
+        void SetPalette(const VegetationPalette &inPalette) override;
+        void SetPlacementConfig(const VegetationPlacementConfig &inConfig) override;
 
         // Asset-provided instances (e.g. imported foliage) override procedural placement for their cells.
         void SetInstances(const std::vector<VegetationInstance> &inInstances);
+
+        // Optional execution and population hooks for deterministic scheduling and failure testing.
+        void SetTaskSubmitter(TaskSubmitFn submitter) { taskSubmitter = std::move(submitter); }
+        void SetCellPopulator(CellPopulateFn populator) { cellPopulator = std::move(populator); }
 
         void SetStreamingEnabled(bool enable) override { streamingEnabled = enable; }
         void SetStreamingFocus(const Vector3 &position) override { focus = position; }
@@ -118,8 +144,10 @@ namespace sky::vegetation {
 
         uint32_t GetLoadedCellCount() const override { return static_cast<uint32_t>(loadedCells.size()); }
         uint32_t GetPendingCellCount() const { return static_cast<uint32_t>(pendingCells.size()); }
+        uint32_t GetFailedCellCount() const { return static_cast<uint32_t>(failedCells.size()); }
         const std::unordered_map<uint64_t, VegetationCell> &GetLoadedCells() const { return loadedCells; }
         bool IsCellLoaded(int32_t cellX, int32_t cellY) const override;
+        bool IsCellFailed(int32_t cellX, int32_t cellY) const;
 
         // Invalidates cells overlapping a changed surface region.
         void NotifyRegionChanged(const AABB &region) override;
@@ -130,6 +158,7 @@ namespace sky::vegetation {
 
         void  EnsureRenderAdaptor();
         void  CancelPending();
+        void  UnloadAllCells();
         void  RebuildInstancesByCell();
         float DensityScaleAt(float distanceSq) const;
 
@@ -157,6 +186,10 @@ namespace sky::vegetation {
 
         std::unordered_map<uint64_t, VegetationCell>                  loadedCells;
         std::unordered_map<uint64_t, CounterPtr<VegetationCellTask>>  pendingCells;
+        std::unordered_set<uint64_t>                                  failedCells;
+        TaskSubmitFn                                                  taskSubmitter;
+        CellPopulateFn                                                cellPopulator;
+        uint64_t                                                      surfaceGeneration = 0u;
     };
 
 } // namespace sky::vegetation

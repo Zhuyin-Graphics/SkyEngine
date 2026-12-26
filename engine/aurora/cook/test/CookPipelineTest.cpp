@@ -11,6 +11,7 @@
 #include <aurora/cook/image/ImageCookSettings.h>
 #include <aurora/cook/image/ImageSource.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <core/archive/MemoryStreamArchive.h>
@@ -285,9 +286,9 @@ TEST(CookCompressTest, Bc7BlockAlignedSize)
 TEST(CookCompressTest, AstcBlockAlignedSize)
 {
     ImageBuildConfig config;
-    config.encode    = ImageEncode::ASTC;
-    config.astcBlock = 4;
-    config.srgb      = true;
+    config.encode = ImageEncode::ASTC;
+    config.block  = 4;
+    config.srgb   = true;
 
     // 9x9 ASTC 4x4 -> ceil(9/4)^2 = 9 blocks * 16 bytes = 144.
     EXPECT_EQ(CompressOne(ResolveImageFormat(config), config, 9, 9), 144u);
@@ -297,9 +298,9 @@ TEST(CookCompressTest, AstcBlockAlignedSize)
 TEST(CookCompressTest, Astc8x8Format)
 {
     ImageBuildConfig config;
-    config.encode    = ImageEncode::ASTC;
-    config.astcBlock = 8;
-    config.srgb      = false;
+    config.encode = ImageEncode::ASTC;
+    config.block  = 8;
+    config.srgb   = false;
 
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::ASTC_8x8_UNORM_BLOCK);
     // 8x8 -> 1 block * 16 bytes.
@@ -358,54 +359,49 @@ TEST(CookAssetWriterTest, WriteCompressed)
 }
 #endif
 
-TEST(CookConfigTest, LoadJsonAndResolve)
+TEST(CookConfigTest, LoadCookTargetsAndResolveInheritedImageSettings)
 {
-    const char *json =
-        R"({"defaultBundle":"tex_pc","bundles":{"tex_pc":{"encode":"BC7","srgb":true,"maxSize":2048,"generateMip":true},"tex_mobile":{"encode":"ASTC","block":8,"srgb":true,"maxSize":1024,"generateMip":true}}})";
-    std::vector<uint8_t> bytes(json, json + std::strlen(json));
+    CookConfig cookCfg;
+    std::string err;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "base": { "abstract": true, "image": { "encode": "NONE", "srgb": true, "maxSize": 2048, "generateMip": true } },
+        "windows": { "extends": "base", "image": { "encode": "BC7" } },
+        "android": { "extends": "base", "image": { "encode": "ASTC", "block": 8, "maxSize": 1024 } }
+      }
+    })", &err)) << err;
 
-    IMemoryArchive   in(bytes.data(), bytes.size());
-    JsonInputArchive archive(in);
-
-    ImageBuildPresets presets;
-    presets.LoadJson(archive);
-
-    ASSERT_EQ(presets.bundles.size(), 2u);
-
-    std::string             key;
-    const ImageBuildConfig *cfg = presets.Resolve("tex_mobile", key);
+    AuroraImageBuilder builder;
+    Any                resolved;
+    ASSERT_TRUE(builder.ResolveSettings(cookCfg, "android", {}, resolved, err)) << err;
+    const auto *cfg = resolved.GetAsConst<ImageCookSettings>();
     ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(key, "tex_mobile");
     EXPECT_EQ(cfg->encode, ImageEncode::ASTC);
-    EXPECT_EQ(cfg->astcBlock, 8u);
+    EXPECT_EQ(cfg->block, 8u);
+    EXPECT_EQ(cfg->maxSize, 1024u);
+    EXPECT_TRUE(cfg->srgb);
+    EXPECT_TRUE(cfg->generateMip);
     EXPECT_EQ(ResolveImageFormat(*cfg), PixelFormat::ASTC_8x8_SRGB_BLOCK);
 
-    cfg = presets.Resolve("missing", key);
-    ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(key, "tex_pc");
-
-    cfg = presets.Resolve("", key);
-    ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(key, "tex_pc");
+    Any winResolved;
+    ASSERT_TRUE(builder.ResolveSettings(cookCfg, "windows", {}, winResolved, err)) << err;
+    const auto *winCfg = winResolved.GetAsConst<ImageCookSettings>();
+    ASSERT_NE(winCfg, nullptr);
+    EXPECT_EQ(winCfg->encode, ImageEncode::BC7);
+    EXPECT_EQ(winCfg->maxSize, 2048u);
 }
 
 TEST(CookConfigTest, AuroraImageBuilderDescribeSettings)
 {
-    namespace fs = std::filesystem;
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "windows": { "image": { "encode": "BC7", "srgb": true, "maxSize": 2048, "generateMip": true } }
+      }
+    })"));
 
-    const fs::path dir = "aurora_img_settings_tmp";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    {
-        std::ofstream out(dir / "image_build_presets.json");
-        out << R"({"defaultBundle":"tex_pc","bundles":{"common":{"encode":"NONE"},"tex_pc":{"encode":"BC7","srgb":true,"maxSize":2048,"generateMip":true}}})";
-    }
-
-    AuroraImageBuilder  builder;
-    NativeFileSystemPtr settingsFs = new NativeFileSystem(dir.string());
-    builder.LoadConfig(settingsFs);
-
-    const auto settings = builder.DescribeSettings("tex_pc");
+    AuroraImageBuilder builder;
+    const auto         settings = builder.DescribeSettings(cookCfg, "windows", {});
     ASSERT_FALSE(settings.empty());
     const auto find = [&settings](const std::string &key) {
         for (const auto &[k, v] : settings) {
@@ -419,31 +415,30 @@ TEST(CookConfigTest, AuroraImageBuilderDescribeSettings)
     EXPECT_EQ(find("srgb"), "true");
     EXPECT_EQ(find("maxSize"), "2048");
     EXPECT_EQ(find("generateMip"), "true");
-
-    // Unknown bundle falls back to the default bundle's settings (non-empty).
-    EXPECT_FALSE(builder.DescribeSettings("missing").empty());
-
-    // A builder with no loaded presets reports nothing.
-    AuroraImageBuilder empty;
-    EXPECT_TRUE(empty.DescribeSettings("tex_pc").empty());
-
-    fs::remove_all(dir);
+    EXPECT_EQ(find("block"), "4");
 }
 
-TEST(CookConfigTest, ImageBuildConfigApplyOverride)
+TEST(CookConfigTest, ImageCookSettingsRejectsUnknownKeysAndInvalidBlock)
 {
-    ImageBuildConfig config;
-    config.encode      = ImageEncode::ASTC;
-    config.astcBlock   = 4;
-    config.maxSize     = 1024;
-    config.generateMip = true;
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "android": { "image": { "encode": "ASTC", "block": 4, "maxSize": 1024, "generateMip": true } }
+      }
+    })"));
 
-    config.ApplyOverride({{"maxSize", "512"}, {"generateMip", "false"}, {"block", "8"}, {"unknown", "x"}});
+    AuroraImageBuilder builder;
+    std::string        err;
+    const Any          resolved = builder.MakeSettings(cookCfg, "android", {{"maxSize", "512"}, {"generateMip", "false"}, {"block", "8"}}, &err);
+    const auto        *cfg      = resolved.GetAsConst<ImageCookSettings>();
+    ASSERT_NE(cfg, nullptr) << err;
+    EXPECT_EQ(cfg->maxSize, 512u);
+    EXPECT_FALSE(cfg->generateMip);
+    EXPECT_EQ(cfg->block, 8u);
+    EXPECT_EQ(cfg->encode, ImageEncode::ASTC);
 
-    EXPECT_EQ(config.maxSize, 512u);
-    EXPECT_FALSE(config.generateMip);
-    EXPECT_EQ(config.astcBlock, 8u);
-    EXPECT_EQ(config.encode, ImageEncode::ASTC); // unset key keeps the preset value
+    EXPECT_EQ(builder.MakeSettings(cookCfg, "android", {{"unknownKey", "x"}}, &err).Data(), nullptr);
+    EXPECT_EQ(builder.MakeSettings(cookCfg, "android", {{"block", "5"}}, &err).Data(), nullptr);
 }
 
 TEST(CookConfigTest, AstcBlockResolveFormat)
@@ -452,76 +447,62 @@ TEST(CookConfigTest, AstcBlockResolveFormat)
     config.encode = ImageEncode::ASTC;
     config.srgb   = false;
 
-    config.astcBlock = 4;
+    config.block = 4;
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::ASTC_4x4_UNORM_BLOCK);
-    config.astcBlock = 6;
+    config.block = 6;
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::ASTC_6x6_UNORM_BLOCK);
-    config.astcBlock = 8;
+    config.block = 8;
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::ASTC_8x8_UNORM_BLOCK);
 
-    config.srgb      = true;
-    config.astcBlock = 6;
+    config.srgb  = true;
+    config.block = 6;
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::ASTC_6x6_SRGB_BLOCK);
 }
 
 TEST(CookConfigTest, ImageBuilderReflectedSettings)
 {
-    namespace fs = std::filesystem;
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "android": { "image": { "encode": "ASTC", "block": 4, "srgb": true, "quality": "FAST", "maxSize": 1024, "generateMip": true } }
+      }
+    })"));
 
-    const fs::path dir = "aurora_img_reflect_tmp";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    {
-        std::ofstream out(dir / "image_build_presets.json");
-        out << R"({"defaultBundle":"tex_pc","bundles":{"tex_mobile":{"encode":"ASTC","block":4,"srgb":true,"quality":"FAST","maxSize":1024,"generateMip":true}}})";
-    }
-
-    AuroraImageBuilder  builder;
-    NativeFileSystemPtr settingsFs = new NativeFileSystem(dir.string());
-    builder.LoadConfig(settingsFs);
-
+    AuroraImageBuilder builder;
     ASSERT_NE(builder.GetSettingsType(), nullptr);
 
-    const auto preset = builder.MakeSettings("tex_mobile", {});
+    const auto preset = builder.MakeBaselineSettings(cookCfg, "android");
     ASSERT_NE(preset.Data(), nullptr);
     const auto *values = preset.GetAsConst<ImageCookSettings>();
     ASSERT_NE(values, nullptr);
     EXPECT_EQ(values->encode, ImageEncode::ASTC);
     EXPECT_EQ(values->maxSize, 1024u);
 
-    // No difference from the preset -> empty sparse override.
-    EXPECT_TRUE(builder.DiffSettings("tex_mobile", preset).empty());
+    // No difference from the target baseline -> empty sparse override.
+    EXPECT_TRUE(builder.DiffSettings(cookCfg, "android", preset).empty());
 
     // A changed field yields only that key.
     auto edited        = *values;
     edited.maxSize     = 512;
     edited.generateMip = false;
-    const auto diff    = builder.DiffSettings("tex_mobile", Any(edited));
+    const auto diff    = builder.DiffSettings(cookCfg, "android", Any(edited));
     EXPECT_EQ(diff.at("maxSize"), "512");
     EXPECT_EQ(diff.at("generateMip"), "false");
     EXPECT_EQ(diff.size(), 2u);
-
-    fs::remove_all(dir);
 }
 
 TEST(CookConfigTest, AuroraImageBuilderDescribeSettingsOverride)
 {
-    namespace fs = std::filesystem;
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "android": { "image": { "encode": "ASTC", "block": 4, "srgb": true, "quality": "FAST", "maxSize": 1024, "generateMip": true } }
+      }
+    })"));
 
-    const fs::path dir = "aurora_img_override_tmp";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    {
-        std::ofstream out(dir / "image_build_presets.json");
-        out << R"({"defaultBundle":"tex_pc","bundles":{"tex_mobile":{"encode":"ASTC","block":4,"srgb":true,"quality":"MEDIUM","maxSize":1024,"generateMip":true}}})";
-    }
-
-    AuroraImageBuilder  builder;
-    NativeFileSystemPtr settingsFs = new NativeFileSystem(dir.string());
-    builder.LoadConfig(settingsFs);
-
-    const auto eff  = builder.DescribeSettings("tex_mobile", {{"maxSize", "512"}, {"generateMip", "false"}});
-    const auto find = [&eff](const std::string &key) {
+    AuroraImageBuilder builder;
+    const auto         eff  = builder.DescribeSettings(cookCfg, "android", {{"maxSize", "512"}, {"generateMip", "false"}});
+    const auto         find = [&eff](const std::string &key) {
         for (const auto &[k, v] : eff) {
             if (k == key) {
                 return v;
@@ -531,47 +512,39 @@ TEST(CookConfigTest, AuroraImageBuilderDescribeSettingsOverride)
     };
     EXPECT_EQ(find("maxSize"), "512");
     EXPECT_EQ(find("generateMip"), "false");
-    EXPECT_EQ(find("encode"), "ASTC"); // unset key keeps the preset
-    EXPECT_EQ(find("astcBlock"), "4"); // unset key keeps the preset
-
-    fs::remove_all(dir);
+    EXPECT_EQ(find("encode"), "ASTC");
+    EXPECT_EQ(find("block"), "4");
 }
 
-TEST(CookConfigTest, OverrideBeatsPresetAndPerBundleFormats)
+TEST(CookConfigTest, OverrideBeatsTargetBaselineAndPerTargetFormats)
 {
-    namespace fs = std::filesystem;
-
-    const fs::path dir = "aurora_img_override_beats_tmp";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    {
-        std::ofstream out(dir / "image_build_presets.json");
-        out << R"({"defaultBundle":"tex_pc","bundles":{"tex_pc":{"encode":"BC7","srgb":true,"maxSize":2048,"generateMip":true},"tex_mobile":{"encode":"ASTC","block":4,"srgb":true,"maxSize":1024,"generateMip":true}}})";
-    }
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "windows": { "image": { "encode": "BC7", "srgb": true, "maxSize": 2048, "generateMip": true } },
+        "android": { "image": { "encode": "ASTC", "block": 4, "srgb": true, "maxSize": 1024, "generateMip": true } }
+      }
+    })"));
 
     AuroraImageBuilder builder;
-    builder.LoadConfig(new NativeFileSystem(dir.string()));
 
-    // Asset override wins over the preset for the keys it sets; unset keys keep the preset.
-    const auto  effective = builder.MakeSettings("tex_pc", {{"encode", "ASTC"}, {"block", "6"}, {"maxSize", "512"}});
+    // Asset override wins over the target baseline for the keys it sets; unset keys keep baseline.
+    const auto  effective = builder.MakeSettings(cookCfg, "windows", {{"encode", "ASTC"}, {"block", "6"}, {"maxSize", "512"}});
     const auto *values    = effective.GetAsConst<ImageCookSettings>();
     ASSERT_NE(values, nullptr);
-    EXPECT_EQ(values->encode, ImageEncode::ASTC); // overrides the preset BC7
+    EXPECT_EQ(values->encode, ImageEncode::ASTC);
     EXPECT_EQ(values->block, 6u);
     EXPECT_EQ(values->maxSize, 512u);
-    EXPECT_TRUE(values->generateMip); // unset -> preset
+    EXPECT_TRUE(values->generateMip);
 
-    // One source, two bundles -> BC7 and ASTC products that share the source uuid (per-bundle outputs).
-    const auto  pcAny     = builder.MakeSettings("tex_pc", {});
-    const auto  mobileAny = builder.MakeSettings("tex_mobile", {});
+    const auto  pcAny     = builder.MakeBaselineSettings(cookCfg, "windows");
+    const auto  mobileAny = builder.MakeBaselineSettings(cookCfg, "android");
     const auto *pc        = pcAny.GetAsConst<ImageCookSettings>();
     const auto *mobile    = mobileAny.GetAsConst<ImageCookSettings>();
     ASSERT_NE(pc, nullptr);
     ASSERT_NE(mobile, nullptr);
     EXPECT_EQ(pc->encode, ImageEncode::BC7);
     EXPECT_EQ(mobile->encode, ImageEncode::ASTC);
-
-    fs::remove_all(dir);
 }
 
 TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreservesHdrFormat)
@@ -587,31 +560,31 @@ TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreser
         }
     } cleanup{directory};
     NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
-    {
-        std::ofstream config(directory / "image_build_presets.json");
-        config << R"({"defaultBundle":"color_marker","bundles":{"color_marker":{"encode":"NONE","srgb":true,"generateMip":false}}})";
-    }
-    auto source = MakeKtx1();
+    auto                source = MakeKtx1();
     {
         std::ofstream output(directory / "source.ktx", std::ios::binary);
         output.write(reinterpret_cast<const char *>(source.data()), source.size());
     }
     auto *manager = AssetManager::Get();
     manager->RegisterAssetHandler<Texture>();
-    manager->AddAssetProductBundle(new HashedAssetBundle(files, "color_marker"));
+    manager->AddAssetProductBundle(new AssetProductBundle(files, "color_marker"));
     AuroraImageBuilder builder;
-    builder.LoadConfig(files);
-    uint32_t seed = 88010;
+    uint32_t           seed = 88010;
     for (const bool mip : {false, true})
         for (const bool srgb : {false, true}) {
+            ImageCookSettings settings;
+            settings.encode      = ImageEncode::NONE;
+            settings.srgb        = srgb;
+            settings.generateMip = mip;
+
             AssetBuildRequest request;
-            request.file            = files->OpenFile("source.ktx");
-            request.assetInfo       = new AssetSourceInfo();
-            request.assetInfo->uuid = Uuid::CreateWithSeed(seed++);
-            request.assetInfo->path = FilePath("source.ktx");
-            request.assetInfo->ext  = ".ktx";
-            request.target          = "color_marker";
-            request.settings        = {{"srgb", srgb ? "true" : "false"}, {"generateMip", mip ? "true" : "false"}};
+            request.file             = files->OpenFile("source.ktx");
+            request.assetInfo        = new AssetSourceInfo();
+            request.assetInfo->uuid  = Uuid::CreateWithSeed(seed++);
+            request.assetInfo->path  = FilePath("source.ktx");
+            request.assetInfo->ext   = ".ktx";
+            request.target           = "color_marker";
+            request.resolvedSettings = Any(settings);
             AssetBuildResult result;
             builder.Request(request, result);
             ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
@@ -628,13 +601,18 @@ TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreser
         const char pixel[]{char(128), char(64), char(32), char(129)};
         hdr.write(pixel, 4);
     }
+    ImageCookSettings hdrSettings;
+    hdrSettings.encode      = ImageEncode::NONE;
+    hdrSettings.srgb        = true;
+    hdrSettings.generateMip = false;
     AssetBuildRequest request;
-    request.file            = files->OpenFile("source.hdr");
-    request.assetInfo       = new AssetSourceInfo();
-    request.assetInfo->uuid = Uuid::CreateWithSeed(seed);
-    request.assetInfo->path = FilePath("source.hdr");
-    request.assetInfo->ext  = ".hdr";
-    request.target          = "color_marker";
+    request.file             = files->OpenFile("source.hdr");
+    request.assetInfo        = new AssetSourceInfo();
+    request.assetInfo->uuid  = Uuid::CreateWithSeed(seed);
+    request.assetInfo->path  = FilePath("source.hdr");
+    request.assetInfo->ext   = ".hdr";
+    request.target           = "color_marker";
+    request.resolvedSettings = Any(hdrSettings);
     AssetBuildResult result;
     builder.Request(request, result);
     ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
@@ -659,12 +637,8 @@ TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
         }
     } cleanup{directory};
 
-    NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
-    {
-        std::ofstream config(directory / "image_build_presets.json");
-        config << R"({"defaultBundle":"bc7_test","bundles":{"bc7_test":{"encode":"BC7","srgb":true,"generateMip":false}}})";
-    }
-    const auto source = MakeKtx1();
+    NativeFileSystemPtr files  = new NativeFileSystem(FilePath(directory));
+    const auto          source = MakeKtx1();
     {
         std::ofstream output(directory / "source.ktx", std::ios::binary);
         output.write(reinterpret_cast<const char *>(source.data()), static_cast<std::streamsize>(source.size()));
@@ -672,17 +646,22 @@ TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
 
     auto *manager = AssetManager::Get();
     manager->RegisterAssetHandler<Texture>();
-    manager->AddAssetProductBundle(new HashedAssetBundle(files, "bc7_test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(files, "bc7_test"));
     AuroraImageBuilder builder;
-    builder.LoadConfig(files);
+
+    ImageCookSettings bc7Settings;
+    bc7Settings.encode      = ImageEncode::BC7;
+    bc7Settings.srgb        = true;
+    bc7Settings.generateMip = false;
 
     AssetBuildRequest request;
-    request.file            = files->OpenFile("source.ktx");
-    request.assetInfo       = new AssetSourceInfo();
-    request.assetInfo->uuid = Uuid::Create();
-    request.assetInfo->path = FilePath("source.ktx");
-    request.assetInfo->ext  = ".ktx";
-    request.target          = "bc7_test";
+    request.file             = files->OpenFile("source.ktx");
+    request.assetInfo        = new AssetSourceInfo();
+    request.assetInfo->uuid  = Uuid::Create();
+    request.assetInfo->path  = FilePath("source.ktx");
+    request.assetInfo->ext   = ".ktx";
+    request.target           = "bc7_test";
+    request.resolvedSettings = Any(bc7Settings);
     AssetBuildResult result;
     builder.Request(request, result);
     EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
@@ -711,10 +690,6 @@ TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression
 
     NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
     {
-        std::ofstream config(directory / "image_build_presets.json");
-        config << R"({"defaultBundle":"hdr_astc","bundles":{"hdr_astc":{"encode":"ASTC","block":4,"quality":"FAST","srgb":true,"generateMip":false},"hdr_bc7":{"encode":"BC7","quality":"FAST","srgb":true,"generateMip":false}}})";
-    }
-    {
         std::ofstream hdr(directory / "env.hdr", std::ios::binary);
         hdr << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n";
         for (int i = 0; i < 4; ++i) {
@@ -725,18 +700,24 @@ TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression
 
     auto *manager = AssetManager::Get();
     manager->RegisterAssetHandler<Texture>();
-    manager->AddAssetProductBundle(new HashedAssetBundle(files, "hdr_astc"));
-    manager->AddAssetProductBundle(new HashedAssetBundle(files, "hdr_bc7"));
-    builder.LoadConfig(files);
+    manager->AddAssetProductBundle(new AssetProductBundle(files, "hdr_astc"));
+    manager->AddAssetProductBundle(new AssetProductBundle(files, "hdr_bc7"));
+
+    ImageCookSettings astcSettings;
+    astcSettings.encode      = ImageEncode::ASTC;
+    astcSettings.block       = 4;
+    astcSettings.quality     = Quality::FAST;
+    astcSettings.srgb        = true;
+    astcSettings.generateMip = false;
 
     AssetBuildRequest request;
-    request.file            = files->OpenFile("env.hdr");
-    request.assetInfo       = new AssetSourceInfo();
-    request.assetInfo->uuid = Uuid::Create();
-    request.assetInfo->path = FilePath("env.hdr");
-    request.assetInfo->ext  = ".hdr";
-    request.target          = "windows";
-    request.bundle          = "hdr_astc";
+    request.file             = files->OpenFile("env.hdr");
+    request.assetInfo        = new AssetSourceInfo();
+    request.assetInfo->uuid  = Uuid::Create();
+    request.assetInfo->path  = FilePath("env.hdr");
+    request.assetInfo->ext   = ".hdr";
+    request.target           = "hdr_astc";
+    request.resolvedSettings = Any(astcSettings);
     AssetBuildResult result;
     builder.Request(request, result);
     ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
@@ -747,15 +728,21 @@ TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression
     ASSERT_TRUE(cooked->IsLoaded());
     EXPECT_EQ(cooked->Data().format, PixelFormat::RGBA32_SFLOAT);
 
-    // HDR must also succeed under a BC7 bundle preset on platforms without ISPC BC7 support.
+    // HDR must also succeed under a BC7 target config on platforms without ISPC BC7 support.
+    ImageCookSettings bc7Settings;
+    bc7Settings.encode      = ImageEncode::BC7;
+    bc7Settings.quality     = Quality::FAST;
+    bc7Settings.srgb        = true;
+    bc7Settings.generateMip = false;
+
     AssetBuildRequest bc7Request;
-    bc7Request.file            = files->OpenFile("env.hdr");
-    bc7Request.assetInfo       = new AssetSourceInfo();
-    bc7Request.assetInfo->uuid = Uuid::Create();
-    bc7Request.assetInfo->path = FilePath("env.hdr");
-    bc7Request.assetInfo->ext  = ".hdr";
-    bc7Request.target          = "windows";
-    bc7Request.bundle          = "hdr_bc7";
+    bc7Request.file             = files->OpenFile("env.hdr");
+    bc7Request.assetInfo        = new AssetSourceInfo();
+    bc7Request.assetInfo->uuid  = Uuid::Create();
+    bc7Request.assetInfo->path  = FilePath("env.hdr");
+    bc7Request.assetInfo->ext   = ".hdr";
+    bc7Request.target           = "hdr_bc7";
+    bc7Request.resolvedSettings = Any(bc7Settings);
     AssetBuildResult bc7Result;
     builder.Request(bc7Request, bc7Result);
     ASSERT_EQ(bc7Result.retCode, AssetBuildRetCode::SUCCESS) << bc7Result.error;
@@ -769,11 +756,11 @@ TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression
     auto hdrObj  = ImageObject::CreateImage2D(4, 4, PixelFormat::RGBA32_SFLOAT);
     auto compObj = CompressedImage::CreateFromImageObject(hdrObj, PixelFormat::ASTC_4x4_UNORM_BLOCK);
     ImageCompressor::Payload payload;
-    payload.image             = hdrObj;
-    payload.compressed        = compObj;
-    payload.config.encode     = ImageEncode::ASTC;
-    payload.config.astcBlock  = 4;
-    payload.mip               = 0;
+    payload.image         = hdrObj;
+    payload.compressed    = compObj;
+    payload.config.encode = ImageEncode::ASTC;
+    payload.config.block  = 4;
+    payload.mip           = 0;
     ImageCompressor compressor(payload);
     compressor.DoWork();
     EXPECT_FALSE(compressor.HasSucceeded());

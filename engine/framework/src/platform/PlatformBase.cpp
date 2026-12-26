@@ -9,6 +9,18 @@
 
 namespace sky {
 
+    std::string PlatformBase::GetUserDataPath() const
+    {
+        std::string internal = GetInternalPath();
+        if (internal.empty()) {
+            return {};
+        }
+        if (internal.back() != '/' && internal.back() != '\\') {
+            internal += '/';
+        }
+        return internal;
+    }
+
     std::string PlatformBase::GetCachePath() const
     {
         const std::string internal = GetInternalPath();
@@ -39,9 +51,25 @@ namespace sky {
             return cachedBundleFileSystem;
         }
         cachedBundlePath       = path;
-        cachedBundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(path)));
+        cachedBundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(FilePath(path), true)));
         bundleFileSystemCached = true;
         return cachedBundleFileSystem;
+    }
+
+    FileSystemPtr PlatformBase::GetUserDataFileSystem()
+    {
+        const auto path = GetUserDataPath();
+        if (path.empty()) {
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(userDataFileSystemMutex);
+        if (userDataFileSystemCached && cachedUserDataPath == path) {
+            return cachedUserDataFileSystem;
+        }
+        cachedUserDataPath       = path;
+        cachedUserDataFileSystem = NativeFileSystem::Create(FilePath(path));
+        userDataFileSystemCached = true;
+        return cachedUserDataFileSystem;
     }
 
     std::string Platform::GetPlatformNameByType(PlatformType type)
@@ -112,6 +140,11 @@ namespace sky {
         return platform != nullptr ? platform->GetUserConfigPath() : std::string{};
     }
 
+    std::string Platform::GetUserDataPath() const
+    {
+        return platform != nullptr ? platform->GetUserDataPath() : std::string{};
+    }
+
     std::string Platform::GetCachePath() const
     {
         return platform != nullptr ? platform->GetCachePath() : std::string{};
@@ -140,6 +173,11 @@ namespace sky {
     FileSystemPtr Platform::GetBundleFileSystem() const
     {
         return platform->GetBundleFileSystem();
+    }
+
+    FileSystemPtr Platform::GetUserDataFileSystem() const
+    {
+        return platform != nullptr ? platform->GetUserDataFileSystem() : FileSystemPtr{};
     }
 
     bool Platform::RunCmd(const std::string &str, std::string &out) const

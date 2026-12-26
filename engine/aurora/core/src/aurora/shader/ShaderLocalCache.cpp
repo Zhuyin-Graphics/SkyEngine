@@ -1,6 +1,6 @@
 #include <aurora/shader/ShaderLocalCache.h>
 
-#include "ShaderEnvironmentJson.h"
+#include <aurora/shader/ShaderDistribution.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <core/logger/Logger.h>
 

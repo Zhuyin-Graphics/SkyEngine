@@ -75,7 +75,8 @@ include("@ROOT@/cmake/plugin_switches.cmake")
                        'add_library(EditorWidgets INTERFACE)\nadd_custom_target(SandboxEditor)\n',
         }
         for directory in ('audio', 'ui', 'physics', 'network', 'navigation', 'terrain',
-                          'vegetation', 'script', 'mcp', 'particle', 'particle/editor', 'weather',
+                          'vegetation', 'script', 'mcp', 'particle', 'particle/editor',
+                          'weather', 'weather/editor',
                           'content/editor', 'content/assets', 'content/adaptor', 'sandbox/test'):
             stubs[directory] = ''
         for directory, body in stubs.items():
@@ -145,7 +146,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                                      ['Animation.Assets.Static', 'Framework', 'Aurora.Renderer.Interface'])
                 if builder:
                     self.assertEqual(targets['Animation.Builder.Static'][2].split(';'),
-                                     ['Animation.Assets.Static', 'Framework'])
+                                     ['Animation.Authoring.Static', 'Animation.Assets.Static', 'Framework'])
                 if editor:
                     self.assertEqual(targets['Animation.Editor.Static'][2].split(';'),
                                      ['Animation.Assets.Static', 'EditorCore', 'EditorUi',
@@ -169,7 +170,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                 ownership = (root / 'build/source-ownership.txt').read_text()
                 self.assertNotIn('/plugins/animation/', ownership)
                 records = [line.split(' | ', 1) for line in ownership.splitlines()]
-                for source in ('GraphDefinition.cpp', 'GraphInstance.cpp'):
+                for source in ('GraphDefinition.cpp', 'AnimationWorkspace.cpp', 'CompiledProgram.cpp'):
                     expected_path = (root / 'engine/animation/core/src/graph' / source).resolve().as_posix()
                     if os.name == 'nt':
                         expected_path = expected_path.lower()

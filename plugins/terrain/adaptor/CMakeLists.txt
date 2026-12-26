@@ -20,7 +20,6 @@ sky_add_library(TARGET Terrain.Adaptor STATIC
         Framework
         Aurora.Core.Static
         Aurora.Adaptor.Static
-        Aurora.ShaderCompiler.Static
 )
 
 sky_add_module(TARGET Terrain.AuroraRender

@@ -16,7 +16,7 @@ TEST(AnimationClipSource, PollOwnsExactSnapshotAfterSourceAndRequestAreReleased)
     {
         NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(root));
         auto               *manager = AssetManager::Get();
-        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "clip-source-test"));
+        manager->AddAssetProductBundle(new AssetProductBundle(fs, "clip-source-test"));
 
         const auto id      = Uuid::Create();
         const auto product = std::static_pointer_cast<Asset<AnimationClip>>(manager->CreateBuildAsset(id, Name("AnimationClip")));

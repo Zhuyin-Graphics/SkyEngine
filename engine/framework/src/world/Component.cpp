@@ -20,11 +20,16 @@ namespace sky {
                 if (!ref.uuid || ref.type.empty()) {
                     continue;
                 }
-                const bool exists = std::any_of(out.begin(), out.end(), [&](const ComponentAssetReference &existing) {
-                    return existing.uuid == ref.uuid && existing.type == ref.type;
-                });
-                if (!exists) {
-                    out.push_back({ref.uuid, ref.type});
+                bool merged = false;
+                for (auto &existing : out) {
+                    if (existing.uuid == ref.uuid && existing.type == ref.type) {
+                        existing.isSoft = existing.isSoft && ref.isSoft;
+                        merged          = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    out.push_back({ref.uuid, ref.type, ref.isSoft});
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define SkyEngine's render-agnostic terrain interface (`engine/terrain`: `Terrain`), plugin asset, procedural generation, and LOD-aware streaming runtime (`plugins/terrain`: `Terrain.Static`, `TerrainRender`), offline builder (`TerrainBuilder.Static` / `SkyTerrain.Builder`), and cross-subsystem physics and navigation bridges (`TerrainPhysics`, `NavigationTerrain`), governed by `SKY_BUILD_TERRAIN`.
+Define SkyEngine's render-agnostic terrain interface (`engine/terrain`: `Terrain`), plugin asset/metadata, procedural generation, and LOD-aware streaming runtime (`plugins/terrain`: `Terrain.Assets.Static`, `Terrain.Metadata`, `Terrain.Static`, `TerrainRender`), offline builder (`TerrainBuilder.Static` / `SkyTerrain.Builder`), cross-subsystem physics and navigation bridges (`TerrainPhysics`, `NavigationTerrain`), and Aurora clipmap/GPU-driven terrain rendering, governed by `SKY_BUILD_TERRAIN`.
 ## Requirements
 ### Requirement: Render-Agnostic Terrain Interface, World Addressing & CPU Queries
 
@@ -15,16 +15,16 @@ Define SkyEngine's render-agnostic terrain interface (`engine/terrain`: `Terrain
 
 ### Requirement: Tiled Multi-LOD Terrain Assets, Logic-Only Components & Procedural Generation
 
-`plugins/terrain` (`Terrain.Static` / `TerrainRender`) SHALL provide binary round-trippable `TerrainAsset` carrying `TerrainMeta`, an addressable tile manifest (coordinate, bounds, height range, available LODs, and `hasData` hole flag), per-tile multi-level halved LOD chains (`tileSize >> L`), and RGBA8 splatmap tiles (`ceil(layerCount / 4)` per terrain tile), alongside plain-data reflected `TerrainComponent` (`TerrainComponentData`) and render-free clipmap `TerrainLodDesc` data. `TerrainTileGenerateTask` and `TerrainBuilder.Static` / `SkyTerrain.Builder` SHALL share one render-free, off-thread, deterministic seeded world-space generator (layered noise with octaves, frequency, amplitude, lacunarity, gain, optional domain warp and ridged layers; normalized slope/height splatmap rules; and LOD0-downsampled coarse LODs) producing seamless, byte-identical tiles offline and on demand regardless of order or concurrency.
+`plugins/terrain` (`Terrain.Assets.Static` / `Terrain.Metadata` / `Terrain.Static` / `TerrainRender`) SHALL provide `TerrainAsset` v2 (retiring v1 completely): the `SPRD v3` Header SHALL carry `version = 2`, `TerrainMeta`, the addressable `TerrainTileManifest` (coordinate, bounds, height range, available LODs, and serialized `hasData` hole flag), and per-tile per-LOD Bulk slice descriptors (`heightSlice{offset, size}`, `splatSlices[]`), while all per-tile multi-level halved LOD heightmap (`tileSize >> L`) and RGBA8 splatmap (`ceil(layerCount / 4)`) byte buffers SHALL reside strictly in `SPRD v3` Bulk validated by `ValidateProductBulk`. `TerrainSystem::Setup` SHALL retain `TerrainAssetPtr` and `TerrainTileLoadTask` SHALL read only the requested `(coord, lod)` slices on demand via `AssetBase::ReadBulk` rather than keeping all tile payloads inline in RAM. `Terrain.Metadata` SHALL register reflected `TerrainComponent` (`TerrainComponentData`, omitting unused raw `source` UUID) and the `"Terrain"` persistent world-subsystem schema (`TerrainRender` registering its runtime factory in `WorldSubSystemRegistry`). `TerrainTileGenerateTask` (always finalizing `finished` and `succeeded` atomically even on invalid inputs) and `TerrainBuilder.Static` / `SkyTerrain.Builder` (sharing unified `IsValidTerrainHeightFormat`/`TryParseTerrainHeightFormat`/`ValidateTerrainSource` and `bool ToGenerateConfig` that never writes `TerrainHeightFormat::END`, with `TerrainMeta::GetHeightSampleSize()` returning `0` on invalid formats, failing closed on malformed `.terrain` JSON, pre-cast out-of-range `TerrainHeightFormat`, and overflowing `vertexSize * vertexSize` counts) SHALL share one render-free, off-thread, deterministic seeded world-space generator producing seamless, byte-identical tiles offline and on demand regardless of order or concurrency, and `SkyTerrain.Builder` SHALL register a headless `TerrainComponent` cook geometry collector (plus `CollectCookInputs`) in `NaviCookGeometryRegistry`.
 
-#### Scenario: Seeded generator produces seamless order-independent LOD chains identically offline and on demand
+#### Scenario: Terrain v2 Bulk split streams requested LOD slices on demand and feeds headless NavMesh baking
 
-- **WHEN** adjacent tiles are generated offline via `SkyTerrain.Builder` and on demand during runtime streaming in different orders or concurrently with the same seed and `TerrainGenerateConfig`
-- **THEN** shared tile borders match seamlessly, every tile's height, normalized RGBA8 splatmap, and halved LOD chain are byte-identical across offline and runtime modes, and `TerrainAsset` binary serialization round-trips without loss
+- **WHEN** `SkyTerrain.Builder` cooks a `.terrain` asset into `SPRD v3`, `TerrainSystem` pages a subset of `(coord, lod)` tiles from the asset, or `NaviMeshBuilder` bakes navigation over a World with `TerrainComponent`
+- **THEN** tile heightmaps and splatmaps live exclusively in `SPRD v3` Bulk (retiring v1), `TerrainTileLoadTask` loads only requested slices via `ReadBulk`, `hasData` persists losslessly, `"Terrain"` registers in `WorldSubSystemRegistry`, and `SkyTerrain.Builder` supplies clipped LOD0 triangles to `NaviCookGeometryRegistry` headlessly
 
 ### Requirement: Per-World LOD-Aware Proximity Paging & Asynchronous Prefetch
 
-`TerrainSystem` (`IWorldSubSystem`, `ITerrainSystem`) SHALL isolate tile manifests, loaded `(coord, lod)` sets, and pending sets per World, paging each LOD level within growing per-LOD annuli using load/unload radius hysteresis around a settable focus position while never loading `hasData = false` hole tiles. `TerrainTileLoadTask` SHALL prepare or generate tile payloads asynchronously off-tick, apply completed payloads on the main thread within a configurable per-tick budget, cancel pending loads that drift beyond the unload radius before application, tolerate missing payloads without error, and invalidate loaded tiles whenever terrain data or manifests change.
+`TerrainSystem` (`IWorldSubSystem`, `ITerrainSystem`) SHALL isolate tile manifests, loaded `(coord, lod)` sets, and pending sets per World, paging each LOD level within growing per-LOD annuli using load/unload radius hysteresis around a settable focus position while never loading `hasData = false` hole tiles. `TerrainTileLoadTask` SHALL prepare or generate tile payloads asynchronously off-tick (always marking `finished` even on failed bulk reads so `UpdateStreaming()` reaps failed tasks without permanently stranding tiles, recording failed `(coord, lod)` entries in generation-bound `failedLoads` to prevent unbounded per-tick retry loops until `Setup`/`OnTerrainChanged`/`NotifyTilesChanged`/`OnDetachFromWorld` clears them, and exposing `SetTaskSubmitter`/`SetTileLodReader` seams for deterministic task execution and failure injection), apply completed payloads on the main thread within a configurable per-tick budget, cancel pending loads that drift beyond the unload radius before application, tolerate missing payloads without error, and invalidate loaded tiles whenever terrain data or manifests change.
 
 #### Scenario: LOD-aware hysteresis paging enforces per-tick apply budgets, cancels drifted loads, and isolates Worlds
 
@@ -40,125 +40,21 @@ Define SkyEngine's render-agnostic terrain interface (`engine/terrain`: `Terrain
 - **WHEN** terrain tiles load, change, or unload in a World hosting physics and navigation subsystems
 - **THEN** `TerrainCollisionLayer` adds/removes matching full-resolution static colliders isolated to that World without render dependencies, and `TerrainGeometryProvider` emits clipped upward-wound LOD0 quads triggering incremental nav rebuilds on tile edits
 
-### Requirement: Aurora terrain render feature processor
+### Requirement: Aurora Clipmap Terrain Rendering, Per-LOD Atlases & Crack Stitching
 
-The aurora render layer SHALL provide a terrain feature processor that participates in the aurora scene lifecycle, pulls terrain render data from the core terrain sub-system each frame, and owns all terrain GPU resources.
+The Aurora terrain render layer (`TerrainRender`, consuming core data solely through plain-data handoffs so `Terrain`/`Terrain.Static` remain free of Aurora/GPU headers) SHALL register a terrain feature processor owning per-LOD GPU heightmap and splatmap atlases updated incrementally as tile LODs stream in/out, own camera-snapped clipmap LOD block geometry rendered via instanced draws, stitch adjacent clipmap rings and differing tile LOD edges via skirts by default (with optional vertex geomorphing) while core world-space generation preserves shared boundary samples for seam-free CPU queries and collision, and bind terrain color/depth/shadow materials and techniques with height scale/offset, layer colors, and splatmap parameters without affecting LOD-independent CPU queries or physics collision.
 
-#### Scenario: Register terrain feature
+#### Scenario: Clipmap atlases upload/release streamed LODs and stitch seams without affecting core queries
 
-- **WHEN** the aurora terrain render module is initialized
-- **THEN** a terrain feature processor SHALL be available to aurora scenes without the core terrain module referencing any render type
+- **WHEN** terrain tile LODs stream in and out around a moving camera with adjacent tiles at differing LODs
+- **THEN** per-LOD GPU height/splat atlases update and reuse regions cleanly, instanced clipmap draws stitch ring and tile boundaries via skirts (or optional geomorphing) using bound terrain techniques, shared tile boundary samples remain equal, and core queries/collision stay LOD-independent
 
-#### Scenario: Consume core terrain data
+### Requirement: GPU-Driven Terrain Selection, Incremental Residency & CPU Fallback
 
-- **WHEN** the feature processor updates
-- **THEN** it SHALL obtain terrain metadata, the visible tile set, and tile payloads from the core terrain sub-system
+The Aurora terrain render layer SHALL support a GPU-driven path that computes per-block/per-tile visibility, LOD selection, instance compaction, and indirect draw arguments on the GPU from incremental residency deltas (added/removed tile-LOD entries) provided by `TerrainSystem`, automatically falling back to the CPU-driven instanced path on backends lacking compute/indirect support while leaving core residency, CPU queries, and collision unaffected.
 
-### Requirement: Per-LOD GPU heightmap and splatmap atlas
+#### Scenario: GPU-driven terrain applies incremental residency deltas with CPU-driven fallback
 
-The render layer SHALL build and maintain per-LOD GPU atlases of terrain heightmap and splatmap tiles from the core tile payloads, updating them as tiles and their LODs are streamed in and out.
-
-#### Scenario: Upload a newly loaded tile LOD
-
-- **WHEN** a terrain tile LOD becomes loaded in the core sub-system
-- **THEN** the render layer SHALL make that LOD's height and splat data available in the corresponding LOD atlas
-
-#### Scenario: Release an unloaded tile LOD
-
-- **WHEN** a terrain tile LOD is unloaded from the core sub-system
-- **THEN** the render layer SHALL release or reuse that LOD's atlas region
-
-#### Scenario: Far ring samples a coarse LOD
-
-- **WHEN** a clipmap ring maps to a coarse tile LOD
-- **THEN** the render layer SHALL sample that LOD's atlas for the ring's blocks
-
-### Requirement: Clipmap LOD geometry and instanced rendering
-
-The render layer SHALL own the terrain LOD geometry (clipmap block mesh, per-level layout, snap-to-grid camera tracking) and SHALL render visible blocks using instanced draws within the aurora scene.
-
-#### Scenario: Render clipmap around the camera
-
-- **WHEN** a scene with terrain is rendered
-- **THEN** the render layer SHALL draw the clipmap levels centered on the camera using instanced block draws
-
-### Requirement: LOD crack stitching
-
-The render layer SHALL stitch seams between adjacent clipmap LOD levels and between adjacent tiles rendered at different LOD, using a skirt-based stitch by default and SHALL support vertex geomorphing as an optional smoothing technique, so that differing vertex spacing does not produce visible cracks or abrupt popping.
-
-#### Scenario: Skirt stitch at LOD boundaries
-
-- **WHEN** two adjacent LOD levels with different vertex spacing meet
-- **THEN** the render layer SHALL hide the seam with a downward skirt generated along the block edges
-
-#### Scenario: Optional geomorph smoothing
-
-- **WHEN** geomorphing is enabled
-- **THEN** coarse-level vertices SHALL blend toward the finer neighbor's height so the transition does not pop
-
-#### Scenario: Tile LOD adjacency
-
-- **WHEN** two adjacent tiles are rendered at different LODs
-- **THEN** their shared edge SHALL be stitched with the same technique used at clipmap ring boundaries
-
-#### Scenario: Stitch does not affect query or collision
-
-- **WHEN** a LOD seam is stitched for rendering
-- **THEN** the terrain core data, CPU queries, and collision SHALL be unaffected and remain LOD-independent
-
-### Requirement: Data-level seam continuity
-
-The terrain core SHALL ensure adjacent tiles are seam-free at the data level by sampling continuous fields in world space and sharing boundary samples, so render stitching only has to handle geometry LOD transitions.
-
-#### Scenario: Shared boundary samples
-
-- **WHEN** two adjacent tiles are generated independently
-- **THEN** their shared boundary samples SHALL be equal
-
-#### Scenario: Sampling across tile borders
-
-- **WHEN** a query or finite difference crosses a tile border
-- **THEN** it SHALL produce a continuous result (no seam) using the shared boundary samples
-
-### Requirement: Terrain material and technique binding
-
-The render layer SHALL bind the terrain material and techniques (color, depth, shadow) to the terrain draws, including height scale/offset, layer colors, and splatmap sampling.
-
-#### Scenario: Bind terrain material
-
-- **WHEN** the terrain draws are recorded
-- **THEN** the configured terrain material and its techniques SHALL be bound with the terrain material parameters
-
-### Requirement: Render-agnostic core handoff
-
-The core terrain module SHALL NOT reference the aurora render layer or any GPU type; the handoff from core to render SHALL be plain data and identifiers only.
-
-#### Scenario: Core has no aurora dependency
-
-- **WHEN** the core terrain module is linked without the aurora render layer
-- **THEN** it SHALL compile and link successfully
-
-### Requirement: GPU-driven terrain node
-
-The render layer SHALL support a GPU-driven path where per-block/per-tile visibility, LOD selection, instance compaction, and indirect draw arguments are computed on the GPU from CPU-provided residency and LOD data; the core SHALL provide an incremental residency change (added/removed tile-LOD entries) so GPU residency data updates incrementally.
-
-#### Scenario: GPU selects and draws blocks
-
-- **WHEN** a GPU-driven terrain frame is rendered
-- **THEN** block/tile culling and LOD selection SHALL run on the GPU and produce indirect draw arguments, without the CPU iterating per block or per instance
-
-#### Scenario: Incremental residency update
-
-- **WHEN** streaming adds or removes tile-LOD entries
-- **THEN** the render layer SHALL update the GPU resident tile data incrementally from the core's residency change delta
-
-#### Scenario: CPU-driven fallback
-
-- **WHEN** a backend lacks compute/indirect support (or the fallback is selected)
-- **THEN** the render layer SHALL render terrain via the CPU-driven path
-
-#### Scenario: GPU-driven does not affect core
-
-- **WHEN** terrain is rendered GPU-driven
-- **THEN** core data, CPU queries, and collision SHALL be unaffected (LOD independence)
+- **WHEN** streaming adds/removes tile-LOD entries under GPU-driven rendering versus a backend lacking compute/indirect support
+- **THEN** GPU residency buffers update incrementally and emit indirect draws without per-block CPU iteration on capable backends, unsupported backends fall back cleanly to CPU-driven rendering, and core data/queries/collision remain unchanged
 

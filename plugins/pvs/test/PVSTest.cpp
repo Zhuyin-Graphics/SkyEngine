@@ -4,12 +4,23 @@
 
 #include <gtest/gtest.h>
 
+#include <pvs/PVSAsset.h>
 #include <pvs/PVSLoader.h>
 #include <pvs/PVSVisibility.h>
+#ifdef SKY_HAS_PVS_BUILDER
+#include <builder/pvs/PVSBuilder.h>
+#endif
 
+#include <core/archive/MemoryStreamArchive.h>
 #include <core/archive/StreamArchive.h>
+#include <core/file/FileSystem.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/AssetProductBundle.h>
 #include <framework/serialization/BinaryArchive.h>
 
+#include <cstring>
+#include <filesystem>
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -247,12 +258,13 @@ TEST(PVSSerializationTest, SectorRoundTrip)
 
     PVSSector sector;
     sector.Init(config, cellDataSize);
-    sector.version = 3;
+    sector.version = PVSSector::CURRENT_VERSION;
     sector.cells[5].chunkIndex = 0;
     sector.cells[5].dataOffset = 2;
 
     PVSChunk chunk;
     chunk.storage = std::make_unique<uint8_t[]>(sector.chunkSize);
+    std::memset(chunk.storage.get(), 0, sector.chunkSize);
     chunk.storage[2] = 0xAB;
     sector.chunks.emplace_back(std::move(chunk));
 
@@ -261,6 +273,7 @@ TEST(PVSSerializationTest, SectorRoundTrip)
         OStreamArchive os(stream);
         BinaryOutputArchive out(os);
         sector.Save(out);
+        ASSERT_TRUE(out.IsValid());
     }
 
     stream.seekg(0);
@@ -270,9 +283,10 @@ TEST(PVSSerializationTest, SectorRoundTrip)
         IStreamArchive is(stream);
         BinaryInputArchive in(is);
         loaded.Load(in);
+        ASSERT_TRUE(in.IsValid());
     }
 
-    EXPECT_EQ(loaded.version, 3u);
+    EXPECT_EQ(loaded.version, PVSSector::CURRENT_VERSION);
     EXPECT_EQ(loaded.chunkSize, sector.chunkSize);
     ASSERT_EQ(loaded.cells.size(), sector.cells.size());
     EXPECT_EQ(loaded.cells[5].chunkIndex, 0);
@@ -281,6 +295,196 @@ TEST(PVSSerializationTest, SectorRoundTrip)
     ASSERT_NE(loaded.chunks[0].storage, nullptr);
     EXPECT_EQ(loaded.chunks[0].storage[2], 0xAB);
 }
+
+TEST(PVSSerializationTest, SectorLoadRejectsCorruptStreamsWithoutClobbering)
+{
+    PVSConfig config = MakeStreamingConfig();
+    PVSSector valid;
+    valid.Init(config, 4);
+    valid.cells[0].chunkIndex = 0;
+    valid.cells[0].dataOffset = 0;
+    PVSChunk chunk;
+    chunk.storage = std::make_unique<uint8_t[]>(valid.chunkSize);
+    std::memset(chunk.storage.get(), 0x5A, valid.chunkSize);
+    valid.chunks.push_back(std::move(chunk));
+
+    OMemoryArchive      outStream;
+    BinaryOutputArchive writer(outStream);
+    valid.Save(writer);
+    ASSERT_TRUE(writer.IsValid());
+    const std::vector<char> validBytes(outStream.Data(), outStream.Data() + outStream.Size());
+
+    const auto expectRejected = [&](const std::vector<char> &bytes) {
+        PVSSector existing;
+        existing.Init(config, 4);
+        existing.chunks.push_back(PVSChunk{std::make_unique<uint8_t[]>(existing.chunkSize)});
+        IMemoryArchive     inStream(bytes.data(), bytes.size());
+        BinaryInputArchive reader(inStream);
+        existing.Load(reader);
+        EXPECT_FALSE(reader.IsValid());
+        EXPECT_EQ(existing.cells.size(), 64u);
+        EXPECT_EQ(existing.chunks.size(), 1u);
+    };
+
+    // Unsupported version.
+    {
+        auto           bad        = validBytes;
+        const uint32_t badVersion = 99;
+        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
+        expectRejected(bad);
+    }
+
+    // Oversized cell count (offset 8).
+    {
+        auto           bad  = validBytes;
+        const uint32_t huge = std::numeric_limits<uint32_t>::max();
+        std::memcpy(bad.data() + 8, &huge, sizeof(huge));
+        expectRejected(bad);
+    }
+
+    // Truncated stream.
+    {
+        std::vector<char> truncated(validBytes.begin(), validBytes.begin() + 12);
+        expectRejected(truncated);
+    }
+}
+
+TEST(PVSAssetTest, StreamsSectorsFromSprdV3BulkViaAssetProvider)
+{
+    const auto root = std::filesystem::temp_directory_path() / "sky_pvs_asset_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    auto *manager = AssetManager::Get();
+    manager->ResetRuntimeState();
+    auto fs = new NativeFileSystem(FilePath(root.string()));
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "TestPVS"));
+
+    PVSAssetData assetData;
+    assetData.config       = MakeStreamingConfig();
+    assetData.cellDataSize = 4;
+
+    std::vector<std::pair<PVSSectorCoord, PVSSector>> sectorList;
+    {
+        PVSSector s;
+        s.Init(assetData.config, assetData.cellDataSize);
+        s.cells[0].chunkIndex = 0;
+        s.cells[0].dataOffset = 0;
+        PVSChunk chunk;
+        chunk.storage = std::make_unique<uint8_t[]>(s.chunkSize);
+        std::memset(chunk.storage.get(), 0, s.chunkSize);
+        chunk.storage[0] = 0b00000101u; // objects 0 and 2 visible
+        s.chunks.push_back(std::move(chunk));
+        sectorList.emplace_back(PVSSectorCoord{0, 0}, std::move(s));
+    }
+
+    std::vector<uint8_t> bulk;
+    ASSERT_TRUE(PackPVSSectorsToBulk(sectorList, assetData, bulk));
+    EXPECT_TRUE(assetData.ValidateBulk(bulk.size()));
+    EXPECT_FALSE(assetData.ValidateBulk(bulk.size() - 1u));
+
+    const Uuid id = Uuid::Create();
+    auto buildAsset = std::static_pointer_cast<Asset<PVSAsset>>(
+        manager->CreateBuildAsset(id, Name(AssetTraits<PVSAsset>::ASSET_TYPE.data())));
+    ASSERT_NE(buildAsset, nullptr);
+    buildAsset->Data() = std::move(assetData);
+    buildAsset->AddBulk(bulk.data(), bulk.size());
+    ASSERT_TRUE(manager->SaveAsset(buildAsset, "TestPVS"));
+
+    auto loaded = manager->LoadAsset<PVSAsset>(id);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    ASSERT_EQ(loaded->GetStatus(), AssetBase::Status::LOADED);
+
+    PVSLoader loader(loaded->Data().config);
+    loader.SetProvider(new AssetPVSSectorProvider(loaded));
+    loader.SetStreamingConfig(PVSStreamingConfig{0, 0});
+    loader.Update(Vector3(10.f, 0.f, 10.f));
+
+    const uint8_t *bits = loader.QueryVisibility(PVSCellCoord{0, 0, 0});
+    ASSERT_NE(bits, nullptr);
+    EXPECT_TRUE(QueryPVSObjectVisible(bits, loaded->Data().cellDataSize, 0));
+    EXPECT_FALSE(QueryPVSObjectVisible(bits, loaded->Data().cellDataSize, 1));
+    EXPECT_TRUE(QueryPVSObjectVisible(bits, loaded->Data().cellDataSize, 2));
+
+    manager->ResetRuntimeState();
+    std::filesystem::remove_all(root, ec);
+}
+
+#ifdef SKY_HAS_PVS_BUILDER
+TEST(PVSBuilderTest, CooksPvsJsonSourceIntoSpvsV1BulkProduct)
+{
+    const auto root    = std::filesystem::temp_directory_path() / "sky_pvs_builder_test";
+    const auto srcDir  = root / "src";
+    const auto prodDir = root / "products";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(srcDir, ec);
+    std::filesystem::create_directories(prodDir, ec);
+
+    auto *manager = AssetManager::Get();
+    manager->ResetRuntimeState();
+    auto prodFs = new NativeFileSystem(FilePath(prodDir.string()));
+    auto srcFs  = new NativeFileSystem(FilePath(srcDir.string()));
+    manager->AddAssetProductBundle(new AssetProductBundle(prodFs, "TestPVSBuilder"));
+
+    const std::string pvsJson = R"({
+        "worldOffset": [0.0, 0.0, 0.0],
+        "cellSize": 100.0,
+        "cellSizeY": 50.0,
+        "cellsInSectorXZ": 8,
+        "cellsPerChunk": 16,
+        "cellDataSize": 4,
+        "sectors": [
+            {
+                "coord": [1, 0],
+                "chunks": [[9, 0, 0, 0]],
+                "cells": [{"index": 0, "chunkIndex": 0, "dataOffset": 0}]
+            }
+        ]
+    })";
+    auto srcFile = srcFs->CreateOrOpenFile(FilePath("level.pvs"));
+    ASSERT_NE(srcFile, nullptr);
+    {
+        auto oa = srcFile->WriteAsArchive();
+        ASSERT_NE(oa, nullptr);
+        oa->SaveRaw(pvsJson.data(), pvsJson.size());
+    }
+
+    const Uuid        id = Uuid::Create();
+    AssetBuildRequest req;
+    req.file            = srcFile;
+    req.assetInfo       = new AssetSourceInfo();
+    req.assetInfo->uuid = id;
+    req.target          = "TestPVSBuilder";
+
+    builder::PVSBuilder builder;
+    AssetBuildResult    res;
+    builder.Request(req, res);
+    ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
+
+    AssetProductInspection insp;
+    ASSERT_TRUE(manager->InspectProduct(id, "TestPVSBuilder", insp));
+    EXPECT_EQ(insp.type, "PVS");
+    EXPECT_GT(insp.bulkSize, 0u);
+
+    auto loaded = manager->LoadAsset<PVSAsset>(id);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    ASSERT_EQ(loaded->GetStatus(), AssetBase::Status::LOADED);
+
+    AssetPVSSectorProvider provider(loaded);
+    PVSSector              sector;
+    ASSERT_TRUE(provider.LoadSector(PVSSectorCoord{1, 0}, sector));
+    ASSERT_EQ(sector.chunks.size(), 1u);
+    EXPECT_EQ(sector.chunks[0].storage[0], 9u);
+    EXPECT_FALSE(provider.LoadSector(PVSSectorCoord{9, 9}, sector));
+
+    manager->ResetRuntimeState();
+    std::filesystem::remove_all(root, ec);
+}
+#endif
 
 // =========================================================================
 // PVSConfig tests

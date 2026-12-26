@@ -7,6 +7,7 @@
 
 #include <aurora/resource/Buffer.h>
 #include <core/logger/Logger.h>
+#include <framework/asset/AssetBulkCodec.h>
 
 #include <algorithm>
 #include <vector>
@@ -100,8 +101,8 @@ namespace sky::aurora {
             requests.reserve(data.slices.size());
 
             for (const auto &slice : data.slices) {
-                auto bytes = asset.ReadBulk(slice.offset, slice.size);
-                if (bytes.size() != slice.size) {
+                std::vector<uint8_t> bytes;
+                if (!ReadBulkExact(asset, slice.offset, slice.size, bytes)) {
                     LOG_E(TAG, "image slice out of range (offset=%u size=%u)", slice.offset, slice.size);
                     return {};
                 }
@@ -129,8 +130,8 @@ namespace sky::aurora {
             }
             texture->WaitUploadComplete();
         } else if (data.dataSize != 0) {
-            auto bytes = asset.ReadBulk(0, data.dataSize);
-            if (bytes.size() != data.dataSize) {
+            std::vector<uint8_t> bytes;
+            if (!ReadBulkExact(asset, 0, data.dataSize, bytes)) {
                 LOG_E(TAG, "image bulk out of range (size=%llu)", static_cast<unsigned long long>(data.dataSize));
                 return {};
             }

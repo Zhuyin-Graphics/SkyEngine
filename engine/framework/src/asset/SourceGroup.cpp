@@ -6,6 +6,7 @@
 
 #include "SourceManifestTransaction.h"
 #include <algorithm>
+#include <core/util/String.h>
 #include <framework/asset/JsonLines.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -24,12 +25,9 @@ namespace sky {
                     return false;
             return true;
         }
-        std::string Lower(std::string value)
+        std::string Lower(std::string_view value)
         {
-            for (auto &c : value)
-                if (c >= 'A' && c <= 'Z')
-                    c += 'a' - 'A';
-            return value;
+            return ToLowerAscii(value);
         }
         ProductStatus Failure(std::string message, AssetCommitState state = AssetCommitState::NotCommitted)
         {
@@ -95,7 +93,8 @@ namespace sky {
     ProductStatus PublishSourceGroup(const FileSystemPtr             &fs,
                                      std::span<const SourceGroupFile> files,
                                      std::string_view                 expectedManifest,
-                                     std::string_view                 expectedRevision)
+                                     std::string_view                 expectedRevision,
+                                     const FileSystemPtr             &lockFs)
     {
         if (!fs || files.empty() || expectedManifest.size() > MAX_BYTES || expectedRevision.size() > 128)
             return {ProductError::InvalidData, "Invalid source group bounds"};
@@ -122,7 +121,7 @@ namespace sky {
                 return {ProductError::OwnerConflict, "Source group must preserve existing identities and unrelated entries"};
         }
         FileLockPtr lock;
-        if (const auto status = AcquireManifestLock(fs, {}, lock); !status)
+        if (const auto status = AcquireManifestLock(fs, {}, lock, {}, false, lockFs); !status)
             return {status.error == FileOperationError::Busy ? ProductError::Busy : ProductError::IOError, status.message};
         std::vector<uint8_t> current;
         if (fs->FileExist("assets.jsonl") && !Read(fs, "assets.jsonl", current))
@@ -183,12 +182,12 @@ namespace sky {
         return Cleanup(fs, members, AssetCommitState::Committed);
     }
 
-    ProductStatus RecoverSourceGroup(const FileSystemPtr &fs)
+    ProductStatus RecoverSourceGroup(const FileSystemPtr &fs, const FileSystemPtr &lockFs)
     {
         if (!fs)
             return {ProductError::InvalidData, "Recovery requires a filesystem"};
         FileLockPtr lock;
-        if (const auto status = AcquireManifestLock(fs, {}, lock, {}, true); !status)
+        if (const auto status = AcquireManifestLock(fs, {}, lock, {}, true, lockFs); !status)
             return Failure(status.message);
         if (!fs->FileExist(SOURCE_GROUP_PENDING))
             return {};
@@ -259,7 +258,7 @@ namespace sky {
         }
         if (!Read(staging, "expected-assets.jsonl", bytes))
             return Failure("Missing expected source manifest");
-        FileSystemPtr destination = new NativeFileSystem(FilePath(doc["destination"].GetString()));
+        FileSystemPtr destination = NativeFileSystem::Create(FilePath(doc["destination"].GetString()));
         return PublishSourceGroup(destination, files, Text(bytes), {doc["revision"].GetString(), doc["revision"].GetStringLength()});
     }
 } // namespace sky

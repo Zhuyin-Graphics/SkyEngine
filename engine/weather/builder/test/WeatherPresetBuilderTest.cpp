@@ -28,13 +28,13 @@ TEST(WeatherPresetBuilder, CooksLoadsRecooksAndRejectsInvalidSources)
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-weather-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
     {
-        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+        NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
         auto               *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "weather-tests"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "weather-tests"));
 
         const auto file  = sourceFs->CreateOrOpenFile("storm.wpreset");
         const auto write = [&](std::string_view text) {

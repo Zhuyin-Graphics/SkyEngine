@@ -23,15 +23,25 @@ namespace {
     FileSystemPtr CreateTestFileSystem()
     {
         const auto dir = (std::filesystem::temp_directory_path() / "sky_vegetation_asset_test").string();
-        return new NativeFileSystem(FilePath(dir));
+        return NativeFileSystem::Create(FilePath(dir));
     }
 
-    VegetationAssetData BuildSampleData()
+    VegetationAssetData BuildSampleData(std::vector<uint8_t> *outBulk = nullptr)
     {
         VegetationAssetData data;
-        data.version = 1;
+        data.version                     = VegetationAssetData::CURRENT_VERSION;
         data.config.seed                 = 99;
         data.config.pointsPerSquareMeter = 2.f;
+
+        VegetationExclusionBox box;
+        box.min = Vector3(-2.f, 0.f, -3.f);
+        box.max = Vector3(4.f, 5.f, 6.f);
+        data.config.exclusion.boxes.push_back(box);
+
+        VegetationExclusionCorridor corridor;
+        corridor.halfWidth = 3.5f;
+        corridor.points    = {Vector3(0.f, 0.f, 0.f), Vector3(10.f, 0.f, 10.f)};
+        data.config.exclusion.corridors.push_back(corridor);
 
         VegetationBiome biome;
         biome.id             = 7;
@@ -67,6 +77,9 @@ namespace {
         instance.speciesIndex = 1;
         data.instances.push_back(instance);
 
+        if (outBulk != nullptr) {
+            EXPECT_TRUE(PackVegetationBulk(data, *outBulk));
+        }
         return data;
     }
 
@@ -74,7 +87,13 @@ namespace {
 
 TEST(VegetationAssetTest, SaveLoadRoundTrip)
 {
-    const auto src = BuildSampleData();
+    std::vector<uint8_t> bulk;
+    const auto           raw = BuildSampleData();
+    const auto           src = BuildSampleData(&bulk);
+    ASSERT_TRUE(src.densityMaps.empty());
+    ASSERT_TRUE(src.instances.empty());
+    EXPECT_TRUE(src.ValidateBulk(bulk.size()));
+    EXPECT_FALSE(src.ValidateBulk(bulk.size() - 1u));
 
     auto fs   = CreateTestFileSystem();
     auto file = fs->CreateOrOpenFile(FilePath("vegetation.bin"));
@@ -84,6 +103,7 @@ TEST(VegetationAssetTest, SaveLoadRoundTrip)
         auto                oa = file->WriteAsArchive();
         BinaryOutputArchive archive(*oa);
         src.Save(archive);
+        ASSERT_TRUE(archive.IsValid());
     }
 
     VegetationAssetData dst;
@@ -91,11 +111,19 @@ TEST(VegetationAssetTest, SaveLoadRoundTrip)
         auto               ia = file->ReadAsArchive();
         BinaryInputArchive archive(*ia);
         dst.Load(archive);
+        ASSERT_TRUE(archive.IsValid());
     }
 
-    EXPECT_EQ(dst.version, 1u);
+    EXPECT_EQ(dst.version, VegetationAssetData::CURRENT_VERSION);
     EXPECT_EQ(dst.config.seed, 99u);
     EXPECT_FLOAT_EQ(dst.config.pointsPerSquareMeter, 2.f);
+    ASSERT_EQ(dst.config.exclusion.boxes.size(), 1u);
+    EXPECT_FLOAT_EQ(dst.config.exclusion.boxes[0].min.x, -2.f);
+    EXPECT_FLOAT_EQ(dst.config.exclusion.boxes[0].max.z, 6.f);
+    ASSERT_EQ(dst.config.exclusion.corridors.size(), 1u);
+    EXPECT_FLOAT_EQ(dst.config.exclusion.corridors[0].halfWidth, 3.5f);
+    ASSERT_EQ(dst.config.exclusion.corridors[0].points.size(), 2u);
+    EXPECT_FLOAT_EQ(dst.config.exclusion.corridors[0].points[1].x, 10.f);
 
     ASSERT_EQ(dst.palette.biomes.size(), 1u);
     const auto &biome = dst.palette.biomes[0];
@@ -106,47 +134,69 @@ TEST(VegetationAssetTest, SaveLoadRoundTrip)
     EXPECT_EQ(biome.species[0].mesh.ToString(), src.palette.biomes[0].species[0].mesh.ToString());
     EXPECT_FLOAT_EQ(biome.species[0].windResponse, 0.8f);
 
-    ASSERT_EQ(dst.densityMaps.size(), 1u);
-    EXPECT_FLOAT_EQ(dst.densityMaps[0].origin.z, 2.f);
-    EXPECT_EQ(dst.densityMaps[0].sizeX, 5u);
-    EXPECT_EQ(dst.densityMaps[0].data, src.densityMaps[0].data);
+    ASSERT_EQ(dst.densityMapSlices.size(), 1u);
+    EXPECT_FLOAT_EQ(dst.densityMapSlices[0].origin.z, 2.f);
+    EXPECT_EQ(dst.densityMapSlices[0].sizeX, 5u);
+    EXPECT_EQ(dst.instanceCount, 1u);
+    EXPECT_TRUE(dst.ValidateBulk(bulk.size()));
 
-    ASSERT_EQ(dst.instances.size(), 1u);
-    EXPECT_FLOAT_EQ(dst.instances[0].position.z, 5.f);
-    EXPECT_FLOAT_EQ(dst.instances[0].rotation, 45.f);
-    EXPECT_FLOAT_EQ(dst.instances[0].scale, 1.2f);
-    EXPECT_EQ(dst.instances[0].speciesIndex, 1u);
+    auto asset    = std::make_shared<Asset<VegetationAsset>>();
+    asset->Data() = dst;
+    asset->AddBulk(bulk.data(), bulk.size());
+
+    std::vector<uint8_t> mapBytes;
+    ASSERT_TRUE(ReadVegetationDensityMap(*asset, dst.densityMapSlices[0], mapBytes));
+    EXPECT_EQ(mapBytes, raw.densityMaps[0].data);
+
+    std::vector<VegetationInstance> instances;
+    ASSERT_TRUE(ReadVegetationInstances(*asset, dst, instances));
+    ASSERT_EQ(instances.size(), 1u);
+    EXPECT_FLOAT_EQ(instances[0].position.z, 5.f);
+    EXPECT_FLOAT_EQ(instances[0].rotation, 45.f);
+    EXPECT_FLOAT_EQ(instances[0].scale, 1.2f);
+    EXPECT_EQ(instances[0].biomeId, 7u);
+    EXPECT_EQ(instances[0].speciesIndex, 1u);
 }
 
 TEST(VegetationAssetTest, RejectsInvalidVersionAndOversizedCountsWithoutClobbering)
 {
-    OMemoryArchive      stream;
-    BinaryOutputArchive writer(stream);
-    BuildSampleData().Save(writer);
+    std::vector<uint8_t> bulk;
+    OMemoryArchive       stream;
+    BinaryOutputArchive  writer(stream);
+    BuildSampleData(&bulk).Save(writer);
     ASSERT_TRUE(writer.IsValid());
     const std::vector<char> validBytes(stream.Data(), stream.Data() + stream.Size());
 
     const auto expectRejectedPreservesValid = [](const std::vector<char> &bytes) {
-        auto               existing = BuildSampleData();
-        IMemoryArchive     inStream(bytes.data(), bytes.size());
-        BinaryInputArchive reader(inStream);
+        std::vector<uint8_t> existingBulk;
+        auto                 existing = BuildSampleData(&existingBulk);
+        IMemoryArchive       inStream(bytes.data(), bytes.size());
+        BinaryInputArchive   reader(inStream);
         existing.Load(reader);
         EXPECT_FALSE(reader.IsValid());
         EXPECT_EQ(existing.palette.biomes.size(), 1u);
-        EXPECT_EQ(existing.instances.size(), 1u);
+        EXPECT_EQ(existing.instanceCount, 1u);
     };
 
-    // Invalid version.
+    // Legacy v1 version must be rejected cleanly.
     {
-        auto bad = validBytes;
+        auto           bad        = validBytes;
+        const uint32_t badVersion = 1;
+        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
+        expectRejectedPreservesValid(bad);
+    }
+
+    // Future invalid version.
+    {
+        auto           bad        = validBytes;
         const uint32_t badVersion = 7;
         std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
         expectRejectedPreservesValid(bad);
     }
 
-    // Oversized biomeCount (offset 12).
+    // Oversized exclusion box count (offset 12).
     {
-        auto bad = validBytes;
+        auto           bad  = validBytes;
         const uint32_t huge = std::numeric_limits<uint32_t>::max();
         std::memcpy(bad.data() + 12, &huge, sizeof(huge));
         expectRejectedPreservesValid(bad);

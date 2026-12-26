@@ -36,5 +36,5 @@ None.
 
 - `python/build_cpython.py` (Android static path), `cmake/thirdparty.json` (add Android to the cpython package),
   `cmake/thirdparty/Findcpython.cmake`, `plugins/python`, the Android launcher packaging, and runtime configuration.
-- Depends on `add-static-python-embedding` (static core + builtin extension model) and the Android SDK/NDK.
+- Depends on the delivered `openspec/specs/script/spec.md` static CPython core + builtin extension model and the Android SDK/NDK.
 - Requires the pinned NDK (`28.1.13356709`); configuration/build SHALL fail clearly when it is missing.

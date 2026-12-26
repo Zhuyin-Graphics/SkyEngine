@@ -255,7 +255,7 @@ namespace sky::aurora::cook {
             succeeded = CompressBC7(srcPtr, srcStride, extW, extH, dst.data.get(), payload.config.quality, payload.hasAlpha, error);
 #endif
         } else {
-            succeeded = CompressASTC(srcPtr, extW, extH, payload.config.astcBlock, payload.config.srgb, dst.data.get(), dataSize,
+            succeeded = CompressASTC(srcPtr, extW, extH, payload.config.block, payload.config.srgb, dst.data.get(), dataSize,
                                      payload.config.quality, error);
         }
         if (!succeeded) {

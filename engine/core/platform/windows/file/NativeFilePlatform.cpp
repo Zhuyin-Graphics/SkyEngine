@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <windows.h>
 
 namespace sky {
@@ -26,13 +27,29 @@ namespace sky {
 
     NativeFile::~NativeFile() = default;
 
+    void NativeFile::CloseReadHandle()
+    {
+        if (hasImmutableSize.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> lock(handleMutex);
+        if (hasImmutableSize.load(std::memory_order_relaxed)) {
+            return;
+        }
+        handleReady.store(false, std::memory_order_release);
+        platformHandle.reset();
+    }
+
     bool NativeFile::EnsureReadHandle() const
     {
-        std::lock_guard<std::mutex> lock(handleMutex);
+        if (handleReady.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::unique_lock<std::shared_mutex> lock(handleMutex);
         if (platformHandle != nullptr) {
             return true;
         }
-        const std::filesystem::path nativePath(filePath.GetStr());
+        const std::filesystem::path nativePath = ToNativeFsPath(std::filesystem::path(filePath.GetStr()));
         HANDLE handle = CreateFileW(nativePath.c_str(),
                                     GENERIC_READ,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -46,6 +63,7 @@ namespace sky {
         auto owned     = std::make_unique<PlatformHandle>();
         owned->handle  = handle;
         platformHandle = std::move(owned);
+        handleReady.store(true, std::memory_order_release);
         return true;
     }
 
@@ -59,20 +77,46 @@ namespace sky {
         return true;
     }
 
+    namespace {
+        class ThreadLocalOverlappedEvent {
+        public:
+            ThreadLocalOverlappedEvent() = default;
+            ~ThreadLocalOverlappedEvent()
+            {
+                if (handle != nullptr) {
+                    CloseHandle(handle);
+                    handle = nullptr;
+                }
+            }
+            ThreadLocalOverlappedEvent(const ThreadLocalOverlappedEvent &)            = delete;
+            ThreadLocalOverlappedEvent &operator=(const ThreadLocalOverlappedEvent &) = delete;
+
+            HANDLE Acquire()
+            {
+                if (handle == nullptr) {
+                    handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                }
+                return handle;
+            }
+
+        private:
+            HANDLE handle = nullptr;
+        };
+
+        HANDLE GetThreadOverlappedEvent()
+        {
+            thread_local ThreadLocalOverlappedEvent event;
+            return event.Acquire();
+        }
+    } // namespace
+
     FileReadResult NativeFile::ReadRangeFromHandle(uint64_t offset, uint64_t size, uint8_t *out) const
     {
-        // FILE_FLAG_OVERLAPPED + per-call event enables true concurrent positional reads on the shared handle.
-        HANDLE eventHandle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // FILE_FLAG_OVERLAPPED + thread-local reusable event enables lock-free concurrent reads without per-call kernel allocations.
+        const HANDLE eventHandle = GetThreadOverlappedEvent();
         if (eventHandle == nullptr) {
             return {FileReadError::IOError, 0};
         }
-        struct EventGuard {
-            HANDLE h;
-            ~EventGuard()
-            {
-                CloseHandle(h);
-            }
-        } eventGuard{eventHandle};
 
         uint64_t totalRead = 0;
         while (totalRead < size) {
@@ -106,6 +150,104 @@ namespace sky {
             totalRead += bytes;
         }
         return {FileReadError::None, totalRead};
+    }
+
+    bool NativeFile::ReadWholeFileScoped(std::vector<uint8_t> &out) const
+    {
+        out.clear();
+        const std::filesystem::path nativePath = ToNativeFsPath(std::filesystem::path(filePath.GetStr()));
+        const HANDLE                handle     = CreateFileW(nativePath.c_str(),
+                                                             GENERIC_READ,
+                                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                             nullptr,
+                                                             OPEN_EXISTING,
+                                                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                                                             nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        struct HandleGuard {
+            HANDLE h;
+            ~HandleGuard()
+            {
+                if (h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                }
+            }
+        } guard{handle};
+
+        LARGE_INTEGER fileSize{};
+        if (!GetFileSizeEx(handle, &fileSize) || fileSize.QuadPart < 0) {
+            return false;
+        }
+        const uint64_t size = static_cast<uint64_t>(fileSize.QuadPart);
+        if (size == 0) {
+            return true;
+        }
+        if (size > out.max_size()) {
+            return false;
+        }
+        out.resize(static_cast<size_t>(size));
+        uint64_t totalRead = 0;
+        while (totalRead < size) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(size - totalRead, uint64_t{64ULL * 1024ULL * 1024ULL}));
+            DWORD       bytes = 0;
+            if (!ReadFile(handle, out.data() + totalRead, chunk, &bytes, nullptr) || bytes == 0) {
+                out.clear();
+                return false;
+            }
+            totalRead += bytes;
+        }
+        return true;
+    }
+
+    std::optional<uint64_t> NativeFile::AppendData(const char *data, uint64_t size)
+    {
+        if (size > 0 && data == nullptr) {
+            return std::nullopt;
+        }
+        if (hasImmutableSize.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        CloseReadHandle();
+
+        const std::filesystem::path nativePath = ToNativeFsPath(std::filesystem::path(filePath.GetStr()));
+        const HANDLE                handle     = CreateFileW(nativePath.c_str(),
+                                                             FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                             nullptr,
+                                                             OPEN_ALWAYS,
+                                                             FILE_ATTRIBUTE_NORMAL,
+                                                             nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            return std::nullopt;
+        }
+
+        uint64_t writtenTotal = 0;
+        while (writtenTotal < size) {
+            const DWORD chunk   = static_cast<DWORD>((std::min)(size - writtenTotal, uint64_t{64ULL * 1024ULL * 1024ULL}));
+            DWORD       written = 0;
+            if (!WriteFile(handle, data + writtenTotal, chunk, &written, nullptr) || written != chunk) {
+                CloseHandle(handle);
+                return std::nullopt;
+            }
+            writtenTotal += written;
+        }
+
+        LARGE_INTEGER endPos{};
+        bool          haveEnd = false;
+        if (size > 0) {
+            const LARGE_INTEGER zero{};
+            haveEnd = SetFilePointerEx(handle, zero, &endPos, FILE_CURRENT) != 0;
+        }
+        if (!haveEnd) {
+            haveEnd = GetFileSizeEx(handle, &endPos) != 0;
+        }
+        const bool closedOk = CloseHandle(handle) != 0;
+        if (!haveEnd || !closedOk || endPos.QuadPart < 0 || static_cast<uint64_t>(endPos.QuadPart) < size) {
+            return std::nullopt;
+        }
+        return static_cast<uint64_t>(endPos.QuadPart) - size;
     }
 
 } // namespace sky

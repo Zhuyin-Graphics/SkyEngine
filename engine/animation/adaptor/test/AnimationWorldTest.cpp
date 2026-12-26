@@ -178,7 +178,7 @@ namespace {
             ASSERT_FALSE(error);
             products = new NativeFileSystem(FilePath(directory));
             bundle   = graphId.ToString();
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, bundle));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, bundle));
 
             graph.document   = graphId;
             graph.skeleton   = rigId;

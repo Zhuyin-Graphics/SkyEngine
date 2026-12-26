@@ -192,6 +192,7 @@ namespace sky::pcg::city {
         ProductStatus ValidateModuleStatistics(const fs::path          &project,
                                                const fs::path          &assetRoot,
                                                const v2::ProfileSource &spatialProfile,
+                                               std::string_view         requestedTarget,
                                                InputSnapshotStore      &snapshots,
                                                SourceDocuments         &docs)
         {
@@ -207,24 +208,35 @@ namespace sky::pcg::city {
                     !json::Parse(statisticsBytes, statistics) || !statistics.IsArray() ||
                     !snapshots.Snapshot(source.parent_path() / "assets.jsonl", manifestBytes) || !ParseManifest(manifestBytes, moduleManifest))
                     return Invalid("module source/statistics/manifest unavailable: " + module.descriptor.token);
-                const rapidjson::Value *record = nullptr, *measure = nullptr;
+                const rapidjson::Value *record = nullptr;
                 for (const auto &entry : moduleManifest.GetArray())
                     if (entry["file"].GetString() == source.filename().string())
                         record = &entry;
-                if (!record || Uuid::CreateFromString((*record)["id"].GetString()) != Uuid::CreateFromString(module.uuid))
+                Uuid moduleUuid;
+                Uuid recordUuid;
+                if (!record || !Uuid::TryParseCanonical((*record)["id"].GetString(), recordUuid) ||
+                    !Uuid::TryParseCanonical(module.uuid, moduleUuid) || recordUuid != moduleUuid)
                     return Invalid("module identity differs from source manifest: " + module.descriptor.token);
-                for (const auto &entry : statistics.GetArray()) {
+                const auto                             statsArray = statistics.GetArray();
+                std::vector<ModuleStatisticsRecordRef> refs;
+                refs.reserve(statsArray.Size());
+                for (const auto &entry : statsArray) {
                     const auto *id = json::Find(entry, {"sourceUuid"}), *target = json::Find(entry, {"target"});
-                    if (id && id->IsString() && target && target->IsString() && std::string_view(target->GetString()) == "common" &&
-                        Uuid::CreateFromString(id->GetString()) == Uuid::CreateFromString(module.uuid)) {
-                        if (measure)
-                            return Invalid("ambiguous module statistics: " + module.descriptor.token);
-                        measure = &entry;
+                    Uuid        entryUuid;
+                    if (entry.IsObject() && id && id->IsString() && target && target->IsString() &&
+                        Uuid::TryParseCanonical(id->GetString(), entryUuid)) {
+                        refs.push_back({entryUuid, std::string_view(target->GetString(), target->GetStringLength())});
+                    } else {
+                        refs.push_back({Uuid{}, {}});
                     }
                 }
-                if (!measure || !measure->IsObject())
-                    return Invalid("missing module statistics: " + module.descriptor.token);
-                const auto &m = *measure;
+                size_t      matchedIndex = 0;
+                std::string selectError;
+                if (!SelectModuleStatisticsIndex(refs, moduleUuid, requestedTarget, matchedIndex, selectError)) {
+                    return Invalid(selectError + ": " + module.descriptor.token);
+                }
+                const auto       &m = statsArray[static_cast<rapidjson::SizeType>(matchedIndex)];
+                const std::string matchedTarget(refs[matchedIndex].target);
                 for (const auto *name : {"producer", "source", "mount", "sourceSha256", "product", "productSha256", "inputFingerprint"})
                     if (!m.HasMember(name) || !m[name].IsString() || !m[name].GetStringLength())
                         return Invalid("invalid module statistics strings");
@@ -242,7 +254,8 @@ namespace sky::pcg::city {
                     return {ProductError::Stale, "module source changed since cook: " + module.descriptor.token};
                 fs::path    product;
                 std::string productBytes;
-                if (!Resolve(project, m["product"].GetString(), product) || !Within(project / "products", product))
+                if (!Resolve(project, m["product"].GetString(), product) ||
+                    (!Within(project / "Intermediate" / "cooked", product) && !Within(project / "products", product)))
                     return Invalid("module product escapes project ownership: " + module.descriptor.token);
                 if (!snapshots.Snapshot(product, productBytes, false, kMaxModuleBinaryBytes)) {
                     std::error_code sizeEc;
@@ -263,7 +276,10 @@ namespace sky::pcg::city {
                         !snapshots.Snapshot(configPath, bytes) || !MatchesDigest(bytes, *hash))
                         return {ProductError::Stale, "module cook configuration changed or is not project-owned"};
                 }
-                const auto         *expectedBindings = json::Find(*record, {"cook", "settings", "common", "materialBindings"});
+                const auto *expectedBindings = json::Find(*record, {"cook", "settings", matchedTarget.c_str(), "materialBindings"});
+                if (expectedBindings == nullptr) {
+                    expectedBindings = json::Find(*record, {"cook", "settings", "common", "materialBindings"});
+                }
                 const auto         *reportedBindings = json::Find(m, {"effectiveConfig", "materialBindings"});
                 rapidjson::Document expected, reported;
                 std::string         expectedDigest, reportedDigest;
@@ -388,6 +404,45 @@ namespace sky::pcg::city {
             return {};
         }
     } // namespace
+
+    bool SelectModuleStatisticsIndex(std::span<const ModuleStatisticsRecordRef> records,
+                                     const Uuid                              &moduleUuid,
+                                     std::string_view                         requestedTarget,
+                                     size_t                                  &outIndex,
+                                     std::string                             &outError)
+    {
+        outError.clear();
+        if (!moduleUuid) {
+            outError = "missing module statistics (empty module UUID)";
+            return false;
+        }
+        size_t matchCount = 0;
+        size_t matchIndex = 0;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (records[i].sourceUuid != moduleUuid) {
+                continue;
+            }
+            if (!requestedTarget.empty() && records[i].target != requestedTarget) {
+                continue;
+            }
+            ++matchCount;
+            matchIndex = i;
+        }
+        if (matchCount == 1u) {
+            outIndex = matchIndex;
+            return true;
+        }
+        if (matchCount == 0u) {
+            outError = requestedTarget.empty()
+                           ? "missing module statistics"
+                           : ("missing module statistics for target '" + std::string(requestedTarget) + "'");
+        } else {
+            outError = requestedTarget.empty()
+                           ? "ambiguous module statistics across multiple entries; specify --target"
+                           : ("ambiguous module statistics for target '" + std::string(requestedTarget) + "'");
+        }
+        return false;
+    }
 
     ProductStatus BuildCity(const CityBuildRequest &request, CityBuildReport &report)
     {
@@ -561,7 +616,7 @@ namespace sky::pcg::city {
             if (!Resolve(materialPath.parent_path(), record["file"].GetString(), path) || !snapshots.Snapshot(path, bytes))
                 return Invalid("material source missing");
         }
-        if (const auto status = ValidateModuleStatistics(project, assetRoot, spatialProfile, snapshots, docs); !status)
+        if (const auto status = ValidateModuleStatistics(project, assetRoot, spatialProfile, request.target, snapshots, docs); !status)
             return status;
 
         CityBuildReport              candidate;

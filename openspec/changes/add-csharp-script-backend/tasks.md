@@ -1,4 +1,4 @@
-> Status (2026-12-18): **deferred** (Phase 2 C# backend split from archived `2026-12-18-add-unified-script-abstraction`).
+> Status (2026-12-24): **deferred** (Phase 2 C# backend split from archived `2026-12-19-add-unified-script-abstraction`).
 
 ## 1. C# Managed Backend (`plugins/script-csharp`, deferred)
 

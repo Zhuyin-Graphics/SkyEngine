@@ -16,6 +16,14 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
+def _has_json5():
+    try:
+        import json5  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 class ExportOrientationTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -29,7 +37,7 @@ class ExportOrientationTest(unittest.TestCase):
         (self.project / 'export_presets.json').write_text(json.dumps([preset]), encoding='utf-8')
         with mock.patch.object(PACKAGE, 'run_cook', return_value=True), \
                 mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
-                mock.patch.object(PACKAGE, 'stage_bundles', return_value=[]), \
+                mock.patch.object(PACKAGE, 'deploy_runtime_resources', return_value=True), \
                 mock.patch.object(PACKAGE, 'run_cmake_preset') as configure, mock.patch('builtins.print'):
             result = PACKAGE.cmd_generate(SimpleNamespace(engine=None, project=str(self.project), preset='test'))
         self.assertEqual(result, 0)
@@ -48,6 +56,8 @@ class ExportOrientationTest(unittest.TestCase):
         ]
         original = {p: p.read_bytes() for p in (self.project / 'native').rglob('*') if p.is_file()}
         for platform in ('android', 'harmonyos', 'ios'):
+            if platform == 'harmonyos' and not _has_json5():
+                continue
             for override, value in policies:
                 with self.subTest(platform=platform, override=override):
                     configure = self.generate(platform, **override)
@@ -86,6 +96,8 @@ class ExportOrientationTest(unittest.TestCase):
                     self.generate(platform, orientation='portrait')
 
     def test_harmony_json5_preserves_other_abilities_and_rejects_bad_main(self):
+        if not _has_json5():
+            self.skipTest('install json5 (pip install -r python/requirements.txt) to run HarmonyOS manifest tests')
         source = self.project / 'native/harmonyos/entry/src/main/module.json5'
         original = """{module: { // project-owned metadata
           name: 'entry', type: 'entry', mainElement: 'EntryAbility',

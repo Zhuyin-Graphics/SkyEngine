@@ -26,16 +26,24 @@ namespace sky::builder {
 
         bool Init(const StartArguments &args) override
         {
+            cookGeometryRegistered = RegisterTerrainCookGeometry();
             return true;
         }
 
         void Shutdown() override
         {
+            if (cookGeometryRegistered) {
+                UnregisterTerrainCookGeometry();
+                cookGeometryRegistered = false;
+            }
         }
 
         void Tick(float delta) override
         {
         }
+
+    private:
+        bool cookGeometryRegistered = false;
     };
 
 } // namespace sky::builder

@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -39,6 +40,7 @@ class UsdThirdPartyTest(unittest.TestCase):
                 manifest.write_text(json.dumps({'packages': [sdk, dependency]}))
                 self.assertNotEqual(before, BOOTSTRAP.compute_package_key(sdk, 'Win32'))
 
+    @unittest.skipIf(os.name == 'nt', 'requires unprivileged symlink creation')
     def test_complete_prefix_preserves_resources_exports_and_runtime_symlink(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

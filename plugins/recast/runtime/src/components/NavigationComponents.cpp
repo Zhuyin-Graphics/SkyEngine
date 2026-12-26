@@ -17,12 +17,6 @@
 namespace sky::ai {
 
     namespace {
-        bool CollectNoAssetReferences(const void *, std::vector<ComponentAssetReference> &out, std::string &)
-        {
-            out.clear();
-            return true;
-        }
-
         float ExtractYawRadians(const Quaternion &q)
         {
             const float siny = 2.f * (q.w * q.y + q.x * q.z);
@@ -61,8 +55,6 @@ namespace sky::ai {
         };
         ComponentFactory::Get()->RegisterComponent<NavObstacleComponent>(
             "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
-        ComponentFactory::Get()->RegisterPersistentDataType(
-            TypeInfo<NavObstacleComponent>::RegisteredId(), TypeInfoObj<NavObstacleData>::Get()->RtInfo(), &CollectNoAssetReferences, validate);
     }
 
     void NavObstacleComponent::OnDataChanged(std::string_view)
@@ -210,8 +202,6 @@ namespace sky::ai {
         };
         ComponentFactory::Get()->RegisterComponent<NavModifierVolumeComponent>(
             "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
-        ComponentFactory::Get()->RegisterPersistentDataType(TypeInfo<NavModifierVolumeComponent>::RegisteredId(),
-                                                            TypeInfoObj<NavModifierVolumeData>::Get()->RtInfo(), &CollectNoAssetReferences, validate);
     }
 
     void NavModifierVolumeComponent::OnDataChanged(std::string_view)
@@ -335,8 +325,6 @@ namespace sky::ai {
         };
         ComponentFactory::Get()->RegisterComponent<NavOffMeshLinkComponent>(
             "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
-        ComponentFactory::Get()->RegisterPersistentDataType(TypeInfo<NavOffMeshLinkComponent>::RegisteredId(),
-                                                            TypeInfoObj<NavOffMeshLinkData>::Get()->RtInfo(), &CollectNoAssetReferences, validate);
     }
 
     void NavOffMeshLinkComponent::OnDataChanged(std::string_view)
@@ -466,8 +454,6 @@ namespace sky::ai {
         };
         ComponentFactory::Get()->RegisterComponent<NavAgentComponent>(
             "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
-        ComponentFactory::Get()->RegisterPersistentDataType(
-            TypeInfo<NavAgentComponent>::RegisteredId(), TypeInfoObj<NavAgentData>::Get()->RtInfo(), &CollectNoAssetReferences, validate);
     }
 
     void NavAgentComponent::OnDataChanged(std::string_view)

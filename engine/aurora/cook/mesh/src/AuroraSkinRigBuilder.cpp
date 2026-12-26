@@ -8,6 +8,7 @@
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
+#include <aurora/cook/mesh/MeshBuildConfig.h>
 #include <aurora/cook/mesh/MeshOptimizer.h>
 #include <aurora/cook/mesh/MeshProcess.h>
 #include <aurora/cook/mesh/MeshSource.h>
@@ -15,6 +16,7 @@
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <framework/serialization/BinaryArchive.h>
 
 #include <algorithm>
@@ -26,19 +28,6 @@ namespace sky::aurora {
 
     namespace {
         constexpr const char *TAG = "AuroraSkinRigBuilder";
-
-        void CommitSkinnedMeshBulk(Asset<Mesh> &asset)
-        {
-            auto &data = asset.Data();
-            if (!data.vertexData.empty()) {
-                asset.AddBulk(data.vertexData.data(), data.vertexData.size());
-            }
-            if (!data.indexData.empty()) {
-                asset.AddBulk(data.indexData.data(), data.indexData.size());
-            }
-            data.vertexData.clear();
-            data.indexData.clear();
-        }
     } // namespace
 
     std::string_view AuroraSkinRigBuilder::QueryType(const std::string &ext) const
@@ -46,24 +35,24 @@ namespace sky::aurora {
         return ext == ".skinrig" ? AssetTraits<Mesh>::ASSET_TYPE : std::string_view{};
     }
 
-    void AuroraSkinRigBuilder::LoadConfig(const FileSystemPtr &cfg)
+    ProductStatus AuroraSkinRigBuilder::GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
     {
-        *presets = {};
-        if (cfg == nullptr) {
-            return;
-        }
-        auto file = cfg->OpenFile(FilePath("mesh_build_presets.json"));
-        if (!file) {
-            return;
-        }
+        const auto  file = view.primaryFile ? view.primaryFile : (view.filesystem ? view.filesystem->OpenFile(view.logicalPath) : FilePtr{});
         std::string text;
-        if (!file->ReadString(text)) {
-            presets->loadError = "Mesh build presets could not be read";
-            return;
+        if (!file || !file->ReadString(text) || text.empty()) {
+            return {};
         }
-        if (const auto status = presets->LoadJson(text); !status) {
-            presets->loadError = status.message;
+        animation::SkinRigRecipeData recipe;
+        if (!animation::ParseSkinRigRecipe(text, recipe)) {
+            return {};
         }
+        if (recipe.sourceMesh && recipe.sourceMesh != view.uuid) {
+            out.upstreamSources.push_back(recipe.sourceMesh);
+        }
+        if (!recipe.hasInlineSkeleton && recipe.skeleton && recipe.skeleton != view.uuid) {
+            out.upstreamProducts.push_back(recipe.skeleton);
+        }
+        return {};
     }
 
     void AuroraSkinRigBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -74,16 +63,9 @@ namespace sky::aurora {
             result.error = ".skinrig cook request lacks assetInfo or file";
             return;
         }
-        if (!presets->loadError.empty()) {
-            result.error = presets->loadError;
-            return;
-        }
 
-        std::string                  bundleKey;
-        const std::string           &resolveKey = request.bundle.empty() ? request.target : request.bundle;
-        const cook::MeshBuildConfig *config     = presets->Resolve(resolveKey, bundleKey);
-        if (config == nullptr) {
-            result.error = "no mesh build configuration for bundle '" + resolveKey + "'";
+        cook::MeshBuildConfig config;
+        if (!cook::ResolveMeshCookSettingsFromRequest(request, config, result.error)) {
             return;
         }
 
@@ -111,7 +93,10 @@ namespace sky::aurora {
             result.error = "sourceMesh UUID not found in AssetDataBase";
             return;
         }
-        const auto meshFile = db->OpenFile(meshSrc->path);
+        FilePtr meshFile = request.snapshot ? request.snapshot->FindUpstreamSourceFile(recipe.sourceMesh) : FilePtr{};
+        if (!meshFile) {
+            meshFile = db->OpenFile(meshSrc->path);
+        }
         if (!meshFile) {
             result.error = "failed to open sourceMesh file: " + meshSrc->path.GetStr();
             return;
@@ -136,7 +121,16 @@ namespace sky::aurora {
             }
             for (const auto &mat : proc.materials) {
                 cookSrc.materialNames.push_back(mat.name);
-                explicitMaterials.push_back(mat.assetUuid.empty() ? Uuid{} : Uuid::CreateFromString(mat.assetUuid));
+                if (mat.assetUuid.empty()) {
+                    explicitMaterials.push_back(Uuid{});
+                } else {
+                    Uuid parsed;
+                    if (!Uuid::TryParseCanonical(mat.assetUuid, parsed) || !parsed) {
+                        result.error = "source .skymesh material slot '" + mat.name + "' has invalid assetUuid";
+                        return;
+                    }
+                    explicitMaterials.push_back(parsed);
+                }
             }
             for (size_t pi = 0; pi < proc.parts.size(); ++pi) {
                 auto &p = proc.parts[pi];
@@ -208,7 +202,7 @@ namespace sky::aurora {
             result.error = "AssetManager is unavailable";
             return;
         }
-        const auto &bundle = request.bundle.empty() ? bundleKey : request.bundle;
+        const auto &target = request.target;
 
         // 2. Load SkeletonData (inline or external .skeleton source or cooked AuroraSkeleton).
         SkeletonData skeletonData;
@@ -238,7 +232,7 @@ namespace sky::aurora {
             }
             if (!loadedSkel) {
                 AssetProductInspection insp;
-                if (manager->InspectProduct(recipe.skeleton, bundle, insp) &&
+                if (manager->InspectProduct(recipe.skeleton, target, insp) &&
                     insp.type == AssetTraits<Skeleton>::ASSET_TYPE && insp.payload) {
                     BinaryInputArchive           skelBin(*insp.payload);
                     animation::SkeletonAssetData skelData;
@@ -331,23 +325,35 @@ namespace sky::aurora {
 
         // 5. Assemble & optimize cooked skinned mesh.
         cook::CookedMesh cooked;
-        if (const auto s = cook::MeshAssembler({&cookSrc, config, &cooked}).DoWork(); !s) {
+        if (const auto s = cook::MeshAssembler({&cookSrc, &config, &cooked}).DoWork(); !s) {
             result.error = s.message;
             return;
         }
-        if (config->optimize && recipe.optimize) {
-            if (const auto s = cook::MeshOptimizer({&cooked}).DoWork(); !s) {
+        if ((config.optimize || config.lodLevels > 1) && recipe.optimize) {
+            if (const auto s = cook::MeshOptimizer({&cooked, &config}).DoWork(); !s) {
                 result.error = s.message;
                 return;
             }
         }
 
+        if (cookSrc.materialNames.size() > 8192u) {
+            result.error = "Mesh material slots exceed the product limit";
+            return;
+        }
         uint32_t slotCount = static_cast<uint32_t>(cookSrc.materialNames.size());
         for (const auto &sm : cooked.subMeshes) {
+            if (sm.materialIndex >= 8192u) {
+                result.error = "Mesh material slots exceed the product limit";
+                return;
+            }
             slotCount = std::max(slotCount, sm.materialIndex + 1);
         }
+        if (slotCount > 8192u) {
+            result.error = "Mesh material slots exceed the product limit";
+            return;
+        }
         std::vector<Uuid> materials;
-        if (const auto s = cook::ResolveMeshMaterials(*config, slotCount, explicitMaterials, materials); !s) {
+        if (const auto s = cook::ResolveSparseMeshMaterials(config, slotCount, explicitMaterials, materials); !s) {
             result.error = s.message;
             return;
         }
@@ -396,7 +402,7 @@ namespace sky::aurora {
             result.error = s.message;
             return;
         }
-        CommitSkinnedMeshBulk(*meshAsset);
+        cook::CommitMeshBulk(*meshAsset);
 
         const auto skinAsset          = std::static_pointer_cast<Asset<Skin>>(skinProduct);
         skinAsset->Data().binding     = cookSrc.skin;
@@ -421,12 +427,17 @@ namespace sky::aurora {
             products.push_back(skelProduct);
         }
 
-        if (const auto s = manager->SaveProducts(products, bundle, request.publication); !s) {
+        if (const auto s = manager->SaveProducts(products, target, request.publication); !s) {
             result.error = s.Describe();
             return;
         }
 
-        std::vector<Uuid> deps = meshAsset->Data().materials;
+        std::vector<Uuid> deps;
+        for (const auto &matId : meshAsset->Data().materials) {
+            if (matId && std::find(deps.begin(), deps.end(), matId) == deps.end()) {
+                deps.push_back(matId);
+            }
+        }
         deps.push_back(recipe.sourceMesh);
         if (recipe.skeleton) {
             deps.push_back(recipe.skeleton);

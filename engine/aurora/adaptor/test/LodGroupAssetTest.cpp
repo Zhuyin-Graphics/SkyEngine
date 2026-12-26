@@ -128,7 +128,7 @@ TEST(LodGroupComponentTest, ProductsOnlyLifecycleAndErrorStates)
     NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
-    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "lodgroup-test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "lodgroup-test"));
 
     const Uuid missingId     = Uuid::Create();
     const Uuid wrongTypeId   = Uuid::Create();

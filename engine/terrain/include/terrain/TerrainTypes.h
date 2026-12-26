@@ -18,6 +18,25 @@ namespace sky::terrain {
         END        = 2,
     };
 
+    constexpr bool IsValidTerrainHeightFormat(uint32_t raw) noexcept
+    {
+        return raw < static_cast<uint32_t>(TerrainHeightFormat::END);
+    }
+
+    constexpr bool IsValidTerrainHeightFormat(TerrainHeightFormat fmt) noexcept
+    {
+        return static_cast<uint32_t>(fmt) < static_cast<uint32_t>(TerrainHeightFormat::END);
+    }
+
+    constexpr bool TryParseTerrainHeightFormat(uint32_t raw, TerrainHeightFormat &out) noexcept
+    {
+        if (!IsValidTerrainHeightFormat(raw)) {
+            return false;
+        }
+        out = static_cast<TerrainHeightFormat>(raw);
+        return true;
+    }
+
     struct TerrainTileCoord {
         int32_t x = 0;
         int32_t y = 0;
@@ -64,10 +83,15 @@ namespace sky::terrain {
             return lod < maxLod ? lod : maxLod;
         }
 
-        // Bytes per stored height sample for the declared format.
+        // Bytes per stored height sample for the declared format (0 when invalid).
         uint32_t GetHeightSampleSize() const
         {
-            return heightFormat == TerrainHeightFormat::R16_UNORM ? 2u : 4u;
+            switch (heightFormat) {
+            case TerrainHeightFormat::R16_UNORM: return 2u;
+            case TerrainHeightFormat::R32_SFLOAT: return 4u;
+            case TerrainHeightFormat::END: break;
+            }
+            return 0u;
         }
 
         // Converts a stored height sample to world height.

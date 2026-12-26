@@ -3,6 +3,7 @@
 //
 
 #include <framework/application/ModuleManager.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <navigation/INavigationSystem.h>
 #include <navigation/NaviMeshFactory.h>
@@ -19,7 +20,8 @@ TEST(RecastModuleLoadTest, LoadsAndRegistersFactory)
     ASSERT_EQ(factory->CreateNaviMesh(), nullptr);
 
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
 
     StartArguments args;
@@ -37,7 +39,8 @@ TEST(RecastModuleLoadTest, ReloadAfterUnload)
     auto *factory = ai::NaviMeshFactory::Get();
 
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
 
     StartArguments args;
@@ -48,7 +51,8 @@ TEST(RecastModuleLoadTest, ReloadAfterUnload)
     ASSERT_EQ(factory->CreateNaviMesh(), nullptr);
 
     ModuleManager second;
-    second.RegisterModule({"RecastNavigation", {}});
+    second.RegisterModule({"RecastNavigation.Metadata", {}});
+    second.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     second.TopoSort();
     ASSERT_TRUE(second.LoadModules(args));
     second.StartModules();
@@ -59,7 +63,8 @@ TEST(RecastModuleLoadTest, ReloadAfterUnload)
 TEST(RecastModuleLoadTest, RetainedObjectsRemainUsableAfterSessionShutdown)
 {
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
     ASSERT_TRUE(manager.LoadModules({}));
     manager.StartModules();
@@ -98,9 +103,10 @@ TEST(RecastModuleLoadTest, FailedSubsystemRegistrationDoesNotRemoveAnotherOwner)
     registration.configType        = TypeInfoObj<ai::NavigationSubSystemConfig>::Get()->RtInfo();
     registration.makeDefaultConfig = [] { return Any(std::in_place_type<ai::NavigationSubSystemConfig>); };
     ASSERT_TRUE(registry.Register(name, std::move(registration)));
-    const auto   *owner = registry.GetRegistration(name);
+    const auto   owner = registry.GetRegistration(name);
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
     ASSERT_TRUE(manager.LoadModules({}));
     manager.StartModules();
@@ -113,13 +119,14 @@ TEST(RecastModuleLoadTest, FailedSubsystemRegistrationDoesNotRemoveAnotherOwner)
 TEST(RecastModuleLoadTest, InvalidWorldConfigIsRejectedByValidatorAndFactory)
 {
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
     ASSERT_TRUE(manager.LoadModules({}));
     manager.StartModules();
     const Name  name(ai::INavigationSystem::NAME.data());
     auto       &registry     = WorldSubSystemRegistry::Get();
-    const auto *registration = registry.GetRegistration(name);
+    const auto registration = registry.GetRegistration(name);
     ASSERT_NE(registration, nullptr);
     ai::NavigationSubSystemConfig config;
     config.maxTiles = 0;
@@ -135,29 +142,31 @@ TEST(RecastModuleLoadTest, InvalidWorldConfigIsRejectedByValidatorAndFactory)
 TEST(RecastModuleLoadTest, PersistentSchemaCollectsNavMeshAssetReference)
 {
     ModuleManager manager;
-    manager.RegisterModule({"RecastNavigation", {}});
+    manager.RegisterModule({"RecastNavigation.Metadata", {}});
+    manager.RegisterModule({"RecastNavigation", {"RecastNavigation.Metadata"}});
     manager.TopoSort();
     ASSERT_TRUE(manager.LoadModules({}));
     manager.StartModules();
 
     const Name  name(ai::INavigationSystem::NAME.data());
     auto       &registry = WorldSubSystemRegistry::Get();
-    const auto *schema   = registry.GetPersistentSchema(name, false);
+    const auto schema   = registry.GetPersistentSchema(name, false);
     ASSERT_NE(schema, nullptr);
     ASSERT_NE(schema->configType, nullptr);
     ASSERT_TRUE(static_cast<bool>(schema->validate));
-    ASSERT_TRUE(static_cast<bool>(schema->collectAssetReferences));
 
     ai::NavigationSubSystemConfig      emptyConfig;
     std::vector<AssetProductReference> refs;
     std::string                        error;
-    ASSERT_TRUE(schema->collectAssetReferences(Any(std::in_place_type<ai::NavigationSubSystemConfig>, emptyConfig), refs, error)) << error;
+    ASSERT_TRUE(schema->validate(Any(std::in_place_type<ai::NavigationSubSystemConfig>, emptyConfig), error)) << error;
+    ASSERT_TRUE(CollectReflectedAssetReferences(schema->configType, &emptyConfig, refs));
     EXPECT_TRUE(refs.empty());
 
     ai::NavigationSubSystemConfig config;
     config.navMeshAsset = TaggedAssetRef<"NaviMesh">(Uuid::Create());
     Any value(std::in_place_type<ai::NavigationSubSystemConfig>, config);
-    ASSERT_TRUE(schema->collectAssetReferences(value, refs, error)) << error;
+    ASSERT_TRUE(schema->validate(value, error)) << error;
+    ASSERT_TRUE(CollectReflectedAssetReferences(schema->configType, &config, refs));
     ASSERT_EQ(refs.size(), 1u);
     EXPECT_EQ(refs[0].uuid, config.navMeshAsset.GetId());
     EXPECT_EQ(refs[0].type, "NaviMesh");

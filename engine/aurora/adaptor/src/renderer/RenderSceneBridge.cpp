@@ -1546,8 +1546,12 @@ namespace sky::aurora {
             impl->published.clear();
             impl->boundScene = {};
         }
-        if (const auto *failure = std::get_if<ResourceStateChanged>(&event); (failure != nullptr) && failure->state == RenderResourceState::FAILED) {
-            impl->issues.push_back(failure->error);
+        if (const auto *changed = std::get_if<ResourceStateChanged>(&event)) {
+            if (changed->state == RenderResourceState::FAILED) {
+                impl->issues.push_back(changed->error);
+            } else if (changed->state == RenderResourceState::RESIDENT && impl->resources) {
+                impl->resources->OnResourceResident(changed->resource);
+            }
         }
     }
     std::optional<ViewDesc> RenderSceneBridge::Camera(SceneId scene, ViewportId output, Extent2D extent) const

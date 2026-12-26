@@ -39,5 +39,5 @@ None.
   `cmake/thirdparty/cpython_android/CMakeLists.txt` (link OpenSSL, builtin `_ssl`/`_hashlib`),
   `cmake/thirdparty/Findopenssl.cmake` + `Findcpython.cmake` (static OpenSSL link), `plugins/python`
   (CA bundle, build option).
-- Depends on `add-static-python-embedding` (static core) and `add-android-python-runtime` (Android pipeline).
+- Depends on the delivered `openspec/specs/script/spec.md` static CPython core and `add-android-python-runtime` (Android pipeline).
 - Introduces an OpenSSL dependency that must track security updates.

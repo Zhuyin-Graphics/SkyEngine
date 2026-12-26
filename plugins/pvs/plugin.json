@@ -1,0 +1,12 @@
+{
+    "targets": [
+        {
+            "name": "PVS.Metadata",
+            "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
+        },
+        {
+            "name": "PVS.Builder",
+            "dependencies": ["SandboxEditor", "AssetTool"]
+        }
+    ]
+}

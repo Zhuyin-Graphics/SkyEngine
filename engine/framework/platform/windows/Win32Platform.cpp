@@ -75,14 +75,24 @@ namespace sky {
 
     std::string Win32Platform::GetInternalPath() const
     {
-        wchar_t fullPath[MAX_PATH + 1] = {0};
-        ::GetModuleFileNameW(nullptr, fullPath, MAX_PATH + 1);
-        return std::filesystem::path(Utf16ToUtf8(fullPath)).parent_path().string();
+        std::wstring buffer(512u, L'\0');
+        while (buffer.size() <= 32768u) {
+            const DWORD copied = ::GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (copied == 0) {
+                return {};
+            }
+            if (copied < buffer.size() - 1u) {
+                buffer.resize(copied);
+                return Utf16ToUtf8(std::filesystem::path(buffer).parent_path().wstring());
+            }
+            buffer.resize(buffer.size() * 2u);
+        }
+        return {};
     }
 
     std::string Win32Platform::GetBundlePath() const
     {
-        return GetInternalPath(); // TODO
+        return GetInternalPath();
     }
 
     std::string Win32Platform::GetUserConfigPath() const
@@ -96,8 +106,43 @@ namespace sky {
 
         std::error_code ec;
         std::filesystem::create_directories(configDir, ec);
+        if (ec) {
+            return {};
+        }
 
-        std::string result = configDir.string();
+        std::string result = Utf16ToUtf8(configDir.wstring());
+        if (!result.empty() && result.back() != '\\' && result.back() != '/') {
+            result += '\\';
+        }
+        return result;
+    }
+
+    std::string Win32Platform::GetUserDataPath() const
+    {
+        PWSTR path = nullptr;
+        if (::SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path) != S_OK || path == nullptr) {
+            return {};
+        }
+        std::wstring exeName = L"SkyGame";
+        std::wstring moduleBuf(512u, L'\0');
+        const DWORD  copied = ::GetModuleFileNameW(nullptr, moduleBuf.data(), static_cast<DWORD>(moduleBuf.size()));
+        if (copied > 0 && copied < moduleBuf.size() - 1u) {
+            moduleBuf.resize(copied);
+            const auto stem = std::filesystem::path(moduleBuf).stem().wstring();
+            if (!stem.empty()) {
+                exeName = stem;
+            }
+        }
+        const std::filesystem::path dataDir = std::filesystem::path(path) / L"SkyEngine" / exeName;
+        ::CoTaskMemFree(path);
+
+        std::error_code ec;
+        std::filesystem::create_directories(dataDir, ec);
+        if (ec) {
+            return {};
+        }
+
+        std::string result = Utf16ToUtf8(dataDir.wstring());
         if (!result.empty() && result.back() != '\\' && result.back() != '/') {
             result += '\\';
         }

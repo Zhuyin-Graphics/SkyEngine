@@ -45,7 +45,9 @@ namespace sky::softbody {
 
     struct SoftBodyComponent::Resources {
         Uuid                                             requested;
-        uint64_t                                         productSerial = 0;
+        uint64_t                                         rigGeneration = 0;
+        std::array<Uuid, 3>                              depIds{};
+        std::array<uint64_t, 3>                          depGenerations{};
         std::shared_ptr<AssetLoadRequest>                request;
         std::shared_ptr<Asset<SoftBodyAsset>>            rig;
         std::array<std::shared_ptr<AssetLoadRequest>, 3> dependencies;
@@ -53,11 +55,26 @@ namespace sky::softbody {
         ComponentPreparation                             result = ComponentPreparation::Preparing;
         std::string                                      error;
 
+        bool IsCurrent() const
+        {
+            auto *mgr = AssetManager::Get();
+            if (!mgr || !requested || mgr->GetAssetGeneration(requested) != rigGeneration) {
+                return false;
+            }
+            for (size_t i = 0; i < depIds.size(); ++i) {
+                if (depIds[i] && mgr->GetAssetGeneration(depIds[i]) != depGenerations[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
         void Start(const Uuid &id)
         {
-            requested     = id;
-            productSerial = AssetManager::Get()->GetProductChangeSerial();
-            request       = AssetManager::Get()->LoadAssetAsync(id, AssetLoadPolicy::ProductsOnly);
+            requested      = id;
+            rigGeneration  = AssetManager::Get()->GetAssetGeneration(id);
+            depIds         = {};
+            depGenerations = {};
+            request        = AssetManager::Get()->LoadAssetAsync(id, AssetLoadPolicy::ProductsOnly);
             if (!request)
                 Fail("Soft body product request could not be started");
         }
@@ -85,7 +102,9 @@ namespace sky::softbody {
                 const auto               &data = rig->Data();
                 const std::array<Uuid, 3> ids{data.mesh, data.skin, data.skeleton};
                 for (size_t i = 0; i < ids.size(); ++i) {
-                    dependencies[i] = AssetManager::Get()->LoadAssetAsync(ids[i], AssetLoadPolicy::ProductsOnly);
+                    depIds[i]         = ids[i];
+                    depGenerations[i] = AssetManager::Get()->GetAssetGeneration(ids[i]);
+                    dependencies[i]   = AssetManager::Get()->LoadAssetAsync(ids[i], AssetLoadPolicy::ProductsOnly);
                     if (!dependencies[i])
                         return Fail("Soft body dependency request could not be started");
                 }
@@ -353,7 +372,7 @@ namespace sky::softbody {
 
     bool SoftBodyComponent::SetRig(const Uuid &rig)
     {
-        if (data.rig.GetId() == rig && resources && resources->productSerial == AssetManager::Get()->GetProductChangeSerial())
+        if (data.rig.GetId() == rig && resources && resources->IsCurrent())
             return true;
         if (!rig && state) {
             status = state->Disable();
@@ -453,7 +472,7 @@ namespace sky::softbody {
     {
         if (!state || !state->Live())
             return;
-        if (!resources || resources->requested != data.rig.GetId() || resources->productSerial != AssetManager::Get()->GetProductChangeSerial()) {
+        if (!resources || resources->requested != data.rig.GetId() || !resources->IsCurrent()) {
             if (!data.rig)
                 return;
             resources = std::make_unique<Resources>();

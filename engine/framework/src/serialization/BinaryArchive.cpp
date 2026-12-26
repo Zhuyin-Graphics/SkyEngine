@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <core/archive/StreamArchive.h>
 #include <core/logger/Logger.h>
 #include <cstring>
 #include <framework/asset/AssetRef.h>
@@ -11,6 +12,7 @@
 #include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
+#include <sstream>
 
 namespace sky {
 
@@ -235,7 +237,12 @@ namespace sky {
                 const TypeInfoRT    *elemInfo;
                 uint32_t             depth;
             };
-            auto count = static_cast<uint32_t>(containerInfo->sequenceView->Count(storage));
+            const size_t rawCount = containerInfo->sequenceView->Count(storage);
+            if (rawCount > std::numeric_limits<uint32_t>::max()) {
+                Invalidate();
+                return;
+            }
+            const auto count = static_cast<uint32_t>(rawCount);
             SaveValue(count);
             SaveSeqCtx ctx{this, elemInfo, depth + 1};
             containerInfo->sequenceView->ForEachConst(
@@ -258,7 +265,12 @@ namespace sky {
                 const TypeInfoRT    *elemInfo;
                 uint32_t             depth;
             };
-            auto count = static_cast<uint32_t>(containerInfo->fixedArrayView->Count());
+            const size_t rawCount = containerInfo->fixedArrayView->Count();
+            if (rawCount > std::numeric_limits<uint32_t>::max()) {
+                Invalidate();
+                return;
+            }
+            const auto count = static_cast<uint32_t>(rawCount);
             SaveValue(count);
             SaveArrCtx ctx{this, elemInfo, depth + 1};
             containerInfo->fixedArrayView->ForEachConst(
@@ -289,29 +301,61 @@ namespace sky {
                 Invalidate();
                 return;
             }
-            auto count = static_cast<uint32_t>(view->Count(storage));
+            const size_t rawCount = view->Count(storage);
+            if (rawCount > std::numeric_limits<uint32_t>::max()) {
+                Invalidate();
+                return;
+            }
+            const auto count = static_cast<uint32_t>(rawCount);
             SaveValue(count);
-            struct SaveAssocCtx {
-                BinaryOutputArchive *archive;
-                const TypeInfoRT    *keyInfo;
-                const TypeInfoRT    *valInfo;
-                bool                 isMap;
-                uint32_t             depth;
+            struct SortedAssocEntry {
+                std::string keyBytes;
+                const void *valPtr = nullptr;
             };
-            SaveAssocCtx ctx{this, keyInfo, valInfo, view->IsMap(), depth + 1};
+            struct CollectAssocCtx {
+                std::vector<SortedAssocEntry> *entries;
+                const TypeInfoRT              *keyInfo;
+                uint32_t                       depth;
+                bool                           ok = true;
+            };
+            std::vector<SortedAssocEntry> entries;
+            entries.reserve(count);
+            CollectAssocCtx ctx{&entries, keyInfo, depth + 1, true};
             view->ForEachConst(
                 storage,
                 [](const void *key, const void *val, void *user) {
-                    auto *c = static_cast<SaveAssocCtx *>(user);
-                    if (!c->archive->IsValid()) {
+                    auto *c = static_cast<CollectAssocCtx *>(user);
+                    if (!c->ok) {
                         return;
                     }
-                    c->archive->SaveObjectByInfo(key, c->keyInfo, c->depth);
-                    if (c->isMap && c->archive->IsValid()) {
-                        c->archive->SaveObjectByInfo(val, c->valInfo, c->depth);
+                    std::ostringstream  oss(std::ios::binary);
+                    OStreamArchive      memOut(oss);
+                    BinaryOutputArchive keyArc(memOut);
+                    keyArc.SaveObjectByInfo(key, c->keyInfo, c->depth);
+                    if (!keyArc.IsValid()) {
+                        c->ok = false;
+                        return;
                     }
+                    c->entries->push_back({oss.str(), val});
                 },
                 &ctx);
+            if (!ctx.ok) {
+                Invalidate();
+                return;
+            }
+            // Sort by canonical key wire bytes so unordered_map/unordered_set serialize deterministically across platforms.
+            std::sort(entries.begin(), entries.end(), [](const SortedAssocEntry &a, const SortedAssocEntry &b) {
+                return a.keyBytes < b.keyBytes;
+            });
+            for (const auto &entry : entries) {
+                if (!IsValid()) {
+                    return;
+                }
+                SaveValue(entry.keyBytes.data(), entry.keyBytes.size());
+                if (view->IsMap() && IsValid()) {
+                    SaveObjectByInfo(entry.valPtr, valInfo, depth + 1);
+                }
+            }
         }
     }
 

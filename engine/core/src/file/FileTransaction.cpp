@@ -22,13 +22,10 @@ namespace sky {
             return {};
         }
 
-        FileOperationStatus PreparePath(const FilePath &root, const FilePath &path, std::filesystem::path &out)
+        FileOperationStatus EnsureParentDirectory(const std::filesystem::path &resolved)
         {
-            if (const auto status = ResolvePath(root, path, out); !status) {
-                return status;
-            }
             std::error_code error;
-            std::filesystem::create_directories(out.parent_path(), error);
+            std::filesystem::create_directories(ToNativeFsPath(resolved.parent_path()), error);
             return error ? FileOperationStatus{FileOperationError::IOError, error.message()} : FileOperationStatus{};
         }
 
@@ -38,7 +35,7 @@ namespace sky {
             const auto relative = path.lexically_relative(current);
             const auto check    = [](const std::filesystem::path &directory) -> FileOperationStatus {
                 std::error_code error;
-                const auto      status = std::filesystem::symlink_status(directory, error);
+                const auto      status = std::filesystem::symlink_status(ToNativeFsPath(directory), error);
                 if (error == std::errc::no_such_file_or_directory)
                     return {};
                 if (error)
@@ -62,12 +59,15 @@ namespace sky {
 
     FileOperationStatus NativeFileSystem::WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const
     {
+        if (readOnly) {
+            return {FileOperationError::Unsupported, "filesystem is read-only"};
+        }
         std::filesystem::path resolved;
         if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
             return status;
         if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
             return status;
-        if (const auto status = PreparePath(fsRoot, path, resolved); !status) {
+        if (const auto status = EnsureParentDirectory(resolved); !status) {
             return status;
         }
         return impl::WriteFileExclusive(resolved, bytes);
@@ -75,6 +75,9 @@ namespace sky {
 
     FileOperationStatus NativeFileSystem::ReplaceFileAtomic(const FilePath &from, const FilePath &to) const
     {
+        if (readOnly) {
+            return {FileOperationError::Unsupported, "filesystem is read-only"};
+        }
         std::filesystem::path source, destination;
         if (const auto status = ResolvePath(fsRoot, from, source); !status) {
             return status;
@@ -88,7 +91,7 @@ namespace sky {
         if (const auto status = CheckOwnedParents(fsRoot, destination); !status) {
             return status;
         }
-        if (const auto status = PreparePath(fsRoot, to, destination); !status) {
+        if (const auto status = EnsureParentDirectory(destination); !status) {
             return status;
         }
         if (source == destination) {
@@ -99,6 +102,9 @@ namespace sky {
 
     FileOperationStatus NativeFileSystem::InstallFileNoReplace(const FilePath &from, const FilePath &to) const
     {
+        if (readOnly) {
+            return {FileOperationError::Unsupported, "filesystem is read-only"};
+        }
         std::filesystem::path source, destination;
         if (const auto status = ResolvePath(fsRoot, from, source); !status)
             return status;
@@ -111,12 +117,12 @@ namespace sky {
         if (const auto status = CheckOwnedParents(fsRoot, destination); !status)
             return status;
         std::error_code error;
-        const auto      sourceStatus = std::filesystem::symlink_status(source, error);
+        const auto      sourceStatus = std::filesystem::symlink_status(ToNativeFsPath(source), error);
         if (error)
             return {FileOperationError::IOError, error.message()};
         if (!std::filesystem::is_regular_file(sourceStatus))
             return {FileOperationError::InvalidPath, "exclusive installation requires a regular staging file"};
-        if (const auto status = PreparePath(fsRoot, to, destination); !status)
+        if (const auto status = EnsureParentDirectory(destination); !status)
             return status;
         return impl::InstallFileNoReplace(source, destination);
     }
@@ -129,7 +135,7 @@ namespace sky {
         if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
             return status;
         std::error_code error;
-        const auto      fileStatus = std::filesystem::symlink_status(resolved, error);
+        const auto      fileStatus = std::filesystem::symlink_status(ToNativeFsPath(resolved), error);
         if (error)
             return {FileOperationError::IOError, error.message()};
         if (!std::filesystem::is_regular_file(fileStatus))
@@ -145,7 +151,7 @@ namespace sky {
         if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
             return status;
         std::error_code error;
-        const auto      directoryStatus = std::filesystem::symlink_status(resolved, error);
+        const auto      directoryStatus = std::filesystem::symlink_status(ToNativeFsPath(resolved), error);
         if (error)
             return {FileOperationError::IOError, error.message()};
         if (!std::filesystem::is_directory(directoryStatus))
@@ -155,31 +161,38 @@ namespace sky {
 
     FileOperationStatus NativeFileSystem::RemoveFile(const FilePath &path) const
     {
+        if (readOnly) {
+            return {FileOperationError::Unsupported, "filesystem is read-only"};
+        }
         std::filesystem::path resolved;
         if (const auto status = ResolvePath(fsRoot, path, resolved); !status) {
             return status;
         }
         std::error_code error;
-        if (std::filesystem::is_directory(resolved, error)) {
+        const auto      nativeResolved = ToNativeFsPath(resolved);
+        if (std::filesystem::is_directory(nativeResolved, error)) {
             return {FileOperationError::InvalidPath, "file removal does not accept directories"};
         }
         error.clear();
-        std::filesystem::remove(resolved, error);
+        std::filesystem::remove(nativeResolved, error);
         return error ? FileOperationStatus{FileOperationError::IOError, error.message()} : FileOperationStatus{};
     }
 
     FileOperationStatus NativeFileSystem::AcquireFileLock(const FilePath &path, FileLockPtr &out) const
     {
+        if (readOnly) {
+            return {FileOperationError::Unsupported, "filesystem is read-only"};
+        }
         std::filesystem::path resolved;
         if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
             return status;
         if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
             return status;
-        if (const auto status = PreparePath(fsRoot, path, resolved); !status) {
+        if (const auto status = EnsureParentDirectory(resolved); !status) {
             return status;
         }
         std::error_code error;
-        const auto      lockStatus = std::filesystem::symlink_status(resolved, error);
+        const auto      lockStatus = std::filesystem::symlink_status(ToNativeFsPath(resolved), error);
         if (error && error != std::errc::no_such_file_or_directory)
             return {FileOperationError::IOError, error.message()};
         if (!error && std::filesystem::exists(lockStatus) && !std::filesystem::is_regular_file(lockStatus))

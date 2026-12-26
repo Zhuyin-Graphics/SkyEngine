@@ -15,31 +15,6 @@
 #include <utility>
 
 namespace sky::weather {
-    namespace {
-        bool InRange(double value, double min, double max)
-        {
-            return std::isfinite(value) && value >= min && value <= max;
-        }
-    } // namespace
-
-    WeatherStatus ValidateWeatherVolumeSettings(const WeatherVolumeSettings &settings)
-    {
-        if (static_cast<uint32_t>(settings.shape) >= static_cast<uint32_t>(WeatherVolumeShape::END))
-            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Invalid Weather volume shape"};
-        if (settings.shape == WeatherVolumeShape::BOX) {
-            if (!InRange(settings.halfExtents.x, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT) ||
-                !InRange(settings.halfExtents.y, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT) ||
-                !InRange(settings.halfExtents.z, 1.e-4, WeatherVolumeLimits::MAX_HALF_EXTENT)) {
-                return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather box volume half-extents must be positive and within limits"};
-            }
-        } else if (!InRange(settings.radius, 1.e-4, WeatherVolumeLimits::MAX_RADIUS)) {
-            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather sphere volume radius must be positive and within limits"};
-        }
-        if (!InRange(settings.blendDistance, 0.0, WeatherVolumeLimits::MAX_BLEND_DISTANCE) || !InRange(settings.weight, 0.0, 1.0))
-            return WeatherError{WeatherErrorCode::INVALID_ARGUMENT, "Weather volume blend distance or weight is outside supported limits"};
-        return ValidateWeatherState(settings.state);
-    }
-
     bool WeatherVolumeRegistry::Attach(const Uuid &world, const Uuid &actor, const WeatherVolumeComponent &component)
     {
         return world && actor && bindings[world].emplace(actor, &component).second;
@@ -83,56 +58,7 @@ namespace sky::weather {
 
     void WeatherVolumeComponent::Reflect(SerializationContext *context)
     {
-        constexpr auto label      = static_cast<uint32_t>(CommonPropertyKey::LABEL);
-        constexpr auto tooltip    = static_cast<uint32_t>(CommonPropertyKey::TOOLTIP);
-        constexpr auto order      = static_cast<uint32_t>(CommonPropertyKey::ORDER);
-        constexpr auto min        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN);
-        constexpr auto max        = static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX);
-        constexpr auto step       = static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP);
-        constexpr auto persistDef = static_cast<uint32_t>(CommonPropertyKey::PERSISTENCE_DEFAULT);
-
-        context->Register<WeatherVolumeSettings>("WeatherVolumeSettings")
-            .Member<&WeatherVolumeSettings::enabled>("enabled")
-            .Property(label, Any(std::string_view("Enabled")))
-            .Property(order, Any(0))
-            .Member<&WeatherVolumeSettings::shape>("shape")
-            .Property(label, Any(std::string_view("Volume Shape")))
-            .Property(persistDef, Any(WeatherVolumeShape::BOX))
-            .Property(order, Any(1))
-            .Member<&WeatherVolumeSettings::halfExtents>("halfExtents")
-            .Property(label, Any(std::string_view("Box Half Extents (m)")))
-            .Property(order, Any(2))
-            .Member<&WeatherVolumeSettings::radius>("radius")
-            .Property(label, Any(std::string_view("Sphere Radius (m)")))
-            .Property(min, Any(1.e-4f))
-            .Property(max, Any(WeatherVolumeLimits::MAX_RADIUS))
-            .Property(step, Any(1.f))
-            .Property(order, Any(3))
-            .Member<&WeatherVolumeSettings::blendDistance>("blendDistance")
-            .Property(label, Any(std::string_view("Blend Distance (m)")))
-            .Property(min, Any(0.f))
-            .Property(max, Any(WeatherVolumeLimits::MAX_BLEND_DISTANCE))
-            .Property(step, Any(0.5f))
-            .Property(order, Any(4))
-            .Member<&WeatherVolumeSettings::priority>("priority")
-            .Property(label, Any(std::string_view("Priority")))
-            .Property(tooltip, Any(std::string_view("Higher priority volumes blend over lower priority volumes")))
-            .Property(order, Any(5))
-            .Member<&WeatherVolumeSettings::weight>("weight")
-            .Property(label, Any(std::string_view("Blend Weight")))
-            .Property(min, Any(0.f))
-            .Property(max, Any(1.f))
-            .Property(step, Any(0.05f))
-            .Property(order, Any(6))
-            .Member<&WeatherVolumeSettings::presetAsset>("presetAsset")
-            .Property(label, Any(std::string_view("Weather Preset Asset")))
-            .Property(tooltip, Any(std::string_view("Optional cooked WeatherPreset asset; overrides inline state when set")))
-            .Property(order, Any(7))
-            .Member<&WeatherVolumeSettings::state>("state")
-            .Property(label, Any(std::string_view("Inline Weather State")))
-            .Property(order, Any(8));
-
-        context->Register<WeatherVolumeComponent>("WeatherVolumeComponent");
+        context->Register<WeatherVolumeComponent>(kWeatherVolumeComponentName);
         const auto validate = [](const void *value, std::string &error) {
             if (!value) {
                 error = "Missing WeatherVolumeSettings value";
@@ -145,22 +71,6 @@ namespace sky::weather {
             return true;
         };
         ComponentFactory::Get()->RegisterComponent<WeatherVolumeComponent>("Weather", {Name("Weather")}, validate);
-        const bool schemaRegistered = ComponentFactory::Get()->RegisterPersistentDataType<WeatherVolumeSettings>(
-            "WeatherVolumeComponent",
-            [](const void *value, std::vector<ComponentAssetReference> &out, std::string &error) {
-                if (!value) {
-                    error = "Missing WeatherVolumeSettings value";
-                    return false;
-                }
-                const auto &settings = *static_cast<const WeatherVolumeSettings *>(value);
-                if (const auto invalid = ValidateWeatherVolumeSettings(settings)) {
-                    error = invalid->message;
-                    return false;
-                }
-                return ComponentFactory::CollectReflectedPersistentReferences<WeatherVolumeSettings>(value, out, error);
-            },
-            validate);
-        SKY_ASSERT(schemaRegistered);
     }
 
     void WeatherVolumeComponent::LoadJson(JsonInputArchive &archive)
@@ -186,8 +96,8 @@ namespace sky::weather {
 
     void WeatherVolumeComponent::ResetPresetCache() const
     {
-        cachedPresetId      = {};
-        cachedProductSerial = 0;
+        cachedPresetId         = {};
+        cachedPresetGeneration = 0;
         cachedPresetAsset.reset();
         pendingPresetRequest.reset();
         presetLoadFailed = false;
@@ -210,27 +120,19 @@ namespace sky::weather {
         }
 
         static const Name presetType(AssetTraits<WeatherPresetAsset>::ASSET_TYPE.data());
-        const uint64_t    serial = manager->GetProductChangeSerial();
+        const uint64_t    presetGen = manager->GetAssetGeneration(data.presetAsset.GetId());
         if (cachedPresetId != data.presetAsset.GetId()) {
             ResetPresetCache();
             cachedPresetId = data.presetAsset.GetId();
-        } else if (cachedProductSerial != serial) {
-            if (cachedPresetAsset) {
-                if (cachedPresetAsset->IsLoaded() && manager->FindAsset(data.presetAsset.GetId()) == cachedPresetAsset) {
-                    cachedProductSerial = serial;
-                } else {
-                    cachedPresetAsset.reset();
-                    presetLoadFailed = false;
-                    cachedPresetError.clear();
-                }
-            } else if (presetLoadFailed) {
-                presetLoadFailed = false;
-                cachedPresetError.clear();
-            }
+        } else if (cachedPresetGeneration != presetGen) {
+            cachedPresetAsset.reset();
+            pendingPresetRequest.reset();
+            presetLoadFailed = false;
+            cachedPresetError.clear();
         }
 
         if (!cachedPresetAsset && !pendingPresetRequest && !presetLoadFailed) {
-            cachedProductSerial = serial;
+            cachedPresetGeneration = presetGen;
             if (auto existing = manager->FindAsset(data.presetAsset.GetId());
                 existing && existing->GetType() == presetType &&
                 (existing->IsLoaded() || existing->GetStatus() == AssetBase::Status::LOADING)) {

@@ -1,9 +1,9 @@
 ---
 name: skyengine-pc-gpu-review
-description: Review SkyEngine rendering changes from a desktop GPU perspective, grounded in the repository's current desktop backends, shader pipeline, and tex_pc asset path.
+description: Review SkyEngine rendering changes from a desktop GPU perspective, grounded in the repository's current desktop backends, shader pipeline, and pc_base cook targets.
 metadata:
   audience: contributors
-  source: README.md, configs/asset_build_presets.json, openspec terrain specs, repository structure
+  source: README.md, configs/cook_targets.jsonc, openspec terrain specs, repository structure
 ---
 
 # SkyEngine PC GPU Review
@@ -22,8 +22,8 @@ Relevant repository facts:
 - The render stack is centered in `engine/aurora`
 - Aurora shaders live under `engine/aurora/assets/shaders`; plugins own their `assets/shaders` roots through module inventories
 - Material assets define explicit stage source/entry identities; inspect the selected project's assets and registered programs
-- Desktop asset presets currently use `common + tex_pc`
-- The texture-compression/build pipeline distinguishes PC (`tex_pc`, BC via `ispc_texcomp`) from mobile (`tex_mobile`, ASTC)
+- Desktop cook targets inherit `pc_base` in `configs/cook_targets.jsonc` (`windows` uses BC7; `macos`/`linux` override to ASTC)
+- The texture-compression/build pipeline distinguishes Windows BC7 (`ispc_texcomp`) from mobile/Apple/Linux ASTC (`mobile_base` / `macos` / `linux`)
 
 ## Working rules
 
@@ -56,14 +56,14 @@ The current asset build presets separate desktop and mobile bundles.
 
 Desktop review expectations:
 
-- windows/macos presets use `common + tex_pc`
-- PC texture/build assumptions should stay in the PC path
+- desktop targets inherit `pc_base` (`windows` BC7, `macos`/`linux` ASTC)
+- PC texture/build assumptions should stay in the desktop cook target configs
 - BC-oriented compression/build logic should not leak into mobile-specific review conclusions
 
 Flag changes that:
 
 - hard-wire mobile texture assumptions into desktop render code
-- erase the distinction between `tex_pc` and `tex_mobile`
+- erase the distinction between desktop (`pc_base`/`windows`) and mobile (`mobile_base`) cook targets
 - add platform-conditional hacks where the asset pipeline already provides a cleaner split
 
 ---

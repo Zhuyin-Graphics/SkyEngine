@@ -6,9 +6,10 @@ file(GLOB_RECURSE RUNTIME_SRC_FILES runtime/src/*)
 file(GLOB_RECURSE RUNTIME_INC_FILES runtime/include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 
+add_subdirectory(metadata)
 add_subdirectory(navigation)
 
-# Terrain feature implementation (field, sub-system, generator, asset serialization, component, ...).
+# Terrain feature implementation (field, sub-system, generator, component, ...).
 # Engine interfaces/data live in engine/terrain (target Terrain).
 sky_add_library(TARGET Terrain.Static STATIC
     SOURCES
@@ -20,6 +21,7 @@ sky_add_library(TARGET Terrain.Static STATIC
         runtime/include
     LINK_LIBS
         Terrain
+        Terrain.Assets.Static
         NavigationTerrain
         Framework
 )
@@ -49,6 +51,9 @@ if (SKY_BUILD_TEST)
         NavigationTerrain
         3rdParty::googletest
     )
+    if (TARGET TerrainBuilder.Static)
+        list(APPEND TERRAIN_TEST_LIBS TerrainBuilder.Static)
+    endif ()
     if (TARGET VegetationTerrain OR SKY_BUILD_VEGETATION)
         list(APPEND TERRAIN_TEST_LIBS Vegetation VegetationTerrain)
     else ()

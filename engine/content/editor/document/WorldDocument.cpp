@@ -337,7 +337,7 @@ namespace sky::editor {
         sky::WorldSubSystemDesc entry;
         entry.name    = sky::Name(name.c_str());
         entry.enabled = enabled;
-        if (const auto *registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name); registration && registration->makeDefaultConfig) {
+        if (const auto registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name); registration && registration->makeDefaultConfig) {
             entry.config = registration->makeDefaultConfig();
         }
         desc->subSystems.push_back(std::move(entry));
@@ -417,7 +417,7 @@ namespace sky::editor {
         if (!RequireEditable())
             return nullptr;
         const Name                             key(name.c_str());
-        const sky::WorldSubSystemRegistration *reg = sky::WorldSubSystemRegistry::Get().GetRegistration(key);
+        const auto reg = sky::WorldSubSystemRegistry::Get().GetRegistration(key);
         if (reg == nullptr || reg->configType == nullptr) {
             return nullptr;
         }
@@ -451,7 +451,7 @@ namespace sky::editor {
         if (!RequireEditable())
             return {};
         const auto *member       = property.GetMember();
-        const auto *registration = WorldSubSystemRegistry::Get().GetRegistration(Name(name.c_str()));
+        const auto registration = WorldSubSystemRegistry::Get().GetRegistration(Name(name.c_str()));
         if (!member || !registration || !registration->configType)
             return {};
         const auto  type = registration->configType->registeredId;

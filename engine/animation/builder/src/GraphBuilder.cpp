@@ -14,6 +14,38 @@ namespace sky::animation {
         return ext == ".graph" ? AssetTraits<GraphAsset>::ASSET_TYPE : std::string_view{};
     }
 
+    ProductStatus GraphBuilder::GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
+    {
+        const auto  file = view.primaryFile ? view.primaryFile : (view.filesystem ? view.filesystem->OpenFile(view.logicalPath) : FilePtr{});
+        std::string text;
+        if (!file || !file->ReadString(text) || text.empty()) {
+            return {};
+        }
+        GraphSource parsed;
+        if (!ParseGraphSource(text, parsed, view.uuid)) {
+            return {};
+        }
+        const auto addUnique = [&](const Uuid &id) {
+            if (!id || id == view.uuid) {
+                return;
+            }
+            if (std::find(out.upstreamProducts.begin(), out.upstreamProducts.end(), id) == out.upstreamProducts.end()) {
+                out.upstreamProducts.push_back(id);
+            }
+        };
+        addUnique(parsed.definition.skeleton);
+        for (const auto &node : parsed.definition.nodes) {
+            if (node.kind == GraphNodeKind::Clip) {
+                addUnique(node.clip);
+            } else if (node.kind == GraphNodeKind::BlendSpace1D || node.kind == GraphNodeKind::BlendSpace2D) {
+                for (const auto &s : node.samples) {
+                    addUnique(s.clip);
+                }
+            }
+        }
+        return {};
+    }
+
     void GraphBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
@@ -103,11 +135,11 @@ namespace sky::animation {
         asset->ResetDependencies();
         request.assetInfo->dependencies.clear();
         for (const auto &dep : asset->Data().graph.dependencies) {
-            asset->AddDependencies(dep);
+            AddRuntimeDependency(asset, dep);
             request.assetInfo->dependencies.push_back(dep);
         }
 
-        const auto &bundle = request.bundle.empty() ? request.target : request.bundle;
+        const auto &bundle = request.target;
         if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
             result.error = status.Describe();
             return;

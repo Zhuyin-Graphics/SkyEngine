@@ -24,26 +24,37 @@ namespace sky::terrain {
     // Off-thread generation task producing a tile payload; shared by the builder and runtime on-demand paths.
     class TerrainTileGenerateTask : public Task {
     public:
-        void Setup(const TerrainGenerateConfig *inConfig, const TerrainMeta *inMeta, const TerrainTileCoord &inCoord)
+        void Setup(const TerrainGenerateConfig *inConfig,
+                   const TerrainMeta           *inMeta,
+                   const TerrainTileCoord      &inCoord,
+                   uint64_t                     inGeneration = 0u)
         {
-            config = inConfig;
-            meta   = inMeta;
-            coord  = inCoord;
+            config     = inConfig;
+            meta       = inMeta;
+            coord      = inCoord;
+            generation = inGeneration;
+            payload    = {};
+            succeeded.store(false, std::memory_order_relaxed);
+            finished.store(false, std::memory_order_relaxed);
         }
 
         const TerrainTilePayload &GetPayload() const { return payload; }
         const TerrainTileCoord   &GetCoord() const { return coord; }
-        bool                      IsFinished() const { return finished.load(); }
+        uint64_t                  GetGeneration() const { return generation; }
+        bool                      IsFinished() const { return finished.load(std::memory_order_acquire); }
+        bool                      Succeeded() const { return succeeded.load(std::memory_order_acquire); }
 
     protected:
         bool DoWork() override;
 
     private:
-        const TerrainGenerateConfig *config = nullptr;
-        const TerrainMeta           *meta   = nullptr;
+        const TerrainGenerateConfig *config     = nullptr;
+        const TerrainMeta           *meta       = nullptr;
         TerrainTileCoord             coord;
+        uint64_t                     generation = 0u;
         TerrainTilePayload           payload;
         std::atomic_bool             finished{false};
+        std::atomic_bool             succeeded{false};
     };
 
 } // namespace sky::terrain

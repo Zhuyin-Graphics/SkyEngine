@@ -15,8 +15,9 @@ namespace sky {
     // Offline, one directory. Pending groups block cook until explicit recovery; products are not changed.
     ProductStatus PublishSourceGroup(const FileSystemPtr &,
                                      std::span<const SourceGroupFile>,
-                                     std::string_view expectedManifest,
-                                     std::string_view expectedRevision = {});
-    ProductStatus RecoverSourceGroup(const FileSystemPtr &);
+                                     std::string_view     expectedManifest,
+                                     std::string_view     expectedRevision = {},
+                                     const FileSystemPtr &lockFs           = {});
+    ProductStatus RecoverSourceGroup(const FileSystemPtr &, const FileSystemPtr &lockFs = {});
     ProductStatus PublishSourceGroupRequest(const FilePath &request);
 } // namespace sky

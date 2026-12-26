@@ -1,5 +1,5 @@
-> **Current status — 2026-11-01: blocked-on-prereq.** 等待 terrain render 的可用预览/绘制闭环。
-> Owner: `terrain-editor-tools`. Prerequisites: `terrain-aurora-render`.
+> **Current status — 2026-12-24: active.** Prerequisite `2026-12-21-terrain-aurora-render` is archived and delivered.
+> Owner: `terrain-editor-tools`.
 
 ## 1. Editor extension
 

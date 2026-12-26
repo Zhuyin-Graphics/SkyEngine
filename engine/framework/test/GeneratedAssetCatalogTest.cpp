@@ -32,6 +32,13 @@ namespace {
         {
             return failRenameRestore && to.GetStr() == "character.model" ? false : NativeFileSystem::Rename(from, to);
         }
+        FileOperationStatus InstallFileNoReplace(const FilePath &from, const FilePath &to) const override
+        {
+            if (failRenameRestore && to.GetStr() == "character.model") {
+                return {FileOperationError::IOError, "injected rename restore failure"};
+            }
+            return NativeFileSystem::InstallFileNoReplace(from, to);
+        }
         FilePtr OpenFile(const FilePath &path) override
         {
             if (path.GetStr() == "character.model" && beforeSourceOpen) {
@@ -85,7 +92,13 @@ namespace {
             std::error_code error;
             root = std::filesystem::temp_directory_path(error) / ("sky-generated-assets-" + Uuid::Create().ToString());
             ASSERT_FALSE(error);
-            filesystem = new ManifestFileSystem(FilePath(root));
+            ASSERT_TRUE(std::filesystem::create_directories(root / "assets", error));
+            ASSERT_FALSE(error);
+            ASSERT_TRUE(std::filesystem::create_directories(root / ".sky" / "locks", error));
+            ASSERT_FALSE(error);
+            filesystem = new ManifestFileSystem(FilePath(root / "assets"));
+            lockFs     = new ManifestFileSystem(FilePath(root / ".sky" / "locks"));
+            database.SetLockFileSystem(lockFs);
             database.SetWorkSpaceFs(filesystem);
             ASSERT_TRUE(filesystem->WriteFileExclusive("character.model", std::array<uint8_t, 1>{1}));
             source = database.RegisterAsset("character.model", false);
@@ -106,6 +119,7 @@ namespace {
         }
         std::filesystem::path                   root;
         CounterPtr<ManifestFileSystem>          filesystem;
+        CounterPtr<ManifestFileSystem>          lockFs;
         AssetDataBase                           database;
         AssetSourcePtr                          source;
         std::array<GeneratedAssetDescriptor, 2> descriptors{{{"binding/body", "AuroraSkin"}, {"rig/main", "Skeleton"}}};
@@ -342,13 +356,15 @@ TEST_F(GeneratedAssetCatalogTest, MoveRetainsWorkerSourceAndDestinationManifestU
 TEST_F(GeneratedAssetCatalogTest, RegistrationRetainsWorkerManifestUpdatesAndDetectsBusyWriter)
 {
     AssetDataBase worker;
+    worker.SetLockFileSystem(lockFs);
     worker.SetWorkSpaceFs(filesystem);
     ASSERT_NE(worker.RegisterAsset(source->path, false), nullptr);
     GeneratedAssetManifest generated;
     ASSERT_TRUE(worker.UpdateGeneratedProducts(source->uuid, descriptors, defaults, generated));
     ASSERT_TRUE(filesystem->WriteFileExclusive("other.world", std::array<uint8_t, 1>{1}));
     FileLockPtr writer;
-    ASSERT_TRUE(filesystem->AcquireFileLock("assets.jsonl.lock", writer));
+    ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, writer));
+    EXPECT_FALSE(filesystem->FileExist("assets.jsonl.lock"));
     EXPECT_EQ(database.RegisterAsset("other.world", false), nullptr);
     EXPECT_EQ(database.RemoveAsset(source->uuid).status.error, FileOperationError::Busy);
     EXPECT_FALSE(database.MoveAsset(source->path, "moved/character.model"));
@@ -389,6 +405,7 @@ TEST_F(GeneratedAssetCatalogTest, CrossDirectoryMoveFailureRestoresFreshManifest
     const auto other = database.RegisterAsset("a/other.world", false);
     ASSERT_NE(other, nullptr);
     AssetDataBase worker;
+    worker.SetLockFileSystem(lockFs);
     worker.SetWorkSpaceFs(filesystem);
     ASSERT_NE(worker.RegisterAsset(source->path, false), nullptr);
     ASSERT_NE(worker.RegisterAsset(other->path, false), nullptr);
@@ -396,9 +413,12 @@ TEST_F(GeneratedAssetCatalogTest, CrossDirectoryMoveFailureRestoresFreshManifest
     GeneratedAssetManifest generated;
     ASSERT_TRUE(worker.UpdateGeneratedProducts(source->uuid, descriptors, defaults, generated));
     filesystem->failManifestOnce = "assets.jsonl";
-    filesystem->lockOrder.clear();
+    lockFs->lockOrder.clear();
     EXPECT_FALSE(database.MoveAsset(source->path, "a/character.model"));
-    EXPECT_EQ(filesystem->lockOrder, (std::vector<std::string>{"assets.jsonl.lock", "a/assets.jsonl.lock"}));
+    EXPECT_EQ(lockFs->lockOrder.size(), 2U);
+    EXPECT_NE(lockFs->lockOrder[0], lockFs->lockOrder[1]);
+    EXPECT_FALSE(filesystem->FileExist("assets.jsonl.lock"));
+    EXPECT_FALSE(filesystem->FileExist("a/assets.jsonl.lock"));
     EXPECT_TRUE(filesystem->FileExist(source->path));
     EXPECT_FALSE(filesystem->FileExist("a/character.model"));
     ASSERT_TRUE(database.RefreshOwner(source->uuid));
@@ -429,7 +449,7 @@ TEST_F(GeneratedAssetCatalogTest, UnreadableAndMalformedManifestRejectMutationsW
     EXPECT_TRUE(filesystem->FileExist(source->path));
     EXPECT_TRUE(database.Exists(generated.records.front().uuid));
     {
-        std::ofstream output(root / "assets.jsonl", std::ios::app | std::ios::binary);
+        std::ofstream output(root / "assets" / "assets.jsonl", std::ios::app | std::ios::binary);
         output << "not-json\n";
     }
     EXPECT_FALSE(database.RegisterAsset("other.world", false));
@@ -594,7 +614,7 @@ TEST_F(GeneratedAssetCatalogTest, ManifestIOLeavesPublishedMemoryReadable)
 TEST_F(GeneratedAssetCatalogTest, ResetCancelsAWaitingManifestWriter)
 {
     FileLockPtr held;
-    ASSERT_TRUE(filesystem->AcquireFileLock("assets.jsonl.lock", held));
+    ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, held));
     auto write = std::async(std::launch::async, [&] { return database.SetCookJson(source->uuid, "{}"); });
     // The bounded retry also makes teardown safe if Reset wins before the writer starts.
     auto reset = std::async(std::launch::async, [&] { database.Reset(); });
@@ -640,7 +660,7 @@ TEST_F(GeneratedAssetCatalogTest, CookGuardRejectsExternalSourceEditsAndSourceRe
     AssetBuildRequest request;
     ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
     {
-        std::ofstream stream(root / "character.model", std::ios::binary | std::ios::trunc);
+        std::ofstream stream(root / "assets" / "character.model", std::ios::binary | std::ios::trunc);
         stream << "external edit";
     }
     std::unique_ptr<AssetPublicationScope> scope;
@@ -674,7 +694,7 @@ TEST_F(GeneratedAssetCatalogTest, BusyWarmScanPreservesPublishedIdentitiesUntilW
     ASSERT_TRUE(database.GetGeneratedDefaults(source->uuid, originalDefaults));
 
     FileLockPtr held;
-    ASSERT_TRUE(filesystem->AcquireFileLock("assets.jsonl.lock", held));
+    ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, held));
     const auto report = database.RebuildCacheFromScan();
     EXPECT_FALSE(report.Succeeded());
     EXPECT_FALSE(report.Complete());
@@ -707,7 +727,7 @@ TEST_F(GeneratedAssetCatalogTest, ConcurrentWorkerPublicationAndWarmScanPreserve
     const auto generated = Generate();
     ASSERT_EQ(generated.records.size(), descriptors.size());
     AssetDataBase worker;
-    worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(root)));
+    worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(root / "assets")));
     ASSERT_TRUE(worker.RegisterAsset(source->path, false));
     std::promise<void> start;
     const auto         gate    = start.get_future().share();

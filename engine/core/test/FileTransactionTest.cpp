@@ -11,6 +11,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -219,6 +220,44 @@ namespace sky {
 #else
             GTEST_SKIP() << "Requires POSIX directory permissions";
 #endif
+        }
+
+        TEST_F(FileTransactionTest, AtomicReplaceSucceedsWhileReaderHoldsOpenHandleAndReadRangeChecksBounds)
+        {
+            NativeFileSystem                 files{FilePath(root)};
+            constexpr std::array<uint8_t, 4> first{1, 2, 3, 4};
+            constexpr std::array<uint8_t, 4> second{9, 8, 7, 6};
+            ASSERT_TRUE(files.WriteFileExclusive("target.bin", first));
+
+            const auto reader = files.OpenFile("target.bin");
+            ASSERT_NE(reader, nullptr);
+            std::array<uint8_t, 4> before{};
+            const auto             readBefore = reader->ReadRange(0, 4, before.data());
+            ASSERT_TRUE(readBefore);
+            EXPECT_EQ(readBefore.bytesRead, 4u);
+            EXPECT_EQ(before, first);
+
+            // Out-of-range offset/size must fail cleanly without reading past EOF.
+            EXPECT_EQ(reader->ReadRange(5, 1, before.data()).error, FileReadError::OutOfRange);
+            EXPECT_EQ(reader->ReadRange(2, 4, before.data()).error, FileReadError::OutOfRange);
+            EXPECT_EQ(reader->ReadRange(std::numeric_limits<uint64_t>::max(), 1, before.data()).error, FileReadError::OutOfRange);
+
+            ASSERT_TRUE(files.WriteFileExclusive("target.bin.tmp", second));
+            ASSERT_TRUE(files.ReplaceFileAtomic("target.bin.tmp", "target.bin"));
+
+            // Existing open reader handle continues reading the unlinked original inode/file cleanly.
+            std::array<uint8_t, 4> stillOld{};
+            const auto             readOld = reader->ReadRange(0, 4, stillOld.data());
+            ASSERT_TRUE(readOld);
+            EXPECT_EQ(stillOld, first);
+
+            // Newly opened reader observes the atomically replaced contents.
+            const auto             nextReader = files.OpenFile("target.bin");
+            ASSERT_NE(nextReader, nullptr);
+            std::array<uint8_t, 4> after{};
+            const auto             readAfter = nextReader->ReadRange(0, 4, after.data());
+            ASSERT_TRUE(readAfter);
+            EXPECT_EQ(after, second);
         }
     } // namespace
 } // namespace sky

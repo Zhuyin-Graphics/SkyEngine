@@ -28,7 +28,8 @@ namespace sky::terrain {
     {
         const uint32_t vertexCount = meta.GetTileVertexCount();  // LOD0, the query detail level
         const uint32_t sampleSize  = meta.GetHeightSampleSize();
-        if (vertexCount == 0 || lodPayload.height.size() < static_cast<size_t>(vertexCount) * sampleSize) {
+        if (vertexCount == 0 || sampleSize == 0 || !IsValidTerrainHeightFormat(meta.heightFormat) ||
+            lodPayload.height.size() < static_cast<size_t>(vertexCount) * sampleSize) {
             return false;
         }
 

@@ -38,10 +38,33 @@ namespace sky {
         TaskExecutor::Get()->GetPool().Submit(handle);
     }
 
+    bool Task::RunSync()
+    {
+        if (IsWorking()) {
+            return false;
+        }
+
+        auto state = std::make_shared<WaitState>();
+        waitState  = state;
+        handle     = nullptr;
+        dependencies.clear();
+
+        PrepareWork();
+        const bool result = DoWork();
+        OnComplete(result);
+
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->done.store(true, std::memory_order_release);
+        }
+        state->cv.notify_all();
+        return result;
+    }
+
     void Task::Wait() const
     {
-        auto state = waitState;
-        if (handle == nullptr || !state || state->done.load(std::memory_order_acquire)) {
+        const auto state = waitState;
+        if (!state || state->done.load(std::memory_order_acquire)) {
             return;
         }
         std::unique_lock<std::mutex> lock(state->mutex);
@@ -51,7 +74,7 @@ namespace sky {
     bool Task::IsWorking() const
     {
         const auto state = waitState;
-        return handle != nullptr && state && !state->done.load(std::memory_order_acquire);
+        return state != nullptr && !state->done.load(std::memory_order_acquire);
     }
 
     void Task::ResetTask()

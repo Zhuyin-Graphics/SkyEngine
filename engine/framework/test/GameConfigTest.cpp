@@ -65,7 +65,7 @@ namespace {
         }
         std::string GetInternalPath() const override
         {
-            return {};
+            return internalPath;
         }
         std::string GetBundlePath() const override
         {
@@ -73,6 +73,7 @@ namespace {
         }
 
         std::string bundlePath;
+        std::string internalPath;
     };
 
 } // namespace
@@ -106,17 +107,34 @@ TEST_F(GameConfigTest, MissingConfigurationIsReported)
     EXPECT_EQ(sky::OpenGameConfig(nullptr, nullptr), nullptr);
 }
 
-TEST_F(GameConfigTest, DefaultBundleFileSystemUsesNativeBundlePath)
+TEST_F(GameConfigTest, DefaultBundleFileSystemUsesReadOnlyNativeBundlePathAndIsolatesUserData)
 {
     Write("bundle", "builtin default");
+    Write("work", "rogue user override");
+
+    // Shipping / packaged config lookup ignores writable workFs completely.
+    const auto shippingFile = sky::OpenGameConfig(work, bundle, false);
+    ASSERT_NE(shippingFile, nullptr);
+    std::string shippingText;
+    ASSERT_TRUE(shippingFile->ReadString(shippingText));
+    EXPECT_EQ(shippingText, "builtin default");
+
     PathOnlyPlatform platform;
     EXPECT_EQ(platform.GetBundleFileSystem(), nullptr);
-    platform.bundlePath = (root / "bundle").string();
-    const auto fs       = platform.GetBundleFileSystem();
+    platform.bundlePath   = (root / "bundle").string();
+    platform.internalPath = (root / "userdata").string();
+    const auto fs         = platform.GetBundleFileSystem();
     ASSERT_NE(fs, nullptr);
+    EXPECT_TRUE(fs->IsReadOnly());
+    EXPECT_EQ(fs->CreateOrOpenFile("products/.bulk_gen/test"), nullptr);
     std::string text;
     ASSERT_TRUE(fs->OpenFile("configs/modules_game.json")->ReadString(text));
     EXPECT_EQ(text, "builtin default");
+
+    const auto userFs = platform.GetUserDataFileSystem();
+    ASSERT_NE(userFs, nullptr);
+    EXPECT_FALSE(userFs->IsReadOnly());
+    EXPECT_NE(userFs->GetPath().GetStr(), fs->GetPath().GetStr());
 }
 
 TEST(PlatformServiceTest, UnsupportedCommandsReportFailure)

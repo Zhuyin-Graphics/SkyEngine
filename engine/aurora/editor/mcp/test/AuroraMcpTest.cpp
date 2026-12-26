@@ -416,7 +416,7 @@ TEST(AuroraMcpTest, MaterialInspectAndTypedInstanceCookRoundTrip)
 
     // Cook the emitted .mati through real AuroraMaterialInstanceBuilder to verify wire compatibility!
     auto *manager = AssetManager::Get();
-    manager->AddAssetProductBundle(new HashedAssetBundle(prodFs, "aurora_mcp_mat_test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(prodFs, "aurora_mcp_mat_test"));
 
     AssetBuildRequest req;
     req.file            = wsFs->OpenFile(FilePath("Materials/oak.mati"));
@@ -425,7 +425,7 @@ TEST(AuroraMcpTest, MaterialInspectAndTypedInstanceCookRoundTrip)
     req.assetInfo->path = FilePath("Materials/oak.mati");
     req.assetInfo->ext  = ".mati";
     req.target          = "aurora_mcp_mat_test";
-    req.bundle          = "aurora_mcp_mat_test";
+    req.target          = "aurora_mcp_mat_test";
     ASSERT_NE(req.file, nullptr);
 
     AuroraMaterialInstanceBuilder matiBuilder;
@@ -556,7 +556,7 @@ TEST(AuroraMcpTest, ProceduralModelCreateEditImportAndSceneDocumentSpawnUndo)
 
     // 3. Cook patched .skymesh end-to-end with AuroraProceduralMeshBuilder!
     auto *manager = AssetManager::Get();
-    manager->AddAssetProductBundle(new HashedAssetBundle(prodFs, "aurora_mcp_mesh_test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(prodFs, "aurora_mcp_mesh_test"));
     AssetBuildRequest meshReq;
     meshReq.file            = wsFs->OpenFile(FilePath("Models/bench.skymesh"));
     meshReq.assetInfo       = new AssetSourceInfo();
@@ -564,7 +564,7 @@ TEST(AuroraMcpTest, ProceduralModelCreateEditImportAndSceneDocumentSpawnUndo)
     meshReq.assetInfo->path = FilePath("Models/bench.skymesh");
     meshReq.assetInfo->ext  = ".skymesh";
     meshReq.target          = "aurora_mcp_mesh_test";
-    meshReq.bundle          = "aurora_mcp_mesh_test";
+    meshReq.target          = "aurora_mcp_mesh_test";
     ASSERT_NE(meshReq.file, nullptr);
 
     AuroraProceduralMeshBuilder meshBuilder;

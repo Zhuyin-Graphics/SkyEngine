@@ -144,23 +144,12 @@ namespace sky::weather {
             error = "Weather World service already has an owner";
             return false;
         }
-        WorldSubSystemRegistration registration;
-        registration.configType        = TypeInfoObj<WeatherConfig>::Get()->RtInfo();
-        registration.makeDefaultConfig = [] { return Any(std::in_place_type<WeatherConfig>); };
-        registration.validate          = [](const Any &value, std::string &reason) {
-            const auto *config = value.GetAsConst<WeatherConfig>();
-            if (!config) {
-                if (!value) {
-                    reason.clear();
-                    return true;
-                }
-                reason = "Expected WeatherConfig";
-                return false;
-            }
-            const auto result = ValidateWeatherConfig(*config);
-            reason            = result ? result->message : std::string{};
-            return !result;
-        };
+        const auto schema = registry.GetPersistentSchema(Name(WeatherSystem::NAME.data()), false);
+        if (!schema || schema->configType != TypeInfoObj<WeatherConfig>::Get()->RtInfo() || !schema->makeDefaultConfig || !schema->validate) {
+            error = "Weather persistent schema is missing; load Weather.Metadata first";
+            return false;
+        }
+        auto registration    = *schema;
         registration.factory = [](World &, const Any &value) -> std::unique_ptr<IWorldSubSystem> {
             auto system = std::make_unique<WeatherSystem>();
             if (value && !value.GetAsConst<WeatherConfig>())

@@ -216,8 +216,8 @@ SkyEngine/
 | `assimp` | `v6.0.2` | shared | 模型导入 |
 | `meshoptimizer` | `v0.23` | static | 网格优化与简化 |
 | `stb` | pinned commit | header-only | 图像加载 |
-| `astc` | `5.7.0` | static | ASTC 纹理压缩 (`tex_mobile`) |
-| `ispc_texcomp` | custom (`Win32`/`MacOS-x86`) | shared | BC1–BC7 纹理压缩 (`tex_pc`) |
+| `astc` | `5.7.0` | static | ASTC 纹理压缩 (`mobile_base` / `macos` / `linux`) |
+| `ispc_texcomp` | custom (`Win32`/`MacOS-x86`) | shared | BC1–BC7 纹理压缩 (`windows`) |
 | `acl` | `v2.1.0` | header-only | 动画压缩 (`SKY_ANIMATION_ACL`) |
 
 ### 插件与可选依赖
@@ -253,9 +253,9 @@ SkyEngine/
 
 ## 资产与 Shader 管线
 
-- **资产源码与产物**：每目录 `assets.jsonl` 为唯一身份真源（`assets.db` 已移除）；产物为二进制 `SPRD v2`（`<bundle>/<uuid[0:2]>/<uuid>.bin`，64B 前缀 + 独立校验 Header/Bulk）与二进制 `SPDI v1` `product.idx`；单资产加载与传递依赖解耦（`LoadAsset` 只加载单资产，传递闭包需显式调用 `LoadAssetClosure`）；`CookConfig` 支持正交 `Target x Bundle` 配置（解析项目 `configs/asset_cook.jsonc` 或 `configs/asset_build_presets.json`）；`CookCache` 提供 SHA-256 增量缓存与孤儿产物回收；`AssetExecutor` 使用 `ioPool` / `loaderPool` / 懒启动 `cookPool` 三线程池。
+- **资产源码与产物**：每目录 `assets.jsonl` 为唯一身份真源（`assets.db` 已移除）；产物为二进制 `SPRD v3`（`Intermediate/cooked/<target>/<uuid[0:2]>/<uuid>.bin`，64B 前缀 + 独立校验 Header/Bulk，由 `BulkIoService` 提供无句柄分片流式读取）与二进制 `SCAT v1` `catalog.bin`；单资产加载与传递依赖解耦（`LoadAsset` 只加载单资产，传递闭包需显式调用 `LoadAssetClosure`）；`CookConfig` 解析引擎与项目 `configs/cook_targets.jsonc` 反射域配置（含 `extends` 继承）；`CookEngine` + `AssetDdc`（`cache/ddc/v1/`）提供拓扑波次并行烘焙、SHA-256 增量缓存与孤儿产物回收；`AssetExecutor` 使用 `ioPool` / `loaderPool` / 懒启动 `cookPool` 三线程池；`AssetTool pack` / `audit --package` 统一承担闭包裁剪、`SKYPGK2`（`package.meta` + `<group>NNN.pkg`）零临时落盘打包与 Shipping 审计。
 - **Shader 资源与缓存**：Aurora Shader 位于 `engine/aurora/assets/shaders/`（内置 `aurora/materials/{Unlit,Lit,LitPbr,Transparent,Water,BuildingFacade,Shadow,Motion}.slang` 及各类管线 `.slang`/`.slangh`）；`engine/aurora/resources.json` 与插件 `plugin.json` 声明统一资源清单；`ShaderHeaders.Update`/`Check` 维护 `.h` → `.slangh` 导出；`ShaderResources.Stage` 负责开发部署；缓存采用双轨架构（开发期无锁 `ShaderLocalCache` DDC vs 发布期只读 `PRODUCTS` `index.bin` v10）。详见 `docs/features/shader-system.md`。
-- **纹理压缩**：PC 使用 `ispc_texcomp`（BC1–BC7，`tex_pc`，Win32/MacOS-x86），Mobile/Linux 使用 `astc`（`tex_mobile`），均由 `AuroraCook.Static` 链接。
+- **纹理压缩**：Windows 目标使用 `ispc_texcomp`（BC1–BC7），Mobile/macOS/Linux 目标使用 `astc`，均由 `AuroraCook.Static` 链接。
 
 ---
 

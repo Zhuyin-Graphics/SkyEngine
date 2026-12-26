@@ -57,8 +57,7 @@ namespace sky::script {
         ComponentFactory::Get()->RegisterComponent<ScriptComponent>(
             *context, "Script", {Name(ScriptWorldSubSystem::SUBSYSTEM_NAME)});
         const bool registered = ComponentFactory::Get()->RegisterPersistentDataType(
-            TypeInfo<ScriptComponent>::RegisteredId(), TypeInfoObj<ScriptComponentData>::Get()->RtInfo(),
-            [](const void *, std::vector<ComponentAssetReference> &, std::string &) { return true; });
+            TypeInfo<ScriptComponent>::RegisteredId(), TypeInfoObj<ScriptComponentData>::Get()->RtInfo());
         SKY_ASSERT(registered)
     }
 
