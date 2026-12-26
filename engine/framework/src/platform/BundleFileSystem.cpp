@@ -1,15 +1,17 @@
 //
-// Builds the runtime bundle filesystem: loose native directory or `.pkg` volumes.
+// Builds the runtime bundle filesystem: read-only loose directory or SKYPGK2 package.meta volumes.
 //
 
 #include <framework/platform/BundleFileSystem.h>
 
+#include <core/file/PackageFormat.h>
 #include <core/logger/Logger.h>
 
 #include <rapidjson/document.h>
 
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 static const char *TAG = "BundleFileSystem";
@@ -18,93 +20,86 @@ namespace sky {
 
     namespace {
 
-        constexpr const char *GROUP_MANIFESTS[] = {"resource.meta", "shader.meta"};
-
-        bool IsPlainFileName(std::string_view name)
+        bool ParsePackageManifest(const FileSystemPtr &base, std::vector<PackageGroupSpec> &groups)
         {
-            return !name.empty() && name != "." && name != ".." &&
-                   name.find_first_of("/\\:") == std::string_view::npos &&
-                   name.find('\0') == std::string_view::npos;
-        }
-
-        bool ParseHexU64(std::string_view hex, uint64_t &out)
-        {
-            if (hex.size() != 16u) {
-                return false;
-            }
-            uint64_t value = 0;
-            for (const char ch : hex) {
-                uint64_t digit = 0;
-                if (ch >= '0' && ch <= '9') {
-                    digit = static_cast<uint64_t>(ch - '0');
-                } else if (ch >= 'a' && ch <= 'f') {
-                    digit = static_cast<uint64_t>(ch - 'a' + 10);
-                } else {
-                    return false;
-                }
-                value = (value << 4) | digit;
-            }
-            out = value;
-            return true;
-        }
-
-        // Parses one optional group manifest into `groups`; missing manifest is a no-op.
-        bool ParseGroupManifest(const FileSystemPtr &base, const char *metaPath, std::vector<PackageGroupSpec> &groups)
-        {
-            if (!base->FileExist(FilePath(metaPath))) {
-                return true;
-            }
-            const auto metaFile = base->OpenFile(FilePath(metaPath));
+            const auto metaFile = base->OpenFile(FilePath(PKG_META_FILENAME));
             std::string text;
             if (metaFile == nullptr || !metaFile->ReadString(text)) {
-                LOG_E(TAG, "cannot read %s", metaPath);
+                LOG_E(TAG, "cannot read %s", PKG_META_FILENAME);
                 return false;
             }
 
             rapidjson::Document document;
             document.Parse(text.c_str(), text.size());
             if (document.HasParseError() || !document.IsObject() || !document.HasMember("formatVersion") ||
-                !document["formatVersion"].IsUint() || document["formatVersion"].GetUint() != PackageFileSystem::FORMAT_VERSION ||
+                !document["formatVersion"].IsUint() || document["formatVersion"].GetUint() != PKG_FORMAT_VERSION ||
                 !document.HasMember("packageId") || !document["packageId"].IsString() ||
-                !document.HasMember("volumeCount") || !document["volumeCount"].IsUint() ||
-                !document.HasMember("volumes") || !document["volumes"].IsArray()) {
-                LOG_E(TAG, "invalid %s", metaPath);
+                document["packageId"].GetStringLength() == 0 || !document.HasMember("groups") ||
+                !document["groups"].IsArray()) {
+                LOG_E(TAG, "invalid %s", PKG_META_FILENAME);
                 return false;
             }
 
-            PackageGroupSpec group;
-            group.name           = metaPath;
-            group.checkPackageId = true;
-            const std::string_view idStr(document["packageId"].GetString(), document["packageId"].GetStringLength());
-            if (!ParseHexU64(idStr, group.expectedPackageId)) {
-                LOG_E(TAG, "invalid packageId in %s", metaPath);
+            const auto groupsArray = document["groups"].GetArray();
+            if (groupsArray.Empty()) {
+                LOG_E(TAG, "%s declares zero package groups", PKG_META_FILENAME);
                 return false;
             }
 
-            const auto     volumesValue  = document["volumes"].GetArray();
-            const uint32_t expectedCount = document["volumeCount"].GetUint();
-            if (expectedCount == 0 || expectedCount > PackageFileSystem::MAX_VOLUMES || volumesValue.Size() != expectedCount) {
-                LOG_E(TAG, "%s volumeCount mismatch", metaPath);
-                return false;
-            }
+            std::unordered_set<std::string> seenGroupNames;
+            std::unordered_set<std::string> seenVolumeFiles;
+            groups.reserve(groupsArray.Size());
 
-            group.volumes.reserve(volumesValue.Size());
-            for (const auto &value : volumesValue) {
-                if (!value.IsObject() || !value.HasMember("file") || !value["file"].IsString() ||
-                    !value.HasMember("size") || !value["size"].IsUint64()) {
-                    LOG_E(TAG, "invalid volume entry in %s", metaPath);
+            for (const auto &groupVal : groupsArray) {
+                if (!groupVal.IsObject() || !groupVal.HasMember("name") || !groupVal["name"].IsString() ||
+                    !groupVal.HasMember("packageId") || !groupVal["packageId"].IsString() ||
+                    !groupVal.HasMember("volumeCount") || !groupVal["volumeCount"].IsUint() ||
+                    !groupVal.HasMember("volumes") || !groupVal["volumes"].IsArray()) {
+                    LOG_E(TAG, "invalid group entry in %s", PKG_META_FILENAME);
                     return false;
                 }
-                const std::string_view fileName(value["file"].GetString(), value["file"].GetStringLength());
-                const uint64_t         expectedSize = value["size"].GetUint64();
-                if (!IsPlainFileName(fileName) || expectedSize == 0) {
-                    LOG_E(TAG, "invalid volume filename or size in %s", metaPath);
+
+                const std::string_view groupName(groupVal["name"].GetString(), groupVal["name"].GetStringLength());
+                if (!IsValidPackageGroupName(groupName) || !seenGroupNames.emplace(groupName).second) {
+                    LOG_E(TAG, "invalid or duplicate group name in %s", PKG_META_FILENAME);
                     return false;
                 }
-                group.volumes.push_back({std::string(fileName), expectedSize});
-            }
 
-            groups.push_back(std::move(group));
+                PackageGroupSpec group;
+                group.name           = std::string(groupName);
+                group.checkPackageId = true;
+                const std::string_view idHex(groupVal["packageId"].GetString(), groupVal["packageId"].GetStringLength());
+                if (!ParsePackageIdHex(idHex, group.expectedPackageId)) {
+                    LOG_E(TAG, "invalid group packageId in %s", PKG_META_FILENAME);
+                    return false;
+                }
+
+                const auto     volumesValue  = groupVal["volumes"].GetArray();
+                const uint32_t expectedCount = groupVal["volumeCount"].GetUint();
+                if (expectedCount == 0 || expectedCount > PKG_MAX_VOLUMES || volumesValue.Size() != expectedCount) {
+                    LOG_E(TAG, "volumeCount mismatch for group '%s' in %s", group.name.c_str(), PKG_META_FILENAME);
+                    return false;
+                }
+
+                group.volumes.reserve(volumesValue.Size());
+                for (const auto &value : volumesValue) {
+                    if (!value.IsObject() || !value.HasMember("file") || !value["file"].IsString() ||
+                        !value.HasMember("size") || !value["size"].IsUint64()) {
+                        LOG_E(TAG, "invalid volume entry in %s", PKG_META_FILENAME);
+                        return false;
+                    }
+                    const std::string_view fileName(value["file"].GetString(), value["file"].GetStringLength());
+                    const uint64_t         expectedSize = value["size"].GetUint64();
+                    if (!IsPlainPackageFileName(fileName) || expectedSize == 0 ||
+                        !seenVolumeFiles.insert(FoldPackagePathAsciiLower(fileName)).second) {
+                        LOG_E(TAG, "invalid or duplicate volume filename/size in %s", PKG_META_FILENAME);
+                        return false;
+                    }
+                    group.volumes.push_back({std::string(fileName), expectedSize});
+                }
+
+                groups.push_back(std::move(group));
+            }
             return true;
         }
 
@@ -116,14 +111,17 @@ namespace sky {
             return nullptr;
         }
 
-        std::vector<PackageGroupSpec> groups;
-        for (const char *manifest : GROUP_MANIFESTS) {
-            if (!ParseGroupManifest(base, manifest, groups)) {
+        if (!base->FileExist(FilePath(PKG_META_FILENAME))) {
+            if (base->FileExist(FilePath("resource.meta")) || base->FileExist(FilePath("shader.meta"))) {
+                LOG_E(TAG, "legacy v1 package manifest (resource.meta/shader.meta) is unsupported; repack with SKYPGK2 package.meta");
                 return nullptr;
             }
-        }
-        if (groups.empty()) {
             return base;
+        }
+
+        std::vector<PackageGroupSpec> groups;
+        if (!ParsePackageManifest(base, groups)) {
+            return nullptr;
         }
         return PackageFileSystem::Create(base, groups);
     }

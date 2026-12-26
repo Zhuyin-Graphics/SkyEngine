@@ -17,9 +17,13 @@ namespace sky {
 
     void RegisterAudioAssetTypes(SerializationContext *context)
     {
-        context->Register<AudioLoadMode>("AudioLoadMode").Enum(AudioLoadMode::InMemory, "InMemory").Enum(AudioLoadMode::Streaming, "Streaming");
+        context->Register<AudioLoadMode>("AudioLoadMode")
+            .EnumRange(AudioLoadMode::InMemory, AudioLoadMode::END)
+            .Enum(AudioLoadMode::InMemory, "InMemory")
+            .Enum(AudioLoadMode::Streaming, "Streaming");
 
         context->Register<AttenuationModel>("AttenuationModel")
+            .EnumRange(AttenuationModel::None, AttenuationModel::END)
             .Enum(AttenuationModel::None, "None")
             .Enum(AttenuationModel::Inverse, "Inverse")
             .Enum(AttenuationModel::Linear, "Linear")
@@ -86,19 +90,7 @@ namespace sky {
         SKY_ASSERT(listener);
         const bool cueBank = ComponentFactory::Get()->RegisterPersistentDataType<AudioCueBankData>(kAudioCueBankComponentName);
         SKY_ASSERT(cueBank);
-        WorldSubSystemRegistration audioSchema;
-        audioSchema.validate = [](const Any &config, std::string &error) {
-            if (config) {
-                error = "Audio World subsystem does not accept a config payload";
-                return false;
-            }
-            return true;
-        };
-        audioSchema.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
-            out.clear();
-            return true;
-        };
-        const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Audio"), std::move(audioSchema));
+        const bool subsystem = WorldSubSystemRegistry::Get().RegisterConfiglessPersistentSchema(Name("Audio"));
         SKY_ASSERT(subsystem);
 
         AssetManager::Get()->RegisterAssetHandler<AudioClip>();

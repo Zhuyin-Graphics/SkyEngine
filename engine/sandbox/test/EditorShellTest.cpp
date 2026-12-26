@@ -1162,33 +1162,17 @@ namespace {
         {
             return ext == ".txt" ? std::string_view("Text") : std::string_view{};
         }
-        std::vector<std::pair<std::string, std::string>> DescribeSettings(const sky::ProductBundleKey &,
-                                                                          const sky::BuildSettingsOverride &override) const override
+        std::string_view GetSettingsDomain() const override
         {
-            const auto it = override.find("maxSize");
-            return {{"maxSize", it != override.end() ? it->second : std::string("0")}};
+            return "text";
         }
         const sky::TypeInfoRT *GetSettingsType() const override
         {
             return sky::TypeInfoObj<ShellCookSettings>::Get()->RtInfo();
         }
-        sky::Any MakeSettings(const sky::ProductBundleKey &, const sky::BuildSettingsOverride &override) const override
+        sky::Any MakeDefaultSettings() const override
         {
-            ShellCookSettings settings;
-            const auto        it = override.find("maxSize");
-            if (it != override.end()) {
-                settings.maxSize = static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 10));
-            }
-            return sky::Any(settings);
-        }
-        sky::BuildSettingsOverride DiffSettings(const sky::ProductBundleKey &, const sky::Any &edited) const override
-        {
-            sky::BuildSettingsOverride out;
-            const auto                *values = edited.GetAsConst<ShellCookSettings>();
-            if (values != nullptr && values->maxSize != 0) {
-                out["maxSize"] = std::to_string(values->maxSize);
-            }
-            return out;
+            return sky::Any(ShellCookSettings{});
         }
     };
 
@@ -1292,8 +1276,8 @@ TEST(EditorShellTest, AssetViewerMeasuresResponsiveContentAtItsFinalWidth)
     }
     ASSERT_EQ(environment.manager->QueryBuilder(".txt")->QueryType(".txt"), "Text");
     sky::CookConfig cookConfig;
-    ASSERT_TRUE(cookConfig.Parse(R"({"bundles":["common"],"presets":{"windows":["common"]}})"));
-    cookConfig.SetActivePlatform("windows");
+    ASSERT_TRUE(cookConfig.Parse(R"({"targets":{"common":{}}})"));
+    cookConfig.SetActivePlatform("common");
     environment.manager->SetCookConfig(std::move(cookConfig));
 
     environment.databaseChanged = true;
@@ -1482,8 +1466,8 @@ TEST(EditorShellTest, AssetBrowserEditsCookSetting)
     manager->RegisterBuilder(builder);
 
     sky::CookConfig cookConfig;
-    cookConfig.Parse(R"({"bundles":["common"],"presets":{"windows":["common"]}})");
-    cookConfig.SetActivePlatform("windows");
+    ASSERT_TRUE(cookConfig.Parse(R"({"targets":{"common":{}}})"));
+    cookConfig.SetActivePlatform("common");
     manager->SetCookConfig(std::move(cookConfig));
 
     sky::FileSystemPtr workSpace = new sky::NativeFileSystem(sky::FilePath(root.string()));
@@ -1736,8 +1720,8 @@ TEST(EditorShellTest, AssetDocumentCloseAndReplacementWaitForDecisionAndDestroyC
         environment.manager->RegisterBuilder(environment.temporaryBuilder);
     }
     sky::CookConfig config;
-    ASSERT_TRUE(config.Parse(R"({"bundles":["common"],"presets":{"windows":["common"]}})"));
-    config.SetActivePlatform("windows");
+    ASSERT_TRUE(config.Parse(R"({"targets":{"common":{}}})"));
+    config.SetActivePlatform("common");
     environment.manager->SetCookConfig(std::move(config));
     environment.databaseChanged = true;
     environment.database->Reset();
@@ -2183,4 +2167,44 @@ TEST(EditorShellTest, FrameGraphProfilerPanelTogglesAndViewportProfilerHudPaintC
     shellPaint.Begin({0.f, 0.f, 800.f, 600.f});
     shell.Paint(shellPaint);
     EXPECT_FALSE(shellPaint.GetDrawData().vertices.empty());
+}
+
+TEST(EditorShellTest, ConfirmDialogCancelsOnEscapeAndInvokesCallbackOnConfirm)
+{
+    PanelRegistry registry;
+    RegisterDefaultEditorPanels(registry);
+    LayoutModel layout;
+    layout.SetDefault({"outliner"});
+    EditorShell shell;
+    shell.SetPanelRegistry(&registry);
+    shell.SetLayout(&layout);
+    shell.RegisterBuiltinPanelViews();
+    shell.Rebuild();
+    shell.Layout(800.f, 600.f);
+
+    int confirmed = 0;
+    shell.OpenConfirmDialog("Delete Referenced Asset?", "Affects 1 dependent:\n- Project/main.world", "Delete Anyway", [&]() { ++confirmed; });
+    EXPECT_TRUE(shell.IsConfirmDialogOpen());
+
+    // Escape closes without firing callback.
+    sky::ui::UIKeyEvent esc;
+    esc.action  = sky::ui::UIKeyAction::DOWN;
+    esc.keyCode = 0x1B;
+    EXPECT_TRUE(shell.DispatchKey(esc));
+    EXPECT_FALSE(shell.IsConfirmDialogOpen());
+    EXPECT_EQ(confirmed, 0);
+
+    // Reopen, Tab to focus Confirm (default focus is Cancel=1 -> Tab moves to 0), then Enter confirms.
+    shell.OpenConfirmDialog("Delete Referenced Asset?", "Affects 1 dependent", "Delete Anyway", [&]() { ++confirmed; });
+    EXPECT_TRUE(shell.IsConfirmDialogOpen());
+    sky::ui::UIKeyEvent tab;
+    tab.action  = sky::ui::UIKeyAction::DOWN;
+    tab.keyCode = 0x09;
+    EXPECT_TRUE(shell.DispatchKey(tab));
+    sky::ui::UIKeyEvent enter;
+    enter.action  = sky::ui::UIKeyAction::DOWN;
+    enter.keyCode = 0x0D;
+    EXPECT_TRUE(shell.DispatchKey(enter));
+    EXPECT_FALSE(shell.IsConfirmDialogOpen());
+    EXPECT_EQ(confirmed, 1);
 }

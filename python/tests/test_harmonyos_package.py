@@ -15,12 +15,22 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
+def _has_json5():
+    try:
+        import json5  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 class HarmonyOSPackageTest(unittest.TestCase):
     def create(self, root):
         PACKAGE.cmd_create(SimpleNamespace(engine=None, dir=root, name='HapProbe', force=False))
         return Path(root) / 'HapProbe'
 
     def test_public_generate_keeps_owned_sources_and_builds_native_entry(self):
+        if not _has_json5():
+            self.skipTest('install json5 (pip install -r python/requirements.txt) to run HarmonyOS manifest tests')
         with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
             project = self.create(temp)
             page = project / 'native/harmonyos/entry/src/main/ets/pages/Index.ets'
@@ -30,7 +40,7 @@ class HarmonyOSPackageTest(unittest.TestCase):
             owned_launcher = launcher.read_bytes()
             with mock.patch.object(PACKAGE, 'run_cook', return_value=True), \
                     mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
-                    mock.patch.object(PACKAGE, 'stage_bundles', return_value=['common']), \
+                    mock.patch.object(PACKAGE, 'deploy_runtime_resources', return_value=True), \
                     mock.patch.dict(os.environ, {'SKY_3RD_PATH': str(Path(temp) / 'ohos libs')}):
                 self.assertEqual(PACKAGE.cmd_generate(SimpleNamespace(
                     engine=None, project=str(project), preset='HapProbe-harmonyos')), 0)
@@ -68,6 +78,8 @@ class HarmonyOSPackageTest(unittest.TestCase):
             self.assertRegex(cmake, r'LINK_LIBS\s+Framework\b')
 
     def test_failed_cook_retires_old_hap_and_does_not_build(self):
+        if not _has_json5():
+            self.skipTest('install json5 (pip install -r python/requirements.txt) to run HarmonyOS manifest tests')
         with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
             project = self.create(temp)
             output = project / 'build/harmonyos'
@@ -85,6 +97,8 @@ class HarmonyOSPackageTest(unittest.TestCase):
             self.assertFalse(copy.exists())
 
     def test_signing_without_credentials_fails_before_overwriting_output(self):
+        if not _has_json5():
+            self.skipTest('install json5 (pip install -r python/requirements.txt) to run HarmonyOS manifest tests')
         with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
             project = self.create(temp)
             _, preset, tokens, _ = PACKAGE._resolve(project, 'HapProbe-harmonyos')

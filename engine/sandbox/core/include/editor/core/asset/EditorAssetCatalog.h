@@ -29,6 +29,19 @@ namespace sky {
 
 namespace sky::editor {
 
+    // Splits a display path ("Project/textures/a.tex") into (mount, mount-relative path).
+    inline void SplitDisplayPath(const std::string &display, std::string &mount, std::string &relative)
+    {
+        const auto slash = display.find('/');
+        if (slash == std::string::npos) {
+            mount    = display;
+            relative = {};
+            return;
+        }
+        mount    = display.substr(0, slash);
+        relative = display.substr(slash + 1);
+    }
+
     // Cook/product state of a source asset, derived from the asset build pipeline events.
     enum class AssetCookState : uint8_t {
         NotCooked = 0,
@@ -194,6 +207,9 @@ namespace sky::editor {
         // Rebuild the source asset snapshot and notify observers.
         void Refresh();
 
+        // Rescan source mounts, reload cook_targets.jsonc, clear stale cook states, and refresh the catalog.
+        bool RefreshFromDisk(std::string *error = nullptr);
+
         // Coalesced rescan: run once per frame on the main thread. OnBuildFinished only marks the flag
         // (cheap); this does the mount rescan + observer notify at most once per frame, regardless of
         // how many builds completed.
@@ -207,20 +223,27 @@ namespace sky::editor {
         // Views can poll this to know when to re-read state without cross-thread callbacks.
         uint64_t GetStateRevision() const
         {
-            return stateRevision.load(std::memory_order_relaxed);
+            return stateRevision.load(std::memory_order_acquire);
         }
 
-        // Record a finished build for (uuid, bundle). Used by the internal listener and tests.
-        void OnBuildFinished(const Uuid &uuid, const std::string &bundle, bool success, const std::string &error);
+        // Allocate a strictly monotonic cook session token for single-channel UI settlement.
+        uint64_t AllocateCookSessionId();
+
+        // Record a finished build for (uuid, bundle). Used by AssetCookService, internal listener, and tests.
+        void OnBuildFinished(const Uuid &uuid, const std::string &bundle, bool success, const std::string &error, uint64_t sessionId = 0);
+
+        // Clear cached cook state for an asset (e.g. after undo restore before recooking).
+        void ResetCookState(const Uuid &uuid);
 
         // Mark an asset's targets Cooking and bump the revision. Called by AssetCookService before it
         // triggers the framework cook so the tree/detail views update immediately.
-        void BeginCook(const Uuid &uuid, const std::vector<std::string> &targets);
+        void BeginCook(const Uuid &uuid, const std::vector<std::string> &targets, uint64_t sessionId = 0);
 
     private:
         struct BuildState {
-            AssetCookState state = AssetCookState::NotCooked;
+            AssetCookState state     = AssetCookState::NotCooked;
             std::string    error;
+            uint64_t       sessionId = 0;
         };
         // Per asset: bundle -> build state.
         using CookStateMap = std::unordered_map<std::string, BuildState>;
@@ -249,9 +272,11 @@ namespace sky::editor {
 
         mutable std::mutex                                  stateMutex;
         std::unordered_map<Uuid, CookStateMap>              cookStates;
+        std::unordered_map<Uuid, uint64_t>                  minValidSessionId;
         mutable std::unordered_map<Uuid, std::vector<Uuid>> dependents;
         mutable std::atomic<bool>                           graphBuilt{false};
         std::atomic<uint64_t>                               stateRevision{0};
+        std::atomic<uint64_t>                               nextCookSessionId{1};
         std::atomic<bool>                                   refreshPending{false};
 
         mutable std::mutex                   itemsMutex;

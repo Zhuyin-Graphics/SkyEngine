@@ -16,8 +16,17 @@ namespace sky {
     class BinaryOutputArchive;
 
     struct AudioClipData {
+        static constexpr uint32_t MAGIC           = 0x43445541; // "AUDC"
+        static constexpr uint32_t CURRENT_VERSION = 1;
+
         AudioClipDesc desc;
-        AssetRawData  rawData;
+        uint64_t      encodedOffset = 0;
+        uint64_t      encodedSize   = 0;
+
+        bool ValidateBulk(uint64_t bulkSize) const
+        {
+            return encodedOffset <= bulkSize && encodedSize <= bulkSize - encodedOffset;
+        }
 
         void Load(BinaryInputArchive &archive);
         void Save(BinaryOutputArchive &archive) const;

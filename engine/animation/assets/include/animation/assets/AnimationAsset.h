@@ -103,15 +103,16 @@ namespace sky::animation {
         std::vector<AnimNotifyState>          sourceNotifyStates;
         std::vector<uint8_t>                  sourceAclBlob;
         AnimAclBuildHint                      aclHint;
-        AnimationStatus                       validation;
+        AnimationStatus                       validation = AnimationStatus::Error(AnimationError::InvalidAsset, "AnimationClipAssetData is not loaded");
 
         bool IsLoadValid() const noexcept
         {
             return static_cast<bool>(validation);
         }
 
-        void Save(BinaryOutputArchive &ar) const;
-        void Load(BinaryInputArchive &ar);
+        void            Save(BinaryOutputArchive &ar) const;
+        AnimationStatus Load(BinaryInputArchive &ar);
+        bool            ValidateBulk(uint64_t totalBulkSize) const;
 
         // Populate transient build scratch from an in-memory AnimationClip.
         AnimationStatus PopulateFromClip(const AnimationClip &clip, const Uuid &skeletonUuid, const AnimAclBuildHint &hint = {});

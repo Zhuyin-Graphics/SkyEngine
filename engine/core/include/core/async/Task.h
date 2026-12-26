@@ -24,6 +24,7 @@ namespace sky {
         ~Task() override = default;
 
         void StartAsync();
+        bool RunSync();
         void Wait() const;
 
         bool IsWorking() const;

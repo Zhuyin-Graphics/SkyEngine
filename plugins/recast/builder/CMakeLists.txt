@@ -12,6 +12,7 @@ sky_add_library(TARGET NavigationBuilder.Static STATIC
     PUBLIC_INC
         include
     LINK_LIBS
+        RecastNavigation.Static
         RecastNavigation.Shared.Static
         Navigation
         Content.Assets.Static
@@ -29,7 +30,7 @@ if (SKY_DEVELOP)
     )
     sky_add_dependency(TARGET SkyNavigation.Builder DEPENDENCIES SandboxEditor AssetTool)
 
-    add_dependencies(SkyNavigation.Builder RecastNavigation)
+    add_dependencies(SkyNavigation.Builder RecastNavigation.Metadata)
 endif ()
 
 if (SKY_BUILD_TEST)

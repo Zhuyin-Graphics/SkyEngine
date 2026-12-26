@@ -1,6 +1,6 @@
 #include "JoltBackend.h"
 #include "JoltWorld.h"
-#include "PhysicsAssets.h"
+#include <jolt/PhysicsAssets.h>
 #include <content/assets/WorldSource.h>
 
 #include <builder/physics/PhysicsAssetBuilder.h>
@@ -36,8 +36,8 @@ namespace {
             std::error_code error;
             root = std::filesystem::temp_directory_path(error) / ("sky-physics-assets-" + bundle);
             ASSERT_FALSE(error);
-            fs = new NativeFileSystem(FilePath(root));
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(fs, bundle));
+            fs = NativeFileSystem::Create(FilePath(root));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(fs, bundle));
             host.Reset(World::CreateWorld());
             system = AttachPhysicsSystem(*host);
             ASSERT_NE(system, nullptr);
@@ -69,7 +69,7 @@ namespace {
             request.assetInfo->uuid = id;
             request.assetInfo->ext  = extension;
             request.assetInfo->path = path;
-            request.target = request.bundle = bundle;
+            request.target = bundle;
             AssetBuildResult    result{};
             PhysicsAssetBuilder builder;
             builder.Request(request, result);

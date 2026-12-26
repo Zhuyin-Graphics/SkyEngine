@@ -948,7 +948,7 @@ namespace sky {
 
         bool Config(const WorldSubSystemAsset &entry, Any &config, std::string &error)
         {
-            const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
+            const auto registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
             if (!registration)
                 return Fail(error, "Unknown World subsystem: " + entry.name);
             if (registration->configType) {
@@ -972,7 +972,7 @@ namespace sky {
             if (!writer.Integer(data.roots.size(), 4))
                 return false;
             for (const auto &root : data.roots)
-                if (!writer.Id(root.uuid) || !writer.Text(root.type))
+                if (!writer.Id(root.uuid) || !writer.Text(root.type) || !writer.Integer(root.isSoft ? 1 : 0, 1))
                     return false;
             if (!WriteActorList(data.actors, writer))
                 return false;
@@ -1000,12 +1000,15 @@ namespace sky {
         {
             uint32_t count   = 0;
             uint64_t records = 0;
-            if (!reader.Count(count, WorldAssetData::MAX_ROOTS, 20))
+            if (!reader.Count(count, WorldAssetData::MAX_ROOTS, 21))
                 return false;
             data.roots.resize(count);
-            for (auto &root : data.roots)
-                if (!reader.Id(root.uuid) || !reader.Text(root.type))
-                    return false;
+            for (auto &root : data.roots) {
+                uint64_t flags = 0;
+                if (!reader.Id(root.uuid) || !reader.Text(root.type) || !reader.Integer(flags, 1) || flags > 1)
+                    return Fail(reader.error, "Invalid World asset root record");
+                root.isSoft = (flags & 1u) != 0;
+            }
             if (!ReadActorList(reader, records, data.actors))
                 return false;
             if (!reader.Count(count, WorldAssetData::MAX_SUBSYSTEMS, 25))
@@ -1111,7 +1114,7 @@ namespace sky {
         std::map<Uuid, std::string> rootTypes;
         for (const auto &root : roots) {
             if (!root.uuid || root.type.empty() || root.type.size() > MAX_STRING || !Utf8(root.type) || root.type.find('\0') != std::string::npos ||
-                !add(20 + root.type.size()))
+                !add(21 + root.type.size()))
                 return Fail(error, "Invalid World asset root or byte budget");
             const auto [it, inserted] = rootTypes.emplace(root.uuid, root.type);
             if (!inserted && it->second != root.type)
@@ -1166,7 +1169,7 @@ namespace sky {
             if (entry.name.empty() || entry.name.size() > MAX_STRING || !Utf8(entry.name) || entry.name.find('\0') != std::string::npos ||
                 !systems.insert(entry.name).second || !add(25 + entry.name.size() + entry.payload.size()))
                 return Fail(error, "Invalid, duplicate or oversized World subsystem");
-            const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
+            const auto registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
             if (!registration || (registration->configType ? registration->configType->registeredId : Uuid{}) != entry.configType)
                 return Fail(error, "Unknown World subsystem or config schema mismatch");
             if (entry.configType) {
@@ -1350,7 +1353,7 @@ namespace sky {
             if (!JsonText(system["name"], entry.name, error) || !system["enabled"].IsBool())
                 return Fail(error, "Invalid World subsystem record");
             entry.enabled            = system["enabled"].GetBool();
-            const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
+            const auto registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(entry.name.c_str()));
             if (!registration)
                 return Fail(error, "Unknown World subsystem: " + entry.name);
             if (registration->configType) {
@@ -1468,19 +1471,19 @@ namespace sky {
     {
         if (system.name.empty() || system.name.size() > WorldAssetData::MAX_STRING || system.name.find('\0') != std::string::npos)
             return {ProductError::InvalidData, "World config name is empty or invalid"};
-        const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
-        if (!schema || !schema->validate || !schema->collectAssetReferences)
-            return {ProductError::Unsupported, "World config requires persistent metadata, validator and an explicit asset collector"};
+        const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
+        if (!schema || !schema->validate)
+            return {ProductError::Unsupported, "World config requires persistent metadata and a validator"};
         if (schema->configType ? system.config.Info() != schema->configType : bool(system.config))
             return {ProductError::InvalidData, "World config does not match its exact persistent schema"};
         std::string error;
         if (!schema->validate(system.config, error))
             return {ProductError::InvalidData, error};
-        std::vector<AssetProductReference> references;
-        if (!schema->collectAssetReferences(system.config, references, error))
-            return {ProductError::InvalidData, error};
-        if (!references.empty())
-            return {ProductError::Unsupported, "World config asset references require a fixed typed closure"};
+        if (schema->configType && system.config.Data()) {
+            std::vector<AssetProductReference> references;
+            if (!CollectReflectedAssetReferences(schema->configType, system.config.Data(), references))
+                return {ProductError::InvalidData, "World config asset reference traversal failed"};
+        }
         return {};
     }
 
@@ -1502,7 +1505,7 @@ namespace sky {
         error.clear();
         if (name.empty() || name.size() > WorldAssetData::MAX_STRING || name.find('\0') != std::string::npos)
             return Fail(error, "World config name is empty or invalid");
-        const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(name.c_str()), false);
+        const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(name.c_str()), false);
         if (!schema || !schema->configType || schema->configType->registeredId != dataType || !schema->makeDefaultConfig)
             return Fail(error, "World config fields require an exact persistent schema and default factory");
         WorldCookSubSystem candidate{name, enabled, {}};
@@ -1569,37 +1572,49 @@ namespace sky {
         if (!bulk.empty())
             return {ProductError::InvalidData, "World products do not support bulk payloads"};
         for (const auto &system : data.subSystems) {
-            const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
-            if (!schema || !schema->validate || !schema->collectAssetReferences)
-                return {ProductError::Unsupported, "Transient World config requires a persistent validator and explicit collector"};
+            const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
+            if (!schema || !schema->validate)
+                return {ProductError::Unsupported, "Transient World config requires a persistent validator"};
         }
         WorldCookInput decoded;
         std::string    error;
         if (!DecodeWorldData(data, decoded, error))
             return {ProductError::InvalidData, error};
-        for (const auto &system : decoded.subSystems)
-            if (const auto status = ValidateWorldConfig(system); !status)
-                return status;
         std::map<Uuid, std::string>        roots;
         std::vector<AssetProductReference> candidate;
         for (const auto &root : decoded.roots) {
             roots.emplace(root.uuid, root.type);
-            candidate.push_back({root.uuid, root.type});
+            candidate.push_back({root.uuid, root.type, root.isSoft});
         }
-        const auto *factory       = ComponentFactory::Get();
-        const auto  checkActors   = [&](std::span<const WorldCookActor> list) -> ProductStatus {
+        for (const auto &system : decoded.subSystems) {
+            if (const auto status = ValidateWorldConfig(system); !status)
+                return status;
+            const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()), false);
+            if (schema && schema->configType && system.config.Data()) {
+                std::vector<AssetProductReference> required;
+                if (!CollectReflectedAssetReferences(schema->configType, system.config.Data(), required))
+                    return {ProductError::InvalidData, "Transient World subsystem asset reference traversal failed"};
+                for (const auto &reference : required) {
+                    const auto found = roots.find(reference.uuid);
+                    if (!reference.uuid || found == roots.end() || found->second != reference.type)
+                        return {ProductError::InvalidData, "Transient World subsystem references an asset absent from its typed roots"};
+                }
+            }
+        }
+        const auto *factory     = ComponentFactory::Get();
+        const auto  checkActors = [&](std::span<const WorldCookActor> list) -> ProductStatus {
             for (const auto &actor : list) {
                 for (const auto &component : actor.components) {
-                    const auto *schema  = factory->GetPersistentDataType(component.componentType);
-                    const auto  collect = factory->GetPersistentAssetReferences(component.componentType);
+                    const auto *schema = factory->GetPersistentDataType(component.componentType);
                     if (!schema || !component.persistentData.Info() || schema->registeredId != component.persistentData.Info()->registeredId)
                         return {ProductError::InvalidData, "Transient World component persistence schema does not match"};
-                    if (!collect)
-                        return {ProductError::Unsupported, actor.uuid.ToString() + ": component " + component.componentType.ToString() +
-                                                               " has no persistent asset-reference collector"};
-                    std::vector<ComponentAssetReference> required;
-                    if (!collect(component.persistentData.Data(), required, error))
-                        return {ProductError::InvalidData, actor.uuid.ToString() + ": " + error};
+                    if (const auto validator = factory->GetPersistentDataValidator(component.componentType)) {
+                        if (!validator(component.persistentData.Data(), error))
+                            return {ProductError::InvalidData, actor.uuid.ToString() + ": " + error};
+                    }
+                    std::vector<AssetProductReference> required;
+                    if (!CollectReflectedAssetReferences(schema, component.persistentData.Data(), required))
+                        return {ProductError::InvalidData, actor.uuid.ToString() + ": component asset reference traversal failed"};
                     for (const auto &reference : required) {
                         const auto found = roots.find(reference.uuid);
                         if (!reference.uuid || found == roots.end() || found->second != reference.type)
@@ -1636,7 +1651,7 @@ namespace sky {
             return true;
         };
         for (const auto &root : source.roots) {
-            if (root.type.size() > WorldAssetData::MAX_STRING || !account(20 + root.type.size()))
+            if (root.type.size() > WorldAssetData::MAX_STRING || !account(21 + root.type.size()))
                 return Fail(error, "World typed input root exceeds its budget");
             candidate.roots.push_back(root);
         }
@@ -1684,7 +1699,7 @@ namespace sky {
         for (const auto &system : source.subSystems) {
             if (system.name.size() > WorldAssetData::MAX_STRING || !account(25 + system.name.size()))
                 return Fail(error, "World typed input subsystem exceeds its budget");
-            const auto *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()));
+            const auto registration = WorldSubSystemRegistry::Get().GetPersistentSchema(Name(system.name.c_str()));
             if (!registration)
                 return Fail(error, "Unknown World subsystem: " + system.name);
             WorldSubSystemAsset entry{system.name, system.enabled, {}, {}};
@@ -1773,7 +1788,7 @@ namespace sky {
                 return Fail(error, "World subsystem count exceeds its budget");
             for (const auto &system : description->subSystems) {
                 WorldSubSystemAsset entry{std::string(system.name.GetStr()), system.enabled, {}, {}};
-                const auto         *registration = WorldSubSystemRegistry::Get().GetPersistentSchema(system.name);
+                const auto          registration = WorldSubSystemRegistry::Get().GetPersistentSchema(system.name);
                 if (!registration)
                     return Fail(error, "Unknown World subsystem: " + entry.name);
                 if (registration->configType) {
@@ -1785,6 +1800,23 @@ namespace sky {
                     if (!CaptureValue(writer, config.Info(), config.Data(), budget, 0))
                         return false;
                     entry.payload = std::move(writer.bytes);
+                    std::vector<AssetProductReference> subRefs;
+                    if (CollectReflectedAssetReferences(registration->configType, config.Data(), subRefs)) {
+                        for (const auto &ref : subRefs) {
+                            if (!ref.uuid || ref.type.empty())
+                                continue;
+                            bool merged = false;
+                            for (auto &existing : candidate.roots) {
+                                if (existing.uuid == ref.uuid && existing.type == ref.type) {
+                                    existing.isSoft = existing.isSoft && ref.isSoft;
+                                    merged          = true;
+                                    break;
+                                }
+                            }
+                            if (!merged)
+                                candidate.roots.push_back({ref.uuid, ref.type, ref.isSoft});
+                        }
+                    }
                 } else if (system.config)
                     return Fail(error, "World subsystem does not accept a config");
                 candidate.subSystems.push_back(std::move(entry));

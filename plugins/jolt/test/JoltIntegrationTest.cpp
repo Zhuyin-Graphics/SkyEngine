@@ -116,7 +116,7 @@ TEST_F(JoltIntegrationTest, CollisionOnlyMeshIsIncludedInAssetRoots)
     auto                  *body = host->CreateActor("Collider")->AddComponent<PhysicsBodyComponent>();
     ShapeDesc              shape;
     shape.type = ShapeType::TriangleMesh;
-    shape.mesh = Uuid::Create();
+    shape.mesh = TaggedAssetRef<"AuroraMesh">(Uuid::Create());
     SetPhysicsMeshProvider({}, "AuroraMesh");
     ShapeDesc compound;
     compound.type = ShapeType::Compound;
@@ -125,7 +125,7 @@ TEST_F(JoltIntegrationTest, CollisionOnlyMeshIsIncludedInAssetRoots)
     std::vector<ComponentAssetReference> references;
     body->CollectAssetReferences(references);
     ASSERT_EQ(references.size(), 1u);
-    EXPECT_EQ(references.front().uuid, shape.mesh);
+    EXPECT_EQ(references.front().uuid, shape.mesh.GetId());
     EXPECT_EQ(references.front().type, "AuroraMesh");
 }
 
@@ -172,8 +172,10 @@ TEST_F(JoltIntegrationTest, DynamicWritebackUsesTheCompletedPhysicsStep)
 
 TEST_F(JoltIntegrationTest, MissingCollisionProductRollsBackWorldInitialization)
 {
-    WorldSubSystemRegistration registration;
-    registration.factory = [](World &, const Any &) -> std::unique_ptr<IWorldSubSystem> {
+    const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Physics"), false);
+    ASSERT_NE(schema, nullptr);
+    WorldSubSystemRegistration registration = *schema;
+    registration.factory                    = [](World &, const Any &) -> std::unique_ptr<IWorldSubSystem> {
         auto system = std::make_unique<PhysicsSystem>();
         if (!system->Init({}))
             return {};
@@ -191,7 +193,7 @@ TEST_F(JoltIntegrationTest, MissingCollisionProductRollsBackWorldInitialization)
     auto                  *body  = actor->AddComponent<PhysicsBodyComponent>();
     ShapeDesc              shape;
     shape.type = ShapeType::TriangleMesh;
-    shape.mesh = Uuid::Create();
+    shape.mesh = TaggedAssetRef<"AuroraMesh">(Uuid::Create());
     ASSERT_TRUE(body->SetShape(shape));
     SetPhysicsMeshProvider({}, "AuroraMesh");
     WorldDesc desc;

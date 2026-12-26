@@ -30,17 +30,19 @@ TEST(SkeletonBuilder, StandaloneRecookPreservesSocketsIdentityAndSnapshots)
     std::error_code error;
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-rig-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
+    ASSERT_TRUE(std::filesystem::create_directories(root, error));
+    ASSERT_FALSE(error);
     {
         CounterPtr<SkeletonProductFiles> fs      = new SkeletonProductFiles(FilePath(root));
         auto                            *manager = AssetManager::Get();
-        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "rig-snapshot-test"));
+        manager->AddAssetProductBundle(new AssetProductBundle(fs, "rig-snapshot-test"));
 
         AssetBuildRequest request;
         request.assetInfo       = new AssetSourceInfo;
         request.assetInfo->uuid = Uuid::Create();
         request.assetInfo->path = "test.skeleton";
         request.assetInfo->ext  = ".skeleton";
-        request.bundle = request.target = "rig-snapshot-test";
+        request.target = "rig-snapshot-test";
 
         const auto write = [&](int translation, int parent, bool includeSocket) {
             std::string json = "{\"bones\":[{\"name\":\"root\",\"parent\":" + std::to_string(parent) + ",\"translation\":[" +

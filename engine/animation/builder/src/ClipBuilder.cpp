@@ -14,6 +14,22 @@ namespace sky::animation {
         return ext == ".anim" ? AssetTraits<AnimationClip>::ASSET_TYPE : std::string_view{};
     }
 
+    ProductStatus ClipBuilder::GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
+    {
+        const auto  file = view.primaryFile ? view.primaryFile : (view.filesystem ? view.filesystem->OpenFile(view.logicalPath) : FilePtr{});
+        std::string text;
+        if (!file || !file->ReadString(text) || text.empty()) {
+            return {};
+        }
+        AnimationClip    clip;
+        Uuid             skeletonUuid;
+        AnimAclBuildHint aclHint;
+        if (ParseAnimJsonSource(text, clip, skeletonUuid, aclHint) && skeletonUuid) {
+            out.upstreamProducts.push_back(skeletonUuid);
+        }
+        return {};
+    }
+
     void ClipBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
@@ -46,7 +62,7 @@ namespace sky::animation {
             clip.SetSourceFrameCount(clip.GetFrameCount());
         }
 
-        const auto &bundle  = request.bundle.empty() ? request.target : request.bundle;
+        const auto &bundle  = request.target;
         auto       *manager = AssetManager::Get();
         if (manager == nullptr) {
             result.error = "AssetManager is unavailable";
@@ -107,23 +123,25 @@ namespace sky::animation {
                 }
             }
 
-            if (skeleton) {
-                if (const auto s = clip.Validate(*skeleton); !s) {
-                    result.error = s.message;
+            if (!skeleton) {
+                result.error = "clip skeleton dependency could not be resolved: " + skeletonUuid.ToString();
+                return;
+            }
+            if (const auto s = clip.Validate(*skeleton); !s) {
+                result.error = s.message;
+                return;
+            }
+            if (aclHint.enabled && clip.GetFrameCount() > 0 && clip.GetFrameRate() > 0.f) {
+                AclCompressionSettings compSettings;
+                compSettings.enabled          = true;
+                compSettings.errorThreshold   = aclHint.errorThreshold;
+                compSettings.compressionLevel = aclHint.compressionLevel;
+                AnimationCompressedClip compressed;
+                if (const auto compStatus = AnimationClipCompressor::Compress(clip, *skeleton, compSettings, compressed); !compStatus) {
+                    result.error = compStatus.message;
                     return;
                 }
-                if (aclHint.enabled && clip.GetFrameCount() > 0 && clip.GetFrameRate() > 0.f) {
-                    AclCompressionSettings compSettings;
-                    compSettings.enabled          = true;
-                    compSettings.errorThreshold   = aclHint.errorThreshold;
-                    compSettings.compressionLevel = aclHint.compressionLevel;
-                    AnimationCompressedClip compressed;
-                    if (const auto compStatus = AnimationClipCompressor::Compress(clip, *skeleton, compSettings, compressed); !compStatus) {
-                        result.error = compStatus.message;
-                        return;
-                    }
-                    clip.GetCompressedPayloadMutable() = std::move(compressed);
-                }
+                clip.GetCompressedPayloadMutable() = std::move(compressed);
             }
         }
 
@@ -152,7 +170,7 @@ namespace sky::animation {
         asset->ResetDependencies();
         request.assetInfo->dependencies.clear();
         if (skeletonUuid) {
-            asset->AddDependencies(skeletonUuid);
+            AddRuntimeDependency(asset, skeletonUuid);
             request.assetInfo->dependencies.push_back(skeletonUuid);
         }
 

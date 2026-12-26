@@ -33,7 +33,7 @@ namespace {
         const auto bundleRoot = std::filesystem::temp_directory_path() / dirName;
         std::filesystem::remove_all(bundleRoot);
         NativeFileSystemPtr fs = new NativeFileSystem(FilePath((bundleRoot / "b").string()));
-        AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(fs, key));
+        AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(fs, key));
         return fs;
     }
 

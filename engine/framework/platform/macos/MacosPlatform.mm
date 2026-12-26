@@ -190,6 +190,37 @@ namespace sky {
         return result;
     }
 
+    std::string MacosPlatform::GetUserDataPath() const
+    {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (paths.count == 0) {
+            return {};
+        }
+        NSBundle *bundle = [NSBundle mainBundle];
+        std::string appName = "SkyGame";
+        if (bundle != nil && [bundle bundleIdentifier] != nil && [[bundle bundleIdentifier] length] > 0) {
+            appName = [[bundle bundleIdentifier] UTF8String];
+        } else if (bundle != nil && [bundle executablePath] != nil) {
+            const auto stem = std::filesystem::path([[bundle executablePath] UTF8String]).stem().string();
+            if (!stem.empty()) {
+                appName = stem;
+            }
+        }
+        const std::filesystem::path dataDir = std::filesystem::path([[paths objectAtIndex:0] UTF8String]) / "SkyEngine" / appName;
+
+        std::error_code ec;
+        std::filesystem::create_directories(dataDir, ec);
+        if (ec) {
+            return {};
+        }
+
+        std::string result = dataDir.string();
+        if (!result.empty() && result.back() != '/') {
+            result += '/';
+        }
+        return result;
+    }
+
     std::string MacosPlatform::GetCachePath() const
     {
         NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);

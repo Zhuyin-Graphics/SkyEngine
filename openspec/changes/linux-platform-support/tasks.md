@@ -45,7 +45,7 @@
 - [x] 5.4 `python/package_project.py` 的 `LAUNCHER_PLATFORMS` 加 `linux`
 - [x] 5.5 移除旧 `engine/launcher`（上游已删除）
 - [x] 5.6 `engine/templates/game/export_presets.json` 增加 `{{PROJECT_NAME}}-linux` 导出预设
-- [x] 5.7 说明：项目非 develop 构建的 Deploy 目标要求已 cook 的 shader distribution（与 Windows/macOS 相同）；直接验证用 `SKY_DEVELOP=ON`（staging 仅部署 configs）。`package_project.py` 的 generate/package 目前仅实现 android/apple，Linux 打包流程列为后续
+- [x] 5.7 说明：项目非 develop 构建的 Deploy 目标要求已 cook 的 shader distribution（与 Windows/macOS 相同）；直接验证用 `SKY_DEVELOP=ON`（staging 仅部署 configs）。`python/package_project.py` 已支持 Linux 打包流程（Asset V3 Stage 5 交付）。
 
 ## 6. 构建配置与可移植性
 
@@ -53,7 +53,7 @@
 - [x] 6.2 `plugins/recast/src/RecastTileGenerator.cpp` 补 `<cstring>`
 - [x] 6.2b `engine/framework/src/world/WorldStreaming.cpp` 泛型 lambda 中的依赖模板调用补 `template` 关键字（GCC 要求 `actor->template GetComponent<T>()`）
 - [x] 6.3 `Flags.h`/`TypeId.h` 的 GCC 修复（rebase 前落地，保留）
-- [x] 6.4 使用现行 `configs/asset_cook.jsonc` 验证 Linux 真实 cook/产品闭环（已在 Linux headless CI 落地：`AssetTool --cook-all` 与 `SPRD v2`/`SPDI v1` 产物管道通过，`linux → common` 模板就绪）。
+- [x] 6.4 使用现行 `configs/cook_targets.jsonc` 验证 Linux 真实 cook/产品闭环（已在 Linux headless CI 落地：`AssetTool --cook-all` 与 `SPRD v3`/`SCAT v1` 产物管道通过，`linux` target 就绪）。
 
 ## 7. 验证
 

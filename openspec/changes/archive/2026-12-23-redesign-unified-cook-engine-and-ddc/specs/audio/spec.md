@@ -1,0 +1,10 @@
+## MODIFIED Requirements
+
+### Requirement: Isolated miniaudio Device Backend & Offline Builder Plugin
+
+`plugins/audio` (gated by `SKY_BUILD_AUDIO`, consuming header-only `3rdParty::miniaudio` via `cmake/thirdparty/Findminiaudio.cmake`) SHALL confine miniaudio privately to two single-TU owners without exporting miniaudio include paths: `AudioBackend.Static` / `AudioModule` (platform API selection across WASAPI/DirectSound, CoreAudio, ALSA/PulseAudio, and AAudio/OpenSL ES; WAV/MP3/FLAC/OGG Vorbis decoding; mixer sound groups; 3D spatialization; non-fatal device loss; symmetric `AudioRegistry` registration without reflecting shared metadata) and development `AudioBuilder.Static` / `SkyAudio.Builder` (decoder-only TU with device I/O disabled and internal linkage so static hosts avoid symbol collisions, explicitly requiring an active `Audio.Metadata` session without linking `Audio.World` or `AudioModule`, registering reflected `"audio"` `AudioCookSettings` — `defaultLoadMode`, `defaultBus`, `loop` — validated against `AudioLoadMode::END` and applied from `configs/cook_targets.jsonc` / per-asset overrides during cook, and rejecting unsupported source formats). Game and editor module manifests SHALL select `Audio.Metadata` and `Audio.World` ordered after optional `AudioModule`, while offline cook selects `Audio.Metadata` and `SkyAudio.Builder`.
+
+#### Scenario: Offline format cook applies reflected AudioCookSettings without device dependency
+
+- **WHEN** `SkyAudio.Builder` cooks valid WAV, MP3, FLAC, or OGG Vorbis inputs with target/per-asset `"audio"` settings (e.g. `defaultLoadMode = Streaming`, `defaultBus = "music"`, `loop = true`) with only `Audio.Metadata` active, or rejects an unsupported extension or invalid load mode
+- **THEN** supported inputs emit readable `AUDC v1` + Bulk `AudioClip` products carrying the resolved load mode, bus, loop flag, sample rate, channel count, and duration without creating a backend or device, invalid settings/formats fail explicitly, and static linkage produces no duplicate miniaudio external symbols

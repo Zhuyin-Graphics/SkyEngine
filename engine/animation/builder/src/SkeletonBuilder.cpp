@@ -46,7 +46,7 @@ namespace sky::animation {
         asset->Data().version                      = SkeletonAssetData::CURRENT_VERSION;
         asset->Data().validation                   = AnimationStatus::Ok();
 
-        const auto &bundle = request.bundle.empty() ? request.target : request.bundle;
+        const auto &bundle = request.target;
         if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
             result.error = status.Describe();
             return;

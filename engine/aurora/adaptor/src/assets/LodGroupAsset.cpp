@@ -43,10 +43,7 @@ namespace sky::aurora {
         }
 
         uint32_t count = 0;
-        ar.LoadValue(count);
-        const uint64_t remaining = ar.GetRemainingBytes();
-        if (!ar.IsValid() || count > MAX_LOD_LEVELS || count > remaining / MIN_LOD_LEVEL_BYTES) {
-            ar.Invalidate();
+        if (!ar.LoadCheckedCount(count, MAX_LOD_LEVELS, MIN_LOD_LEVEL_BYTES)) {
             return;
         }
         candidate.levels.resize(count);
@@ -56,18 +53,8 @@ namespace sky::aurora {
                 ar.Invalidate();
                 return;
             }
-            uint32_t meshLen = 0;
-            ar.LoadValue(meshLen);
-            const uint64_t meshRemaining = ar.GetRemainingBytes();
-            if (!ar.IsValid() || meshLen > 256 || meshLen > meshRemaining) {
-                ar.Invalidate();
-                return;
-            }
-            std::string meshStr(meshLen, '\0');
-            if (meshLen > 0) {
-                ar.LoadValue(meshStr.data(), meshLen);
-            }
-            if (!ar.IsValid()) {
+            std::string meshStr;
+            if (!ar.LoadStringBounded(meshStr, 256)) {
                 return;
             }
             level.mesh = Uuid::CreateFromString(meshStr);

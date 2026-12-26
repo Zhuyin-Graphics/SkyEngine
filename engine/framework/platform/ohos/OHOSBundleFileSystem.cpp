@@ -82,11 +82,19 @@ namespace sky {
                     uint64_t totalRead = 0;
                     while (totalRead < size) {
                         const uint64_t relOffset = offset + totalRead;
+#if defined(__OHOS__) || defined(__ANDROID__) || defined(__linux__)
+                        if (rawStart > static_cast<uint64_t>(std::numeric_limits<off64_t>::max()) - relOffset) {
+                            return {FileReadError::OutOfRange, totalRead};
+                        }
+                        const size_t  chunk = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
+                        const ssize_t n     = pread64(rawDesc.fd, out + totalRead, chunk, static_cast<off64_t>(rawStart + relOffset));
+#else
                         if (rawStart > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - relOffset) {
                             return {FileReadError::OutOfRange, totalRead};
                         }
                         const size_t  chunk = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
                         const ssize_t n     = pread(rawDesc.fd, out + totalRead, chunk, static_cast<off_t>(rawStart + relOffset));
+#endif
                         if (n < 0) {
                             if (errno == EINTR) {
                                 continue;
@@ -177,9 +185,9 @@ namespace sky {
             {
                 return {};
             }
-            uint64_t AppendData(const char *, uint64_t) override
+            std::optional<uint64_t> AppendData(const char *, uint64_t) override
             {
-                return 0;
+                return std::nullopt;
             }
             std::string GetPath() const override
             {

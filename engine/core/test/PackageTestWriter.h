@@ -26,11 +26,12 @@ namespace sky_test {
     };
 
     struct PackageVolumeOptions {
-        uint32_t version           = 1;
+        uint32_t version           = 2;
         uint64_t packageId         = 0x1234;
         uint32_t volumeIndex       = 1;
         uint32_t volumeCount       = 1;
         bool     validMagic        = true;
+        bool     legacyV1Magic     = false;
         bool     corruptTocCrc     = false;
         uint64_t truncateTailBytes = 0;
         uint64_t extraTocOffset    = 0;
@@ -97,9 +98,10 @@ namespace sky_test {
 
         std::vector<uint8_t> header;
         header.reserve(48);
-        const char magic[8] = {'S', 'K', 'Y', 'P', 'G', 'K', '1', '\0'};
-        const char bad[8]   = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'};
-        const char *sig     = opts.validMagic ? magic : bad;
+        const char magicV2[8] = {'S', 'K', 'Y', 'P', 'G', 'K', '2', '\0'};
+        const char magicV1[8] = {'S', 'K', 'Y', 'P', 'G', 'K', '1', '\0'};
+        const char bad[8]     = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'};
+        const char *sig       = !opts.validMagic ? bad : (opts.legacyV1Magic ? magicV1 : magicV2);
         header.insert(header.end(), sig, sig + 8);
         AppendLE(header, opts.version);
         AppendLE(header, opts.packageId);

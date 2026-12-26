@@ -105,7 +105,12 @@ namespace sky {
             std::unique_ptr<IWorldSubSystem> system;
             Name                             name;
         };
+        struct ResolvedEntry {
+            const WorldSubSystemDesc     *entry = nullptr;
+            WorldSubSystemRegistrationPtr registration;
+        };
         std::vector<PendingSystem> pending;
+        std::vector<ResolvedEntry> resolved;
         std::unordered_set<Name>   names;
         auto                      &registry = WorldSubSystemRegistry::Get();
         for (const auto &entry : desc.subSystems) {
@@ -118,7 +123,7 @@ namespace sky {
             if (GetSubSystem(entry.name) != nullptr) {
                 return fail("World subsystem is already attached: " + std::string(entry.name.GetStr()));
             }
-            const WorldSubSystemRegistration *registration = registry.GetRegistration(entry.name);
+            const auto registration = registry.GetRegistration(entry.name);
             if (registration == nullptr) {
                 return fail("World subsystem is unavailable: " + std::string(entry.name.GetStr()));
             }
@@ -128,6 +133,7 @@ namespace sky {
                     return fail(std::string(entry.name.GetStr()) + ": " + reason);
                 }
             }
+            resolved.push_back({&entry, registration});
         }
         for (const auto &actor : actors) {
             for (const auto &[id, component] : actor->GetComponents()) {
@@ -144,17 +150,13 @@ namespace sky {
                 }
             }
         }
-        for (const auto &entry : desc.subSystems) {
-            if (!entry.enabled) {
-                continue;
-            }
-            const auto                      *registration = registry.GetRegistration(entry.name);
-            auto                             factory      = registration->factory;
-            std::unique_ptr<IWorldSubSystem> subSystem    = factory(*this, entry.config);
+        for (const auto &item : resolved) {
+            auto                             factory   = item.registration->factory;
+            std::unique_ptr<IWorldSubSystem> subSystem = factory(*this, item.entry->config);
             if (!subSystem) {
-                return fail("World subsystem creation failed: " + std::string(entry.name.GetStr()));
+                return fail("World subsystem creation failed: " + std::string(item.entry->name.GetStr()));
             }
-            pending.push_back({std::move(subSystem), entry.name});
+            pending.push_back({std::move(subSystem), item.entry->name});
         }
         if (&desc != worldDesc.get()) {
             worldDesc = std::make_unique<WorldDesc>(desc);

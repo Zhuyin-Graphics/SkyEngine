@@ -11,8 +11,8 @@ Editor tooling for terrain targets the aurora sandbox framework (`engine/sandbox
 
 **Non-Goals:**
 
-- Changing the core/data/streaming (owned by `terrain-large-world-core`).
-- The render layer (owned by `terrain-aurora-render`).
+- Changing the core/data/streaming (covered by `openspec/specs/terrain/spec.md`).
+- The render layer (delivered in `2026-12-21-terrain-aurora-render`).
 
 ## Decisions
 

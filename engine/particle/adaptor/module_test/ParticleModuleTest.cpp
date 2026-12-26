@@ -25,10 +25,9 @@ TEST(ParticleModules, WorldSubsystemRegistersAndUnregisters)
     ASSERT_TRUE(metadata->LoadModules(arguments));
     metadata->StartModules();
     auto       &registry = WorldSubSystemRegistry::Get();
-    const auto *schema   = registry.GetPersistentSchema(Name("Particle"), false);
+    const auto schema   = registry.GetPersistentSchema(Name("Particle"), false);
     ASSERT_NE(schema, nullptr);
     ASSERT_TRUE(schema->validate);
-    ASSERT_TRUE(schema->collectAssetReferences);
     EXPECT_FALSE(registry.IsRegistered(Name("Particle")));
     WorldCookSubSystem config;
     std::string        error;

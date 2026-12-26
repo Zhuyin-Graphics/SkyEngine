@@ -1,6 +1,6 @@
-### Scope note: `aurora-resource-binding`
+### Scope note: `aurora-rhi` (resource binding)
 
-# Delta: aurora-resource-binding
+# Delta: aurora-rhi
 
 ## ADDED Requirements
 

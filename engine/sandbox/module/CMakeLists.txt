@@ -33,7 +33,7 @@ sky_add_library(TARGET SandboxModule.Static STATIC
         ${SANDBOX_MODULE_EXTRA_LIBS}
 )
 set_target_properties(SandboxModule.Static PROPERTIES POSITION_INDEPENDENT_CODE ON)
-sky_add_library(TARGET SandboxModule SHARED
+sky_add_module(TARGET SandboxModule
     SOURCES src/SandboxRegistry.cpp
     LINK_LIBS SandboxModule.Static
 )

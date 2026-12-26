@@ -98,7 +98,7 @@ namespace {
 
             auto &subReg = WorldSubSystemRegistry::Get();
             if (!subReg.IsRegistered(Name("Particle"))) {
-                if (const auto *schema = subReg.GetPersistentSchema(Name("Particle"), false); schema != nullptr) {
+                if (const auto schema = subReg.GetPersistentSchema(Name("Particle"), false); schema != nullptr) {
                     auto registration    = *schema;
                     registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
                         const auto *value = config.GetAsConst<ParticleWorldConfig>();

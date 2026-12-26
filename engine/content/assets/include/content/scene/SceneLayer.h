@@ -7,7 +7,7 @@
 
 namespace sky::scene {
 
-    // Fast path-convention check for non-primary scene layers (sublayers under layers/ or *.layer.world, and *.prefab.world).
+    // Fast path-convention check for non-primary scene layers (layers/, prefabs/, payloads/, cells/, *.layer.world, *.prefab.world, *.payload.world).
     bool IsAuxiliarySceneLayerPath(std::string_view relativePath);
 
     // Inspects file path conventions and header/JSON text to classify a .world file without full stage composition.

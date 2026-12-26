@@ -5,8 +5,7 @@
 
 #pragma once
 
-#include <aurora/cook/mesh/MeshBuildConfig.h>
-#include <framework/asset/AssetBuilder.h>
+#include <aurora/cook/mesh/AuroraMeshBuilderBase.h>
 
 #include <string>
 #include <string_view>
@@ -14,31 +13,22 @@
 
 namespace sky::aurora {
 
-    class AuroraMeshBuilder : public AssetBuilder {
+    class AuroraMeshBuilder : public AuroraMeshBuilderBase {
     public:
-        explicit AuroraMeshBuilder(std::shared_ptr<cook::MeshBuildPresets> config = std::make_shared<cook::MeshBuildPresets>())
-            : presets(config ? std::move(config) : std::make_shared<cook::MeshBuildPresets>())
-        {
-        }
-
+        AuroraMeshBuilder()           = default;
         ~AuroraMeshBuilder() override = default;
 
         const std::vector<std::string> &GetExtensions() const override
         {
             return extensions;
         }
-        std::string_view      QueryType(const std::string &) const override;
-        std::vector<FilePath> ConfigurationFiles() const override
-        {
-            return {FilePath("mesh_build_presets.json")};
-        }
-        void          LoadConfig(const FileSystemPtr &cfg) override;
+        std::string_view QueryType(const std::string &) const override;
+
         void          Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
         ProductStatus InspectProductStatistics(const AssetBuildRequest &request, std::string &output) const override;
 
     private:
-        std::vector<std::string>                extensions = {".gltf", ".glb", ".fbx", ".obj"};
-        std::shared_ptr<cook::MeshBuildPresets> presets;
+        std::vector<std::string> extensions = {".gltf", ".glb", ".fbx", ".obj"};
     };
 
 } // namespace sky::aurora

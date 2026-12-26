@@ -25,7 +25,6 @@ namespace sky {
         virtual void OnAssetReload() {}
         virtual void OnAssetReset() {}
     };
-    using AsseEvent  = Event<IAssetEvent>;
     using AssetEvent = Event<IAssetEvent>;
 
 } // namespace sky

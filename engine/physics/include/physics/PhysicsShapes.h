@@ -8,6 +8,7 @@
 #include <core/math/Vector3.h>
 #include <core/shapes/TriangleMesh.h>
 #include <core/util/Uuid.h>
+#include <framework/asset/AssetRef.h>
 #include <physics/PhysicsStatus.h>
 
 #include <cstdint>
@@ -45,9 +46,9 @@ namespace sky::phy {
         float              maxHeight    = 0.f;
         uint8_t            upAxis       = 1; // 0 = X, 1 = Y, 2 = Z
 
-        // TriangleMesh: asset reference plus optional runtime-cooked data (render-agnostic)
-        Uuid                     mesh;
-        CounterPtr<TriangleMesh> meshData;
+        // TriangleMesh: typed asset reference plus optional runtime-cooked data (render-agnostic)
+        TaggedAssetRef<"AuroraMesh"> mesh;
+        CounterPtr<TriangleMesh>     meshData;
 
         // ConvexHull
         std::vector<Vector3> points;

@@ -24,12 +24,14 @@ namespace sky::editor {
         // Enqueue a cook for every cookable source (coalesced into one drain).
         void RequestCookAll();
 
-        // Main thread, once per frame: run the queued requests (BeginCook + BuildAllTargets per
-        // asset, across its resolved targets).
+        // Main thread, once per frame: dispatch queued requests asynchronously via CookEngine.
         void Drain();
 
+        // Clear queued requests and wait for all in-flight async cooks to finish.
+        void Shutdown();
+
     private:
-        void CookOne(const Uuid &uuid);
+        void CookBatch(const std::unordered_set<Uuid> &batch);
         void CookAll();
 
         std::mutex                 mutex;

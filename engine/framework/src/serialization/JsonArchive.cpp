@@ -4,13 +4,16 @@
 
 #include <framework/serialization/JsonArchive.h>
 
+#include <algorithm>
 #include <cmath>
+#include <core/archive/StreamArchive.h>
 #include <cstring>
 #include <framework/asset/AssetRef.h>
 #include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/serialization/SerializationUtil.h>
 #include <limits>
+#include <sstream>
 #include <type_traits>
 
 namespace sky {
@@ -97,64 +100,96 @@ namespace sky {
             const auto *keyInfo = ResolveContainerKeyTypeInfo(containerInfo);
             const auto *valInfo = view->IsMap() ? ResolveContainerValueTypeInfo(containerInfo) : nullptr;
             if (view->IsMap() && detail::SameTypeInfo(keyInfo, TypeInfo<std::string>::RtInfo())) {
-                struct SaveStrMapCtx {
-                    JsonOutputArchive *archive;
-                    const TypeInfoRT  *valInfo;
-                    uint32_t           depth;
-                };
                 StartObject();
                 if (valInfo != nullptr) {
-                    SaveStrMapCtx ctx{this, valInfo, depth + 1};
+                    std::vector<std::pair<std::string, const void *>> sorted;
+                    sorted.reserve(view->Count(storage));
                     view->ForEachConst(
                         storage,
                         [](const void *key, const void *val, void *user) {
-                            auto *c = static_cast<SaveStrMapCtx *>(user);
-                            c->archive->Key(static_cast<const std::string *>(key)->c_str());
-                            c->archive->SaveValueByInfo(val, c->valInfo, c->depth);
+                            auto *out = static_cast<std::vector<std::pair<std::string, const void *>> *>(user);
+                            out->emplace_back(*static_cast<const std::string *>(key), val);
                         },
-                        &ctx);
+                        &sorted);
+                    std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+                    for (const auto &[k, valPtr] : sorted) {
+                        Key(k.c_str());
+                        SaveValueByInfo(valPtr, valInfo, depth + 1);
+                    }
                 }
                 EndObject();
             } else if (view->IsMap()) {
-                struct SaveMapCtx {
-                    JsonOutputArchive *archive;
-                    const TypeInfoRT  *keyInfo;
-                    const TypeInfoRT  *valInfo;
-                    uint32_t           depth;
-                };
                 StartArray();
                 if (keyInfo != nullptr && valInfo != nullptr) {
-                    SaveMapCtx ctx{this, keyInfo, valInfo, depth + 1};
+                    struct KeyedEntry {
+                        std::string keyJson;
+                        const void *keyPtr = nullptr;
+                        const void *valPtr = nullptr;
+                    };
+                    struct CollectCtx {
+                        std::vector<KeyedEntry> *entries;
+                        const TypeInfoRT        *keyInfo;
+                        uint32_t                 depth;
+                    };
+                    std::vector<KeyedEntry> entries;
+                    entries.reserve(view->Count(storage));
+                    CollectCtx ctx{&entries, keyInfo, depth + 1};
                     view->ForEachConst(
                         storage,
                         [](const void *key, const void *val, void *user) {
-                            auto *c = static_cast<SaveMapCtx *>(user);
-                            c->archive->StartObject();
-                            c->archive->Key("key");
-                            c->archive->SaveValueByInfo(key, c->keyInfo, c->depth);
-                            c->archive->Key("value");
-                            c->archive->SaveValueByInfo(val, c->valInfo, c->depth);
-                            c->archive->EndObject();
+                            auto              *c = static_cast<CollectCtx *>(user);
+                            std::ostringstream oss;
+                            {
+                                OStreamArchive    memOut(oss);
+                                JsonOutputArchive keyArc(memOut);
+                                keyArc.SaveValueByInfo(key, c->keyInfo, c->depth);
+                            }
+                            c->entries->push_back({oss.str(), key, val});
                         },
                         &ctx);
+                    std::sort(entries.begin(), entries.end(), [](const KeyedEntry &a, const KeyedEntry &b) { return a.keyJson < b.keyJson; });
+                    for (const auto &entry : entries) {
+                        StartObject();
+                        Key("key");
+                        SaveValueByInfo(entry.keyPtr, keyInfo, depth + 1);
+                        Key("value");
+                        SaveValueByInfo(entry.valPtr, valInfo, depth + 1);
+                        EndObject();
+                    }
                 }
                 EndArray();
             } else {
-                struct SaveSetCtx {
-                    JsonOutputArchive *archive;
-                    const TypeInfoRT  *keyInfo;
-                    uint32_t           depth;
-                };
                 StartArray();
                 if (keyInfo != nullptr) {
-                    SaveSetCtx ctx{this, keyInfo, depth + 1};
+                    struct KeyedEntry {
+                        std::string keyJson;
+                        const void *keyPtr = nullptr;
+                    };
+                    struct CollectCtx {
+                        std::vector<KeyedEntry> *entries;
+                        const TypeInfoRT        *keyInfo;
+                        uint32_t                 depth;
+                    };
+                    std::vector<KeyedEntry> entries;
+                    entries.reserve(view->Count(storage));
+                    CollectCtx ctx{&entries, keyInfo, depth + 1};
                     view->ForEachConst(
                         storage,
                         [](const void *key, const void *, void *user) {
-                            auto *c = static_cast<SaveSetCtx *>(user);
-                            c->archive->SaveValueByInfo(key, c->keyInfo, c->depth);
+                            auto              *c = static_cast<CollectCtx *>(user);
+                            std::ostringstream oss;
+                            {
+                                OStreamArchive    memOut(oss);
+                                JsonOutputArchive keyArc(memOut);
+                                keyArc.SaveValueByInfo(key, c->keyInfo, c->depth);
+                            }
+                            c->entries->push_back({oss.str(), key});
                         },
                         &ctx);
+                    std::sort(entries.begin(), entries.end(), [](const KeyedEntry &a, const KeyedEntry &b) { return a.keyJson < b.keyJson; });
+                    for (const auto &entry : entries) {
+                        SaveValueByInfo(entry.keyPtr, keyInfo, depth + 1);
+                    }
                 }
                 EndArray();
             }

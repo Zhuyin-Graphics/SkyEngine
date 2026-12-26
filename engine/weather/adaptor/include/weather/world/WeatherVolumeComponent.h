@@ -8,6 +8,7 @@
 #include <framework/asset/Asset.h>
 #include <framework/world/Component.h>
 #include <weather/WeatherSnapshot.h>
+#include <weather/assets/WeatherVolumeData.h>
 
 #include <cstdint>
 #include <memory>
@@ -20,20 +21,6 @@ namespace sky {
 } // namespace sky
 
 namespace sky::weather {
-    struct WeatherVolumeSettings {
-        bool               enabled       = true;
-        WeatherVolumeShape shape         = WeatherVolumeShape::BOX;
-        Vector3            halfExtents   = {10.f, 10.f, 10.f};
-        float              radius        = 10.f;
-        float              blendDistance = 2.f;
-        int32_t                         priority = 0;
-        float                           weight   = 1.f;
-        TaggedAssetRef<"WeatherPreset"> presetAsset;
-        WeatherState                    state;
-    };
-
-    WeatherStatus ValidateWeatherVolumeSettings(const WeatherVolumeSettings &settings);
-
     class WeatherVolumeComponent final : public ComponentAdaptor<WeatherVolumeSettings> {
     public:
         COMPONENT_RUNTIME_INFO(WeatherVolumeComponent)
@@ -62,7 +49,7 @@ namespace sky::weather {
         Uuid                                        attachedWorld;
         Uuid                                        attachedActor;
         mutable Uuid                                cachedPresetId;
-        mutable uint64_t                            cachedProductSerial = 0;
+        mutable uint64_t                            cachedPresetGeneration = 0;
         mutable AssetPtr                            cachedPresetAsset;
         mutable std::shared_ptr<AssetLoadRequest>   pendingPresetRequest;
         mutable bool                                presetLoadFailed = false;

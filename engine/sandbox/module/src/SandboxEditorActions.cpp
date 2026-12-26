@@ -384,7 +384,10 @@ namespace sky::editor {
             // Global Assets menu: only collection-scoped operations (no current selection needed).
             actions->Add({.id = "asset.refresh", .label = "Refresh", .menu = EditorMenu::Assets, .order = 0, .invoke = [assetCatalog]() {
                               if (assetCatalog != nullptr) {
-                                  assetCatalog->Refresh();
+                                  std::string err;
+                                  if (!assetCatalog->RefreshFromDisk(&err) && !err.empty()) {
+                                      LOG_E(TAG, "Assets refresh error: %s", err.c_str());
+                                  }
                               }
                           }});
             actions->Add({.id = "asset.import", .label = "Import...", .menu = EditorMenu::Assets, .order = 2, .invoke = [this, assetCatalog]() {
@@ -437,7 +440,7 @@ namespace sky::editor {
             actions->Add({.id = "asset.move", .label = "Move", .enabled = selectedWritable, .invoke = [this]() {
                               shell.BeginAssetRename(); // the inline editor accepts a full path
                           }});
-            actions->Add({.id = "asset.duplicate", .label = "Duplicate", .enabled = selectedWritable, .invoke = [assetCatalog, selectedItem]() {
+            actions->Add({.id = "asset.duplicate", .label = "Duplicate", .enabled = selectedWritable, .invoke = [this, assetCatalog, selectedItem]() {
                               const EditorAssetItem item = selectedItem();
                               if (assetCatalog == nullptr || item.path.empty()) {
                                   return;
@@ -447,11 +450,39 @@ namespace sky::editor {
                               const bool        hasExt = dot != std::string::npos && (slash == std::string::npos || dot > slash);
                               const std::string base   = hasExt ? item.path.substr(0, dot) : item.path;
                               const std::string ext    = hasExt ? item.path.substr(dot) : std::string{};
-                              AssetMutationService::Get()->Duplicate(item.path, base + "_copy" + ext);
+                              if (auto cmd = AssetMutationService::Get()->MakeDuplicateCommand(item.path, base + "_copy" + ext)) {
+                                  assetCommands.Execute(std::move(cmd));
+                              }
                           }});
-            actions->Add({.id = "asset.delete", .label = "Delete", .enabled = selectedWritable, .invoke = [selectedAsset]() {
-                              if (const auto status = AssetMutationService::Get()->Delete(selectedAsset()); !status)
-                                  LOG_E(TAG, "Asset deletion failed: %s", status.Describe().c_str());
+            actions->Add({.id = "asset.delete", .label = "Delete", .enabled = selectedWritable, .invoke = [this, selectedAsset, selectedItem]() {
+                              const Uuid id = selectedAsset();
+                              if (!id) {
+                                  return;
+                              }
+                              const auto executeDelete = [this, id]() {
+                                  if (auto cmd = AssetMutationService::Get()->MakeDeleteCommand(id)) {
+                                      if (!assetCommands.Execute(std::move(cmd))) {
+                                          LOG_E(TAG, "Asset deletion failed for %s", id.ToString().c_str());
+                                      }
+                                  }
+                              };
+                              const auto preflight = AssetMutationService::Get()->CheckDelete(id);
+                              if (preflight.dependents.empty()) {
+                                  executeDelete();
+                                  return;
+                              }
+                              const EditorAssetItem item = selectedItem();
+                              std::string message = "Deleting '" + (item.name.empty() ? id.ToString() : item.name) + "' affects " +
+                                                    std::to_string(preflight.dependents.size()) + " dependent asset(s):";
+                              const size_t listed = std::min<size_t>(preflight.dependentPaths.size(), 4u);
+                              for (size_t i = 0; i < listed; ++i) {
+                                  message += "\n- " + preflight.dependentPaths[i];
+                              }
+                              if (preflight.dependentPaths.size() > listed) {
+                                  message += "\n... and " + std::to_string(preflight.dependentPaths.size() - listed) + " more";
+                              }
+                              LOG_W(TAG, "%s", message.c_str());
+                              shell.OpenConfirmDialog("Delete Referenced Asset?", message, "Delete Anyway", executeDelete);
                           }});
         }
         actions->Add({.id      = "play.play",

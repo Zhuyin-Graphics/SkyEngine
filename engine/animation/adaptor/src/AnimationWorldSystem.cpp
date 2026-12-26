@@ -479,6 +479,13 @@ namespace sky::animation {
             }
         }
 
+        if (auto *mgr = AssetManager::Get()) {
+            inst.observedSkelGen = mgr->GetAssetGeneration(inst.spec.skeleton);
+            inst.observedAnimGen = inst.spec.mode == AnimationMode::Graph ? mgr->GetAssetGeneration(inst.spec.graph)
+                                 : inst.spec.mode == AnimationMode::Clip  ? mgr->GetAssetGeneration(inst.spec.clip)
+                                                                          : 0u;
+        }
+        inst.observedGraphClipGens.clear();
         if (!inst.bound) {
             inst.state = AnimationSourceState::Pending;
         }
@@ -688,6 +695,19 @@ namespace sky::animation {
         inst.diagnostic      = AnimationStatus::Ok();
         inst.retainedVersion = false;
         inst.dirtyEval       = true;
+        inst.observedGraphClipGens.clear();
+        if (auto *mgr = AssetManager::Get(); mgr != nullptr && inst.bound) {
+            inst.observedSkelGen = mgr->GetAssetGeneration(inst.spec.skeleton);
+            inst.observedAnimGen = inst.spec.mode == AnimationMode::Graph ? mgr->GetAssetGeneration(inst.spec.graph)
+                                 : inst.spec.mode == AnimationMode::Clip  ? mgr->GetAssetGeneration(inst.spec.clip)
+                                                                          : 0u;
+            inst.observedGraphClipGens.reserve(inst.bound->graphClipVersions.size());
+            for (const auto &cv : inst.bound->graphClipVersions) {
+                if (cv.asset) {
+                    inst.observedGraphClipGens.emplace_back(cv.asset, mgr->GetAssetGeneration(cv.asset));
+                }
+            }
+        }
         if (inst.bound && inst.bound->skeleton && !inst.dynamicSockets.empty()) {
             for (auto &ds : inst.dynamicSockets) {
                 ds.boneIndex = inst.bound->skeleton->FindBoneIndex(Name(ds.boneName.c_str()));
@@ -781,30 +801,27 @@ namespace sky::animation {
                         inst.observedClipSerial = clipSerial;
                         inst.observedMgrSerial  = mgrSerial;
 
-                        bool assetChanged = !inst.bound;
-                        if (inst.bound && mgrBumped && AssetManager::Get()) {
-                            auto *mgr = AssetManager::Get();
-                            auto  hasVersionChanged = [&]<typename T>(const Uuid &id, const AnimationAssetVersion &v) -> bool {
-                                if (!id) { return false; }
-                                if (const auto a = mgr->LoadAsset<T>(id, AssetLoadPolicy::ProductsOnly)) {
-                                    return a->GetInstanceId() != v.generation || a->GetRevision() != v.revision;
-                                }
-                                return false;
-                            };
-                            assetChanged = hasVersionChanged.template operator()<Skeleton>(inst.spec.skeleton, inst.bound->skeletonVersion);
-                            if (!assetChanged && inst.spec.mode == AnimationMode::Clip) {
-                                assetChanged = hasVersionChanged.template operator()<AnimationClip>(inst.spec.clip, inst.bound->animationVersion);
+                        bool assetChanged = false;
+                        if (auto *mgr = AssetManager::Get(); mgr != nullptr && mgrBumped) {
+                            if (inst.spec.skeleton && mgr->GetAssetGeneration(inst.spec.skeleton) != inst.observedSkelGen) {
+                                assetChanged = true;
+                            }
+                            if (!assetChanged && inst.spec.mode == AnimationMode::Clip && inst.spec.clip &&
+                                mgr->GetAssetGeneration(inst.spec.clip) != inst.observedAnimGen) {
+                                assetChanged = true;
                             }
                             if (!assetChanged && inst.spec.mode == AnimationMode::Graph) {
-                                assetChanged = hasVersionChanged.template operator()<GraphAsset>(inst.spec.graph, inst.bound->animationVersion);
-                                for (const auto &cv : inst.bound->graphClipVersions) {
-                                    if (!assetChanged && hasVersionChanged.template operator()<AnimationClip>(cv.asset, cv)) {
+                                if (inst.spec.graph && mgr->GetAssetGeneration(inst.spec.graph) != inst.observedAnimGen) {
+                                    assetChanged = true;
+                                }
+                                for (const auto &[cid, cgen] : inst.observedGraphClipGens) {
+                                    if (!assetChanged && cid && mgr->GetAssetGeneration(cid) != cgen) {
                                         assetChanged = true;
                                     }
                                 }
                             }
                         }
-                        if (inst.bound && !assetChanged && !mgrBumped && (skelBumped || clipBumped)) {
+                        if (!assetChanged && !mgrBumped && (skelBumped || clipBumped)) {
                             assetChanged = true;
                         }
                         if (assetChanged) {

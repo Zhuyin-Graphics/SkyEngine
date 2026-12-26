@@ -1,9 +1,16 @@
 sky_add_exe(TARGET AssetTool
     SOURCES
         main.cpp
-        ProductAudit.cpp
+        ToolCommon.cpp
+        ProjectQuery.cpp
+        ShaderUsageEmitter.cpp
+        PackageCommand.cpp
+        PackageAudit.cpp
     LIBS
         Content.Assets.Static
+        Aurora.Assets.Static
+        Aurora.Pipeline.Static
+        Aurora.Core.Static
         Framework
 )
 

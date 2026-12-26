@@ -47,8 +47,11 @@ class PackageSmokeFixtureTest(unittest.TestCase):
             self.assertTrue(all(preset['worlds'] == ['scenes/cube_plane.world'] for preset in presets))
             modules = json.loads((project / 'configs/modules_game.json').read_text())['modules']
             self.assertEqual(modules, [
-                {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
+                {'name': 'Content.Metadata', 'dependencies': []},
+                {'name': 'Content.World', 'dependencies': ['Content.Metadata']},
+                {'name': 'Animation.GraphAssets', 'dependencies': []},
                 {'name': 'Aurora.Metadata', 'dependencies': ['Animation.GraphAssets']},
+                {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
                 {'name': 'SceneSmokeModule', 'dependencies': ['Aurora.Render']},
             ])
 
@@ -68,7 +71,7 @@ class PackageSmokeFixtureTest(unittest.TestCase):
 
     def test_simulator_reuses_ios_distribution_with_separate_build_and_dependencies(self):
         with tempfile.TemporaryDirectory(prefix='sky smoke ') as temporary:
-            project, commands = self.create(Path(temporary), 'cube-plane')
+            project, commands = self.create(Path(temporary).resolve(), 'cube-plane')
             user = json.loads((project / 'native/CMakeUserPresets.json').read_text())
             configure = user['configurePresets'][0]
             self.assertEqual(configure['inherits'], 'ios-simulator')

@@ -100,9 +100,10 @@ namespace sky::aurora {
         }
         void Save(BinaryOutputArchive &ar) const;
         void Load(BinaryInputArchive &ar);
+        bool ValidateBulk(uint64_t totalBulkSize) const;
         bool IsLoadValid() const
         {
-            return static_cast<bool>(validation);
+            return static_cast<bool>(validation) && vertexCount > 0;
         }
         SkinStatus Validate() const;
         void       clear();

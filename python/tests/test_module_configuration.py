@@ -1,6 +1,7 @@
 """Configure real module targets without engine third-party libraries."""
 
 from pathlib import Path
+import importlib.util
 import subprocess
 import json
 import tempfile
@@ -8,13 +9,16 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+_MANIFEST_SPEC = importlib.util.spec_from_file_location("module_manifests", ROOT / "python/module_manifests.py")
+MODULE_MANIFESTS = importlib.util.module_from_spec(_MANIFEST_SPEC)
+_MANIFEST_SPEC.loader.exec_module(MODULE_MANIFESTS)
 
 
 class ModuleConfigurationTest(unittest.TestCase):
     def configure(self, body):
         temporary = tempfile.TemporaryDirectory(prefix="sky-module-config-")
         self.addCleanup(temporary.cleanup)
-        source = Path(temporary.name)
+        source = Path(temporary.name).resolve()
         (source / "owner.cpp").write_text("int value() { return 0; }\n", encoding="utf-8")
         (source / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
@@ -202,6 +206,38 @@ endif()
                 else:
                     self.assertFalse((build / "editor-dependencies").exists())
 
+    def test_declarative_registry_parity_and_role_boundaries(self):
+        errors = MODULE_MANIFESTS.validate_registry_and_manifests(ROOT)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+        game_modules = {m["name"]: m for m in json.loads((ROOT / "configs/modules_game.json").read_text())["modules"]}
+        self.assertEqual(game_modules["Aurora.ShaderCompiler"]["buildOption"], "SKY_DEVELOP")
+
+        editor_modules = {m["name"] for m in json.loads((ROOT / "configs/modules_editor.json").read_text())["modules"]}
+        self.assertIn("SkyTerrain.Builder", editor_modules)
+        self.assertIn("SkyVegetation.Builder", editor_modules)
+        self.assertIn("Vegetation.Metadata", editor_modules)
+        self.assertIn("PVS.Metadata", editor_modules)
+        self.assertIn("PVS.Builder", editor_modules)
+
+        tool_modules = {m["name"] for m in json.loads((ROOT / "configs/modules_asset_tool.json").read_text())["modules"]}
+        for forbidden in ("Weather.World", "Weather.Render", "Particle.World", "JoltPhysicsModule", "RecastNavigation",
+                          "TerrainRender", "VegetationRender", "Network.World", "Aurora.ShaderCompiler"):
+            self.assertNotIn(forbidden, tool_modules)
+        for required in ("JoltPhysics.Metadata", "RecastNavigation.Metadata", "Terrain.Metadata",
+                         "Vegetation.Metadata", "PVS.Metadata", "Network.Metadata", "Weather.Metadata",
+                         "Particle.Assets", "Script.Metadata", "Audio.Metadata", "Aurora.Cook",
+                         "SkyTerrain.Builder", "SkyVegetation.Builder", "PVS.Builder"):
+            self.assertIn(required, tool_modules)
+
+        audit_modules = {m["name"] for m in json.loads((ROOT / "configs/modules_asset_audit.json").read_text())["modules"]}
+        self.assertNotIn("Aurora.Cook", audit_modules)
+        for required in ("Content.Metadata", "Animation.GraphAssets", "Aurora.Metadata", "Audio.Metadata",
+                         "Script.Metadata", "JoltPhysics.Metadata", "RecastNavigation.Metadata",
+                         "Terrain.Metadata", "Vegetation.Metadata", "PVS.Metadata", "SoftBody.Assets",
+                         "Particle.Assets", "Weather.Metadata", "Network.Metadata"):
+            self.assertIn(required, audit_modules)
+
     def test_manifests_declare_every_referenced_dependency(self):
         manifests = (
             ROOT / "configs/modules_asset_tool.json",
@@ -242,25 +278,28 @@ endif()
         usd = next(plugin for plugin in plugins if plugin["name"] == "usd")
         self.assertTrue(usd["requires_editor"])
 
-    def test_asset_tool_static_inventory_excludes_legacy_dynamic_modules(self):
-        for softbody, weather, particle in ((False, False, False), (True, False, False),
-                                          (False, True, False), (False, True, True)):
-            with self.subTest(softbody=softbody, weather=weather, particle=particle):
+    def test_asset_tool_static_inventory_includes_aurora_cook_and_excludes_runtime_modules(self):
+        for develop, softbody, weather, particle in ((False, False, False, False),
+                                                     (True, False, False, False),
+                                                     (True, True, False, False),
+                                                     (True, False, True, False),
+                                                     (True, False, True, True)):
+            with self.subTest(develop=develop, softbody=softbody, weather=weather, particle=particle):
                 result, build = self.configure(f'''
-set(SKY_DEVELOP ON)
+set(SKY_DEVELOP {"ON" if develop else "OFF"})
 set(SKY_MODULE_PACKAGING static)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${{CMAKE_BINARY_DIR}}/bin")
-set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_USD SKY_BUILD_NETWORK)
-foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_USD SKY_BUILD_NETWORK)
+set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS SKY_DEVELOP SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_USD SKY_BUILD_NETWORK)
+foreach(option SKY_BUILD_AUDIO SKY_BUILD_JOLT SKY_BUILD_RECAST SKY_BUILD_TERRAIN SKY_BUILD_VEGETATION SKY_BUILD_PVS SKY_BUILD_ANIMATION SKY_BUILD_PARTICLE SKY_BUILD_SOFTBODY SKY_BUILD_WEATHER SKY_BUILD_USD SKY_BUILD_NETWORK)
     set(${{option}} OFF)
 endforeach()
 set(SKY_BUILD_SOFTBODY {"ON" if softbody else "OFF"})
 set(SKY_BUILD_WEATHER {"ON" if weather else "OFF"})
 set(SKY_BUILD_PARTICLE {"ON" if particle else "OFF"})
-foreach(module Framework Content.Assets.Static Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder Particle.World Particle.Assets Particle.Builder Network.World)
+foreach(module Framework Content.Assets.Static Aurora.Cook Aurora.Metadata Content.Builder.Module Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder Particle.World Particle.Assets Particle.Builder Network.Metadata Network.World)
     add_library(${{module}} INTERFACE)
 endforeach()
-set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Content.Builder.Module Content.Metadata Content.World Content.Editor SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder)
+set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Aurora.Cook Aurora.Metadata Content.Builder.Module Content.Metadata Content.World Content.Editor Animation.GraphAssets Animation.Builder Audio.Metadata Script.Metadata SoftBody.Builder SoftBody.Assets Weather.Metadata Weather.World Weather.Render Weather.Builder Particle.Assets Particle.World Particle.Builder Network.Metadata Network.World)
 function(sky_add_exe)
     file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" "int main() {{ return 0; }}\n")
     set_source_files_properties("${{CMAKE_CURRENT_BINARY_DIR}}/main.cpp" PROPERTIES GENERATED TRUE)
@@ -276,17 +315,22 @@ file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/runtime-directory-$<CONFIG>.txt" CON
 ''')
                 self.assertEqual(result.returncode, 0, result.stdout)
                 factories = (build / "tool/RegisterStaticModules.cpp").read_text()
-                self.assertIn("sky_module_create_Content_Builder_Module", factories)
-                self.assertNotIn("sky_module_create_Aurora_Cook", factories)
+                self.assertEqual("sky_module_create_Content_Builder_Module" in factories, develop)
+                self.assertEqual("sky_module_create_Aurora_Cook" in factories, develop)
+                self.assertIn("sky_module_create_Content_Metadata", factories)
+                self.assertIn("sky_module_create_Aurora_Metadata", factories)
                 dependencies = (build / "asset-tool-dependencies").read_text().split(";")
                 for module in ("SoftBody.Builder", "SoftBody.Assets"):
-                    self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, softbody)
-                    self.assertEqual(module in dependencies, softbody)
-                self.assertNotIn("sky_module_create_SoftBody_World", factories)
-                for module in ("Weather.Metadata", "Weather.World", "Weather.Render", "Weather.Builder"):
-                    self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, weather)
-                    self.assertEqual(module in dependencies, weather)
-                if softbody:
+                    expected = softbody if module == "SoftBody.Assets" else (develop and softbody)
+                    self.assertEqual("sky_module_create_" + module.replace(".", "_") in factories, expected)
+                    self.assertEqual(module in dependencies, expected)
+                for forbidden in ("SoftBody_World", "Weather_World", "Weather_Render", "Particle_World", "Network_World"):
+                    self.assertNotIn("sky_module_create_" + forbidden, factories)
+                self.assertEqual("sky_module_create_Weather_Metadata" in factories, weather)
+                self.assertEqual("sky_module_create_Weather_Builder" in factories, develop and weather)
+                self.assertEqual("sky_module_create_Particle_Assets" in factories, particle)
+                self.assertEqual("sky_module_create_Particle_Builder" in factories, develop and particle)
+                if develop and softbody:
                     self.assertEqual(set((build / "softbody-builder-dependencies").read_text().split(";")),
                                      {"SoftBody.Assets", "Aurora.Cook"})
                 runtime_directories = sorted(build.glob("runtime-directory-*.txt"))
@@ -326,7 +370,7 @@ set(SKY_DEVELOP {"ON" if develop else "OFF"})
 set(SKY_BUILD_TEST {"ON" if tests else "OFF"})
 set(SKY_MOBILE OFF)
 set(SKY_MODULE_PACKAGING static)
-foreach(dependency Core Framework Navigation Physics Content.Assets.Static RecastNavigation.Shared.Static RecastNavigation.Static RecastNavigation.Runtime.Static RecastNavigation)
+foreach(dependency Core Framework Navigation Physics Content.Assets.Static RecastNavigation.Shared.Static RecastNavigation.Static RecastNavigation.Runtime.Static RecastNavigation.Metadata RecastNavigation)
     add_library(${{dependency}} INTERFACE)
 endforeach()
 add_library(3rdParty::googletest INTERFACE IMPORTED)
@@ -357,8 +401,8 @@ endforeach()
         modules = sorted({entry["name"] for entry in entries} |
                          {dependency for entry in entries for field in ("dependencies", "optionalDependencies")
                           for dependency in entry.get(field, [])})
-        for recast, jolt in ((False, False), (True, False), (True, True)):
-            with self.subTest(recast=recast, jolt=jolt):
+        for recast, jolt, terrain in ((False, False, False), (True, False, False), (True, True, False), (True, True, True)):
+            with self.subTest(recast=recast, jolt=jolt, terrain=terrain):
                 result, build = self.configure(f'''
 set_property(GLOBAL PROPERTY SKY_RUNTIME_BUILD_OPTIONS {" ".join(options)})
 foreach(option {" ".join(options)})
@@ -366,6 +410,7 @@ foreach(option {" ".join(options)})
 endforeach()
 set(SKY_BUILD_RECAST {"ON" if recast else "OFF"})
 set(SKY_BUILD_JOLT {"ON" if jolt else "OFF"})
+set(SKY_BUILD_TERRAIN {"ON" if terrain else "OFF"})
 foreach(module {" ".join(modules)})
     add_library(${{module}} INTERFACE)
 endforeach()
@@ -377,13 +422,18 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/nav-deps" "${{nav_deps}}")
                 self.assertEqual(result.returncode, 0, result.stdout)
                 selected = set((build / "selected").read_text().split(";"))
                 self.assertEqual("SkyNavigation.Builder" in selected, recast)
-                self.assertEqual("RecastNavigation" in selected, recast)
-                self.assertEqual("JoltPhysicsModule" in selected, jolt)
+                self.assertEqual("RecastNavigation.Metadata" in selected, recast)
+                self.assertNotIn("RecastNavigation", selected)
+                self.assertEqual("JoltPhysics.Metadata" in selected, jolt)
+                self.assertEqual("JoltPhysics.Builder" in selected, jolt)
+                self.assertNotIn("JoltPhysicsModule", selected)
+                self.assertEqual("SkyTerrain.Builder" in selected, terrain)
                 nav_deps = (build / "nav-deps").read_text().split(";")
                 if recast:
-                    self.assertIn("RecastNavigation", nav_deps)
+                    self.assertIn("RecastNavigation.Metadata", nav_deps)
                     self.assertIn("Content.Metadata", nav_deps)
-                    self.assertEqual("JoltPhysicsModule" in nav_deps, jolt)
+                    self.assertEqual("JoltPhysics.Builder" in nav_deps, jolt)
+                    self.assertEqual("SkyTerrain.Builder" in nav_deps, terrain)
 
 
 if __name__ == "__main__":

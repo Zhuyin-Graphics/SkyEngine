@@ -17,51 +17,9 @@
 
 namespace sky::terrain {
 
-    TerrainMeta TerrainComponentData::ToMeta() const
-    {
-        TerrainMeta meta;
-        meta.tileSize     = tileSize;
-        meta.resolution   = resolution;
-        meta.heightFormat = static_cast<TerrainHeightFormat>(heightFormat);
-        meta.heightScale  = heightScale;
-        meta.heightOffset = heightOffset;
-        meta.tileCountX   = tileCountX;
-        meta.tileCountY   = tileCountY;
-        meta.layerCount   = layerCount;
-        meta.lodCount     = lodCount > 0 ? lodCount : 1u;
-        meta.origin       = Vector3(originX, originY, originZ);
-        return meta;
-    }
-
-    void TerrainComponentData::Reflect(SerializationContext *context)
-    {
-        context->Register<TerrainComponentData>("TerrainComponentData")
-            .Member<&TerrainComponentData::tileSize>("tileSize")
-            .Member<&TerrainComponentData::resolution>("resolution")
-            .Member<&TerrainComponentData::heightFormat>("heightFormat")
-            .Member<&TerrainComponentData::heightScale>("heightScale")
-            .Member<&TerrainComponentData::heightOffset>("heightOffset")
-            .Member<&TerrainComponentData::tileCountX>("tileCountX")
-            .Member<&TerrainComponentData::tileCountY>("tileCountY")
-            .Member<&TerrainComponentData::layerCount>("layerCount")
-            .Member<&TerrainComponentData::lodCount>("lodCount")
-            .Member<&TerrainComponentData::originX>("originX")
-            .Member<&TerrainComponentData::originY>("originY")
-            .Member<&TerrainComponentData::originZ>("originZ")
-            .Member<&TerrainComponentData::terrainAsset>("terrainAsset")
-            .Member<&TerrainComponentData::source>("source")
-            .Member<&TerrainComponentData::material>("material")
-            .Member<&TerrainComponentData::loadRadius>("loadRadius")
-            .Member<&TerrainComponentData::unloadRadius>("unloadRadius")
-            .Member<&TerrainComponentData::loadBudget>("loadBudget")
-            .Member<&TerrainComponentData::generateSeed>("generateSeed")
-            .Member<&TerrainComponentData::generationEnabled>("generationEnabled");
-    }
-
     void TerrainComponent::Reflect(SerializationContext *context)
     {
-        TerrainComponentData::Reflect(context);
-        context->Register<TerrainComponent>("TerrainComponent");
+        context->Register<TerrainComponent>(kTerrainComponentName);
         ComponentFactory::Get()->RegisterComponent<TerrainComponent>("Terrain");
     }
 
@@ -89,16 +47,11 @@ namespace sky::terrain {
         assetSlot.Reset();
     }
 
-    void TerrainComponent::ApplyToSystem(const TerrainAssetData &assetData)
+    void TerrainComponent::ConfigureSystem(TerrainSystem &system)
     {
-        auto *system = GetSystem();
-        if (system == nullptr) {
-            return;
-        }
-        system->Setup(assetData);
-        system->SetStreamingRadii(data.loadRadius, data.unloadRadius);
-        system->SetLoadBudget(data.loadBudget);
-        system->SetStreamingEnabled(true);
+        system.SetStreamingRadii(data.loadRadius, data.unloadRadius);
+        system.SetLoadBudget(data.loadBudget);
+        system.SetStreamingEnabled(true);
 
         if (data.generationEnabled != 0) {
             TerrainGenerateConfig config;
@@ -107,16 +60,36 @@ namespace sky::terrain {
             config.heightScale  = data.heightScale;
             config.heightOffset = data.heightOffset;
             config.layerCount   = data.layerCount;
-            system->SetGenerateConfig(config);
-            system->SetGenerationEnabled(true);
+            system.SetGenerateConfig(config);
+            system.SetGenerationEnabled(true);
         } else {
-            system->SetGenerationEnabled(false);
+            system.SetGenerationEnabled(false);
         }
+    }
+
+    void TerrainComponent::ApplyToSystem(const TerrainAssetPtr &asset)
+    {
+        auto *system = GetSystem();
+        if (system == nullptr || !asset) {
+            return;
+        }
+        system->Setup(asset);
+        ConfigureSystem(*system);
+    }
+
+    void TerrainComponent::ApplyToSystem(const TerrainAssetData &assetData)
+    {
+        auto *system = GetSystem();
+        if (system == nullptr) {
+            return;
+        }
+        system->Setup(assetData);
+        ConfigureSystem(*system);
     }
 
     void TerrainComponent::PollTerrainAsset()
     {
-        assetSlot.ConsumeIfReady([this](const TerrainAssetPtr &loaded) { ApplyToSystem(loaded->Data()); });
+        assetSlot.ConsumeIfReady([this](const TerrainAssetPtr &loaded) { ApplyToSystem(loaded); });
     }
 
     void TerrainComponent::OnDataChanged(std::string_view)

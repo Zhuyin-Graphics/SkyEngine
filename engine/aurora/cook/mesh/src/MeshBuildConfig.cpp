@@ -1,21 +1,149 @@
 //
-// Mesh cook configuration parsing (see MeshBuildConfig.h).
+// Mesh cook configuration reflection, validation, and material resolution (see MeshBuildConfig.h).
 //
 
 #include <aurora/cook/mesh/MeshBuildConfig.h>
 
-#include <algorithm>
 #include <aurora/adaptor/assets/SceneAssets.h>
 #include <aurora/cook/mesh/MeshProcess.h>
 #include <aurora/cook/mesh/MeshSource.h>
-#include <core/logger/Logger.h>
 #include <framework/asset/AssetDataBase.h>
+#include <framework/asset/CookConfig.h>
+#include <framework/asset/CookSettingsCodec.h>
+#include <framework/serialization/PropertyCommon.h>
+#include <framework/serialization/SerializationContext.h>
+
+#include <algorithm>
+#include <cmath>
 #include <rapidjson/document.h>
 #include <set>
 
-static const char *TAG = "AuroraMeshCook";
-
 namespace sky::aurora::cook {
+
+    void RegisterMeshCookSettings()
+    {
+        auto *context = SerializationContext::Get();
+        context->Register<MeshBuildConfig>("MeshCookSettings")
+            .Member<&MeshBuildConfig::defaultMaterial>("defaultMaterial")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Default Material")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(0))
+            .Member<&MeshBuildConfig::tangents>("tangents")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Keep Tangents")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(1))
+            .Member<&MeshBuildConfig::optimize>("optimize")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Optimize Mesh")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(2))
+            .Member<&MeshBuildConfig::skinning>("skinning")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Export Skinning")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(3))
+            .Member<&MeshBuildConfig::mergeSubMeshesByMaterial>("mergeSubMeshesByMaterial")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Merge SubMeshes")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(4))
+            .Member<&MeshBuildConfig::lodLevels>("lodLevels")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("LOD Levels")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(5))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(1.0))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(8.0))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP), Any(1.0))
+            .Member<&MeshBuildConfig::lodTargetRatio>("lodTargetRatio")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("LOD Target Ratio")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(6))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.05))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(0.95))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP), Any(0.05))
+            .Member<&MeshBuildConfig::lodTargetError>("lodTargetError")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("LOD Target Error")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(7))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.001))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(1.0))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP), Any(0.005))
+            .Member<&MeshBuildConfig::lodDistanceScale>("lodDistanceScale")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("LOD Distance Scale")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(8))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MIN), Any(0.1))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_MAX), Any(100.0))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::RANGE_STEP), Any(0.5))
+            .Member<&MeshBuildConfig::materialBindings>("materialBindings")
+            .Property(static_cast<uint32_t>(CommonPropertyKey::LABEL), Any(std::string("Material Bindings")))
+            .Property(static_cast<uint32_t>(CommonPropertyKey::ORDER), Any(9));
+    }
+
+    bool ValidateMeshCookSettings(const MeshBuildConfig &config, std::string &error)
+    {
+        error.clear();
+        if (config.lodLevels < 1 || config.lodLevels > 8) {
+            error = "Mesh lodLevels must be an integer in [1, 8]";
+            return false;
+        }
+        if (!std::isfinite(config.lodTargetRatio) || config.lodTargetRatio <= 0.0f || config.lodTargetRatio >= 1.0f) {
+            error = "Mesh lodTargetRatio must be in (0, 1)";
+            return false;
+        }
+        if (!std::isfinite(config.lodTargetError) || config.lodTargetError <= 0.0f || config.lodTargetError > 1.0f) {
+            error = "Mesh lodTargetError must be in (0, 1]";
+            return false;
+        }
+        if (!std::isfinite(config.lodDistanceScale) || config.lodDistanceScale <= 0.0f) {
+            error = "Mesh lodDistanceScale must be positive";
+            return false;
+        }
+        return true;
+    }
+
+    bool ResolveMeshCookSettingsFromRequest(const AssetBuildRequest &request, MeshBuildConfig &out, std::string &error)
+    {
+        error.clear();
+        MeshBuildConfig candidate;
+        if (const auto *resolved = request.resolvedSettings.GetAsConst<MeshBuildConfig>(); resolved != nullptr) {
+            candidate = *resolved;
+        } else if (!request.settings.empty()) {
+            const auto *node = GetTypeNode(TypeInfoObj<MeshBuildConfig>::Get()->RtInfo());
+            if (node != nullptr) {
+                Any temp(candidate);
+                if (!cook_settings::ApplyOverrideMap(node, request.settings, temp, error)) {
+                    return false;
+                }
+                candidate = *temp.GetAsConst<MeshBuildConfig>();
+            } else {
+                const auto it = request.settings.find("materialBindings");
+                if (it != request.settings.end()) {
+                    candidate.materialBindings = it->second;
+                }
+            }
+        }
+        if (!ValidateMeshCookSettings(candidate, error)) {
+            return false;
+        }
+        out = std::move(candidate);
+        return true;
+    }
+
+    bool ResolveMeshCookSettingsFromCookConfig(const CookConfig &config, const std::string &target, MeshBuildConfig &out, std::string &error)
+    {
+        error.clear();
+        MeshBuildConfig candidate;
+        std::string     domainJson;
+        if (!config.ResolveMergedDomainJson(target, "mesh", domainJson, &error)) {
+            return false;
+        }
+        if (!domainJson.empty()) {
+            const auto *node = GetTypeNode(TypeInfoObj<MeshBuildConfig>::Get()->RtInfo());
+            if (node == nullptr) {
+                error = "MeshCookSettings reflection is unavailable";
+                return false;
+            }
+            Any temp(candidate);
+            if (!cook_settings::ApplyJsonObject(node, domainJson, temp, false, error)) {
+                return false;
+            }
+            candidate = *temp.GetAsConst<MeshBuildConfig>();
+        }
+        if (!ValidateMeshCookSettings(candidate, error)) {
+            return false;
+        }
+        out = std::move(candidate);
+        return true;
+    }
 
     MeshCookStatus ResolveMeshSourceMaterials(const MeshBuildConfig          &config,
                                               std::span<const CookMeshSource> sources,
@@ -97,117 +225,36 @@ namespace sky::aurora::cook {
         return {};
     }
 
-    MeshCookStatus MeshBuildPresets::LoadJson(std::string_view text)
+    MeshCookStatus ResolveSparseMeshMaterials(const MeshBuildConfig &config,
+                                              uint32_t               slotCount,
+                                              std::span<const Uuid>  explicitSlots,
+                                              std::vector<Uuid>     &out)
     {
-        rapidjson::Document document;
-        document.Parse(text.data(), text.size());
-        if (document.HasParseError() || !document.IsObject())
-            return {MeshCookError::InvalidData, "Mesh build presets must be a JSON object"};
-        MeshBuildPresets candidate;
-        candidate.bundles.clear();
-        if (const auto entry = document.FindMember("defaultBundle"); entry != document.MemberEnd()) {
-            if (!entry->value.IsString())
-                return {MeshCookError::InvalidData, "Mesh defaultBundle must be a string"};
-            candidate.defaultBundle = entry->value.GetString();
+        if (slotCount > 8192u || explicitSlots.size() > 8192u) {
+            return {MeshCookError::InvalidData, "Mesh material slots exceed the product limit"};
         }
-        const auto bundlesEntry = document.FindMember("bundles");
-        if (bundlesEntry == document.MemberEnd() || !bundlesEntry->value.IsObject())
-            return {MeshCookError::InvalidData, "Mesh build presets require a bundles object"};
-        for (const auto &entry : bundlesEntry->value.GetObject()) {
-            if (!entry.value.IsObject())
-                return {MeshCookError::InvalidData, "Mesh bundle settings must be an object"};
-            MeshBuildConfig config;
-            if (const auto material = entry.value.FindMember("defaultMaterial"); material != entry.value.MemberEnd()) {
-                if (!material->value.IsString())
-                    return {MeshCookError::InvalidData, "Mesh defaultMaterial must be a UUID string"};
-                const std::string_view idText(material->value.GetString(), material->value.GetStringLength());
-                if (!idText.empty()) {
-                    if (idText.size() != 36 || idText[8] != '-' || idText[13] != '-' || idText[18] != '-' || idText[23] != '-')
-                        return {MeshCookError::InvalidData, "Mesh defaultMaterial must be a valid material UUID"};
-                    config.defaultMaterial = Uuid::CreateFromString(idText);
-                    if (!config.defaultMaterial)
-                        return {MeshCookError::InvalidData, "Mesh defaultMaterial must be a nonzero material UUID"};
-                }
-            }
-            for (const auto &[name, value] : {std::pair{"tangents", &config.tangents}, std::pair{"optimize", &config.optimize},
-                                              std::pair{"skinning", &config.skinning},
-                                              std::pair{"mergeSubMeshesByMaterial", &config.mergeSubMeshesByMaterial}}) {
-                if (const auto setting = entry.value.FindMember(name); setting != entry.value.MemberEnd()) {
-                    if (!setting->value.IsBool())
-                        return {MeshCookError::InvalidData, std::string("Mesh setting must be boolean: ") + name};
-                    *value = setting->value.GetBool();
-                }
-            }
-            if (const auto setting = entry.value.FindMember("lodLevels"); setting != entry.value.MemberEnd()) {
-                if (!setting->value.IsUint() || setting->value.GetUint() < 1 || setting->value.GetUint() > 8)
-                    return {MeshCookError::InvalidData, "Mesh lodLevels must be an integer in [1, 8]"};
-                config.lodLevels = setting->value.GetUint();
-            }
-            if (const auto setting = entry.value.FindMember("lodTargetRatio"); setting != entry.value.MemberEnd()) {
-                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0 || setting->value.GetDouble() >= 1.0)
-                    return {MeshCookError::InvalidData, "Mesh lodTargetRatio must be in (0, 1)"};
-                config.lodTargetRatio = static_cast<float>(setting->value.GetDouble());
-            }
-            if (const auto setting = entry.value.FindMember("lodTargetError"); setting != entry.value.MemberEnd()) {
-                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0 || setting->value.GetDouble() > 1.0)
-                    return {MeshCookError::InvalidData, "Mesh lodTargetError must be in (0, 1]"};
-                config.lodTargetError = static_cast<float>(setting->value.GetDouble());
-            }
-            if (const auto setting = entry.value.FindMember("lodDistanceScale"); setting != entry.value.MemberEnd()) {
-                if (!setting->value.IsNumber() || setting->value.GetDouble() <= 0.0)
-                    return {MeshCookError::InvalidData, "Mesh lodDistanceScale must be positive"};
-                config.lodDistanceScale = static_cast<float>(setting->value.GetDouble());
-            }
-            candidate.bundles.emplace(entry.name.GetString(), std::move(config));
+        if (slotCount == 0u) {
+            out.clear();
+            return {};
         }
-        *this = std::move(candidate);
+        const bool allExplicit =
+            explicitSlots.size() >= slotCount &&
+            std::all_of(explicitSlots.begin(), explicitSlots.begin() + slotCount, [](const Uuid &id) { return static_cast<bool>(id); });
+        if (allExplicit) {
+            return ResolveMeshMaterials(config, slotCount, explicitSlots.first(slotCount), out);
+        }
+        std::vector<Uuid> resolved;
+        if (const auto status = ResolveMeshMaterials(config, slotCount, {}, resolved); !status) {
+            return status;
+        }
+        const size_t overlayCount = std::min<size_t>(slotCount, explicitSlots.size());
+        for (size_t i = 0; i < overlayCount; ++i) {
+            if (explicitSlots[i]) {
+                resolved[i] = explicitSlots[i];
+            }
+        }
+        out = std::move(resolved);
         return {};
-    }
-
-    void MeshBuildPresets::LoadFromConfig(const FileSystemPtr &cfg, const char *logTag, bool warnMissing)
-    {
-        const char *tag = logTag != nullptr ? logTag : TAG;
-        *this           = {};
-        if (cfg == nullptr) {
-            return;
-        }
-        auto file = cfg->OpenFile(FilePath("mesh_build_presets.json"));
-        if (!file) {
-            if (warnMissing) {
-                LOG_W(tag, "mesh_build_presets.json not found; using fallback config");
-            }
-            return;
-        }
-        std::string text;
-        if (!file->ReadString(text)) {
-            loadError = "Mesh build presets could not be read";
-            return;
-        }
-        if (const auto status = LoadJson(text); !status) {
-            loadError = status.message;
-            LOG_E(tag, "%s", loadError.c_str());
-            return;
-        }
-        LOG_I(tag, "loaded %u mesh build bundles (default '%s')", static_cast<uint32_t>(bundles.size()), defaultBundle.c_str());
-    }
-
-    const MeshBuildConfig *MeshBuildPresets::Resolve(const std::string &requested, std::string &resolvedKey) const
-    {
-        if (!requested.empty()) {
-            auto iter = bundles.find(requested);
-            if (iter != bundles.end()) {
-                resolvedKey = iter->first;
-                return &iter->second;
-            }
-            LOG_W(TAG, "unknown mesh bundle '%s', falling back to '%s'", requested.c_str(), defaultBundle.c_str());
-        }
-
-        auto iter = bundles.find(defaultBundle);
-        if (iter != bundles.end()) {
-            resolvedKey = iter->first;
-            return &iter->second;
-        }
-        return nullptr;
     }
 
 } // namespace sky::aurora::cook

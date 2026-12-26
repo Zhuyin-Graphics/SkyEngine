@@ -1,7 +1,7 @@
 ## Context
 
 CPython 3.13.9 pins OpenSSL **3.0.18** (`PCbuild/get_externals.bat`) and requires OpenSSL >= 1.1.1
-(`configure.ac`). The embedded interpreter is statically linked (`add-static-python-embedding`), so `_ssl`/`_hashlib`
+(`configure.ac`). The embedded interpreter is statically linked (`openspec/specs/script/spec.md`), so `_ssl`/`_hashlib`
 must be built into the image and OpenSSL must be linked statically. The engine currently has no OpenSSL
 third-party package.
 

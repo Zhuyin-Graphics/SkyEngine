@@ -16,6 +16,7 @@
 #include <core/async/Task.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,39 +27,77 @@ namespace sky::ai {
 
 namespace sky::terrain {
 
-    // Off-thread tile-LOD prefetch: copies the persisted bytes so the main thread only applies them.
+    using TaskSubmitFn  = std::function<void(const CounterPtr<Task> &)>;
+    using TileLodReadFn = std::function<bool(const TerrainAssetPtr &, const TerrainTileBulkDesc &, uint32_t, TerrainLodPayload &)>;
+
+    // Off-thread tile-LOD prefetch: reads a single LOD slice from product bulk or copies an in-memory tile.
     class TerrainTileLoadTask : public Task {
     public:
-        void Setup(const TerrainTilePayload *payload, uint32_t inLod)
+        void Setup(const TerrainTilePayload *payload, uint32_t inLod, uint64_t inGeneration = 0u)
         {
             source = payload;
-            lod    = inLod;
+            sourceAsset.reset();
+            bulkReader = {};
+            lod        = inLod;
+            generation = inGeneration;
+            copy       = {};
+            succeeded.store(false, std::memory_order_relaxed);
+            finished.store(false, std::memory_order_relaxed);
+        }
+
+        void SetupBulk(TerrainAssetPtr     asset,
+                       TerrainTileBulkDesc inDesc,
+                       uint32_t            inLod,
+                       TileLodReadFn       inReader     = {},
+                       uint64_t            inGeneration = 0u)
+        {
+            source      = nullptr;
+            sourceAsset = std::move(asset);
+            bulkDesc    = std::move(inDesc);
+            bulkReader  = std::move(inReader);
+            lod         = inLod;
+            generation  = inGeneration;
+            copy        = {};
+            succeeded.store(false, std::memory_order_relaxed);
+            finished.store(false, std::memory_order_relaxed);
         }
 
         uint32_t                 GetLod() const { return lod; }
+        uint64_t                 GetGeneration() const { return generation; }
         const TerrainLodPayload &GetCopy() const { return copy; }
-        bool                     IsFinished() const { return finished.load(); }
+        bool                     IsFinished() const { return finished.load(std::memory_order_acquire); }
+        bool                     Succeeded() const { return succeeded.load(std::memory_order_acquire); }
 
     protected:
         bool DoWork() override;
 
     private:
         const TerrainTilePayload *source = nullptr;
-        uint32_t                  lod    = 0;
+        TerrainAssetPtr           sourceAsset;
+        TerrainTileBulkDesc       bulkDesc;
+        TileLodReadFn             bulkReader;
+        uint32_t                  lod        = 0;
+        uint64_t                  generation = 0u;
         TerrainLodPayload         copy;
         std::atomic_bool          finished{false};
+        std::atomic_bool          succeeded{false};
     };
 
     // Per-world terrain runtime: owns the field + manifest and pages per-tile LODs around a focus position.
     class TerrainSystem : public IWorldSubSystem, public ITerrainSystem {
     public:
+        using TaskSubmitFn  = sky::terrain::TaskSubmitFn;
+        using TileLodReadFn = sky::terrain::TileLodReadFn;
+
         TerrainSystem();
         ~TerrainSystem() override;
 
         static constexpr std::string_view NAME = "Terrain";
 
-        // Initializes metadata + the addressable tile manifest from a terrain asset payload.
+        // Initializes metadata + tile manifest from an in-memory terrain payload (procedural or unit tests).
         bool Setup(const TerrainAssetData &data);
+        // Initializes metadata + tile manifest from a cooked terrain asset and streams LOD slices via ReadBulk.
+        bool Setup(const TerrainAssetPtr &asset);
         void OnTerrainChanged();
 
         void SetStreamingEnabled(bool enable) { streamingEnabled = enable; }
@@ -71,10 +110,16 @@ namespace sky::terrain {
         void SetMaterialConfig(const TerrainMaterialConfig &config);
         const TerrainMaterialConfig &GetMaterialConfig() const { return materialConfig; }
 
+        // Optional execution and read hooks for deterministic scheduling and failure testing.
+        void SetTaskSubmitter(TaskSubmitFn submitter) { taskSubmitter = std::move(submitter); }
+        void SetTileLodReader(TileLodReadFn reader) { tileLodReader = std::move(reader); }
+
         uint32_t GetLoadedTileCount() const override { return static_cast<uint32_t>(loadedTiles.size()); }
         uint32_t GetLoadedLodCount(uint32_t lod) const;
         uint32_t GetPendingLoadCount() const { return static_cast<uint32_t>(pendingLoads.size()); }
+        uint32_t GetFailedLoadCount() const { return static_cast<uint32_t>(failedLoads.size()); }
         bool     IsTileLoaded(const TerrainTileCoord &coord, uint32_t lod) const;
+        bool     IsTileLoadFailed(const TerrainTileCoord &coord, uint32_t lod) const;
 
         const std::unordered_set<TileLodKey, TileLodHash> &GetLoadedTiles() const { return loadedTiles; }
 
@@ -104,6 +149,7 @@ namespace sky::terrain {
         void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
         void EnsureNavigationBridge();
+        void SubmitTask(const CounterPtr<Task> &task);
         bool DecodeTileLodData(const TerrainTileCoord &coord, uint32_t lod, const TerrainLodPayload &payload, TerrainRenderTileLodData &outData) const;
 
         float LodOuterLoad(uint32_t lod) const { return loadRadius * static_cast<float>(1u << lod); }
@@ -115,7 +161,9 @@ namespace sky::terrain {
 
         std::vector<ITerrainChangeListener *> changeListeners;
 
+        TerrainAssetPtr                                                                   sourceAsset;
         std::unordered_map<TerrainTileCoord, const TerrainTilePayload *, TerrainTileHash> availableTiles;
+        std::unordered_map<TerrainTileCoord, TerrainTileBulkDesc, TerrainTileHash>        availableBulkTiles;
         std::unordered_set<TerrainTileCoord, TerrainTileHash>                             holeTiles;
         std::unordered_set<TileLodKey, TileLodHash>                                       loadedTiles;
         std::unordered_map<TileLodKey, TerrainRenderTileLodData, TileLodHash>             loadedLodData;
@@ -125,9 +173,14 @@ namespace sky::terrain {
         std::vector<TileLodKey>        renderPendingAdded;
         std::vector<TerrainTileLodRef> renderPendingRemoved;
         std::unordered_map<TileLodKey, CounterPtr<TerrainTileLoadTask>, TileLodHash>      pendingLoads;
+        std::unordered_set<TileLodKey, TileLodHash>                                       failedLoads;
 
         std::unordered_map<TerrainTileCoord, TerrainTilePayload, TerrainTileHash>         generatedTiles;
         std::unordered_map<TerrainTileCoord, CounterPtr<TerrainTileGenerateTask>, TerrainTileHash> pendingGenerates;
+
+        TaskSubmitFn          taskSubmitter;
+        TileLodReadFn         tileLodReader;
+        uint64_t              assetGeneration = 0u;
 
         TerrainGenerateConfig generateConfig;
         TerrainMaterialConfig materialConfig;

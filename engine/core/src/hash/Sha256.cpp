@@ -98,4 +98,17 @@ namespace sky {
         return digest;
     }
 
+    std::string Sha256Hex(std::span<const uint8_t> data)
+    {
+        static constexpr char HEX[]  = "0123456789abcdef";
+        const auto            digest = Sha256(data);
+        std::string           out;
+        out.reserve(64);
+        for (const uint8_t b : digest) {
+            out.push_back(HEX[b >> 4]);
+            out.push_back(HEX[b & 0x0Fu]);
+        }
+        return out;
+    }
+
 } // namespace sky

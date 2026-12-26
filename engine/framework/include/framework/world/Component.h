@@ -53,6 +53,7 @@ namespace sky {
     struct ComponentAssetReference {
         Uuid        uuid;
         std::string type;
+        bool        isSoft = false;
     };
 
     void CollectPersistentAssetReferences(const TypeInfoRT *dataType, const void *data, std::vector<ComponentAssetReference> &out);

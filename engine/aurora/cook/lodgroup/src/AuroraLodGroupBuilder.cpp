@@ -8,6 +8,7 @@
 
 #include <core/logger/Logger.h>
 
+#include <cmath>
 #include <string>
 
 static const char *TAG = "AuroraLodGroupBuilder";
@@ -36,26 +37,43 @@ namespace sky::aurora {
         auto &data   = asset->Data();
         data.version = LodGroupAssetData::CURRENT_VERSION;
 
-        if (document.HasMember("levels") && document["levels"].IsArray()) {
-            for (const auto &element : document["levels"].GetArray()) {
-                if (!element.IsObject()) {
-                    continue;
-                }
-                LodGroupLevelData level;
-                if (element.HasMember("screenSize")) {
-                    level.screenSize = element["screenSize"].GetFloat();
-                }
-                if (element.HasMember("mesh") && element["mesh"].IsString()) {
-                    const Uuid mesh = Uuid::CreateFromString(element["mesh"].GetString());
-                    if (mesh) {
-                        level.mesh = mesh;
-                        AddAssetDependency(asset, request, mesh);
-                    } else {
-                        LOG_W(TAG, "invalid mesh uuid '%s'", element["mesh"].GetString());
-                    }
-                }
-                data.levels.push_back(level);
+        if (!document.IsObject() || !document.HasMember("levels") || !document["levels"].IsArray() || document["levels"].Empty()) {
+            result.error = "lodgroup requires a non-empty 'levels' array";
+            return;
+        }
+        for (const auto &element : document["levels"].GetArray()) {
+            if (!element.IsObject()) {
+                result.error = "lodgroup level entry must be a JSON object";
+                return;
             }
+            LodGroupLevelData level;
+            if (element.HasMember("screenSize")) {
+                if (!element["screenSize"].IsNumber()) {
+                    result.error = "lodgroup level 'screenSize' must be a number";
+                    return;
+                }
+                const double rawScreenSize = element["screenSize"].GetDouble();
+                if (!std::isfinite(rawScreenSize) || rawScreenSize < 0.0 || rawScreenSize > 1.0) {
+                    result.error = "lodgroup level 'screenSize' must be finite and in [0, 1]";
+                    return;
+                }
+                level.screenSize = static_cast<float>(rawScreenSize);
+            }
+            if (element.HasMember("mesh")) {
+                if (!element["mesh"].IsString()) {
+                    result.error = "lodgroup level 'mesh' must be a UUID string";
+                    return;
+                }
+                const std::string_view meshStr(element["mesh"].GetString(), element["mesh"].GetStringLength());
+                Uuid                   mesh;
+                if (meshStr.empty() || !Uuid::TryParseCanonical(meshStr, mesh) || !mesh) {
+                    result.error = "lodgroup level has empty or non-canonical mesh UUID";
+                    return;
+                }
+                level.mesh = mesh;
+                AddRuntimeDependency(asset, mesh);
+            }
+            data.levels.push_back(level);
         }
 
         FinishProduct(asset, request, result);

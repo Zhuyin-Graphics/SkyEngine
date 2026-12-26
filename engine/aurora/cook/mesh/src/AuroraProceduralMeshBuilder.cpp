@@ -22,31 +22,9 @@ static const char *TAG = "AuroraProceduralMeshBuilder";
 
 namespace sky::aurora {
 
-    namespace {
-
-        bool TryParseStrictUuid(std::string_view text, Uuid &outUuid)
-        {
-            if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-') {
-                return false;
-            }
-            const Uuid parsed = Uuid::CreateFromString(text);
-            if (!parsed) {
-                return false;
-            }
-            outUuid = parsed;
-            return true;
-        }
-
-    } // namespace
-
     std::string_view AuroraProceduralMeshBuilder::QueryType(const std::string &) const
     {
         return AssetTraits<Mesh>::ASSET_TYPE;
-    }
-
-    void AuroraProceduralMeshBuilder::LoadConfig(const FileSystemPtr &cfg)
-    {
-        presets->LoadFromConfig(cfg, TAG, false);
     }
 
     void AuroraProceduralMeshBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -57,16 +35,9 @@ namespace sky::aurora {
             result.error = "procedural mesh cook request lacks source data";
             return;
         }
-        if (!presets->loadError.empty()) {
-            result.error = presets->loadError;
-            return;
-        }
 
-        std::string                  bundleKey;
-        const std::string           &resolveKey = request.bundle.empty() ? request.target : request.bundle;
-        const cook::MeshBuildConfig *config     = presets->Resolve(resolveKey, bundleKey);
-        if (config == nullptr) {
-            result.error = "no mesh build configuration for bundle '" + resolveKey + "'";
+        cook::MeshBuildConfig config;
+        if (!cook::ResolveMeshCookSettingsFromRequest(request, config, result.error)) {
             LOG_E(TAG, "%s", result.error.c_str());
             return;
         }
@@ -105,12 +76,12 @@ namespace sky::aurora {
         }
 
         cook::CookedMesh cooked;
-        if (const auto status = cook::MeshAssembler({&source, config, &cooked}).DoWork(); !status) {
+        if (const auto status = cook::MeshAssembler({&source, &config, &cooked}).DoWork(); !status) {
             result.error = status.message;
             return;
         }
-        if (config->optimize && evaluated.optimize) {
-            if (const auto status = cook::MeshOptimizer({&cooked}).DoWork(); !status) {
+        if ((config.optimize || config.lodLevels > 1) && evaluated.optimize) {
+            if (const auto status = cook::MeshOptimizer({&cooked, &config}).DoWork(); !status) {
                 result.error = status.message;
                 return;
             }
@@ -134,7 +105,7 @@ namespace sky::aurora {
         for (uint32_t i = 0; i < slotCount; ++i) {
             if (i < evaluated.materials.size() && !evaluated.materials[i].assetUuid.empty()) {
                 Uuid parsed;
-                if (!TryParseStrictUuid(evaluated.materials[i].assetUuid, parsed)) {
+                if (!Uuid::TryParseCanonical(evaluated.materials[i].assetUuid, parsed) || !parsed) {
                     result.error = "Procedural mesh material slot '" + evaluated.materials[i].name + "' has invalid assetUuid";
                     return;
                 }
@@ -146,12 +117,12 @@ namespace sky::aurora {
 
         std::vector<Uuid> materials;
         if (allExplicit) {
-            if (const auto status = cook::ResolveMeshMaterials(*config, slotCount, explicitMaterials, materials); !status) {
+            if (const auto status = cook::ResolveMeshMaterials(config, slotCount, explicitMaterials, materials); !status) {
                 result.error = status.message;
                 return;
             }
         } else {
-            if (const auto status = cook::ResolveMeshMaterials(*config, slotCount, {}, materials); !status) {
+            if (const auto status = cook::ResolveMeshMaterials(config, slotCount, {}, materials); !status) {
                 result.error = status.message;
                 return;
             }
@@ -183,9 +154,8 @@ namespace sky::aurora {
         }
         cook::CommitMeshBulk(*asset);
 
-        const auto            bundle = request.bundle.empty() ? bundleKey : request.bundle;
         std::vector<AssetPtr> products{product};
-        if (const auto status = manager->SaveProducts(products, bundle, request.publication); !status) {
+        if (const auto status = manager->SaveProducts(products, request.target, request.publication); !status) {
             result.error = status.Describe();
             return;
         }

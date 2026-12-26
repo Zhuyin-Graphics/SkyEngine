@@ -1,5 +1,7 @@
 #include "RendererModuleTestSupport.h"
 
+#include <algorithm>
+
 TEST(RendererModule, RegistersInHostEnvironmentAndReloads)
 {
     // Obtain the service in the host BEFORE dlopen: catches per-DLL singletons.
@@ -147,7 +149,8 @@ namespace {
         auto *renderer = host.Get();
         ASSERT_TRUE(renderer);
         FileSystemPtr products(new NativeFileSystem(FilePath(root)));
-        ASSERT_TRUE(products->FileExist("requirements.json"));
+        ASSERT_TRUE(products->FileExist("distribution.json"));
+        ASSERT_FALSE(products->FileExist("requirements.json"));
         auto sources = std::make_shared<ShaderFileSystem>();
 
         constexpr SceneId    scene{0, 1};
@@ -360,7 +363,7 @@ namespace {
         assets->RegisterAssetHandler<Material>();
         assets->RegisterAssetHandler<MaterialInstance>();
         assets->RegisterAssetHandler<Texture>();
-        assets->AddAssetProductBundle(new HashedAssetBundle(products, bundle));
+        assets->AddAssetProductBundle(new AssetProductBundle(products, bundle));
         auto material =
             std::static_pointer_cast<Asset<Material>>(assets->CreateBuildAsset(Uuid::Create(), Name(AssetTraits<Material>::ASSET_TYPE.data())));
         auto instance = std::static_pointer_cast<Asset<MaterialInstance>>(

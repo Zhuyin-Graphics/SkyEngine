@@ -40,6 +40,14 @@
     },
     "targets": [
         {
+            "name": "Vegetation.Metadata",
+            "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
+        },
+        {
+            "name": "SkyVegetation.Builder",
+            "dependencies": ["SandboxEditor", "AssetTool"]
+        },
+        {
             "name": "VegetationRender",
             "dependencies": ["Launcher", "SandboxEditor"]
         },

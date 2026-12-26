@@ -3,7 +3,7 @@
 
 # Slang usage remediation tasks
 
-Status: implementation started. Win32 verified: Slang v2026.19, static Slang package, ShaderModule boundary, session.detach removed; ShaderTest 57/57, PipelineTest 44/44, CoreTest 90 passed/1 skipped, AdaptorTest 45/45, UIShaderTest 9/9; full build passes. Other platforms and compiler reuse remain pending. Phase 3 was rebased on 2026-10-26 to integrate the already-confirmed typed V/P/S contract; the old macro/runtime category and DX12 root-constant proposal is withdrawn. Depends on `refactor-aurora-target-shader-artifacts` (per-target ABI, UniformUploadPlan, artifact/cache) and `refactor-aurora-pipeline-resource-ownership`.
+Status: implementation started. Win32 verified: Slang v2026.19, static Slang package, ShaderModule boundary, session.detach removed; ShaderTest 57/57, PipelineTest 44/44, CoreTest 90 passed/1 skipped, AdaptorTest 45/45, UIShaderTest 9/9; full build passes. Other platforms and compiler reuse remain pending. Phase 3 was rebased on 2026-10-26 to integrate the already-confirmed typed V/P/S contract; the old macro/runtime category and DX12 root-constant proposal is withdrawn. Depends on `refactor-aurora-target-shader-artifacts` (per-target ABI, UniformUploadPlan, artifact/cache) and the delivered `openspec/specs/aurora-rhi/spec.md` resource-ownership contract.
 
 ## 1. Slang dependency and teardown safety
 

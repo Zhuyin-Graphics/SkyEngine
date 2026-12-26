@@ -8,6 +8,7 @@
 #include <core/math/Vector2.h>
 #include <core/math/Vector3.h>
 #include <core/math/Vector4.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/world/ComponentFactory.h>
 #include <framework/world/SimpleRotateComponent.h>
 #include <framework/world/TransformComponent.h>
@@ -43,10 +44,11 @@ TEST(WorldComponentFieldsTest, SparseFieldsUseMetadataDefaultsAndTypedWire)
     WorldCookComponent        restored;
     ASSERT_TRUE(DecodeWorldComponentFields(component, schema, fields, restored, error)) << error;
     EXPECT_FLOAT_EQ(restored.persistentData.GetAsConst<SimpleRotateData>()->speed, -3.5F);
-    std::vector<ComponentAssetReference> references;
-    const auto                           collect = ComponentFactory::Get()->GetPersistentAssetReferences(component);
-    ASSERT_NE(collect, nullptr);
-    EXPECT_TRUE(collect(restored.persistentData.Data(), references, error));
+    std::vector<AssetProductReference> references;
+    const auto                         validate = ComponentFactory::Get()->GetPersistentDataValidator(component);
+    ASSERT_NE(validate, nullptr);
+    EXPECT_TRUE(validate(restored.persistentData.Data(), error));
+    EXPECT_TRUE(CollectReflectedAssetReferences(restored.persistentData.Info(), restored.persistentData.Data(), references));
     EXPECT_TRUE(references.empty());
     ASSERT_TRUE(DecodeWorldComponentFields(component, schema, {}, restored, error)) << error;
     EXPECT_FLOAT_EQ(restored.persistentData.GetAsConst<SimpleRotateData>()->speed, 1.F);
@@ -93,17 +95,13 @@ TEST(WorldComponentFieldsTest, MalformedSchemaFieldsAndNonFiniteValuesPreserveOu
     auto previous = wire;
     EXPECT_FALSE(EncodeWorldComponentField(source, "unknown", wire, error));
     EXPECT_EQ(wire, previous);
-    const auto collect = ComponentFactory::Get()->GetPersistentAssetReferences(component);
-    ASSERT_NE(collect, nullptr);
+    const auto validate = ComponentFactory::Get()->GetPersistentDataValidator(component);
+    ASSERT_NE(validate, nullptr);
     for (float value : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
         source.persistentData.GetAs<SimpleRotateData>()->speed = value;
         EXPECT_FALSE(EncodeWorldComponentField(source, "Speed", wire, error));
         EXPECT_EQ(wire, previous);
-        std::vector<ComponentAssetReference> references{{Uuid::Create(), "untouched"}};
-        const auto                           id = references.front().uuid;
-        EXPECT_FALSE(collect(source.persistentData.Data(), references, error));
-        ASSERT_EQ(references.size(), 1U);
-        EXPECT_EQ(references.front().uuid, id);
+        EXPECT_FALSE(validate(source.persistentData.Data(), error));
     }
 }
 
@@ -342,8 +340,7 @@ namespace {
             context->Register<WorldBinaryAssetRefComponent>("WorldBinaryAssetRefComponent");
             context->Register<WorldBinaryWrongAssetRefComponent>("WorldBinaryWrongAssetRefComponent");
             auto *components = ComponentFactory::Get();
-            ASSERT_TRUE(components->RegisterPersistentDataType<WorldBinaryAssetRefData>(
-                "WorldBinaryAssetRefComponent", &ComponentFactory::CollectReflectedPersistentReferences<WorldBinaryAssetRefData>));
+            ASSERT_TRUE(components->RegisterPersistentDataType<WorldBinaryAssetRefData>("WorldBinaryAssetRefComponent"));
             components->RegisterComponent<WorldBinaryAssetRefComponent>("WorldAssetTest");
             components->RegisterComponent<WorldBinaryWrongAssetRefComponent>("WorldAssetTest");
             ASSERT_TRUE(WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("WorldBinaryMetadataOnly"), {}));
@@ -630,7 +627,7 @@ TEST_F(WorldAssetTest, MetadataOnlySubsystemCooksWithoutProvidingARuntimeFactory
 {
     const Name  name("WorldBinaryMetadataOnly");
     auto       &registry = WorldSubSystemRegistry::Get();
-    const auto *schema   = registry.GetPersistentSchema(name);
+    const auto schema   = registry.GetPersistentSchema(name);
     ASSERT_NE(schema, nullptr);
     EXPECT_FALSE(schema->factory);
     EXPECT_EQ(schema->configType, nullptr);

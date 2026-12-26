@@ -238,6 +238,7 @@ namespace sky::editor {
         uint64_t                     creationRevision = ~uint64_t{0};
         std::weak_ptr<SceneDocument> creationDocument;
         CommandService               structureSettingsCommands;
+        CommandService               assetCommands;
         SceneStructureSettings       structureSettings;
         SceneTransformState          structureSettingsExpected;
         std::weak_ptr<SceneDocument> structureSettingsDocument;

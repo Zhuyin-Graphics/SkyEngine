@@ -135,6 +135,10 @@ namespace sky::aurora {
         {
             return RendererError{RendererErrorCode::UNSUPPORTED, "Scene source does not provide environment images"};
         }
+        // Notifies the resource source when a published resource reaches GPU residency.
+        virtual void OnResourceResident(const RenderResourceKey &)
+        {
+        }
     };
 
     class RenderSceneBridge {

@@ -57,7 +57,7 @@ namespace sky {
 
     bool ReadBin(const FilePath &path, std::vector<uint8_t> &out)
     {
-        std::ifstream file(path.GetStr(), std::ios::binary | std::ios::ate);
+        std::ifstream file(path.OpenIFStream(std::ios::binary | std::ios::ate));
         if (!file.is_open()) {
             return false;
         }
@@ -71,7 +71,7 @@ namespace sky {
 
     bool ReadBin(const FilePath &path, std::vector<uint32_t> &out)
     {
-        std::ifstream file(path.GetStr(), std::ios::binary | std::ios::ate);
+        std::ifstream file(path.OpenIFStream(std::ios::binary | std::ios::ate));
         if (!file.is_open()) {
             return false;
         }

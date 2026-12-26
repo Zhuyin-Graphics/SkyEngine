@@ -17,13 +17,13 @@ TEST(CurveBuilder, CooksValidSourcesAndKeepsPreviousProductOnFailure)
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-curve-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
     {
-        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+        NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
         auto               *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "curve-tests"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "curve-tests"));
 
         const auto file  = sourceFs->CreateOrOpenFile("fade.curve");
         const auto write = [&](std::string_view text) {
@@ -69,7 +69,7 @@ TEST(CurveBuilder, CooksValidSourcesAndKeepsPreviousProductOnFailure)
         AssetBuildRequest request;
         request.file      = file;
         request.assetInfo = info;
-        request.target = request.bundle = "curve-tests";
+        request.target = "curve-tests";
         AssetBuildResult result{};
         const auto      *builderManager = AssetBuilderManager::Get();
         auto            *builder        = builderManager->QueryBuilder(".curve");

@@ -9,8 +9,24 @@ on:
 
 jobs:
   source-ownership:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Test CMake source ownership without third-party SDKs
-        run: python python/tests/test_cmake_source_ownership.py -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Ninja on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Python contract dependencies
+        run: python -m pip install -r python/requirements.txt
+      - name: Verify module manifests against configs/modules.json
+        run: python python/module_manifests.py --check
+      - name: Run full Python build, packaging, and configuration test suite
+        run: python -m unittest discover -s python/tests -v

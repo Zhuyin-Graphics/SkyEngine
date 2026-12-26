@@ -80,7 +80,7 @@ namespace sky {
             return {ProductError::NotFound, "generated asset source is not registered"};
         }
         const auto &path  = source->second->path;
-        const auto  mount = FindMountIndex(source->second->mount);
+        const auto  mount = FindMountIndexById(source->second->mount);
         if (mount < 0) {
             return {ProductError::NotFound, "generated source is not mounted"};
         }
@@ -116,7 +116,7 @@ namespace sky {
             out = std::move(next);
             return {ProductError::None, {}, AssetCommitState::NotCommitted};
         }
-        SourceManifestTransaction transaction(manifests, filesystem, path.Parent(), cancelled);
+        SourceManifestTransaction transaction(manifests, filesystem, path.Parent(), cancelled, ResolveActiveLockFs(filesystem));
         if (const auto status = transaction.Open(); !status)
             return {status.error == FileOperationError::Busy ? ProductError::Busy : ProductError::IOError, status.message,
                     AssetCommitState::NotCommitted, "open-manifest"};
@@ -219,5 +219,65 @@ namespace sky {
         }
         out = std::move(result);
         return true;
+    }
+
+    bool AssetDataBase::GetGeneratedManifest(const Uuid &owner, GeneratedAssetManifest &out) const
+    {
+        std::lock_guard lock(assetMutex);
+        const auto      manifest = generatedManifests.find(owner);
+        if (manifest == generatedManifests.end()) {
+            return false;
+        }
+        out = manifest->second;
+        return true;
+    }
+
+    ProductStatus AssetDataBase::RestoreGeneratedManifest(const Uuid                               &owner,
+                                                          const std::vector<GeneratedAssetRecord>  &records,
+                                                          const std::map<std::string, std::string> &defaults)
+    {
+        std::lock_guard writeLock(*mutationMutex);
+        const auto      cancelled = SourceCancellation();
+        const auto      source    = idMap.find(owner);
+        if (source == idMap.end()) {
+            return {ProductError::NotFound, "generated asset owner is not registered"};
+        }
+
+        GeneratedAssetManifest next;
+        next.records  = records;
+        next.defaults = defaults;
+        for (auto &rec : next.records) {
+            rec.owner = owner;
+        }
+
+        const auto &path  = source->second->path;
+        const int   mount = FindMountIndexById(source->second->mount);
+        if (mount < 0) {
+            return {ProductError::NotFound, "generated source mount is unavailable"};
+        }
+        const auto &filesystem = mountFsList[mount];
+        if (!mountInfos[mount].writable) {
+            return PublishGeneratedCatalog(owner, next);
+        }
+
+        SourceManifestTransaction transaction(manifests, filesystem, path.Parent(), cancelled, ResolveActiveLockFs(filesystem));
+        if (const auto status = transaction.Open(); !status) {
+            return {status.error == FileOperationError::Busy ? ProductError::Busy : ProductError::IOError, status.message};
+        }
+        const auto *existing = transaction.manifest.Find(path.FileName());
+        if (existing != nullptr && existing->id != owner) {
+            return {ProductError::OwnerConflict, "source manifest identity changed"};
+        }
+        const std::string serialized = (next.records.empty() && next.defaults.empty()) ? std::string{} : SerializeGeneratedAssets(next);
+        if (existing == nullptr || existing->generated != serialized) {
+            const std::string cook = existing != nullptr ? existing->extra : std::string{};
+            transaction.manifest.Set({path.FileName(), owner, cook, serialized});
+            const auto committed = transaction.Commit(transaction.manifest);
+            if (!committed) {
+                return {ProductError::IOError, committed.status.message};
+            }
+        }
+        transaction.Unlock();
+        return PublishGeneratedCatalog(owner, next);
     }
 } // namespace sky

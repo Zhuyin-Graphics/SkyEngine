@@ -1,0 +1,7 @@
+{
+  "targets": {
+    "windows": { "t2": { "extVal": 3 } },
+    "macos": { "t2": { "extVal": 4 } },
+    "linux": { "t2": { "extVal": 4 } }
+  }
+}

@@ -276,7 +276,11 @@ namespace {
         {
             return sky::TypeInfoObj<PreviewConfig>::Get()->RtInfo();
         }
-        sky::Any MakeSettings(const sky::ProductBundleKey &, const sky::BuildSettingsOverride &values) const override
+        sky::Any MakeBaselineSettings(const sky::CookConfig &cfg, const std::string &target, std::string *error = nullptr) const override
+        {
+            return MakeSettings(cfg, target, {}, error);
+        }
+        sky::Any MakeSettings(const sky::CookConfig &, const std::string &, const sky::BuildSettingsOverride &values, std::string * = nullptr) const override
         {
             PreviewConfig settings;
             if (const auto it = values.find("maxSize"); it != values.end()) {
@@ -287,7 +291,7 @@ namespace {
             }
             return sky::Any(settings);
         }
-        sky::BuildSettingsOverride DiffSettings(const sky::ProductBundleKey &, const sky::Any &edited) const override
+        sky::BuildSettingsOverride DiffSettings(const sky::CookConfig &, const std::string &, const sky::Any &edited) const override
         {
             sky::BuildSettingsOverride values;
             if (const auto *settings = edited.GetAsConst<PreviewConfig>()) {
@@ -320,8 +324,7 @@ namespace {
             builder = new PreviewSettingsBuilder();
             manager->RegisterBuilder(builder);
             sky::CookConfig config;
-            config.Parse(R"({"bundles":["common","other"],"presets":{"windows":["common","other"]}})");
-            config.SetActivePlatform("windows");
+            config.Parse(R"({"targets":{"common":{},"other":{}}})");
             manager->SetCookConfig(std::move(config));
             database->Reset();
             database->SetWorkSpaceFs(new sky::NativeFileSystem(sky::FilePath(root.string())));
@@ -594,7 +597,7 @@ TEST(EditorAssetSettingsHistoryTest, ViewerSessionPersistsUndoAfterHeapReloadAnd
     ASSERT_TRUE(viewer.Undo());
     EXPECT_EQ(AssetMaxSize(environment, first.uuid, "common"), 0u);
     EXPECT_EQ(AssetMaxSize(environment, first.uuid, "other"), 77u);
-    const auto &config = environment.manager->GetCookConfig();
+    const auto config = environment.manager->GetCookConfig();
     EXPECT_TRUE(config.GetTargetSettings(environment.database->GetCookJson(first.uuid), "common").empty());
     const auto afterUndo = environment.database->GetCookJson(first.uuid);
     viewer.SaveAsset(); // enqueue cook from already persisted Undo state
@@ -749,8 +752,8 @@ TEST(EditorAssetSettingsHistoryTest, ObserverTargetReplacementAndCloseWaitUntilW
         if (!requested) {
             requested = true;
             sky::CookConfig oneTarget;
-            EXPECT_TRUE(oneTarget.Parse(R"({"bundles":["common"],"presets":{"windows":["common"]}})"));
-            oneTarget.SetActivePlatform("windows");
+            EXPECT_TRUE(oneTarget.Parse(R"({"targets":{"common":{}}})"));
+            oneTarget.SetActivePlatform("common");
             environment.manager->SetCookConfig(std::move(oneTarget));
             viewer.SynchronizeLayout();
             EXPECT_EQ(FindForm(viewer), oldForm);

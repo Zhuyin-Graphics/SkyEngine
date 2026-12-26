@@ -9,9 +9,11 @@
 #include <core/file/FileSystem.h>
 #include <core/thread/ThreadDispatcher.h>
 #include <filesystem>
+#include <framework/asset/AssetBuilder.h>
+#include <framework/asset/AssetBuilderManager.h>
+#include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetEvent.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/ICookRunner.h>
 #include <framework/asset/ISourceCatalog.h>
 #include <framework/world/AsyncAssetSlot.h>
 #include <gtest/gtest.h>
@@ -168,104 +170,86 @@ namespace {
         }
     };
 
-    class ControlledCookCatalog final : public ICookRunner, public ISourceCatalog {
+    class SemanticsTestBuilder final : public AssetBuilder {
     public:
-        std::mutex                                         mutex;
-        std::unordered_map<Uuid, std::string>              types;
-        std::unordered_set<Uuid>                           inactiveGenerated;
-        std::function<void(const AssetBuildResult &)>      complete;
-        std::vector<CookJob>                               jobs;
-        bool                                               rejectRequest = false;
-        std::function<void(const CookJob &)>               onRequest;
+        std::atomic<uint32_t>                                              requests{0};
+        std::mutex                                                         mutex;
+        std::function<void(const AssetBuildRequest &, AssetBuildResult &)> onRequest;
 
-        void SetCompletion(std::function<void(const AssetBuildResult &)> cb) override
+        const std::vector<std::string> &GetExtensions() const override
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            complete = std::move(cb);
+            static const std::vector<std::string> exts{".stest"};
+            return exts;
         }
-        bool Request(const CookJob &job) override
+        std::string_view QueryType(const std::string &) const override
         {
-            std::function<void(const CookJob &)> hook;
+            return AssetTraits<SemanticsPayload>::ASSET_TYPE;
+        }
+        void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
+        {
+            requests.fetch_add(1, std::memory_order_acq_rel);
+            std::function<void(const AssetBuildRequest &, AssetBuildResult &)> fn;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                jobs.push_back(job);
-                hook = onRequest;
-                if (rejectRequest) {
-                    return false;
-                }
+                fn = onRequest;
             }
-            if (hook) {
-                hook(job);
-            }
-            return true;
-        }
-        void Drain() override
-        {
-        }
-        void Finish(const AssetBuildResult &res)
-        {
-            std::function<void(const AssetBuildResult &)> cb;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                cb = complete;
-            }
-            if (cb) {
-                cb(res);
+            if (fn) {
+                fn(request, result);
+            } else {
+                result.retCode = AssetBuildRetCode::FAILED;
+                result.error   = "semantics test cook rejected";
             }
         }
-        bool ResolvePath(const std::string &, Uuid &) const override
+    };
+
+    struct ScopedSemanticsCookEnv {
+        AssetDataBase        *db = AssetDataBase::Get();
+        AssetBuilderManager  *bm = AssetBuilderManager::Get();
+        FileSystemPtr         prevWorkFs;
+        NativeFileSystemPtr   prevEngineFs;
+        FileSystemPtr         prevLockFs;
+        CookConfig            prevCookCfg;
+        SemanticsTestBuilder *builder = nullptr;
+
+        explicit ScopedSemanticsCookEnv(const std::filesystem::path &root)
         {
-            return false;
+            prevWorkFs   = db->GetWorkSpaceFs();
+            prevEngineFs = db->GetEngineFs();
+            prevLockFs   = db->GetLockFileSystem();
+            prevCookCfg  = bm->GetCookConfig();
+
+            std::error_code ec;
+            std::filesystem::create_directories(root / "src", ec);
+            std::filesystem::create_directories(root / "locks", ec);
+            db->Reset();
+            db->SetEngineFs({});
+            db->SetLockFileSystem(new NativeFileSystem(FilePath(root / "locks")));
+            db->SetWorkSpaceFs(new NativeFileSystem(FilePath(root / "src")));
+
+            CookConfig cfg;
+            (void)cfg.Parse(R"({"targets":{"test":{}}})");
+            cfg.SetActivePlatform("test");
+            bm->SetCookConfig(std::move(cfg));
+
+            builder = new SemanticsTestBuilder();
+            bm->RegisterBuilder(builder);
         }
-        bool Exists(const Uuid &id) const override
+
+        ~ScopedSemanticsCookEnv()
         {
-            std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(mutex));
-            return types.contains(id);
+            AssetExecutor::Get()->WaitForAll();
+            bm->UnRegisterBuilder(builder);
+            bm->SetCookConfig(std::move(prevCookCfg));
+            db->Reset();
+            db->SetLockFileSystem(prevLockFs);
+            db->SetEngineFs(prevEngineFs);
+            db->SetWorkSpaceFs(prevWorkFs);
         }
-        bool GetType(const Uuid &id, std::string &out) const override
+
+        bool AddSource(const Uuid &id, const std::string &name, const GeneratedAssetManifest &gen = {})
         {
-            std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(mutex));
-            const auto                  it = types.find(id);
-            if (it == types.end()) {
-                return false;
-            }
-            out = it->second;
-            return true;
-        }
-        bool GetTarget(const Uuid &, std::string &out) const override
-        {
-            out = "test";
-            return true;
-        }
-        bool GetSourcePath(const Uuid &id, std::string &out) const override
-        {
-            if (!Exists(id)) {
-                return false;
-            }
-            out = "semantics/" + id.ToString() + ".src";
-            return true;
-        }
-        bool GetOwner(const Uuid &id, Uuid &out) const override
-        {
-            if (!Exists(id)) {
-                return false;
-            }
-            out = id;
-            return true;
-        }
-        bool GetGenerated(const Uuid &id, GeneratedAssetRecord &out) const override
-        {
-            std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(mutex));
-            if (!inactiveGenerated.contains(id)) {
-                return false;
-            }
-            out.uuid   = id;
-            out.active = false;
-            return true;
-        }
-        bool RefreshOwner(const Uuid &) override
-        {
-            return true;
+            const std::array<uint8_t, 2> bytes{'o', 'k'};
+            return static_cast<bool>(db->RestoreAsset("workspace", FilePath(name), id, bytes, {}, gen));
         }
     };
 
@@ -779,9 +763,8 @@ TEST_F(AssetDependencySemanticsTest, StructuredErrorTaxonomyDistinguishesAllFail
 {
     AssetManager manager;
     SetupManager(manager);
-    ControlledCookCatalog catalog;
-    manager.SetSourceCatalog(&catalog);
-    manager.SetCookRunner(&catalog);
+    ScopedSemanticsCookEnv env(root / "taxonomy-env");
+    manager.SetSourceCatalog(env.db);
 
     // 1. InvalidUuid
     AssetLoadError err = AssetLoadError::None;
@@ -794,8 +777,11 @@ TEST_F(AssetDependencySemanticsTest, StructuredErrorTaxonomyDistinguishesAllFail
     EXPECT_EQ(err, AssetLoadError::MissingProduct);
 
     // 3. InactiveGeneratedProduct
-    const Uuid inactiveId = Uuid::Create();
-    catalog.inactiveGenerated.insert(inactiveId);
+    const Uuid             ownerId    = Uuid::Create();
+    const Uuid             inactiveId = Uuid::Create();
+    GeneratedAssetManifest inactiveGen;
+    inactiveGen.records.push_back(GeneratedAssetRecord{inactiveId, ownerId, "retired_child", std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE), false});
+    ASSERT_TRUE(env.AddSource(ownerId, "owner.stest", inactiveGen));
     EXPECT_EQ(manager.LoadAsset(inactiveId, AssetLoadPolicy::AllowCook, &err), nullptr);
     EXPECT_EQ(err, AssetLoadError::InactiveGeneratedProduct);
 
@@ -825,32 +811,36 @@ TEST_F(AssetDependencySemanticsTest, StructuredErrorTaxonomyDistinguishesAllFail
     EXPECT_EQ(manager.LoadAsset(unknownTypeId, AssetLoadPolicy::ProductsOnly, &err), nullptr);
     EXPECT_EQ(err, AssetLoadError::MissingHandler);
 
-    // 6. CookFailed (cook runner rejects request synchronously)
+    // 6. CookFailed (builder fails the request)
     const Uuid cookFailId = Uuid::Create();
-    catalog.types[cookFailId] = std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE);
-    catalog.rejectRequest     = true;
-    const auto cookFailed     = manager.LoadAsset(cookFailId, AssetLoadPolicy::AllowCook, &err);
+    ASSERT_TRUE(env.AddSource(cookFailId, "fail.stest"));
+    env.builder->onRequest = [](const AssetBuildRequest &, AssetBuildResult &res) {
+        res.retCode = AssetBuildRetCode::FAILED;
+        res.error   = "injected cook failure";
+    };
+    const auto cookFailed = manager.LoadAsset(cookFailId, AssetLoadPolicy::AllowCook, &err);
     ASSERT_NE(cookFailed, nullptr);
     cookFailed->BlockUntilLoaded();
     EXPECT_EQ(cookFailed->GetStatus(), AssetBase::Status::FAILED);
     EXPECT_EQ(cookFailed->GetLoadError(), AssetLoadError::CookFailed);
 
     // 7. TypeMismatch on cook completion (product written with OtherPayload instead of SemanticsPayload)
-    catalog.rejectRequest     = false;
-    const Uuid mismatchId     = Uuid::Create();
-    catalog.types[mismatchId] = std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE);
-    const auto mismatchAsset  = manager.LoadAsset(mismatchId, AssetLoadPolicy::AllowCook);
+    const Uuid mismatchId = Uuid::Create();
+    ASSERT_TRUE(env.AddSource(mismatchId, "mismatch.stest"));
+    env.builder->onRequest = [&](const AssetBuildRequest &, AssetBuildResult &res) {
+        const auto wrong = manager.CreateBuildAsset(mismatchId, Name(std::string(AssetTraits<OtherPayload>::ASSET_TYPE).c_str()));
+        if (!manager.SaveAsset(wrong, "test")) {
+            res.retCode = AssetBuildRetCode::FAILED;
+            return;
+        }
+        res.retCode = AssetBuildRetCode::SUCCESS;
+    };
+    const auto mismatchAsset = manager.LoadAsset(mismatchId, AssetLoadPolicy::AllowCook);
     ASSERT_NE(mismatchAsset, nullptr);
-    ASSERT_FALSE(catalog.jobs.empty());
-    const Uuid reqId = catalog.jobs.back().requestId;
-    const auto wrong = manager.CreateBuildAsset(mismatchId, Name(std::string(AssetTraits<OtherPayload>::ASSET_TYPE).c_str()));
-    ASSERT_TRUE(manager.SaveAsset(wrong, "test"));
-    catalog.Finish({mismatchId, "test", AssetBuildRetCode::SUCCESS, {}, reqId});
     mismatchAsset->BlockUntilLoaded();
     EXPECT_EQ(mismatchAsset->GetStatus(), AssetBase::Status::FAILED);
     EXPECT_EQ(mismatchAsset->GetLoadError(), AssetLoadError::TypeMismatch);
 
-    manager.SetCookRunner(nullptr);
     manager.SetSourceCatalog(nullptr);
     AssetExecutor::Get()->WaitForAll();
 }
@@ -859,16 +849,17 @@ TEST_F(AssetDependencySemanticsTest, OnDemandCookAndConcurrentProductSaveRaceRes
 {
     AssetManager manager;
     SetupManager(manager);
-    ControlledCookCatalog catalog;
-    const Uuid            id = Uuid::Create();
-    catalog.types[id]        = std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE);
-    manager.SetSourceCatalog(&catalog);
-    manager.SetCookRunner(&catalog);
+    ScopedSemanticsCookEnv env(root / "race-env");
+    const Uuid             id = Uuid::Create();
+    ASSERT_TRUE(env.AddSource(id, "race.stest"));
+    manager.SetSourceCatalog(env.db);
 
-    // Synchronous cook callback inside Request() must not deadlock per-UUID slot lock.
-    catalog.onRequest = [&](const CookJob &job) {
-        ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, id, 555), "test"));
-        catalog.Finish({job.uuid, job.target, AssetBuildRetCode::SUCCESS, {}, job.requestId});
+    env.builder->onRequest = [&](const AssetBuildRequest &, AssetBuildResult &res) {
+        if (!manager.SaveAsset(MakeProduct(manager, id, 555), "test")) {
+            res.retCode = AssetBuildRetCode::FAILED;
+            return;
+        }
+        res.retCode = AssetBuildRetCode::SUCCESS;
     };
 
     const auto loaded = manager.LoadAsset<SemanticsPayload>(id, AssetLoadPolicy::AllowCook);
@@ -877,7 +868,6 @@ TEST_F(AssetDependencySemanticsTest, OnDemandCookAndConcurrentProductSaveRaceRes
     ASSERT_TRUE(loaded->IsLoaded());
     EXPECT_EQ(loaded->Data().value, 555u);
 
-    manager.SetCookRunner(nullptr);
     manager.SetSourceCatalog(nullptr);
     AssetExecutor::Get()->WaitForAll();
 }
@@ -977,11 +967,10 @@ TEST_F(AssetDependencySemanticsTest, AsyncAssetSlotDefaultsToProductsOnlyChecksT
     manager->RegisterAssetHandler(AssetTraits<OtherPayload>::ASSET_TYPE, new OtherSemanticsHandler());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "test"));
 
-    ControlledCookCatalog catalog;
-    const Uuid            missingId = Uuid::Create();
-    catalog.types[missingId]        = std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE);
-    manager->SetSourceCatalog(&catalog);
-    manager->SetCookRunner(&catalog);
+    ScopedSemanticsCookEnv env(root / "slot-env");
+    const Uuid             missingId = Uuid::Create();
+    ASSERT_TRUE(env.AddSource(missingId, "missing.stest"));
+    manager->SetSourceCatalog(env.db);
 
     // Default ProductsOnly must fail without triggering a cook.
     AsyncAssetSlot<SemanticsPayload> slot;
@@ -997,7 +986,7 @@ TEST_F(AssetDependencySemanticsTest, AsyncAssetSlotDefaultsToProductsOnlyChecksT
     EXPECT_TRUE(slot.HasFailed());
     EXPECT_EQ(slot.GetLastError(), AssetLoadError::MissingProduct);
     EXPECT_FALSE(slot.GetLastErrorMessage().empty());
-    EXPECT_TRUE(catalog.jobs.empty());
+    EXPECT_EQ(env.builder->requests.load(), 0u);
 
     // Type mismatch is explicitly caught and preserved by ConsumeIfReady.
     const Uuid wrongTypeId = Uuid::Create();
@@ -1034,7 +1023,6 @@ TEST_F(AssetDependencySemanticsTest, AsyncAssetSlotDefaultsToProductsOnlyChecksT
     EXPECT_EQ(invoked, 1u);
     EXPECT_EQ(observedValue, 909u);
 
-    manager->SetCookRunner(nullptr);
     manager->SetSourceCatalog(nullptr);
     AssetExecutor::Get()->WaitForAll();
     ASSERT_TRUE(manager->ResetRuntimeState());
@@ -1150,6 +1138,71 @@ TEST_F(AssetDependencySemanticsTest, TypedAssetRefBridgesAssetTraitsAndLoadsThro
     uint32_t observed = 0;
     EXPECT_TRUE(slot.ConsumeIfReady([&](const AsyncAssetSlot<SemanticsPayload>::Ptr &asset) { observed = asset->Data().value; }));
     EXPECT_EQ(observed, 4242u);
+
+    AssetExecutor::Get()->WaitForAll();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+}
+
+TEST_F(AssetDependencySemanticsTest, AsyncAssetSlotPerUuidHotReloadIgnoresUnrelatedEdits)
+{
+    auto *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->RegisterAssetHandler(AssetTraits<SemanticsPayload>::ASSET_TYPE, new ControlledSemanticsHandler());
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "test"));
+
+    const Uuid idA      = Uuid::Create();
+    const Uuid idB      = Uuid::Create();
+    const Uuid idParent = Uuid::Create();
+
+    ASSERT_TRUE(manager->SaveAsset(MakeProduct(*manager, idA, 10u), "test"));
+    ASSERT_TRUE(manager->SaveAsset(MakeProduct(*manager, idB, 20u), "test"));
+    ASSERT_TRUE(manager->SaveAsset(MakeProduct(*manager, idParent, 100u, {idA}), "test"));
+
+    AsyncAssetSlot<SemanticsPayload> slotA;
+    AsyncAssetSlot<SemanticsPayload> slotB;
+    AsyncAssetSlot<SemanticsPayload> slotParent;
+    slotA.Request(idA);
+    slotB.Request(idB);
+    slotParent.Request(idParent);
+
+    auto waitAndConsume = [&](AsyncAssetSlot<SemanticsPayload> &slot, uint32_t &outVal, int &count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (slot.ConsumeIfReady([&](const AsyncAssetSlot<SemanticsPayload>::Ptr &asset) {
+                    outVal = asset->Data().value;
+                    ++count;
+                })) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    uint32_t valA = 0, valB = 0, valParent = 0;
+    int      countA = 0, countB = 0, countParent = 0;
+    ASSERT_TRUE(waitAndConsume(slotA, valA, countA));
+    ASSERT_TRUE(waitAndConsume(slotB, valB, countB));
+    ASSERT_TRUE(waitAndConsume(slotParent, valParent, countParent));
+    EXPECT_EQ(valA, 10u);
+    EXPECT_EQ(valB, 20u);
+    EXPECT_EQ(valParent, 100u);
+
+    // Republish ONLY idA: slotB must stay completely untouched while slotA and dependent slotParent reload.
+    ASSERT_TRUE(manager->SaveAsset(MakeProduct(*manager, idA, 11u), "test"));
+
+    EXPECT_FALSE(slotB.HasPending());
+    EXPECT_FALSE(slotB.ConsumeIfReady([&](const AsyncAssetSlot<SemanticsPayload>::Ptr &) { ++countB; }));
+    EXPECT_EQ(countB, 1);
+
+    EXPECT_TRUE(slotA.HasPending());
+    EXPECT_TRUE(slotParent.HasPending());
+    ASSERT_TRUE(waitAndConsume(slotA, valA, countA));
+    ASSERT_TRUE(waitAndConsume(slotParent, valParent, countParent));
+    EXPECT_EQ(countA, 2);
+    EXPECT_EQ(valA, 11u);
+    EXPECT_EQ(countParent, 2);
+    EXPECT_EQ(valParent, 100u);
 
     AssetExecutor::Get()->WaitForAll();
     ASSERT_TRUE(manager->ResetRuntimeState());

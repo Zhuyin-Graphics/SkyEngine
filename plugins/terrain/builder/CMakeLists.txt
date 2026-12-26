@@ -11,16 +11,19 @@ sky_add_library(TARGET TerrainBuilder.Static STATIC
         include
     LINK_LIBS
         Terrain.Static
+        Navigation
         Framework
 )
 
-file(GLOB_RECURSE MODULE_SRC module/*)
+if (SKY_DEVELOP)
+    file(GLOB_RECURSE MODULE_SRC module/*)
 
-sky_add_module(TARGET SkyTerrain.Builder
-    SOURCES
-        ${MODULE_SRC}
-    LINK_LIBS
-        TerrainBuilder.Static
-)
+    sky_add_module(TARGET SkyTerrain.Builder
+        SOURCES
+            ${MODULE_SRC}
+        LINK_LIBS
+            TerrainBuilder.Static
+    )
 
-sky_add_dependency(TARGET SkyTerrain.Builder DEPENDENCIES Launcher SandboxEditor AssetTool)
+    sky_add_dependency(TARGET SkyTerrain.Builder DEPENDENCIES SandboxEditor AssetTool)
+endif ()

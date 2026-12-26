@@ -482,7 +482,7 @@ TEST(NetworkWorldHostTest, ActorSpawnDespawnBufferedUntilPostTickApply)
 TEST(NetworkWorldSubSystemTest, RegistersValidatesAndActivatesOnlyDuringSimulation)
 {
     ASSERT_TRUE(RegisterNetworkWorldSubSystem());
-    const auto *reg = WorldSubSystemRegistry::Get().GetRegistration(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()));
+    const auto reg = WorldSubSystemRegistry::Get().GetRegistration(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()));
     ASSERT_NE(reg, nullptr);
 
     NetworkWorldConfig badCfg;

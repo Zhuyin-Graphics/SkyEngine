@@ -240,13 +240,15 @@ namespace sky::terrain {
 
     bool TerrainTileGenerateTask::DoWork()
     {
-        if (config == nullptr || meta == nullptr) {
-            return false;
+        bool ok = false;
+        if (config != nullptr && meta != nullptr && IsValidTerrainHeightFormat(meta->heightFormat) &&
+            meta->tileSize > 0u && meta->resolution > 0.f) {
+            payload = GenerateTerrainTile(*config, *meta, coord);
+            ok      = true;
         }
-
-        payload = GenerateTerrainTile(*config, *meta, coord);
-        finished.store(true);
-        return true;
+        succeeded.store(ok, std::memory_order_release);
+        finished.store(true, std::memory_order_release);
+        return ok;
     }
 
 } // namespace sky::terrain

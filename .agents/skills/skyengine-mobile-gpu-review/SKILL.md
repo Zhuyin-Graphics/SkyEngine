@@ -1,9 +1,9 @@
 ---
 name: skyengine-mobile-gpu-review
-description: Review SkyEngine rendering changes from a mobile GPU perspective, grounded in the repository's Android/iOS backends, tex_mobile asset path, and fallback-oriented render patterns.
+description: Review SkyEngine rendering changes from a mobile GPU perspective, grounded in the repository's Android/iOS/HarmonyOS backends, mobile ASTC cook targets, and fallback-oriented render patterns.
 metadata:
   audience: contributors
-  source: README.md, configs/asset_build_presets.json, openspec terrain specs, repository structure
+  source: README.md, configs/cook_targets.jsonc, openspec terrain specs, repository structure
 ---
 
 # SkyEngine Mobile GPU Review
@@ -21,8 +21,8 @@ Relevant repository facts:
 - Android is a supported target with arm64-v8a tooling
 - iOS is a supported arm64 target
 - Vulkan is used on Android and Metal on Apple; GLES is not supported
-- Mobile asset presets currently use `common + tex_mobile`
-- Mobile texture/build flow is separated from PC through ASTC-oriented `tex_mobile`
+- Mobile cook targets inherit `mobile_base` in `configs/cook_targets.jsonc` (`ios`, `android`, `harmonyos`)
+- Mobile texture/build flow is separated from PC (`windows` BC7) through ASTC-oriented `mobile_base` cook targets
 - Capability-gated render paths already exist in repo design precedent
 
 ## Working rules
@@ -51,13 +51,13 @@ Flag changes that:
 
 ## Rule 2 — Preserve the mobile asset pipeline split
 
-The repository already isolates mobile assets through `tex_mobile`.
+The repository isolates mobile cook targets through `mobile_base` in `configs/cook_targets.jsonc`.
 
 Mobile review expectations:
 
-- keep mobile texture/resource assumptions aligned with `tex_mobile`
-- preserve the ASTC/mobile-oriented asset path instead of collapsing it into PC conventions
-- avoid review guidance that assumes `tex_pc`/BC behavior is the mobile default
+- keep mobile texture/resource assumptions aligned with `mobile_base` (`ios`/`android`/`harmonyos` ASTC targets)
+- preserve the ASTC/mobile-oriented cook target path instead of collapsing it into Windows BC7 conventions
+- avoid review guidance that assumes `windows`/BC7 behavior is the mobile default
 
 Flag changes that:
 

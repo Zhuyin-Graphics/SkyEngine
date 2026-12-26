@@ -18,6 +18,7 @@ namespace sky::builder {
 
         void RegisterMeta() override
         {
+            RegisterAudioCookSettings();
             AssetBuilderManager::Get()->RegisterBuilder(new AudioBuilder());
         }
 

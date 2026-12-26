@@ -446,7 +446,7 @@ namespace sky::particle::editor {
                 diagnostic = "Preview renderer is unavailable";
                 return false;
             }
-            const auto *registration = WorldSubSystemRegistry::Get().GetRegistration(Name("Particle"));
+            const auto registration = WorldSubSystemRegistry::Get().GetRegistration(Name("Particle"));
             if (!registration) {
                 diagnostic = "Particle.World provider is unavailable";
                 return false;

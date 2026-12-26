@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
+#include <limits>
 
 namespace sky::terrain {
 
@@ -40,16 +42,14 @@ namespace sky::terrain {
 
     bool BuildTerrainAsset(const TerrainSourceData &source, TerrainAssetData &out)
     {
-        TerrainMeta          meta;
+        TerrainMeta           meta;
         TerrainGenerateConfig config;
-        ToGenerateConfig(source, meta, config);
-
-        if (meta.tileSize == 0 || config.lodCount == 0) {
+        if (!ToGenerateConfig(source, meta, config)) {
             return false;
         }
 
-        out      = TerrainAssetData{};
-        out.meta = meta;
+        TerrainAssetData candidate;
+        candidate.meta = meta;
 
         const float tileWorld = meta.GetTileWorldSize();
 
@@ -77,11 +77,12 @@ namespace sky::terrain {
                     Vector3(origin.x, minHeight, origin.z),
                     Vector3(origin.x + tileWorld, maxHeight, origin.z + tileWorld));
 
-                out.tiles.push_back(std::move(payload));
-                out.manifest.push_back(info);
+                candidate.tiles.push_back(std::move(payload));
+                candidate.manifest.push_back(info);
             }
         }
 
+        out = std::move(candidate);
         return true;
     }
 

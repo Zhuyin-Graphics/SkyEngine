@@ -107,13 +107,14 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
 
     def check_targets(self, root, targets, tests, static):
         layers = {
-            'Aurora.Core.Static': ('core', {'Core', 'Aurora.RHI.Static', '3rdParty::rapidjson'}),
+            'Aurora.Core.Static': ('core', {'Core', 'Aurora.ResourceData.Static',
+                                            'Aurora.RHI.Static', '3rdParty::rapidjson'}),
             'Aurora.Pipeline.Static': ('pipeline', {'Core', 'Aurora.RHI.Static', 'Aurora.Core.Static'}),
-            'Aurora.Assets.Static': ('adaptor', {'Aurora.Core.Static', 'Animation.Assets.Static',
+            'Aurora.Assets.Static': ('adaptor', {'Aurora.Core.Static', 'Aurora.Pipeline.Static',
                                                'Framework', 'Core'}),
             'Aurora.Adaptor.Static': ('adaptor', {'Aurora.Assets.Static', 'Aurora.Core.Static',
                                                 'Aurora.Pipeline.Static', 'Aurora.RHI.Static',
-                                                'Animation', 'Framework', 'Core'}),
+                                                'Framework', 'Core'}),
             'Aurora.Metadata': ('runtime', {'Aurora.Assets.Static', 'Framework'}),
             'Aurora.Render': ('runtime', {'Aurora.Adaptor.Static', 'Core'}),
         }
@@ -144,29 +145,34 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
             self.assertIn('SKY_MODULE_TAG=Aurora_Render_Contract', fixture['definitions'])
             if static:
                 module_links = set(targets['Aurora.Renderer.ModuleTest']['links'].split(';'))
-                self.assertTrue(modules | {'Animation.GraphAssets'} <= module_links)
+                self.assertTrue(modules <= module_links)
 
     def check_source_owners(self, root, tests):
         records = [line.split(' | ', 1) for line in
                    (root / 'build/source-ownership.txt').read_text().splitlines()]
         owners = {path: set(owner.split(';')) for path, owner in records}
         asset_sources = {
-            'MeshAsset.cpp', 'SkinAsset.cpp', 'MaterialReflection.cpp', 'MaterialDefinition.cpp',
+            'MeshAsset.cpp', 'SkinAsset.cpp', 'MaterialReflection.cpp',
             'assets/LodGroupAsset.cpp', 'assets/AuroraAssetReflection.cpp',
         }
+        resource_data_sources = {'resource/Skin.cpp'}
         expected = {}
         for layer, owner in (('core', 'Aurora.Core.Static'), ('pipeline', 'Aurora.Pipeline.Static'),
                              ('adaptor', 'Aurora.Adaptor.Static')):
             source_root = root / 'engine/aurora' / layer / 'src'
             for path in source_root.rglob('*.cpp'):
-                actual_owner = ('Aurora.Assets.Static'
-                                if layer == 'adaptor' and path.relative_to(source_root).as_posix() in asset_sources
-                                else owner)
+                rel = path.relative_to(source_root).as_posix()
+                if layer == 'core' and rel in resource_data_sources:
+                    actual_owner = 'Aurora.ResourceData.Static'
+                elif layer == 'adaptor' and rel in asset_sources:
+                    actual_owner = 'Aurora.Assets.Static'
+                else:
+                    actual_owner = owner
                 expected[path] = {actual_owner}
         expected[root / 'engine/aurora/runtime/src/AuroraMetadata.cpp'] = {'Aurora.Metadata'}
         registry_owners = {'Aurora.Render'}
         if tests:
-            registry_owners.add('Aurora.Renderer.StaticModuleTest')
+            registry_owners.update({'Aurora.Renderer.StaticModuleTest', 'Aurora.Renderer.StaticModuleCpuTest'})
         expected[root / 'engine/aurora/runtime/src/AuroraRegistry.cpp'] = registry_owners
         self.assertIn(root / 'engine/aurora/pipeline/src/SceneMaterialContract.cpp', expected)
         self.assertIn(root / 'engine/aurora/core/src/renderer/RendererRuntime.cpp', expected)

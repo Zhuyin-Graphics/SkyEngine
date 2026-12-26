@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <core/util/Macros.h>
 #include <framework/asset/Asset.h>
 #include <future>
 #include <memory>
@@ -66,8 +67,19 @@ namespace sky {
             return waitHandle;
         }
 
+        void Cancel() noexcept
+        {
+            cancelled.store(true, std::memory_order_release);
+        }
+
+        bool IsCancelled() const noexcept
+        {
+            return cancelled.load(std::memory_order_acquire);
+        }
+
         const AssetClosureResult &GetResult() const
         {
+            SKY_ASSERT(IsResolved());
             return result;
         }
 
@@ -76,6 +88,7 @@ namespace sky {
         AssetClosureResult       result;
         std::shared_future<void> waitHandle;
         std::atomic<bool>        resolved{false};
+        std::atomic<bool>        cancelled{false};
     };
 
 } // namespace sky

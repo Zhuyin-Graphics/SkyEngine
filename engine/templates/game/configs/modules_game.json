@@ -15,6 +15,13 @@
       "dependencies": []
     },
     {
+      "name": "Animation.World",
+      "buildOption": "SKY_BUILD_ANIMATION",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
+    },
+    {
       "name": "Aurora.Metadata",
       "dependencies": []
     },
@@ -25,14 +32,12 @@
       ]
     },
     {
-      "name": "Animation.World",
-      "buildOption": "SKY_BUILD_ANIMATION",
-      "dependencies": [
-        "Animation.GraphAssets"
-      ]
+      "name": "Aurora.ShaderCompiler",
+      "buildOption": "SKY_DEVELOP",
+      "dependencies": []
     },
     {
-      "name": "Aurora.ShaderCompiler",
+      "name": "Audio.Metadata",
       "dependencies": []
     },
     {
@@ -41,23 +46,112 @@
       "dependencies": []
     },
     {
-      "name": "JoltPhysicsModule",
+      "name": "Audio.World",
+      "dependencies": [
+        "Audio.Metadata"
+      ],
+      "optionalDependencies": [
+        "AudioModule"
+      ]
+    },
+    {
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Script.World",
+      "dependencies": [
+        "Script.Metadata"
+      ]
+    },
+    {
+      "name": "JoltPhysics.Metadata",
       "buildOption": "SKY_BUILD_JOLT",
       "dependencies": []
+    },
+    {
+      "name": "JoltPhysicsModule",
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": [
+        "JoltPhysics.Metadata"
+      ]
     },
     {
       "name": "JoltPhysicsRenderModule",
       "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": [
+        "JoltPhysics.Metadata"
+      ]
+    },
+    {
+      "name": "RecastNavigation.Metadata",
+      "buildOption": "SKY_BUILD_RECAST",
       "dependencies": []
     },
     {
       "name": "RecastNavigation",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_RECAST"
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": [
+        "RecastNavigation.Metadata"
+      ]
     },
     {
-      "name": "{{PROJECT_NAME}}Module",
+      "name": "Terrain.Metadata",
+      "buildOption": "SKY_BUILD_TERRAIN",
       "dependencies": []
+    },
+    {
+      "name": "TerrainRender",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": [
+        "Terrain.Metadata"
+      ]
+    },
+    {
+      "name": "Terrain.AuroraRender",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": [
+        "TerrainRender",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "Vegetation.Metadata",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": []
+    },
+    {
+      "name": "VegetationRender",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": [
+        "Vegetation.Metadata"
+      ]
+    },
+    {
+      "name": "Vegetation.AuroraRender",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": [
+        "VegetationRender",
+        "Aurora.Render"
+      ]
+    },
+    {
+      "name": "PVS.Metadata",
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": []
+    },
+    {
+      "name": "SoftBody.Assets",
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": []
+    },
+    {
+      "name": "SoftBody.World",
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": [
+        "SoftBody.Assets",
+        "Animation.World"
+      ]
     },
     {
       "name": "Particle.Assets",
@@ -100,17 +194,9 @@
       ]
     },
     {
-      "name": "Audio.Metadata",
+      "name": "Network.Metadata",
+      "buildOption": "SKY_BUILD_NETWORK",
       "dependencies": []
-    },
-    {
-      "name": "Audio.World",
-      "dependencies": [
-        "Audio.Metadata"
-      ],
-      "optionalDependencies": [
-        "AudioModule"
-      ]
     },
     {
       "name": "Network.Transport.Udp",
@@ -125,11 +211,17 @@
     {
       "name": "Network.World",
       "buildOption": "SKY_BUILD_NETWORK",
-      "dependencies": [],
+      "dependencies": [
+        "Network.Metadata"
+      ],
       "optionalDependencies": [
         "Network.Transport.Udp",
         "Network.Transport.Stream"
       ]
+    },
+    {
+      "name": "{{PROJECT_NAME}}Module",
+      "dependencies": []
     }
   ]
 }

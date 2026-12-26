@@ -1496,7 +1496,7 @@ namespace {
                             obj.AddMember("enabledInDocument", enabled, alloc);
                         }
                     }
-                    if (const auto *entry = WorldSubSystemRegistry::Get().GetRegistration(n);
+                    if (const auto entry = WorldSubSystemRegistry::Get().GetRegistration(n);
                         entry != nullptr && entry->configType != nullptr && !entry->configType->name.empty()) {
                         AddStr(obj, "configType", entry->configType->name, alloc);
                     }

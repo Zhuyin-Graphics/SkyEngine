@@ -18,48 +18,16 @@ namespace sky {
         using asset_io::WriteU32LE;
         using asset_io::WriteU64LE;
 
-        struct SpanReader {
-            std::span<const uint8_t> data;
-            size_t                   pos = 0;
-
-            bool ReadU32(uint32_t &out)
-            {
-                if (pos > data.size() || data.size() - pos < 4) {
-                    return false;
-                }
-                out = ReadU32LE(data.data() + pos);
-                pos += 4;
-                return true;
+        bool ReadBoundedString(ByteSpanReader &reader, std::string &out, uint32_t limit)
+        {
+            uint32_t                 length = 0;
+            std::span<const uint8_t> bytes;
+            if (!reader.ReadU32LE(length) || length > limit || !reader.ReadSpan(length, bytes)) {
+                return false;
             }
-
-            bool ReadBytes(void *dst, size_t count)
-            {
-                if (pos > data.size() || data.size() - pos < count) {
-                    return false;
-                }
-                if (count != 0) {
-                    std::memcpy(dst, data.data() + pos, count);
-                    pos += count;
-                }
-                return true;
-            }
-
-            bool ReadString(std::string &out, uint32_t limit)
-            {
-                uint32_t length = 0;
-                if (!ReadU32(length) || length > limit || pos > data.size() || data.size() - pos < length) {
-                    return false;
-                }
-                out.assign(reinterpret_cast<const char *>(data.data() + pos), length);
-                pos += length;
-                return out.find('\0') == std::string::npos;
-            }
-
-            size_t Remaining() const
-            {
-                return pos <= data.size() ? data.size() - pos : 0;
-            }
-        };
+            out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+            return out.find('\0') == std::string::npos;
+        }
 
         void AppendBytes(std::vector<uint8_t> &buf, const void *data, size_t size)
         {
@@ -92,28 +60,38 @@ namespace sky {
                                               std::span<const uint8_t> bulk,
                                               bool                     compressHeader,
                                               CompressionMethod        compressionMethod,
-                                              std::vector<uint8_t>    &out)
+                                              std::vector<uint8_t>    &out,
+                                              std::span<const uint8_t> dependencyFlags)
     {
         if (!uuid || type.empty() || type.size() > MAX_TYPE_LENGTH || type.find('\0') != std::string_view::npos ||
             dependencies.size() > MAX_DEPENDENCIES || payload.empty() || payload.size() > MAX_HEADER_BYTES) {
             return {ProductError::InvalidData, "invalid encoded product"};
         }
+        if (!dependencyFlags.empty() && dependencyFlags.size() != dependencies.size()) {
+            return {ProductError::InvalidData, "product dependency flags size mismatch"};
+        }
         std::unordered_set<Uuid> unique;
         unique.reserve(dependencies.size());
-        for (const auto &dependency : dependencies) {
+        for (size_t i = 0; i < dependencies.size(); ++i) {
+            const auto &dependency = dependencies[i];
             if (!dependency || dependency == uuid || !unique.insert(dependency).second) {
                 return {ProductError::InvalidData, "invalid or duplicate product dependency"};
             }
+            const uint8_t depFlag = dependencyFlags.empty() ? 0u : dependencyFlags[i];
+            if ((depFlag & ~ASSET_DEP_FLAG_SOFT) != 0u) {
+                return {ProductError::InvalidData, "unsupported product dependency flags"};
+            }
         }
 
-        // Plain header payload: type + dependencies + typed handler payload.
+        // Plain header payload: type + dependencies (uuid + depFlags) + typed handler payload.
         std::vector<uint8_t> plainHeader;
-        plainHeader.reserve(4 + type.size() + 4 + dependencies.size() * sizeof(Uuid) + 4 + payload.size());
+        plainHeader.reserve(4 + type.size() + 4 + dependencies.size() * (sizeof(Uuid) + 1) + 4 + payload.size());
         AppendU32LE(plainHeader, static_cast<uint32_t>(type.size()));
         AppendBytes(plainHeader, type.data(), type.size());
         AppendU32LE(plainHeader, static_cast<uint32_t>(dependencies.size()));
-        for (const auto &dependency : dependencies) {
-            AppendBytes(plainHeader, dependency.data, sizeof(Uuid));
+        for (size_t i = 0; i < dependencies.size(); ++i) {
+            AppendBytes(plainHeader, dependencies[i].data, sizeof(Uuid));
+            plainHeader.push_back(dependencyFlags.empty() ? 0u : dependencyFlags[i]);
         }
         AppendU32LE(plainHeader, static_cast<uint32_t>(payload.size()));
         AppendBytes(plainHeader, payload.data(), payload.size());
@@ -135,21 +113,26 @@ namespace sky {
             if (!compressor) {
                 return {ProductError::Unsupported, "requested product compressor is unavailable"};
             }
-            const auto bound = compressor->CompressBound(static_cast<uint32_t>(plainHeader.size()));
-            if (!bound || bound > MAX_HEADER_BYTES - 4) {
-                return {ProductError::InvalidData, "product compressor returned an invalid bound"};
+            if (plainHeader.size() > COMPRESSION_MIN_HEADER_BYTES) {
+                const auto bound = compressor->CompressBound(static_cast<uint32_t>(plainHeader.size()));
+                if (!bound || bound > MAX_HEADER_BYTES - 4) {
+                    return {ProductError::InvalidData, "product compressor returned an invalid bound"};
+                }
+                std::vector<uint8_t> compressed(bound);
+                const auto           result = compressor->Compress(plainHeader, compressed, 0);
+                if (!result.first || !result.second || result.second > bound) {
+                    return {ProductError::IOError, "product compression failed"};
+                }
+                if (4ULL + result.second < plainHeader.size()) {
+                    flags   = ASSET_PRODUCT_FLAG_HEADER_COMPRESSED;
+                    codecId = static_cast<uint32_t>(checkedMethod);
+                    headerSection.reserve(4 + result.second);
+                    AppendU32LE(headerSection, static_cast<uint32_t>(plainHeader.size()));
+                    AppendBytes(headerSection, compressed.data(), result.second);
+                }
             }
-            std::vector<uint8_t> compressed(bound);
-            const auto           result = compressor->Compress(plainHeader, compressed, 0);
-            if (!result.first || !result.second || result.second > bound || 4ULL + result.second > MAX_HEADER_BYTES) {
-                return {ProductError::IOError, "product compression failed"};
-            }
-            flags   = ASSET_PRODUCT_FLAG_HEADER_COMPRESSED;
-            codecId = static_cast<uint32_t>(checkedMethod);
-            headerSection.reserve(4 + result.second);
-            AppendU32LE(headerSection, static_cast<uint32_t>(plainHeader.size()));
-            AppendBytes(headerSection, compressed.data(), result.second);
-        } else {
+        }
+        if (headerSection.empty()) {
             headerSection = std::move(plainHeader);
         }
 
@@ -158,6 +141,10 @@ namespace sky {
         const uint64_t bulkSize       = bulk.size();
         const uint64_t bulkChecksum   = bulk.empty() ? 0ULL : Fnv1a64(bulk);
 
+        if (headerSize > std::numeric_limits<size_t>::max() - ASSET_PRODUCT_HEADER_BYTES ||
+            bulkSize > std::numeric_limits<size_t>::max() - ASSET_PRODUCT_HEADER_BYTES - headerSize) {
+            return {ProductError::InvalidData, "encoded product size overflows addressable memory"};
+        }
         std::vector<uint8_t> encoded;
         encoded.resize(static_cast<size_t>(ASSET_PRODUCT_HEADER_BYTES + headerSize + bulkSize));
 
@@ -221,7 +208,8 @@ namespace sky {
         if ((flags & ~ASSET_PRODUCT_FLAG_HEADER_COMPRESSED) != 0) {
             return {ProductError::Unsupported, "unsupported asset product flags"};
         }
-        if (headerSize == 0 || headerSize > maxHeaderBytes || headerSize > fileSize - ASSET_PRODUCT_HEADER_BYTES ||
+        if (headerSize == 0 || headerSize > maxHeaderBytes || headerSize > std::numeric_limits<size_t>::max() ||
+            headerSize > fileSize - ASSET_PRODUCT_HEADER_BYTES ||
             bulkSize != fileSize - ASSET_PRODUCT_HEADER_BYTES - headerSize || (bulkSize == 0 && bulkChecksum != 0)) {
             return {ProductError::InvalidData, "product section lengths are invalid"};
         }
@@ -264,24 +252,32 @@ namespace sky {
             return {ProductError::InvalidData, "uncompressed product must not declare a codec"};
         }
 
-        SpanReader             reader{plainView, 0};
+        ByteSpanReader         reader(plainView);
         AssetProductInspection parsed;
         uint32_t               depCount = 0;
-        if (!reader.ReadString(parsed.type, MAX_TYPE_LENGTH) || parsed.type.empty() || !reader.ReadU32(depCount) || depCount > MAX_DEPENDENCIES) {
+        if (!ReadBoundedString(reader, parsed.type, MAX_TYPE_LENGTH) || parsed.type.empty() || !reader.ReadU32LE(depCount) ||
+            depCount > MAX_DEPENDENCIES) {
             return {ProductError::InvalidData, "product type or dependency count is invalid"};
         }
 
         std::unordered_set<Uuid> unique;
         unique.reserve(depCount);
         parsed.dependencies.resize(depCount);
-        for (auto &dep : parsed.dependencies) {
-            if (!reader.ReadBytes(dep.data, sizeof(Uuid)) || !dep || dep == expectedUuid || !unique.insert(dep).second) {
+        parsed.dependencyFlags.resize(depCount);
+        for (uint32_t i = 0; i < depCount; ++i) {
+            auto   &dep     = parsed.dependencies[i];
+            uint8_t depFlag = 0;
+            if (!reader.ReadBytes(dep.data, sizeof(Uuid)) || !reader.ReadU8(depFlag) || !dep || dep == expectedUuid || !unique.insert(dep).second) {
                 return {ProductError::InvalidData, "product dependency identity is invalid"};
             }
+            if ((depFlag & ~ASSET_DEP_FLAG_SOFT) != 0u) {
+                return {ProductError::Unsupported, "unsupported product dependency flags"};
+            }
+            parsed.dependencyFlags[i] = depFlag;
         }
 
         uint32_t typedPayloadSize = 0;
-        if (!reader.ReadU32(typedPayloadSize) || typedPayloadSize == 0 || typedPayloadSize != reader.Remaining()) {
+        if (!reader.ReadU32LE(typedPayloadSize) || typedPayloadSize == 0 || typedPayloadSize != reader.Remaining()) {
             return {ProductError::InvalidData, "product typed header payload size is invalid"};
         }
 
@@ -292,11 +288,40 @@ namespace sky {
 
         parsed.payload       = new IMemoryArchive(payloadData);
         parsed.formatVersion = version;
+        parsed.flags         = flags;
+        parsed.headerSize    = headerSize;
         parsed.checksum      = headerChecksum;
         parsed.bulkChecksum  = bulkChecksum;
         parsed.bulkSize      = bulkSize;
         parsed.bulkOffset    = ASSET_PRODUCT_HEADER_BYTES + headerSize;
         out                  = std::move(parsed);
+        return {};
+    }
+
+    ProductStatus ProductCodec::VerifyBulkChecksum(const FilePtr &file, const AssetProductInspection &insp)
+    {
+        if (!file) {
+            return {ProductError::InvalidData, "product file is invalid"};
+        }
+        if (insp.bulkSize != 0) {
+            std::array<uint8_t, 65536> chunk{};
+            uint64_t                   hash      = FNVOffsetBias64;
+            uint64_t                   remaining = insp.bulkSize;
+            uint64_t                   cursor    = insp.bulkOffset;
+            while (remaining != 0) {
+                const uint64_t count = std::min<uint64_t>(remaining, chunk.size());
+                const auto     res   = file->ReadRange(cursor, count, chunk.data());
+                if (!res || res.bytesRead != count) {
+                    return {ProductError::IOError, "product bulk read failed"};
+                }
+                hash = Fnv1a64(std::span<const uint8_t>(chunk.data(), static_cast<size_t>(count)), hash);
+                cursor += count;
+                remaining -= count;
+            }
+            if (hash != insp.bulkChecksum) {
+                return {ProductError::InvalidData, "product bulk checksum mismatch"};
+            }
+        }
         return {};
     }
 
@@ -309,24 +334,8 @@ namespace sky {
         if (const auto status = ReadPrefixAndHeader(file, expectedUuid, inspected, maxHeaderBytes); !status) {
             return status;
         }
-        if (inspected.bulkSize != 0) {
-            std::array<uint8_t, 65536> chunk{};
-            uint64_t                   hash      = FNVOffsetBias64;
-            uint64_t                   remaining = inspected.bulkSize;
-            uint64_t                   cursor    = inspected.bulkOffset;
-            while (remaining != 0) {
-                const uint64_t count = std::min<uint64_t>(remaining, chunk.size());
-                const auto     res   = file->ReadRange(cursor, count, chunk.data());
-                if (!res || res.bytesRead != count) {
-                    return {ProductError::IOError, "product bulk read failed"};
-                }
-                hash = Fnv1a64(std::span<const uint8_t>(chunk.data(), static_cast<size_t>(count)), hash);
-                cursor += count;
-                remaining -= count;
-            }
-            if (hash != inspected.bulkChecksum) {
-                return {ProductError::InvalidData, "product bulk checksum mismatch"};
-            }
+        if (const auto bulkStatus = VerifyBulkChecksum(file, inspected); !bulkStatus) {
+            return bulkStatus;
         }
         out = std::move(inspected);
         return {};

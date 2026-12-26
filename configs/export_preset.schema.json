@@ -3,6 +3,7 @@
   "keys": [
     "name",
     "platform",
+    "cookTarget",
     "variant",
     "orientation",
     "bundleId",
@@ -13,8 +14,9 @@
     "team",
     "signingIdentity",
     "provisioningProfile",
-    "bundles",
     "worlds",
+    "extraRoots",
+    "chunks",
     "shaderTargets",
     "shaderEnvironments",
     "abis",

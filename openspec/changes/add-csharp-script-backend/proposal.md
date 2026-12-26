@@ -1,4 +1,4 @@
-> Status (2026-12-18): **deferred** (Phase 2 follow-up split from archived `2026-12-18-add-unified-script-abstraction`); owner: `add-csharp-script-backend`. Phases 1 & 3 (`engine/script`, `Script.Metadata`, `Script.World`, `SkyScriptHostApiV1`, `plugins/python`) are delivered and archived; this change tracks the optional C# managed scripting backend (`plugins/script-csharp`).
+> Status (2026-12-24): **deferred** (Phase 2 follow-up split from archived `2026-12-19-add-unified-script-abstraction`); owner: `add-csharp-script-backend`. Phases 1 & 3 (`engine/script`, `Script.Metadata`, `Script.World`, `SkyScriptHostApiV1`, `plugins/python`) are delivered and archived; this change tracks the optional C# managed scripting backend (`plugins/script-csharp`).
 
 ## Why
 

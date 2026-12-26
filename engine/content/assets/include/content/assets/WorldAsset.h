@@ -44,7 +44,7 @@ namespace sky {
         Any         config;
     };
 
-    // Strict metadata-only admission requires a validator and a zero-reference collector, including disabled configs.
+    // Strict metadata-only admission validates subsystem configs against their persistent schemas.
     ProductStatus ValidateWorldConfig(const WorldCookSubSystem &);
     bool          EncodeWorldConfigField(const WorldCookSubSystem &, std::string_view member, std::vector<uint8_t> &out, std::string &error);
     bool          DecodeWorldConfigFields(const std::string                   &name,
@@ -95,7 +95,7 @@ namespace sky {
 
     // Payloads contain bounded typed values, independent of live component/config ownership.
     struct WorldAssetData {
-        static constexpr uint32_t CURRENT_VERSION = 2;
+        static constexpr uint32_t CURRENT_VERSION = 3;
         static constexpr uint32_t MAX_BYTES       = 64 * 1024 * 1024;
         static constexpr uint32_t MAX_ACTORS      = 65536;
         static constexpr uint32_t MAX_COMPONENTS  = 1024;

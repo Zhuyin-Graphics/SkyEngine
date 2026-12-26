@@ -10,9 +10,6 @@
 
 namespace sky {
 
-    // Split JSON Lines text into trimmed, non-empty lines.
-    std::vector<std::string> SplitJsonLines(const std::string &text);
-
     struct AssetFileWriteResult {
         FileOperationStatus             status;
         std::vector<AssetRecoveryIssue> recovery;

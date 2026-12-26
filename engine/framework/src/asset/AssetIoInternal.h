@@ -1,65 +1,84 @@
 //
-// Shared private binary encoding and atomic write helpers for framework/src/asset.
+// Shared private binary encoding, lock retry, and atomic write helpers for framework/src/asset.
 //
 
 #pragma once
 
+#include <core/file/BinaryCodec.h>
 #include <core/file/FileSystem.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/AssetProduct.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
-#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace sky::asset_io {
 
-    inline void WriteU32LE(uint8_t *dst, uint32_t value)
-    {
-        dst[0] = static_cast<uint8_t>(value & 0xFFu);
-        dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
-        dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
-        dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
-    }
+    using sky::AppendU32LE;
+    using sky::AppendU64LE;
+    using sky::ReadU32LE;
+    using sky::ReadU64LE;
+    using sky::WriteU32LE;
+    using sky::WriteU64LE;
 
-    inline void WriteU64LE(uint8_t *dst, uint64_t value)
+    inline std::string ShortTempToken()
     {
-        for (int i = 0; i < 8; ++i) {
-            dst[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFu);
+        const std::string raw = Uuid::Create().ToString();
+        std::string       hex;
+        hex.reserve(12);
+        for (const char ch : raw) {
+            if (ch != '-') {
+                hex.push_back(ch);
+                if (hex.size() == 12) {
+                    break;
+                }
+            }
         }
+        return hex;
     }
 
-    inline uint32_t ReadU32LE(const uint8_t *src)
+    inline FileOperationStatus AcquireFileLockWithRetry(const FileSystemPtr         &fs,
+                                                        const FilePath              &lockPath,
+                                                        FileLockPtr                 &out,
+                                                        std::chrono::milliseconds    timeout,
+                                                        std::chrono::milliseconds    initialDelay,
+                                                        std::chrono::milliseconds    maxDelay,
+                                                        const std::function<bool()> &cancel = {})
     {
-        return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) | (static_cast<uint32_t>(src[2]) << 16) |
-               (static_cast<uint32_t>(src[3]) << 24);
-    }
-
-    inline uint64_t ReadU64LE(const uint8_t *src)
-    {
-        uint64_t value = 0;
-        for (int i = 0; i < 8; ++i) {
-            value |= static_cast<uint64_t>(src[i]) << (i * 8);
+        if (!fs) {
+            return {FileOperationError::InvalidPath, "Lock filesystem is unavailable"};
         }
-        return value;
-    }
-
-    inline void AppendU32LE(std::vector<uint8_t> &buf, uint32_t value)
-    {
-        const size_t offset = buf.size();
-        buf.resize(offset + 4);
-        WriteU32LE(buf.data() + offset, value);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        auto       delay    = initialDelay;
+        for (;;) {
+            if (cancel && cancel()) {
+                return {FileOperationError::Busy, "Operation cancelled"};
+            }
+            const auto status = fs->AcquireFileLock(lockPath, out);
+            if (status || status.error != FileOperationError::Busy) {
+                return status;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return status;
+            }
+            std::this_thread::sleep_for(delay);
+            delay = std::min(delay * 2, maxDelay);
+        }
     }
 
     inline bool SaveBytesAtomic(const FileSystemPtr             &fs,
                                 const FilePath                  &path,
                                 std::span<const uint8_t>         bytes,
-                                FileOperationStatus             *outStatus       = nullptr,
-                                std::vector<AssetRecoveryIssue> *outRecovery     = nullptr,
-                                const char                      *stageOp         = "write-temporary",
-                                const char                      *cleanupOp       = "remove-temporary",
+                                FileOperationStatus             *outStatus        = nullptr,
+                                std::vector<AssetRecoveryIssue> *outRecovery      = nullptr,
+                                const char                      *stageOp          = "write-temporary",
+                                const char                      *cleanupOp        = "remove-temporary",
                                 bool                             removeOnStageErr = true)
     {
         auto setStatus = [&](const FileOperationStatus &status) {
@@ -75,7 +94,7 @@ namespace sky::asset_io {
             setStatus({FileOperationError::Unsupported, "Filesystem is read-only"});
             return false;
         }
-        const FilePath temporary(path.GetStr() + "." + Uuid::Create().ToString() + ".tmp");
+        const FilePath temporary(path.GetStr() + "." + ShortTempToken() + ".tmp");
         const auto     written = fs->WriteFileExclusive(temporary, bytes);
         setStatus(written);
         if (!written) {
@@ -99,12 +118,6 @@ namespace sky::asset_io {
             return false;
         }
         return true;
-    }
-
-    inline bool SaveTextAtomic(const FileSystemPtr &fs, const FilePath &path, std::string_view text)
-    {
-        const auto bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(text.data()), text.size());
-        return SaveBytesAtomic(fs, path, bytes);
     }
 
 } // namespace sky::asset_io

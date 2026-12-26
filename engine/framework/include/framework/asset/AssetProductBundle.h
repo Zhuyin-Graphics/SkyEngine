@@ -20,8 +20,7 @@ namespace sky {
         }
         ~AssetProductBundle() = default;
 
-        FilePtr OpenFile(const Uuid &uuid) const;
-        bool    IsReadOnly() const
+        bool IsReadOnly() const
         {
             return !fs || fs->IsReadOnly();
         }
@@ -39,9 +38,5 @@ namespace sky {
         FileSystemPtr    fs;
         ProductBundleKey key;
     };
-
-    // Compatibility aliases during Stage 1 transition; new call sites construct AssetProductBundle directly.
-    using HashedAssetBundle  = AssetProductBundle;
-    using PackageAssetBundle = AssetProductBundle;
 
 } // namespace sky

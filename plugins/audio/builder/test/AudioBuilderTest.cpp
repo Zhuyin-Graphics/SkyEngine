@@ -8,6 +8,7 @@
 #include <framework/application/ModuleManager.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <framework/interface/ISystem.h>
 #include <framework/interface/Interface.h>
 #include <framework/serialization/BinaryArchive.h>
@@ -106,14 +107,17 @@ namespace {
                 return false;
             }
             directory = temporary / ("sky-audio-cook-" + Uuid::Create().ToString());
-            files     = new AudioCookFileSystem(FilePath(directory));
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(files, bundle));
+            std::filesystem::create_directories(directory, error);
+            if (error) {
+                return false;
+            }
+            files = new AudioCookFileSystem(FilePath(directory));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(files, bundle));
             return true;
         }
         AssetBuildRequest Request(std::span<const uint8_t> source) const
         {
             AssetBuildRequest request;
-            request.bundle          = bundle;
             request.target          = bundle;
             request.assetInfo       = new AssetSourceInfo;
             request.assetInfo->uuid = id;
@@ -215,7 +219,9 @@ TEST(AudioBuilderTest, CooksAndReloadsWavWithMetadataAndDecoderOnly)
         AudioClipData      cooked;
         cooked.Load(archive);
         ASSERT_TRUE(archive.IsValid());
-        EXPECT_EQ(cooked.rawData.storage, source);
+        EXPECT_EQ(cooked.encodedOffset, 0u);
+        EXPECT_EQ(cooked.encodedSize, source.size());
+        EXPECT_EQ(inspection.bulkSize, source.size());
         EXPECT_EQ(cooked.desc.channels, 1U);
         EXPECT_EQ(cooked.desc.sampleRate, 8000U);
         EXPECT_FLOAT_EQ(cooked.desc.duration, 0.1f);
@@ -227,7 +233,8 @@ TEST(AudioBuilderTest, CooksAndReloadsWavWithMetadataAndDecoderOnly)
         ASSERT_NE(loaded, nullptr);
         loaded->BlockUntilLoaded();
         ASSERT_TRUE(loaded->IsLoaded());
-        EXPECT_EQ(loaded->Data().rawData.storage, source);
+        EXPECT_EQ(loaded->GetBulkSize(), source.size());
+        EXPECT_EQ(loaded->ReadBulk(loaded->Data().encodedOffset, loaded->Data().encodedSize), source);
         ExpectNoPlaybackSession(session);
     }
 }
@@ -264,6 +271,51 @@ TEST(AudioBuilderTest, FailedCookPreservesPublishedClipWithoutDevice)
     EXPECT_NE(result.error.find("publish"), std::string::npos);
     EXPECT_EQ(AssetManager::Get()->LoadAsset<AudioClip>(products.id).get(), original.get());
     EXPECT_EQ(original->GetRevision(), revision);
-    EXPECT_EQ(original->Data().rawData.storage, source);
+    EXPECT_EQ(original->ReadBulk(original->Data().encodedOffset, original->Data().encodedSize), source);
+    ExpectNoPlaybackSession(session);
+}
+
+TEST(AudioBuilderTest, ReflectedAudioCookSettingsApplyAndRejectInvalidLoadMode)
+{
+    AudioCookSession session;
+    ASSERT_TRUE(session.Start());
+    AudioCookProducts products;
+    ASSERT_TRUE(products.Init());
+    auto *builder = AssetBuilderManager::Get()->QueryBuilder(".wav");
+    ASSERT_NE(builder, nullptr);
+    EXPECT_EQ(builder->GetSettingsDomain(), "audio");
+    ASSERT_NE(builder->GetSettingsType(), nullptr);
+
+    CookConfig cookCfg;
+    std::string err;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "windows": { "audio": { "defaultLoadMode": "Streaming", "defaultBus": "music", "loop": true } }
+      }
+    })", &err)) << err;
+
+    Any resolved;
+    ASSERT_TRUE(builder->ResolveSettings(cookCfg, "windows", {}, resolved, err)) << err;
+    const auto source  = MakePcmWav();
+    auto       request = products.Request(source);
+    request.resolvedSettings = resolved;
+    AssetBuildResult result{};
+    builder->Request(request, result);
+    ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
+
+    const auto loaded = AssetManager::Get()->LoadAsset<AudioClip>(products.id, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(loaded, nullptr);
+    loaded->BlockUntilLoaded();
+    ASSERT_TRUE(loaded->IsLoaded());
+    EXPECT_EQ(loaded->Data().desc.loadMode, AudioLoadMode::Streaming);
+    EXPECT_EQ(loaded->Data().desc.defaultBus, "music");
+    EXPECT_TRUE(loaded->Data().desc.loop);
+
+    // Reject unknown keys and END/out-of-range enum values.
+    EXPECT_EQ(builder->MakeSettings(cookCfg, "windows", {{"unknownKey", "1"}}, &err).Data(), nullptr);
+    CookConfig badCfg;
+    ASSERT_TRUE(badCfg.Parse(R"({"targets":{"windows":{"audio":{"defaultLoadMode":"END"}}}})"));
+    Any badResolved;
+    EXPECT_FALSE(builder->ResolveSettings(badCfg, "windows", {}, badResolved, err));
     ExpectNoPlaybackSession(session);
 }

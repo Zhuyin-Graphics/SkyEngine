@@ -8,20 +8,18 @@
 #include <aurora/cook/image/ImageAssetWriter.h>
 #include <aurora/cook/image/ImageCompressor.h>
 #include <aurora/cook/image/ImageConverter.h>
-#include <aurora/cook/image/ImageCookSettings.h>
 #include <aurora/cook/image/ImageMipGen.h>
 #include <aurora/cook/image/ImageResizer.h>
 #include <aurora/cook/image/ImageSource.h>
 
 #include <framework/asset/AssetManager.h>
-#include <framework/serialization/JsonArchive.h>
+#include <framework/asset/CookSettingsCodec.h>
+#include <framework/serialization/SerializationContext.h>
 
 #include <core/logger/Logger.h>
-#include <core/platform/Platform.h>
 #include <core/type/TypeInfo.h>
 
 #include <string>
-#include <utility>
 #include <vector>
 
 static const char *TAG = "AuroraImageBuilder";
@@ -30,8 +28,6 @@ namespace sky::aurora {
 
     namespace {
 
-        // Move the build-scratch pixels into the product bulk (header keeps only the
-        // slice table + dataSize). Must run on every SaveAsset path.
         void CommitImageBulk(Asset<Texture> &asset)
         {
             auto &data    = asset.Data();
@@ -58,15 +54,6 @@ namespace sky::aurora {
             return false;
         }
 
-    } // namespace
-
-    std::string_view AuroraImageBuilder::QueryType(const std::string &) const
-    {
-        return AssetTraits<Texture>::ASSET_TYPE;
-    }
-
-    namespace {
-
         const char *EncodeName(cook::ImageEncode encode)
         {
             switch (encode) {
@@ -76,59 +63,6 @@ namespace sky::aurora {
             }
         }
 
-        const char *QualityName(cook::Quality quality)
-        {
-            switch (quality) {
-            case cook::Quality::ULTRA_FAST: return "ultra_fast";
-            case cook::Quality::VERY_FAST: return "very_fast";
-            case cook::Quality::FAST: return "fast";
-            case cook::Quality::BASIC: return "basic";
-            case cook::Quality::SLOW: return "slow";
-            }
-            return "fast";
-        }
-
-        std::vector<std::pair<std::string, std::string>> FormatSettings(const cook::ImageBuildConfig &config, const std::string &resolvedKey)
-        {
-            std::vector<std::pair<std::string, std::string>> out;
-            out.emplace_back("bundle", resolvedKey);
-            out.emplace_back("encode", EncodeName(config.encode));
-            out.emplace_back("srgb", config.srgb ? "true" : "false");
-            out.emplace_back("quality", QualityName(config.quality));
-            out.emplace_back("astcBlock", std::to_string(config.astcBlock));
-            out.emplace_back("maxSize", config.maxSize == 0 ? std::string("unlimited") : std::to_string(config.maxSize));
-            out.emplace_back("generateMip", config.generateMip ? "true" : "false");
-            return out;
-        }
-
-    } // namespace
-
-    std::vector<std::pair<std::string, std::string>> AuroraImageBuilder::DescribeSettings(const ProductBundleKey &bundle) const
-    {
-        std::string                   resolvedKey;
-        const cook::ImageBuildConfig *config = presets.Resolve(bundle, resolvedKey);
-        if (config == nullptr) {
-            return {};
-        }
-        return FormatSettings(*config, resolvedKey);
-    }
-
-    std::vector<std::pair<std::string, std::string>> AuroraImageBuilder::DescribeSettings(const ProductBundleKey      &bundle,
-                                                                                          const BuildSettingsOverride &override) const
-    {
-        std::string                   resolvedKey;
-        const cook::ImageBuildConfig *resolved = presets.Resolve(bundle, resolvedKey);
-        if (resolved == nullptr) {
-            return {};
-        }
-        cook::ImageBuildConfig config = *resolved;
-        config.ApplyOverride(override);
-        return FormatSettings(config, resolvedKey);
-    }
-
-    namespace {
-
-        // Uppercase token matching ImageBuildConfig::ParseQuality().
         const char *QualityToken(cook::Quality quality)
         {
             switch (quality) {
@@ -137,89 +71,9 @@ namespace sky::aurora {
             case cook::Quality::FAST: return "FAST";
             case cook::Quality::BASIC: return "BASIC";
             case cook::Quality::SLOW: return "SLOW";
+            default: return "FAST";
             }
-            return "FAST";
         }
-
-    } // namespace
-
-    AuroraImageBuilder::AuroraImageBuilder() = default;
-
-    const TypeInfoRT *AuroraImageBuilder::GetSettingsType() const
-    {
-        return TypeInfoObj<cook::ImageCookSettings>::Get()->RtInfo();
-    }
-
-    Any AuroraImageBuilder::MakeSettings(const ProductBundleKey &bundle, const BuildSettingsOverride &override) const
-    {
-        std::string                   resolvedKey;
-        const cook::ImageBuildConfig *resolved = presets.Resolve(bundle, resolvedKey);
-        if (resolved == nullptr) {
-            return Any{};
-        }
-        cook::ImageBuildConfig config = *resolved;
-        config.ApplyOverride(override);
-
-        cook::ImageCookSettings settings;
-        settings.encode      = config.encode;
-        settings.srgb        = config.srgb;
-        settings.quality     = config.quality;
-        settings.block       = config.astcBlock;
-        settings.maxSize     = config.maxSize;
-        settings.generateMip = config.generateMip;
-        return Any(settings);
-    }
-
-    BuildSettingsOverride AuroraImageBuilder::DiffSettings(const ProductBundleKey &bundle, const Any &edited) const
-    {
-        BuildSettingsOverride out;
-
-        std::string                   resolvedKey;
-        const cook::ImageBuildConfig *preset = presets.Resolve(bundle, resolvedKey);
-        const auto                   *values = edited.GetAsConst<cook::ImageCookSettings>();
-        if (preset == nullptr || values == nullptr) {
-            return out;
-        }
-
-        if (values->encode != preset->encode) {
-            out["encode"] = EncodeName(values->encode);
-        }
-        if (values->srgb != preset->srgb) {
-            out["srgb"] = values->srgb ? "true" : "false";
-        }
-        if (values->quality != preset->quality) {
-            out["quality"] = QualityToken(values->quality);
-        }
-        if (values->block != preset->astcBlock) {
-            out["block"] = std::to_string(values->block);
-        }
-        if (values->maxSize != preset->maxSize) {
-            out["maxSize"] = std::to_string(values->maxSize);
-        }
-        if (values->generateMip != preset->generateMip) {
-            out["generateMip"] = values->generateMip ? "true" : "false";
-        }
-        return out;
-    }
-
-    void AuroraImageBuilder::LoadConfig(const FileSystemPtr &cfg)
-    {
-        if (cfg == nullptr) {
-            return;
-        }
-        auto file = cfg->OpenFile(FilePath("image_build_presets.json"));
-        if (!file) {
-            LOG_W(TAG, "image_build_presets.json not found; using fallback config");
-            return;
-        }
-
-        auto             archive = file->ReadAsArchive();
-        JsonInputArchive json(*archive);
-        presets.LoadJson(json);
-        LOG_I(TAG, "loaded %u image build bundles (default '%s')", static_cast<uint32_t>(presets.bundles.size()), presets.defaultBundle.c_str());
-    }
-
-    namespace {
 
         void ResizeToLimit(const cook::ImageObjectPtr &image, uint32_t maxSize)
         {
@@ -299,61 +153,70 @@ namespace sky::aurora {
                     LOG_I(TAG, "  emit uncompressed: format=%u mips=%u", static_cast<uint32_t>(pixelFormat), static_cast<uint32_t>(image->mips.size()));
                 }
                 cook::WriteImageAsset(*image, assetType, out);
-                if (isLdr8 && (pixelFormat == PixelFormat::RGBA8_UNORM || pixelFormat == PixelFormat::RGBA8_SRGB))
+                if (isLdr8 && (pixelFormat == PixelFormat::RGBA8_UNORM || pixelFormat == PixelFormat::RGBA8_SRGB)) {
                     out.format = pixelFormat;
+                }
             }
             return true;
         }
 
     } // namespace
 
+    std::string_view AuroraImageBuilder::QueryType(const std::string &) const
+    {
+        return AssetTraits<Texture>::ASSET_TYPE;
+    }
+
+    const TypeInfoRT *AuroraImageBuilder::GetSettingsType() const
+    {
+        return TypeInfoObj<cook::ImageCookSettings>::Get()->RtInfo();
+    }
+
+    bool AuroraImageBuilder::ValidateSettings(const Any &settings, std::string &error) const
+    {
+        const auto *cfg = settings.GetAsConst<cook::ImageCookSettings>();
+        if (cfg == nullptr) {
+            error = "Image cook settings type mismatch";
+            return false;
+        }
+        return cook::ValidateImageCookSettings(*cfg, error);
+    }
+
     void AuroraImageBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
+        result.error.clear();
 
-        std::string                   bundleKey;
-        const std::string            &resolveKey = request.bundle.empty() ? request.target : request.bundle;
-        const cook::ImageBuildConfig *resolved   = presets.Resolve(resolveKey, bundleKey);
-        if (resolved == nullptr) {
-            LOG_E(TAG, "no image build config for bundle '%s'", resolveKey.c_str());
-            result.error = "no image build config for bundle '" + resolveKey + "'";
-            return;
-        }
-
-        // Overlay the per-asset sparse override on the bundle preset (unset keys keep the preset).
-        cook::ImageBuildConfig config = *resolved;
-        config.ApplyOverride(request.settings);
-
-        LOG_I(TAG, "cook texture '%s': target='%s' bundle='%s' overrides=%u", request.assetInfo->path.GetStr().c_str(), request.target.c_str(),
-              bundleKey.c_str(), static_cast<uint32_t>(request.settings.size()));
-        LOG_I(TAG, "  config: encode=%s srgb=%d quality=%s block=%u maxSize=%u generateMip=%d", EncodeName(config.encode), config.srgb ? 1 : 0,
-              QualityName(config.quality), config.astcBlock, config.maxSize, config.generateMip ? 1 : 0);
-
-        std::vector<uint8_t> bytes;
-        if (request.file == nullptr) {
-            LOG_E(TAG, "no source file for %s", request.assetInfo->path.GetStr().c_str());
+        if (!request.assetInfo || request.file == nullptr) {
             result.error = "no source file";
             return;
         }
+
+        cook::ImageCookSettings config;
+        if (!ResolveRequestSettings(request, config, result.error)) {
+            return;
+        }
+
+        LOG_I(TAG, "cook texture '%s': target='%s' overrides=%u", request.assetInfo->path.GetStr().c_str(), request.target.c_str(),
+              static_cast<uint32_t>(request.settings.size()));
+        LOG_I(TAG, "  config: encode=%s srgb=%d quality=%s block=%u maxSize=%u generateMip=%d", EncodeName(config.encode), config.srgb ? 1 : 0,
+              QualityToken(config.quality), config.block, config.maxSize, config.generateMip ? 1 : 0);
+
+        std::vector<uint8_t> bytes;
         if (!request.file->ReadBin(bytes) || bytes.empty()) {
             LOG_E(TAG, "failed to read source %s", request.assetInfo->path.GetStr().c_str());
             result.error = "failed to read source";
             return;
         }
 
-        auto *manager = AssetManager::Get();
-        auto  asset   = std::static_pointer_cast<Asset<Texture>>(
-            manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<Texture>::ASSET_TYPE.data())));
+        auto asset = CreateProduct<Texture>(request, result);
         if (!asset) {
-            LOG_E(TAG, "failed to create texture asset %s", request.assetInfo->uuid.ToString().c_str());
-            result.error = "failed to create texture asset";
             return;
         }
 
         const std::string &ext       = request.assetInfo->ext;
         auto              &imageData = asset->Data();
 
-        // 1) Source decode.
         cook::CookImageSource source;
         if (ext == ".ktx") {
             if (!cook::LoadKtx(bytes, source)) {
@@ -374,15 +237,10 @@ namespace sky::aurora {
             LOG_I(TAG, "  decode '%s': %ux%u", ext.c_str(), image->width, image->height);
         }
 
-        // 2) Already block compressed (KTX with BC/ASTC payload): pass through.
         if (source.precompressed) {
             imageData = source.asset;
             CommitImageBulk(*asset);
-            if (const auto saved = manager->SaveAsset(asset, bundleKey, request.publication); !saved) {
-                result.error = saved.Describe();
-                return;
-            }
-            result.retCode = AssetBuildRetCode::SUCCESS;
+            FinishProduct(asset, request, result);
             return;
         }
 
@@ -398,7 +256,6 @@ namespace sky::aurora {
         }
 #endif
 
-        // 3) Limit resolution, (4) generate the mip chain, (5) compress / emit.
         ResizeToLimit(image, config.maxSize);
         if (config.generateMip) {
             image = GenerateMipChain(image, config.srgb);
@@ -408,12 +265,10 @@ namespace sky::aurora {
         }
 
         CommitImageBulk(*asset);
-        if (const auto saved = manager->SaveAsset(asset, bundleKey, request.publication); !saved) {
-            result.error = saved.Describe();
-            return;
+        FinishProduct(asset, request, result);
+        if (result.retCode == AssetBuildRetCode::SUCCESS) {
+            LOG_I(TAG, "  saved texture '%s' target='%s'", request.assetInfo->path.GetStr().c_str(), request.target.c_str());
         }
-        result.retCode = AssetBuildRetCode::SUCCESS;
-        LOG_I(TAG, "  saved texture '%s' bundle='%s'", request.assetInfo->path.GetStr().c_str(), bundleKey.c_str());
     }
 
 } // namespace sky::aurora

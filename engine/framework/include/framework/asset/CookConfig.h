@@ -4,30 +4,52 @@
 
 #pragma once
 
+#include <core/file/FileSystem.h>
 #include <framework/asset/AssetCommon.h>
+
 #include <map>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace sky {
 
-    // Orthogonal cook target definition (platform / quality tier, optional inheritance & domain settings).
-    struct CookTarget {
-        ProductBundleKey                                          bundle = "common";
-        std::string                                               platform;
-        std::string                                               extends;
-        std::map<std::string, std::map<std::string, std::string>> domainSettings;
+    class AssetBuilder;
+
+    struct ShaderTargetConfig {
+        std::vector<std::string> targets;
+        std::string              spirv;
     };
 
-    // Project-level cook configuration (Target x Bundle) plus per-asset manifest overrides.
+    // Concrete or abstract cook target definition with acyclic extends inheritance and typed domain JSON blocks.
+    struct CookTarget {
+        std::string                        name;
+        std::string                        extends;
+        bool                               isAbstract = false;
+        ShaderTargetConfig                 shader;
+        std::map<std::string, std::string> domainJson; // lower(domain) -> JSON object text
+    };
+
+    // Unified cook target configuration loaded from engine + project `configs/cook_targets.jsonc`.
     class CookConfig {
     public:
+        static constexpr const char *CONFIG_FILENAME = "cook_targets.jsonc";
+
         CookConfig() = default;
 
-        // Project-level `configs/asset_cook.jsonc` or `configs/asset_build_presets.json` (JSONC).
-        // Failed parses leave existing state unchanged.
-        bool Parse(const std::string &text);
+        // Parse a complete `cook_targets.jsonc` document transactionally (failed parses preserve prior state).
+        bool Parse(std::string_view text, std::string *error = nullptr);
+
+        // Deep-merge a project overlay `cook_targets.jsonc` on top of existing targets transactionally.
+        bool MergeOverlay(std::string_view text, std::string *error = nullptr);
+
+        // Load engine baseline `cook_targets.jsonc` (if present) and deep-merge optional project `cook_targets.jsonc`.
+        bool LoadLayered(const FileSystemPtr &engineConfigs, const FileSystemPtr &projectConfigs, std::string *error = nullptr);
+
+        // Validate every concrete target's domain JSON blocks against registered builders' reflected settings types.
+        bool ValidateDomains(const std::vector<std::unique_ptr<AssetBuilder>> &builders, std::string &error) const;
 
         void SetActivePlatform(std::string platform)
         {
@@ -38,51 +60,41 @@ namespace sky {
             return activePlatform;
         }
 
-        std::string       ResolveTargetForPlatform(const std::string &platform) const;
-        const CookTarget *FindTarget(const std::string &name) const;
+        const CookTarget *FindTarget(std::string_view name) const;
+        std::string       ResolveCanonicalTarget(std::string_view name) const;
+        bool              IsConcreteTarget(std::string_view name) const;
 
-        // Effective domain settings for a target after applying its `extends` inheritance chain.
-        std::map<std::string, std::string> ResolveTargetDomainSettings(const std::string &targetName, const std::string &domain) const;
+        // Effective shader target config after applying `extends` inheritance root->leaf.
+        ShaderTargetConfig ResolveShaderConfig(std::string_view targetName) const;
 
-        // assetCookJson: the optional `cook` block from the asset manifest entry.
+        // Effective domain JSON object text after merging `extends` chain root->leaf for `domain`.
+        bool ResolveMergedDomainJson(std::string_view targetName, std::string_view domain, std::string &outJson, std::string *error = nullptr) const;
+
+        // Resolve primary target for an asset (`cook.targets[0]` else canonical activePlatform).
         std::string ResolveTarget(const std::string &assetCookJson) const;
 
-        // All targets to emit for an asset: the asset's override list, else the project's declared
-        // targets, else the platform's preset bundles.
+        // Resolve all concrete targets to cook for an asset given optional requested target/platform.
         std::vector<std::string> GetTargets(const std::string &assetCookJson) const;
-        std::vector<std::string> GetTargets(const std::string &assetCookJson, const std::string &platform) const;
+        std::vector<std::string> GetTargets(const std::string &assetCookJson, const std::string &targetOrPlatform) const;
 
-        // Product bundle a target resolves to (`targets[name].bundle`), or the target name itself.
-        std::string ResolveBundleForTarget(const std::string &target) const;
-
-        // Per-setting override for a target/bundle from the asset's `cook.settings[target]` (flat scalars only).
+        // Per-asset `cook.settings[target]` sparse scalar override map (canonicalized key lookup).
         std::map<std::string, std::string> GetTargetSettings(const std::string &assetCookJson, const std::string &target) const;
 
-        // Target domainSettings (with `extends` inheritance) overlaid with per-asset `cook.settings[target]`.
-        std::map<std::string, std::string>
-        GetEffectiveTargetSettings(const std::string &assetCookJson, const std::string &target, const std::string &domain) const;
+        // Per-asset `cook.settings[target]` raw JSON object text (preserves typed JSON values).
+        bool GetTargetSettingsJson(const std::string &assetCookJson, const std::string &target, std::string &outJson) const;
 
-        const std::vector<std::string> &GetBundles() const
+        // Concrete cookable targets in sorted order.
+        std::vector<std::string> GetConcreteTargets() const;
+
+        bool Empty() const
         {
-            return bundles;
+            return targets.empty();
         }
-        // Bundles for a platform preset (case-insensitive platform lookup).
-        std::vector<std::string> GetPresetBundles(const std::string &platform) const;
-
-        // Bundles for a distribution (export-preset name).
-        std::vector<std::string> GetDistributionBundles(const std::string &distribution) const;
-
-        // Declared target names in deterministic sorted order.
-        std::vector<std::string> GetDeclaredTargets() const;
 
     private:
-        std::string                                               activePlatform;
-        std::unordered_map<std::string, std::string>              platformTargets; // lower(platform) -> target name
-        std::map<std::string, CookTarget>                         targets;         // target name -> definition
-        std::unordered_map<std::string, std::string>              targetLookup;    // lower(target) -> canonical name
-        std::vector<std::string>                                  bundles;         // all product bundles
-        std::unordered_map<std::string, std::vector<std::string>> presets;         // lower(platform) -> bundles
-        std::unordered_map<std::string, std::vector<std::string>> distributions;   // distribution -> bundles
+        std::string                                  activePlatform;
+        std::map<std::string, CookTarget>            targets;      // canonical target name -> definition
+        std::unordered_map<std::string, std::string> targetLookup; // lower(name) -> canonical name
     };
 
 } // namespace sky

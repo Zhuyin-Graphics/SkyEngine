@@ -99,12 +99,12 @@ TEST(AssetProductPaths, ProductIndexesRejectConflictingLogicalIdentities)
                                                 std::string("worlds/main.world") + '\0' + "hidden"};
     const auto                     bundle = [&](const char *name, const Uuid &id) {
         const FileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root / name));
-        ProductIndex        index;
-        index.Upsert("worlds/main.world", id);
+        AssetCatalog        catalogFile;
+        catalogFile.UpsertPath("worlds/main.world", id, "World");
         for (const auto &path : invalidPaths) {
-            index.Upsert(path, id);
+            catalogFile.UpsertPath(path, id, "World");
         }
-        EXPECT_TRUE(ProductIndex::SaveAtomic(filesystem, index));
+        EXPECT_TRUE(AssetCatalog::SaveAtomic(filesystem, catalogFile));
         return new AssetProductBundle(filesystem, name);
     };
     AssetManager manager;
@@ -149,6 +149,11 @@ namespace {
             root      = temp / ("sky-asset-scan-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
             workspace = root / "project" / "assets";
             engine    = root / "engine" / "assets";
+            ASSERT_TRUE(std::filesystem::create_directories(workspace, error));
+            ASSERT_FALSE(error);
+            ASSERT_TRUE(std::filesystem::create_directories(engine, error));
+            ASSERT_FALSE(error);
+            database.SetLockFileSystem(NativeFileSystem::Create(FilePath(root / "project" / ".sky" / "locks")));
             database.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
             database.SetEngineFs(new NativeFileSystem(FilePath(engine.parent_path())));
             std::ofstream(workspace / "scene.world") << "{}";
@@ -205,20 +210,27 @@ namespace {
         EXPECT_EQ(restored->uuid, id);
     }
 
-    TEST_F(AssetScanTest, FailedMigrationRestoresOrdinaryReadOnlyMountBehavior)
+    TEST_F(AssetScanTest, ReadOnlyMountDerivesCanonicalIdentityAndSupportsAddMount)
     {
         std::error_code error;
-        ASSERT_TRUE(std::filesystem::remove(engine, error));
+        const auto      pluginDir = root / "plugin" / "assets";
+        ASSERT_TRUE(std::filesystem::create_directories(pluginDir / "sub", error));
         ASSERT_FALSE(error);
-        EXPECT_FALSE(database.MigrateLegacyIdentity().Succeeded());
-        EXPECT_TRUE(database.GetSources().empty());
-        ASSERT_TRUE(std::filesystem::create_directory(engine, error));
-        ASSERT_FALSE(error);
+        std::ofstream(pluginDir / "sub" / "item.world") << "{}";
         std::ofstream(engine / "engine.world") << "{}";
-        EXPECT_TRUE(database.RebuildCacheFromScan().Succeeded());
-        EXPECT_NE(database.FindAsset(FilePath("engine.world")), nullptr);
+
+        ASSERT_TRUE(database.AddMount(AssetMount{"plugin", "Plugin", false}, new NativeFileSystem(FilePath(pluginDir))));
+        EXPECT_FALSE(database.AddMount(AssetMount{"plugin", "Duplicate", false}, new NativeFileSystem(FilePath(pluginDir))));
+        EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
+
+        const auto engineSrc = database.FindAsset("engine", FilePath("engine.world"));
+        const auto pluginSrc = database.FindAsset("plugin", FilePath("sub/item.world"));
+        ASSERT_NE(engineSrc, nullptr);
+        ASSERT_NE(pluginSrc, nullptr);
+        EXPECT_NE(engineSrc->uuid, pluginSrc->uuid);
         EXPECT_FALSE(std::filesystem::exists(engine / "assets.jsonl", error));
-        EXPECT_FALSE(error);
+        EXPECT_FALSE(std::filesystem::exists(pluginDir / "sub" / "assets.jsonl", error));
+        EXPECT_FALSE(std::filesystem::exists(workspace / "assets.jsonl.lock", error));
     }
 
     TEST_F(AssetScanTest, BusyLoadDoesNotPublishCachedSourcesAndRetryRestoresIdentity)
@@ -232,7 +244,8 @@ namespace {
         ASSERT_NE(live, nullptr);
 
         FileLockPtr writer;
-        ASSERT_TRUE(database.GetWorkSpaceFs()->AcquireFileLock("assets.jsonl.lock", writer));
+        ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, writer));
+        EXPECT_FALSE(std::filesystem::exists(workspace / "assets.jsonl.lock"));
         const auto failed = database.Load();
         EXPECT_FALSE(failed.Succeeded());
         EXPECT_FALSE(database.Exists(id));
@@ -263,17 +276,19 @@ namespace {
             }
             mutable std::function<void()> beforeLock;
         };
-        CounterPtr<InterleavedFileSystem> filesystem = new InterleavedFileSystem(FilePath(workspace));
-        database.SetWorkSpaceFs(filesystem);
+        CounterPtr<InterleavedFileSystem> lockFilesystem = new InterleavedFileSystem(FilePath(root / "project" / ".sky" / "locks"));
+        database.SetLockFileSystem(lockFilesystem);
+        database.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
         const auto owner = database.RegisterAsset("scene.world", false);
         ASSERT_NE(owner, nullptr);
         database.Save();
         database.Reset();
         AssetDataBase worker;
+        worker.SetLockFileSystem(new NativeFileSystem(FilePath(root / "project" / ".sky" / "locks")));
         worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
         ASSERT_NE(worker.RegisterAsset("scene.world", false), nullptr);
         GeneratedAssetManifest children;
-        filesystem->beforeLock = [&] {
+        lockFilesystem->beforeLock = [&] {
             EXPECT_FALSE(database.Exists(owner->uuid));
             const std::array<GeneratedAssetDescriptor, 1> requested{{{"child", "World"}}};
             ASSERT_TRUE(worker.UpdateGeneratedProducts(owner->uuid, requested, {}, children));
@@ -364,7 +379,7 @@ public:
         return ext;
     }
 
-    std::vector<std::pair<std::string, std::string>> DescribeSettings(const ProductBundleKey &) const override
+    std::vector<std::pair<std::string, std::string>> DescribeSettings(const CookConfig &, const std::string &, const BuildSettingsOverride &) const override
     {
         return {{"encode", "BC7"}, {"srgb", "true"}};
     }
@@ -423,14 +438,14 @@ struct sky::AssetTraits<BulkData> {
     static constexpr std::string_view ASSET_TYPE = "Bulk";
 };
 
+struct T2CookSettings {
+    int extVal = 0;
+};
+
 class TestBuilder1 : public AssetBuilder {
 public:
     TestBuilder1()           = default;
     ~TestBuilder1() override = default;
-
-    struct Config {
-        int extVal = 0;
-    };
 
     const std::vector<std::string> &GetExtensions() const override
     {
@@ -438,50 +453,30 @@ public:
         return ext;
     }
 
-    std::string GetDefaultBundle() const
+    std::string_view GetSettingsDomain() const override
     {
-#if WIN32
-        auto type = PlatformType::Windows;
-#else
-        auto type = PlatformType::MacOS;
-#endif
-        auto iter = defaultBundles.find(type);
-        SKY_ASSERT(iter != defaultBundles.end());
-        return iter->second;
+        return "t2";
     }
 
-    void LoadConfig(const FileSystemPtr &cfg) override
+    const TypeInfoRT *GetSettingsType() const override
     {
-        auto             archive = cfg->OpenFile("asset_cfg_t2.json")->ReadAsArchive();
-        JsonInputArchive json(*archive);
+        return TypeInfoObj<T2CookSettings>::Get()->RtInfo();
+    }
 
-        json.Start("t2");
+    Any MakeDefaultSettings() const override
+    {
+        return Any(T2CookSettings{});
+    }
 
-        json.ForEachMember([this, &json](const std::string &key) {
-            auto &cfg = configs[key];
-            json.Start(key);
-
-            json.Start("extVal");
-            cfg.extVal = json.LoadInt();
-            json.End();
-
-            json.End();
-        });
-
-        json.End();
-
-        json.Start("defaultBundles");
-
-        json.ForEachMember([&json, this](const std::string &key) {
-            json.Start(key);
-            auto platformType = Platform::GetPlatformTypeByName(key);
-            if (platformType != PlatformType::UNDEFINED) {
-                defaultBundles[platformType] = json.LoadString();
-            }
-            json.End();
-        });
-
-        json.End();
+    std::string GetDefaultTarget() const
+    {
+#if WIN32
+        return "windows";
+#elif __APPLE__
+        return "macos";
+#else
+        return "linux";
+#endif
     }
 
     void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
@@ -489,8 +484,9 @@ public:
         auto             archive = request.file->ReadAsArchive();
         JsonInputArchive json(*archive);
 
-        auto *am      = AssetManager::Get();
-        auto *builder = AssetBuilderManager::Get()->QueryBuilder(request.assetInfo->ext);
+        auto      *am      = AssetManager::Get();
+        auto      *builder = AssetBuilderManager::Get()->QueryBuilder(request.assetInfo->ext);
+        const auto target  = request.target.empty() ? GetDefaultTarget() : request.target;
         if (builder != nullptr && builder->QueryType(request.assetInfo->ext) == AssetTraits<T1Data>::ASSET_TYPE) {
             auto asset = std::static_pointer_cast<Asset<T1Data>>(am->CreateBuildAsset(request.assetInfo->uuid, Name("T1")));
 
@@ -498,7 +494,7 @@ public:
             json.Start("val");
             data.v = json.LoadInt();
 
-            if (const auto status = am->SaveAsset(asset, "common"); !status) {
+            if (const auto status = am->SaveAsset(asset, target); !status) {
                 result.retCode = AssetBuildRetCode::FAILED;
                 result.error   = status.message;
                 return;
@@ -511,18 +507,24 @@ public:
             json.Start("val");
             data.v = static_cast<float>(json.LoadDouble());
 
-            auto target = request.target.empty() ? GetDefaultBundle() : request.target;
-
-            auto iter = configs.find(target);
-            if (iter != configs.end()) {
-                data.extVal = iter->second.extVal;
-                if (const auto status = am->SaveAsset(asset, target); !status) {
-                    result.retCode = AssetBuildRetCode::FAILED;
-                    result.error   = status.message;
-                    return;
+            T2CookSettings cfg;
+            if (const auto *resolved = request.resolvedSettings.GetAsConst<T2CookSettings>(); resolved != nullptr) {
+                cfg = *resolved;
+            } else {
+                const auto  cookCfg = AssetBuilderManager::Get()->GetCookConfig();
+                std::string err;
+                const auto  anyCfg = MakeSettings(cookCfg, target, request.settings, &err);
+                if (const auto *parsed = anyCfg.GetAsConst<T2CookSettings>(); parsed != nullptr) {
+                    cfg = *parsed;
                 }
-                result.retCode = AssetBuildRetCode::SUCCESS;
             }
+            data.extVal = cfg.extVal;
+            if (const auto status = am->SaveAsset(asset, target); !status) {
+                result.retCode = AssetBuildRetCode::FAILED;
+                result.error   = status.message;
+                return;
+            }
+            result.retCode = AssetBuildRetCode::SUCCESS;
         }
     }
 
@@ -530,10 +532,6 @@ public:
     {
         return ext == ".t1" ? AssetTraits<T1Data>::ASSET_TYPE : AssetTraits<T2Data>::ASSET_TYPE;
     }
-
-private:
-    std::unordered_map<std::string, Config>       configs;
-    std::unordered_map<PlatformType, std::string> defaultBundles;
 };
 
 class TestBuilder2 : public AssetBuilder {
@@ -572,7 +570,8 @@ public:
         asset->AddDependencies(p1Asset->uuid);
         asset->AddDependencies(p2Asset->uuid);
 
-        if (const auto status = am->SaveAsset(asset, "common"); !status) {
+        const auto target = request.target.empty() ? AssetBuilderManager::Get()->GetCookConfig().ResolveTarget({}) : request.target;
+        if (const auto status = am->SaveAsset(asset, target); !status) {
             result.retCode = AssetBuildRetCode::FAILED;
             result.error   = status.message;
             return;
@@ -604,7 +603,12 @@ public:
 
         context->Register<T3Data>("T3Data").Member<&T3Data::t1>("t1").Member<&T3Data::t2>("t2");
 
+        context->Register<T2CookSettings>("T2CookSettings").Member<&T2CookSettings::extVal>("extVal");
+
         context->Register<BulkData>("BulkData").Member<&BulkData::magic>("magic").Member<&BulkData::offset>("offset").Member<&BulkData::size>("size");
+
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(PROJECT_ROOT) / "Intermediate" / "cooked", ec);
 
         NativeFileSystemPtr projectFs = new NativeFileSystem(PROJECT_ROOT);
         AssetDataBase::Get()->SetEngineFs(new NativeFileSystem(ENGINE_ROOT));
@@ -614,8 +618,15 @@ public:
         AssetBuilderManager::Get()->RegisterBuilder(new TestBuilder1());
         AssetBuilderManager::Get()->RegisterBuilder(new TestBuilder2());
 
-        ASSERT_TRUE(AssetBuilderManager::Get()->SetWorkSpaceFs(projectFs));
-        AssetBuilderManager::Get()->LoadBuildConfigs(projectFs->CreateSubSystem("configs", false));
+        std::string cookErr;
+        ASSERT_TRUE(AssetBuilderManager::Get()->SetWorkSpaceFs(projectFs, &cookErr)) << cookErr;
+#if WIN32
+        AssetBuilderManager::Get()->SetActivePlatform("windows");
+#elif __APPLE__
+        AssetBuilderManager::Get()->SetActivePlatform("macos");
+#else
+        AssetBuilderManager::Get()->SetActivePlatform("linux");
+#endif
 
         AssetManager::Get()->RegisterAssetHandler<T1Data>();
         AssetManager::Get()->RegisterAssetHandler<T2Data>();
@@ -630,6 +641,23 @@ public:
 
 TEST_F(AssetManagerTest, BuilderTest)
 {
+    auto *abm = AssetBuilderManager::Get();
+#if WIN32
+    constexpr const char *activeTarget = "windows";
+    constexpr int         expectedExt  = 3;
+#elif __APPLE__
+    constexpr const char *activeTarget = "macos";
+    constexpr int         expectedExt  = 4;
+#else
+    constexpr const char *activeTarget = "linux";
+    constexpr int         expectedExt  = 4;
+#endif
+    const auto cfg = abm->GetCookConfig();
+    ASSERT_NE(cfg.FindTarget(activeTarget), nullptr) << "CookConfig missing target " << activeTarget;
+    const auto baseline = abm->MakeBuilderBaselineSettings(".t2", activeTarget);
+    ASSERT_NE(baseline.GetAsConst<T2CookSettings>(), nullptr);
+    ASSERT_EQ(baseline.GetAsConst<T2CookSettings>()->extVal, expectedExt);
+
     auto *db = AssetDataBase::Get();
     EXPECT_TRUE(db->Load().Succeeded());
     auto src = db->RegisterAsset("framework/data/test_asset.t3");
@@ -740,54 +768,14 @@ TEST_F(AssetManagerTest, MountProvenanceTest)
     fs::remove_all(projRoot);
 }
 
-TEST_F(AssetManagerTest, MigrateLegacyIdentityTest)
-{
-    namespace fs = std::filesystem;
-
-    const fs::path root = "migrate_tmp";
-    fs::remove_all(root);
-    fs::create_directories(root / "assets" / "framework" / "data");
-    {
-        std::ofstream out(root / "assets" / "framework" / "data" / "m.t3");
-        out << "{}";
-    }
-
-    auto *db = AssetDataBase::Get();
-    db->Reset();
-    db->SetWorkSpaceFs((new NativeFileSystem(root.string()))->CreateSubSystem("assets", true));
-
-    // Migration seeds the legacy (bundle, path) UUID reproduced via the mount->legacy bundle mapping.
-    EXPECT_TRUE(db->MigrateLegacyIdentity().Succeeded());
-
-    auto src = db->FindAsset(FilePath("framework/data/m.t3"));
-    ASSERT_NE(src, nullptr);
-
-    uint32_t hash = 0;
-    HashCombine32(hash, 2u); // legacy SourceAssetBundle::WORKSPACE ordinal
-    HashCombine32(hash, Fnv1a32(src->path.GetStr()));
-    EXPECT_TRUE(src->uuid == Uuid::CreateWithSeed(hash));
-
-    // Idempotent: re-running the migration keeps the same identity.
-    EXPECT_TRUE(db->MigrateLegacyIdentity().Succeeded());
-    EXPECT_TRUE(db->FindAsset(FilePath("framework/data/m.t3"))->uuid == src->uuid);
-
-    // Restore the suite fixture's mounts for the remaining tests.
-    db->Reset();
-    NativeFileSystemPtr fixtureProjectFs = new NativeFileSystem(PROJECT_ROOT);
-    db->SetEngineFs(new NativeFileSystem(ENGINE_ROOT));
-    db->SetWorkSpaceFs(fixtureProjectFs->CreateSubSystem("assets", true));
-
-    fs::remove_all(root);
-}
-
 TEST_F(AssetManagerTest, BuilderSettingsTest)
 {
     auto *manager = AssetBuilderManager::Get();
 
-    // A builder without an override reports no settings (default empty).
-    EXPECT_TRUE(manager->GetBuilderSettings(".t1", "common").empty());
+    // A builder without reflected settings reports no settings (default empty).
+    EXPECT_TRUE(manager->GetBuilderSettings(".t3", "windows").empty());
     // Unknown extension reports no settings.
-    EXPECT_TRUE(manager->GetBuilderSettings(".unknown", "common").empty());
+    EXPECT_TRUE(manager->GetBuilderSettings(".unknown", "windows").empty());
 
     auto *builder = new SettingsBuilder();
     manager->RegisterBuilder(builder);
@@ -939,7 +927,8 @@ TEST_F(AssetManagerTest, LoadFromProductsOnlyTest)
     const Uuid id = src->uuid;
 
     // Produce the product on disk (cook) without ever loading it through the asset loader.
-    AssetBuilderManager::Get()->RequestCook(id, "common");
+    const auto activeTarget = AssetBuilderManager::Get()->GetCookConfig().ResolveTarget({});
+    AssetBuilderManager::Get()->RequestCook(id, activeTarget);
     AssetExecutor::Get()->WaitForAll();
 
     // Drop the source file and the source catalog: the product alone must load (no source fallback).
@@ -978,8 +967,6 @@ TEST_F(AssetManagerTest, OnDemandInProcessCookTest)
     auto src = db->RegisterAsset(path, false);
     ASSERT_NE(src, nullptr);
     const Uuid id = src->uuid;
-
-    AssetManager::Get()->SetCookRunner(nullptr);
 
     auto asset = AssetManager::Get()->LoadAsset<T1Data>(id);
     ASSERT_NE(asset, nullptr);
@@ -1077,11 +1064,12 @@ TEST_F(AssetManagerTest, MultiTargetTest)
     std::filesystem::remove_all(bundleRoot);
     NativeFileSystemPtr taFs = new NativeFileSystem(FilePath((bundleRoot / "ta").string()));
     NativeFileSystemPtr tbFs = new NativeFileSystem(FilePath((bundleRoot / "tb").string()));
-    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(taFs, "ta"));
-    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(tbFs, "tb"));
+    AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(taFs, "ta"));
+    AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(tbFs, "tb"));
 
+    const auto savedCookConfig = AssetBuilderManager::Get()->GetCookConfig();
     CookConfig config;
-    ASSERT_TRUE(config.Parse(R"({"targets":{"ta":{"bundle":"ta"},"tb":{"bundle":"tb"}}})"));
+    ASSERT_TRUE(config.Parse(R"({"targets":{"ta":{},"tb":{}}})"));
     AssetBuilderManager::Get()->SetCookConfig(config);
 
     const std::string path = "framework/data/multi.mt";
@@ -1103,12 +1091,12 @@ TEST_F(AssetManagerTest, MultiTargetTest)
     db->BuildAllTargets(src->uuid);
     AssetExecutor::Get()->WaitForAll();
 
-    ProductIndex taIndex;
-    ProductIndex tbIndex;
-    ASSERT_TRUE(ProductIndex::Load(taFs, taIndex));
-    ASSERT_TRUE(ProductIndex::Load(tbFs, tbIndex));
-    EXPECT_TRUE(taIndex.Find("framework/data/multi.mt"));
-    EXPECT_TRUE(tbIndex.Find("framework/data/multi.mt"));
+    AssetCatalog taCatalog;
+    AssetCatalog tbCatalog;
+    ASSERT_TRUE(AssetCatalog::Load(taFs, taCatalog));
+    ASSERT_TRUE(AssetCatalog::Load(tbFs, tbCatalog));
+    EXPECT_TRUE(taCatalog.FindPath("framework/data/multi.mt"));
+    EXPECT_TRUE(tbCatalog.FindPath("framework/data/multi.mt"));
 
     auto asset = AssetManager::Get()->LoadAsset<MAggData>(src->uuid);
     ASSERT_NE(asset, nullptr);
@@ -1116,7 +1104,7 @@ TEST_F(AssetManagerTest, MultiTargetTest)
     EXPECT_TRUE(asset->IsLoaded());
     EXPECT_EQ(asset->Data().v, 5);
 
-    AssetBuilderManager::Get()->SetCookConfig(CookConfig{});
+    AssetBuilderManager::Get()->SetCookConfig(savedCookConfig);
     std::filesystem::remove_all(bundleRoot);
 
     auto root = db->GetWorkSpaceFs()->GetPath().GetStr();
@@ -1321,7 +1309,7 @@ TEST_F(AssetManagerTest, BulkRoundTripTest)
     const auto bundleRoot = std::filesystem::temp_directory_path() / "sky_bulk_test";
     std::filesystem::remove_all(bundleRoot);
     NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath((bundleRoot / "b").string()));
-    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, "bulk"));
+    AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(bundleFs, "bulk"));
 
     const std::string path = "framework/data/bulk.bulk";
     auto              file = db->CreateOrOpenFile(FilePath{FilePath(path)});
@@ -1376,7 +1364,7 @@ TEST_F(AssetManagerTest, NoBulkRoundTripTest)
     const auto bundleRoot = std::filesystem::temp_directory_path() / "sky_nobulk_test";
     std::filesystem::remove_all(bundleRoot);
     NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath((bundleRoot / "b").string()));
-    AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(bundleFs, "nobulk"));
+    AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(bundleFs, "nobulk"));
 
     const std::string path = "framework/data/nobulk.bulk";
     auto              file = db->CreateOrOpenFile(FilePath{FilePath(path)});
@@ -1505,8 +1493,8 @@ TEST_F(AssetScanTest, DamagedDirectoryRetainsOnlyValidIdentitiesAndNeverSeeds)
     ASSERT_NE(scene, nullptr);
     EXPECT_EQ(scene->uuid, id);
     EXPECT_EQ(database.FindAsset("missing.world"), nullptr);
-    const auto migration = database.MigrateLegacyIdentity();
-    EXPECT_FALSE(migration.Complete());
+    const auto rescan = database.RebuildCacheFromScan();
+    EXPECT_FALSE(rescan.Complete());
     std::ifstream input(workspace / "assets.jsonl");
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), bytes);
 }
@@ -1576,7 +1564,13 @@ TEST_F(AssetScanTest, ScanReadsAndWritesPerDirectoryRatherThanPerAsset)
         for (const size_t files : {size_t{10}, size_t{100}, size_t{1000}}) {
             database.Reset();
             const auto                     batch      = workspace / (std::to_string(directories) + "-" + std::to_string(files));
+            const auto                     lockDir    = root / ("locks-" + std::to_string(directories) + "-" + std::to_string(files));
+            std::error_code                lockError;
+            std::filesystem::create_directories(lockDir, lockError);
+            ASSERT_FALSE(lockError);
             CounterPtr<CountingFileSystem> filesystem = new CountingFileSystem(FilePath(batch));
+            CounterPtr<CountingFileSystem> lockFs     = new CountingFileSystem(FilePath(lockDir));
+            database.SetLockFileSystem(lockFs);
             database.SetWorkSpaceFs(filesystem);
             for (size_t directory = 0; directory < directories; ++directory) {
                 const auto      path = batch / std::to_string(directory);
@@ -1590,14 +1584,16 @@ TEST_F(AssetScanTest, ScanReadsAndWritesPerDirectoryRatherThanPerAsset)
             EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
             const auto cold = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
             EXPECT_LE(filesystem->reads, directories * 2);
-            EXPECT_EQ(filesystem->locks, directories * 2);
+            EXPECT_EQ(filesystem->locks, 0U);
+            EXPECT_EQ(lockFs->locks, directories * 2);
             EXPECT_EQ(filesystem->saves, directories);
-            filesystem->reads = filesystem->locks = filesystem->saves = 0;
-            const auto warmBegin                                      = std::chrono::steady_clock::now();
+            filesystem->reads = filesystem->locks = lockFs->locks = filesystem->saves = 0;
+            const auto warmBegin                                                      = std::chrono::steady_clock::now();
             EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
             const auto warm = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - warmBegin).count();
             EXPECT_EQ(filesystem->reads, directories);
-            EXPECT_EQ(filesystem->locks, directories);
+            EXPECT_EQ(filesystem->locks, 0U);
+            EXPECT_EQ(lockFs->locks, directories);
             EXPECT_EQ(filesystem->saves, 0U);
             std::cout << "SCAN_SCALE dirs=" << directories << " files_per_dir=" << files << " cold_us=" << cold << " warm_us=" << warm << '\n';
         }
@@ -1668,14 +1664,21 @@ TEST_F(AssetScanTest, LockedRereadPreservesWorkerGeneratedCommitAfterPlanningRea
     };
     const auto owner = database.RegisterAsset("scene.world", false);
     ASSERT_NE(owner, nullptr);
+    const auto      lockDir = root / ".sky" / "locks";
+    std::error_code lockError;
+    std::filesystem::create_directories(lockDir, lockError);
+    ASSERT_FALSE(lockError);
     AssetDataBase worker;
+    worker.SetLockFileSystem(new NativeFileSystem(FilePath(lockDir)));
     worker.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
     ASSERT_NE(worker.RegisterAsset("scene.world", false), nullptr);
-    CounterPtr<InterleavedFileSystem> filesystem = new InterleavedFileSystem(FilePath(workspace));
+    NativeFileSystemPtr               filesystem = new NativeFileSystem(FilePath(workspace));
+    CounterPtr<InterleavedFileSystem> lockFs     = new InterleavedFileSystem(FilePath(lockDir));
+    database.SetLockFileSystem(lockFs);
     database.SetWorkSpaceFs(filesystem);
     std::ofstream(workspace / "new.world") << "{}";
     GeneratedAssetManifest children;
-    filesystem->beforeLock = [&] {
+    lockFs->beforeLock = [&] {
         const std::array<GeneratedAssetDescriptor, 1> requested{{{"child", "World"}}};
         ASSERT_TRUE(worker.UpdateGeneratedProducts(owner->uuid, requested, {}, children));
     };
@@ -1710,4 +1713,55 @@ TEST_F(AssetScanTest, StaleCacheCannotHideManifestIdentityInAnotherDirectory)
     EXPECT_EQ(current->path, FilePath("a/current.world"));
     EXPECT_EQ(database.FindAsset("z/old.world"), nullptr);
     EXPECT_FALSE(std::filesystem::exists(workspace / "z" / "assets.jsonl"));
+}
+
+TEST_F(AssetScanTest, ConcurrentGatherPrepareRequestAndRegisterBuilderNoDeadlock)
+{
+    class NoopBuilder final : public AssetBuilder {
+    public:
+        void Request(const AssetBuildRequest &, AssetBuildResult &res) override
+        {
+            res.retCode = AssetBuildRetCode::SUCCESS;
+        }
+        const std::vector<std::string> &GetExtensions() const override
+        {
+            static const std::vector<std::string> exts = {".locktest"};
+            return exts;
+        }
+        std::string_view QueryType(const std::string &) const override
+        {
+            return "LockTestType";
+        }
+    };
+
+    std::ofstream(workspace / "item.locktest") << "payload";
+    const auto src = database.RegisterAsset("item.locktest", false);
+    ASSERT_NE(src, nullptr);
+
+    auto *abm = AssetBuilderManager::Get();
+    abm->RegisterBuilder(new NoopBuilder());
+
+    std::atomic<bool> stop{false};
+    std::thread       gatherThread([&]() {
+        for (int i = 0; i < 200; ++i) {
+            (void)database.Gather("LockTestType");
+        }
+    });
+    std::thread prepareThread([&]() {
+        for (int i = 0; i < 200; ++i) {
+            AssetBuildRequest req;
+            (void)abm->PrepareRequest(src->uuid, "macos", req);
+        }
+    });
+    std::thread builderThread([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            abm->RegisterBuilder(new NoopBuilder());
+            std::this_thread::yield();
+        }
+    });
+
+    gatherThread.join();
+    prepareThread.join();
+    stop.store(true, std::memory_order_release);
+    builderThread.join();
 }

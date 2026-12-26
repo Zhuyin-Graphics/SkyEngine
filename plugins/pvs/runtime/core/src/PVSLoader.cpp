@@ -2,85 +2,94 @@
 // Created by Zach Lee on 2026/2/23.
 //
 
-#include "framework/asset/AssetDataBase.h"
-#include "framework/asset/AssetManager.h"
-
 #include <pvs/PVSLoader.h>
 
 namespace sky {
-    bool PVSSectorProvider::LoadSector(const PVSSectorCoord &coord, PVSSector &outSector)
+
+    void PVSSector::Save(BinaryOutputArchive &bin) const
     {
-        FilePath sectorFile = basePath / FilePath(SectorFileName(coord));
-        const auto &fs = AssetDataBase::Get()->GetWorkSpaceFs();
-        auto file = fs->OpenFile(sectorFile);
-        if (file) {
-            auto archive = file->ReadAsArchive();
-            BinaryInputArchive bin(*archive);
-            outSector.Load(bin);
-            return true;
+        if (version != CURRENT_VERSION || cells.size() > MAX_CELLS || chunks.size() > MAX_CHUNKS || chunkSize > MAX_CHUNK_SIZE ||
+            static_cast<uint64_t>(chunks.size()) * chunkSize > MAX_TOTAL_BYTES || (!chunks.empty() && chunkSize == 0)) {
+            bin.Invalidate();
+            return;
         }
-        return false;
-    }
-
-    std::string PVSSectorProvider::HeaderFileName() noexcept
-    {
-        return "resource.data";
-    }
-
-    std::string PVSSectorProvider::SectorFileName(const PVSSectorCoord &coord) noexcept
-    {
-        std::stringstream ss;
-        ss << "PVS_Sector_" << coord.x << "_" << coord.y<< ".data";
-        return ss.str();
-    }
-
-    bool PVSSectorProvider::LoadHeader(PVSConfig& config)
-    {
-        FilePath headerPath = basePath / FilePath(HeaderFileName());
-        const auto &fs = AssetDataBase::Get()->GetWorkSpaceFs();
-        auto headerFile = fs->OpenFile(headerPath);
-        if (headerFile) {
-            auto archive = headerFile->ReadAsArchive();
-            BinaryInputArchive bin(*archive);
-            config.Load(bin);
-            return true;
+        for (const auto &chunk : chunks) {
+            if (chunkSize > 0 && chunk.storage == nullptr) {
+                bin.Invalidate();
+                return;
+            }
         }
-        return false;
-    }
 
-    bool PVSSectorWriter::WriteHeader(const PVSConfig &config)
-    {
-        const auto &fs = AssetDataBase::Get()->GetWorkSpaceFs();
-        fs->MakeDir(basePath);
+        bin.SaveValue(version);
+        bin.SaveValue(chunkSize);
 
-        FilePath headerPath = basePath / FilePath(PVSSectorProvider::HeaderFileName());
-        auto headerFile = fs->CreateOrOpenFile(headerPath);
-        if (headerFile) {
-            auto archive = headerFile->WriteAsArchive();
-            BinaryOutputArchive bin(*archive);
-            config.Save(bin);
-            return true;
+        bin.SaveValue(static_cast<uint32_t>(cells.size()));
+        if (!cells.empty()) {
+            bin.SaveValue(reinterpret_cast<const char *>(cells.data()), static_cast<uint32_t>(cells.size() * sizeof(PVSCell)));
         }
-        return false;
-    }
 
-    bool PVSSectorWriter::WriteSector(const PVSSectorCoord &coord, const PVSSector &sector)
-    {
-        const auto &fs = AssetDataBase::Get()->GetWorkSpaceFs();
-        fs->MakeDir(basePath);
-
-        FilePath sectorPath = basePath / FilePath(PVSSectorProvider::SectorFileName(coord));
-        auto sectorFile = fs->CreateOrOpenFile(sectorPath);
-        if (sectorFile) {
-            auto archive = sectorFile->WriteAsArchive();
-            BinaryOutputArchive bin(*archive);
-            sector.Save(bin);
-            return true;
+        bin.SaveValue(static_cast<uint32_t>(chunks.size()));
+        for (const auto &chunk : chunks) {
+            if (chunkSize > 0) {
+                bin.SaveValue(reinterpret_cast<const char *>(chunk.storage.get()), chunkSize);
+            }
         }
-        return false;
     }
 
-    void PVSLoader::Update(const Vector3& pos)
+    void PVSSector::Load(BinaryInputArchive &bin)
+    {
+        PVSSector candidate;
+        bin.LoadValue(candidate.version);
+        bin.LoadValue(candidate.chunkSize);
+        if (!bin.IsValid() || candidate.version != CURRENT_VERSION || candidate.chunkSize > MAX_CHUNK_SIZE) {
+            bin.Invalidate();
+            return;
+        }
+
+        uint32_t cellCount = 0;
+        if (!bin.LoadCheckedCount(cellCount, MAX_CELLS, sizeof(PVSCell))) {
+            return;
+        }
+        candidate.cells.resize(cellCount);
+        if (cellCount > 0) {
+            bin.LoadValue(reinterpret_cast<char *>(candidate.cells.data()), static_cast<uint32_t>(cellCount * sizeof(PVSCell)));
+        }
+        if (!bin.IsValid()) {
+            return;
+        }
+
+        uint32_t chunkCount = 0;
+        if (!bin.LoadCheckedCount(chunkCount, MAX_CHUNKS, candidate.chunkSize)) {
+            return;
+        }
+        const uint64_t totalChunkBytes = static_cast<uint64_t>(chunkCount) * candidate.chunkSize;
+        if ((chunkCount > 0 && candidate.chunkSize == 0) || totalChunkBytes > MAX_TOTAL_BYTES) {
+            bin.Invalidate();
+            return;
+        }
+        candidate.chunks.resize(chunkCount);
+        for (uint32_t i = 0; i < chunkCount; ++i) {
+            candidate.chunks[i].storage = std::make_unique<uint8_t[]>(candidate.chunkSize);
+            bin.LoadValue(reinterpret_cast<char *>(candidate.chunks[i].storage.get()), candidate.chunkSize);
+            if (!bin.IsValid()) {
+                return;
+            }
+        }
+
+        for (const auto &cell : candidate.cells) {
+            if (cell.chunkIndex == static_cast<uint16_t>(~0)) {
+                continue;
+            }
+            if (cell.chunkIndex >= chunkCount || cell.dataOffset >= candidate.chunkSize) {
+                bin.Invalidate();
+                return;
+            }
+        }
+
+        *this = std::move(candidate);
+    }
+
+    void PVSLoader::Update(const Vector3 &pos)
     {
         auto newCoord = config.CalculateSectorCoordByWorldPosition(pos);
         if (newCoord == currentSectorCoord && !loadedSectors.empty()) {
@@ -92,7 +101,7 @@ namespace sky {
         const int32_t unloadRadius = loadRadius + streamingConfig.unloadMargin;
 
         // Unload sectors beyond unload radius (hysteresis prevents thrashing)
-        for (auto it = loadedSectors.begin(); it != loadedSectors.end(); ) {
+        for (auto it = loadedSectors.begin(); it != loadedSectors.end();) {
             if (SectorDistance(it->first, currentSectorCoord) > unloadRadius) {
                 it = loadedSectors.erase(it);
             } else {
@@ -109,21 +118,19 @@ namespace sky {
                 }
             }
         }
-
     }
 
-    const PVSSector* PVSLoader::FindSector(const PVSSectorCoord &coord) const
+    const PVSSector *PVSLoader::FindSector(const PVSSectorCoord &coord) const
     {
         auto it = loadedSectors.find(coord);
         return it != loadedSectors.end() ? &it->second : nullptr;
     }
 
-    const uint8_t* PVSLoader::QueryVisibility(const PVSCellCoord &cellCoord) const
+    const uint8_t *PVSLoader::QueryVisibility(const PVSCellCoord &cellCoord) const
     {
-        // Resolve the sector that actually contains the cell, so queries for cells
-        // in streamed neighbor sectors are answered rather than silently dropped.
-        const auto sectorCoord = config.CalculateSectorCoordByCellCoord(cellCoord);
-        const PVSSector *sector = FindSector(sectorCoord);
+        // Resolve the sector that actually contains the cell so streamed neighbor sectors can be queried.
+        const auto       sectorCoord = config.CalculateSectorCoordByCellCoord(cellCoord);
+        const PVSSector *sector      = FindSector(sectorCoord);
         if (sector == nullptr) {
             return nullptr;
         }
@@ -134,7 +141,8 @@ namespace sky {
         }
 
         const auto &cell = sector->cells[cellIndex];
-        if (cell.chunkIndex >= sector->chunks.size() || sector->chunks[cell.chunkIndex].storage == nullptr) {
+        if (cell.chunkIndex >= sector->chunks.size() || sector->chunks[cell.chunkIndex].storage == nullptr ||
+            cell.dataOffset >= sector->chunkSize) {
             return nullptr;
         }
 

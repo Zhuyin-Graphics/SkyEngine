@@ -18,9 +18,8 @@ namespace sky::particle {
         bool Init(const StartArguments &) override
         {
             const auto *node   = GetTypeNode(TypeInfo<ParticleWorldConfig>::RegisteredId());
-            const auto *schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
-            return node && node->registrationStatus && schema && schema->configType == node->info && schema->makeDefaultConfig && schema->validate &&
-                   schema->collectAssetReferences;
+            const auto schema = WorldSubSystemRegistry::Get().GetPersistentSchema(Name("Particle"), false);
+            return node && node->registrationStatus && schema && schema->configType == node->info && schema->makeDefaultConfig && schema->validate;
         }
     };
 } // namespace sky::particle

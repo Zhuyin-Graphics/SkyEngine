@@ -24,18 +24,22 @@ namespace sky::animation {
     void RegisterAnimationComponentData(SerializationContext *context)
     {
         context->Register<AnimationMode>("AnimationMode")
+            .EnumRange(AnimationMode::Clip, AnimationMode::END)
             .Enum(AnimationMode::Clip, "Clip")
             .Enum(AnimationMode::Graph, "Graph")
             .Enum(AnimationMode::ReferencePose, "ReferencePose");
         context->Register<AnimationRootPolicy>("AnimationRootPolicy")
+            .EnumRange(AnimationRootPolicy::KeepInPose, AnimationRootPolicy::END)
             .Enum(AnimationRootPolicy::KeepInPose, "KeepInPose")
             .Enum(AnimationRootPolicy::LockToReference, "LockToReference")
             .Enum(AnimationRootPolicy::ExtractDelta, "ExtractDelta");
         context->Register<AnimLodTier>("AnimLodTier")
+            .EnumRange(AnimLodTier::Full, AnimLodTier::END)
             .Enum(AnimLodTier::Full, "Full")
             .Enum(AnimLodTier::ReducedRate, "ReducedRate")
             .Enum(AnimLodTier::ClockOnly, "ClockOnly");
         context->Register<AnimationParamOverrideKind>("AnimationParamOverrideKind")
+            .EnumRange(AnimationParamOverrideKind::Bool, AnimationParamOverrideKind::END)
             .Enum(AnimationParamOverrideKind::Bool, "Bool")
             .Enum(AnimationParamOverrideKind::Int, "Int")
             .Enum(AnimationParamOverrideKind::Float, "Float")
@@ -61,13 +65,16 @@ namespace sky::animation {
             .Member<&AnimationComponentData::lodTier>("lodTier");
 
         context->Register<SocketScaleRule>("SocketScaleRule")
+            .EnumRange(SocketScaleRule::InheritBone, SocketScaleRule::END)
             .Enum(SocketScaleRule::InheritBone, "InheritBone")
             .Enum(SocketScaleRule::IgnoreBoneScale, "IgnoreBoneScale")
             .Enum(SocketScaleRule::UnitScale, "UnitScale");
         context->Register<AttachmentTargetKind>("AttachmentTargetKind")
+            .EnumRange(AttachmentTargetKind::Socket, AttachmentTargetKind::END)
             .Enum(AttachmentTargetKind::Socket, "Socket")
             .Enum(AttachmentTargetKind::Bone, "Bone");
         context->Register<AttachmentMissingPolicy>("AttachmentMissingPolicy")
+            .EnumRange(AttachmentMissingPolicy::KeepLocal, AttachmentMissingPolicy::END)
             .Enum(AttachmentMissingPolicy::KeepLocal, "KeepLocal")
             .Enum(AttachmentMissingPolicy::SnapToTargetRoot, "SnapToTargetRoot")
             .Enum(AttachmentMissingPolicy::HideAndWarn, "HideAndWarn");
@@ -123,30 +130,8 @@ namespace sky::animation {
             ComponentFactory::Get()->RegisterPersistentDataType<SocketAttachmentComponentData>(kSocketAttachmentComponentName);
         SKY_ASSERT(sockReg);
 
-        WorldSubSystemRegistration schema;
-        schema.configType        = TypeInfoObj<AnimationWorldConfig>::Get()->RtInfo();
-        schema.makeDefaultConfig = [] { return Any(std::in_place_type<AnimationWorldConfig>); };
-        schema.validate          = [](const Any &config, std::string &error) {
-            const auto *value = config.GetAsConst<AnimationWorldConfig>();
-            if (!value) {
-                error = "Animation World config requires AnimationWorldConfig";
-                return false;
-            }
-            return ValidateAnimationWorldConfig(*value, error);
-        };
-        schema.collectAssetReferences = [](const Any &config, std::vector<AssetProductReference> &out, std::string &error) {
-            const auto *value = config.GetAsConst<AnimationWorldConfig>();
-            if (!value) {
-                error = "Animation World config requires AnimationWorldConfig";
-                return false;
-            }
-            if (!ValidateAnimationWorldConfig(*value, error)) {
-                return false;
-            }
-            out.clear();
-            return true;
-        };
-        const bool subsystem = WorldSubSystemRegistry::Get().RegisterPersistentSchema(Name("Animation"), std::move(schema));
+        const bool subsystem =
+            WorldSubSystemRegistry::Get().RegisterPersistentSchema<AnimationWorldConfig>(Name("Animation"), &ValidateAnimationWorldConfig);
         SKY_ASSERT(subsystem);
     }
 
