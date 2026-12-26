@@ -238,8 +238,14 @@ float4 FSReactive(float4 position : SV_Position) : SV_Target
     EnvironmentRay ray = EnvironmentViewRay(position.xy, medium);
     HeightFogParameters fog = DecodeHeightFogParameters(gEnvironment.medium);
     float transmittance = HeightFogTransmittance(fog, ray.origin, ray.endpoint);
-    // Media without previous transport/lighting data conservatively reject their affected coverage.
-    bool affected = transmittance < .9999 || medium.viewSteps > .5 || (ray.background && gEnvironment.display.w > .5);
-    if (!affected) discard;
-    return 1;
+    if (ray.background) {
+        // Sky/cloud pixels without previous transport data conservatively reject temporal history.
+        bool affected = transmittance < .9999 || medium.viewSteps > .5 || gEnvironment.display.w > .5;
+        if (!affected) discard;
+        return 1;
+    }
+    // Opaque foreground geometry carries exact motion vectors; only ramp reactive weight where fog opacity dominates.
+    float fogOpacity = saturate(1.0 - transmittance);
+    if (fogOpacity < 0.08) discard;
+    return smoothstep(0.08, 0.72, fogOpacity);
 }

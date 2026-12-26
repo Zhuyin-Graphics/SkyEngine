@@ -114,7 +114,9 @@ float4 Resolve(float4 position, uint outputMode, out float outDepth)
     float4 zRow = mul(gTsaa.view[2], gTsaa.inverseViewProjection);
     float4 wRow = gTsaa.inverseViewProjection[3];
     float surfaceZ = LinearDepthFromRaw(surface, surfaceRaw, zRow, wRow);
-    outDepth = validCurrent ? surfaceZ : -1.0;
+    float centerZ = LinearDepthFromRaw(Limit(base), depths[4], zRow, wRow);
+    // Store the pixel's true depth instead of 3x3-dilated closest depth so thin foliage does not inflate into depth-mismatch halos.
+    outDepth = validCurrent ? centerZ : -1.0;
     float2 uv = position.xy / extent;
     float4 motion = MotionAt(surface, surfaceZ, uv);
     // Compute pixel-space history position directly to avoid non-POT uv*extent rounding drift.
@@ -157,18 +159,81 @@ float4 Resolve(float4 position, uint outputMode, out float outDepth)
             slopeY *= depthScale;
         }
         float baseTolerance = max(gTsaa.filter.z, gTsaa.filter.w * motion.z);
-        bool finiteHistory = true, matchingDepth = true;
+        bool finiteHistory = true;
+        float historyWeightSum = 0;
         for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
             int2 p = min(hbase + int2(x, y), maxPixel);
             float z = gHistoryDepth.Load(int3(p, 0));
             float3 c = gHistory.Load(int3(p, 0)).rgb;
             finiteHistory = finiteHistory && isfinite(z) && all(isfinite(c)) && z >= 0;
             float tapTolerance = baseTolerance + slopeX * abs(float(x) - fraction.x) + slopeY * abs(float(y) - fraction.y);
-            matchingDepth = matchingDepth && ((motion.z == 0 && z == 0) ||
-                (motion.z > 0 && z > 0 && abs(z - motion.z) <= tapTolerance));
+            bool tapMatch = (motion.z == 0 && z == 0) ||
+                (motion.z > 0 && z > 0 && abs(z - motion.z) <= tapTolerance);
             float weight = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
-            history += ((c / scale) * ratio) * weight;
+            if (tapMatch) {
+                history += ((c / scale) * ratio) * weight;
+                historyWeightSum += weight;
+            }
         }
+        // Static or co-moving thin foliage alternates depth across jitter phases within the 3x3 footprint; accept history spanning co-moving neighbors while rejecting disocclusion.
+        if (finiteHistory && historyWeightSum <= 1e-4 && reactive < 1) {
+            int2 cPixel = Limit(base);
+            float4 cMotion = MotionAt(cPixel, centerZ, uv);
+            float2 cHistPos = position.xy + cMotion.xy * extent - .5;
+            if (cMotion.w > 0 && all(isfinite(cMotion)) && all(isfinite(cHistPos)) &&
+                all(cHistPos >= 0) && all(cHistPos <= extent - 1)) {
+                float minCoMovingZ = 3.402823e38;
+                float maxCoMovingZ = 0;
+                bool hasCoMovingGeom = false;
+                bool hasCoMovingSky = false;
+                for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
+                    int idx = (y + 1) * 3 + (x + 1);
+                    int2 q = Limit(base + int2(x, y));
+                    float qz = LinearDepthFromRaw(q, depths[idx], zRow, wRow);
+                    if (qz < 0) continue;
+                    float4 qm = MotionAt(q, qz, (float2(q) + .5) / extent);
+                    if (qm.w <= 0 || !all(isfinite(qm))) continue;
+                    if (length((qm.xy - cMotion.xy) * extent) <= 0.5) {
+                        if (qz > 0) {
+                            minCoMovingZ = min(minCoMovingZ, qm.z);
+                            maxCoMovingZ = max(maxCoMovingZ, qm.z);
+                            hasCoMovingGeom = true;
+                        } else {
+                            hasCoMovingSky = true;
+                        }
+                    }
+                }
+                int2 cbase = int2(floor(cHistPos));
+                float2 cfrac = cHistPos - float2(cbase);
+                float3 cHist = 0;
+                float cW = 0;
+                bool cFinite = true;
+                for (int y=0; y<2; ++y) for (int x=0; x<2; ++x) {
+                    int2 p = min(cbase + int2(x, y), maxPixel);
+                    float z = gHistoryDepth.Load(int3(p, 0));
+                    float3 c = gHistory.Load(int3(p, 0)).rgb;
+                    cFinite = cFinite && isfinite(z) && all(isfinite(c)) && z >= 0;
+                    float zTol = max(gTsaa.filter.z, gTsaa.filter.w * z);
+                    bool inCoMovingSpan = (z > 0 && hasCoMovingGeom && z >= minCoMovingZ - zTol && z <= maxCoMovingZ + zTol) ||
+                        (z == 0 && centerIsGeometry && hasCoMovingSky);
+                    float weight = (x ? cfrac.x : 1 - cfrac.x) * (y ? cfrac.y : 1 - cfrac.y);
+                    if (inCoMovingSpan) {
+                        cHist += ((c / scale) * ratio) * weight;
+                        cW += weight;
+                    }
+                }
+                if (!cFinite) {
+                    finiteHistory = false;
+                } else if (cW > 1e-4) {
+                    history = cHist;
+                    historyWeightSum = cW;
+                    motion = cMotion;
+                }
+            }
+        }
+        bool matchingDepth = historyWeightSum > 1e-4;
+        if (matchingDepth)
+            history /= historyWeightSum;
         if (!finiteHistory || !all(isfinite(history))) reason = TSAA_REASON_INVALID_HISTORY;
         else if (!matchingDepth) reason = TSAA_REASON_DEPTH_MISMATCH;
         else if (reactive >= 1) reason = TSAA_REASON_REACTIVE;

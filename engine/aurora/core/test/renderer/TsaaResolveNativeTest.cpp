@@ -147,6 +147,8 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
         bool                  readFloat = false;
         bool                  grazingDepthRamp    = false;
         bool                  skySilhouette       = false;
+        bool                  foliageAlternation  = false;
+        float                 foliageMotionX      = 0;
     };
 
     class ResolveProbe final : public IFrameGraphFeature {
@@ -276,6 +278,21 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
                                           Fill(context, shaders.fill, images[2], {0, 0, 0, 1}, LoadOp::LOAD, skyRect),
                                           Fill(context, shaders.scalar, images[4], {0.f, 0, 0, 0}, LoadOp::LOAD, skyRect),
                                           Fill(context, shaders.fill, images[5], {1.f, 0, 0, 1}, LoadOp::LOAD, skyRect)})
+                    if (std::holds_alternative<FrameError>(result))
+                        return result;
+            }
+            if (input.foliageAlternation) {
+                // Left half (x < 4): back leaf (z = 0.75); right half (x >= 4): front leaf (z = 0.25); column x = 3 had front leaf in history.
+                const Rect2D backRect{{0, 0}, {4, size.height}};
+                const Rect2D frontRect{{4, 0}, {size.width - 4, size.height}};
+                const Rect2D edgeColumn{{3, 0}, {1, size.height}};
+                for (const auto result : {Fill(context, shaders.scalar, images[1], {.75f, 0, 0, 0}, LoadOp::LOAD, backRect),
+                                          Fill(context, shaders.fill, images[2], {0, 0, .75f, 1}, LoadOp::LOAD, backRect),
+                                          Fill(context, shaders.scalar, images[4], {.75f, 0, 0, 0}, LoadOp::LOAD, backRect),
+                                          Fill(context, shaders.scalar, images[1], {.25f, 0, 0, 0}, LoadOp::LOAD, frontRect),
+                                          Fill(context, shaders.fill, images[2], {input.foliageMotionX, 0, .25f, 1}, LoadOp::LOAD, frontRect),
+                                          Fill(context, shaders.scalar, images[4], {.25f, 0, 0, 0}, LoadOp::LOAD, frontRect),
+                                          Fill(context, shaders.scalar, images[4], {.25f, 0, 0, 0}, LoadOp::LOAD, edgeColumn)})
                     if (std::holds_alternative<FrameError>(result))
                         return result;
             }
@@ -958,8 +975,9 @@ TEST_P(TsaaResolveNativeTest, StatisticsReportExactHardRejectionReasons)
     ASSERT_NO_FATAL_FAILURE(Resolve({.mismatchingTap = true}));
     const auto *statistics = Statistics(Name("test.tsaa.resolve"));
     ASSERT_TRUE(statistics);
-    EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::DEPTH_MISMATCH)], 4u);
-    EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::ACCEPTED)], 60u);
+    // Depth-bilateral history rejects only pixel (4,4) whose active weight lands on the mismatched tap; neighbors keep zero-bleed history.
+    EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::DEPTH_MISMATCH)], 1u);
+    EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::ACCEPTED)], 63u);
     EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::OUT_OF_BOUNDS)], 0u);
 }
 
@@ -1002,6 +1020,22 @@ TEST_P(TsaaResolveNativeTest, SkyReactiveDoesNotBleedAcrossForegroundSilhouette)
     EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::REACTIVE)], 24u);
     EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::DEPTH_MISMATCH)], 8u);
     EXPECT_EQ(statistics->bins[static_cast<uint32_t>(SceneTsaaRejectReason::ACCEPTED)], 32u);
+}
+
+TEST_P(TsaaResolveNativeTest, SubpixelFoliageDepthAlternationAcceptsWhileMovingEdgeRejects)
+{
+    ASSERT_NO_FATAL_FAILURE(Resolve({.foliageAlternation = true, .foliageMotionX = 0.f}));
+    const auto *staticStats = Statistics(Name("test.tsaa.resolve"));
+    ASSERT_TRUE(staticStats);
+    // Co-moving leaf layers at x=3..4 accept history when jitter alternates between front and back leaf depth.
+    EXPECT_EQ(staticStats->bins[static_cast<uint32_t>(SceneTsaaRejectReason::ACCEPTED)], 64u);
+    EXPECT_EQ(staticStats->bins[static_cast<uint32_t>(SceneTsaaRejectReason::DEPTH_MISMATCH)], 0u);
+
+    ASSERT_NO_FATAL_FAILURE(Resolve({.foliageAlternation = true, .foliageMotionX = -0.25f}));
+    const auto *movingStats = Statistics(Name("test.tsaa.resolve"));
+    ASSERT_TRUE(movingStats);
+    // Foreground moving right (-2 px previous-current motion) disoccludes static back pixel x=3; non-co-moving neighbor is excluded so x=3 rejects.
+    EXPECT_GE(movingStats->bins[static_cast<uint32_t>(SceneTsaaRejectReason::DEPTH_MISMATCH)], 8u);
 }
 
 TEST_P(TsaaResolveNativeTest, ProducedHistoryDepthRejectsNonfiniteResponseOnTheNextResolve)

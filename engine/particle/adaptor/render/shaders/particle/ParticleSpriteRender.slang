@@ -165,7 +165,8 @@ float4 FSReactive(VSOut input) : SV_Target
     bool premultiplied = gParticleSprite.mediumColor.w > 0.5 && gParticleSprite.mediumColor.w < 1.5;
     if (premultiplied)
         color.rgb *= softFade;
-    if (color.a <= 0.0 && (!premultiplied || all(color.rgb == 0.0)))
+    float visibility = premultiplied ? max(color.a, max(color.r, max(color.g, color.b))) : color.a;
+    if (visibility < 0.03)
         discard;
-    return 1.0;
+    return saturate(smoothstep(0.03, 0.35, visibility));
 }
