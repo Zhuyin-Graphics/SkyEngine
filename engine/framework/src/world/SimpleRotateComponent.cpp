@@ -23,7 +23,7 @@ namespace sky {
 
         const bool persistent = ComponentFactory::Get()->RegisterPersistentDataType(
             TypeInfo<SimpleRotateComponent>::RegisteredId(), TypeInfoObj<SimpleRotateData>::Get()->RtInfo(),
-            [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
+            [](const void *value, std::string &error) {
                 if (!value || !std::isfinite(static_cast<const SimpleRotateData *>(value)->speed)) {
                     error = "SimpleRotate speed must be finite";
                     return false;

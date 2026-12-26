@@ -479,8 +479,8 @@ namespace sky {
 
     AnimationStatus AnimationClip::Validate() const
     {
-        if (!std::isfinite(frameRate) || frameRate < 0.f) {
-            return AnimationStatus::Error(AnimationError::InvalidDuration, "clip frameRate must be finite and non-negative");
+        if (!std::isfinite(frameRate) || frameRate <= 0.f) {
+            return AnimationStatus::Error(AnimationError::InvalidDuration, "clip frameRate must be finite and positive");
         }
         if (tracks.size() > ANIM_MAX_BONE) {
             return AnimationStatus::Error(AnimationError::InvalidChannel, "clip bone track count exceeds 256");

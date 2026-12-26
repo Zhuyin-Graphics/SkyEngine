@@ -22,8 +22,8 @@ This directory is the **single source of truth** for project-local Agent Skills 
 ### Rendering & Performance
 - `skyengine-aurora-reference/` — Aurora module ownership, FrameGraph renderer, shared shader declarations, techniques, and test targets
 - `skyengine-aurora-shader/` — Authoring and migrating Aurora shaders, shared declarations, and module resource registrations
-- `skyengine-pc-gpu-review/` — Desktop GPU cost, backend fit, pass integration, and `tex_pc` asset-path review
-- `skyengine-mobile-gpu-review/` — Android/iOS mobile GPU scalability, backend compatibility, fallbacks, and `tex_mobile` review
+- `skyengine-pc-gpu-review/` — Desktop GPU cost, backend fit, pass integration, and `pc_base` cook-target review
+- `skyengine-mobile-gpu-review/` — Android/iOS/HarmonyOS mobile GPU scalability, backend compatibility, fallbacks, and `mobile_base` cook-target review
 - `skyengine-cpu-review/` — CPU cost, hot-path ownership, profiling/SIMD assumptions, and runtime gating review
 - `vulkan-spec-quick-index/` — Fast topic map and navigation paths for the Vulkan specification
 

@@ -9,6 +9,7 @@
 #include <framework/serialization/ArrayVisitor.h>
 #include <framework/world/Component.h>
 
+#include <jolt/PhysicsBodyData.h>
 #include <physics/PhysicsBody.h>
 #include <physics/PhysicsObjectId.h>
 #include <physics/PhysicsStatus.h>
@@ -20,25 +21,6 @@ namespace sky {
 namespace sky::phy {
 
     class IPhysicsWorld;
-    enum class PhysicsShapeSource : uint8_t { Inline, Asset };
-
-    struct PhysicsBodyData {
-        float    mass = 1.f;
-        BodyKind kind = BodyKind::Static;
-
-        bool enableCCD      = false;
-        bool gravityEnabled = true;
-        bool allowSleep     = true;
-        bool isTrigger      = false;
-
-        ShapeDesc                          shape;
-        CollisionFilter                    filter;
-        PhysicsShapeSource                 shapeSource = PhysicsShapeSource::Inline;
-        TaggedAssetRef<"PhysicsCollision"> collisionAsset;
-        TaggedAssetRef<"PhysicsMaterial">  materialAsset;
-        float                              linearDamping  = 0;
-        float                              angularDamping = 0;
-    };
 
     // Actor component that backs a physics body with a stable handle. The component never stores a
     // backend pointer, so detaching is safe and the body can be recreated on demand.
@@ -72,7 +54,6 @@ namespace sky::phy {
         {
             return status;
         }
-        void                 CollectAssetReferences(std::vector<ComponentAssetReference> &out) const override;
         bool                 ValidatePersistentData(const void *candidate, std::string &error) const override;
         bool                 ApplyPersistentData(const void *candidate, std::string &error, std::string_view fieldName = {}) override;
         ComponentPreparation PrepareForWorld(World &world, std::string &error) override;

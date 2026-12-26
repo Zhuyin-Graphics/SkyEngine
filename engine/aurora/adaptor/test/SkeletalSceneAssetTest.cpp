@@ -266,7 +266,7 @@ TEST_F(SkeletalSceneAssets, ProductChangeRefreshesTheWholeTupleAndRetainsPreviou
     auto               *manager    = AssetManager::Get();
     const auto          bundle     = "skeletal-refresh-" + Uuid::Create().ToString();
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
-    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+    manager->AddAssetProductBundle(new AssetProductBundle(filesystem, bundle));
     const auto marker = std::static_pointer_cast<Asset<Skin>>(manager->CreateBuildAsset(skin->GetUuid(), Name("AuroraSkin")));
     ASSERT_NE(marker, nullptr);
     marker->Data()    = nextSkin->Data();

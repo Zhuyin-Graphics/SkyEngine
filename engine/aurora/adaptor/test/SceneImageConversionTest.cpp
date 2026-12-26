@@ -785,13 +785,17 @@ TEST_F(AsyncSceneMaterialSource, MaterialChurnRetiresCachesWithoutRepublishingGe
     }
     EXPECT_EQ(oldMaterialCount, 1U);
     const auto revision = source->Revision();
-    AsseEvent::BroadCast(firstMaterial, &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast(firstMaterial, &IAssetEvent::OnAssetReload);
     EXPECT_EQ(source->Revision(), revision);
-    AsseEvent::BroadCast(materials[0]->GetUuid(), &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast(materials[0]->GetUuid(), &IAssetEvent::OnAssetReload);
     EXPECT_GT(source->Revision(), revision);
     const auto refreshed = Await(0);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(refreshed));
-    EXPECT_NE(std::get<std::shared_ptr<const SceneMeshResources>>(refreshed)->payloads.front(), first->payloads.front());
+    const auto refreshedMesh = std::get<std::shared_ptr<const SceneMeshResources>>(refreshed);
+    EXPECT_NE(refreshedMesh, first);
+    // Precision invalidation preserves mesh geometry payloads while rebuilding the changed material.
+    EXPECT_EQ(refreshedMesh->payloads.front(), first->payloads.front());
+    EXPECT_NE(refreshedMesh->payloads.back(), first->payloads.back());
 }
 
 TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOldFramesRemainValid)
@@ -878,9 +882,9 @@ TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOl
         }
     EXPECT_EQ(oldMeshes, 1U);
     const auto revision = source->Revision();
-    AsseEvent::BroadCast(firstId, &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast(firstId, &IAssetEvent::OnAssetReload);
     EXPECT_EQ(source->Revision(), revision);
-    AsseEvent::BroadCast((*current)->GetUuid(), &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast((*current)->GetUuid(), &IAssetEvent::OnAssetReload);
     EXPECT_GT(source->Revision(), revision);
 }
 
@@ -947,7 +951,7 @@ TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMat
     }
     materials[1]->Data().properties.front().value = Vector4{0.75F};
     const auto revision                           = source->Revision();
-    AsseEvent::BroadCast(materials[1]->GetUuid(), &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast(materials[1]->GetUuid(), &IAssetEvent::OnAssetReload);
     EXPECT_GT(source->Revision(), revision);
     const auto refreshed = resolveInstance();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(refreshed));
@@ -1034,7 +1038,7 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
     NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
-    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "scene-override-test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "scene-override-test"));
 
     const Uuid meshId              = Uuid::Create();
     const Uuid missingDefaultMatId = Uuid::Create();
@@ -1117,7 +1121,7 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
     NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
-    manager->AddAssetProductBundle(new HashedAssetBundle(fs, "scene-inactive-test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "scene-inactive-test"));
 
     const Uuid matId        = Uuid::Create();
     const Uuid missingTexId = Uuid::Create();
@@ -1303,4 +1307,275 @@ TEST(SceneMaterialSource, ResolveMaterialPropagatesBackAndFrontFaceCulling)
     ASSERT_TRUE(res.material.material.has_value());
     ASSERT_EQ(res.material.material->techniques.size(), 1u);
     EXPECT_EQ(res.material.material->techniques[0].program.cullMode, CullModeFlagBits::BACK);
+}
+
+TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedResources)
+{
+    InactiveMaterialCompiler compiler(true);
+    struct Registration {
+        IShaderCompiler *previous;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Register(previous);
+        }
+    } registration{ShaderCompilerFactory::Get().GetCompiler()};
+    ShaderCompilerFactory::Get().Register(&compiler);
+
+    struct TempBundleGuard {
+        std::filesystem::path root;
+        ~TempBundleGuard()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+    } guard;
+
+    std::error_code ec;
+    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-precision-inv-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    auto               *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "precision"));
+
+    const Uuid texA  = Uuid::Create();
+    const Uuid texB  = Uuid::Create();
+    const Uuid matA  = Uuid::Create();
+    const Uuid matB  = Uuid::Create();
+    const Uuid meshA = Uuid::Create();
+    const Uuid meshB = Uuid::Create();
+
+    const auto saveTex = [&](const Uuid &id, uint8_t fill) {
+        auto asset = std::static_pointer_cast<Asset<Texture>>(
+            manager->CreateBuildAsset(id, Name(AssetTraits<Texture>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        auto &d       = asset->Data();
+        d.format      = PixelFormat::RGBA8_UNORM;
+        d.type        = ImageAssetType::TEXTURE_2D;
+        d.width       = 2;
+        d.height      = 2;
+        d.mipLevels   = 1;
+        d.arrayLayers = 1;
+        d.dataSize    = 16;
+        d.slices      = {{0, 16, 0, 0, 0}};
+        std::vector<uint8_t> pixels(16, fill);
+        asset->AddBulk(pixels.data(), pixels.size());
+        ASSERT_TRUE(manager->SaveAsset(asset, "precision"));
+    };
+    const auto saveMat = [&](const Uuid &id, const Uuid &texId) {
+        auto asset = std::static_pointer_cast<Asset<Material>>(
+            manager->CreateBuildAsset(id, Name(AssetTraits<Material>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        MaterialTechniqueData technique;
+        technique.tag               = "opaque";
+        technique.program           = {{"fixture/Prec.slang", "VSMain"}, {"fixture/Prec.slang", "FSMain"}};
+        asset->Data().techniques    = {technique};
+        asset->Data().properties    = {{"inactiveImage", MaterialPropertyType::TEXTURE2D, texId}};
+        asset->AddDependencies(texId);
+        ASSERT_TRUE(manager->SaveAsset(asset, "precision"));
+    };
+    const auto saveMesh = [&](const Uuid &id, const Uuid &matId) {
+        auto asset = std::static_pointer_cast<Asset<Mesh>>(
+            manager->CreateBuildAsset(id, Name(AssetTraits<Mesh>::ASSET_TYPE.data())));
+        ASSERT_NE(asset, nullptr);
+        auto cube         = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+        cube.materials    = {matId};
+        cube.vertexOffset = 0;
+        cube.indexOffset  = cube.vertexData.size();
+        const auto vBytes = cube.vertexData;
+        const auto iBytes = cube.indexData;
+        cube.vertexData.clear();
+        cube.indexData.clear();
+        asset->Data() = cube;
+        asset->AddBulk(vBytes.data(), vBytes.size());
+        asset->AddBulk(iBytes.data(), iBytes.size());
+        asset->AddDependencies(matId);
+        ASSERT_TRUE(manager->SaveAsset(asset, "precision"));
+    };
+
+    saveTex(texA, 0x11u);
+    saveTex(texB, 0x22u);
+    saveMat(matA, texA);
+    saveMat(matB, texB);
+    saveMesh(meshA, matA);
+    saveMesh(meshB, matB);
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/Prec.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/Prec.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
+        return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly);
+    });
+    const auto resolveMesh = [&](const Uuid &id) -> std::shared_ptr<const SceneMeshResources> {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        auto       res      = source->ResolveMesh(id, {}, {API::VULKAN, 9});
+        while (std::holds_alternative<std::monostate>(res) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            res = source->ResolveMesh(id, {}, {API::VULKAN, 9});
+        }
+        EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(res));
+        return std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(res)
+                   ? std::get<std::shared_ptr<const SceneMeshResources>>(res)
+                   : nullptr;
+    };
+
+    const auto firstA = resolveMesh(meshA);
+    const auto firstB = resolveMesh(meshB);
+    ASSERT_TRUE(firstA && firstB);
+    const auto meshPayloadA = firstA->payloads.front();
+
+    // Edit ONLY texA: meshB stays completely untouched (same pointer), while meshA reuses meshPayloadA with new texA bytes.
+    saveTex(texA, 0x99u);
+    const auto secondB = resolveMesh(meshB);
+    const auto secondA = resolveMesh(meshA);
+    ASSERT_TRUE(secondA && secondB);
+
+    EXPECT_EQ(secondB.get(), firstB.get());
+    EXPECT_NE(secondA.get(), firstA.get());
+    EXPECT_EQ(secondA->payloads.front().get(), meshPayloadA.get());
+
+    const auto texPayloadIt = std::ranges::find_if(
+        secondA->payloads, [&](const auto &p) { return p && p->resource.product == texA && p->metadata.image.has_value(); });
+    ASSERT_NE(texPayloadIt, secondA->payloads.end());
+    ASSERT_EQ((*texPayloadIt)->bytes.size(), 16u);
+    EXPECT_EQ((*texPayloadIt)->bytes[0], 0x99u);
+}
+
+TEST(SceneMaterialSource, AsyncBulkResolutionAndOnResourceResidentRetainsSharedBulk)
+{
+    auto compiler = std::make_shared<InactiveMaterialCompiler>(true);
+    struct Registration {
+        std::shared_ptr<IShaderCompiler> owned;
+        ~Registration()
+        {
+            ShaderCompilerFactory::Get().Unregister(owned.get());
+        }
+    } registration{compiler};
+    ASSERT_TRUE(ShaderCompilerFactory::Get().RegisterOwned(compiler));
+
+    struct TempBundleGuard {
+        std::filesystem::path root;
+        ~TempBundleGuard()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
+            if (!root.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+    } guard;
+
+    std::error_code ec;
+    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-async-bulk-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    auto               *manager = AssetManager::Get();
+    ASSERT_TRUE(manager->ResetRuntimeState());
+    manager->AddAssetProductBundle(new AssetProductBundle(fs, "asyncbulk"));
+
+    const Uuid texId  = Uuid::Create();
+    const Uuid matId  = Uuid::Create();
+    const Uuid meshId = Uuid::Create();
+
+    {
+        auto asset = std::static_pointer_cast<Asset<Texture>>(
+            manager->CreateBuildAsset(texId, Name(AssetTraits<Texture>::ASSET_TYPE.data())));
+        auto &d       = asset->Data();
+        d.format      = PixelFormat::RGBA8_UNORM;
+        d.type        = ImageAssetType::TEXTURE_2D;
+        d.width       = 2;
+        d.height      = 2;
+        d.mipLevels   = 1;
+        d.arrayLayers = 1;
+        d.dataSize    = 16;
+        d.slices      = {{0, 16, 0, 0, 0}};
+        std::vector<uint8_t> pixels(16, 0x5Au);
+        asset->AddBulk(pixels.data(), pixels.size());
+        ASSERT_TRUE(manager->SaveAsset(asset, "asyncbulk"));
+    }
+    {
+        auto asset = std::static_pointer_cast<Asset<Material>>(
+            manager->CreateBuildAsset(matId, Name(AssetTraits<Material>::ASSET_TYPE.data())));
+        MaterialTechniqueData technique;
+        technique.tag            = "opaque";
+        technique.program        = {{"fixture/AsyncBulk.slang", "VSMain"}, {"fixture/AsyncBulk.slang", "FSMain"}};
+        asset->Data().techniques = {technique};
+        asset->Data().properties = {{"inactiveImage", MaterialPropertyType::TEXTURE2D, texId}};
+        asset->AddDependencies(texId);
+        ASSERT_TRUE(manager->SaveAsset(asset, "asyncbulk"));
+    }
+    {
+        auto asset        = std::static_pointer_cast<Asset<Mesh>>(manager->CreateBuildAsset(meshId, Name(AssetTraits<Mesh>::ASSET_TYPE.data())));
+        auto cube         = ScenePrimitiveMesh(ScenePrimitive::CUBE);
+        cube.materials    = {matId};
+        cube.vertexOffset = 0;
+        cube.indexOffset  = cube.vertexData.size();
+        const auto vBytes = cube.vertexData;
+        const auto iBytes = cube.indexData;
+        cube.vertexData.clear();
+        cube.indexData.clear();
+        asset->Data() = cube;
+        asset->AddBulk(vBytes.data(), vBytes.size());
+        asset->AddBulk(iBytes.data(), iBytes.size());
+        asset->AddDependencies(matId);
+        ASSERT_TRUE(manager->SaveAsset(asset, "asyncbulk"));
+    }
+
+    // Preload headers so the first ResolveMesh/ResolveImage hits the async bulk stage directly.
+    auto texLoaded  = manager->LoadAsset<Texture>(texId, AssetLoadPolicy::ProductsOnly);
+    auto meshLoaded = manager->LoadAsset<Mesh>(meshId, AssetLoadPolicy::ProductsOnly);
+    auto matLoaded  = manager->LoadAsset<Material>(matId, AssetLoadPolicy::ProductsOnly);
+    ASSERT_TRUE(texLoaded && meshLoaded && matLoaded);
+    texLoaded->BlockUntilLoaded();
+    meshLoaded->BlockUntilLoaded();
+    matLoaded->BlockUntilLoaded();
+    ASSERT_TRUE(texLoaded->HasBulk());
+    ASSERT_TRUE(meshLoaded->HasBulk());
+
+    auto files = std::make_shared<ShaderFileSystem>();
+    files->AddVirtualFile("fixture/AsyncBulk.slang", "fixture");
+    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("fixture/AsyncBulk.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
+
+    auto source = CreateSceneAssetSource(
+        files, [](const Uuid &id) -> AssetPtr { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); }, {}, {},
+        SceneMaterialCompilation::Asynchronous);
+
+    // First ResolveImage schedules async bulk read and returns pending (std::monostate).
+    const auto firstImg = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(firstImg));
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto       imgRes   = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    while (std::holds_alternative<std::monostate>(imgRes) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        imgRes = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    }
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const RenderResourcePayload>>(imgRes));
+    const auto texPayload = std::get<std::shared_ptr<const RenderResourcePayload>>(imgRes);
+    ASSERT_EQ(texPayload->bytes.size(), 16u);
+    EXPECT_EQ(texPayload->bytes[0], 0x5Au);
+
+    // Resolve mesh asynchronously as well.
+    auto meshRes = source->ResolveMesh(meshId, {}, {API::VULKAN, 9});
+    while (std::holds_alternative<std::monostate>(meshRes) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        meshRes = source->ResolveMesh(meshId, {}, {API::VULKAN, 9});
+    }
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(meshRes));
+    const auto meshKey = std::get<std::shared_ptr<const SceneMeshResources>>(meshRes)->payloads.front()->resource;
+
+    // RenderSceneBridge forwards RESIDENT to OnResourceResident while retaining bulk on process-shared assets.
+    RenderSceneBridge bridge({API::VULKAN, 9}, source);
+    bridge.OnEvent(ResourceStateChanged{texPayload->resource, RenderResourceState::RESIDENT, {}});
+    bridge.OnEvent(ResourceStateChanged{meshKey, RenderResourceState::RESIDENT, {}});
+    EXPECT_TRUE(texLoaded->HasBulk());
+    EXPECT_TRUE(meshLoaded->HasBulk());
 }

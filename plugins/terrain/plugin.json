@@ -40,8 +40,12 @@
     },
     "targets": [
         {
-            "name": "TerrainRender",
+            "name": "Terrain.Metadata",
             "dependencies": ["Launcher", "SandboxEditor", "AssetTool"]
+        },
+        {
+            "name": "TerrainRender",
+            "dependencies": ["Launcher", "SandboxEditor"]
         },
         {
             "name": "Terrain.AuroraRender",

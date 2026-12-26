@@ -10,12 +10,11 @@
 
 namespace sky {
 
-    // One CMake cache entry of an export preset (`cacheVariables`). Modelled as an
-    // ordered key/value pair so the reflected form (which has no map widget) can
-    // edit it as a sequence; on disk it stays a JSON object.
+    // Ordered key/value entry for CMake `cacheVariables` (serialized as a JSON object).
     struct ExportPresetCacheVariable {
         std::string key;
         std::string value;
+        bool        operator==(const ExportPresetCacheVariable &) const = default;
     };
 
     // Edited as typed entries; serialized as the target-keyed object consumed by the shader cooker.
@@ -30,13 +29,20 @@ namespace sky {
         bool                     operator==(const ExportPresetShaderEnvironment &) const = default;
     };
 
-    // One packaging distribution (an entry of `export_presets.json`). The same
-    // schema is consumed by python/package_project.py and edited in the editor
-    // through the generic reflection panel. The field set is defined by
-    // configs/export_preset.schema.json (single source of truth).
+    // Named non-overlapping delivery chunk rule (`base` and `shaders` are reserved).
+    struct ExportPresetChunkRule {
+        std::string              name;
+        std::vector<std::string> roots;
+        std::vector<std::string> pathPrefixes;
+        bool                     operator==(const ExportPresetChunkRule &) const = default;
+    };
+
+    // One packaging distribution entry of `export_presets.json`.
+    // Field set is defined by `configs/export_preset.schema.json` (single source of truth).
     struct ExportPreset {
         std::string name;
-        std::string platform; // android | harmonyos | ios | macos | windows | linux
+        std::string platform;   // android | harmonyos | ios | macos | windows | linux
+        std::string cookTarget; // Optional cook_targets.jsonc target override (empty => platform).
         std::string variant     = "debug";
         std::string orientation = "landscape";
 
@@ -51,9 +57,10 @@ namespace sky {
         std::string signingIdentity;
         std::string provisioningProfile;
 
-        // Bundles to package (empty => cook-config distribution default).
-        std::vector<std::string>                   bundles;
+        // Content closure roots, dynamic extra roots, delivery chunks, and shader targets.
         std::vector<std::string>                   worlds;
+        std::vector<std::string>                   extraRoots;
+        std::vector<ExportPresetChunkRule>         chunks;
         std::vector<std::string>                   shaderTargets;
         std::vector<ExportPresetShaderEnvironment> shaderEnvironments;
 
@@ -65,18 +72,16 @@ namespace sky {
         int                      targetSdk  = 33;
         std::string              ndkVersion = "28.1.13356709";
 
-        // Runtime module packaging: dynamic | static (static compiles selected
-        // modules into the host via a generated registration).
+        // Runtime module packaging: dynamic | static.
         std::string packing = "dynamic";
 
         // Asset packaging (loose|pkg) and per-volume byte limit (0 = single volume).
         std::string assetPackaging            = "loose";
         uint64_t    assetPackagingVolumeBytes = 0;
-        // Shader cache packaging: embedded (with products) | separate (shader.meta).
+        // Shader cache packaging: embedded (in base chunk) | separate (shaders chunk) | none.
         std::string shaderCachePackaging      = "embedded";
 
-        // CMake build escape hatches (configure-time). `cacheVariables` is a JSON
-        // object on disk, an ordered sequence in memory (see ExportPresetCacheVariable).
+        // CMake build escape hatches (configure-time).
         std::vector<ExportPresetCacheVariable> cacheVariables;
         std::vector<std::string>               compileDefinitions;
         std::vector<std::string>               compileFlags;
@@ -85,6 +90,8 @@ namespace sky {
     };
 
     struct ExportPresets {
+        bool                      hasDefaults = false;
+        ExportPreset              defaults;
         std::vector<ExportPreset> presets;
 
         const ExportPreset *Find(const std::string &name) const;

@@ -10,6 +10,7 @@
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/AssetProduct.h>
+#include <framework/asset/CookConfig.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -33,10 +34,9 @@ namespace {
     public:
         Compiler()
         {
-            const auto presets         = std::make_shared<aurora::cook::MeshBuildPresets>();
-            presets->defaultBundle     = "common";
-            presets->bundles["common"] = {};
-            delegate                   = aurora::cook::CreateMeshAuthoringCompiler(presets);
+            const auto cookCfg = std::make_shared<CookConfig>();
+            (void)cookCfg->Parse(R"({"targets":{"common":{}}})");
+            delegate = aurora::cook::CreateMeshAuthoringCompiler(cookCfg);
         }
         bool                                         fail = false;
         std::shared_ptr<phy::IMeshAuthoringCompiler> delegate;
@@ -68,20 +68,20 @@ namespace {
         const auto      root = std::filesystem::temp_directory_path(error) / ("sky-softbody-cook-" + Uuid::Create().ToString());
         ASSERT_FALSE(error);
         {
-            NativeFileSystemPtr sources  = new NativeFileSystem(FilePath(root / "assets"));
-            NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+            NativeFileSystemPtr sources  = NativeFileSystem::Create(FilePath(root / "assets"));
+            NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
             auto               *database = AssetDataBase::Get();
             auto               *manager  = AssetManager::Get();
             database->Reset();
             database->SetWorkSpaceFs(sources);
-            const NativeFileSystemPtr engine = new NativeFileSystem(FilePath(root / "engine"));
+            const NativeFileSystemPtr engine = NativeFileSystem::Create(FilePath(root / "engine"));
             database->SetEngineFs(engine);
             ASSERT_TRUE(engine->CreateSubSystem("assets", true)->WriteFileExclusive(FilePath(aurora::scene_assets::UNLIT), std::vector<uint8_t>{1}));
             const auto fallback = database->RegisterAsset("engine", FilePath(aurora::scene_assets::UNLIT), false);
             ASSERT_TRUE(fallback);
             manager->SetSourceCatalog(database);
             const std::string bundle = "softbody-" + Uuid::Create().ToString();
-            manager->AddAssetProductBundle(new HashedAssetBundle(products, bundle));
+            manager->AddAssetProductBundle(new AssetProductBundle(products, bundle));
             const auto material = manager->CreateBuildAsset(fallback->uuid, Name("AuroraMaterial"));
             ASSERT_TRUE(material);
             ASSERT_TRUE(manager->SaveAsset(material, bundle));
@@ -156,7 +156,7 @@ namespace {
             AssetBuildRequest request;
             request.assetInfo = owner;
             request.file      = file;
-            request.bundle = request.target = bundle;
+            request.target = bundle;
             SoftBodyBuilder  builder;
             AssetBuildResult result;
             builder.Request(request, result);

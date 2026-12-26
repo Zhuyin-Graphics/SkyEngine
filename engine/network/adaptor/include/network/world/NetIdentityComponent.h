@@ -6,25 +6,12 @@
 
 #include <framework/world/Component.h>
 #include <network/ConnectionId.h>
+#include <network/world/NetworkMetadata.h>
 
 #include <cstdint>
 #include <string>
 
 namespace sky::net {
-
-    enum class NetAuthorityRole : uint8_t {
-        None            = 0,
-        Authority       = 1,
-        AutonomousProxy = 2,
-        SimulatedProxy  = 3,
-        Count
-    };
-
-    struct NetIdentityData {
-        uint64_t ownerSession = 0;
-        uint32_t archetypeTag = 0;
-        uint8_t  netRole      = static_cast<uint8_t>(NetAuthorityRole::None);
-    };
 
     // Persists network ownership and authority role on replicated Actors.
     class NetIdentityComponent final : public ComponentAdaptor<NetIdentityData> {
@@ -38,16 +25,7 @@ namespace sky::net {
 
         bool ValidatePersistentData(const void *candidate, std::string &error) const override
         {
-            const auto *d = static_cast<const NetIdentityData *>(candidate);
-            if (d == nullptr) {
-                error = "NetIdentityData is null";
-                return false;
-            }
-            if (d->netRole >= static_cast<uint8_t>(NetAuthorityRole::Count)) {
-                error = "NetIdentityData::netRole out of range";
-                return false;
-            }
-            return true;
+            return ValidateNetIdentityData(candidate, error);
         }
 
         SessionId GetOwnerSession() const { return SessionId{data.ownerSession}; }

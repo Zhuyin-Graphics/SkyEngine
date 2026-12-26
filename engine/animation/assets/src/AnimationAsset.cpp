@@ -1,6 +1,7 @@
 #include <animation/assets/AnimationAsset.h>
 
 #include <animation/core/AnimationMath.h>
+#include <framework/asset/AssetBulkCodec.h>
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
@@ -15,32 +16,37 @@ namespace sky::animation {
     namespace {
         bool LoadCheckedString(BinaryInputArchive &ar, std::string &out, uint32_t maxLen = 4096u, bool allowEmpty = false)
         {
-            uint32_t len = 0;
-            ar.LoadValue(len);
-            if (!ar.IsValid() || len > maxLen || (!allowEmpty && len == 0)) {
+            std::string candidate;
+            if (!ar.LoadStringBounded(candidate, maxLen) || (!allowEmpty && candidate.empty()) ||
+                candidate.find('\0') != std::string::npos) {
+                ar.Invalidate();
                 return false;
             }
-            out.resize(len);
-            if (len > 0) {
-                ar.LoadValue(out.data(), len);
-            }
-            return ar.IsValid() && out.find('\0') == std::string::npos;
+            out = std::move(candidate);
+            return true;
         }
 
-        void AppendBytes(std::vector<uint8_t> &bulk, const void *src, size_t bytes, AnimBulkSlice &outSlice)
+        bool AppendBytes(std::vector<uint8_t> &bulk, const void *src, size_t bytes, AnimBulkSlice &outSlice)
         {
             if (bytes == 0) {
                 outSlice = {0, 0};
-                return;
+                return true;
             }
-            // Align to 4 bytes for typed reads.
-            while ((bulk.size() & 3u) != 0u) {
-                bulk.push_back(0);
+            uint64_t offset = 0;
+            uint64_t size   = 0;
+            const auto span = std::span<const uint8_t>(static_cast<const uint8_t *>(src), bytes);
+            if (!AppendBulkBytes(bulk, span, offset, size, 4u)) {
+                outSlice = {0, 0};
+                return false;
             }
-            outSlice.offset = static_cast<uint32_t>(bulk.size());
-            outSlice.size   = static_cast<uint32_t>(bytes);
-            bulk.resize(bulk.size() + bytes);
-            std::memcpy(bulk.data() + outSlice.offset, src, bytes);
+            constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+            if (offset > kMaxU32 || size > kMaxU32 || offset > kMaxU32 - size) {
+                outSlice = {0, 0};
+                return false;
+            }
+            outSlice.offset = static_cast<uint32_t>(offset);
+            outSlice.size   = static_cast<uint32_t>(size);
+            return true;
         }
 
         template <typename T>
@@ -53,8 +59,8 @@ namespace sky::animation {
             if ((slice.size % sizeof(T)) != 0) {
                 return false;
             }
-            const auto bytes = asset->ReadBulk(slice.offset, slice.size);
-            if (bytes.size() != slice.size) {
+            std::vector<uint8_t> bytes;
+            if (!ReadBulkExact(*asset, slice.offset, slice.size, bytes)) {
                 return false;
             }
             out.resize(slice.size / sizeof(T));
@@ -93,12 +99,8 @@ namespace sky::animation {
 
         void SaveTransformBin(BinaryOutputArchive &ar, const Transform &tr)
         {
-            ar.SaveValue(tr.translation.x);
-            ar.SaveValue(tr.translation.y);
-            ar.SaveValue(tr.translation.z);
-            ar.SaveValue(tr.scale.x);
-            ar.SaveValue(tr.scale.y);
-            ar.SaveValue(tr.scale.z);
+            SaveVec3(ar, tr.translation);
+            SaveVec3(ar, tr.scale);
             ar.SaveValue(tr.rotation.x);
             ar.SaveValue(tr.rotation.y);
             ar.SaveValue(tr.rotation.z);
@@ -107,12 +109,8 @@ namespace sky::animation {
 
         bool LoadTransformBin(BinaryInputArchive &ar, Transform &tr)
         {
-            ar.LoadValue(tr.translation.x);
-            ar.LoadValue(tr.translation.y);
-            ar.LoadValue(tr.translation.z);
-            ar.LoadValue(tr.scale.x);
-            ar.LoadValue(tr.scale.y);
-            ar.LoadValue(tr.scale.z);
+            LoadVec3(ar, tr.translation);
+            LoadVec3(ar, tr.scale);
             ar.LoadValue(tr.rotation.x);
             ar.LoadValue(tr.rotation.y);
             ar.LoadValue(tr.rotation.z);
@@ -230,7 +228,7 @@ namespace sky::animation {
         sourceNotifyStates.clear();
         sourceAclBlob.clear();
         aclHint    = {};
-        validation = {};
+        validation = AnimationStatus::Error(AnimationError::InvalidAsset, "AnimationClipAssetData is not loaded");
     }
 
     void AnimationClipAssetData::Save(BinaryOutputArchive &ar) const
@@ -302,68 +300,87 @@ namespace sky::animation {
         }
     }
 
-    void AnimationClipAssetData::Load(BinaryInputArchive &ar)
+    bool AnimationClipAssetData::ValidateBulk(uint64_t totalBulkSize) const
     {
-        clear();
-        ar.LoadValue(version);
-        if (version != CURRENT_VERSION) {
-            validation = AnimationStatus::Error(AnimationError::UnsupportedVersion,
-                                                "unsupported AnimationClip product version; recook source");
-            return;
+        const auto checkSlice = [totalBulkSize](const AnimBulkSlice &slice) {
+            return BulkSliceFits(slice.offset, slice.size, totalBulkSize);
+        };
+        if (encoding == ClipTrackEncoding::Acl && aclNumBones > 0 && aclBlob.size == 0) {
+            return false;
         }
-        if (!LoadCheckedString(ar, name, 4096u, true)) {
-            validation = AnimationStatus::Error(AnimationError::InvalidAsset, "invalid clip name");
-            return;
+        if (!checkSlice(aclBlob)) {
+            return false;
         }
-        ar.LoadValue(frameRate);
+        for (const auto &ch : channels) {
+            if (!checkSlice(ch.posTimes) || !checkSlice(ch.posValues) || !checkSlice(ch.scaleTimes) || !checkSlice(ch.scaleValues) ||
+                !checkSlice(ch.rotTimes) || !checkSlice(ch.rotValues)) {
+                return false;
+            }
+        }
+        for (const auto &c : curves) {
+            if (!checkSlice(c.times) || !checkSlice(c.values)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    AnimationStatus AnimationClipAssetData::Load(BinaryInputArchive &ar)
+    {
+        AnimationClipAssetData candidate;
+        const auto             fail = [&](AnimationError err, const char *msg) -> AnimationStatus {
+            ar.Invalidate();
+            return AnimationStatus::Error(err, msg);
+        };
+        ar.LoadValue(candidate.version);
+        if (!ar.IsValid() || candidate.version != CURRENT_VERSION) {
+            return fail(AnimationError::UnsupportedVersion, "unsupported AnimationClip product version; recook source");
+        }
+        if (!LoadCheckedString(ar, candidate.name, 4096u, true)) {
+            return fail(AnimationError::InvalidAsset, "invalid clip name");
+        }
+        ar.LoadValue(candidate.frameRate);
         std::string skelStr;
         if (!LoadCheckedString(ar, skelStr, 64u, true)) {
-            validation = AnimationStatus::Error(AnimationError::InvalidAsset, "invalid clip skeleton UUID string");
-            return;
+            return fail(AnimationError::InvalidAsset, "invalid clip skeleton UUID string");
         }
-        if (!ParseOptionalUuidString(skelStr, skeleton)) {
-            validation = AnimationStatus::Error(AnimationError::InvalidAsset, "invalid clip skeleton UUID format");
-            return;
+        if (!ParseOptionalUuidString(skelStr, candidate.skeleton)) {
+            return fail(AnimationError::InvalidAsset, "invalid clip skeleton UUID format");
         }
-        ar.LoadValue(sourceFrameCount);
+        ar.LoadValue(candidate.sourceFrameCount);
 
         uint8_t encRaw = 0;
         ar.LoadValue(encRaw);
         if (!ar.IsValid() || !IsValidClipTrackEncoding(encRaw)) {
-            validation = AnimationStatus::Error(AnimationError::InvalidAsset, "invalid clip track encoding");
-            return;
+            return fail(AnimationError::InvalidAsset, "invalid clip track encoding");
         }
-        encoding = static_cast<ClipTrackEncoding>(encRaw);
-        ar.LoadValue(aclSkeletonLayout);
-        ar.LoadValue(aclNumBones);
-        ar.LoadValue(aclNumSamples);
-        ar.LoadValue(aclBlob.offset);
-        ar.LoadValue(aclBlob.size);
+        candidate.encoding = static_cast<ClipTrackEncoding>(encRaw);
+        ar.LoadValue(candidate.aclSkeletonLayout);
+        ar.LoadValue(candidate.aclNumBones);
+        ar.LoadValue(candidate.aclNumSamples);
+        ar.LoadValue(candidate.aclBlob.offset);
+        ar.LoadValue(candidate.aclBlob.size);
 
-        if (!std::isfinite(frameRate) || frameRate < 0.f) {
-            validation = AnimationStatus::Error(AnimationError::InvalidDuration, "clip frameRate invalid");
-            return;
+        if (!std::isfinite(candidate.frameRate) || candidate.frameRate <= 0.f) {
+            return fail(AnimationError::InvalidDuration, "clip frameRate invalid");
         }
 
         uint32_t chCount = 0;
         ar.LoadValue(chCount);
         if (!ar.IsValid() || chCount > ANIM_MAX_BONE) {
-            validation = AnimationStatus::Error(AnimationError::InvalidChannel, "clip channel count exceeds 256");
-            return;
+            return fail(AnimationError::InvalidChannel, "clip channel count exceeds 256");
         }
-        channels.resize(chCount);
-        for (auto &ch : channels) {
+        candidate.channels.resize(chCount);
+        for (auto &ch : candidate.channels) {
             if (!LoadCheckedString(ar, ch.name, 4096u, false)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid channel bone name");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid channel bone name");
             }
             uint8_t pi = 0, si = 0, ri = 0;
             ar.LoadValue(pi);
             ar.LoadValue(si);
             ar.LoadValue(ri);
-            if (!IsValidAnimInterpolation(pi) || !IsValidAnimInterpolation(si) || !IsValidAnimInterpolation(ri)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid channel interpolation enum");
-                return;
+            if (!ar.IsValid() || !IsValidAnimInterpolation(pi) || !IsValidAnimInterpolation(si) || !IsValidAnimInterpolation(ri)) {
+                return fail(AnimationError::InvalidChannel, "invalid channel interpolation enum");
             }
             ch.posInterp   = static_cast<AnimInterpolation>(pi);
             ch.scaleInterp = static_cast<AnimInterpolation>(si);
@@ -385,20 +402,17 @@ namespace sky::animation {
         uint32_t curveCount = 0;
         ar.LoadValue(curveCount);
         if (!ar.IsValid() || curveCount > 512u) {
-            validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid curve count");
-            return;
+            return fail(AnimationError::InvalidChannel, "invalid curve count");
         }
-        curves.resize(curveCount);
-        for (auto &c : curves) {
+        candidate.curves.resize(curveCount);
+        for (auto &c : candidate.curves) {
             uint8_t ci = 0;
             if (!LoadCheckedString(ar, c.name, 4096u, false)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid curve name");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid curve name");
             }
             ar.LoadValue(ci);
-            if (!IsValidAnimInterpolation(ci)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid curve interpolation");
-                return;
+            if (!ar.IsValid() || !IsValidAnimInterpolation(ci)) {
+                return fail(AnimationError::InvalidChannel, "invalid curve interpolation");
             }
             c.interp = static_cast<AnimInterpolation>(ci);
             ar.LoadValue(c.times.offset);
@@ -410,72 +424,66 @@ namespace sky::animation {
         uint32_t evCount = 0;
         ar.LoadValue(evCount);
         if (!ar.IsValid() || evCount > 4096u) {
-            validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event count");
-            return;
+            return fail(AnimationError::InvalidChannel, "invalid event count");
         }
-        events.resize(evCount);
-        for (auto &e : events) {
+        candidate.events.resize(evCount);
+        for (auto &e : candidate.events) {
             ar.LoadValue(e.time);
             uint8_t tkRaw = 0;
             if (!LoadCheckedString(ar, e.name, 4096u, false) || !LoadCheckedString(ar, e.payloadJson, 65536u, true)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event entry");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid event entry");
             }
             ar.LoadValue(tkRaw);
             if (!ar.IsValid() || !IsValidAnimNotifyTargetKind(tkRaw)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event targetKind");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid event targetKind");
             }
             e.targetKind = static_cast<AnimNotifyTargetKind>(tkRaw);
             if (!LoadCheckedString(ar, e.targetName, 4096u, true) || !LoadTransformBin(ar, e.localOffset)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event spatial binding");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid event spatial binding");
             }
             ar.LoadValue(e.minWeight);
             if (!ar.IsValid() || !std::isfinite(e.minWeight) || e.minWeight < 0.f) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid event minWeight");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid event minWeight");
             }
         }
 
         uint32_t nsCount = 0;
         ar.LoadValue(nsCount);
         if (!ar.IsValid() || nsCount > 4096u) {
-            validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state count");
-            return;
+            return fail(AnimationError::InvalidChannel, "invalid notify state count");
         }
-        notifyStates.resize(nsCount);
-        for (auto &st : notifyStates) {
+        candidate.notifyStates.resize(nsCount);
+        for (auto &st : candidate.notifyStates) {
             ar.LoadValue(st.startTime);
             ar.LoadValue(st.endTime);
             if (!LoadCheckedString(ar, st.name, 4096u, false) || !LoadCheckedString(ar, st.payloadJson, 65536u, true)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state entry");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid notify state entry");
             }
             uint8_t tkRaw = 0;
             ar.LoadValue(tkRaw);
             if (!ar.IsValid() || !IsValidAnimNotifyTargetKind(tkRaw)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state targetKind");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid notify state targetKind");
             }
             st.targetKind = static_cast<AnimNotifyTargetKind>(tkRaw);
             if (!LoadCheckedString(ar, st.targetName, 4096u, true) || !LoadTransformBin(ar, st.localOffset)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state spatial binding");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid notify state spatial binding");
             }
             uint8_t followRaw = 1;
             ar.LoadValue(followRaw);
             ar.LoadValue(st.minWeight);
             if (!ar.IsValid() || !std::isfinite(st.startTime) || !std::isfinite(st.endTime) || st.startTime < 0.f ||
                 st.endTime < st.startTime || !std::isfinite(st.minWeight) || st.minWeight < 0.f) {
-                validation = AnimationStatus::Error(AnimationError::InvalidChannel, "invalid notify state timing or weight");
-                return;
+                return fail(AnimationError::InvalidChannel, "invalid notify state timing or weight");
             }
             st.followTarget = (followRaw != 0u);
         }
 
-        validation = ar.IsValid() ? AnimationStatus::Ok()
-                                  : AnimationStatus::Error(AnimationError::InvalidAsset, "truncated AnimationClip binary product");
+        if (!ar.IsValid()) {
+            return fail(AnimationError::InvalidAsset, "truncated AnimationClip binary product");
+        }
+        candidate.validation = AnimationStatus::Ok();
+        *this                = std::move(candidate);
+        return AnimationStatus::Ok();
     }
 
     AnimationStatus AnimationClipAssetData::PopulateFromClip(const AnimationClip &clip, const Uuid &skeletonUuid, const AnimAclBuildHint &hint)
@@ -507,7 +515,7 @@ namespace sky::animation {
 
     AnimationStatus AnimationClipAssetData::BuildBulk(std::vector<uint8_t> &outBulk)
     {
-        if (!std::isfinite(frameRate) || frameRate < 0.f) {
+        if (!std::isfinite(frameRate) || frameRate <= 0.f) {
             return AnimationStatus::Error(AnimationError::InvalidDuration, "clip frameRate invalid");
         }
 
@@ -519,7 +527,9 @@ namespace sky::animation {
         AnimBulkSlice                      tmpAclBlob{};
 
         if (!sourceAclBlob.empty() && encoding == ClipTrackEncoding::Acl) {
-            AppendBytes(tmpBulk, sourceAclBlob.data(), sourceAclBlob.size(), tmpAclBlob);
+            if (!AppendBytes(tmpBulk, sourceAclBlob.data(), sourceAclBlob.size(), tmpAclBlob)) {
+                return AnimationStatus::Error(AnimationError::InvalidAsset, "clip ACL bulk exceeds 4 GiB limit");
+            }
         }
 
         tmpChannels.reserve(sourceTracks.size());
@@ -532,12 +542,14 @@ namespace sky::animation {
             ch.posInterp   = t.position.interpolation;
             ch.scaleInterp = t.scale.interpolation;
             ch.rotInterp   = t.rotation.interpolation;
-            AppendBytes(tmpBulk, t.position.times.data(), t.position.times.size() * sizeof(AnimTimeKey), ch.posTimes);
-            AppendBytes(tmpBulk, t.position.values.data(), t.position.values.size() * sizeof(Vector3), ch.posValues);
-            AppendBytes(tmpBulk, t.scale.times.data(), t.scale.times.size() * sizeof(AnimTimeKey), ch.scaleTimes);
-            AppendBytes(tmpBulk, t.scale.values.data(), t.scale.values.size() * sizeof(Vector3), ch.scaleValues);
-            AppendBytes(tmpBulk, t.rotation.times.data(), t.rotation.times.size() * sizeof(AnimTimeKey), ch.rotTimes);
-            AppendBytes(tmpBulk, t.rotation.values.data(), t.rotation.values.size() * sizeof(Quaternion), ch.rotValues);
+            if (!AppendBytes(tmpBulk, t.position.times.data(), t.position.times.size() * sizeof(AnimTimeKey), ch.posTimes) ||
+                !AppendBytes(tmpBulk, t.position.values.data(), t.position.values.size() * sizeof(Vector3), ch.posValues) ||
+                !AppendBytes(tmpBulk, t.scale.times.data(), t.scale.times.size() * sizeof(AnimTimeKey), ch.scaleTimes) ||
+                !AppendBytes(tmpBulk, t.scale.values.data(), t.scale.values.size() * sizeof(Vector3), ch.scaleValues) ||
+                !AppendBytes(tmpBulk, t.rotation.times.data(), t.rotation.times.size() * sizeof(AnimTimeKey), ch.rotTimes) ||
+                !AppendBytes(tmpBulk, t.rotation.values.data(), t.rotation.values.size() * sizeof(Quaternion), ch.rotValues)) {
+                return AnimationStatus::Error(AnimationError::InvalidAsset, "clip track bulk exceeds 4 GiB limit");
+            }
             tmpChannels.push_back(std::move(ch));
         }
 
@@ -549,8 +561,10 @@ namespace sky::animation {
             AnimCurveHeader ch;
             ch.name   = std::string(c.curveName.GetStr());
             ch.interp = c.keys.interpolation;
-            AppendBytes(tmpBulk, c.keys.times.data(), c.keys.times.size() * sizeof(AnimTimeKey), ch.times);
-            AppendBytes(tmpBulk, c.keys.values.data(), c.keys.values.size() * sizeof(float), ch.values);
+            if (!AppendBytes(tmpBulk, c.keys.times.data(), c.keys.times.size() * sizeof(AnimTimeKey), ch.times) ||
+                !AppendBytes(tmpBulk, c.keys.values.data(), c.keys.values.size() * sizeof(float), ch.values)) {
+                return AnimationStatus::Error(AnimationError::InvalidAsset, "clip curve bulk exceeds 4 GiB limit");
+            }
             tmpCurves.push_back(std::move(ch));
         }
 
@@ -573,6 +587,7 @@ namespace sky::animation {
         events       = std::move(tmpEvents);
         notifyStates = std::move(tmpNotifyStates);
         aclBlob      = tmpAclBlob;
+        validation   = AnimationStatus::Ok();
         return AnimationStatus::Ok();
     }
 
@@ -613,8 +628,8 @@ namespace sky::animation {
                 return AnimationStatus::Error(AnimationError::InvalidDuration, ".anim 'frameRate' must be number");
             }
             const float fr = static_cast<float>(doc["frameRate"].GetDouble());
-            if (!std::isfinite(fr) || fr < 0.f) {
-                return AnimationStatus::Error(AnimationError::InvalidDuration, ".anim 'frameRate' must be finite and non-negative");
+            if (!std::isfinite(fr) || fr <= 0.f) {
+                return AnimationStatus::Error(AnimationError::InvalidDuration, ".anim 'frameRate' must be finite and positive");
             }
             parsedClip.SetFrameRate(fr);
         }
@@ -1202,7 +1217,11 @@ namespace sky::animation {
             }
 
             buildStatus = c->Validate();
-            return buildStatus ? c : AnimClipPtr{};
+            if (!buildStatus) {
+                return AnimClipPtr{};
+            }
+            value.ReleaseBulk();
+            return c;
         });
 
         if (status != nullptr) {

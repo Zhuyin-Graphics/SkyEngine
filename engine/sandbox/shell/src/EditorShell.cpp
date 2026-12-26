@@ -34,8 +34,10 @@
 #include <editor/shell/widgets/DockWidgets.h>
 #include <editor/widgets/ActionBarBuilder.h>
 #include <editor/widgets/MenuBar.h>
+#include <editor/widgets/ModalDialog.h>
 #include <editor/widgets/StatusBar.h>
 #include <editor/widgets/ToolBar.h>
+#include <editor/widgets/ToolItemButton.h>
 #include <framework/project/ExportPreset.h>
 
 #include <ui/UIContext.h>
@@ -55,6 +57,143 @@
 static const char *TAG = "EditorShell";
 
 namespace sky::editor {
+
+    class ConfirmDialog final : public ModalDialog {
+    public:
+        explicit ConfirmDialog(sky::ui::UITextSystem *text) : textSystem(text), skin(GetDefaultUiTheme(), text)
+        {
+            SetLayoutVolatile(false);
+            SetVisible(false);
+        }
+
+        const char *GetTypeName() const override
+        {
+            return "ConfirmDialog";
+        }
+
+        void Show(std::string inTitle, std::string inMessage, std::string inConfirmLabel, std::function<void()> inOnConfirm)
+        {
+            title        = std::move(inTitle);
+            message      = std::move(inMessage);
+            confirmLabel = inConfirmLabel.empty() ? std::string("Confirm") : std::move(inConfirmLabel);
+            onConfirm    = std::move(inOnConfirm);
+            selected     = 1;
+
+            contentElements.clear();
+            capturedElement = nullptr;
+            ClearChildren();
+
+            confirmBtn = AddChild(std::make_unique<ToolItemButton>(&skin, confirmLabel, [this]() { Accept(); }));
+            cancelBtn  = AddChild(std::make_unique<ToolItemButton>(&skin, "Cancel", [this]() { Close(); }));
+            confirmBtn->SetLayoutVolatile(false);
+            cancelBtn->SetLayoutVolatile(false);
+            AddContentElement(confirmBtn);
+            AddContentElement(cancelBtn);
+            Open();
+            MarkLayoutDirty();
+            MarkPaintDirty();
+        }
+
+        void OnPaint(sky::ui::UIPaintContext &context) override
+        {
+            PaintBackdrop(context);
+            const auto &theme   = skin.Theme();
+            const auto &m       = theme.metrics;
+            const auto  content = skin.DrawPanel(context, panel, title);
+            context.PushClip(content);
+            float  y   = content.top + m.panelGap;
+            size_t pos = 0;
+            while (pos <= message.size() && y + m.rowHeight <= panel.bottom - m.controlPad - m.frameHeight) {
+                const size_t nl   = message.find('\n', pos);
+                const auto   line = nl == std::string::npos ? message.substr(pos) : message.substr(pos, nl - pos);
+                uidraw::Text(context, line, theme.fonts.label, {content.left + m.controlPad, y, content.right - m.controlPad, y + m.rowHeight},
+                             theme.colors.text, textSystem);
+                y += m.rowHeight;
+                if (nl == std::string::npos) {
+                    break;
+                }
+                pos = nl + 1;
+            }
+            if (sky::ui::UIElement *focused = (selected == 0 ? confirmBtn : cancelBtn); focused != nullptr) {
+                skin.DrawField(context, focused->GetBounds(), true, false);
+            }
+            context.PopClip();
+        }
+
+        sky::ui::UIEventResult OnPointerEvent(const sky::ui::UIPointerEvent &event) override
+        {
+            if (event.action == sky::ui::UIPointerAction::DOWN) {
+                if (confirmBtn != nullptr && confirmBtn->GetBounds().Contains(event.x, event.y)) {
+                    selected = 0;
+                } else if (cancelBtn != nullptr && cancelBtn->GetBounds().Contains(event.x, event.y)) {
+                    selected = 1;
+                }
+            }
+            RouteContentPointer(event);
+            return sky::ui::UIEventResult::HANDLED;
+        }
+
+        sky::ui::UIEventResult OnKeyEvent(const sky::ui::UIKeyEvent &event) override
+        {
+            if (event.action == sky::ui::UIKeyAction::DOWN) {
+                if (event.keyCode == 0x1B) {
+                    Close();
+                } else if (event.keyCode == 0x09) {
+                    selected = (selected + 1) % 2;
+                    MarkPaintDirty();
+                } else if (event.keyCode == 0x0D || event.keyCode == 0x20) {
+                    if (selected == 0) {
+                        Accept();
+                    } else {
+                        Close();
+                    }
+                }
+            }
+            return sky::ui::UIEventResult::HANDLED;
+        }
+
+    protected:
+        void ArrangeChildren(const sky::ui::UIRect &) override
+        {
+            const auto &m      = skin.Theme().metrics;
+            const auto  bounds = GetBounds();
+            const float width  = std::min(m.fieldWidth * 3.5f, std::max(0.0f, bounds.Width() - 2.0f * m.dialogMargin));
+            const float height = std::min(m.panelHeaderHeight + 7.0f * m.rowHeight + 2.0f * m.controlPad, bounds.Height());
+            const float left   = bounds.left + (bounds.Width() - width) * 0.5f;
+            const float top    = bounds.top + (bounds.Height() - height) * 0.5f;
+            panel              = {left, top, left + width, top + height};
+            const float btnW   = std::max(0.0f, (width - 3.0f * m.controlPad) * 0.5f);
+            if (confirmBtn != nullptr) {
+                confirmBtn->Arrange({left + m.controlPad, panel.bottom - m.controlPad - m.frameHeight, left + m.controlPad + btnW,
+                                     panel.bottom - m.controlPad});
+            }
+            if (cancelBtn != nullptr) {
+                const float x = left + 2.0f * m.controlPad + btnW;
+                cancelBtn->Arrange({x, panel.bottom - m.controlPad - m.frameHeight, x + btnW, panel.bottom - m.controlPad});
+            }
+        }
+
+    private:
+        void Accept()
+        {
+            auto cb = std::move(onConfirm);
+            Close();
+            if (cb) {
+                cb();
+            }
+        }
+
+        sky::ui::UITextSystem *textSystem = nullptr;
+        UiSkin                 skin;
+        std::string            title;
+        std::string            message;
+        std::string            confirmLabel;
+        std::function<void()>  onConfirm;
+        sky::ui::UIElement    *confirmBtn = nullptr;
+        sky::ui::UIElement    *cancelBtn  = nullptr;
+        sky::ui::UIRect        panel;
+        size_t                 selected = 1;
+    };
 
     namespace {
 
@@ -1257,6 +1396,17 @@ namespace sky::editor {
             newWorldElement->Open(newWorldLocation, newWorldName);
         }
 
+        auto confirm   = std::make_unique<ConfirmDialog>(textSystem);
+        confirmElement = confirm.get();
+        confirm->SetOnClosed([this]() {
+            confirmOpen = false;
+            confirmCallback = {};
+        });
+        context->AddChild(std::move(confirm));
+        if (confirmOpen && confirmElement) {
+            confirmElement->Show(confirmTitle, confirmMessage, confirmLabel, confirmCallback);
+        }
+
         built = true;
         LOG_I(TAG, "editor shell built (%zu panels)", attachedViews.size());
         RefreshActions();
@@ -1354,6 +1504,9 @@ namespace sky::editor {
         if (newWorldElement != nullptr) {
             newWorldElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
         }
+        if (confirmElement != nullptr) {
+            confirmElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
+        }
         if (assetViewerElement != nullptr) {
             auto *viewer = assetViewerElement;
             viewer->SynchronizeLayout();
@@ -1376,6 +1529,24 @@ namespace sky::editor {
         newWorldElement->SetOnCreate(newWorldCreate);
         newWorldElement->Open(location, name);
         newWorldElement->Arrange({0.0f, 0.0f, width, height});
+    }
+
+    void EditorShell::OpenConfirmDialog(const std::string    &title,
+                                        const std::string    &message,
+                                        const std::string    &inConfirmLabel,
+                                        std::function<void()> onConfirm)
+    {
+        if (confirmElement == nullptr) {
+            return;
+        }
+        confirmOpen     = true;
+        confirmTitle    = title;
+        confirmMessage  = message;
+        confirmLabel    = inConfirmLabel;
+        confirmCallback = std::move(onConfirm);
+        confirmElement->Arrange(sky::ui::UIRect{0.0f, 0.0f, width, height});
+        confirmElement->Show(confirmTitle, confirmMessage, confirmLabel, confirmCallback);
+        confirmElement->Arrange({0.0f, 0.0f, width, height});
     }
 
     void EditorShell::SetWorldDocument(SceneDocument *document)
@@ -1755,6 +1926,9 @@ namespace sky::editor {
 
     sky::ui::UIElement *EditorShell::ActiveModal() const
     {
+        if (confirmElement != nullptr && confirmElement->IsOpen()) {
+            return confirmElement;
+        }
         if (newWorldElement != nullptr && newWorldElement->IsVisible()) {
             return newWorldElement;
         }

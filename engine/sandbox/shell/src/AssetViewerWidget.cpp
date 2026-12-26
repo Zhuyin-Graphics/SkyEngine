@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <limits>
 #include <memory>
 
@@ -500,8 +501,11 @@ namespace sky::editor {
         }
 
         std::string ext;
-        if (const auto dot = assetPath.find_last_of('.'); dot != std::string::npos) {
+        const auto  dot   = assetPath.find_last_of('.');
+        const auto  slash = assetPath.find_last_of("/\\");
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
             ext = assetPath.substr(dot);
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         }
         viewFlags = DeriveAssetViewFlags(assetType, ext);
 

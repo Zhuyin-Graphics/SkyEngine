@@ -27,12 +27,10 @@
 namespace sky::aurora {
     namespace {
         template <class Data>
-        void RegisterPersistentComponent(const char                                 *name,
-                                         ComponentFactory::PersistentReferenceCollector collect  = nullptr,
-                                         ComponentFactory::PersistentDataValidator      validate = nullptr)
+        void RegisterPersistentComponent(const char *name, ComponentFactory::PersistentDataValidator validate = nullptr)
         {
-            const bool registered = ComponentFactory::Get()->RegisterPersistentDataType(
-                MakeComponentTypeId(name), TypeInfoObj<Data>::Get()->RtInfo(), collect, validate);
+            const bool registered =
+                ComponentFactory::Get()->RegisterPersistentDataType(MakeComponentTypeId(name), TypeInfoObj<Data>::Get()->RtInfo(), validate);
             SKY_ASSERT(registered);
         }
     } // namespace
@@ -349,83 +347,78 @@ namespace sky::aurora {
         RegisterPersistentComponent<LodGroupComponentData>("LodGroupComponent");
         RegisterPersistentComponent<PointLightData>("PointLightComponent");
         RegisterPersistentComponent<SpotLightData>("SpotLightComponent");
-        RegisterPersistentComponent<EnvironmentData>(
-            "EnvironmentComponent", nullptr, [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Environment persistent data is missing";
-                    return false;
-                }
-                const auto &data = *static_cast<const EnvironmentData *>(value);
-                if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
-                    error = "Environment intensity must be finite and between 0 and 64";
-                    return false;
-                }
-                const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
-                                                     .exposure                     = data.exposure,
-                                                     .environmentIntensity         = data.enabled ? data.intensity : 0.f,
-                                                     .exposureMode                 = data.exposureMode,
-                                                     .lensTransmittance            = data.lensTransmittance,
-                                                     .toneMap                      = data.toneMap,
-                                                     .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
-                                                     .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
-                                                     .groundAlbedo                 = data.groundAlbedo,
-                                                     .environmentEnabled           = data.enabled ? 1u : 0u,
-                                                     .gi                           = data.gi,
-                                                     .tsaa                         = data.tsaa,
-                                                     .bloom                        = data.bloom};
-                if (const auto issue = ValidateSceneExposure(viewSettings)) {
-                    error = issue->message;
-                    return false;
-                }
-                if (const auto issue = ValidateSceneGi(data.gi)) {
-                    error = issue->message;
-                    return false;
-                }
-                return true;
-            });
+        RegisterPersistentComponent<EnvironmentData>("EnvironmentComponent", [](const void *value, std::string &error) {
+            if (!value) {
+                error = "Environment persistent data is missing";
+                return false;
+            }
+            const auto &data = *static_cast<const EnvironmentData *>(value);
+            if (!std::isfinite(data.intensity) || data.intensity < 0.f || data.intensity > 64.f) {
+                error = "Environment intensity must be finite and between 0 and 64";
+                return false;
+            }
+            const SceneViewSettings viewSettings{.hdr                          = data.hdr ? 1u : 0u,
+                                                 .exposure                     = data.exposure,
+                                                 .environmentIntensity         = data.enabled ? data.intensity : 0.f,
+                                                 .exposureMode                 = data.exposureMode,
+                                                 .lensTransmittance            = data.lensTransmittance,
+                                                 .toneMap                      = data.toneMap,
+                                                 .atmosphereMultipleScattering = data.atmosphereMultipleScattering ? 1u : 0u,
+                                                 .cloudMultipleScattering      = data.cloudMultipleScattering ? 1u : 0u,
+                                                 .groundAlbedo                 = data.groundAlbedo,
+                                                 .environmentEnabled           = data.enabled ? 1u : 0u,
+                                                 .gi                           = data.gi,
+                                                 .tsaa                         = data.tsaa,
+                                                 .bloom                        = data.bloom};
+            if (const auto issue = ValidateSceneExposure(viewSettings)) {
+                error = issue->message;
+                return false;
+            }
+            if (const auto issue = ValidateSceneGi(data.gi)) {
+                error = issue->message;
+                return false;
+            }
+            return true;
+        });
 
-        RegisterPersistentComponent<StaticMeshComponentData>(
-            "StaticMeshComponent", &ComponentFactory::CollectReflectedPersistentReferences<StaticMeshComponentData>);
-        RegisterPersistentComponent<InstancedStaticMeshComponentData>(
-            "InstancedStaticMeshComponent", &ComponentFactory::CollectReflectedPersistentReferences<InstancedStaticMeshComponentData>);
-        RegisterPersistentComponent<CameraComponentData>(
-            "CameraComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
-                if (!value) {
-                    error = "Camera persistent data is missing";
-                    return false;
-                }
-                const auto &data = *static_cast<const CameraComponentData *>(value);
-                if (!std::isfinite(data.fov) || data.fov <= 0 || data.fov >= 3.14159265358979323846F || !std::isfinite(data.nearZ) ||
-                    !std::isfinite(data.farZ) || data.nearZ <= 0 || data.farZ <= data.nearZ) {
-                    error = "Camera persistent projection is invalid";
-                    return false;
-                }
-                return true;
-            });
-        RegisterPersistentComponent<DirectLightData>(
-            "DirectLightComponent", [](const void *value, std::vector<ComponentAssetReference> &, std::string &error) {
-                if (!value) {
-                    error = "Direct Light persistent data is missing";
-                    return false;
-                }
-                const auto &data = *static_cast<const DirectLightData *>(value);
-                if (!std::isfinite(data.intensity) || data.intensity < 0 || !std::isfinite(data.color.x) || !std::isfinite(data.color.y) ||
-                    !std::isfinite(data.color.z) || data.color.x < 0 || data.color.y < 0 || data.color.z < 0) {
-                    error = "Direct Light persistent color or intensity is invalid";
-                    return false;
-                }
-                if (!std::isfinite(data.shadowDistance) || data.shadowDistance <= 0.f || !std::isfinite(data.shadowSplitLambda) ||
-                    data.shadowSplitLambda < 0.f || data.shadowSplitLambda > 1.f || !std::isfinite(data.shadowTransitionFraction) ||
-                    data.shadowTransitionFraction < 0.f || data.shadowTransitionFraction > 0.5f || !std::isfinite(data.shadowFadeFraction) ||
-                    data.shadowFadeFraction < 0.f || data.shadowFadeFraction > 0.5f || !std::isfinite(data.shadowDepthBias) ||
-                    data.shadowDepthBias < 0.f || !std::isfinite(data.shadowSlopeBias) || data.shadowSlopeBias < 0.f ||
-                    !std::isfinite(data.shadowNormalBias) || data.shadowNormalBias < 0.f || data.shadowCascadeCount == 0 ||
-                    data.shadowCascadeCount > 4 || data.shadowResolution < 128 || data.shadowResolution > 4096) {
-                    error = "Direct Light shadow parameters are out of valid range";
-                    return false;
-                }
-                return true;
-            });
+        RegisterPersistentComponent<StaticMeshComponentData>("StaticMeshComponent");
+        RegisterPersistentComponent<InstancedStaticMeshComponentData>("InstancedStaticMeshComponent");
+        RegisterPersistentComponent<CameraComponentData>("CameraComponent", [](const void *value, std::string &error) {
+            if (!value) {
+                error = "Camera persistent data is missing";
+                return false;
+            }
+            const auto &data = *static_cast<const CameraComponentData *>(value);
+            if (!std::isfinite(data.fov) || data.fov <= 0 || data.fov >= 3.14159265358979323846F || !std::isfinite(data.nearZ) ||
+                !std::isfinite(data.farZ) || data.nearZ <= 0 || data.farZ <= data.nearZ) {
+                error = "Camera persistent projection is invalid";
+                return false;
+            }
+            return true;
+        });
+        RegisterPersistentComponent<DirectLightData>("DirectLightComponent", [](const void *value, std::string &error) {
+            if (!value) {
+                error = "Direct Light persistent data is missing";
+                return false;
+            }
+            const auto &data = *static_cast<const DirectLightData *>(value);
+            if (!std::isfinite(data.intensity) || data.intensity < 0 || !std::isfinite(data.color.x) || !std::isfinite(data.color.y) ||
+                !std::isfinite(data.color.z) || data.color.x < 0 || data.color.y < 0 || data.color.z < 0) {
+                error = "Direct Light persistent color or intensity is invalid";
+                return false;
+            }
+            if (!std::isfinite(data.shadowDistance) || data.shadowDistance <= 0.f || !std::isfinite(data.shadowSplitLambda) ||
+                data.shadowSplitLambda < 0.f || data.shadowSplitLambda > 1.f || !std::isfinite(data.shadowTransitionFraction) ||
+                data.shadowTransitionFraction < 0.f || data.shadowTransitionFraction > 0.5f || !std::isfinite(data.shadowFadeFraction) ||
+                data.shadowFadeFraction < 0.f || data.shadowFadeFraction > 0.5f || !std::isfinite(data.shadowDepthBias) ||
+                data.shadowDepthBias < 0.f || !std::isfinite(data.shadowSlopeBias) || data.shadowSlopeBias < 0.f ||
+                !std::isfinite(data.shadowNormalBias) || data.shadowNormalBias < 0.f || data.shadowCascadeCount == 0 ||
+                data.shadowCascadeCount > 4 || data.shadowResolution < 128 || data.shadowResolution > 4096) {
+                error = "Direct Light shadow parameters are out of valid range";
+                return false;
+            }
+            return true;
+        });
     }
 } // namespace sky::aurora
 

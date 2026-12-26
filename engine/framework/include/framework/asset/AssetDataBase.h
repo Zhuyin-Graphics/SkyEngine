@@ -13,6 +13,7 @@
 #include <framework/asset/ISourceCatalog.h>
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -95,6 +96,14 @@ namespace sky {
 
         void SetEngineFs(const NativeFileSystemPtr &fs);
         void SetWorkSpaceFs(const FileSystemPtr &fs);
+        // Registers an additional ordered source mount (earlier mounts shadow later ones).
+        bool AddMount(AssetMount mount, const FileSystemPtr &fs, bool prepend = false);
+        void SetLockFileSystem(const FileSystemPtr &fs);
+        FileSystemPtr GetLockFileSystem() const;
+
+        // Acquires external lockfiles stored under .sky/locks/ without touching source trees.
+        FileOperationStatus AcquireDirectoryLock(const std::string &mount, const FilePath &directory, FileLockPtr &out) const;
+        FileOperationStatus AcquireAuthoringLock(const std::string &mount, const FilePath &logicalPath, FileLockPtr &out) const;
 
         NativeFileSystemPtr GetEngineFs() const
         {
@@ -127,6 +136,10 @@ namespace sky {
                                               GeneratedAssetManifest                             &out,
                                               const std::shared_ptr<const AssetPublicationGuard> &publication = {});
         bool          GetGeneratedDefaults(const Uuid &owner, std::map<std::string, Uuid> &out) const;
+        bool          GetGeneratedManifest(const Uuid &owner, GeneratedAssetManifest &out) const;
+        ProductStatus RestoreGeneratedManifest(const Uuid                               &owner,
+                                               const std::vector<GeneratedAssetRecord>  &records,
+                                               const std::map<std::string, std::string> &defaults);
 
         AssetSourcePtr RegisterAsset(const FilePath &path, bool build = true);
         AssetSourcePtr RegisterAsset(const std::string &mount, const FilePath &path, bool build);
@@ -147,6 +160,13 @@ namespace sky {
         // Source-asset mutation (framework). Move keeps the UUID; duplicate assigns a new one.
         AssetMutationResult MoveAsset(const FilePath &from, const FilePath &to);
         AssetMutationResult CreateAsset(const std::string &mount, const FilePath &destination, std::span<const uint8_t> bytes);
+        // Restore a deleted source file with its original UUID, cook metadata, and optional generated children.
+        AssetMutationResult RestoreAsset(const std::string            &mount,
+                                         const FilePath               &destination,
+                                         const Uuid                   &uuid,
+                                         std::span<const uint8_t>      bytes,
+                                         const std::string            &cookJson,
+                                         const GeneratedAssetManifest &generated = {});
         AssetMutationResult DuplicateAsset(const FilePath &from, const FilePath &to);
         // Import an external file into the writable source mount, assign identity, optionally cook.
         AssetMutationResult ImportAsset(const FilePath &sourceFile, const FilePath &dest, bool cook);
@@ -170,8 +190,10 @@ namespace sky {
         void                         Reset();
         // Scan all source mounts; only healthy writable directories may acquire new identities.
         [[nodiscard]] FileScanReport RebuildCacheFromScan();
-        // Seed legacy identities only in healthy writable directories; committed identities win.
-        [[nodiscard]] FileScanReport MigrateLegacyIdentity();
+        bool                         HasScanned() const
+        {
+            return hasScanned.load(std::memory_order_acquire);
+        }
         // Build one product per configured target for the given asset (multi-platform output).
         void BuildAllTargets(const Uuid &uuid);
 
@@ -192,6 +214,7 @@ namespace sky {
         bool RefreshOwner(const Uuid &owner) override;
 
     private:
+        void                  EvictSourceLocked(const Uuid &id);
         void                  UnpublishSource(const AssetSourcePtr &source);
         AssetSourcePtr        FindSource(const Uuid &id) const;
         AssetSourcePtr        FindSource(const FilePath &path) const;
@@ -202,37 +225,36 @@ namespace sky {
         AssetMutationResult   CreateSource(const AssetDestination       &destination,
                                            std::span<const uint8_t>      bytes,
                                            const std::string            &cook,
-                                           const GeneratedAssetManifest &generated);
+                                           const GeneratedAssetManifest &generated,
+                                           const Uuid                   &explicitId = {});
         using MountedPath      = std::pair<std::string, FilePath>;
         using SourceScanResult = std::variant<std::vector<MountedPath>, FileScanError>;
         SourceScanResult    ScanSources() const;
         FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources);
         AssetMutationResult RemoveSource(const Uuid &id, bool deleteFile);
-        static Uuid         CalculateUuidByPath(const FilePath &path);
-        // Legacy `(bundle, path)` UUID, reproduced via the mount -> legacy `SourceAssetBundle` role
-        // (engine mount -> ENGINE, workspace/other -> WORKSPACE). Used only by the migration.
-        Uuid          CalculateLegacyUuid(const std::string &mount, const FilePath &path) const;
-        bool          migrationMode = false;
-        std::string   QueryType(const std::string &ext) const;
-        std::string   CookJsonFor(const AssetSourceSnapshot &snapshot) const;
-        void          RebuildMounts();
+        static Uuid         CalculateUuidByPath(const std::string &mount, const FilePath &path);
+        std::string         QueryType(const std::string &ext) const;
+        std::string         CookJsonFor(const AssetSourceSnapshot &snapshot) const;
+        void                  RebuildMounts();
+        std::filesystem::path ResolveWorkspaceRootLocked() const;
+        FileSystemPtr         ResolveActiveLockFs(const FileSystemPtr &sourceFs) const;
         FileSystemPtr ResolveOwningFs(const AssetSourcePtr &source) const;
-        // Owning mount index for a logical path (or -1); index into mountInfos/mountFsList.
-        int           FindMountIndex(const FilePath &path) const;
-        int           FindMountIndex(const std::string &mount) const;
+        int           FindMountIndexById(std::string_view mount) const;
         ProductStatus PublishGeneratedCatalog(const Uuid &owner, const GeneratedAssetManifest &manifest);
         ProductStatus CheckGeneratedCatalogConflicts(const Uuid &owner, const GeneratedAssetManifest &manifest) const;
 
         NativeFileSystemPtr engineFs;
         FileSystemPtr       workSpaceFs;
-        FileSystemPtr       mountFs; // composed: workspace (writable) first, engine (read-only) second
+        FileSystemPtr       lockFs;
+        FileSystemPtr       mountFs; // composed: ordered mounts (earlier mounts shadow later ones)
 
         std::vector<AssetMount>    mountInfos;  // public, ordered (parallel to mountFsList)
         std::vector<FileSystemPtr> mountFsList; // resolution order
 
-        // Writers serialize independently; readers take only assetMutex. No file lock may wait for assetMutex.
+        // Lock order: mutationMutex -> AssetBuilderManager::builderMutex -> assetMutex (never acquire builderMutex under assetMutex).
         std::shared_ptr<std::recursive_mutex>                               mutationMutex = std::make_shared<std::recursive_mutex>();
         std::atomic<uint64_t>                                               cancellationEpoch{0};
+        std::atomic<bool>                                                   hasScanned{false};
         mutable std::recursive_mutex                                        assetMutex;
         std::unordered_map<std::string, std::unordered_map<FilePath, Uuid>> pathMap;
         std::unordered_map<Uuid, AssetSourcePtr>                            idMap;

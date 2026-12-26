@@ -33,8 +33,11 @@ def main(argv=None):
     descriptor = json.loads(descriptor_path.read_text(encoding='utf-8'))
     (project / 'configs/modules_game.json').write_text(json.dumps({
         'modules': [
-            {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
+            {'name': 'Content.Metadata', 'dependencies': []},
+            {'name': 'Content.World', 'dependencies': ['Content.Metadata']},
+            {'name': 'Animation.GraphAssets', 'dependencies': []},
             {'name': 'Aurora.Metadata', 'dependencies': ['Animation.GraphAssets']},
+            {'name': 'Aurora.Render', 'dependencies': ['Aurora.Metadata']},
             {'name': identifier + 'Module', 'dependencies': ['Aurora.Render']},
         ]
     }, indent=2) + '\n', encoding='utf-8')

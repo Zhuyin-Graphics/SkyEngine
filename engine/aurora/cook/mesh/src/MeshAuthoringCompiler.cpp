@@ -4,8 +4,11 @@
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
+#include <aurora/cook/mesh/MeshBuildConfig.h>
 #include <aurora/cook/mesh/MeshSource.h>
+#include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookConfig.h>
 #include <physics/softbody/IMeshAuthoringCompiler.h>
 
 #include <algorithm>
@@ -21,20 +24,24 @@ namespace sky::aurora::cook {
 
         class MeshAuthoringCompiler final : public phy::IMeshAuthoringCompiler {
         public:
-            explicit MeshAuthoringCompiler(std::shared_ptr<const MeshBuildPresets> config) : presets(std::move(config))
+            explicit MeshAuthoringCompiler(std::shared_ptr<const CookConfig> config) : overrideConfig(std::move(config))
             {
             }
 
             phy::PhysicsStatus
             ResolveMaterials(const std::string &target, uint32_t slotCount, std::span<const Uuid> supplied, std::vector<Uuid> &out) const override
             {
-                if (presets && !presets->loadError.empty())
-                    return Invalid(presets->loadError);
-                std::string key;
-                const auto *config = presets ? presets->Resolve(target, key) : nullptr;
-                if (supplied.empty() && slotCount && !config)
-                    return Invalid("Mesh material policy has no cook configuration for target '" + target + "'");
-                const auto status = ResolveMeshMaterials(config ? *config : MeshBuildConfig{}, slotCount, supplied, out);
+                MeshBuildConfig config;
+                if (supplied.empty() && slotCount > 0) {
+                    const CookConfig cookCfg = overrideConfig ? *overrideConfig
+                                                              : (AssetBuilderManager::Get() != nullptr ? AssetBuilderManager::Get()->GetCookConfig()
+                                                                                                       : CookConfig{});
+                    std::string      error;
+                    if (!ResolveMeshCookSettingsFromCookConfig(cookCfg, target, config, error)) {
+                        return Invalid(error);
+                    }
+                }
+                const auto status = ResolveMeshMaterials(config, slotCount, supplied, out);
                 return status ? phy::PhysicsStatus{} : Invalid(status.message);
             }
 
@@ -199,12 +206,12 @@ namespace sky::aurora::cook {
             }
 
         private:
-            std::shared_ptr<const MeshBuildPresets> presets;
+            std::shared_ptr<const CookConfig> overrideConfig;
         };
     } // namespace
 
-    std::shared_ptr<phy::IMeshAuthoringCompiler> CreateMeshAuthoringCompiler(std::shared_ptr<const MeshBuildPresets> presets)
+    std::shared_ptr<phy::IMeshAuthoringCompiler> CreateMeshAuthoringCompiler(std::shared_ptr<const CookConfig> cookConfig)
     {
-        return std::make_shared<MeshAuthoringCompiler>(std::move(presets));
+        return std::make_shared<MeshAuthoringCompiler>(std::move(cookConfig));
     }
 } // namespace sky::aurora::cook

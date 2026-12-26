@@ -31,6 +31,16 @@ namespace sky {
         return output;
     }
 
+    std::string ToLowerAscii(std::string_view input)
+    {
+        std::string out(input.size(), '\0');
+        for (size_t i = 0; i < input.size(); ++i) {
+            const char ch = input[i];
+            out[i]        = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+        }
+        return out;
+    }
+
 
     // Decode one UTF-8 code point from [it, end). Advances it past consumed bytes.
     // Returns 0xFFFD (replacement char) on invalid input.

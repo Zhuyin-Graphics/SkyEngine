@@ -19,10 +19,9 @@ namespace sky::particle {
         bool Init(const StartArguments &) override
         {
             auto       &registry = WorldSubSystemRegistry::Get();
-            const auto *schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
+            const auto schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
             if (registered || registry.IsRegistered(Name(ParticleSystem::NAME.data())) || !schema ||
-                schema->configType != TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo() || !schema->makeDefaultConfig || !schema->validate ||
-                !schema->collectAssetReferences)
+                schema->configType != TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo() || !schema->makeDefaultConfig || !schema->validate)
                 return false;
             auto registration     = *schema;
             registration.validate = [](const Any &config, std::string &error) {

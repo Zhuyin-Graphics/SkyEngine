@@ -1,5 +1,5 @@
-> **Current status — 2026-11-01: blocked-on-prereq.** 等待 vegetation render 的可用预览/绘制闭环。
-> Owner: `vegetation-editor-tools`. Prerequisites: `vegetation-aurora-render`.
+> **Current status — 2026-12-24: active.** Prerequisite `2026-12-22-vegetation-aurora-render` is archived and delivered.
+> Owner: `vegetation-editor-tools`.
 
 ## 1. Editor extension
 

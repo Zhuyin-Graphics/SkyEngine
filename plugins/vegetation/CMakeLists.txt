@@ -6,7 +6,9 @@ file(GLOB_RECURSE RUNTIME_SRC_FILES runtime/src/*)
 file(GLOB_RECURSE RUNTIME_INC_FILES runtime/include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 
-# Vegetation feature implementation (placement, sub-system, asset serialization, component, ...).
+add_subdirectory(metadata)
+
+# Vegetation feature implementation (placement, sub-system, component, ...).
 # Engine interfaces/data live in engine/vegetation (target Vegetation).
 sky_add_library(TARGET Vegetation.Static STATIC
     SOURCES
@@ -18,6 +20,7 @@ sky_add_library(TARGET Vegetation.Static STATIC
         runtime/include
     LINK_LIBS
         Vegetation
+        Vegetation.Assets.Static
         Framework
 )
 
@@ -28,6 +31,9 @@ sky_add_module(TARGET VegetationRender
         Vegetation.Static
 )
 
+if ((SKY_DEVELOP OR SKY_BUILD_TEST) AND NOT SKY_MOBILE)
+    add_subdirectory(builder)
+endif ()
 add_subdirectory(terrain)
 add_subdirectory(adaptor)
 

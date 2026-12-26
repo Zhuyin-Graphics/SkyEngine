@@ -9,8 +9,10 @@
 #include <memory>
 #include <string>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#include <vector>
 
 namespace sky::impl {
     namespace {
@@ -142,3 +144,98 @@ namespace sky::impl {
     }
 
 } // namespace sky::impl
+
+namespace sky {
+
+    FileOperationStatus CopyFileExclusive(const std::filesystem::path &src, const std::filesystem::path &dst)
+    {
+        const auto posixError = [](const char *operation, int code) -> FileOperationStatus {
+            const auto kind = code == EEXIST                          ? FileOperationError::AlreadyExists
+                              : code == EWOULDBLOCK || code == EAGAIN ? FileOperationError::Busy
+                                                                      : FileOperationError::IOError;
+            return {kind, std::string(operation) + ": " + std::generic_category().message(code)};
+        };
+
+        const int srcFd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
+        if (srcFd < 0) {
+            return posixError("open copy source", errno);
+        }
+#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
+        struct stat64 st {};
+        if (fstat64(srcFd, &st) != 0) {
+#else
+        struct stat st {};
+        if (fstat(srcFd, &st) != 0) {
+#endif
+            const int err = errno;
+            close(srcFd);
+            return posixError("stat copy source", err);
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(srcFd);
+            return {FileOperationError::InvalidPath, "copy source must be a regular file"};
+        }
+
+        const int dstFd = open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (dstFd < 0) {
+            const int err = errno;
+            close(srcFd);
+            return posixError("create exclusive copy destination", err);
+        }
+
+        FileOperationStatus  status;
+        std::vector<uint8_t> buffer(64u * 1024u);
+        for (;;) {
+            const ssize_t readBytes = read(srcFd, buffer.data(), buffer.size());
+            if (readBytes < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                status = posixError("read copy source", errno);
+                break;
+            }
+            if (readBytes == 0) {
+                break;
+            }
+            size_t writtenTotal = 0;
+            while (writtenTotal < static_cast<size_t>(readBytes)) {
+                const ssize_t written = write(dstFd, buffer.data() + writtenTotal, static_cast<size_t>(readBytes) - writtenTotal);
+                if (written < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    status = posixError("write exclusive copy", errno);
+                    break;
+                }
+                if (written == 0) {
+                    status = {FileOperationError::IOError, "write exclusive copy returned zero bytes"};
+                    break;
+                }
+                writtenTotal += static_cast<size_t>(written);
+            }
+            if (!status) {
+                break;
+            }
+        }
+
+        if (status) {
+            int flushed = 0;
+            do {
+                flushed = fsync(dstFd);
+            } while (flushed != 0 && errno == EINTR);
+            if (flushed != 0) {
+                status = posixError("flush exclusive copy", errno);
+            }
+        }
+
+        if (close(dstFd) != 0 && status) {
+            status = posixError("close exclusive copy", errno);
+        }
+        close(srcFd);
+        if (!status) {
+            unlink(dst.c_str());
+        }
+        return status;
+    }
+
+} // namespace sky

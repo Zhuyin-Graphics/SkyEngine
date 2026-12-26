@@ -1,7 +1,7 @@
 ---
 title: "SkyEngine Documentation"
 description: "Index of SkyEngine technical documentation."
-updated: "2026-12-21"
+updated: "2026-12-24"
 ---
 
 ## SkyEngine Documentation
@@ -58,9 +58,9 @@ Markdown, and grounded in the current repository state.
 
 ### Features
 
-- [Asset Pipeline](features/asset-pipeline.md) - `assets.jsonl` identities, binary `SPDI v1` `product.idx`, `SPRD v2`
-  split header/bulk products, single-asset load decoupling & explicit `LoadAssetClosure`, SHA-256 `CookCache`,
-  three-pool `AssetExecutor`, `Target x Bundle` cook config, and packaging.
+- [Asset Pipeline](features/asset-pipeline.md) - `assets.jsonl` identities, binary `SCAT v1` `catalog.bin`, `SPRD v3`
+  split header/bulk products, handle-free `BulkIoService`, `CookEngine` + content-addressed `AssetDdc`, reflected
+  `configs/cook_targets.jsonc`, and C++ `AssetTool` `SKYPGK2` packaging.
 - [Layered Scene Authoring, Prefabs & OpenUSD Export](usd-scene-authoring.md) - zero-USD native layered `.world`
   authoring (`SceneStage` / `SceneLayer`, sublayers, prefabs, incremental sync) and optional OpenUSD export (`plugins/usd`).
 - [Shader System](features/shader-system.md) - Aurora's Slang shader pipeline, module resource inventories,

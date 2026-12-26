@@ -11,8 +11,19 @@ namespace sky::phy {
         }
         bool Init(const StartArguments &) override
         {
+            cookGeometryRegistered = RegisterPhysicsCookGeometry();
             return true;
         }
+        void Shutdown() override
+        {
+            if (cookGeometryRegistered) {
+                UnregisterPhysicsCookGeometry();
+                cookGeometryRegistered = false;
+            }
+        }
+
+    private:
+        bool cookGeometryRegistered = false;
     };
 } // namespace sky::phy
 REGISTER_MODULE_TAGGED(sky::phy::PhysicsBuilderModule)

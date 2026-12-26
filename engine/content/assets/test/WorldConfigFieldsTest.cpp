@@ -16,6 +16,9 @@ namespace {
         bool     active   = true;
         float    distance = 10.F;
     };
+    struct ReferencedConfigFieldsData {
+        sky::TaggedAssetRef<"Texture"> envTexture;
+    };
     sky::WorldSubSystemRegistration ConfigSchema()
     {
         using namespace sky;
@@ -30,10 +33,6 @@ namespace {
             }
             return true;
         };
-        schema.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
-            out.clear();
-            return true;
-        };
         return schema;
     }
     class ConfigMetadata final : public testing::Environment {
@@ -44,13 +43,21 @@ namespace {
                 .Member<&ConfigFieldsData::count>("count")
                 .Member<&ConfigFieldsData::active>("active")
                 .Member<&ConfigFieldsData::distance>("distance");
+            sky::SerializationContext::Get()
+                ->Register<ReferencedConfigFieldsData>("WorldReferencedConfigFieldsData")
+                .Member<&ReferencedConfigFieldsData::envTexture>("envTexture");
             ASSERT_TRUE(sky::WorldSubSystemRegistry::Get().RegisterPersistentSchema(sky::Name("ConfigFields"), ConfigSchema()));
-            auto legacy                   = ConfigSchema();
-            legacy.collectAssetReferences = {};
-            ASSERT_TRUE(sky::WorldSubSystemRegistry::Get().RegisterPersistentSchema(sky::Name("ConfigFieldsLegacy"), std::move(legacy)));
-            auto referenced                   = ConfigSchema();
-            referenced.collectAssetReferences = [](const sky::Any &, std::vector<sky::AssetProductReference> &out, std::string &) {
-                out = {{sky::Uuid::CreateWithSeed(9), "Texture"}};
+            auto unvalidated     = ConfigSchema();
+            unvalidated.validate = {};
+            ASSERT_TRUE(sky::WorldSubSystemRegistry::Get().RegisterPersistentSchema(sky::Name("ConfigFieldsNoValidator"), std::move(unvalidated)));
+            sky::WorldSubSystemRegistration referenced;
+            referenced.configType        = sky::TypeInfoObj<ReferencedConfigFieldsData>::Get()->RtInfo();
+            referenced.makeDefaultConfig = [] { return sky::Any(ReferencedConfigFieldsData{}); };
+            referenced.validate          = [](const sky::Any &value, std::string &error) {
+                if (!value.GetAsConst<ReferencedConfigFieldsData>()) {
+                    error = "Expected ReferencedConfigFieldsData";
+                    return false;
+                }
                 return true;
             };
             ASSERT_TRUE(sky::WorldSubSystemRegistry::Get().RegisterPersistentSchema(sky::Name("ConfigFieldsReferenced"), std::move(referenced)));
@@ -104,8 +111,7 @@ TEST(WorldConfigFieldsTest, RejectsInvalidAndDisabledFieldsWithoutReplacingOutpu
     reject("ConfigFields", type, {{"count", wrong}});
     wire.push_back(0);
     reject("ConfigFields", type, {{"count", wire}});
-    reject("ConfigFieldsLegacy", type, {});
-    reject("ConfigFieldsReferenced", type, {});
+    reject("ConfigFieldsNoValidator", type, {});
     value.config.GetAs<ConfigFieldsData>()->count    = 19;
     value.config.GetAs<ConfigFieldsData>()->distance = 30.F;
     ASSERT_TRUE(EncodeWorldConfigField(value, "count", wire, error));
@@ -136,10 +142,7 @@ TEST(WorldConfigFieldsTest, PersistentRegistrationRejectsBadDefaultsAndStrictQue
     invalid                   = ConfigSchema();
     invalid.makeDefaultConfig = [] { return Any(ConfigFieldsData{0, true, 1.F}); };
     EXPECT_FALSE(registry.RegisterPersistentSchema(Name("ConfigBadDefault"), invalid));
-    invalid                        = ConfigSchema();
-    invalid.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &, std::string &) { return false; };
-    EXPECT_FALSE(registry.RegisterPersistentSchema(Name("ConfigBadCollector"), invalid));
-    const auto *original = registry.GetPersistentSchema(Name("ConfigFields"), false);
+    const auto original = registry.GetPersistentSchema(Name("ConfigFields"), false);
     EXPECT_FALSE(registry.RegisterPersistentSchema(Name("ConfigFields"), ConfigSchema()));
     EXPECT_EQ(registry.GetPersistentSchema(Name("ConfigFields"), false), original);
     auto runtime    = ConfigSchema();
@@ -153,7 +156,7 @@ TEST(WorldConfigFieldsTest, PersistentRegistrationRejectsBadDefaultsAndStrictQue
     registry.Unregister(Name("ConfigRuntimeOnly"));
 }
 
-TEST(WorldConfigFieldsTest, TransientWorldRequiresPersistentZeroReferenceContractEvenWhenDisabled)
+TEST(WorldConfigFieldsTest, TransientWorldValidatesPersistentSubSystemConfigAndReflectedAssetRoots)
 {
     using namespace sky;
     WorldCookInput input;
@@ -163,10 +166,17 @@ TEST(WorldConfigFieldsTest, TransientWorldRequiresPersistentZeroReferenceContrac
     ASSERT_TRUE(CookWorldData(input, data, error)) << error;
     std::vector<AssetProductReference> references;
     EXPECT_TRUE(AssetTraits<World>::ValidateTransient(data, {}, references));
-    input.subSystems.front().name = "ConfigFieldsLegacy";
+    input.subSystems.front().name = "ConfigFieldsNoValidator";
     ASSERT_TRUE(CookWorldData(input, data, error)) << error;
     EXPECT_EQ(AssetTraits<World>::ValidateTransient(data, {}, references).error, ProductError::Unsupported);
-    input.subSystems.front().name = "ConfigFieldsReferenced";
-    ASSERT_TRUE(CookWorldData(input, data, error)) << error;
-    EXPECT_EQ(AssetTraits<World>::ValidateTransient(data, {}, references).error, ProductError::Unsupported);
+
+    // Subsystem configs carrying reflected AssetRef fields validate against WorldAssetData::roots.
+    WorldCookInput withRef;
+    const Uuid     texId = Uuid::CreateWithSeed(9);
+    withRef.subSystems.push_back({"ConfigFieldsReferenced", true, Any(ReferencedConfigFieldsData{TaggedAssetRef<"Texture">(texId)})});
+    ASSERT_TRUE(CookWorldData(withRef, data, error)) << error;
+    EXPECT_EQ(AssetTraits<World>::ValidateTransient(data, {}, references).error, ProductError::InvalidData);
+    withRef.roots.push_back({texId, "Texture"});
+    ASSERT_TRUE(CookWorldData(withRef, data, error)) << error;
+    EXPECT_TRUE(AssetTraits<World>::ValidateTransient(data, {}, references));
 }

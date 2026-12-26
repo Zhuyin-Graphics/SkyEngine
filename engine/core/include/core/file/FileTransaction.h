@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -15,6 +16,9 @@ namespace sky {
             return error == FileOperationError::None;
         }
     };
+
+    // Copies src to dst exclusively without overwriting an existing destination.
+    FileOperationStatus CopyFileExclusive(const std::filesystem::path &src, const std::filesystem::path &dst);
 
     // The OS releases this lock on destruction or process exit; the lock file is persistent.
     class IFileLock {

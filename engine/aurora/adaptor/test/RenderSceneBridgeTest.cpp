@@ -1060,7 +1060,7 @@ TEST(SceneMeshConversion, ExplicitInvalidationReloadsOwnedAssetSource)
     EXPECT_GT(source->Revision(), revision);
     source->ResolveMesh(id, {}, {API::VULKAN, 1});
     EXPECT_EQ(loads, 2);
-    AsseEvent::BroadCast(id, &IAssetEvent::OnAssetReload);
+    AssetEvent::BroadCast(id, &IAssetEvent::OnAssetReload);
     source->ResolveMesh(id, {}, {API::VULKAN, 1});
     EXPECT_EQ(loads, 3);
 }
@@ -1625,7 +1625,7 @@ TEST_F(SceneBridgeTest, LodGroupComponentResolvesLevelZeroMeshAndEmitsIncrementa
     auto               *manager    = AssetManager::Get();
     const auto          bundle     = "lod-bridge-" + Uuid::Create().ToString();
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
-    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+    manager->AddAssetProductBundle(new AssetProductBundle(filesystem, bundle));
 
     const Uuid lodUuid  = Uuid::Create();
     const Uuid meshUuid = Uuid::CreateWithSeed(904);
@@ -1677,7 +1677,7 @@ TEST_F(SceneBridgeTest, LodGroupComponentEmitsAllLevelsWithNonOverlappingDistanc
     auto               *manager    = AssetManager::Get();
     const auto          bundle     = "lod-multi-" + Uuid::Create().ToString();
     NativeFileSystemPtr filesystem = new NativeFileSystem(FilePath(root));
-    manager->AddAssetProductBundle(new HashedAssetBundle(filesystem, bundle));
+    manager->AddAssetProductBundle(new AssetProductBundle(filesystem, bundle));
 
     const Uuid lodUuid   = Uuid::Create();
     const Uuid mesh0Uuid = Uuid::CreateWithSeed(910);

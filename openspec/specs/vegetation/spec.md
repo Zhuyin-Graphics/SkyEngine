@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define SkyEngine's render- and terrain-agnostic vegetation interface (`engine/vegetation`: `Vegetation`), plugin asset, deterministic placement, and cell-streaming implementation (`plugins/vegetation`: `Vegetation.Static`, `VegetationRender`), and optional terrain LOD0 surface bridge (`VegetationTerrain`: `TerrainSurfaceProvider`), governed by `SKY_BUILD_VEGETATION`.
+Define SkyEngine's render- and terrain-agnostic vegetation interface (`engine/vegetation`: `Vegetation`), plugin asset/metadata, deterministic placement, and cell-streaming implementation (`plugins/vegetation`: `Vegetation.Assets.Static`, `Vegetation.Metadata`, `Vegetation.Static`, `VegetationRender`), offline builder (`SkyVegetation.Builder`), optional terrain LOD0 surface bridge (`VegetationTerrain`: `TerrainSurfaceProvider`), and Aurora GPU-populated foliage rendering, governed by `SKY_BUILD_VEGETATION`.
 ## Requirements
 ### Requirement: Render- and Terrain-Agnostic Vegetation Interface & Surface Provider Seam
 
@@ -15,16 +15,16 @@ Define SkyEngine's render- and terrain-agnostic vegetation interface (`engine/ve
 
 ### Requirement: Biomes, Palettes, Density Maps, Authored Instances & Deterministic Placement
 
-`plugins/vegetation` (`Vegetation.Static` / `VegetationRender`) SHALL provide binary round-trippable `VegetationAsset` (addressable biomes, species palettes carrying mesh/billboard references, scale/rotation jitter, wind response, and density, world-space `VegetationDensityMap` payloads, and authored `VegetationInstance` overrides) and plain-data reflected `VegetationComponent` (`VegetationComponentData`). Procedural placement SHALL evaluate deterministically in world space from the surface provider's highest-detail height, slope, and layer weights combined with biome gating rules, density maps, distance density LOD bands, and seed (producing identical distributions regardless of evaluation order), substituting authored `VegetationInstance` lists in cells that contain them while keeping procedural placement elsewhere, and exposing render-free gameplay presence/density queries.
+`plugins/vegetation` (`Vegetation.Assets.Static` / `Vegetation.Metadata` / `Vegetation.Static` / `VegetationRender`) SHALL provide `VegetationAsset` v2 (retiring v1 completely): the `SPRD v3` Header SHALL store `version = 2`, `VegetationPlacementConfig` (including `exclusion` boxes/corridors), `VegetationPalette` (encoding `species.mesh` as 16-byte raw `Uuid` rather than ASCII text), `densityMapDescriptors` (`origin, resolution, sizeX, sizeY, bulkOffset, bulkSize`), and `instanceCount`/`instancesBulkOffset`/`instancesBulkSize`, while all world-space `VegetationDensityMap` buffers and authored `VegetationInstance` buffers SHALL reside strictly in `SPRD v3` Bulk validated by `ValidateProductBulk`. `Vegetation.Metadata` SHALL register reflected `VegetationComponent` (`VegetationComponentData`, omitting unused raw `source` UUID, reading instances via `AssetBase::ReadBulk`) and the `"Vegetation"` persistent world-subsystem schema (`VegetationRender` registering its runtime factory in `WorldSubSystemRegistry`). `SkyVegetation.Builder` (`plugins/vegetation/builder`, gated by `SKY_DEVELOP`) SHALL own reflected JSON authoring codecs for `.vegetation` sources (`VegetationSourceData` carrying full `config`, `exclusion`, `palette`, density maps, and authored instances, rejecting invalid JSON types fail-closed without shipping authoring JSON code inside `Vegetation.Metadata`) and cook them into Bulk-split `SPRD v3` `Vegetation` products while recording every `species.mesh` UUID via `AddRuntimeDependency`. Procedural placement SHALL evaluate deterministically in world space from the surface provider's highest-detail height, slope, and layer weights combined with biome gating rules, density maps, distance density LOD bands, and seed (producing identical distributions regardless of evaluation order), substituting authored `VegetationInstance` lists in cells that contain them while keeping procedural placement elsewhere, and exposing render-free gameplay presence/density queries.
 
-#### Scenario: Deterministic biome/slope/layer placement round-trips assets and honors authored instance overrides
+#### Scenario: SkyVegetation.Builder cooks Bulk-split Vegetation v2 products with raw mesh UUIDs and runtime deps
 
-- **WHEN** a `VegetationAsset` containing biome slope/layer rules, world-space density maps, and authored instances for selected cells is serialized, reloaded, and evaluated twice in different orders
-- **THEN** serialization preserves all biomes, palettes, density payloads, and instances losslessly, procedural cells emit identical gated distributions, and cells with authored instances emit those overrides instead
+- **WHEN** `SkyVegetation.Builder` cooks a `.vegetation` source with biomes, species mesh references, exclusion masks, density maps, and authored instances, and `VegetationComponent` loads the product
+- **THEN** density maps and instances live strictly in `SPRD v3` Bulk (retiring v1), `species.mesh` UUIDs are recorded as runtime product dependencies in `SPRD v3` and `catalog.bin`, `VegetationComponent` loads instances via `ReadBulk`, and `"Vegetation"` registers cleanly in `WorldSubSystemRegistry`
 
 ### Requirement: Per-World Focus-Driven Cell Paging, Distance Density LOD & Async Prefetch
 
-`VegetationSystem` (`IWorldSubSystem`, `IVegetationSurfaceListener`, `IVegetationSystem`) SHALL isolate biome configuration, cells, and placement state per World, paging provider-bounded cells around a settable focus position using load/unload radius hysteresis when surface data is resident, selecting per-cell distance density LOD bands with blended fades across band boundaries, preparing cell inputs asynchronously off-tick via `VegetationCellTask`, applying completed cells on the main thread within a configurable per-tick budget, and invalidating overlapping cells on `IVegetationSurfaceListener` notifications.
+`VegetationSystem` (`IWorldSubSystem`, `IVegetationSurfaceListener`, `IVegetationSystem`) SHALL isolate biome configuration, cells, and placement state per World, paging provider-bounded cells around a settable focus position using load/unload radius hysteresis when surface data is resident, selecting per-cell distance density LOD bands with blended fades across band boundaries, preparing cell inputs asynchronously off-tick via `VegetationCellTask` (always marking `finished` on failed cell preparation so failed tasks are reaped cleanly without permanently stranding cells, recording failed cell keys in generation-bound `failedCells` to prevent unbounded per-tick retry loops until `SetSurfaceProvider`/`SetPalette`/`SetPlacementConfig`/`SetInstances`/`NotifyRegionChanged`/`OnDetachFromWorld` clears them, and exposing `SetTaskSubmitter`/`SetCellPopulator` seams for deterministic task execution), applying completed cells on the main thread within a configurable per-tick budget, and invalidating overlapping cells on `IVegetationSurfaceListener` notifications.
 
 #### Scenario: Async cell paging applies within budget, blends density LOD bands, and isolates multiple Worlds
 
@@ -40,129 +40,21 @@ Define SkyEngine's render- and terrain-agnostic vegetation interface (`engine/ve
 - **WHEN** `TerrainSurfaceProvider` binds a World's terrain LOD0 field to `VegetationSystem` and a terrain tile is subsequently modified
 - **THEN** vegetation samples terrain LOD0 height, slope, and splat weights aligned to terrain tiles, and the terrain tile edit invalidates and re-evaluates overlapping vegetation cells
 
-### Requirement: Aurora vegetation feature processor
+### Requirement: Aurora Vegetation Feature Processor, Render Adaptor Seam & GPU Population
 
-The aurora render layer SHALL provide a vegetation feature processor that participates in the aurora scene lifecycle, pulls vegetation cell data from the core sub-system each frame, and owns all vegetation GPU resources.
+The Aurora vegetation render layer (`VegetationRender`) SHALL register its adaptor through `Vegetation`'s plain-data render factory seam (keeping `Vegetation` and `Vegetation.Static` strictly free of Aurora/RHI/GPU types so alternative adaptors remain pluggable), provide a scene feature processor pulling cell bounds, biome/palette parameters, density data, and surface handles from `VegetationSystem`, and populate vegetation instances on the GPU from cell density and biome fields without requiring CPU-side GPU allocations in core.
 
-#### Scenario: Register vegetation feature
+#### Scenario: GPU vegetation population consumes plain core data through the replaceable adaptor seam
 
-- **WHEN** the aurora vegetation render module is initialized
-- **THEN** a vegetation feature processor SHALL be available to aurora scenes without the core referencing any render type
+- **WHEN** `VegetationRender` initializes and renders resident vegetation cells (or an alternative `IVegetationRenderAdaptor` is registered)
+- **THEN** `Vegetation` builds and runs without Aurora/GPU headers, the feature processor generates instances on the GPU from plain cell handoff data, and alternative adaptors work through the same seam unchanged
 
-#### Scenario: Consume core cell data
+### Requirement: Instanced/Billboard Tiers, Wind/Character Deformation, Foliage Pass & GPU Culling
 
-- **WHEN** the feature processor updates
-- **THEN** it SHALL obtain cell bounds, biome/palette parameters, density data, and a surface sampling handle from the core sub-system
+The Aurora vegetation render layer SHALL draw near cells as instanced meshes and far cells as merged/billboard patches with blended density LOD fade across tier boundaries, apply global wind-field deformation and bounded-actor character displacement from interaction buffers, render in a dedicated foliage-lit pass (blade attenuation, translucency, and shadow participation), and perform conservative inflated-bounds cell frustum/distance culling plus GPU per-instance frustum culling emitting per-cell indirect draws (skipping zero-instance cells) without affecting core cell residency or presence/density queries.
 
-### Requirement: Render adaptor seam
+#### Scenario: Tiered foliage draws animate, react to actors, and frustum-cull without altering core residency
 
-The core SHALL define a render adaptor/factory seam and hand over plain data, and the aurora module SHALL register an adaptor implementation, so the core never includes or links aurora/render/RHI types and the renderer is replaceable.
-
-#### Scenario: Core has no renderer dependency
-
-- **WHEN** the core vegetation module is compiled
-- **THEN** it SHALL NOT include or link aurora, render, or RHI types
-
-#### Scenario: Register the aurora adaptor
-
-- **WHEN** the aurora vegetation plugin is initialized
-- **THEN** it SHALL register its render adaptor with the core factory seam
-
-#### Scenario: Alternative adaptor
-
-- **WHEN** a different render adaptor implementation is registered
-- **THEN** the core SHALL drive it through the same seam without code changes
-
-### Requirement: GPU-driven population
-
-The render layer SHALL generate vegetation instances on the GPU from the density field, consuming plain data handed over by the core, and SHALL NOT require the core to allocate GPU resources.
-
-#### Scenario: Populate on the GPU
-
-- **WHEN** a cell is rendered
-- **THEN** its instances SHALL be generated by a GPU population stage from the cell's density and biome parameters
-
-#### Scenario: Core stays GPU-free
-
-- **WHEN** the core vegetation module is linked without the render layer
-- **THEN** it SHALL build and run without any GPU resource
-
-### Requirement: Instanced and billboard render tiers
-
-The render layer SHALL render vegetation using instanced meshes for near cells and merged/billboard patches for far cells, with density LOD fade between tiers so transitions are not abrupt.
-
-#### Scenario: Near instanced draws
-
-- **WHEN** a cell is within the near tier distance
-- **THEN** its vegetation SHALL be drawn as instanced meshes
-
-#### Scenario: Far merged patches
-
-- **WHEN** a cell is beyond the far tier distance
-- **THEN** its vegetation SHALL be drawn as merged/billboard patches with reduced density
-
-#### Scenario: Fade between tiers
-
-- **WHEN** a cell crosses a tier boundary
-- **THEN** the transition SHALL be blended rather than a hard swap
-
-### Requirement: Wind deformation
-
-The render layer SHALL apply a global wind field (direction, strength, noise) to per-instance vegetation deformation driven by the core's wind parameters.
-
-#### Scenario: Wind animates vegetation
-
-- **WHEN** the wind parameters are non-zero
-- **THEN** vegetation instances SHALL deform according to the wind field
-
-### Requirement: Character interaction
-
-The render layer SHALL bend vegetation near interacting actors using an interaction buffer or texture written with actor position/radius/strength, with a bounded number of interacting actors.
-
-#### Scenario: Vegetation reacts to actors
-
-- **WHEN** an interacting actor moves through a vegetation cell
-- **THEN** nearby vegetation SHALL be displaced away from the actor
-
-### Requirement: Foliage-lit dedicated pass
-
-The render layer SHALL render vegetation in a dedicated pass with foliage lighting (blade light attenuation and translucency) and shadow participation, using vegetation techniques/materials.
-
-#### Scenario: Dedicated vegetation pass
-
-- **WHEN** a scene with vegetation is rendered
-- **THEN** vegetation SHALL be drawn in its dedicated pass with the foliage lighting model, not as opaque geometry under the standard material
-
-### Requirement: Render-agnostic core handoff
-
-The core vegetation module SHALL NOT reference the aurora render layer or any GPU type; the handoff from core to render SHALL be plain data and identifiers only, delivered through the render adaptor seam.
-
-#### Scenario: Core has no aurora dependency
-
-- **WHEN** the core vegetation module is linked without the aurora render layer
-- **THEN** it SHALL compile and link successfully
-
-### Requirement: Vegetation culling
-
-The render layer SHALL cull vegetation at cell and instance granularity: cells SHALL be frustum- and distance-culled using conservative bounds inflated by the maximum vegetation height, and instances SHALL be frustum-culled on the GPU during population with per-cell indirect draw arguments, so fully culled cells emit no draw.
-
-#### Scenario: Frustum-cull cells
-
-- **WHEN** a loaded cell's inflated bounds are outside the camera frustum
-- **THEN** the render layer SHALL NOT submit that cell for drawing while keeping it resident
-
-#### Scenario: GPU instance culling
-
-- **WHEN** a cell is drawn
-- **THEN** individual instances outside the frustum SHALL be culled on the GPU and excluded from the instance count
-
-#### Scenario: Empty cells emit no draw
-
-- **WHEN** a cell has no instances after culling
-- **THEN** its indirect draw SHALL be skipped (zero instances)
-
-#### Scenario: Culling does not affect residency or query
-
-- **WHEN** vegetation is culled for rendering
-- **THEN** the core cell residency and presence/density queries SHALL be unaffected
+- **WHEN** a camera views resident near and far vegetation cells with non-zero wind, an interacting actor traversing a cell, and cells/instances outside the frustum
+- **THEN** near/far tiers blend cleanly in the dedicated foliage-lit pass with wind and actor displacement, out-of-frustum cells and instances emit zero indirect draws, and core cell residency and CPU queries remain unaffected
 

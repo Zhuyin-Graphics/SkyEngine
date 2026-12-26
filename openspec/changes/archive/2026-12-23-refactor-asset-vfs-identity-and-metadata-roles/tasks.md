@@ -1,0 +1,38 @@
+## 1. Core VFS & Positional I/O Hardening
+
+- [x] 1.1 Remove implicit `fsRoot.MakeDirectory()` from `NativeFileSystem::NativeFileSystem(const FilePath &)` in `engine/core/src/file/FileSystem.cpp`, add explicit `NativeFileSystem::Create(const FilePath &root)` factory, and ensure `CreateSubSystem(path, false)` never creates directories on disk; update write-root call sites across `engine/`, `plugins/`, `tools/`, and tests to opt into creation explicitly.
+- [x] 1.2 Harden `engine/core/platform/unix/file/NativeFilePlatform.cpp` to use 64-bit positional I/O (`pread64`/`fstat64` or explicit `off_t` upper-bound check returning `FileReadError::OutOfRange`) so offsets above 2 GiB never truncate on 32-bit targets.
+- [x] 1.3 Cache a thread-local RAII manual-reset Win32 `HANDLE` event in `engine/core/platform/windows/file/NativeFilePlatform.cpp` (`ReadRangeFromHandle`) to eliminate per-call `CreateEventW`/`CloseHandle` overhead.
+- [x] 1.4 Upgrade `engine/core/platform/windows/file/FileTransactionPlatform.cpp` (`ReplaceFileAtomic`) to attempt `SetFileInformationByHandle` (`FileRenameInfoEx` + `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`) with fallback to `MoveFileExW` on unsupported filesystems, and add unit tests in `CoreTest` covering non-mutating `NativeFileSystem`, `CreateSubSystem(..., false)`, bounds checks, and atomic replace.
+
+## 2. Canonical Source Identity, Multi-Mount & Lockfile Isolation
+
+- [x] 2.1 Remove `AssetDataBase::MigrateLegacyIdentity`, `AssetDataBase::CalculateLegacyUuid`, `migrationMode`, and `AssetTool --migrate` (and update `tools/asset_tool/main.cpp` usage/CLI parsing and obsolete migration tests).
+- [x] 2.2 Commit authoritative `assets.jsonl` manifests for all built-in engine asset directories (`assets/textures`, `assets/splash`, `assets/fonts`, and missing `box.glb`/`plane.glb` in `assets/shapes/assets.jsonl`), and update `AssetDataBase::CalculateUuidByPath` to hash `NormalizeLogicalPath` (`/` separators) + mount ID so Windows and POSIX yield identical fallback UUIDs.
+- [x] 2.3 Add extensible ordered `AssetDataBase::AddMount(AssetMount, FileSystemPtr)` (delegating `SetWorkSpaceFs`/`SetEngineFs` to the ordered mount list) and switch `AssetDataBase::MoveAsset` from `fs->Rename` to `fs->InstallFileNoReplace` to eliminate TOCTOU destination overwrites.
+- [x] 2.4 Relocate directory manifest locks (`SourceManifestTransaction.h`) and editor authoring locks (`engine/sandbox/core/src/asset/AssetMutationService.cpp`) out of tracked source trees into `<workspace>/.sky/locks/<sha256>.lock` (with safe fallback when no workspace root is mounted in isolated tests), removing `*.authoring.lock` creation in `assets/` and updating `.gitignore` and `FrameworkTest` / `EditorCoreTest` coverage.
+
+## 3. Pure `*.Metadata` Separation Across Engine Subsystems & Plugins
+
+- [x] 3.1 Split `JoltPhysics.Metadata` (`plugins/jolt/metadata/`, linking only `JoltPhysics.AssetCodec.Static`, `Physics`, `Framework` with zero `3rdParty::jolt`) as sole owner of physics asset handlers, `PhysicsBodyComponent` persistent schema, and `PhysicsSubSystemConfig` + `RegisterPersistentSchema("Physics", ...)`; make `JoltPhysicsModule` depend on `JoltPhysics.Metadata` and remove reflection calls from `JoltModule.cpp`.
+- [x] 3.2 Split `RecastNavigation.Metadata` (`plugins/recast/metadata/`, linking `RecastNavigation.Shared.Static`, `Navigation`, `Framework` with zero `3rdParty::recast`) as sole owner of navigation asset handler, persistent component schemas, and `RegisterPersistentSchema("Navigation", ...)`; make `RecastNavigation` depend on `RecastNavigation.Metadata` and remove reflection calls from `RecastModule.cpp`.
+- [x] 3.3 Extract `Terrain.Assets.Static` + `Terrain.Metadata` (`plugins/terrain/metadata/`) and `Vegetation.Assets.Static` + `Vegetation.Metadata` (`plugins/vegetation/metadata/`) as sole owners of `TerrainAsset`/`TerrainComponent` and `VegetationAsset`/`VegetationComponent` metadata, making `TerrainRender` and `VegetationRender` depend on their respective `*.Metadata` modules.
+- [x] 3.4 Split `Network.Metadata` (`engine/network/adaptor/`, sole owner of network persistent metadata) from `Network.World` (runtime `NetworkWorldSubSystem` only).
+- [x] 3.5 Relocate persistent component/subsystem schemas for `Particle` (`ParticleComponentData`/`ParticleCueComponentData` into `Particle.Assets`), `Weather` (`WeatherVolumeComponentData` + `Weather` persistent subsystem schema into `Weather.Metadata`), and `Script` (`RegisterPersistentSchema("Script", ...)` into `Script.Metadata`) so `AssetTool` no longer needs `Particle.World`, `Weather.World`, `Weather.Render`, or `Script.World`.
+
+## 4. Uniform `sky_add_module` Static Packaging & Strict `SKY_DEVELOP` Launcher Gating
+
+- [x] 4.1 Convert `Aurora.Cook` (`engine/aurora/cook/CMakeLists.txt`, `AuroraCookModule.cpp`), `Aurora.Render.Editor` (`engine/aurora/editor/CMakeLists.txt`), and `SandboxModule` (`engine/sandbox/module/CMakeLists.txt`) from `sky_add_library(... SHARED)` + `REGISTER_MODULE` to `sky_add_module` + `REGISTER_MODULE_TAGGED` so `SKY_MODULE_PACKAGING=static` registers all loadable modules.
+- [x] 4.2 Remove `Launcher` dependencies from all offline builder targets (`Aurora.Cook`, `JoltPhysics.Builder`, `SkyTerrain.Builder`, `SoftBody.Builder`) and strictly gate runtime builder module targets behind `SKY_DEVELOP` (keeping `*.Builder.Static` linkable by unit tests when `SKY_BUILD_TEST=ON`).
+- [x] 4.3 Gate `sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher ...)` behind `if (SKY_DEVELOP)` in `engine/aurora/shader/CMakeLists.txt` and add `SKY_DEVELOP` build option reporting in `ModuleManager::GetBuildOption` so shipping game builds never link or activate `Aurora.ShaderCompiler`.
+
+## 5. Single Declarative Module Registry (`configs/modules.json`) & Automated Validation
+
+- [x] 5.1 Author `configs/modules.json` as the single source of truth declaring every module's canonical `roles` (`metadata`, `runtime`, `develop_runtime`, `builder`, `editor`, `exporter`), `buildOption`, `dependencies`, and `optionalDependencies`.
+- [x] 5.2 Implement `python/module_manifests.py` (`--generate` and `--check`) to emit and verify `configs/modules_game.json`, `configs/modules_editor.json` (including `SkyTerrain.Builder`), `configs/modules_asset_tool.json` (strictly `metadata` + `builder` + `exporter`, zero `*.World`/`*.Render`/runtime engines), and `configs/modules_asset_audit.json` (strictly `metadata`), and update `tools/asset_tool/CMakeLists.txt` for audit metadata targets.
+- [x] 5.3 Update `python/tests/test_module_configuration.py`, `python/tests/test_develop_configuration.py`, and `python/tests/test_cmake_source_ownership.py` to enforce manifest parity with `configs/modules.json`, role boundary invariants, zero `Launcher` builder/compiler linkage when `SKY_DEVELOP=OFF`, and single compilation ownership for all new `*.Metadata` targets.
+
+## 6. Verification & Spec Sync
+
+- [x] 6.1 Run Python invariant suites (`test_module_configuration.py`, `test_develop_configuration.py`, `test_cmake_source_ownership.py`) and configure/build `CoreTest`, `FrameworkTest`, `AssetTool`, `SandboxEditor`, and affected subsystem/plugin CPU tests in both `SKY_DEVELOP=ON` and `SKY_DEVELOP=OFF` configurations.
+- [x] 6.2 Verify `AssetTool` in cook and audit modes loads strictly pure `*.Metadata` (+ `*.Builder` in cook mode) without runtime/render modules, verify `SKY_MODULE_PACKAGING=static` registers `Aurora.Cook` cleanly while keeping it dormant during audit, and verify `AGENTS.md` / `openspec validate refactor-asset-vfs-identity-and-metadata-roles` pass cleanly.

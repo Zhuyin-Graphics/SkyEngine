@@ -80,11 +80,11 @@ namespace {
             std::error_code error;
             root = std::filesystem::temp_directory_path(error) / ("sky-particle-world-" + Uuid::Create().ToString());
             ASSERT_FALSE(error);
-            sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-            products = new NativeFileSystem(FilePath(root / "products"));
+            sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+            products = NativeFileSystem::Create(FilePath(root / "products"));
             AssetDataBase::Get()->SetWorkSpaceFs(sourceFs);
             AssetManager::Get()->SetSourceCatalog(AssetDataBase::Get());
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, "particle-world"));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, "particle-world"));
             view.view = {{0.f, 0.f, 0.f}, true};
             Interface<IParticleViewProvider>::Get()->Register(view);
             Interface<IParticleRenderSink>::Get()->Register(sink);

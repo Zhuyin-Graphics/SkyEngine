@@ -305,7 +305,7 @@ namespace sky::animation::editor {
         }
         auto next = WorldPtr(World::CreateWorld());
         if (!settings.referencePose) {
-            const auto *registration = WorldSubSystemRegistry::Get().GetRegistration(Name("Animation"));
+            const auto registration = WorldSubSystemRegistry::Get().GetRegistration(Name("Animation"));
             if (!registration || !Interface<IAnimationInstanceControl>::Get()->GetApi()) {
                 diagnostic = "Animation.World provider unavailable";
                 return false;

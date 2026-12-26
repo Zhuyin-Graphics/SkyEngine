@@ -1,31 +1,9 @@
 #pragma once
 
-#include <framework/asset/AssetRef.h>
-#include <core/math/Vector3.h>
-#include <core/name/Name.h>
-#include <core/util/Uuid.h>
 #include <framework/world/Component.h>
-#include <particle/ParticleTypes.h>
-
-#include <string_view>
-#include <vector>
+#include <particle/world/ParticleComponentData.h>
 
 namespace sky::particle {
-
-    inline constexpr std::string_view kParticleComponentName = "ParticleComponent";
-
-    struct ParticleComponentData {
-        TaggedAssetRef<"ParticleEffect">    effect;
-        bool                                autoplay       = true;
-        bool                                visible        = true;
-        float                               rateScale      = 1.f;
-        uint32_t                            budget         = 0u;
-        bool                                cameraRelative = false;
-        Vector3                             cameraOffset{0.f, 10.f, 0.f};
-        std::vector<ParticleUserParamValue> userParamOverrides;
-
-        bool operator==(const ParticleComponentData &) const = default;
-    };
 
     class ParticleComponent final : public ComponentAdaptor<ParticleComponentData> {
     public:

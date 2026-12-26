@@ -124,4 +124,26 @@ namespace {
         EXPECT_TRUE(std::get<FileScanError>(invalid).code);
     }
 
+    TEST_F(FileScanTest, NativeFileSystemDoesNotImplicitlyCreateDirectories)
+    {
+        const auto missingRoot = root / "missing_root";
+        NativeFileSystem nonCreating{FilePath(missingRoot)};
+        EXPECT_FALSE(std::filesystem::exists(missingRoot));
+
+        const auto created = NativeFileSystem::Create(FilePath(missingRoot));
+        ASSERT_NE(created, nullptr);
+        EXPECT_TRUE(std::filesystem::is_directory(missingRoot));
+
+        const auto probeSub = created->CreateSubSystem("probe_only", false);
+        ASSERT_NE(probeSub, nullptr);
+        EXPECT_FALSE(std::filesystem::exists(missingRoot / "probe_only"));
+
+        const auto createdSub = created->CreateSubSystem("created_sub/deep", true);
+        ASSERT_NE(createdSub, nullptr);
+        EXPECT_TRUE(std::filesystem::is_directory(missingRoot / "created_sub" / "deep"));
+
+        EXPECT_EQ(created->CreateSubSystem("../escape", false), nullptr);
+        EXPECT_EQ(created->CreateSubSystem("../escape", true), nullptr);
+    }
+
 } // namespace

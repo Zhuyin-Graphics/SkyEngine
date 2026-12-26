@@ -2,6 +2,7 @@
 
 #include <core/logger/Logger.h>
 #include <framework/serialization/JsonArchive.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/world/TransformComponent.h>
 #include <framework/world/WorldDesc.h>
 #include <framework/world/WorldStreaming.h>
@@ -193,18 +194,16 @@ namespace sky {
             for (const WorldSubSystemDesc &entry : worldDesc->subSystems) {
                 if (!entry.config)
                     continue;
-                const auto *schema = registry.GetPersistentSchema(entry.name);
-                if (schema && schema->collectAssetReferences) {
+                const auto schema = registry.GetPersistentSchema(entry.name);
+                if (schema && schema->configType && entry.config.Data()) {
                     std::vector<AssetProductReference> subAssets;
-                    std::string                        collectError;
-                    if (schema->collectAssetReferences(entry.config, subAssets, collectError)) {
+                    if (CollectReflectedAssetReferences(schema->configType, entry.config.Data(), subAssets)) {
                         for (const auto &ref : subAssets) {
                             if (ref.uuid)
-                                assets.push_back(ComponentAssetReference{ref.uuid, ref.type});
+                                assets.push_back(ComponentAssetReference{ref.uuid, ref.type, ref.isSoft});
                         }
                     } else {
-                        LOG_W("WorldSource", "Failed to collect subsystem '%s' asset references: %s", entry.name.GetStr().data(),
-                              collectError.c_str());
+                        LOG_W("WorldSource", "Failed to collect subsystem '%s' asset references", entry.name.GetStr().data());
                     }
                 }
             }
@@ -306,7 +305,7 @@ namespace sky {
                     return false;
                 }
 
-                const WorldSubSystemRegistration *registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name);
+                const auto registration = WorldSubSystemRegistry::Get().GetRegistration(entry.name);
                 if (registration != nullptr && registration->configType != nullptr) {
                     if (archive.Start("config")) {
                         entry.config = archive.LoadValueById(registration->configType->registeredId);

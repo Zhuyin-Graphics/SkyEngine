@@ -23,10 +23,12 @@ using namespace sky;
 
 namespace {
 
-    std::vector<uint8_t> LegacyClip(uint32_t mode, uint32_t payloadSize = 3)
+    std::vector<uint8_t> EncodeClipHeader(uint32_t mode, uint64_t bulkOffset = 0, uint64_t bulkSize = 3)
     {
         OMemoryArchive      bytes;
         BinaryOutputArchive writer(bytes);
+        writer.SaveValue(AudioClipData::MAGIC);
+        writer.SaveValue(AudioClipData::CURRENT_VERSION);
         writer.SaveValue(std::string("sound.wav"));
         writer.SaveValue(mode);
         writer.SaveValue(std::string(audio::MUSIC_BUS));
@@ -34,9 +36,8 @@ namespace {
         writer.SaveValue(2.5f);
         writer.SaveValue(2U);
         writer.SaveValue(48000U);
-        writer.SaveValue(payloadSize);
-        const uint8_t payload[] = {1, 2, 3};
-        writer.SaveValue(reinterpret_cast<const char *>(payload), sizeof(payload));
+        writer.SaveValue(bulkOffset);
+        writer.SaveValue(bulkSize);
         return {bytes.Data(), bytes.Data() + bytes.Size()};
     }
 
@@ -45,7 +46,8 @@ namespace {
         AudioClipData data;
         data.desc.source         = "keep.wav";
         data.desc.loadMode       = AudioLoadMode::Streaming;
-        data.rawData.storage     = {4, 5, 6};
+        data.encodedOffset       = 4;
+        data.encodedSize         = 6;
         const uint8_t      empty = 0;
         IMemoryArchive     stream(bytes.empty() ? &empty : bytes.data(), bytes.size());
         BinaryInputArchive reader(stream);
@@ -53,16 +55,17 @@ namespace {
         EXPECT_FALSE(reader.IsValid());
         EXPECT_EQ(data.desc.source, "keep.wav");
         EXPECT_EQ(data.desc.loadMode, AudioLoadMode::Streaming);
-        EXPECT_EQ(data.rawData.storage, (std::vector<uint8_t>{4, 5, 6}));
+        EXPECT_EQ(data.encodedOffset, 4u);
+        EXPECT_EQ(data.encodedSize, 6u);
     }
 
 } // namespace
 
-TEST(AudioAssetTest, LegacyFormatRoundTripsWithoutBackend)
+TEST(AudioAssetTest, AudcV1HeaderRoundTripsAndValidatesBulkBoundsWithoutBackend)
 {
     ASSERT_FALSE(AudioRegistry::Get()->HasBackend());
     for (const auto mode : {AudioLoadMode::InMemory, AudioLoadMode::Streaming}) {
-        const auto         bytes = LegacyClip(static_cast<uint32_t>(mode));
+        const auto         bytes = EncodeClipHeader(static_cast<uint32_t>(mode), 16, 128);
         IMemoryArchive     stream(bytes.data(), bytes.size());
         BinaryInputArchive reader(stream);
         AudioClipData      data;
@@ -75,7 +78,10 @@ TEST(AudioAssetTest, LegacyFormatRoundTripsWithoutBackend)
         EXPECT_FLOAT_EQ(data.desc.duration, 2.5f);
         EXPECT_EQ(data.desc.channels, 2U);
         EXPECT_EQ(data.desc.sampleRate, 48000U);
-        EXPECT_EQ(data.rawData.storage, (std::vector<uint8_t>{1, 2, 3}));
+        EXPECT_EQ(data.encodedOffset, 16u);
+        EXPECT_EQ(data.encodedSize, 128u);
+        EXPECT_TRUE(data.ValidateBulk(144));
+        EXPECT_FALSE(data.ValidateBulk(143));
 
         OMemoryArchive      output;
         BinaryOutputArchive writer(output);
@@ -86,13 +92,25 @@ TEST(AudioAssetTest, LegacyFormatRoundTripsWithoutBackend)
     EXPECT_EQ(AudioRegistry::Get()->GetEngine(), nullptr);
 }
 
-TEST(AudioAssetTest, InvalidEnumAndTruncatedPayloadPreserveDestination)
+TEST(AudioAssetTest, InvalidEnumMagicVersionAndTruncatedPayloadPreserveDestination)
 {
-    ExpectRejectedWithoutMutation(LegacyClip(static_cast<uint32_t>(AudioLoadMode::END)));
-    ExpectRejectedWithoutMutation(LegacyClip(static_cast<uint32_t>(AudioLoadMode::END) + 1U));
-    ExpectRejectedWithoutMutation(LegacyClip(std::numeric_limits<uint32_t>::max()));
-    ExpectRejectedWithoutMutation(LegacyClip(0, std::numeric_limits<uint32_t>::max()));
-    const auto valid = LegacyClip(0);
+    ExpectRejectedWithoutMutation(EncodeClipHeader(static_cast<uint32_t>(AudioLoadMode::END)));
+    ExpectRejectedWithoutMutation(EncodeClipHeader(static_cast<uint32_t>(AudioLoadMode::END) + 1U));
+    ExpectRejectedWithoutMutation(EncodeClipHeader(std::numeric_limits<uint32_t>::max()));
+    // Overflowing encodedOffset + encodedSize rejected cleanly.
+    ExpectRejectedWithoutMutation(EncodeClipHeader(0, std::numeric_limits<uint64_t>::max() - 1, 10));
+    const auto valid = EncodeClipHeader(0);
+    // Bad magic / legacy unversioned bytes rejected cleanly.
+    {
+        auto badMagic = valid;
+        badMagic[0] ^= 1;
+        ExpectRejectedWithoutMutation(badMagic);
+    }
+    {
+        auto badVer = valid;
+        badVer[4]   = 2;
+        ExpectRejectedWithoutMutation(badVer);
+    }
     for (size_t size = 0; size < valid.size(); ++size) {
         SCOPED_TRACE(size);
         ExpectRejectedWithoutMutation({valid.begin(), valid.begin() + size});
@@ -103,6 +121,8 @@ TEST(AudioAssetTest, InvalidStringLengthFailsBeforeAllocation)
 {
     OMemoryArchive      bytes;
     BinaryOutputArchive writer(bytes);
+    writer.SaveValue(AudioClipData::MAGIC);
+    writer.SaveValue(AudioClipData::CURRENT_VERSION);
     writer.SaveValue(std::numeric_limits<uint32_t>::max());
     ExpectRejectedWithoutMutation({bytes.Data(), bytes.Data() + bytes.Size()});
 }

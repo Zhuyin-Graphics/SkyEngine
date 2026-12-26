@@ -39,12 +39,14 @@ namespace {
     {
         aurora::MeshAssetData data;
         data.vertexOffset = 0;
-        data.vertexSize   = 4;
         data.vertexStride = 16;
-        data.vertexCount  = 1;
-        data.indexOffset  = 4;
-        data.indexSize    = 6;
-        data.indexCount   = 3; // 2 x uint16 indices
+        data.vertexCount  = 3;
+        data.vertexSize   = uint64_t(data.vertexCount) * data.vertexStride;
+        data.attributes.push_back({uint8_t(aurora::VertexSemantic::POSITION), 0, 0, uint32_t(aurora::Format::F_RGB32), 0});
+        data.indexOffset  = data.vertexSize;
+        data.indexType    = uint32_t(aurora::IndexType::U16);
+        data.indexCount   = 6;
+        data.indexSize    = uint64_t(data.indexCount) * sizeof(uint16_t);
 
         aurora::MeshSubMeshData first;
         first.indexOffset   = 0;
@@ -179,22 +181,25 @@ TEST(MeshAssetTest, TransientRejectsMissingBulkInvalidAttributesAndNonfiniteVert
     EXPECT_EQ(references[0].type, "unchanged");
 }
 
-TEST(MeshAssetTest, PersistentReferenceCollectorsReportTypedResourcesWithoutRuntimeComponents)
+TEST(MeshAssetTest, ReflectedPersistentSchemasReportTypedResourcesAndValidateWithoutRuntimeComponents)
 {
-    const auto *factory = ComponentFactory::Get();
-    const auto  mesh    = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("StaticMeshComponent")));
-    const auto  camera  = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("CameraComponent")));
-    const auto  light   = factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("DirectLightComponent")));
-    ASSERT_NE(mesh, nullptr);
-    ASSERT_NE(camera, nullptr);
-    ASSERT_NE(light, nullptr);
-    EXPECT_EQ(factory->GetPersistentAssetReferences(Uuid::CreateWithSeed(Fnv1a32("SkeletalMeshComponent"))), nullptr);
+    const auto *factory        = ComponentFactory::Get();
+    const auto *meshType       = factory->GetPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("StaticMeshComponent")));
+    const auto *skeletalType   = factory->GetPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("SkeletalMeshComponent")));
+    const auto *lodType        = factory->GetPersistentDataType(Uuid::CreateWithSeed(Fnv1a32("LodGroupComponent")));
+    const auto  cameraValidate = factory->GetPersistentDataValidator(Uuid::CreateWithSeed(Fnv1a32("CameraComponent")));
+    const auto  lightValidate  = factory->GetPersistentDataValidator(Uuid::CreateWithSeed(Fnv1a32("DirectLightComponent")));
+    ASSERT_NE(meshType, nullptr);
+    ASSERT_NE(skeletalType, nullptr);
+    ASSERT_NE(lodType, nullptr);
+    ASSERT_NE(cameraValidate, nullptr);
+    ASSERT_NE(lightValidate, nullptr);
+
     aurora::StaticMeshComponentData data;
     data.mesh     = TaggedAssetRef<"AuroraMesh">(Uuid::CreateWithSeed(35));
     data.material = TaggedAssetRef<"AuroraMaterial">(Uuid::CreateWithSeed(36));
     std::vector<ComponentAssetReference> references;
-    std::string                          error;
-    ASSERT_TRUE(mesh(&data, references, error));
+    CollectPersistentAssetReferences(meshType, &data, references);
     ASSERT_EQ(references.size(), 2u);
     EXPECT_EQ(references[0].uuid, data.mesh.GetId());
     EXPECT_EQ(references[0].type, "AuroraMesh");
@@ -202,18 +207,27 @@ TEST(MeshAssetTest, PersistentReferenceCollectorsReportTypedResourcesWithoutRunt
     EXPECT_EQ(references[1].type, "AuroraMaterial");
     references.clear();
     data.material = {};
-    ASSERT_TRUE(mesh(&data, references, error));
+    CollectPersistentAssetReferences(meshType, &data, references);
     ASSERT_EQ(references.size(), 1u);
+
+    aurora::SkeletalMeshComponentData skelData;
+    skelData.mesh     = TaggedAssetRef<"AuroraMesh">(Uuid::CreateWithSeed(41));
+    skelData.skin     = TaggedAssetRef<"AuroraSkin">(Uuid::CreateWithSeed(42));
+    skelData.skeleton = TaggedAssetRef<"AuroraSkeleton">(Uuid::CreateWithSeed(43));
+    skelData.material = TaggedAssetRef<"AuroraMaterial">(Uuid::CreateWithSeed(44));
+    references.clear();
+    CollectPersistentAssetReferences(skeletalType, &skelData, references);
+    EXPECT_EQ(references.size(), 4u);
+
     aurora::CameraComponentData cameraData;
     aurora::DirectLightData     lightData;
-    ASSERT_TRUE(camera(&cameraData, references, error));
-    ASSERT_TRUE(light(&lightData, references, error));
-    EXPECT_EQ(references.size(), 1u);
+    std::string                 error;
+    ASSERT_TRUE(cameraValidate(&cameraData, error));
+    ASSERT_TRUE(lightValidate(&lightData, error));
     cameraData.farZ = cameraData.nearZ;
-    EXPECT_FALSE(camera(&cameraData, references, error));
+    EXPECT_FALSE(cameraValidate(&cameraData, error));
     lightData.intensity = std::numeric_limits<float>::quiet_NaN();
-    EXPECT_FALSE(light(&lightData, references, error));
-    EXPECT_EQ(references.size(), 1u);
+    EXPECT_FALSE(lightValidate(&lightData, error));
 }
 
 TEST(MeshAssetTest, RoundTripMaterialsAndVersion)

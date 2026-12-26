@@ -83,15 +83,13 @@ namespace sky {
             IndexFileEntry entry;
             entry.key.assign(doc[keyField.c_str()].GetString(), doc[keyField.c_str()].GetStringLength());
             const std::string_view id(doc["id"].GetString(), doc["id"].GetStringLength());
-            if (id.size() != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' || !(entry.id = Uuid::CreateFromString(id))) {
+            if (!Uuid::TryParseCanonical(id, entry.id) || !entry.id) {
                 reject("Index contains an invalid asset identity");
                 continue;
             }
-            const std::filesystem::path path(entry.key);
-            if (entry.key.empty() || entry.key.find_first_of("\\:") != std::string::npos || entry.key.find('\0') != std::string::npos ||
-                path.has_root_path() || path.lexically_normal().generic_string() != entry.key ||
-                (keyField == "file" && entry.key.find('/') != std::string::npos) ||
-                std::any_of(path.begin(), path.end(), [](const auto &part) { return part == ".." || part == "."; })) {
+            std::string canonicalKey;
+            if (!NormalizeLogicalPath(entry.key, canonicalKey) || canonicalKey != entry.key ||
+                entry.key.find('\\') != std::string::npos || (keyField == "file" && entry.key.find('/') != std::string::npos)) {
                 reject("Index contains an invalid logical path");
                 continue;
             }

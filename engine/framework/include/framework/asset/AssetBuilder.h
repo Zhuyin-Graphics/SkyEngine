@@ -3,6 +3,7 @@
 //
 
 #pragma once
+
 #include <core/file/FileSystem.h>
 #include <core/platform/Platform.h>
 #include <core/util/String.h>
@@ -11,16 +12,41 @@
 #include <framework/asset/AssetCommon.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/serialization/JsonArchive.h>
+
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace sky {
 
-    // Sparse per-target override: only the keys the author changed (unset keys fall back to the preset).
+    class AssetDataBase;
+    class CookConfig;
+
+    // Sparse per-target override: only keys the author changed relative to the target baseline.
     using BuildSettingsOverride = std::map<std::string, std::string>;
+
+    struct SourceReadView {
+        FileSystemPtr  filesystem;
+        FilePath       logicalPath;
+        std::string    mount;
+        Uuid           uuid;
+        AssetDataBase *database = nullptr;
+        // Optional single-read in-memory primary source file captured by SourceSnapshot.
+        FilePtr        primaryFile;
+    };
+
+    struct BuildInputManifest {
+        // Mount-local auxiliary source files relative to view.filesystem (e.g. .layer.world, .prefab.world, .payload.world).
+        std::vector<FilePath> auxiliaryFiles;
+        // Registered source or generated UUIDs whose cooked products must finish in an earlier wave.
+        std::vector<Uuid> upstreamProducts;
+        // Registered source UUIDs read as raw source files at cook time (participate in CookKey, never runtime deps).
+        std::vector<Uuid> upstreamSources;
+    };
 
     class AssetBuilder {
     public:
@@ -29,14 +55,14 @@ namespace sky {
 
         virtual const std::vector<std::string> &GetExtensions() const = 0;
 
-        // Monotonic builder algorithm version; bumping invalidates CookCache entries.
+        // Monotonic builder algorithm version; bumping invalidates AssetDdc entries.
         virtual uint32_t GetVersion() const
         {
             return 1;
         }
 
-        // Whether outputs vary by target platform (e.g. BC7 vs ASTC textures, platform shaders).
-        // Platform-independent builders share portable CookKeys and reuse cached products across targets.
+        // Whether outputs vary by target platform beyond reflected settings (e.g. target-specific encoding).
+        // Platform-independent builders share `<portable>` CookKey scope across targets.
         virtual bool IsPlatformDependent() const
         {
             return false;
@@ -63,65 +89,93 @@ namespace sky {
             return true;
         }
 
-        // Populates additional disk input paths (e.g. scene sublayers/prefabs) whose content participates in build fingerprinting.
-        virtual bool CollectAdditionalInputFiles(const FileSystemPtr &fs, const FilePath &path, std::vector<std::string> &outAbsolutePaths) const
+        // Declares build-time inputs without conflating them with runtime product references.
+        virtual ProductStatus GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
         {
-            return true;
+            (void)view;
+            (void)out;
+            return {};
         }
 
-        // Human-readable effective settings this builder would apply for a product bundle, as
-        // ordered key/value pairs (e.g. encode, srgb, max size, mip generation). Default: none.
-        virtual std::vector<std::pair<std::string, std::string>> DescribeSettings(const ProductBundleKey &bundle) const
+        // Lowercase domain key matching `configs/cook_targets.jsonc` (e.g. "image", "mesh", "audio").
+        virtual std::string_view GetSettingsDomain() const
         {
             return {};
         }
 
-        // Reflected type describing this builder's per-target cook settings, or nullptr when the
-        // builder has none. The editor binds an instance of it to the generic reflected form.
+        // Reflected type describing this builder's per-target cook settings, or nullptr when none.
         virtual const TypeInfoRT *GetSettingsType() const
         {
             return nullptr;
         }
 
-        // Materialize the effective settings for a bundle (the bundle preset overlaid with the sparse
-        // per-asset override) into a reflected Any of GetSettingsType(). Empty when the builder has no
-        // settings type.
-        virtual Any MakeSettings(const ProductBundleKey &bundle, const BuildSettingsOverride &override) const
+        // Default-constructed reflected settings instance of GetSettingsType().
+        virtual Any MakeDefaultSettings() const;
+
+        // Domain-specific invariants checked after deserializing target + per-asset settings.
+        virtual bool ValidateSettings(const Any &settings, std::string &error) const
         {
-            return Any{};
+            (void)settings;
+            (void)error;
+            return true;
         }
 
-        // Sparse override that reproduces `edited` (only the keys differing from the bundle preset), so
-        // the editor can persist a reflected-form edit as a manifest `cook.settings[target]` block.
-        virtual BuildSettingsOverride DiffSettings(const ProductBundleKey &bundle, const Any &edited) const
-        {
-            return {};
-        }
+        // Resolve strongly typed settings for `target` from `cook_targets.jsonc` + optional per-asset `cook.settings[target]`.
+        bool ResolveSettings(const CookConfig  &config,
+                             const std::string &target,
+                             const std::string &assetCookJson,
+                             Any               &outSettings,
+                             std::string       &error) const;
 
-        // Effective settings for a bundle with a per-asset sparse override applied. Default: ignore the
-        // override and report the preset-only description.
-        virtual std::vector<std::pair<std::string, std::string>> DescribeSettings(const ProductBundleKey      &bundle,
-                                                                                  const BuildSettingsOverride &override) const
-        {
-            return DescribeSettings(bundle);
-        }
+        // Materialize target baseline (no per-asset override) or target baseline overlaid with sparse override map.
+        virtual Any MakeBaselineSettings(const CookConfig &config, const std::string &target, std::string *error = nullptr) const;
+        virtual Any MakeSettings(const CookConfig            &config,
+                                 const std::string           &target,
+                                 const BuildSettingsOverride &override,
+                                 std::string                 *error = nullptr) const;
 
-        virtual std::vector<FilePath> ConfigurationFiles() const
-        {
-            return {};
-        }
-        virtual void LoadConfig(const FileSystemPtr &cfg)
-        {
-        }
+        // Sparse override map reproducing `edited` relative to the target baseline in `config`.
+        virtual BuildSettingsOverride DiffSettings(const CookConfig &config, const std::string &target, const Any &edited) const;
+
+        // Canonical ordered key/value description of effective settings for `target` (+ optional override).
+        virtual std::vector<std::pair<std::string, std::string>>
+        DescribeSettings(const CookConfig &config, const std::string &target, const BuildSettingsOverride &override = {}) const;
+
+        // Deterministic byte representation of resolved settings for `SKY_COOK_V3` CookKey hashing.
+        bool SerializeCanonicalSettings(const Any &settings, std::vector<uint8_t> &outBytes) const;
 
     protected:
-        // --- common source-builder helpers (JSON asset builders) ---
+        bool ResolveRequestSettingsAny(const AssetBuildRequest &request, Any &outSettings, std::string &error) const;
 
-        // Open the source file and parse it as JSON, emitting a failure into `result` and logging
-        // on error. Returns false on failure.
+        template <typename T>
+        bool ResolveRequestSettings(const AssetBuildRequest &request, T &out, std::string &error) const
+        {
+            T candidate{};
+            if (const auto *resolved = request.resolvedSettings.GetAsConst<T>()) {
+                candidate = *resolved;
+            } else {
+                Any resolvedAny;
+                if (!ResolveRequestSettingsAny(request, resolvedAny, error)) {
+                    return false;
+                }
+                if (resolvedAny) {
+                    const auto *typed = resolvedAny.GetAsConst<T>();
+                    if (typed == nullptr) {
+                        error = "Cook settings type mismatch";
+                        return false;
+                    }
+                    candidate = *typed;
+                }
+            }
+            if (!ValidateSettings(Any(candidate), error)) {
+                return false;
+            }
+            out = std::move(candidate);
+            return true;
+        }
+
         bool LoadJsonDocument(const AssetBuildRequest &request, AssetBuildResult &result, rapidjson::Document &document);
 
-        // Find-or-create the product asset for the request uuid (null on failure, emitted into result).
         std::shared_ptr<AssetBase> FindOrCreateProduct(const Uuid &uuid, const Name &type, AssetBuildResult &result);
 
         template <typename T>
@@ -130,11 +184,8 @@ namespace sky {
             return std::static_pointer_cast<Asset<T>>(FindOrCreateProduct(request.assetInfo->uuid, Name(AssetTraits<T>::ASSET_TYPE.data()), result));
         }
 
-        // Record a dependency on `id`: always a product dependency, plus a source dependency when
-        // `id` is a registered source. Source asset references are stored as Uuid.
-        void AddAssetDependency(const std::shared_ptr<AssetBase> &asset, const AssetBuildRequest &request, const Uuid &id);
+        void AddRuntimeDependency(const std::shared_ptr<AssetBase> &asset, const Uuid &id, bool isSoft = false);
 
-        // Save the product into the request bundle and mark the result successful.
         void FinishProduct(const std::shared_ptr<AssetBase> &asset, const AssetBuildRequest &request, AssetBuildResult &result);
     };
 } // namespace sky

@@ -1,5 +1,7 @@
 #include <aurora/adaptor/renderer/SceneAssetSource.h>
 
+#include "SceneAssetInternal.h"
+
 #include <algorithm>
 #include <atomic>
 #include <aurora/adaptor/assets/MaterialAsset.h>
@@ -21,11 +23,15 @@
 #include <cstring>
 #include <framework/asset/AssetEvent.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/BulkIoService.h>
 #include <framework/interface/Interface.h>
 #include <limits>
 #include <map>
+#include <queue>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace sky::aurora {
     namespace {
@@ -35,139 +41,257 @@ namespace sky::aurora {
         }
         constexpr size_t   MAX_PROGRAM_ENTRIES = 4096;
         constexpr uint64_t MAX_MESH_BYTES      = 64ull * 1024 * 1024;
+
+        bool ComputeSceneMeshBulkSpan(const Asset<Mesh> &asset,
+                                      RendererInfo       info,
+                                      bool              &outNeedsBulk,
+                                      uint64_t          &outOffset,
+                                      uint64_t          &outSize,
+                                      RendererError     &outError)
+        {
+            outNeedsBulk = false;
+            outOffset    = 0;
+            outSize      = 0;
+            const auto &data = asset.Data();
+            if (data.HasSkinInputs()) {
+                const auto status = data.Validate();
+                if (!status) {
+                    outError = Invalid(status.message);
+                    return false;
+                }
+            }
+            const auto     indexType = static_cast<IndexType>(data.indexType);
+            const uint32_t indexSize = indexType == IndexType::U16 ? 2 : 4;
+            if (!asset.GetUuid() || (info.deviceEpoch == 0u) || data.version != MeshAssetData::CURRENT_VERSION || (data.vertexCount == 0u) ||
+                (data.vertexStride == 0u) || (data.indexCount == 0u) || data.vertexSize > MAX_MESH_BYTES || data.indexSize > MAX_MESH_BYTES ||
+                data.vertexSize + data.indexSize > MAX_MESH_BYTES || data.vertexSize != uint64_t(data.vertexCount) * data.vertexStride ||
+                (indexType != IndexType::U16 && indexType != IndexType::U32) || data.indexSize != uint64_t(data.indexCount) * indexSize ||
+                data.attributes.empty() || data.attributes.size() > 16 || data.subMeshes.size() > 8192) {
+                outError = Invalid("Static scene mesh has invalid ranges");
+                return false;
+            }
+            if (data.extraLods.size() > MeshAssetData::MAX_EXTRA_LODS) {
+                outError = Invalid("Scene mesh extra LOD count exceeds maximum");
+                return false;
+            }
+
+            uint64_t minOffset = std::numeric_limits<uint64_t>::max();
+            uint64_t maxEnd    = 0;
+            const auto addRange = [&](uint64_t offset, uint64_t size) -> bool {
+                if (size == 0) {
+                    return true;
+                }
+                if (offset > std::numeric_limits<uint64_t>::max() - size) {
+                    outError = Invalid("Scene mesh bulk slice overflows offset range");
+                    return false;
+                }
+                minOffset = std::min(minOffset, offset);
+                maxEnd    = std::max(maxEnd, offset + size);
+                return true;
+            };
+            if (data.vertexData.empty() && !addRange(data.vertexOffset, data.vertexSize)) {
+                return false;
+            }
+            if (data.indexData.empty() && !addRange(data.indexOffset, data.indexSize)) {
+                return false;
+            }
+            float prevDistance = 0.f;
+            for (size_t lodIdx = 0; lodIdx < data.extraLods.size(); ++lodIdx) {
+                const auto &extra = data.extraLods[lodIdx];
+                if (!std::isfinite(extra.distance) || extra.distance <= prevDistance || (extra.indexCount == 0u) ||
+                    extra.indexSize != uint64_t(extra.indexCount) * indexSize || extra.subMeshes.size() != data.subMeshes.size()) {
+                    outError = Invalid("Scene mesh extra LOD has invalid ranges");
+                    return false;
+                }
+                prevDistance = extra.distance;
+                const bool hasInline = lodIdx < data.extraLodIndexData.size() && !data.extraLodIndexData[lodIdx].empty();
+                if (!hasInline && !addRange(extra.indexOffset, extra.indexSize)) {
+                    return false;
+                }
+            }
+            if (minOffset < maxEnd) {
+                const uint64_t span = maxEnd - minOffset;
+                if (span > MAX_MESH_BYTES * (2ull + data.extraLods.size())) {
+                    outError = Invalid("Scene mesh bulk span exceeds budget");
+                    return false;
+                }
+                outNeedsBulk = true;
+                outOffset    = minOffset;
+                outSize      = span;
+            }
+            return true;
+        }
+
+        std::variant<RendererError, RenderResourcePayload> ConvertSceneMeshWithBulk(const Asset<Mesh>       &asset,
+                                                                                    RendererInfo             info,
+                                                                                    std::span<const uint8_t> bulkBytes,
+                                                                                    uint64_t                 bulkBaseOffset)
+        {
+            bool          needsBulk = false;
+            uint64_t      spanOff   = 0;
+            uint64_t      spanSize  = 0;
+            RendererError error;
+            if (!ComputeSceneMeshBulkSpan(asset, info, needsBulk, spanOff, spanSize, error)) {
+                return error;
+            }
+            const auto    &data      = asset.Data();
+            const auto     indexType = static_cast<IndexType>(data.indexType);
+            const uint32_t indexSize = indexType == IndexType::U16 ? 2 : 4;
+            const auto     sliceFromBulk = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &out) -> bool {
+                if (offset < bulkBaseOffset) {
+                    return false;
+                }
+                const uint64_t rel = offset - bulkBaseOffset;
+                if (rel > bulkBytes.size() || size > bulkBytes.size() - rel) {
+                    return false;
+                }
+                out.assign(bulkBytes.begin() + static_cast<ptrdiff_t>(rel), bulkBytes.begin() + static_cast<ptrdiff_t>(rel + size));
+                return true;
+            };
+
+            std::vector<uint8_t> vertices;
+            if (!data.vertexData.empty()) {
+                vertices = data.vertexData;
+            } else if (!sliceFromBulk(data.vertexOffset, data.vertexSize, vertices)) {
+                return Invalid("Scene mesh bulk read is incomplete");
+            }
+            std::vector<uint8_t> indices;
+            if (!data.indexData.empty()) {
+                indices = data.indexData;
+            } else if (!sliceFromBulk(data.indexOffset, data.indexSize, indices)) {
+                return Invalid("Scene mesh bulk read is incomplete");
+            }
+            if (vertices.size() != data.vertexSize || indices.size() != data.indexSize) {
+                return Invalid("Scene mesh bulk read is incomplete");
+            }
+            RenderResourcePayload result;
+            result.resource        = {.product = asset.GetUuid(), .revision = 1, .usageVariant = 1, .deviceEpoch = info.deviceEpoch};
+            result.format          = Name("runtime-mesh");
+            result.metadata.bounds = data.bounds.ToAABB();
+            if (!IsValidRenderResourceMetadata(result.metadata)) {
+                return Invalid("Scene mesh bounds are invalid");
+            }
+            auto &mesh = result.mesh.emplace();
+            mesh.streams.push_back({.offset = 0, .size = data.vertexSize, .stride = data.vertexStride});
+            std::set<std::pair<uint8_t, uint8_t>> semantics;
+            bool                                  position = false;
+            for (const auto &attribute : data.attributes) {
+                const auto format = static_cast<Format>(attribute.format);
+                uint32_t   size   = 0;
+                switch (format) {
+                case Format::F_R32: size = 4; break;
+                case Format::F_RG32: size = 8; break;
+                case Format::F_RGB32: size = 12; break;
+                case Format::F_RGBA32: size = 16; break;
+                case Format::U_RGBA8: size = 4; break;
+                default: return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene mesh vertex format is unsupported"};
+                }
+                if (attribute.semantic >= kVertexSemanticCount || attribute.offset > data.vertexStride || size > data.vertexStride - attribute.offset ||
+                    !semantics.emplace(attribute.semantic, attribute.semanticIndex).second) {
+                    return Invalid("Scene mesh vertex attributes are invalid");
+                }
+                const auto  semantic            = static_cast<VertexSemantic>(attribute.semantic);
+                const char *shaderSemantic      = VertexSemanticName(semantic);
+                uint32_t    shaderSemanticIndex = attribute.semanticIndex;
+                bool        isUvChannel         = true;
+                switch (semantic) {
+                case VertexSemantic::UV1: shaderSemanticIndex = 0; break;
+                case VertexSemantic::UV2: shaderSemanticIndex = 1; break;
+                case VertexSemantic::UV3: shaderSemanticIndex = 2; break;
+                case VertexSemantic::UV4: shaderSemanticIndex = 3; break;
+                default: isUvChannel = false; break;
+                }
+                if (isUvChannel) {
+                    // The asset enum owns the UV channel; a second index would be ambiguous.
+                    if (attribute.semanticIndex != 0)
+                        return Invalid("UV channel semantics require semantic index zero");
+                    shaderSemantic = "TEXCOORD";
+                }
+                position |= semantic == VertexSemantic::POSITION && attribute.semanticIndex == 0 && format == Format::F_RGB32;
+                mesh.attributes.push_back({.location      = static_cast<uint32_t>(mesh.attributes.size()),
+                                           .binding       = 0,
+                                           .offset        = attribute.offset,
+                                           .format        = format,
+                                           .semantic      = shaderSemantic,
+                                           .semanticIndex = shaderSemanticIndex});
+            }
+            if (!position) {
+                return Invalid("Scene mesh requires float3 POSITION");
+            }
+            if (data.HasSkinInputs()) {
+                const auto joints    = std::ranges::find(data.attributes, uint8_t(VertexSemantic::JOINTS), &MeshVertexAttributeData::semantic);
+                const auto weights   = std::ranges::find(data.attributes, uint8_t(VertexSemantic::WEIGHTS), &MeshVertexAttributeData::semantic);
+                const auto positions = std::ranges::find(data.attributes, uint8_t(VertexSemantic::POSITION), &MeshVertexAttributeData::semantic);
+                if (joints->semanticIndex || weights->semanticIndex || positions->semanticIndex) {
+                    return Invalid("Skin vertex inputs require semantic index zero");
+                }
+            }
+            const auto appendLod = [&](const std::vector<uint8_t> &lodBytes, uint32_t lodIndexCount,
+                                       const std::vector<MeshSubMeshData> &lodSubMeshes) -> std::optional<RendererError> {
+                const auto alignedOffset = (result.bytes.size() + 3ull) & ~3ull;
+                if (alignedOffset > MAX_MESH_BYTES || lodBytes.size() > MAX_MESH_BYTES - alignedOffset) {
+                    return Invalid("Scene mesh LOD payload exceeds buffer limit");
+                }
+                result.bytes.resize(alignedOffset);
+                result.bytes.insert(result.bytes.end(), lodBytes.begin(), lodBytes.end());
+                // Buffer uploads require four-byte size alignment, including odd U16 index counts.
+                result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
+                RenderMeshLod lod{.offset = alignedOffset, .size = lodBytes.size(), .type = indexType, .command = {.indexCount = lodIndexCount}};
+                for (const auto &section : lodSubMeshes) {
+                    if ((section.indexCount == 0u) || section.indexOffset > lodIndexCount || section.indexCount > lodIndexCount - section.indexOffset) {
+                        return Invalid("Scene mesh section exceeds its index range");
+                    }
+                    lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
+                }
+                mesh.lods.push_back(std::move(lod));
+                return {};
+            };
+            result.bytes = std::move(vertices);
+            if (const auto err = appendLod(indices, data.indexCount, data.subMeshes)) {
+                return *err;
+            }
+            float prevDistance = 0.f;
+            for (size_t lodIdx = 0; lodIdx < data.extraLods.size(); ++lodIdx) {
+                const auto &extra = data.extraLods[lodIdx];
+                if (!std::isfinite(extra.distance) || extra.distance <= prevDistance || (extra.indexCount == 0u) ||
+                    extra.indexSize != uint64_t(extra.indexCount) * indexSize || extra.subMeshes.size() != data.subMeshes.size()) {
+                    return Invalid("Scene mesh extra LOD has invalid ranges");
+                }
+                prevDistance = extra.distance;
+                std::vector<uint8_t> lodIndices;
+                if (lodIdx < data.extraLodIndexData.size() && !data.extraLodIndexData[lodIdx].empty()) {
+                    lodIndices = data.extraLodIndexData[lodIdx];
+                } else if (!sliceFromBulk(extra.indexOffset, extra.indexSize, lodIndices)) {
+                    return Invalid("Scene mesh extra LOD indices are missing or truncated");
+                }
+                if (lodIndices.size() != extra.indexSize) {
+                    return Invalid("Scene mesh extra LOD indices are missing or truncated");
+                }
+                if (const auto err = appendLod(lodIndices, extra.indexCount, extra.subMeshes)) {
+                    return *err;
+                }
+                result.metadata.lodDistances.push_back(extra.distance);
+            }
+            return result;
+        }
     } // namespace
     std::variant<RendererError, RenderResourcePayload> ConvertSceneMesh(const Asset<Mesh> &asset, RendererInfo info)
     {
-        const auto &data = asset.Data();
-        if (data.HasSkinInputs()) {
-            const auto status = data.Validate();
-            if (!status) {
-                return Invalid(status.message);
+        bool          needsBulk = false;
+        uint64_t      spanOff   = 0;
+        uint64_t      spanSize  = 0;
+        RendererError error;
+        if (!ComputeSceneMeshBulkSpan(asset, info, needsBulk, spanOff, spanSize, error)) {
+            return error;
+        }
+        std::vector<uint8_t> bulk;
+        if (needsBulk) {
+            bulk = asset.ReadBulk(spanOff, spanSize);
+            if (bulk.size() != spanSize) {
+                return Invalid("Scene mesh bulk read is incomplete");
             }
         }
-        const auto     indexType = static_cast<IndexType>(data.indexType);
-        const uint32_t indexSize = indexType == IndexType::U16 ? 2 : 4;
-        if (!asset.GetUuid() || (info.deviceEpoch == 0u) || data.version != MeshAssetData::CURRENT_VERSION || (data.vertexCount == 0u) ||
-            (data.vertexStride == 0u) || (data.indexCount == 0u) || data.vertexSize > MAX_MESH_BYTES || data.indexSize > MAX_MESH_BYTES ||
-            data.vertexSize + data.indexSize > MAX_MESH_BYTES || data.vertexSize != uint64_t(data.vertexCount) * data.vertexStride ||
-            (indexType != IndexType::U16 && indexType != IndexType::U32) || data.indexSize != uint64_t(data.indexCount) * indexSize ||
-            data.attributes.empty() || data.attributes.size() > 16 || data.subMeshes.size() > 8192) {
-            return Invalid("Static scene mesh has invalid ranges");
-        }
-        auto vertices = data.vertexData.empty() ? asset.ReadBulk(data.vertexOffset, data.vertexSize) : data.vertexData;
-        auto indices  = data.indexData.empty() ? asset.ReadBulk(data.indexOffset, data.indexSize) : data.indexData;
-        if (vertices.size() != data.vertexSize || indices.size() != data.indexSize) {
-            return Invalid("Scene mesh bulk read is incomplete");
-        }
-        RenderResourcePayload result;
-        result.resource        = {.product = asset.GetUuid(), .revision = 1, .usageVariant = 1, .deviceEpoch = info.deviceEpoch};
-        result.format          = Name("runtime-mesh");
-        result.metadata.bounds = data.bounds.ToAABB();
-        if (!IsValidRenderResourceMetadata(result.metadata)) {
-            return Invalid("Scene mesh bounds are invalid");
-        }
-        auto &mesh = result.mesh.emplace();
-        mesh.streams.push_back({.offset = 0, .size = data.vertexSize, .stride = data.vertexStride});
-        std::set<std::pair<uint8_t, uint8_t>> semantics;
-        bool                                  position = false;
-        for (const auto &attribute : data.attributes) {
-            const auto format = static_cast<Format>(attribute.format);
-            uint32_t   size   = 0;
-            switch (format) {
-            case Format::F_R32: size = 4; break;
-            case Format::F_RG32: size = 8; break;
-            case Format::F_RGB32: size = 12; break;
-            case Format::F_RGBA32: size = 16; break;
-            case Format::U_RGBA8: size = 4; break;
-            default: return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene mesh vertex format is unsupported"};
-            }
-            if (attribute.semantic >= kVertexSemanticCount || attribute.offset > data.vertexStride || size > data.vertexStride - attribute.offset ||
-                !semantics.emplace(attribute.semantic, attribute.semanticIndex).second) {
-                return Invalid("Scene mesh vertex attributes are invalid");
-            }
-            const auto  semantic            = static_cast<VertexSemantic>(attribute.semantic);
-            const char *shaderSemantic      = VertexSemanticName(semantic);
-            uint32_t    shaderSemanticIndex = attribute.semanticIndex;
-            bool        isUvChannel         = true;
-            switch (semantic) {
-            case VertexSemantic::UV1: shaderSemanticIndex = 0; break;
-            case VertexSemantic::UV2: shaderSemanticIndex = 1; break;
-            case VertexSemantic::UV3: shaderSemanticIndex = 2; break;
-            case VertexSemantic::UV4: shaderSemanticIndex = 3; break;
-            default: isUvChannel = false; break;
-            }
-            if (isUvChannel) {
-                // The asset enum owns the UV channel; a second index would be ambiguous.
-                if (attribute.semanticIndex != 0)
-                    return Invalid("UV channel semantics require semantic index zero");
-                shaderSemantic = "TEXCOORD";
-            }
-            position |= semantic == VertexSemantic::POSITION && attribute.semanticIndex == 0 && format == Format::F_RGB32;
-            mesh.attributes.push_back({.location      = static_cast<uint32_t>(mesh.attributes.size()),
-                                       .binding       = 0,
-                                       .offset        = attribute.offset,
-                                       .format        = format,
-                                       .semantic      = shaderSemantic,
-                                       .semanticIndex = shaderSemanticIndex});
-        }
-        if (!position) {
-            return Invalid("Scene mesh requires float3 POSITION");
-        }
-        if (data.HasSkinInputs()) {
-            const auto joints    = std::ranges::find(data.attributes, uint8_t(VertexSemantic::JOINTS), &MeshVertexAttributeData::semantic);
-            const auto weights   = std::ranges::find(data.attributes, uint8_t(VertexSemantic::WEIGHTS), &MeshVertexAttributeData::semantic);
-            const auto positions = std::ranges::find(data.attributes, uint8_t(VertexSemantic::POSITION), &MeshVertexAttributeData::semantic);
-            if (joints->semanticIndex || weights->semanticIndex || positions->semanticIndex) {
-                return Invalid("Skin vertex inputs require semantic index zero");
-            }
-        }
-        const auto appendLod = [&](const std::vector<uint8_t> &lodBytes, uint32_t lodIndexCount,
-                                   const std::vector<MeshSubMeshData> &lodSubMeshes) -> std::optional<RendererError> {
-            const auto alignedOffset = (result.bytes.size() + 3ull) & ~3ull;
-            if (alignedOffset > MAX_MESH_BYTES || lodBytes.size() > MAX_MESH_BYTES - alignedOffset) {
-                return Invalid("Scene mesh LOD payload exceeds buffer limit");
-            }
-            result.bytes.resize(alignedOffset);
-            result.bytes.insert(result.bytes.end(), lodBytes.begin(), lodBytes.end());
-            // Buffer uploads require four-byte size alignment, including odd U16 index counts.
-            result.bytes.resize((result.bytes.size() + 3ull) & ~3ull);
-            RenderMeshLod lod{.offset = alignedOffset, .size = lodBytes.size(), .type = indexType, .command = {.indexCount = lodIndexCount}};
-            for (const auto &section : lodSubMeshes) {
-                if ((section.indexCount == 0u) || section.indexOffset > lodIndexCount || section.indexCount > lodIndexCount - section.indexOffset) {
-                    return Invalid("Scene mesh section exceeds its index range");
-                }
-                lod.sections.push_back({.indexCount = section.indexCount, .instanceCount = 1, .firstIndex = section.indexOffset});
-            }
-            mesh.lods.push_back(std::move(lod));
-            return {};
-        };
-        result.bytes = std::move(vertices);
-        if (const auto err = appendLod(indices, data.indexCount, data.subMeshes)) {
-            return *err;
-        }
-        if (data.extraLods.size() > MeshAssetData::MAX_EXTRA_LODS) {
-            return Invalid("Scene mesh extra LOD count exceeds maximum");
-        }
-        float prevDistance = 0.f;
-        for (size_t lodIdx = 0; lodIdx < data.extraLods.size(); ++lodIdx) {
-            const auto &extra = data.extraLods[lodIdx];
-            if (!std::isfinite(extra.distance) || extra.distance <= prevDistance || (extra.indexCount == 0u) ||
-                extra.indexSize != uint64_t(extra.indexCount) * indexSize || extra.subMeshes.size() != data.subMeshes.size()) {
-                return Invalid("Scene mesh extra LOD has invalid ranges");
-            }
-            prevDistance = extra.distance;
-            auto lodIndices = (lodIdx < data.extraLodIndexData.size() && !data.extraLodIndexData[lodIdx].empty())
-                                  ? data.extraLodIndexData[lodIdx]
-                                  : asset.ReadBulk(extra.indexOffset, extra.indexSize);
-            if (lodIndices.size() != extra.indexSize) {
-                return Invalid("Scene mesh extra LOD indices are missing or truncated");
-            }
-            if (const auto err = appendLod(lodIndices, extra.indexCount, extra.subMeshes)) {
-                return *err;
-            }
-            result.metadata.lodDistances.push_back(extra.distance);
-        }
-        return result;
+        return ConvertSceneMeshWithBulk(asset, info, bulk, spanOff);
     }
 
     namespace {
@@ -197,11 +321,11 @@ namespace sky::aurora {
             struct AssetWatch final : IAssetEvent {
                 AssetWatch(Uuid id, SceneAssetSource &source) : id(id), source(source)
                 {
-                    AsseEvent::Connect(id, this);
+                    AssetEvent::Connect(id, this);
                 }
                 ~AssetWatch()
                 {
-                    AsseEvent::DisConnect(id, this);
+                    AssetEvent::DisConnect(id, this);
                 }
                 void OnAssetReload() override
                 {
@@ -247,22 +371,53 @@ namespace sky::aurora {
                 const auto found = bounds.find(id);
                 return found == bounds.end() ? std::optional<AABB>{} : found->second;
             }
+            void OnResourceResident(const RenderResourceKey &key) override
+            {
+                // Process-shared Asset<Texture> bulk stays intact for sibling views/resets; BulkIoService bounds FDs.
+                (void)key;
+            }
+            void CancelAllPendingBulk()
+            {
+                for (auto &[key, job] : pendingMeshJobs) {
+                    (void)key;
+                    if (job && job->cancelToken) {
+                        job->cancelToken->Cancel();
+                    }
+                }
+                pendingMeshJobs.clear();
+                for (auto &[key, job] : pendingImageJobs) {
+                    (void)key;
+                    if (job && job->cancelToken) {
+                        job->cancelToken->Cancel();
+                    }
+                }
+                pendingImageJobs.clear();
+            }
             void Refresh()
             {
-                const auto *rigSource    = Interface<ISkeletalRigSource>::Get()->GetApi();
-                const auto  rigSerial    = rigSource ? rigSource->GetChangeSerial() : 0u;
-                const bool  rigChanged   = rigSource != lastRigSource || rigSerial != lastRigSerial;
-                if (rigChanged) {
+                const auto *rigSource     = Interface<ISkeletalRigSource>::Get()->GetApi();
+                const auto  rigSerial     = rigSource ? rigSource->GetChangeSerial() : 0u;
+                const auto  manual        = revision.load();
+                const auto  watched       = watchedSerial.load();
+                const auto  productSerial = AssetManager::Get()->GetProductChangeSerial();
+                const bool  rigPtrChanged = rigSource != lastRigSource;
+                if (rigPtrChanged) {
                     skeletalCache.clear();
+                    cachedRigGenerations.clear();
                     skinBindings.PruneExpired();
                     lastRigSource = rigSource;
                     lastRigSerial = rigSerial;
+                } else if (rigSerial != lastRigSerial) {
+                    if (productSerial == lastProductSerial) {
+                        // A custom ISkeletalRigSource changed independently of AssetManager product updates.
+                        skeletalCache.clear();
+                        cachedRigGenerations.clear();
+                        skinBindings.PruneExpired();
+                    }
+                    lastRigSerial = rigSerial;
                 }
-                const auto manual        = revision.load();
-                const auto watched       = watchedSerial.load();
-                const auto productSerial = AssetManager::Get()->GetProductChangeSerial();
-                const auto current       = manual + watched + productSerial + rigSerial;
-                if (current == loadedRevision) {
+                const auto current = manual + watched + productSerial + rigSerial;
+                if (current == loadedRevision && !rigPtrChanged) {
                     return;
                 }
                 std::unordered_set<Uuid> watchedChanged;
@@ -271,51 +426,98 @@ namespace sky::aurora {
                     watchedChanged.swap(watchedDirty);
                 }
                 std::vector<Uuid> changed;
-                if (manual == lastManualRevision && AssetManager::Get()->ConsumeProductChanges(lastProductSerial, changed)) {
-                    std::unordered_set<Uuid> dirty(changed.begin(), changed.end());
-                    dirty.insert(watchedChanged.begin(), watchedChanged.end());
-                    if (!dirty.empty()) {
-                        bool anyImageOrMaterial = false;
-                        const Name texType(AssetTraits<Texture>::ASSET_TYPE.data());
-                        const Name matType(AssetTraits<Material>::ASSET_TYPE.data());
-                        const Name matInstType(AssetTraits<MaterialInstance>::ASSET_TYPE.data());
-                        for (const auto &id : dirty) {
-                            if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second) {
-                                const Name type = assetIt->second->GetType();
-                                if (type == texType || type == matType || type == matInstType) {
-                                    anyImageOrMaterial = true;
-                                    break;
+                std::vector<Uuid> directChanged;
+                if (manual == lastManualRevision && AssetManager::Get()->ConsumeProductChanges(lastProductSerial, changed, &directChanged)) {
+                    std::unordered_set<Uuid> dirtyAssets(directChanged.begin(), directChanged.end());
+                    dirtyAssets.insert(watchedChanged.begin(), watchedChanged.end());
+                    auto *mgr = AssetManager::Get();
+                    for (const auto &[rigId, gen] : cachedRigGenerations) {
+                        if (mgr && mgr->GetAssetGeneration(rigId) != gen) {
+                            dirtyAssets.insert(rigId);
+                        }
+                    }
+                    if (!dirtyAssets.empty() || !changed.empty()) {
+                        // Expand dirtyMaterials strictly along tracked texture/parent -> material edges.
+                        std::unordered_set<Uuid> dirtyMaterials;
+                        std::queue<Uuid>         matQueue;
+                        for (const auto &id : dirtyAssets) {
+                            if (dirtyMaterials.insert(id).second) {
+                                matQueue.push(id);
+                            }
+                        }
+                        while (!matQueue.empty()) {
+                            const Uuid cur = matQueue.front();
+                            matQueue.pop();
+                            if (const auto rev = assetToMaterials.find(cur); rev != assetToMaterials.end()) {
+                                for (const auto &matId : rev->second) {
+                                    if (dirtyMaterials.insert(matId).second) {
+                                        matQueue.push(matId);
+                                    }
                                 }
                             }
                         }
-                        for (auto it = imageCache.begin(); it != imageCache.end();) {
-                            if (dirty.contains(std::get<0>(it->first))) {
-                                anyImageOrMaterial = true;
-                                it                 = imageCache.erase(it);
+
+                        std::unordered_set<Uuid> dirtyMeshBindings(dirtyAssets.begin(), dirtyAssets.end());
+                        for (const auto &matId : dirtyMaterials) {
+                            if (const auto rev = materialToMeshes.find(matId); rev != materialToMeshes.end()) {
+                                dirtyMeshBindings.insert(rev->second.begin(), rev->second.end());
+                            }
+                        }
+
+                        for (auto it = pendingImageJobs.begin(); it != pendingImageJobs.end();) {
+                            if (dirtyAssets.contains(std::get<0>(it->first))) {
+                                if (it->second && it->second->cancelToken) {
+                                    it->second->cancelToken->Cancel();
+                                }
+                                it = pendingImageJobs.erase(it);
                             } else {
                                 ++it;
                             }
                         }
+                        for (auto it = pendingMeshJobs.begin(); it != pendingMeshJobs.end();) {
+                            if (dirtyAssets.contains(std::get<0>(it->first))) {
+                                if (it->second && it->second->cancelToken) {
+                                    it->second->cancelToken->Cancel();
+                                }
+                                it = pendingMeshJobs.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = imageCache.begin(); it != imageCache.end();) {
+                            it = dirtyAssets.contains(std::get<0>(it->first)) ? imageCache.erase(it) : std::next(it);
+                        }
                         for (auto it = materialCache.begin(); it != materialCache.end();) {
-                            if (anyImageOrMaterial || dirty.contains(std::get<0>(it->first))) {
-                                anyImageOrMaterial = true;
-                                it                 = materialCache.erase(it);
+                            const Uuid matId = std::get<0>(it->first);
+                            if (dirtyMaterials.contains(matId)) {
+                                UnlinkMaterialDeps(matId);
+                                it = materialCache.erase(it);
                             } else {
                                 ++it;
                             }
                         }
                         for (auto it = skeletalCache.begin(); it != skeletalCache.end();) {
-                            const auto &meshId = std::get<0>(it->first);
-                            const auto &matId  = std::get<1>(it->first);
-                            const auto &skinId = std::get<2>(it->first);
-                            const auto &rigId  = std::get<3>(it->first);
-                            if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(skinId) || dirty.contains(rigId) ||
-                                dirty.contains(matId)) {
-                                dirty.insert(meshId);
-                                dirty.insert(skinId);
-                                dirty.insert(rigId);
-                                if (matId) {
-                                    dirty.insert(matId);
+                            const auto &meshId        = std::get<0>(it->first);
+                            const auto &overrideMatId = std::get<1>(it->first);
+                            const auto &skinId        = std::get<2>(it->first);
+                            const auto &rigId         = std::get<3>(it->first);
+                            const bool  geomOrRigDirty =
+                                dirtyAssets.contains(meshId) || dirtyAssets.contains(skinId) || dirtyAssets.contains(rigId);
+                            bool matDirty = dirtyMaterials.contains(overrideMatId);
+                            if (!matDirty && it->second.value && it->second.value->geometry) {
+                                for (const auto &part : it->second.value->geometry->parts) {
+                                    if (dirtyMaterials.contains(part.material.resource.product)) {
+                                        matDirty = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (geomOrRigDirty || matDirty) {
+                                if (geomOrRigDirty) {
+                                    dirtyAssets.insert(meshId);
+                                    dirtyAssets.insert(skinId);
+                                    dirtyAssets.insert(rigId);
+                                    dirtyMeshBindings.insert(meshId);
                                 }
                                 it = skeletalCache.erase(it);
                             } else {
@@ -323,22 +525,32 @@ namespace sky::aurora {
                             }
                         }
                         for (auto it = cache.begin(); it != cache.end();) {
-                            const auto &meshId = std::get<0>(it->first);
-                            const auto &matId  = std::get<1>(it->first);
-                            if (anyImageOrMaterial || dirty.contains(meshId) || dirty.contains(matId)) {
-                                dirty.insert(meshId);
+                            const auto &meshId        = std::get<0>(it->first);
+                            const auto &overrideMatId = std::get<1>(it->first);
+                            bool        affected      = dirtyMeshBindings.contains(meshId) || dirtyMaterials.contains(overrideMatId);
+                            if (!affected && it->second.value) {
+                                for (const auto &part : it->second.value->parts) {
+                                    if (dirtyMaterials.contains(part.material.resource.product)) {
+                                        affected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (affected) {
                                 it = cache.erase(it);
                             } else {
                                 ++it;
                             }
                         }
+                        // Preserve meshPayloads across texture/material edits; only invalidate when the mesh asset itself changed.
                         for (auto it = meshPayloads.begin(); it != meshPayloads.end();) {
-                            it = dirty.contains(std::get<0>(it->first)) ? meshPayloads.erase(it) : std::next(it);
+                            it = dirtyAssets.contains(std::get<0>(it->first)) ? meshPayloads.erase(it) : std::next(it);
                         }
-                        for (const auto &id : dirty) {
+                        for (const auto &id : dirtyAssets) {
                             assets.erase(id);
                             watches.erase(id);
                             bounds.erase(id);
+                            cachedRigGenerations.erase(id);
                         }
                         skinBindings.PruneExpired();
                         RecountPayloads();
@@ -346,10 +558,15 @@ namespace sky::aurora {
                     loadedRevision = manual + watched + lastProductSerial + lastRigSerial;
                     return;
                 }
+                CancelAllPendingBulk();
                 cache.clear();
                 meshPayloads.clear();
                 chargedArtifacts.clear();
                 materialCache.clear();
+                materialDeps.clear();
+                assetToMaterials.clear();
+                materialToMeshes.clear();
+                cachedRigGenerations.clear();
                 programs.clear();
                 skeletalCache.clear();
                 skinBindings.PruneExpired();
@@ -370,16 +587,18 @@ namespace sky::aurora {
                              std::shared_ptr<const SceneMaterialCapabilitySource> capabilities,
                              SceneMaterialCompilation                             compilation,
                              SceneAssetSourceLimits                               inLimits)
-                : shaders(std::move(inShaders)), loader(std::move(load)), capabilities(std::move(capabilities)), limits(inLimits)
+                : shaders(std::move(inShaders)), loader(std::move(load)), capabilities(std::move(capabilities)), limits(inLimits),
+                  asyncMode(compilation == SceneMaterialCompilation::Asynchronous)
             {
                 if (!shaders.sources) {
                     shaders.sources = std::make_shared<ShaderFileSystem>();
                 }
-                if (compilation == SceneMaterialCompilation::Asynchronous)
+                if (asyncMode)
                     compilerPool = std::make_unique<ThreadPool>(1);
             }
             ~SceneAssetSource() override
             {
+                CancelAllPendingBulk();
                 programs.clear();
                 if (compilerPool)
                     compilerPool->WaitIdle();
@@ -413,6 +632,7 @@ namespace sky::aurora {
                 AssetPtr                 loaded;
                 MaterialAssetData        instanceMaterial;
                 std::set<std::string>    instanceOverrides;
+                Uuid                     parentMaterialId;
                 loaded = Load(id);
                 if (!loaded || loaded->GetStatus() == AssetBase::Status::FAILED)
                     return LoadFailure(id, "Scene material asset is missing or failed");
@@ -426,6 +646,7 @@ namespace sky::aurora {
                     const auto &instance = std::static_pointer_cast<Asset<MaterialInstance>>(loaded)->Data();
                     if (instance.version != MaterialInstanceAssetData::CURRENT_VERSION || !instance.material)
                         return Invalid("Scene material instance has an incompatible version or missing parent");
+                    parentMaterialId  = instance.material;
                     const auto parent = Load(instance.material);
                     if (!parent || !(parent->GetType() == AssetTraits<Material>::ASSET_TYPE) || parent->GetStatus() == AssetBase::Status::FAILED)
                         return LoadFailure(instance.material, "Scene material instance parent is missing or invalid");
@@ -487,6 +708,14 @@ namespace sky::aurora {
                 cachedBytes += bytes;
                 chargedArtifacts = std::move(artifacts);
                 materialCache.emplace(key, CacheEntry<SceneMaterialResources>{result, Touch()});
+                if (parentMaterialId) {
+                    RecordMaterialDep(parentMaterialId, id);
+                }
+                for (const auto &dep : result->dependencies) {
+                    if (dep && dep->resource.product) {
+                        RecordMaterialDep(dep->resource.product, id);
+                    }
+                }
                 return std::shared_ptr<const SceneMaterialResources>(std::move(result));
             }
             SceneSkeletalResult
@@ -560,6 +789,9 @@ namespace sky::aurora {
                 if (Revision() != loadedRevision)
                     return {};
                 skeletalCache.emplace(key, CacheEntry<SceneSkeletalResources>{result, Touch()});
+                if (auto *mgr = AssetManager::Get(); mgr && rigId) {
+                    cachedRigGenerations[rigId] = mgr->GetAssetGeneration(rigId);
+                }
                 return std::shared_ptr<const SceneSkeletalResources>(std::move(result));
             }
             SceneResourceResult ResolveGeometry(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info, bool skeletal, bool instanced)
@@ -623,7 +855,30 @@ namespace sky::aurora {
                         if (meshPayloads.size() >= limits.maxResourceEntries)
                             return RendererError{RendererErrorCode::OUT_OF_MEMORY, "Scene geometry cache capacity exceeded"};
                     }
-                    auto converted = ConvertSceneMesh(*meshAsset, info);
+                    std::variant<RendererError, RenderResourcePayload> converted;
+                    if (asyncMode) {
+                        bool          needsBulk = false;
+                        uint64_t      spanOff   = 0;
+                        uint64_t      spanSize  = 0;
+                        RendererError spanErr;
+                        if (!ComputeSceneMeshBulkSpan(*meshAsset, info, needsBulk, spanOff, spanSize, spanErr)) {
+                            return spanErr;
+                        }
+                        if (!needsBulk) {
+                            converted = ConvertSceneMeshWithBulk(*meshAsset, info, {}, 0);
+                        } else {
+                            if (!PollAsyncBulkJob(
+                                    pendingMeshJobs, payloadKey, meshAsset, spanOff, spanSize,
+                                    [meshAsset, info, spanOff](const std::vector<uint8_t> &bytes) {
+                                        return ConvertSceneMeshWithBulk(*meshAsset, info, bytes, spanOff);
+                                    },
+                                    Invalid("Scene mesh bulk read is incomplete"), converted)) {
+                                return {};
+                            }
+                        }
+                    } else {
+                        converted = ConvertSceneMesh(*meshAsset, info);
+                    }
                     if (const auto *error = std::get_if<RendererError>(&converted))
                         return *error;
                     auto payload                                          = std::move(std::get<RenderResourcePayload>(converted));
@@ -690,6 +945,14 @@ namespace sky::aurora {
                 if (Revision() != loadedRevision)
                     return {};
                 cache.emplace(key, CacheEntry<SceneMeshResources>{result, Touch()});
+                if (overrideMaterial) {
+                    materialToMeshes[overrideMaterial].insert(id);
+                }
+                for (const auto &part : result->parts) {
+                    if (part.material.resource.product) {
+                        materialToMeshes[part.material.resource.product].insert(id);
+                    }
+                }
                 cachedBytes      = retainedBytes;
                 chargedArtifacts = std::move(retainedArtifacts);
                 return std::shared_ptr<const SceneMeshResources>(std::move(result));
@@ -716,7 +979,32 @@ namespace sky::aurora {
                 if (!asset->IsLoaded()) {
                     return {};
                 }
-                auto converted = ConvertSceneImage(*std::static_pointer_cast<Asset<Texture>>(asset), info, usage);
+                const auto                                         texAsset = std::static_pointer_cast<Asset<Texture>>(asset);
+                std::variant<RendererError, RenderResourcePayload> converted;
+                if (asyncMode) {
+                    bool          needsBulk = false;
+                    uint64_t      spanOff   = 0;
+                    uint64_t      spanSize  = 0;
+                    RendererError spanErr;
+                    if (!detail::ComputeSceneImageBulkSpan(*texAsset, info, usage, needsBulk, spanOff, spanSize, spanErr)) {
+                        return spanErr;
+                    }
+                    if (!needsBulk) {
+                        converted = detail::ConvertSceneImageWithBulk(*texAsset, info, usage, {}, 0);
+                    } else {
+                        if (!PollAsyncBulkJob(
+                                pendingImageJobs, key, texAsset, spanOff, spanSize,
+                                [texAsset, info, usage, spanOff](const std::vector<uint8_t> &bytes) {
+                                    return detail::ConvertSceneImageWithBulk(*texAsset, info, usage, bytes, spanOff);
+                                },
+                                RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment mip bulk read is incomplete"},
+                                converted)) {
+                            return {};
+                        }
+                    }
+                } else {
+                    converted = ConvertSceneImage(*texAsset, info, usage);
+                }
                 if (const auto *error = std::get_if<RendererError>(&converted)) {
                     return *error;
                 }
@@ -736,6 +1024,36 @@ namespace sky::aurora {
             }
 
         private:
+            struct PendingBulkJob {
+                Uuid                                               assetInstance;
+                BulkReadTokenPtr                                   cancelToken;
+                std::atomic<bool>                                  ready{false};
+                std::variant<RendererError, RenderResourcePayload> result;
+            };
+            void RecordMaterialDep(const Uuid &depId, const Uuid &matId)
+            {
+                if (!depId || !matId) {
+                    return;
+                }
+                assetToMaterials[depId].insert(matId);
+                materialDeps[matId].insert(depId);
+            }
+            void UnlinkMaterialDeps(const Uuid &matId)
+            {
+                const auto it = materialDeps.find(matId);
+                if (it == materialDeps.end()) {
+                    return;
+                }
+                for (const auto &depId : it->second) {
+                    if (const auto rev = assetToMaterials.find(depId); rev != assetToMaterials.end()) {
+                        rev->second.erase(matId);
+                        if (rev->second.empty()) {
+                            assetToMaterials.erase(rev);
+                        }
+                    }
+                }
+                materialDeps.erase(it);
+            }
             uint64_t Touch()
             {
                 if (useClock == std::numeric_limits<uint64_t>::max()) {
@@ -1319,16 +1637,72 @@ namespace sky::aurora {
                 return result;
             }
             ShaderResources                                                                                            shaders;
+            template <typename JobMap, typename Key, typename AssetPtrT, typename ConvertFn>
+            static bool PollAsyncBulkJob(JobMap                                             &jobs,
+                                         const Key                                          &key,
+                                         const AssetPtrT                                    &asset,
+                                         uint64_t                                            spanOff,
+                                         uint64_t                                            spanSize,
+                                         ConvertFn                                         &&convert,
+                                         RendererError                                       incompleteError,
+                                         std::variant<RendererError, RenderResourcePayload> &outConverted)
+            {
+                auto jobIt = jobs.find(key);
+                if (jobIt != jobs.end() && jobIt->second && jobIt->second->assetInstance != asset->GetInstanceId()) {
+                    if (jobIt->second->cancelToken) {
+                        jobIt->second->cancelToken->Cancel();
+                    }
+                    jobs.erase(jobIt);
+                    jobIt = jobs.end();
+                }
+                if (jobIt == jobs.end()) {
+                    auto job           = std::make_shared<PendingBulkJob>();
+                    job->assetInstance = asset->GetInstanceId();
+                    job->cancelToken   = std::make_shared<BulkReadToken>();
+                    jobs.emplace(key, job);
+                    asset->ReadBulkAsync(
+                        spanOff, spanSize,
+                        [job, spanSize, convert = std::forward<ConvertFn>(convert), incompleteError = std::move(incompleteError)](
+                            std::vector<uint8_t> bytes) mutable {
+                            if (job->cancelToken->IsCancelled()) {
+                                job->ready.store(true, std::memory_order_release);
+                                return;
+                            }
+                            if (bytes.size() != spanSize) {
+                                job->result = std::move(incompleteError);
+                            } else {
+                                job->result = convert(bytes);
+                            }
+                            job->ready.store(true, std::memory_order_release);
+                        },
+                        job->cancelToken);
+                    return false;
+                }
+                if (!jobIt->second->ready.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                outConverted = std::move(jobIt->second->result);
+                jobs.erase(jobIt);
+                return true;
+            }
+
             std::function<AssetPtr(const Uuid &)>                                                                      loader;
             std::map<Uuid, AssetPtr>                                                                                   assets;
             std::map<std::tuple<Uuid, Uuid, API, uint64_t, bool, bool>, CacheEntry<SceneMeshResources>>                cache;
             std::map<std::tuple<Uuid, Uuid, Uuid, Uuid, API, uint64_t>, CacheEntry<SceneSkeletalResources>>             skeletalCache;
             std::map<std::tuple<Uuid, API, uint64_t, uint16_t, bool>, CacheEntry<SceneMaterialResources>>              materialCache;
+            std::unordered_map<Uuid, std::unordered_set<Uuid>>                                                         assetToMaterials;
+            std::unordered_map<Uuid, std::unordered_set<Uuid>>                                                         materialDeps;
+            std::unordered_map<Uuid, std::unordered_set<Uuid>>                                                         materialToMeshes;
+            std::unordered_map<Uuid, uint64_t>                                                                         cachedRigGenerations;
             std::vector<Uuid>                                                                                          resolvingGeometry;
             std::map<std::tuple<Uuid, API, uint64_t, bool>, std::shared_ptr<const RenderResourcePayload>>              meshPayloads;
+            std::map<std::tuple<Uuid, API, uint64_t, bool>, std::shared_ptr<PendingBulkJob>>                           pendingMeshJobs;
+            std::map<std::tuple<Uuid, API, uint64_t, SceneImageUsage>, std::shared_ptr<PendingBulkJob>>                pendingImageJobs;
             std::unordered_set<const ShaderStageArtifact *>                                                            chargedArtifacts;
             SkinBindingCache                                                                                           skinBindings;
             std::map<std::tuple<Uuid, API, uint64_t, SceneImageUsage>, CacheEntry<RenderResourcePayload>>              imageCache;
+            bool                                                                                                       asyncMode = false;
             std::atomic<uint64_t>                                                                                      revision{1};
             std::atomic<uint64_t>                                                                                      watchedSerial{0};
             std::mutex                                                                                                 watchMutex;

@@ -4,4 +4,4 @@
 
 #include <editor/sandbox/SandboxModule.h>
 
-REGISTER_MODULE(sky::editor::SandboxModule)
+REGISTER_MODULE_TAGGED(sky::editor::SandboxModule)

@@ -79,7 +79,7 @@ TEST(MeshSkinCook, NamedMaterialsReachProductsAndInvalidRecookPreservesPreviousP
         auto *manager = AssetManager::Get();
         manager->RegisterAssetHandler<Mesh>();
         manager->RegisterAssetHandler<Material>();
-        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "named-materials-test"));
+        manager->AddAssetProductBundle(new AssetProductBundle(fs, "named-materials-test"));
         manager->SetSourceCatalog(database);
         const auto stone = Uuid::Create();
         const auto glass = Uuid::Create();
@@ -92,8 +92,7 @@ TEST(MeshSkinCook, NamedMaterialsReachProductsAndInvalidRecookPreservesPreviousP
         AssetBuildRequest request;
         request.assetInfo                    = source;
         request.file                         = fs->OpenFile("named.obj");
-        request.target                       = "common";
-        request.bundle                       = "named-materials-test";
+        request.target                       = "named-materials-test";
         request.settings["materialBindings"] = "{\"stone\":\"" + stone.ToString() + "\",\"glass\":\"" + glass.ToString() + "\"}";
         AssetBuildResult result{};
         builder.Request(request, result);
@@ -107,13 +106,13 @@ TEST(MeshSkinCook, NamedMaterialsReachProductsAndInvalidRecookPreservesPreviousP
         EXPECT_EQ(mesh->Data().subMeshes[0].materialIndex, 0U);
         EXPECT_EQ(mesh->Data().subMeshes[1].materialIndex, 1U);
         AssetProductInspection before;
-        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, before));
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.target, before));
         EXPECT_EQ(before.dependencies, (std::vector<Uuid>{stone, glass}));
         request.settings["materialBindings"] = "{\"stone\":\"" + stone.ToString() + "\"}";
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
         AssetProductInspection after;
-        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, after));
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.target, after));
         EXPECT_EQ(after.dependencies, before.dependencies);
         EXPECT_EQ(manager->LoadAsset<Mesh>(source->uuid, AssetLoadPolicy::ProductsOnly).get(), mesh.get());
         manager->SetSourceCatalog(nullptr);
@@ -374,9 +373,6 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         CounterPtr<MeshProductFiles> fs    = new MeshProductFiles(FilePath(root));
         const auto                   bytes = Fixture();
         ASSERT_TRUE(fs->WriteFileExclusive("character.gltf", bytes));
-        const std::string presets = R"({"defaultBundle":"mesh-skin-test","bundles":{"mesh-skin-test":{"optimize":true}}})";
-        ASSERT_TRUE(fs->WriteFileExclusive("mesh_build_presets.json",
-                                           std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(presets.data()), presets.size())));
         auto *database = AssetDataBase::Get();
         database->Reset();
         database->SetWorkSpaceFs(fs);
@@ -391,18 +387,17 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         manager->RegisterAssetHandler<Mesh>();
         manager->RegisterAssetHandler<Skin>();
         manager->RegisterAssetHandler<Skeleton>();
-        manager->AddAssetProductBundle(new HashedAssetBundle(fs, "mesh-skin-test"));
+        manager->AddAssetProductBundle(new AssetProductBundle(fs, "mesh-skin-test"));
         manager->SetSourceCatalog(database);
         manager->RegisterAssetHandler<Material>();
         const auto material = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(fallback->uuid, Name("AuroraMaterial")));
         ASSERT_TRUE(material);
         ASSERT_TRUE(manager->SaveAsset(material, "mesh-skin-test"));
         AuroraMeshBuilder builder;
-        builder.LoadConfig(fs);
         AssetBuildRequest request;
         request.assetInfo = source;
         request.file      = fs->OpenFile("character.gltf");
-        request.target = request.bundle = "mesh-skin-test";
+        request.target    = "mesh-skin-test";
         AssetBuildResult result{};
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
@@ -419,7 +414,7 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         });
         ASSERT_EQ(products.size(), 5U);
         AssetProductInspection inspection;
-        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, inspection));
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.target, inspection));
         EXPECT_EQ(inspection.type, "AuroraMesh");
         EXPECT_EQ(inspection.dependencies, (std::vector<Uuid>{fallback->uuid}));
         for (const auto &id : products) {
@@ -445,12 +440,12 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         EXPECT_EQ(mesh->ReadBulk(mesh->Data().vertexOffset, mesh->Data().vertexSize),
                   second->ReadBulk(second->Data().vertexOffset, second->Data().vertexSize));
         const auto otherFs = fs->CreateSubSystem("other", true);
-        manager->AddAssetProductBundle(new HashedAssetBundle(otherFs, "mesh-skin-second"));
-        request.bundle = "mesh-skin-second";
+        manager->AddAssetProductBundle(new AssetProductBundle(otherFs, "mesh-skin-second"));
+        request.target = "mesh-skin-second";
         builder.Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;
         AssetProductInspection otherProduct;
-        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.bundle, otherProduct));
+        ASSERT_TRUE(manager->InspectProduct(source->uuid, request.target, otherProduct));
         EXPECT_EQ(otherProduct.type, "AuroraMesh");
         for (const auto &id : products)
             EXPECT_TRUE(otherFs->FileExist(ProductFilePath(id)));
@@ -461,7 +456,7 @@ TEST(MeshSkinCook, BuilderPublishesOneMeshTwoSkinsAndStableRigProducts)
         ASSERT_NE(beforeFailure, nullptr);
         beforeFailure->BlockUntilLoaded();
         ASSERT_TRUE(beforeFailure->IsLoaded());
-        request.bundle = "mesh-skin-test";
+        request.target = "mesh-skin-test";
         fs->fail       = true;
         builder.Request(request, result);
         EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);

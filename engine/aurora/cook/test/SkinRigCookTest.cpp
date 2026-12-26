@@ -61,14 +61,14 @@ TEST(SkinRigCookTest, CooksSkyMeshAndHumanoidSkeletonIntoMeshAndSkinProducts)
         WriteText(root / "source" / "hero.skeleton", skelJson);
 
         NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(root / "source"));
-        NativeFileSystemPtr prodFs = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(root / "products"));
 
         auto *catalog = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(srcFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
         const std::string bundle = "skinrig_test_" + Uuid::Create().ToString();
-        manager->AddAssetProductBundle(new HashedAssetBundle(prodFs, bundle));
+        manager->AddAssetProductBundle(new AssetProductBundle(prodFs, bundle));
         {
             const auto mat = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(matId, Name("AuroraMaterial")));
             ASSERT_NE(mat, nullptr);
@@ -98,7 +98,7 @@ TEST(SkinRigCookTest, CooksSkyMeshAndHumanoidSkeletonIntoMeshAndSkinProducts)
         AssetBuildRequest req;
         req.file      = srcFs->OpenFile("hero.skinrig");
         req.assetInfo = rigInfo;
-        req.bundle = req.target = bundle;
+        req.target    = bundle;
 
         AuroraSkinRigBuilder builder;
         AssetBuildResult     res{};

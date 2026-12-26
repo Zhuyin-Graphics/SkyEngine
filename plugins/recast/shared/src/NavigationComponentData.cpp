@@ -4,10 +4,19 @@
 
 #include <navigation/NavigationComponentData.h>
 
+#include <core/logger/Logger.h>
+#include <framework/asset/AssetManager.h>
 #include <framework/serialization/Any.h>
 #include <framework/serialization/PropertyCommon.h>
+#include <framework/serialization/ReflectionVisitor.h>
 #include <framework/serialization/SerializationContext.h>
+#include <framework/world/ComponentFactory.h>
+#include <framework/world/WorldSubSystemRegistry.h>
+#include <navigation/INavigationSystem.h>
+#include <navigation/NaviMeshAsset.h>
+#include <navigation/NaviMeshSource.h>
 #include <navigation/NaviMeshTypes.h>
+#include <recast/NavigationSubSystemConfig.h>
 
 #include <cmath>
 #include <string_view>
@@ -217,5 +226,65 @@ namespace sky::ai {
             .Member<&NavAgentData::targetPosition>("targetPosition")
             .Property(label, Any(std::string_view("Target Position")))
             .Property(order, Any(7));
+
+        auto      *factory     = ComponentFactory::Get();
+        const bool obstacleReg = factory->RegisterPersistentDataType<NavObstacleData>(
+            kNavObstacleComponentName, [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Missing NavObstacleData value";
+                    return false;
+                }
+                return ValidateNavObstacleData(*static_cast<const NavObstacleData *>(value), error);
+            });
+        SKY_ASSERT(obstacleReg);
+        const bool modifierReg = factory->RegisterPersistentDataType<NavModifierVolumeData>(
+            kNavModifierVolumeComponentName, [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Missing NavModifierVolumeData value";
+                    return false;
+                }
+                return ValidateNavModifierVolumeData(*static_cast<const NavModifierVolumeData *>(value), error);
+            });
+        SKY_ASSERT(modifierReg);
+        const bool linkReg = factory->RegisterPersistentDataType<NavOffMeshLinkData>(
+            kNavOffMeshLinkComponentName, [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Missing NavOffMeshLinkData value";
+                    return false;
+                }
+                return ValidateNavOffMeshLinkData(*static_cast<const NavOffMeshLinkData *>(value), error);
+            });
+        SKY_ASSERT(linkReg);
+        const bool agentReg = factory->RegisterPersistentDataType<NavAgentData>(
+            kNavAgentComponentName, [](const void *value, std::string &error) {
+                if (!value) {
+                    error = "Missing NavAgentData value";
+                    return false;
+                }
+                return ValidateNavAgentData(*static_cast<const NavAgentData *>(value), error);
+            });
+        SKY_ASSERT(agentReg);
+        (void)obstacleReg;
+        (void)modifierReg;
+        (void)linkReg;
+        (void)agentReg;
+    }
+
+    void RegisterNavigationMetadata(SerializationContext *context)
+    {
+        NaviMeshData::Reflect(context);
+        NaviMeshSourceData::Reflect(context);
+        NavigationSubSystemConfig::Reflect(context);
+        RegisterNavigationSharedMeta(context);
+
+        const bool schemaRegistered = WorldSubSystemRegistry::Get().RegisterPersistentSchema<NavigationSubSystemConfig>(
+            Name(INavigationSystem::NAME.data()),
+            [](const NavigationSubSystemConfig &config, std::string &error) { return config.Validate(error); },
+            true);
+        if (!schemaRegistered) {
+            LOG_E("Recast", "Navigation persistent schema registration failed");
+        }
+
+        AssetManager::Get()->RegisterAssetHandler<NaviMesh>();
     }
 } // namespace sky::ai

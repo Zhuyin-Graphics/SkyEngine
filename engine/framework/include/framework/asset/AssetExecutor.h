@@ -10,6 +10,7 @@
 #include <framework/asset/Asset.h>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -48,11 +49,33 @@ namespace sky {
     };
     using AssetLoadBarrierPtr = std::shared_ptr<AssetLoadBarrier>;
 
+    enum class AssetThreadRole : uint8_t {
+        External = 0,
+        Io,
+        Loader,
+        Cook,
+        END
+    };
+
     // Three-pool asset executor: ioPool (reads), loaderPool (deserialization), lazy cookPool (offline/editor cook).
     class AssetExecutor : public Singleton<AssetExecutor> {
     public:
         AssetExecutor();
         ~AssetExecutor() override;
+
+        static AssetThreadRole CurrentThreadRole() noexcept;
+        static bool            IsIoThread() noexcept
+        {
+            return CurrentThreadRole() == AssetThreadRole::Io;
+        }
+        static bool IsLoaderThread() noexcept
+        {
+            return CurrentThreadRole() == AssetThreadRole::Loader;
+        }
+        static bool IsCookThread() noexcept
+        {
+            return CurrentThreadRole() == AssetThreadRole::Cook;
+        }
 
         // Dispatch a read/header/bulk I/O task onto the dedicated ioPool.
         template <typename Func>
@@ -60,8 +83,9 @@ namespace sky {
         {
             auto holder = std::make_shared<std::decay_t<Func>>(std::forward<Func>(func));
             activeLoadTasks.fetch_add(1, std::memory_order_acq_rel);
-            auto node = ioPool.CreateTask([this, holder](ThreadContext &) mutable {
+            auto node = ioPool.CreateTask([this, holder = std::move(holder)](ThreadContext &) mutable {
                 (*holder)();
+                holder.reset();
                 activeLoadTasks.fetch_sub(1, std::memory_order_acq_rel);
             });
             auto future = node->GetFuture();
@@ -75,14 +99,20 @@ namespace sky {
         {
             auto holder = std::make_shared<std::decay_t<Func>>(std::forward<Func>(func));
             activeLoadTasks.fetch_add(1, std::memory_order_acq_rel);
-            auto node = loaderPool.CreateTask([this, holder](ThreadContext &) mutable {
+            auto node = loaderPool.CreateTask([this, holder = std::move(holder)](ThreadContext &) mutable {
                 (*holder)();
+                holder.reset();
                 activeLoadTasks.fetch_sub(1, std::memory_order_acq_rel);
             });
+            std::vector<TaskNodePtr> validDeps;
+            validDeps.reserve(deps.size());
             for (const auto &dep : deps) {
                 if (dep) {
-                    node->DependsOn(dep);
+                    validDeps.push_back(dep);
                 }
+            }
+            if (!validDeps.empty()) {
+                node->DependsOn(std::span<const TaskNodePtr>(validDeps));
             }
             // Obtain the future before submitting so completion cannot race the promise creation.
             auto future = node->GetFuture();
@@ -114,21 +144,16 @@ namespace sky {
             auto  state   = std::make_shared<TaskState>(TaskState{std::forward<Func>(func), key, isCook});
             auto &counter = isCook ? activeCookTasks : activeLoadTasks;
             counter.fetch_add(1, std::memory_order_acq_rel);
-            targetPool.Dispatch([this, state](ThreadContext &) mutable {
+            targetPool.Dispatch([this, state = std::move(state)](ThreadContext &) mutable {
+                const bool isCookTask = state->isCook;
                 state->fn();
                 {
                     std::lock_guard<std::mutex> innerLock(mutex);
                     inflightKeys.erase(state->key);
                 }
-                (state->isCook ? activeCookTasks : activeLoadTasks).fetch_sub(1, std::memory_order_acq_rel);
+                state.reset();
+                (isCookTask ? activeCookTasks : activeLoadTasks).fetch_sub(1, std::memory_order_acq_rel);
             });
-        }
-
-        // Non-cook save work -> loaderPool.
-        template <typename Func>
-        void PushSavingTask(const std::string &key, Func &&func)
-        {
-            PushTask(key, loaderPool, std::forward<Func>(func), false);
         }
 
         // Cook build -> dedicated lazily-started cookPool, so ioPool/loaderPool are never occupied by a cook.

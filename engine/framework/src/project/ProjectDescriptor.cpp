@@ -7,13 +7,15 @@
 #include <framework/platform/PlatformBase.h>
 
 #include <rapidjson/document.h>
+#include <rapidjson/prettywriter.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-
-static const char *TAG = "Project";
+#include <string_view>
 
 namespace sky {
 
@@ -41,6 +43,9 @@ namespace sky {
             if (!parent.empty()) {
                 std::error_code error;
                 std::filesystem::create_directories(parent, error);
+                if (error) {
+                    return false;
+                }
             }
             std::ofstream out(path, std::ios::binary | std::ios::trunc);
             if (!out) {
@@ -50,26 +55,125 @@ namespace sky {
             return static_cast<bool>(out);
         }
 
-        std::string Escape(const std::string &value)
+        bool ReadStrictString(const rapidjson::Value &value, std::string &out)
         {
-            std::string out;
-            out.reserve(value.size() + 8);
-            for (const char ch : value) {
-                switch (ch) {
-                case '\\': out += "\\\\"; break;
-                case '"': out += "\\\""; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default: out += ch; break;
-                }
+            if (!value.IsString()) {
+                return false;
             }
-            return out;
+            const std::string_view sv(value.GetString(), value.GetStringLength());
+            if (sv.find('\0') != std::string_view::npos) {
+                return false;
+            }
+            out.assign(sv);
+            return true;
         }
 
-        std::string Quote(const std::string &value)
+        bool ReadOptionalStringField(const rapidjson::Value &obj, const char *key, std::string &out)
         {
-            return "\"" + Escape(value) + "\"";
+            if (!obj.HasMember(key)) {
+                return true;
+            }
+            return ReadStrictString(obj[key], out);
+        }
+
+        bool ReadEntryArray(const rapidjson::Value &doc, const char *key, std::vector<ProjectEntryRef> &out)
+        {
+            if (!doc.HasMember(key)) {
+                return true;
+            }
+            if (!doc[key].IsArray()) {
+                return false;
+            }
+            for (const auto &element : doc[key].GetArray()) {
+                if (element.IsString()) {
+                    std::string id;
+                    if (!ReadStrictString(element, id) || id.empty()) {
+                        return false;
+                    }
+                    out.push_back(ProjectEntryRef{std::move(id), true, false, {}});
+                } else if (element.IsObject()) {
+                    if (!element.HasMember("id")) {
+                        return false;
+                    }
+                    ProjectEntryRef entry;
+                    entry.fromObject = true;
+                    if (!ReadStrictString(element["id"], entry.id) || entry.id.empty()) {
+                        return false;
+                    }
+                    if (element.HasMember("enabled")) {
+                        if (!element["enabled"].IsBool()) {
+                            return false;
+                        }
+                        entry.enabled = element["enabled"].GetBool();
+                    }
+                    bool hasExtra = false;
+                    for (auto it = element.MemberBegin(); it != element.MemberEnd(); ++it) {
+                        const std::string_view memberKey(it->name.GetString(), it->name.GetStringLength());
+                        if (memberKey != "id" && memberKey != "enabled") {
+                            hasExtra = true;
+                            break;
+                        }
+                    }
+                    if (hasExtra) {
+                        rapidjson::StringBuffer                          buffer;
+                        rapidjson::Writer<rapidjson::StringBuffer>       writer(buffer);
+                        writer.StartObject();
+                        for (auto it = element.MemberBegin(); it != element.MemberEnd(); ++it) {
+                            const std::string_view memberKey(it->name.GetString(), it->name.GetStringLength());
+                            if (memberKey == "id" || memberKey == "enabled") {
+                                continue;
+                            }
+                            writer.Key(it->name.GetString(), it->name.GetStringLength());
+                            it->value.Accept(writer);
+                        }
+                        writer.EndObject();
+                        entry.extraJson.assign(buffer.GetString(), buffer.GetSize());
+                    }
+                    out.push_back(std::move(entry));
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool WriteEntryArray(rapidjson::PrettyWriter<rapidjson::StringBuffer> &writer,
+                             const char                                       *key,
+                             const std::vector<ProjectEntryRef>               &entries)
+        {
+            writer.Key(key);
+            writer.StartArray();
+            for (const auto &entry : entries) {
+                if (!entry.fromObject && entry.enabled && entry.extraJson.empty()) {
+                    writer.String(entry.id.data(), static_cast<rapidjson::SizeType>(entry.id.size()));
+                    continue;
+                }
+                rapidjson::Document extraDoc;
+                if (!entry.extraJson.empty()) {
+                    extraDoc.Parse(entry.extraJson.data(), entry.extraJson.size());
+                    if (extraDoc.HasParseError() || !extraDoc.IsObject()) {
+                        return false;
+                    }
+                }
+                writer.StartObject();
+                writer.Key("id");
+                writer.String(entry.id.data(), static_cast<rapidjson::SizeType>(entry.id.size()));
+                writer.Key("enabled");
+                writer.Bool(entry.enabled);
+                if (!entry.extraJson.empty()) {
+                    for (auto it = extraDoc.MemberBegin(); it != extraDoc.MemberEnd(); ++it) {
+                        const std::string_view memberKey(it->name.GetString(), it->name.GetStringLength());
+                        if (memberKey == "id" || memberKey == "enabled") {
+                            continue;
+                        }
+                        writer.Key(it->name.GetString(), it->name.GetStringLength());
+                        it->value.Accept(writer);
+                    }
+                }
+                writer.EndObject();
+            }
+            writer.EndArray();
+            return true;
         }
     } // namespace
 
@@ -93,6 +197,41 @@ namespace sky {
         return (AsPath(Dir()) / "cache").string();
     }
 
+    std::vector<std::string> ProjectDescriptor::EnabledModules() const
+    {
+        std::vector<std::string> result;
+        result.reserve(modules.size());
+        for (const auto &entry : modules) {
+            if (entry.enabled) {
+                result.push_back(entry.id);
+            }
+        }
+        return result;
+    }
+
+    std::vector<std::string> ProjectDescriptor::EnabledPlugins() const
+    {
+        std::vector<std::string> result;
+        result.reserve(plugins.size());
+        for (const auto &entry : plugins) {
+            if (entry.enabled) {
+                result.push_back(entry.id);
+            }
+        }
+        return result;
+    }
+
+    std::vector<std::string> ProjectDescriptor::DisabledPlugins() const
+    {
+        std::vector<std::string> result;
+        for (const auto &entry : plugins) {
+            if (!entry.enabled) {
+                result.push_back(entry.id);
+            }
+        }
+        return result;
+    }
+
     bool ProjectDescriptor::Read(const std::string &skyprojPath)
     {
         std::string json;
@@ -100,96 +239,100 @@ namespace sky {
             return false;
         }
         rapidjson::Document document;
-        document.Parse(json.c_str());
+        document.Parse(json.data(), json.size());
         if (document.HasParseError() || !document.IsObject()) {
             return false;
         }
 
-        filePath = skyprojPath;
-        auto str = [&document](const char *key) -> std::string {
-            if (document.HasMember(key) && document[key].IsString()) {
-                return document[key].GetString();
-            }
-            return {};
-        };
-        id            = str("id");
-        name          = str("name");
-        engineVersion = str("engineVersion");
-        defaultScene  = str("defaultScene");
+        ProjectDescriptor candidate;
+        candidate.filePath = skyprojPath;
+        if (!ReadOptionalStringField(document, "id", candidate.id) ||
+            !ReadOptionalStringField(document, "name", candidate.name) ||
+            !ReadOptionalStringField(document, "engineVersion", candidate.engineVersion) ||
+            !ReadOptionalStringField(document, "defaultScene", candidate.defaultScene)) {
+            return false;
+        }
 
-        if (document.HasMember("settings") && document["settings"].IsObject()) {
+        if (document.HasMember("settings")) {
+            if (!document["settings"].IsObject()) {
+                return false;
+            }
             const auto &settings = document["settings"];
-            if (settings.HasMember("rhi") && settings["rhi"].IsString()) {
-                rhi = settings["rhi"].GetString();
+            if (!ReadOptionalStringField(settings, "rhi", candidate.rhi) ||
+                !ReadOptionalStringField(settings, "versionName", candidate.versionName)) {
+                return false;
             }
-            if (settings.HasMember("versionName") && settings["versionName"].IsString()) {
-                versionName = settings["versionName"].GetString();
-            }
-            if (settings.HasMember("versionCode") && settings["versionCode"].IsInt()) {
-                versionCode = settings["versionCode"].GetInt();
+            if (settings.HasMember("versionCode")) {
+                if (!settings["versionCode"].IsInt()) {
+                    return false;
+                }
+                candidate.versionCode = settings["versionCode"].GetInt();
             }
         }
 
-        modules.clear();
-        if (document.HasMember("modules") && document["modules"].IsArray()) {
-            for (const auto &m : document["modules"].GetArray()) {
-                if (m.IsString()) {
-                    modules.emplace_back(m.GetString());
-                } else if (m.IsObject() && m.HasMember("id") && m["id"].IsString()) {
-                    modules.emplace_back(m["id"].GetString());
-                }
-            }
+        if (!ReadEntryArray(document, "modules", candidate.modules) ||
+            !ReadEntryArray(document, "plugins", candidate.plugins)) {
+            return false;
         }
-        plugins.clear();
-        if (document.HasMember("plugins") && document["plugins"].IsArray()) {
-            for (const auto &p : document["plugins"].GetArray()) {
-                if (p.IsString()) {
-                    plugins.emplace_back(p.GetString());
-                } else if (p.IsObject() && p.HasMember("id") && p["id"].IsString()) {
-                    plugins.emplace_back(p["id"].GetString());
-                }
-            }
-        }
-        resourceModules.clear();
+
         if (document.HasMember("resourceModules")) {
             if (!document["resourceModules"].IsArray()) {
                 return false;
             }
             for (const auto &module : document["resourceModules"].GetArray()) {
-                if (!module.IsString()) {
+                std::string value;
+                if (!ReadStrictString(module, value) || value.empty()) {
                     return false;
                 }
-                resourceModules.emplace_back(module.GetString());
+                candidate.resourceModules.push_back(std::move(value));
             }
         }
+
+        *this = std::move(candidate);
         return true;
     }
 
     bool ProjectDescriptor::Write(const std::string &skyprojPath) const
     {
-        std::string json = "{\n";
-        json += "  \"id\": " + Quote(id) + ",\n";
-        json += "  \"name\": " + Quote(name) + ",\n";
-        json += "  \"engineVersion\": " + Quote(engineVersion) + ",\n";
-        json += "  \"defaultScene\": " + Quote(defaultScene) + ",\n";
-        json += "  \"settings\": {\n";
-        json += "    \"rhi\": " + Quote(rhi) + ",\n";
-        json += "    \"versionName\": " + Quote(versionName) + ",\n";
-        json += "    \"versionCode\": " + std::to_string(versionCode) + "\n";
-        json += "  },\n";
-        json += "  \"modules\": [";
-        for (size_t i = 0; i < modules.size(); ++i) {
-            json += (i == 0 ? "" : ", ") + Quote(modules[i]);
+        rapidjson::StringBuffer                          buffer;
+        rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
+        writer.SetIndent(' ', 2);
+
+        writer.StartObject();
+        writer.Key("id");
+        writer.String(id.data(), static_cast<rapidjson::SizeType>(id.size()));
+        writer.Key("name");
+        writer.String(name.data(), static_cast<rapidjson::SizeType>(name.size()));
+        writer.Key("engineVersion");
+        writer.String(engineVersion.data(), static_cast<rapidjson::SizeType>(engineVersion.size()));
+        writer.Key("defaultScene");
+        writer.String(defaultScene.data(), static_cast<rapidjson::SizeType>(defaultScene.size()));
+
+        writer.Key("settings");
+        writer.StartObject();
+        writer.Key("rhi");
+        writer.String(rhi.data(), static_cast<rapidjson::SizeType>(rhi.size()));
+        writer.Key("versionName");
+        writer.String(versionName.data(), static_cast<rapidjson::SizeType>(versionName.size()));
+        writer.Key("versionCode");
+        writer.Int(versionCode);
+        writer.EndObject();
+
+        if (!WriteEntryArray(writer, "modules", modules) ||
+            !WriteEntryArray(writer, "plugins", plugins)) {
+            return false;
         }
-        json += "],\n  \"plugins\": [";
-        for (size_t i = 0; i < plugins.size(); ++i) {
-            json += (i == 0 ? "" : ", ") + Quote(plugins[i]);
+
+        writer.Key("resourceModules");
+        writer.StartArray();
+        for (const auto &entry : resourceModules) {
+            writer.String(entry.data(), static_cast<rapidjson::SizeType>(entry.size()));
         }
-        json += "],\n  \"resourceModules\": [";
-        for (size_t i = 0; i < resourceModules.size(); ++i) {
-            json += (i == 0 ? "" : ", ") + Quote(resourceModules[i]);
-        }
-        json += "]\n}\n";
+        writer.EndArray();
+        writer.EndObject();
+
+        std::string json(buffer.GetString(), buffer.GetSize());
+        json.push_back('\n');
         return WriteAll(skyprojPath, json);
     }
 
@@ -210,24 +353,33 @@ namespace sky {
             return;
         }
         rapidjson::Document document;
-        document.Parse(json.c_str());
+        document.Parse(json.data(), json.size());
         if (document.HasParseError() || !document.IsObject() || !document.HasMember("recent") || !document["recent"].IsArray()) {
             return;
         }
         for (const auto &entry : document["recent"].GetArray()) {
-            if (entry.IsString()) {
-                recent.emplace_back(entry.GetString());
+            std::string value;
+            if (ReadStrictString(entry, value)) {
+                recent.push_back(std::move(value));
             }
         }
     }
 
     void ProjectRegistry::Save()
     {
-        std::string json = "{\n  \"recent\": [";
-        for (size_t i = 0; i < recent.size(); ++i) {
-            json += (i == 0 ? "" : ", ") + Quote(recent[i]);
+        rapidjson::StringBuffer                          buffer;
+        rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
+        writer.SetIndent(' ', 2);
+        writer.StartObject();
+        writer.Key("recent");
+        writer.StartArray();
+        for (const auto &entry : recent) {
+            writer.String(entry.data(), static_cast<rapidjson::SizeType>(entry.size()));
         }
-        json += "]\n}\n";
+        writer.EndArray();
+        writer.EndObject();
+        std::string json(buffer.GetString(), buffer.GetSize());
+        json.push_back('\n');
         WriteAll(FilePath(), json);
     }
 

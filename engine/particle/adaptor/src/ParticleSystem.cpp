@@ -161,7 +161,6 @@ namespace sky::particle {
         toggledActorStates.clear();
         cueLastTriggerTime.clear();
         cueAssetCache.clear();
-        assetSerial = AssetManager::Get()->GetProductChangeSerial();
         ParticleRuntimeTelemetryRegistry::Get()->RegisterWorld(inWorld.GetRuntimeId(), [this]() { return CollectRuntimeTelemetry(); });
         signalBinder.Bind(this, &inWorld);
     }
@@ -1018,6 +1017,7 @@ namespace sky::particle {
     void ParticleSystem::RequestInstance(Instance &instance)
     {
         instance.error.clear();
+        instance.effectGeneration = AssetManager::Get()->GetAssetGeneration(instance.config.effect.GetId());
         if (ParticlePreviewEffectRegistry::Get()->Find(world->GetRuntimeId(), instance.config.effect.GetId())) {
             instance.asset.reset();
             instance.pending = false;
@@ -1175,12 +1175,10 @@ namespace sky::particle {
 
     void ParticleSystem::Reconcile(World &inWorld, std::span<const ParticleViewInfo> views)
     {
-        const auto nextSerial      = AssetManager::Get()->GetProductChangeSerial();
-        const bool reload          = nextSerial != assetSerial;
-        assetSerial                = nextSerial;
-        const bool gpuCapsNow      = QueryGpuCapabilities().SupportsGpuParticles();
-        const bool gpuCapsChanged  = (gpuCapsNow != lastGpuCapsSupported);
-        lastGpuCapsSupported       = gpuCapsNow;
+        auto      *assetMgr       = AssetManager::Get();
+        const bool gpuCapsNow     = QueryGpuCapabilities().SupportsGpuParticles();
+        const bool gpuCapsChanged = (gpuCapsNow != lastGpuCapsSupported);
+        lastGpuCapsSupported      = gpuCapsNow;
         lastError.clear();
         activeInstances.clear();
         for (auto &[key, instance] : instances)
@@ -1220,8 +1218,10 @@ namespace sky::particle {
                     instance.transform.v[13] = view->position.y + data.cameraOffset.y;
                     instance.transform.v[14] = view->position.z + data.cameraOffset.z;
                 }
-                const bool preview = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), data.effect.GetId()) != nullptr;
-                if (changed || reload || instance.previewActive != preview) {
+                const bool     preview      = ParticlePreviewEffectRegistry::Get()->Find(inWorld.GetRuntimeId(), data.effect.GetId()) != nullptr;
+                const uint64_t currentGen   = assetMgr != nullptr ? assetMgr->GetAssetGeneration(data.effect.GetId()) : 0u;
+                const bool     assetChanged = currentGen != instance.effectGeneration;
+                if (changed || assetChanged || instance.previewActive != preview) {
                     instance.previewActive = preview;
                     RequestInstance(instance);
                 } else if (gpuCapsChanged) {
@@ -1256,14 +1256,10 @@ namespace sky::particle {
             }
         }
 
-        // Pre-warm referenced ParticleCueComponent products so first signal triggers without async hitch.
-        if (reload) {
-            cueAssetCache.clear();
-        }
-        std::unordered_map<Uuid, std::shared_ptr<Asset<ParticleEffectAsset>>> nextCueCache;
-        auto                                                                 *assetMgr      = AssetManager::Get();
-        auto                                                                 *preview       = ParticlePreviewEffectRegistry::Get();
-        const bool                                                            cueRegistered =
+        // Pre-warm referenced ParticleCueComponent products using per-UUID generation checks.
+        std::unordered_map<Uuid, std::pair<uint64_t, std::shared_ptr<Asset<ParticleEffectAsset>>>> nextCueCache;
+        auto                                                                                      *preview = ParticlePreviewEffectRegistry::Get();
+        const bool                                                                                 cueRegistered =
             static_cast<bool>(TypeInfoObj<ParticleCueComponent>::Get()->RtInfo()->registeredId);
         if (assetMgr != nullptr && cueRegistered) {
             for (const auto &actor : inWorld.GetActors()) {
@@ -1278,10 +1274,11 @@ namespace sky::particle {
                         continue;
                     if (preview != nullptr && preview->Find(inWorld.GetRuntimeId(), effId) != nullptr)
                         continue;
-                    if (const auto prevIt = cueAssetCache.find(effId); prevIt != cueAssetCache.end()) {
+                    const uint64_t gen = assetMgr->GetAssetGeneration(effId);
+                    if (const auto prevIt = cueAssetCache.find(effId); prevIt != cueAssetCache.end() && prevIt->second.first == gen) {
                         nextCueCache.emplace(effId, prevIt->second);
                     } else if (auto loaded = assetMgr->LoadAsset<ParticleEffectAsset>(effId, AssetLoadPolicy::ProductsOnly)) {
-                        nextCueCache.emplace(effId, std::move(loaded));
+                        nextCueCache.emplace(effId, std::pair{gen, std::move(loaded)});
                     }
                 }
             }

@@ -528,7 +528,7 @@ namespace sky::ai {
         const auto   &res        = params.resolution;
         const auto   &agent      = params.agent;
         const int32_t tileVoxels = params.tileVoxels > 0 ? params.tileVoxels : ComputeTileVoxels(res.tileSize, res.cellSize);
-        if ((params.version != NaviMeshBuildParams::VERSION_V1 && params.version != NaviMeshBuildParams::CURRENT_VERSION) ||
+        if (params.version != NaviMeshBuildParams::CURRENT_VERSION ||
             !std::isfinite(res.cellSize) || res.cellSize <= 0.f || !std::isfinite(res.cellHeight) || res.cellHeight <= 0.f ||
             !std::isfinite(res.tileSize) || tileVoxels <= 0 || tileVoxels > 255 || !std::isfinite(agent.height) || agent.height <= 0.f ||
             !std::isfinite(agent.radius) || agent.radius < 0.f || !std::isfinite(agent.maxClimb) || agent.maxClimb < 0.f ||

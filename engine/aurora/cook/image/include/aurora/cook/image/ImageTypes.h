@@ -1,6 +1,5 @@
 //
-// RHI-free cook image enums shared by the build config and the pixel pipeline. Kept separate from
-// ImageProcess.h (which pulls in aurora/rhi) so ImageBuildConfig stays independent of the RHI.
+// RHI-free cook image enums shared by ImageBuildConfig and the pixel pipeline.
 //
 
 #pragma once
@@ -13,10 +12,11 @@ namespace sky::aurora::cook {
         U8,
         HALF,
         Float,
+        END,
     };
 
-    enum class MipGenType : uint32_t { Box, Kaiser, Lanczos3 };
+    enum class MipGenType : uint32_t { Box, Kaiser, Lanczos3, END };
 
-    enum class Quality : uint32_t { ULTRA_FAST, VERY_FAST, FAST, BASIC, SLOW };
+    enum class Quality : uint32_t { ULTRA_FAST, VERY_FAST, FAST, BASIC, SLOW, END };
 
 } // namespace sky::aurora::cook

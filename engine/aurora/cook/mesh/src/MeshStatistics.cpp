@@ -24,6 +24,7 @@ namespace sky::aurora {
             return true;
         }
     } // namespace
+
     ProductStatus AuroraMeshBuilder::InspectProductStatistics(const AssetBuildRequest &request, std::string &output) const
     {
         if (!request.assetInfo || !request.file || !request.publication || request.inputFingerprint.empty())
@@ -44,7 +45,7 @@ namespace sky::aurora {
                 if (std::abs(primitive.transform.v[i] - Matrix4::Identity().v[i]) > 1e-6f)
                     return {ProductError::InvalidData, "module statistics requires a baked identity node transform"};
         AssetProductInspection inspection;
-        if (const auto status = AssetManager::Get()->InspectProduct(request.assetInfo->uuid, request.bundle, inspection); !status)
+        if (const auto status = AssetManager::Get()->InspectProduct(request.assetInfo->uuid, request.target, inspection); !status)
             return status;
         if (inspection.type != "AuroraMesh")
             return {ProductError::InvalidData, "statistics product type mismatch"};
@@ -53,17 +54,21 @@ namespace sky::aurora {
         mesh.Load(archive);
         if (!archive.IsValid() || !mesh.IsLoadValid() || mesh.HasSkinInputs() || mesh.indexCount % 3)
             return {ProductError::InvalidData, "invalid rigid triangle mesh product"};
-        const auto           workspace   = AssetManager::Get()->GetWorkSpaceFS();
-        const auto           productPath = FilePath("products") / request.bundle / ProductFilePath(request.assetInfo->uuid);
-        const auto           file        = workspace ? workspace->OpenFile(productPath) : FilePtr{};
+        const auto           productRel = ProductFilePath(request.assetInfo->uuid);
+        const auto           bundleFs   = AssetManager::Get()->GetBundleFileSystem(request.target);
+        const auto           file       = bundleFs ? bundleFs->OpenFile(productRel) : FilePtr{};
         std::vector<uint8_t> productBytes;
-        std::string          sourceHash, productHash;
+        std::string          sourceHash;
+        std::string          productHash;
         if (!file || !file->ReadBin(productBytes) || !Hash(sourceBytes, sourceHash) || !Hash(productBytes, productHash))
             return {ProductError::IOError, "statistics product fingerprint failed"};
-        std::string bundle;
-        const auto *config = presets->Resolve(request.target, bundle);
-        if (!config || !presets->loadError.empty())
-            return {ProductError::InvalidData, "statistics preset unavailable"};
+
+        cook::MeshBuildConfig config;
+        std::string           cfgError;
+        if (!cook::ResolveMeshCookSettingsFromRequest(request, config, cfgError))
+            return {ProductError::InvalidData, cfgError};
+
+        const auto                                 productPath = FilePath("Intermediate/cooked") / request.target / productRel;
         rapidjson::StringBuffer                    buffer;
         rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
         writer.StartObject();
@@ -85,8 +90,6 @@ namespace sky::aurora {
         writer.String(request.inputFingerprint.c_str());
         writer.Key("target");
         writer.String(request.target.c_str());
-        writer.Key("bundle");
-        writer.String(request.bundle.c_str());
         writer.Key("product");
         writer.String(productPath.GetStr().c_str());
         writer.Key("productSha256");
@@ -116,16 +119,19 @@ namespace sky::aurora {
         writer.Key("effectiveConfig");
         writer.StartObject();
         writer.Key("defaultMaterial");
-        writer.String(config->defaultMaterial.ToString().c_str());
+        writer.String(config.defaultMaterial.ToString().c_str());
         writer.Key("tangents");
-        writer.Bool(config->tangents);
+        writer.Bool(config.tangents);
         writer.Key("optimize");
-        writer.Bool(config->optimize);
+        writer.Bool(config.optimize);
         writer.Key("skinning");
-        writer.Bool(config->skinning);
+        writer.Bool(config.skinning);
         writer.Key("materialBindings");
         const auto bindings = request.settings.find("materialBindings");
-        writer.String(bindings == request.settings.end() ? "" : bindings->second.c_str());
+        const std::string_view bindingStr =
+            !config.materialBindings.empty() ? std::string_view(config.materialBindings)
+                                             : (bindings == request.settings.end() ? std::string_view{} : bindings->second);
+        writer.String(bindingStr.data(), static_cast<rapidjson::SizeType>(bindingStr.size()));
         writer.EndObject();
         writer.EndObject();
         output.assign(buffer.GetString(), buffer.GetSize());

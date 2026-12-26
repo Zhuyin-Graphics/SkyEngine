@@ -193,7 +193,7 @@ namespace {
             auto *context = SerializationContext::Get();
             EditorCore::Init();
             root       = std::filesystem::temp_directory_path() / ("sky-world-skin-defaults-" + Uuid::Create().ToString());
-            filesystem = new NativeFileSystem(FilePath(root));
+            filesystem = NativeFileSystem::Create(FilePath(root));
             AssetDataBase::Get()->Reset();
             AssetDataBase::Get()->SetWorkSpaceFs(filesystem);
             extensions.Add(std::make_unique<aurora::editor::AuroraEditorExtension>());

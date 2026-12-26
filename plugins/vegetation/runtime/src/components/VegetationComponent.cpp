@@ -16,22 +16,9 @@
 
 namespace sky::vegetation {
 
-    void VegetationComponentData::Reflect(SerializationContext *context)
-    {
-        context->Register<VegetationComponentData>("VegetationComponentData")
-            .Member<&VegetationComponentData::vegetationAsset>("vegetationAsset")
-            .Member<&VegetationComponentData::source>("source")
-            .Member<&VegetationComponentData::seed>("seed")
-            .Member<&VegetationComponentData::pointsPerSquareMeter>("pointsPerSquareMeter")
-            .Member<&VegetationComponentData::loadRadius>("loadRadius")
-            .Member<&VegetationComponentData::unloadRadius>("unloadRadius")
-            .Member<&VegetationComponentData::loadBudget>("loadBudget");
-    }
-
     void VegetationComponent::Reflect(SerializationContext *context)
     {
-        VegetationComponentData::Reflect(context);
-        context->Register<VegetationComponent>("VegetationComponent");
+        context->Register<VegetationComponent>(kVegetationComponentName);
         ComponentFactory::Get()->RegisterComponent<VegetationComponent>("Vegetation");
     }
 
@@ -68,7 +55,12 @@ namespace sky::vegetation {
         assetSlot.ConsumeIfReady([system](const VegetationAssetPtr &loaded) {
             system->SetPalette(loaded->Data().palette);
             system->SetPlacementConfig(loaded->Data().config);
-            system->SetInstances(loaded->Data().instances);
+            std::vector<VegetationInstance> instances;
+            if (loaded->Data().instanceCount > 0 && ReadVegetationInstances(*loaded, loaded->Data(), instances)) {
+                system->SetInstances(instances);
+            } else {
+                system->SetInstances(loaded->Data().instances);
+            }
         });
     }
 

@@ -273,36 +273,36 @@ TEST_F(ComponentTest, ReflectedDataCannotBeConstructedAsAComponent)
 }
 
 
-TEST_F(ComponentTest, PersistentSchemaAndReferencesHaveOneAtomicRegistration)
+TEST_F(ComponentTest, PersistentSchemaAndValidatorHaveOneAtomicRegistration)
 {
     ComponentFactory factory;
     const auto       component = Uuid::Create();
     const auto      *schema    = TypeInfoObj<TestComponentData>::Get()->RtInfo();
-    const auto       collect   = +[](const void *, std::vector<ComponentAssetReference> &, std::string &) { return true; };
-    EXPECT_FALSE(factory.RegisterPersistentDataType(component, nullptr, collect));
+    const auto       validate  = +[](const void *, std::string &) { return true; };
+    EXPECT_FALSE(factory.RegisterPersistentDataType(component, nullptr, validate));
     EXPECT_EQ(factory.GetPersistentDataType(component), nullptr);
-    EXPECT_EQ(factory.GetPersistentAssetReferences(component), nullptr);
-    ASSERT_TRUE(factory.RegisterPersistentDataType(component, schema, collect));
+    EXPECT_EQ(factory.GetPersistentDataValidator(component), nullptr);
+    ASSERT_TRUE(factory.RegisterPersistentDataType(component, schema, validate));
     EXPECT_EQ(factory.GetPersistentDataType(component), schema);
-    EXPECT_EQ(factory.GetPersistentAssetReferences(component), collect);
-    const auto different = +[](const void *, std::vector<ComponentAssetReference> &, std::string &) { return false; };
+    EXPECT_EQ(factory.GetPersistentDataValidator(component), validate);
+    const auto different = +[](const void *, std::string &) { return false; };
     EXPECT_FALSE(factory.RegisterPersistentDataType(component, TypeInfoObj<TransformData>::Get()->RtInfo(), different));
-    EXPECT_FALSE(factory.RegisterPersistentDataType(component, schema, ComponentFactory::PersistentReferenceCollector{nullptr}));
+    EXPECT_FALSE(factory.RegisterPersistentDataType(component, schema, ComponentFactory::PersistentDataValidator{nullptr}));
     EXPECT_EQ(factory.GetPersistentDataType(component), schema);
-    EXPECT_EQ(factory.GetPersistentAssetReferences(component), collect);
+    EXPECT_EQ(factory.GetPersistentDataValidator(component), validate);
 }
 
-TEST_F(ComponentTest, ConflictingRuntimeSchemaCannotInstallReferenceCollector)
+TEST_F(ComponentTest, ConflictingRuntimeSchemaCannotInstallPersistentSchema)
 {
     ComponentFactory factory;
     factory.RegisterComponent<TestComponent>("Test");
     const auto component = TypeInfo<TestComponent>::RegisteredId();
-    const auto collect   = +[](const void *, std::vector<ComponentAssetReference> &, std::string &) { return true; };
-    EXPECT_FALSE(factory.RegisterPersistentDataType(component, TypeInfoObj<TransformData>::Get()->RtInfo(), collect));
+    const auto validate  = +[](const void *, std::string &) { return true; };
+    EXPECT_FALSE(factory.RegisterPersistentDataType(component, TypeInfoObj<TransformData>::Get()->RtInfo(), validate));
     EXPECT_EQ(factory.GetPersistentDataType(component), TypeInfoObj<TestComponentData>::Get()->RtInfo());
-    EXPECT_EQ(factory.GetPersistentAssetReferences(component), nullptr);
-    EXPECT_TRUE(factory.RegisterPersistentDataType(component, TypeInfoObj<TestComponentData>::Get()->RtInfo(), collect));
-    EXPECT_EQ(factory.GetPersistentAssetReferences(component), collect);
+    EXPECT_EQ(factory.GetPersistentDataValidator(component), nullptr);
+    EXPECT_TRUE(factory.RegisterPersistentDataType(component, TypeInfoObj<TestComponentData>::Get()->RtInfo(), validate));
+    EXPECT_EQ(factory.GetPersistentDataValidator(component), validate);
 }
 
 TEST_F(ComponentTest, FactorySupportsStrongAnchorRegistrationAndUnregistration)

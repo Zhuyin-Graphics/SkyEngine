@@ -25,9 +25,11 @@ namespace sky {
         BinaryDataPtr ReadBin() override;
         bool          ReadString(std::string &out) override;
 
-        uint64_t AppendData(const char *data, uint64_t size) override
+        std::optional<uint64_t> AppendData(const char *data, uint64_t size) override
         {
-            return 0;
+            (void)data;
+            (void)size;
+            return std::nullopt;
         }
         std::string GetPath() const override
         {

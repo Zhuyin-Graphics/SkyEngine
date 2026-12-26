@@ -1,6 +1,8 @@
 ## Context
 
-状态：2026-11-01，详细设计完成，生产实现尚未开始。继续使用当前 Core/Framework/Aurora/plugin 归属与 flat UUID 产品；不改变 target 或模块入口。
+状态：2026-12-26 已按 **Asset System V3**（`2026-12-23-refactor-asset-vfs-identity-and-metadata-roles` 等 5 份归档变更）重新收敛；生产实现尚未开始。继续沿用现有 Core/Framework/Aurora/plugin 归属与 `SPRD v3` + `SCAT v1` + `BulkIoService` + `SKYPGK2` 体系，不改变 target 或模块入口。
+
+> **V3 收敛基线**：Asset V3 已交付并发 `IFile::ReadRange`/`GetSize`、`SPRD v3` Header/Bulk 分离与 `ValidateProductBulk`、`SCAT v1` `catalog.bin`、无句柄 `BulkIoService`（有界 LRU FD 池、`.bulk_gen/` 不可变快照与可取消 `ReadBulkAsync`）、三池 `AssetExecutor`（`ioPool`/`loaderPool`/`cookPool`）与非阻塞 `LoadAssetClosureAsync`。下文历史附录中对 `SPRD v2`/`SPDI v1`/`cpuPool` 的称谓以当前 V3 契约为准；本 change 聚焦尚未落地的 **Core WDRR 有界调度器、子 Bulk 物理块压缩与闭包内存 escrow、以及 Recast/Aurora 事务性候选发布与 Shader 字节调度接入**。
 
 评审顺序、已执行的设计校验与待权衡项见 [verification.md](verification.md)。本轮在用户 review 后再进入实施。
 
@@ -90,13 +92,13 @@ root admission 预留声明的有限 control/handle 展开 credit。不能让父
 
 final backing、GPU 上传保留的 CPU view、native retirement 的 byte leases 到实际释放才归还。H 只覆盖参与协议的内存，不声称控制整个进程 RSS；metadata/control 和 GPU 自有预算另列。
 
-### 6. 产品是逻辑资源到多个物理块的映射
+### 6. 产品是逻辑资源到多个物理块的映射（基于 `SPRD v3` Bulk 扩展）
 
-v2 保持一 UUID 一 flat 文件。固定 prefix 与小 metadata 可独立校验；typed header 表达 mip/LOD/tile-layer 的 BlobRef，每个 BlobRef 可引用多个 independently compressed blocks。大 mip 不强制成为大 chunk。
+延续 `SPRD v3` 一 UUID 一 flat 文件与 64B prefix / Header / Bulk 分离模型（`MAX_HEADER_BYTES = 16 MiB`），通过可选子 Bulk 物理块表扩展为多个独立压缩物理块，避免单个大 mip 被迫整体读取。
 
-使用已有 CRC32C，prefix/metadata/stored block/decoded block 分别验证；metadata 计数、算术、范围、codec、schema 在分配前检查。writer 起始 block target 256 KiB、reader 支持 decoded block <=1 MiB；这些是初始策略，不是声称的行业最优值。具体 64/48/20 字节编码、4 MiB metadata 上限和 Reference 依赖见 product-format。
+使用已有 CRC32C/LZ4 分别校验 prefix/header/stored block/decoded block；块表计数、算术、范围、codec 与 schema 在分配前检查。writer 起始 block target 256 KiB、reader 支持 decoded block <=1 MiB（初始策略，非声称行业最优）。历史 v2 草案附录见 [product-format.md](product-format.md)。
 
-runtime 不扫全包 checksum；deep audit 才检查所有块。超过单产品 manifest 上限的大世界拆为区域 UUID 产品，root/index 按需引用。v1 显式 Unsupported，清理并 recook，不引入隐藏 eager fallback。
+runtime 不扫全包 checksum；deep audit 才检查所有块。超过单产品上限的大世界拆为区域 UUID 产品，root/index 按需引用。旧 v1/v2 格式继续显式 fail-closed 拒绝，要求 recook。
 
 ### 7. 资产协调、共享与 readiness
 

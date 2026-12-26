@@ -18,9 +18,19 @@ import uuid
 import zlib
 
 if __package__:
-    from .asset_product_test_helpers import parse_product_index, product_body
+    from .asset_product_test_helpers import (
+        asset_catalog_bytes,
+        parse_asset_catalog,
+        product_body,
+        write_valid_shader_distribution,
+    )
 else:
-    from asset_product_test_helpers import parse_product_index, product_body
+    from asset_product_test_helpers import (
+        asset_catalog_bytes,
+        parse_asset_catalog,
+        product_body,
+        write_valid_shader_distribution,
+    )
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -31,7 +41,7 @@ def png_chunk(kind, data):
 
 def find_asset_tool():
     name = 'AssetTool.exe' if os.name == 'nt' else 'AssetTool'
-    for configuration in ('Debug', 'Release', ''):
+    for configuration in ('Develop', 'Debug', 'Release', ''):
         candidate = REPOSITORY / 'output/bin' / configuration / name
         if candidate.is_file():
             return candidate
@@ -42,9 +52,14 @@ def write_world(path, actors=None):
     path.write_text(json.dumps({'actors': actors or [], 'subSystems': [], 'assetRoots': []}), encoding='utf-8')
 
 
-def check_world_product(project, diagnostic):
+def cooked_dir(project, target):
+    return project / 'Intermediate/cooked' / target
+
+
+def check_world_product(project, target, diagnostic):
+    out_dir = cooked_dir(project, target)
     products = []
-    for product in (project / 'products/common').glob('*/*.bin'):
+    for product in out_dir.glob('*/*.bin'):
         data = product.read_bytes()
         try:
             body = product_body(data, product.stem)
@@ -57,7 +72,7 @@ def check_world_product(project, diagnostic):
             raise RuntimeError(f'Invalid product type length: {product}; {diagnostic}')
         if body[4:4 + length] == b'World':
             products.append((product, body))
-    if len(products) != 1 or not (project / 'products/common/product.idx').is_file():
+    if len(products) != 1 or not (out_dir / 'catalog.bin').is_file():
         raise RuntimeError(f'World was not published as an indexed binary product: {diagnostic}')
     if b'"actors"' in products[0][1] or b'"subSystems"' in products[0][1]:
         raise RuntimeError(f'World product retained authoring JSON instead of a binary payload: {diagnostic}')
@@ -69,15 +84,13 @@ def run_case(tool, root, engine, logs, valid):
     project = root / name
     (project / 'assets').mkdir(parents=True)
     (project / 'configs').mkdir()
-    (project / 'configs/asset_cook.jsonc').write_text(json.dumps({
-        'bundles': ['common'], 'presets': {'android': ['common']},
-    }), encoding='utf-8')
-    # Project image settings must override deployed engine defaults.
-    # A missing project mesh preset must still resolve through engine defaults.
-    (project / 'configs/image_build_presets.json').write_text(json.dumps({
-        'defaultBundle': 'common',
-        'bundles': {'common': {'encode': 'NONE', 'srgb': False,
-                               'maxSize': 1, 'generateMip': False}},
+    # Project cook_targets.jsonc deep-merges over engine defaults (overriding android image settings).
+    (project / 'configs/cook_targets.jsonc').write_text(json.dumps({
+        'targets': {
+            'android': {
+                'image': {'encode': 'NONE', 'srgb': False, 'maxSize': 1, 'generateMip': False},
+            },
+        },
     }), encoding='utf-8')
     image = (b'\x89PNG\r\n\x1a\n'
              + png_chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0))
@@ -86,28 +99,26 @@ def run_case(tool, root, engine, logs, valid):
     (project / 'assets/pixel.png').write_bytes(image if valid else b'not a PNG image')
     write_world(project / 'assets/lighting.world')
     command = [str(tool), '--project', str(project), '--engine', str(engine),
-               '--cook-all', '--platform', 'android']
+               '--cook-all', '--target', 'android']
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     path = logs / f'asset-tool-batch-{name}.log'
     path.write_text(log, encoding='utf-8')
     diagnostic = f'exit {result.returncode}; {path}'
-    if ("loaded 1 image build bundles (default 'common')" not in log
-            or 'config: encode=NONE srgb=0' not in log
-            or 'maxSize=1 generateMip=0' not in log):
-        raise RuntimeError(f'Project builder configuration was not loaded after module registration: {diagnostic}')
-    if 'mesh build bundles' not in log:
-        raise RuntimeError(f'Engine builder configuration fallback was not loaded: {diagnostic}')
+    if 'config: encode=NONE srgb=0' not in log or 'maxSize=1 generateMip=0' not in log:
+        raise RuntimeError(f'Project cook_targets.jsonc overlay was not applied: {diagnostic}')
     if valid:
-        if result.returncode != 0 or "cook-all: 2 product(s), 0 failed for platform 'android'" not in log:
+        if result.returncode != 0 or "cook-all: 2 product(s), 0 failed for target 'android'" not in log:
             raise RuntimeError(f'Valid source did not produce a successful batch: {diagnostic}')
-        if not list((project / 'products/common').glob('*/*.bin')):
+        if not list(cooked_dir(project, 'android').glob('*/*.bin')):
             raise RuntimeError(f'Successful batch did not write a product: {diagnostic}')
+        if not (project / 'cache/ddc/v1').is_dir():
+            raise RuntimeError(f'Successful batch did not populate cache/ddc/v1: {diagnostic}')
     elif (result.returncode != 1
-          or "cook-all: 1 product(s), 1 failed for platform 'android'" not in log
-          or "cook-all: failed 'pixel.png' target 'common'" not in log):
+          or "cook-all: 1 product(s), 1 failed for target 'android'" not in log
+          or "cook-all: failed 'pixel.png' target 'android'" not in log):
         raise RuntimeError(f'Rejected source did not report a failed batch and nonzero exit code: {diagnostic}')
-    check_world_product(project, diagnostic)
+    check_world_product(project, 'android', diagnostic)
     return {'name': name, 'exitCode': result.returncode, 'command': command, 'log': str(path)}
 
 
@@ -116,18 +127,14 @@ def run_document_case(tool, root, engine, logs, missing_builder):
     project = root / name
     (project / 'assets').mkdir(parents=True)
     (project / 'configs').mkdir()
-    (project / 'configs/asset_cook.jsonc').write_text(json.dumps({
-        'bundles': ['common'], 'presets': {'ios': ['common']},
-    }), encoding='utf-8')
     write_world(project / 'assets/lighting.world')
     if missing_builder:
         (project / 'assets/unsupported.source').write_bytes(b'unsupported asset')
-        # Seed a known source that has no registered builder; source scans normally filter unknown extensions.
         (project / 'assets/assets.jsonl').write_text(
             json.dumps({'file': 'unsupported.source', 'id': '11111111-2222-4333-8444-555555555555'}) + '\n',
             encoding='utf-8')
     command = [str(tool), '--project', str(project), '--engine', str(engine),
-               '--cook-all', '--platform', 'ios']
+               '--cook-all', '--target', 'ios']
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     path = logs / f'asset-tool-batch-{name}.log'
@@ -136,11 +143,11 @@ def run_document_case(tool, root, engine, logs, missing_builder):
     if missing_builder:
         if (result.returncode != 1
                 or "no builder for extension '.source'" not in log
-                or "cook-all: 1 product(s), 1 failed for platform 'ios'" not in log):
+                or "cook-all: 1 product(s), 1 failed for target 'ios'" not in log):
             raise RuntimeError(f'Unsupported source was not rejected: {diagnostic}')
-    elif result.returncode != 0 or "cook-all: 1 product(s), 0 failed for platform 'ios'" not in log:
+    elif result.returncode != 0 or "cook-all: 1 product(s), 0 failed for target 'ios'" not in log:
         raise RuntimeError(f'World-only project did not produce a cooked World: {diagnostic}')
-    check_world_product(project, diagnostic)
+    check_world_product(project, 'ios', diagnostic)
     return {'name': name, 'exitCode': result.returncode, 'command': command, 'log': str(path)}
 
 
@@ -149,9 +156,6 @@ def run_invalid_world_case(tool, root, engine, logs, unknown_component):
     project = root / name
     (project / 'assets').mkdir(parents=True)
     (project / 'configs').mkdir()
-    (project / 'configs/asset_cook.jsonc').write_text(json.dumps({
-        'bundles': ['common'], 'presets': {'ios': ['common']},
-    }), encoding='utf-8')
     world = project / 'assets/rejected.world'
     if unknown_component:
         write_world(world, [{
@@ -160,16 +164,16 @@ def run_invalid_world_case(tool, root, engine, logs, unknown_component):
         }])
     else:
         world.write_text('{"actors": "invalid", "subSystems": [], "assetRoots": []}', encoding='utf-8')
-    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--platform', 'ios']
+    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--target', 'ios']
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     log = result.stdout + result.stderr
     path = logs / f'asset-tool-batch-{name}.log'
     path.write_text(log, encoding='utf-8')
     diagnostic = f'exit {result.returncode}; {path}'
-    if (result.returncode != 1 or "cook-all: 0 product(s), 1 failed for platform 'ios'" not in log
-            or "cook-all: failed 'rejected.world' target 'common'" not in log):
+    if (result.returncode != 1 or "cook-all: 0 product(s), 1 failed for target 'ios'" not in log
+            or "cook-all: failed 'rejected.world' target 'ios'" not in log):
         raise RuntimeError(f'Invalid World was silently accepted: {diagnostic}')
-    if list((project / 'products/common').glob('*/*.bin')):
+    if list(cooked_dir(project, 'ios').glob('*/*.bin')):
         raise RuntimeError(f'Invalid World published a product: {diagnostic}')
     return {'name': name, 'exitCode': result.returncode, 'command': command, 'log': str(path)}
 
@@ -179,9 +183,6 @@ def run_physics_world_case(tool, root, engine, logs, platform, rejection=None):
     project = root / name
     (project / 'assets').mkdir(parents=True)
     (project / 'configs').mkdir()
-    (project / 'configs/asset_cook.jsonc').write_text(json.dumps({
-        'bundles': ['common'], 'presets': {platform: ['common']},
-    }), encoding='utf-8')
     world = json.loads((REPOSITORY / 'python/tests/fixtures/jolt_physics.world').read_text(encoding='utf-8'))
     physics = world['actors'][0]['components'][1]
     if rejection == 'invalid-config':
@@ -189,7 +190,7 @@ def run_physics_world_case(tool, root, engine, logs, platform, rejection=None):
     elif rejection == 'missing-field':
         del physics['data']['elements']['shapeSource']
     (project / 'assets/physics.world').write_text(json.dumps(world), encoding='utf-8')
-    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--platform', platform]
+    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--target', platform]
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     text = result.stdout + result.stderr
     log = logs / f'asset-tool-batch-{name}.log'
@@ -198,19 +199,19 @@ def run_physics_world_case(tool, root, engine, logs, platform, rejection=None):
     if rejection:
         reason = ('Deterministic physics is not supported' if rejection == 'invalid-config'
                   else 'Missing required World field or invalid persistence default')
-        if result.returncode != 1 or reason not in text or f"cook-all: 0 product(s), 1 failed for platform '{platform}'" not in text:
+        if result.returncode != 1 or reason not in text or f"cook-all: 0 product(s), 1 failed for target '{platform}'" not in text:
             raise RuntimeError(f'Invalid physics World did not fail through its registered schema: {diagnostic}')
-        if list((project / 'products/common').glob('*/*.bin')):
+        if list(cooked_dir(project, platform).glob('*/*.bin')):
             raise RuntimeError(f'Invalid physics World published a product: {diagnostic}')
     else:
-        if (result.returncode != 0 or f"cook-all: 1 product(s), 0 failed for platform '{platform}'" not in text
-                or 'JoltPhysicsModule' not in text):
+        if (result.returncode != 0 or f"cook-all: 1 product(s), 0 failed for target '{platform}'" not in text
+                or 'JoltPhysics.Metadata' not in text or 'JoltPhysicsModule' in text):
             raise RuntimeError(f'Physics World did not cook through its existing metadata owner: {diagnostic}')
-        product = check_world_product(project, diagnostic)
+        product = check_world_product(project, platform, diagnostic)
         body = product_body(product.read_bytes(), product.stem)
         offset = 4 + struct.unpack_from('<I', body)[0]
         dependencies = struct.unpack_from('<I', body, offset)[0]
-        offset += 4 + dependencies * 16
+        offset += 4 + dependencies * 17
         payload_bytes = struct.unpack_from('<I', body, offset)[0]
         offset += 4
         payload = body[offset:offset + payload_bytes]
@@ -227,79 +228,134 @@ def run_symlink_world_case(tool, root, engine, logs):
     (project / 'assets/shared').mkdir(parents=True)
     (project / 'assets/scenes').mkdir()
     (project / 'configs').mkdir()
-    (project / 'configs/asset_cook.jsonc').write_text(json.dumps({
-        'bundles': ['common'], 'presets': {'ios': ['common']},
-    }), encoding='utf-8')
     write_world(project / 'assets/shared/template.source')
     logical_path = 'scenes/start.world'
     try:
         (project / 'assets' / logical_path).symlink_to('../shared/template.source')
     except OSError as error:
         raise RuntimeError(f'Cannot create the internal World symlink fixture: {error}') from error
-    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--platform', 'ios']
+    command = [str(tool), '--project', str(project), '--engine', str(engine), '--cook-all', '--target', 'ios']
     result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     log = logs / 'asset-tool-batch-internal-world-symlink.log'
     output = result.stdout + result.stderr
     log.write_text(output, encoding='utf-8')
     diagnostic = f'exit {result.returncode}; {log}'
-    if result.returncode != 0 or "cook-all: 1 product(s), 0 failed for platform 'ios'" not in output:
+    if result.returncode != 0 or "cook-all: 1 product(s), 0 failed for target 'ios'" not in output:
         raise RuntimeError(f'Internal World symlink did not cook successfully: {diagnostic}')
-    check_world_product(project, diagnostic)
-    index = project / 'products/common/product.idx'
-    entries = parse_product_index(index.read_bytes())
+    check_world_product(project, 'ios', diagnostic)
+    catalog = cooked_dir(project, 'ios') / 'catalog.bin'
+    entries = parse_asset_catalog(catalog.read_bytes())
     if [entry.get('path') for entry in entries] != [logical_path]:
-        raise RuntimeError(f'World product index lost the logical symlink identity: {diagnostic}; {entries}')
+        raise RuntimeError(f'World product catalog lost the logical symlink identity: {diagnostic}; {entries}')
     cases = [{'name': 'internal-world-symlink-cook', 'exitCode': result.returncode, 'command': command, 'log': str(log)}]
-    manifest = project / 'products/asset-roots.json'
-    manifest.write_text(json.dumps({'bundles': ['common'], 'roots': [{'path': logical_path, 'type': 'World'}]}), encoding='utf-8')
-    command = [str(tool), '--audit-products', str(manifest)]
-    result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
+    out_dir = project / 'staged-symlink'
+    shaders_dir = project / 'Intermediate/shaders/ios'
+    write_valid_shader_distribution(shaders_dir, 'ios', ['metal'], 'ios')
+    pack_cmd = [str(tool), 'pack', '--project', str(project), '--engine', str(engine),
+                '--cooked', str(cooked_dir(project, 'ios')), '--shaders', str(shaders_dir),
+                '--world', logical_path, '--out', str(out_dir)]
+    pack_res = subprocess.run(pack_cmd, cwd=tool.parent, capture_output=True, text=True, timeout=120)
+    log = logs / 'asset-tool-pack-internal-world-symlink.log'
+    log.write_text(pack_res.stdout + pack_res.stderr, encoding='utf-8')
+    if pack_res.returncode != 0:
+        raise RuntimeError(f'Cooked World could not be packed by its logical symlink path: exit {pack_res.returncode}; {log}')
+    staged_entries = parse_asset_catalog((out_dir / 'products/catalog.bin').read_bytes())
+    if [entry.get('path') for entry in staged_entries] != [logical_path]:
+        raise RuntimeError(f'Staged catalog lost the logical symlink identity: {log}; {staged_entries}')
+    cases.append({'name': 'internal-world-symlink-pack', 'exitCode': pack_res.returncode, 'command': pack_cmd, 'log': str(log)})
+    audit_cmd = [str(tool), 'audit', '--package', str(out_dir), '--verify-payloads', '--shipping']
+    audit_res = subprocess.run(audit_cmd, cwd=tool.parent, capture_output=True, text=True, timeout=120)
     log = logs / 'asset-tool-audit-internal-world-symlink.log'
-    log.write_text(result.stdout + result.stderr, encoding='utf-8')
-    if result.returncode != 0:
-        raise RuntimeError(f'Cooked World could not be audited by its logical symlink path: exit {result.returncode}; {log}')
-    cases.append({'name': 'internal-world-symlink-audit', 'exitCode': result.returncode, 'command': command, 'log': str(log)})
+    log.write_text(audit_res.stdout + audit_res.stderr, encoding='utf-8')
+    if audit_res.returncode != 0:
+        raise RuntimeError(f'Packed World could not be audited by its logical symlink path: exit {audit_res.returncode}; {log}')
+    cases.append({'name': 'internal-world-symlink-audit', 'exitCode': audit_res.returncode, 'command': audit_cmd, 'log': str(log)})
     return cases
 
 
-def run_world_audit_cases(tool, project, logs):
-    products = project / 'products'
-    manifest = products / 'asset-roots.json'
-    cases = []
-    roots = (
-        ('world-path', {'path': 'lighting.world', 'type': 'World'}, True),
-        ('missing-world-path', {'path': 'missing.world', 'type': 'World'}, False),
-        ('world-type-mismatch', {'path': 'lighting.world', 'type': 'AuroraMesh'}, False),
-        ('ambiguous-world-root', {'path': 'lighting.world', 'uuid': '11111111-2222-4333-8444-555555555555', 'type': 'World'}, False),
-        ('unsafe-world-path', {'path': '../lighting.world', 'type': 'World'}, False),
-    )
-    world_product = check_world_product(project, 'before package audit')
+def run_world_audit_cases(tool, project, engine, logs):
+    cooked = cooked_dir(project, 'ios')
+    catalog_path = cooked / 'catalog.bin'
+    original_catalog = catalog_path.read_bytes()
+    world_product = check_world_product(project, 'ios', 'before package audit')
     original = world_product.read_bytes()
+    cases = []
+
+    shaders_dir = project / 'Intermediate/shaders/ios'
+    write_valid_shader_distribution(shaders_dir, 'ios', ['metal'], 'ios')
+
+    def run_pack(case_name, world_arg, valid):
+        out_dir = project / f'pack-case-{case_name}'
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        command = [str(tool), 'pack', '--project', str(project), '--engine', str(engine),
+                   '--cooked', str(cooked), '--shaders', str(shaders_dir),
+                   '--world', world_arg, '--out', str(out_dir)]
+        result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
+        log = logs / f'asset-tool-pack-{case_name}.log'
+        log.write_text(result.stdout + result.stderr, encoding='utf-8')
+        if result.returncode != (0 if valid else 1):
+            raise RuntimeError(f'World product pack {case_name} returned {result.returncode}; {log}')
+        cases.append({'name': case_name, 'exitCode': result.returncode, 'command': command, 'log': str(log)})
+        return out_dir, log
+
+    # Valid pack + deep audit + packaged checksum integrity verification.
+    valid_out, valid_log = run_pack('world-path', 'lighting.world', True)
+    staged_entries = parse_asset_catalog((valid_out / 'products/catalog.bin').read_bytes())
+    expected_checksum = struct.unpack_from('<Q', original, 40)[0]
+    if len(staged_entries) != 1 or staged_entries[0]['path'] != 'lighting.world' or staged_entries[0]['contentChecksum'] != expected_checksum:
+        raise RuntimeError(f'Packed World catalog omitted verified envelope identity: {valid_log}')
+
+    audit_cmd = [str(tool), 'audit', '--package', str(valid_out), '--verify-payloads', '--shipping']
+    audit_res = subprocess.run(audit_cmd, cwd=tool.parent, capture_output=True, text=True, timeout=120)
+    audit_log = logs / 'asset-tool-audit-world-path.log'
+    audit_log.write_text(audit_res.stdout + audit_res.stderr, encoding='utf-8')
+    if audit_res.returncode != 0:
+        raise RuntimeError(f'Valid packed World failed deep audit: exit {audit_res.returncode}; {audit_log}')
+    cases.append({'name': 'world-path-audit', 'exitCode': audit_res.returncode, 'command': audit_cmd, 'log': str(audit_log)})
+
+    # Corrupting a staged product in the package must fail deep audit.
+    staged_product = valid_out / 'products' / world_product.parent.name / world_product.name
+    staged_product.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    bad_audit = subprocess.run(audit_cmd, cwd=tool.parent, capture_output=True, text=True, timeout=120)
+    bad_audit_log = logs / 'asset-tool-audit-corrupt-packaged-world.log'
+    bad_audit_log.write_text(bad_audit.stdout + bad_audit.stderr, encoding='utf-8')
+    if bad_audit.returncode != 1:
+        raise RuntimeError(f'Corrupt packaged World was accepted by audit: exit {bad_audit.returncode}; {bad_audit_log}')
+    cases.append({'name': 'corrupt-packaged-world-audit', 'exitCode': bad_audit.returncode, 'command': audit_cmd, 'log': str(bad_audit_log)})
+
+    # Invalid world path selections.
+    for case_name, world_arg in (
+        ('missing-world-path', 'missing.world'),
+        ('unsafe-world-path', '../lighting.world'),
+    ):
+        run_pack(case_name, world_arg, False)
+
+    # Type mismatch in catalog.bin for lighting.world.
+    mismatched_entries = parse_asset_catalog(original_catalog)
+    mismatched_entries[0]['uuid'] = mismatched_entries[0]['id']
+    mismatched_entries[0]['type'] = 'AuroraMesh'
+    mismatched_entries[0]['dependencies'] = [(d['id'], d['flags']) for d in mismatched_entries[0]['dependencies']]
+    catalog_path.write_bytes(asset_catalog_bytes(mismatched_entries))
+    try:
+        run_pack('world-type-mismatch', 'lighting.world', False)
+    finally:
+        catalog_path.write_bytes(original_catalog)
+
+    # Malformed and missing cooked product payloads.
     malformed = (
-        ('unsupported-product-version', original[:4] + struct.pack('<I', 3) + original[8:]),
+        ('unsupported-product-version', original[:4] + struct.pack('<I', 2) + original[8:]),
         ('bad-product-checksum', original[:40] + bytes([original[40] ^ 1]) + original[41:]),
         ('bad-product-body', original[:-1] + bytes([original[-1] ^ 1])),
     )
-    for name, root, valid in (*roots,
-                              *((name, {'path': 'lighting.world', 'type': 'World'}, False) for name, _ in malformed),
-                              ('missing-world-product', {'path': 'lighting.world', 'type': 'World'}, False)):
-        world_product.write_bytes(dict(malformed).get(name, original))
-        if name == 'missing-world-product':
-            world_product.unlink()
-        manifest.write_text(json.dumps({'bundles': ['common'], 'roots': [root]}), encoding='utf-8')
-        command = [str(tool), '--audit-products', str(manifest)]
-        result = subprocess.run(command, cwd=tool.parent, capture_output=True, text=True, timeout=120)
-        log = logs / f'asset-tool-audit-{name}.log'
-        log.write_text(result.stdout + result.stderr, encoding='utf-8')
-        if result.returncode != (0 if valid else 1):
-            raise RuntimeError(f'World product audit {name} returned {result.returncode}; {log}')
-        if valid:
-            report = json.loads((products / 'asset-closure.json').read_text(encoding='utf-8'))
-            if ('groups' in report or len(report['products']) != 1
-                    or report['products'][0]['formatVersion'] != 2
-                    or report['products'][0]['checksum'] != struct.unpack_from('<Q', original, 40)[0]):
-                raise RuntimeError(f'World product audit omitted the verified envelope identity: {log}')
-        cases.append({'name': name, 'exitCode': result.returncode, 'command': command, 'log': str(log)})
+    try:
+        for case_name, payload in malformed:
+            world_product.write_bytes(payload)
+            run_pack(case_name, 'lighting.world', False)
+        world_product.unlink()
+        run_pack('missing-world-product', 'lighting.world', False)
+    finally:
+        world_product.write_bytes(original)
     return cases
 
 
@@ -326,7 +382,7 @@ def main():
             report['cases'].append(run_case(tool, root, engine, logs, valid))
         for missing_builder in (False, True):
             report['cases'].append(run_document_case(tool, root, engine, logs, missing_builder))
-        report['cases'].extend(run_world_audit_cases(tool, root / 'world-only', logs))
+        report['cases'].extend(run_world_audit_cases(tool, root / 'world-only', engine, logs))
         report['cases'].extend(run_symlink_world_case(tool, root, engine, logs))
         for unknown_component in (False, True):
             report['cases'].append(run_invalid_world_case(tool, root, engine, logs, unknown_component))

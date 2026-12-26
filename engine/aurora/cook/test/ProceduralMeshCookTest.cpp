@@ -77,12 +77,12 @@ TEST(ProceduralMeshCookTest, CooksSkyMeshRecipeIntoAuroraMeshProduct)
     WriteTextFile(temp.root / "source" / "stool.skymesh", recipe);
 
     FileSystemPtr srcFs  = new NativeFileSystem(temp.root / "source");
-    FileSystemPtr prodFs = new NativeFileSystem(temp.root / "products");
+    FileSystemPtr prodFs = NativeFileSystem::Create(temp.root / "products");
 
     auto *manager = AssetManager::Get();
     manager->RegisterAssetHandler<Mesh>();
     manager->RegisterAssetHandler<Material>();
-    manager->AddAssetProductBundle(new HashedAssetBundle(prodFs, "proc_mesh_test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(prodFs, "proc_mesh_test"));
 
     // Publish stub material products so AssetManager::LoadAsset resolves dependencies cleanly.
     for (const Uuid &matId : {matWood, matMetal}) {
@@ -98,7 +98,6 @@ TEST(ProceduralMeshCookTest, CooksSkyMeshRecipeIntoAuroraMeshProduct)
     req.assetInfo->path = FilePath("stool.skymesh");
     req.assetInfo->ext  = ".skymesh";
     req.target          = "proc_mesh_test";
-    req.bundle          = "proc_mesh_test";
     ASSERT_NE(req.file, nullptr);
 
     AuroraProceduralMeshBuilder builder;
@@ -146,7 +145,7 @@ TEST(ProceduralMeshCookTest, RejectsInvalidRecipeAndBadMaterialUuid)
     req.assetInfo->uuid = Uuid::Create();
     req.assetInfo->path = FilePath("bad.skymesh");
     req.assetInfo->ext  = ".skymesh";
-    req.bundle          = "common";
+    req.target          = "common";
 
     AssetBuildResult res;
     builder.Request(req, res);
@@ -180,13 +179,13 @@ TEST(ProceduralMeshCookTest, CooksMaterialInstanceWireSchemaEmittedByMcp)
 
     WriteTextFile(temp.root / "source" / "red_plastic.mati", matiJson);
     FileSystemPtr srcFs  = new NativeFileSystem(temp.root / "source");
-    FileSystemPtr prodFs = new NativeFileSystem(temp.root / "products");
+    FileSystemPtr prodFs = NativeFileSystem::Create(temp.root / "products");
 
     auto *manager = AssetManager::Get();
     manager->RegisterAssetHandler<Material>();
     manager->RegisterAssetHandler<Texture>();
     manager->RegisterAssetHandler<MaterialInstance>();
-    manager->AddAssetProductBundle(new HashedAssetBundle(prodFs, "proc_mati_test"));
+    manager->AddAssetProductBundle(new AssetProductBundle(prodFs, "proc_mati_test"));
 
     const auto mat = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(parentMat, Name("AuroraMaterial")));
     const auto tex = std::static_pointer_cast<Asset<Texture>>(manager->CreateBuildAsset(albedoTex, Name("AuroraTexture")));
@@ -209,7 +208,6 @@ TEST(ProceduralMeshCookTest, CooksMaterialInstanceWireSchemaEmittedByMcp)
     req.assetInfo->path = FilePath("red_plastic.mati");
     req.assetInfo->ext  = ".mati";
     req.target          = "proc_mati_test";
-    req.bundle          = "proc_mati_test";
 
     AuroraMaterialInstanceBuilder builder;
     AssetBuildResult              res;

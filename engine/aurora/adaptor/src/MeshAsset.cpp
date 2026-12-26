@@ -3,6 +3,7 @@
 #include <aurora/rhi/VertexSemantic.h>
 
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/asset/AssetBulkCodec.h>
 
 #include <cmath>
 #include <cstring>
@@ -21,14 +22,13 @@ namespace sky::aurora {
         }
         bool ReadName(BinaryInputArchive &archive, std::string &name)
         {
-            uint32_t size = 0;
-            archive.LoadValue(size);
-            if (!archive.IsValid() || size == 0 || size > 4096) {
+            std::string candidate;
+            if (!archive.LoadStringBounded(candidate, 4096) || candidate.empty() || candidate.find('\0') != std::string::npos) {
+                archive.Invalidate();
                 return false;
             }
-            name.resize(size);
-            archive.LoadValue(name.data(), size);
-            return archive.IsValid() && name.find('\0') == std::string::npos;
+            name = std::move(candidate);
+            return true;
         }
     } // namespace
     SkinStatus MeshAssetData::Validate() const
@@ -165,88 +165,93 @@ namespace sky::aurora {
     }
     void MeshAssetData::Load(BinaryInputArchive &ar)
     {
-        clear();
-        validation = {SkinError::InvalidData, "truncated or invalid Mesh v7 header"};
-        ar.LoadValue(version);
-        if (!ar.IsValid() || version != CURRENT_VERSION) {
-            validation = {SkinError::UnsupportedVersion, "Mesh product requires recook: expected v7 multi-LOD format"};
-            LOG_E("AuroraMeshAsset", "%s", validation.message.c_str());
+        MeshAssetData candidate;
+        ar.LoadValue(candidate.version);
+        if (!ar.IsValid() || candidate.version != CURRENT_VERSION) {
+            ar.Invalidate();
+            LOG_E("AuroraMeshAsset", "Mesh product requires recook: expected v7 multi-LOD format");
             return;
         }
-        ar.LoadValue(vertexOffset);
-        ar.LoadValue(vertexSize);
-        ar.LoadValue(vertexStride);
-        ar.LoadValue(vertexCount);
-        uint32_t count = 0;
-        ar.LoadValue(count);
-        if (!ar.IsValid() || count > 16) {
+        ar.LoadValue(candidate.vertexOffset);
+        ar.LoadValue(candidate.vertexSize);
+        ar.LoadValue(candidate.vertexStride);
+        ar.LoadValue(candidate.vertexCount);
+
+        uint32_t           count               = 0;
+        constexpr uint64_t MIN_ATTRIBUTE_BYTES = sizeof(uint8_t) * 2 + sizeof(uint32_t) * 2;
+        if (!ar.LoadCheckedCount(count, 16u, MIN_ATTRIBUTE_BYTES)) {
             return;
         }
-        attributes.resize(count);
-        for (auto &value : attributes) {
+        candidate.attributes.resize(count);
+        for (auto &value : candidate.attributes) {
             ar.LoadValue(value.semantic);
             ar.LoadValue(value.semanticIndex);
             ar.LoadValue(value.format);
             ar.LoadValue(value.offset);
         }
-        ar.LoadValue(indexOffset);
-        ar.LoadValue(indexSize);
-        ar.LoadValue(indexCount);
-        ar.LoadValue(indexType);
-        ar.LoadValue(skinInput.modelSpaceSignature);
-        ar.LoadValue(count);
-        if (!ar.IsValid() || count > 256) {
+
+        ar.LoadValue(candidate.indexOffset);
+        ar.LoadValue(candidate.indexSize);
+        ar.LoadValue(candidate.indexCount);
+        ar.LoadValue(candidate.indexType);
+        ar.LoadValue(candidate.skinInput.modelSpaceSignature);
+
+        constexpr uint64_t MIN_SKIN_SLOT_BYTES = sizeof(uint32_t) + 1u + sizeof(uint8_t) + sizeof(Vector3) * 2;
+        if (!ar.LoadCheckedCount(count, 256u, MIN_SKIN_SLOT_BYTES)) {
             return;
         }
-        skinInput.slots.resize(count);
-        slotBounds.resize(count);
+        candidate.skinInput.slots.resize(count);
+        candidate.slotBounds.resize(count);
         for (size_t slot = 0; slot < count; ++slot) {
-            if (!ReadName(ar, skinInput.slots[slot])) {
+            if (!ReadName(ar, candidate.skinInput.slots[slot])) {
                 return;
             }
             uint8_t occupied = 0;
             ar.LoadValue(occupied);
-            if (occupied > 1) {
+            if (!ar.IsValid() || occupied > 1u) {
+                ar.Invalidate();
                 return;
             }
-            slotBounds[slot].occupied = occupied != 0;
-            ar.LoadValue(slotBounds[slot].bounds.min);
-            ar.LoadValue(slotBounds[slot].bounds.max);
+            candidate.slotBounds[slot].occupied = occupied != 0u;
+            ar.LoadValue(candidate.slotBounds[slot].bounds.min);
+            ar.LoadValue(candidate.slotBounds[slot].bounds.max);
         }
-        ar.LoadValue(count);
-        if (!ar.IsValid() || count > 8192) {
+
+        constexpr uint64_t SUBMESH_BYTES = sizeof(uint32_t) * 3;
+        if (!ar.LoadCheckedCount(count, 8192u, SUBMESH_BYTES)) {
             return;
         }
-        subMeshes.resize(count);
-        for (auto &value : subMeshes) {
+        candidate.subMeshes.resize(count);
+        for (auto &value : candidate.subMeshes) {
             ar.LoadValue(value.indexOffset);
             ar.LoadValue(value.indexCount);
             ar.LoadValue(value.materialIndex);
         }
-        ar.LoadValue(count);
-        if (!ar.IsValid() || count > 8192) {
+
+        if (!ar.LoadCheckedCount(count, 8192u, sizeof(Uuid))) {
             return;
         }
-        materials.resize(count);
-        for (auto &value : materials) {
+        candidate.materials.resize(count);
+        for (auto &value : candidate.materials) {
             ar.LoadValue(value);
         }
-        ar.LoadValue(bounds.center);
-        ar.LoadValue(bounds.extent);
-        ar.LoadValue(bounds.radius);
-        ar.LoadValue(count);
-        if (!ar.IsValid() || count > MAX_EXTRA_LODS) {
+
+        ar.LoadValue(candidate.bounds.center);
+        ar.LoadValue(candidate.bounds.extent);
+        ar.LoadValue(candidate.bounds.radius);
+
+        constexpr uint64_t MIN_EXTRA_LOD_BYTES = sizeof(float) + sizeof(uint64_t) * 2 + sizeof(uint32_t) * 2;
+        if (!ar.LoadCheckedCount(count, MAX_EXTRA_LODS, MIN_EXTRA_LOD_BYTES)) {
             return;
         }
-        extraLods.resize(count);
-        for (auto &lod : extraLods) {
+        candidate.extraLods.resize(count);
+        for (auto &lod : candidate.extraLods) {
             ar.LoadValue(lod.distance);
             ar.LoadValue(lod.indexOffset);
             ar.LoadValue(lod.indexSize);
             ar.LoadValue(lod.indexCount);
             uint32_t subCount = 0;
-            ar.LoadValue(subCount);
-            if (!ar.IsValid() || subCount > 8192) {
+            if (!ar.LoadCheckedCount(subCount, 8192u, SUBMESH_BYTES)) {
                 return;
             }
             lod.subMeshes.resize(subCount);
@@ -256,10 +261,42 @@ namespace sky::aurora {
                 ar.LoadValue(sub.materialIndex);
             }
         }
-        if (ar.IsValid()) {
-            validation = Validate();
+
+        if (!ar.IsValid()) {
+            return;
         }
+        candidate.validation = candidate.Validate();
+        if (!candidate.validation) {
+            ar.Invalidate();
+            return;
+        }
+        *this = std::move(candidate);
     }
+    bool MeshAssetData::ValidateBulk(uint64_t totalBulkSize) const
+    {
+        if (vertexCount > 0 && vertexSize == 0) {
+            return false;
+        }
+        if (indexCount > 0 && indexSize == 0) {
+            return false;
+        }
+        if (vertexSize > 0 && !BulkSliceFits(vertexOffset, vertexSize, totalBulkSize)) {
+            return false;
+        }
+        if (indexSize > 0 && !BulkSliceFits(indexOffset, indexSize, totalBulkSize)) {
+            return false;
+        }
+        for (const auto &lod : extraLods) {
+            if (lod.indexCount > 0 && lod.indexSize == 0) {
+                return false;
+            }
+            if (lod.indexSize > 0 && !BulkSliceFits(lod.indexOffset, lod.indexSize, totalBulkSize)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void MeshAssetData::clear()
     {
         *this = MeshAssetData{};

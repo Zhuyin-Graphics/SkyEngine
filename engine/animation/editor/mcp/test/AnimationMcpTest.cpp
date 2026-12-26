@@ -121,7 +121,7 @@ namespace {
             AssetDataBase::Get()->SetWorkSpaceFs(sourceFs);
             AssetManager::Get()->SetSourceCatalog(AssetDataBase::Get());
             bundleName = "mcp-test-" + Uuid::Create().ToString();
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(productFs, bundleName));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productFs, bundleName));
             EditorAssetCatalog::Get()->Refresh();
 
             clipSource     = CreateAnimationClipSource();
@@ -175,7 +175,7 @@ namespace {
             AssetBuildRequest req;
             req.file      = AssetDataBase::Get()->OpenFile(info->path);
             req.assetInfo = info;
-            req.bundle = req.target = bundleName;
+            req.target = bundleName;
             AssetBuildResult res{};
             builder->Request(req, res);
             ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;

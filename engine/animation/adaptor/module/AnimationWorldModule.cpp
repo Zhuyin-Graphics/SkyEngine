@@ -69,18 +69,6 @@ namespace sky::animation {
                 }
                 return ValidateAnimationWorldConfig(value ? *value : AnimationWorldConfig{}, error);
             };
-            reg.collectAssetReferences = [](const Any &config, std::vector<AssetProductReference> &out, std::string &error) {
-                const auto *value = config.GetAsConst<AnimationWorldConfig>();
-                if (config && !value) {
-                    error = "Animation World config requires AnimationWorldConfig";
-                    return false;
-                }
-                if (!ValidateAnimationWorldConfig(value ? *value : AnimationWorldConfig{}, error)) {
-                    return false;
-                }
-                out.clear();
-                return true;
-            };
             reg.factory = [raw = host.get()](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
                 const auto *cfg = config.GetAsConst<AnimationWorldConfig>();
                 if (config && !cfg) {

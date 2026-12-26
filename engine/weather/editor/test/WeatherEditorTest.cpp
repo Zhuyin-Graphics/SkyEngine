@@ -136,13 +136,13 @@ TEST(WeatherEditorTest, PreviewPanelControlsLiveSessionAndPresetLayerNonDestruct
     const auto      root = std::filesystem::temp_directory_path(fsError) / ("sky-weather-editor-" + Uuid::Create().ToString());
     ASSERT_FALSE(fsError);
     {
-        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+        NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
         auto               *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "weather-editor-test"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "weather-editor-test"));
 
         const auto file   = sourceFs->CreateOrOpenFile("blizzard.wpreset");
         const auto stream = file->WriteAsArchive();

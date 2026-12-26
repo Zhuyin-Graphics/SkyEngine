@@ -17,11 +17,11 @@
 #include <framework/world/World.h>
 #include <framework/world/WorldSubSystemRegistry.h>
 #include <navigation/INavigationSystem.h>
+#include <navigation/NaviGeometryProvider.h>
 #include <navigation/NaviMeshAsset.h>
 #include <navigation/NaviMeshFactory.h>
 #include <navigation/NaviMeshSource.h>
 #include <navigation/NavigationSystem.h>
-#include <physics/IPhysicsSystem.h>
 #include <recast/NavigationSubSystemConfig.h>
 #include <recast/RecastNavCrowd.h>
 #include <recast/RecastNaviMesh.h>
@@ -30,6 +30,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -63,36 +64,6 @@ namespace {
         INavCrowd         *CreateCrowd() override { return new RecastNavCrowd(); }
     };
 
-    class FloorPhysicsSystem final : public phy::IPhysicsSystem {
-    public:
-        phy::IPhysicsWorld *GetWorld() const override { return nullptr; }
-        void                SetSimulating(bool) override {}
-        bool                IsSimulating() const override { return false; }
-        void                SingleStep() override {}
-        void GatherCollisionMeshes(std::vector<phy::CollisionMeshInstance> &out) const override
-        {
-            CounterPtr<TriangleMesh> mesh = new TriangleMesh();
-            const std::array<Vector3, 4> verts = {
-                Vector3(-20.f, 0.f, -20.f),
-                Vector3(20.f, 0.f, -20.f),
-                Vector3(20.f, 0.f, 20.f),
-                Vector3(-20.f, 0.f, 20.f),
-            };
-            const std::array<uint32_t, 6> idx = {0, 2, 1, 0, 3, 2};
-            mesh->position.resize(sizeof(verts));
-            std::memcpy(mesh->position.data(), verts.data(), sizeof(verts));
-            mesh->indexRaw.resize(sizeof(idx));
-            std::memcpy(mesh->indexRaw.data(), idx.data(), sizeof(idx));
-            mesh->indexType = IndexType::U32;
-            mesh->vtxStride = sizeof(Vector3);
-            mesh->AddView(0, 4, 0, 6, AABB{Vector3(-20.f, 0.f, -20.f), Vector3(20.f, 0.f, 20.f)});
-
-            phy::CollisionMeshInstance inst;
-            inst.mesh = mesh;
-            out.push_back(inst);
-        }
-    };
-
     class NaviMeshBuilderTest : public testing::Test {
     protected:
         void SetUp() override
@@ -106,58 +77,39 @@ namespace {
 
             AssetDataBase::Get()->SetWorkSpaceFs(workspaceFs);
             AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(root.string())));
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(productsFs, "test"));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productsFs, "test"));
 
             CompressionManager::Get()->SetEnabled(CompressionMethod::LZ4, true);
             CompressionManager::Get()->Register(CompressionMethod::LZ4, new CopyCompressor());
             NaviMeshFactory::Get()->Register(new BuilderRecastFactory());
 
-            WorldSubSystemRegistration navReg;
-            navReg.factory = [](World &, const Any &value) -> std::unique_ptr<IWorldSubSystem> {
-                NavigationSubSystemConfig defaults;
-                const auto               *cfg = value ? value.GetAsConst<NavigationSubSystemConfig>() : &defaults;
-                if (!cfg)
-                    return nullptr;
-                auto        sys = std::make_unique<NavigationSystem>();
-                std::string err;
-                return sys->Init(*cfg, err) ? std::move(sys) : nullptr;
-            };
-            navReg.configType        = TypeInfoObj<NavigationSubSystemConfig>::Get()->RtInfo();
-            navReg.makeDefaultConfig = [] { return Any(std::in_place_type<NavigationSubSystemConfig>); };
-            navReg.validate          = [](const Any &value, std::string &err) {
-                NavigationSubSystemConfig defaults;
-                const auto               *cfg = value ? value.GetAsConst<NavigationSubSystemConfig>() : &defaults;
-                return cfg != nullptr && cfg->Validate(err);
-            };
-            navReg.collectAssetReferences = [](const Any &value, std::vector<AssetProductReference> &out, std::string &err) {
-                NavigationSubSystemConfig defaults;
-                const auto               *cfg = value ? value.GetAsConst<NavigationSubSystemConfig>() : &defaults;
-                if (!cfg || !cfg->Validate(err))
-                    return false;
-                out.clear();
-                if (cfg->navMeshAsset)
-                    out.push_back({cfg->navMeshAsset.GetId(), std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
-                return true;
-            };
-            WorldSubSystemRegistry::Get().Register(Name(INavigationSystem::NAME.data()), std::move(navReg));
-
-            WorldSubSystemRegistration phyReg;
-            phyReg.factory = [](World &, const Any &) -> std::unique_ptr<IWorldSubSystem> {
-                return std::make_unique<FloorPhysicsSystem>();
-            };
-            phyReg.validate               = [](const Any &, std::string &) { return true; };
-            phyReg.collectAssetReferences = [](const Any &, std::vector<AssetProductReference> &out, std::string &) {
-                out.clear();
-                return true;
-            };
-            WorldSubSystemRegistry::Get().Register(Name(phy::PHYSICS_SYSTEM_NAME.data()), std::move(phyReg));
+            // Register a purely headless cook geometry collector (zero Navigation/Physics runtime subsystems).
+            upstreamDummyUuid = Uuid::Create();
+            const Uuid dummyId = upstreamDummyUuid;
+            NaviCookGeometryRegistry::Get().Register(
+                MakeComponentTypeId("TransformComponent"),
+                [](const Any &, const Transform &worldXf, const AABB &, const ProductBundleKey &, INaviGeometrySink &sink, std::string &) {
+                    const std::array<Vector3, 4> localVerts = {
+                        Vector3(-20.f, 0.f, -20.f),
+                        Vector3(20.f, 0.f, -20.f),
+                        Vector3(20.f, 0.f, 20.f),
+                        Vector3(-20.f, 0.f, 20.f),
+                    };
+                    std::array<Vector3, 4> worldVerts;
+                    for (size_t i = 0; i < 4; ++i) {
+                        worldVerts[i] = worldXf.Translate(localVerts[i]);
+                    }
+                    const std::array<uint32_t, 6> idx = {0, 2, 1, 0, 3, 2};
+                    sink.AddTriangles(worldVerts.data(), 4, idx.data(), 6);
+                    return true;
+                },
+                [dummyId](const Any &, std::vector<Uuid> &outUpstream) { outUpstream.push_back(dummyId); });
         }
 
         void TearDown() override
         {
             TaskExecutor::Get()->WaitForAll();
-            WorldSubSystemRegistry::Get().Unregister(Name(INavigationSystem::NAME.data()));
-            WorldSubSystemRegistry::Get().Unregister(Name(phy::PHYSICS_SYSTEM_NAME.data()));
+            NaviCookGeometryRegistry::Get().Unregister(MakeComponentTypeId("TransformComponent"));
             NaviMeshFactory::Get()->UnRegister();
             CompressionManager::Get()->UnRegister(CompressionMethod::LZ4);
             AssetDataBase::Get()->SetWorkSpaceFs(nullptr);
@@ -178,15 +130,16 @@ namespace {
         std::filesystem::path root;
         NativeFileSystemPtr   workspaceFs;
         NativeFileSystemPtr   productsFs;
+        Uuid                  upstreamDummyUuid;
         NaviMeshBuilder       builder;
     };
 } // namespace
 
 TEST_F(NaviMeshBuilderTest, RejectsInvalidExportModeAndPathTraversal)
 {
-    AssetBuilder &base = builder;
+    AssetBuilder  &base = builder;
     AssetSourcePtr info = new AssetSourceInfo();
-    info->uuid = Uuid::Create();
+    info->uuid          = Uuid::Create();
 
     NaviMeshSourceData badMode;
     badMode.scene      = "level.world";
@@ -194,7 +147,7 @@ TEST_F(NaviMeshBuilderTest, RejectsInvalidExportModeAndPathTraversal)
     AssetBuildRequest req;
     req.file      = WriteNavSource("bad_mode.navmesh", badMode);
     req.assetInfo = info;
-    req.bundle    = "test";
+    req.target    = "test";
     AssetBuildResult res;
     base.Request(req, res);
     EXPECT_EQ(res.retCode, AssetBuildRetCode::FAILED);
@@ -208,17 +161,21 @@ TEST_F(NaviMeshBuilderTest, RejectsInvalidExportModeAndPathTraversal)
     EXPECT_EQ(res.retCode, AssetBuildRetCode::FAILED);
     EXPECT_NE(res.error.find("escapes"), std::string::npos);
 
-    std::vector<std::string> inputs;
-    EXPECT_FALSE(base.CollectAdditionalInputFiles(workspaceFs, FilePath("escape.navmesh"), inputs));
+    BuildInputManifest escapeManifest;
+    SourceReadView     escapeView{workspaceFs, FilePath("escape.navmesh"), "workspace", Uuid::Create(), nullptr};
+    EXPECT_FALSE(base.GatherBuildInputs(escapeView, escapeManifest));
 }
 
-TEST_F(NaviMeshBuilderTest, CollectsReferencedSceneInputAndCooksTiledAndFullProducts)
+TEST_F(NaviMeshBuilderTest, CollectsReferencedSceneInputAndCooksTiledAndFullProductsHeadlessly)
 {
-    AssetBuilder &base = builder;
-    WorldPtr sceneWorld = World::CreateWorld();
-    auto    *desc       = sceneWorld->GetMutableWorldDesc();
-    desc->subSystems.push_back({Name(INavigationSystem::NAME.data()), Any(std::in_place_type<NavigationSubSystemConfig>), true});
-    desc->subSystems.push_back({Name(phy::PHYSICS_SYSTEM_NAME.data()), {}, true});
+    // Verify Navigation runtime subsystem is NOT required for offline headless baking.
+    ASSERT_FALSE(WorldSubSystemRegistry::Get().IsRegistered(Name(INavigationSystem::NAME.data())));
+
+    AssetBuilder &base       = builder;
+    WorldPtr      sceneWorld = World::CreateWorld();
+    auto         *floorActor = sceneWorld->CreateActor("Floor");
+    ASSERT_NE(floorActor, nullptr);
+    floorActor->AddComponent<TransformComponent>();
     {
         auto worldFile = workspaceFs->CreateOrOpenFile(FilePath("level.world"));
         ASSERT_NE(worldFile, nullptr);
@@ -242,50 +199,87 @@ TEST_F(NaviMeshBuilderTest, CollectsReferencedSceneInputAndCooksTiledAndFullProd
 
     auto file = WriteNavSource("level.navmesh", src);
 
-    std::vector<std::string> additionalInputs;
-    ASSERT_TRUE(base.CollectAdditionalInputFiles(workspaceFs, FilePath("level.navmesh"), additionalInputs));
-    ASSERT_EQ(additionalInputs.size(), 1u);
-    EXPECT_NE(additionalInputs[0].find("level.world"), std::string::npos);
+    BuildInputManifest additionalManifest;
+    SourceReadView     levelView{workspaceFs, FilePath("level.navmesh"), "workspace", Uuid::Create(), nullptr};
+    ASSERT_TRUE(base.GatherBuildInputs(levelView, additionalManifest));
+    ASSERT_EQ(additionalManifest.auxiliaryFiles.size(), 1u);
+    EXPECT_EQ(additionalManifest.auxiliaryFiles[0].GetStr(), "level.world");
+    EXPECT_NE(std::find(additionalManifest.upstreamProducts.begin(), additionalManifest.upstreamProducts.end(), upstreamDummyUuid),
+              additionalManifest.upstreamProducts.end());
 
     AssetSourcePtr info = new AssetSourceInfo();
-    info->uuid = Uuid::Create();
+    info->uuid          = Uuid::Create();
     AssetBuildRequest req;
     req.file      = file;
     req.assetInfo = info;
-    req.bundle    = "test";
+    req.target    = "test";
     AssetBuildResult res;
     base.Request(req, res);
     ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
 
-    // Reload cooked tiled product and verify pathfinding works.
+    // Reload cooked tiled v3 Bulk product and verify pathfinding works.
     AssetManager::Get()->RefreshProductIndex();
     auto cooked = AssetManager::Get()->LoadAsset<NaviMesh>(info->uuid, AssetLoadPolicy::ProductsOnly);
     ASSERT_NE(cooked, nullptr);
     cooked->BlockUntilLoaded();
     ASSERT_TRUE(cooked->IsLoaded());
+    EXPECT_EQ(cooked->Data().params.version, NaviMeshBuildParams::CURRENT_VERSION);
     EXPECT_EQ(cooked->Data().params.tileVoxels, 33);
+    EXPECT_TRUE(cooked->Data().tiles.empty());
+    EXPECT_GT(cooked->Data().tileTable.size(), 0u);
     auto mesh = CreateNaviMeshFromAsset(cooked);
     ASSERT_NE(mesh, nullptr);
     auto     filter = NaviMeshFactory::Get()->CreateQueryFilter();
     NaviPath path;
     EXPECT_EQ(mesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::SUCCESS);
 
-    // Full export mode also cooks cleanly.
-    src.exportMode = static_cast<uint32_t>(NaviMeshExportMode::Full);
-    auto fullFile  = WriteNavSource("level_full.navmesh", src);
+    // Verify Bulk streaming mode in NavigationSystem::Init loads only nearby tiles on demand.
+    NavigationSubSystemConfig streamCfg;
+    streamCfg.navMeshAsset        = TaggedAssetRef<"NaviMesh">(info->uuid);
+    streamCfg.streaming           = true;
+    streamCfg.streamingLoadRadius = 40.f;
+    streamCfg.streamingUnloadRadius = 60.f;
+    streamCfg.loadBudgetPerTick   = 64;
+    NavigationSystem streamSys;
+    std::string      streamErr;
+    ASSERT_TRUE(streamSys.Init(streamCfg, streamErr)) << streamErr;
+    WorldPtr streamWorld = World::CreateWorld();
+    static_cast<IWorldSubSystem &>(streamSys).OnAttachToWorld(*streamWorld);
+    streamSys.SetStreamingFocus({0.f, 0.f, 0.f});
+    static_cast<IWorldSubSystem &>(streamSys).Tick(0.f);
+    EXPECT_GT(streamSys.GetLoadedTileCount(), 0u);
+    NaviPath streamedPath;
+    EXPECT_EQ(streamSys.GetNaviMesh()->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, streamedPath), NaviQueryResult::SUCCESS);
+    static_cast<IWorldSubSystem &>(streamSys).OnDetachFromWorld(*streamWorld);
+
+    // Full export mode also cooks cleanly into v3 Bulk.
+    src.exportMode          = static_cast<uint32_t>(NaviMeshExportMode::Full);
+    auto           fullFile = WriteNavSource("level_full.navmesh", src);
     AssetSourcePtr fullInfo = new AssetSourceInfo();
-    fullInfo->uuid = Uuid::Create();
-    req.file       = fullFile;
-    req.assetInfo  = fullInfo;
+    fullInfo->uuid          = Uuid::Create();
+    req.file                = fullFile;
+    req.assetInfo           = fullInfo;
     base.Request(req, res);
     ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
+
+    AssetManager::Get()->RefreshProductIndex();
+    auto cookedFull = AssetManager::Get()->LoadAsset<NaviMesh>(fullInfo->uuid, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(cookedFull, nullptr);
+    cookedFull->BlockUntilLoaded();
+    ASSERT_TRUE(cookedFull->IsLoaded());
+    EXPECT_TRUE(cookedFull->Data().fullData.empty());
+    EXPECT_GT(cookedFull->Data().fullDataSize, 0u);
+    auto fullMesh = CreateNaviMeshFromAsset(cookedFull);
+    ASSERT_NE(fullMesh, nullptr);
+    NaviPath fullPath;
+    EXPECT_EQ(fullMesh->QueryPath({-12.f, 0.f, 0.f}, {12.f, 0.f, 0.f}, filter, {}, fullPath), NaviQueryResult::SUCCESS);
 }
 
-TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependencyCycleAndSaveWorldJsonIncludesSubSystemRefs)
+TEST_F(NaviMeshBuilderTest, CooksStreamingCellActorsAndNonWorldSceneWithoutDependencyCycle)
 {
     AssetBuilder &base = builder;
 
-    // Register a placeholder non-.world scene source (e.g. OpenUSD scene) and publish its cooked World product.
+    // Register a non-.world scene whose floor actor lives inside a streaming cell (decoded.cells[0].actors).
     const Uuid navUuid = Uuid::Create();
     {
         auto sceneFile = workspaceFs->CreateOrOpenFile(FilePath("usd_level.usda"));
@@ -297,12 +291,21 @@ TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependency
     ASSERT_NE(sceneSource, nullptr);
 
     NavigationSubSystemConfig navCfg;
-    navCfg.navMeshAsset = TaggedAssetRef<"NaviMesh">(navUuid); // World already points at the navmesh UUID about to be cooked.
+    navCfg.navMeshAsset = TaggedAssetRef<"NaviMesh">(navUuid);
 
     WorldCookInput cookInput;
     cookInput.subSystems.push_back({std::string(INavigationSystem::NAME), true, Any(std::in_place_type<NavigationSubSystemConfig>, navCfg)});
-    cookInput.subSystems.push_back({std::string(phy::PHYSICS_SYSTEM_NAME), true, {}});
     cookInput.roots.push_back({navUuid, std::string(AssetTraits<NaviMesh>::ASSET_TYPE)});
+
+    WorldCookActor cellFloor;
+    cellFloor.uuid = Uuid::Create();
+    cellFloor.name = "CellFloor";
+    cellFloor.components.push_back({MakeComponentTypeId("TransformComponent"), Any(std::in_place_type<TransformData>)});
+
+    WorldCookCell cell;
+    cell.id = Uuid::Create();
+    cell.actors.push_back(std::move(cellFloor));
+    cookInput.cells.push_back(std::move(cell));
 
     WorldAssetData cookedWorldData;
     std::string    worldErr;
@@ -312,10 +315,9 @@ TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependency
         AssetManager::Get()->CreateBuildAsset(sceneSource->uuid, Name(AssetTraits<World>::ASSET_TYPE.data())));
     ASSERT_NE(cookedWorldAsset, nullptr);
     cookedWorldAsset->Data() = cookedWorldData;
-    const auto savedWorld = AssetManager::Get()->SaveAsset(cookedWorldAsset, "test");
+    const auto savedWorld    = AssetManager::Get()->SaveAsset(cookedWorldAsset, "test");
     ASSERT_TRUE(static_cast<bool>(savedWorld)) << savedWorld.Describe();
 
-    // Cook the .navmesh referencing usd_level.usda: InspectProduct avoids circular loading of navUuid.
     NaviMeshSourceData src;
     src.scene      = "usd_level.usda";
     src.cellSize   = 0.3f;
@@ -330,16 +332,16 @@ TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependency
     src.exportMode = static_cast<uint32_t>(NaviMeshExportMode::Tiled);
 
     AssetSourcePtr navInfo = new AssetSourceInfo();
-    navInfo->uuid = navUuid;
+    navInfo->uuid          = navUuid;
     AssetBuildRequest req;
     req.file      = WriteNavSource("usd_level.navmesh", src);
     req.assetInfo = navInfo;
-    req.bundle    = "test";
+    req.target    = "test";
     AssetBuildResult res;
     base.Request(req, res);
     ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
 
-    // Runtime NavigationSystem::Init loads the cooked navMeshAsset directly and finds a path.
+    // Runtime NavigationSystem::Init loads the cooked v3 Bulk navMeshAsset and finds a path across the cell floor.
     AssetManager::Get()->RefreshProductIndex();
     NavigationSystem runtimeNav;
     std::string      initErr;
@@ -349,7 +351,7 @@ TEST_F(NaviMeshBuilderTest, CooksFromCookedNonWorldSceneWithoutNavMeshDependency
     NaviPath path;
     EXPECT_EQ(runtimeNav.GetNaviMesh()->QueryPath({-10.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, filter, {}, path), NaviQueryResult::SUCCESS);
 
-    // SaveWorldJson also persists subsystem navMeshAsset references in assetRoots.
+    // SaveWorldJson persists subsystem navMeshAsset references in assetRoots.
     WorldPtr jsonWorld = World::CreateWorld();
     jsonWorld->GetMutableWorldDesc()->subSystems.push_back(
         {Name(INavigationSystem::NAME.data()), Any(std::in_place_type<NavigationSubSystemConfig>, navCfg), true});
@@ -376,8 +378,8 @@ TEST_F(NaviMeshBuilderTest, CooksNavMeshFromNativeLayeredWorldAssembly)
     ASSERT_TRUE(scene::SceneStage::Create(layeredPath, stage));
     ASSERT_TRUE(stage->SetWorldConfigPresent(std::string(INavigationSystem::NAME), true));
     ASSERT_TRUE(stage->SetWorldConfigEnabled(std::string(INavigationSystem::NAME), true));
-    ASSERT_TRUE(stage->SetWorldConfigPresent(std::string(phy::PHYSICS_SYSTEM_NAME), true));
-    ASSERT_TRUE(stage->SetWorldConfigEnabled(std::string(phy::PHYSICS_SYSTEM_NAME), true));
+    std::string floorPath;
+    ASSERT_TRUE(stage->CreatePrim(scene::SceneStage::WORLD_ROOT_PATH, "LayeredFloor", "Actor", Uuid::Create(), floorPath));
     ASSERT_TRUE(stage->Save());
     stage.reset();
 
@@ -396,19 +398,20 @@ TEST_F(NaviMeshBuilderTest, CooksNavMeshFromNativeLayeredWorldAssembly)
 
     auto file = WriteNavSource("layered.navmesh", src);
 
-    std::vector<std::string> inputs;
-    ASSERT_TRUE(base.CollectAdditionalInputFiles(workspaceFs, FilePath("layered.navmesh"), inputs));
-    ASSERT_GE(inputs.size(), 2u);
-    const bool hasSublayer = std::any_of(inputs.begin(), inputs.end(),
-                                         [](const std::string &p) { return p.find("base.layer.world") != std::string::npos; });
+    BuildInputManifest layeredManifest;
+    SourceReadView     layeredView{workspaceFs, FilePath("layered.navmesh"), "workspace", Uuid::Create(), nullptr};
+    ASSERT_TRUE(base.GatherBuildInputs(layeredView, layeredManifest));
+    ASSERT_GE(layeredManifest.auxiliaryFiles.size(), 2u);
+    const bool hasSublayer = std::any_of(layeredManifest.auxiliaryFiles.begin(), layeredManifest.auxiliaryFiles.end(),
+                                         [](const FilePath &p) { return p.GetStr().find("base.layer.world") != std::string::npos; });
     EXPECT_TRUE(hasSublayer);
 
     AssetSourcePtr info = new AssetSourceInfo();
-    info->uuid = Uuid::Create();
+    info->uuid          = Uuid::Create();
     AssetBuildRequest req;
     req.file      = file;
     req.assetInfo = info;
-    req.bundle    = "test";
+    req.target    = "test";
     AssetBuildResult res;
     base.Request(req, res);
     ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;

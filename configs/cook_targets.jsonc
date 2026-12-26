@@ -1,0 +1,102 @@
+{
+  // Authoritative engine cook target definitions (deep-merged with optional project configs/cook_targets.jsonc).
+  // Every domain block is strictly validated against its builder's reflected GetSettingsType().
+  "targets": {
+    "base": {
+      "abstract": true,
+      "image": {
+        "encode": "NONE",
+        "block": 4,
+        "quality": "FAST",
+        "srgb": true,
+        "maxSize": 2048,
+        "generateMip": true
+      },
+      "mesh": {
+        "tangents": true,
+        "optimize": true,
+        "skinning": true,
+        "mergeSubMeshesByMaterial": true,
+        "lodLevels": 1,
+        "lodTargetRatio": 0.5,
+        "lodTargetError": 0.02,
+        "lodDistanceScale": 4.0
+      },
+      "audio": {
+        "defaultLoadMode": "InMemory",
+        "defaultBus": "sfx",
+        "loop": false
+      }
+    },
+    "pc_base": {
+      "extends": "base",
+      "abstract": true,
+      "image": {
+        "encode": "BC7",
+        "quality": "FAST",
+        "maxSize": 2048,
+        "generateMip": true
+      },
+      "shader": {
+        "targets": ["vulkan"]
+      }
+    },
+    "windows": {
+      "extends": "pc_base",
+      "shader": {
+        "targets": ["vulkan", "d3d12"]
+      }
+    },
+    "macos": {
+      "extends": "pc_base",
+      "image": {
+        "encode": "ASTC",
+        "block": 4
+      },
+      "shader": {
+        "targets": ["metal"]
+      }
+    },
+    "linux": {
+      "extends": "pc_base",
+      "image": {
+        "encode": "ASTC",
+        "block": 4
+      }
+    },
+    "mobile_base": {
+      "extends": "base",
+      "abstract": true,
+      "image": {
+        "encode": "ASTC",
+        "block": 4,
+        "quality": "FAST",
+        "maxSize": 1024,
+        "generateMip": true
+      },
+      "mesh": {
+        "tangents": false
+      }
+    },
+    "ios": {
+      "extends": "mobile_base",
+      "shader": {
+        "targets": ["metal"]
+      }
+    },
+    "android": {
+      "extends": "mobile_base",
+      "shader": {
+        "targets": ["vulkan"],
+        "spirv": "1.3"
+      }
+    },
+    "harmonyos": {
+      "extends": "mobile_base",
+      "shader": {
+        "targets": ["vulkan"],
+        "spirv": "1.5"
+      }
+    }
+  }
+}

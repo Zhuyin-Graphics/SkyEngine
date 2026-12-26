@@ -55,7 +55,7 @@ namespace sky::aurora {
             return;
         }
         data.material = source.material;
-        AddAssetDependency(asset, request, source.material);
+        AddRuntimeDependency(asset, source.material);
 
         for (const auto &property : source.properties)
             if (!MaterialPropertyValueMatches(property.type, property.value)) {
@@ -69,7 +69,7 @@ namespace sky::aurora {
                 MaterialInstanceTextureOverride override;
                 override.name    = property.name;
                 override.texture = *texture;
-                AddAssetDependency(asset, request, *texture);
+                AddRuntimeDependency(asset, *texture);
                 data.textureOverrides.push_back(std::move(override));
             } else {
                 MaterialInstanceValueOverride override;

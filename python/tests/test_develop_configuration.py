@@ -198,13 +198,22 @@ class JoltBuilderConfigurationTest(unittest.TestCase):
         for name in ('CMakeLists.txt', 'plugin.json'):
             shutil.copyfile(ROOT / 'plugins/jolt' / name, plugin / name)
         for directory, target in (('shared', 'JoltPhysics.AssetCodec.Static'),
+                                  ('metadata', 'JoltPhysics.Metadata'),
                                   ('adaptor', 'JoltPhysicsModule'), ('render', 'JoltPhysicsRenderModule')):
             child = plugin / directory
             child.mkdir()
             (child / 'stub.cpp').write_text('int stub_' + directory + ';\n', encoding='utf-8')
-            declaration = ('sky_add_library(TARGET ' + target + ' STATIC' if directory == 'shared'
-                           else 'sky_add_module(TARGET ' + target)
-            (child / 'CMakeLists.txt').write_text(declaration + ' SOURCES stub.cpp)\n', encoding='utf-8')
+            if directory == 'shared':
+                (child / 'CMakeLists.txt').write_text(f'sky_add_library(TARGET {target} STATIC SOURCES stub.cpp)\n', encoding='utf-8')
+            elif directory == 'metadata':
+                (child / 'meta.cpp').write_text('int stub_meta_static;\n', encoding='utf-8')
+                (child / 'CMakeLists.txt').write_text(
+                    'sky_add_library(TARGET JoltPhysics.Metadata.Static STATIC SOURCES meta.cpp)\n'
+                    f'sky_add_module(TARGET {target} SOURCES stub.cpp LINK_LIBS JoltPhysics.Metadata.Static)\n',
+                    encoding='utf-8',
+                )
+            else:
+                (child / 'CMakeLists.txt').write_text(f'sky_add_module(TARGET {target} SOURCES stub.cpp)\n', encoding='utf-8')
         (plugin / 'test').mkdir()
         (plugin / 'test/CMakeLists.txt').write_text('add_custom_target(JoltFixtureTests)\n', encoding='utf-8')
         (plugin / 'builder/src').mkdir(parents=True)
@@ -227,6 +236,7 @@ include("${ENGINE_ROOT}/cmake/functions.cmake")
 function(sky_find_3rd)
 endfunction()
 add_library(Physics INTERFACE)
+add_library(Navigation INTERFACE)
 add_library(Framework INTERFACE)
 add_executable(Launcher main.cpp)
 add_subdirectory(jolt)
@@ -234,6 +244,10 @@ sky_set_dependency(TARGET Launcher)
 @REGISTRATION@
 get_target_property(links Launcher LINK_LIBRARIES)
 file(WRITE "${CMAKE_BINARY_DIR}/links.txt" "${links}")
+foreach(consumer Launcher SandboxEditor AssetTool)
+    get_property(deps GLOBAL PROPERTY ${consumer}_DEP)
+    file(WRITE "${CMAKE_BINARY_DIR}/${consumer}-deps.txt" "${deps}")
+endforeach()
 file(WRITE "${CMAKE_BINARY_DIR}/targets.txt" "")
 foreach(target JoltPhysics.Builder JoltPhysics.Builder.Static JoltFixtureTests)
     if(TARGET ${target})
@@ -252,22 +266,31 @@ endif()
         self.assertEqual(result.returncode, 0, result.stdout)
         return root / 'build'
 
-    def test_shipping_omits_builder_and_developer_consumers_keep_it(self):
+    def test_shipping_omits_builder_and_launcher_never_links_builder(self):
         for option in (None, 'SKY_DEVELOP', 'SKY_BUILD_TOOL', 'SKY_BUILD_SANDBOX', 'SKY_BUILD_TEST'):
             with self.subTest(option=option), tempfile.TemporaryDirectory() as temporary:
                 build = self.configure(Path(temporary), option)
                 targets = (build / 'targets.txt').read_text().splitlines()
                 registration = (build / 'RegisterStaticModules.cpp').read_text()
                 links = (build / 'links.txt').read_text().split(';')
-                enabled = option is not None
-                for target in ('JoltPhysics.Builder', 'JoltPhysics.Builder.Static'):
-                    self.assertEqual(target in targets, enabled)
-                self.assertEqual('sky_module_create_JoltPhysics_Builder' in registration, enabled)
-                self.assertEqual('JoltPhysics.Builder' in links, enabled)
+                launcher_deps = (build / 'Launcher-deps.txt').read_text().split(';')
+                editor_deps = (build / 'SandboxEditor-deps.txt').read_text().split(';')
+                tool_deps = (build / 'AssetTool-deps.txt').read_text().split(';')
+                develop_enabled = option in ('SKY_DEVELOP', 'SKY_BUILD_TOOL', 'SKY_BUILD_SANDBOX')
+                static_enabled = develop_enabled or option == 'SKY_BUILD_TEST'
+                self.assertEqual('JoltPhysics.Builder' in targets, develop_enabled)
+                self.assertEqual('JoltPhysics.Builder.Static' in targets, static_enabled)
+                self.assertNotIn('sky_module_create_JoltPhysics_Builder', registration)
+                self.assertNotIn('JoltPhysics.Builder', links)
+                self.assertNotIn('JoltPhysics.Builder', launcher_deps)
+                self.assertEqual('JoltPhysics.Builder' in editor_deps, develop_enabled)
+                self.assertEqual('JoltPhysics.Builder' in tool_deps, develop_enabled)
                 self.assertEqual('JoltFixtureTests' in targets, option == 'SKY_BUILD_TEST')
-                for target in ('JoltPhysicsModule', 'JoltPhysicsRenderModule'):
+                for target in ('JoltPhysics.Metadata', 'JoltPhysicsModule', 'JoltPhysicsRenderModule'):
                     self.assertIn(target, links)
-                if enabled:
+                self.assertIn('JoltPhysics.Metadata', tool_deps)
+                self.assertNotIn('JoltPhysicsModule', tool_deps)
+                if develop_enabled:
                     definitions = (build / 'builder-definitions.txt').read_text().split(';')
                     self.assertIn('SKY_MODULE_STATIC', definitions)
                     self.assertIn('SKY_MODULE_TAG=JoltPhysics_Builder', definitions)

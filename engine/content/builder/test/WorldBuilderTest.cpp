@@ -57,17 +57,20 @@ TEST(WorldBuilderTest, FiltersAuxiliaryLayersAndCollectsSublayersAndPrefabs)
     EXPECT_FALSE(builder.IsPrimarySource(assetsFs, FilePath("levels/layers/arena/base.layer.world")));
     EXPECT_FALSE(builder.IsPrimarySource(assetsFs, FilePath("prefabs/prop.prefab.world")));
 
-    std::vector<std::string> extras;
-    ASSERT_TRUE(builder.CollectAdditionalInputFiles(assetsFs, FilePath("levels/arena.world"), extras));
-    EXPECT_GE(extras.size(), 2u);
+    BuildInputManifest manifest;
+    SourceReadView     view{assetsFs, FilePath("levels/arena.world"), "workspace", Uuid::Create(), nullptr};
+    ASSERT_TRUE(builder.GatherBuildInputs(view, manifest));
+    EXPECT_GE(manifest.auxiliaryFiles.size(), 2u);
+    EXPECT_TRUE(manifest.upstreamProducts.empty());
+    EXPECT_TRUE(manifest.upstreamSources.empty());
 
     bool foundBase   = false;
     bool foundPrefab = false;
-    for (const auto &p : extras) {
-        if (p.ends_with("base.layer.world")) {
+    for (const auto &p : manifest.auxiliaryFiles) {
+        if (p.GetStr().ends_with("base.layer.world")) {
             foundBase = true;
         }
-        if (p.ends_with("prop.prefab.world")) {
+        if (p.GetStr().ends_with("prop.prefab.world")) {
             foundPrefab = true;
         }
     }

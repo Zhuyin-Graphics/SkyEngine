@@ -202,8 +202,8 @@ can keep the same field size while still being incompatible.
   |---|---|---|---|
   | ASTC 4x4 / 6x6 / 8x8 / 10x10 / 12x12 | `VK_FORMAT_ASTC_*` | `DXGI_FORMAT_UNKNOWN` (unsupported) | `MTLPixelFormatASTC_*` |
 
-  DX12 has no native ASTC, so ASTC bundles (e.g. a `tex_mobile`/`ios_*` bundle) must not be used on a DX12
-  desktop: keep ASTC in mobile bundles and use BC7/none for the desktop bundle.
+  DX12 has no native ASTC, so ASTC targets (e.g. `android`/`ios`/`harmonyos`/`macos`/`linux` targets) must not be
+  used on a DX12 desktop: keep ASTC in `mobile_base`/Apple/Linux cook targets and use BC7/NONE for `windows`.
 
 ## Build & packaging caveats
 

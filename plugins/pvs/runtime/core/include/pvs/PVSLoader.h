@@ -35,10 +35,10 @@ namespace sky {
        */
     struct PVSConfig {
         Vector3  worldOffset;
-        float    cellSize;
-        float    cellSizeY;
+        float    cellSize        = 0.f;
+        float    cellSizeY       = 0.f;
         int32_t  cellsInSectorXZ = 8; // number of cells along X and Z in each sector
-        uint32_t cellsPerChunk = 16; // number of cells per chunk for visibility data storage
+        uint32_t cellsPerChunk   = 16; // number of cells per chunk for visibility data storage
 
         void Load(BinaryInputArchive& archive)
         {
@@ -154,58 +154,29 @@ namespace sky {
     };
 
     struct PVSSector {
-        void Init(const PVSConfig& config, uint32_t inCellDataSize)
+        static constexpr uint32_t CURRENT_VERSION = 1;
+        static constexpr uint32_t MAX_CELLS       = 65536;
+        static constexpr uint32_t MAX_CHUNKS      = 65536;
+        static constexpr uint32_t MAX_CHUNK_SIZE  = 16U * 1024U * 1024U;
+        static constexpr uint64_t MAX_TOTAL_BYTES = 128ULL * 1024ULL * 1024ULL;
+
+        void Init(const PVSConfig &config, uint32_t inCellDataSize)
         {
+            version = CURRENT_VERSION;
             cells.resize(config.cellsInSectorXZ * config.cellsInSectorXZ);
             chunkSize = inCellDataSize * config.cellsPerChunk;
         }
 
-        void Load(BinaryInputArchive& bin)
-        {
-            bin.LoadValue(version);
-            bin.LoadValue(chunkSize);
+        void Load(BinaryInputArchive &bin);
+        void Save(BinaryOutputArchive &bin) const;
 
-            uint32_t value = 0;
-            bin.LoadValue(value);
-            cells.resize(value);
-            bin.LoadValue(reinterpret_cast<char *>(cells.data()), cells.size() * sizeof(PVSCell));
-
-            bin.LoadValue(value);
-            chunks.resize(value);
-
-            for (uint32_t i = 0; i < value; ++i) {
-                chunks[i].storage = std::make_unique<uint8_t[]>(chunkSize);
-                bin.LoadValue(reinterpret_cast<char *>(chunks[i].storage.get()), chunkSize);
-            }
-        }
-
-        void Save(BinaryOutputArchive& bin) const
-        {
-            bin.SaveValue(version);
-            bin.SaveValue(chunkSize);
-
-            bin.SaveValue(static_cast<uint32_t>(cells.size()));
-            bin.SaveValue(reinterpret_cast<const char *>(cells.data()), cells.size() * sizeof(PVSCell));
-
-            bin.SaveValue(static_cast<uint32_t>(chunks.size()));
-            for (const auto &chunk : chunks) {
-                bin.SaveValue(reinterpret_cast<const char *>(chunk.storage.get()), chunkSize);
-            }
-        }
-        uint32_t version = 0;
-        uint32_t chunkSize = 0;
-
-        // PVSSectorCoord coord;
-        std::vector<PVSCell> cells;
+        uint32_t              version   = CURRENT_VERSION;
+        uint32_t              chunkSize = 0;
+        std::vector<PVSCell>  cells;
         std::vector<PVSChunk> chunks;
     };
 
-    /**
-     * @brief Source of PVS sector/header data.
-     *
-     * Abstract so the loader can be driven by an in-memory provider (tests) as
-     * well as by the file-backed provider.
-     */
+    // Abstract source of PVS header and sector payloads (implemented by AssetPVSSectorProvider or tests).
     class IPVSSectorProvider {
     public:
         virtual ~IPVSSectorProvider() = default;
@@ -214,43 +185,13 @@ namespace sky {
         virtual bool LoadSector(const PVSSectorCoord &coord, PVSSector &outSector) = 0;
     };
 
-    class PVSSectorProvider : public IPVSSectorProvider {
-    public:
-        explicit PVSSectorProvider(const FilePath& inPath) : basePath(inPath) {}
-        ~PVSSectorProvider() override = default;
-
-        static std::string HeaderFileName() noexcept;
-        static std::string SectorFileName(const PVSSectorCoord &coord) noexcept;
-
-        bool LoadHeader(PVSConfig &config) override;
-        bool LoadSector(const PVSSectorCoord &coord, PVSSector &outSector) override;
-
-        FilePath basePath;
-    };
-
-    /**
-     * @brief Sink for PVS sector/header data (write counterpart of IPVSSectorProvider).
-     *
-     * Keeps the on-disk format owned by the core so a bake or an external tool can
-     * serialize PVS data without depending on the (removed) editor bake pipeline.
-     */
+    // Abstract sink for PVS header and sector payloads.
     class IPVSSectorWriter {
     public:
         virtual ~IPVSSectorWriter() = default;
 
         virtual bool WriteHeader(const PVSConfig &config) = 0;
         virtual bool WriteSector(const PVSSectorCoord &coord, const PVSSector &sector) = 0;
-    };
-
-    class PVSSectorWriter : public IPVSSectorWriter {
-    public:
-        explicit PVSSectorWriter(const FilePath &inPath) : basePath(inPath) {}
-        ~PVSSectorWriter() override = default;
-
-        bool WriteHeader(const PVSConfig &config) override;
-        bool WriteSector(const PVSSectorCoord &coord, const PVSSector &sector) override;
-
-        FilePath basePath;
     };
 
     /**

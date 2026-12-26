@@ -54,7 +54,7 @@ namespace sky::aurora {
         for (auto &property : asset->Data().properties) {
             if (IsTextureProperty(property.type)) {
                 if (const Uuid *texture = std::get_if<Uuid>(&property.value); texture != nullptr) {
-                    AddAssetDependency(asset, request, *texture);
+                    AddRuntimeDependency(asset, *texture);
                 }
             }
         }

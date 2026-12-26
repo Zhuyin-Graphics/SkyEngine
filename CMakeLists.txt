@@ -71,8 +71,11 @@ endif ()
 
 # Tools are always available on desktop (AssetTool is the CLI cook/package tool);
 # the SKY_BUILD_TOOL gate only controls the optional developer tools inside tools/.
-if (NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS")
+if (NOT SKY_MOBILE)
     add_subdirectory(tools)
+endif()
+if (TARGET SandboxEditor AND TARGET AssetTool)
+    add_dependencies(SandboxEditor AssetTool)
 endif()
 
 
@@ -86,4 +89,7 @@ if (SKY_BUILD_TEST)
     add_test(NAME NetworkConfiguration
         COMMAND ${Python3_EXECUTABLE} "${ENGINE_ROOT}/python/tests/test_network_configuration.py")
     set_tests_properties(NetworkConfiguration PROPERTIES TIMEOUT 180)
+    add_test(NAME ModuleConfiguration
+        COMMAND ${Python3_EXECUTABLE} "${ENGINE_ROOT}/python/tests/test_module_configuration.py")
+    set_tests_properties(ModuleConfiguration PROPERTIES TIMEOUT 180)
 endif ()

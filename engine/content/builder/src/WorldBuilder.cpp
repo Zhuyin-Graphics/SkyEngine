@@ -6,43 +6,16 @@
 
 #include <content/assets/WorldAsset.h>
 #include <content/scene/SceneLayer.h>
-#include <content/scene/SceneStage.h>
 #include <content/scene/SceneWorldCompiler.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/SourceSnapshot.h>
 
-#include <memory>
+#include <algorithm>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
 namespace sky::builder {
-    namespace {
-        scene::WorldFileKind PeekFileKind(const FileSystemPtr &fs, const FilePath &path)
-        {
-            if (scene::IsAuxiliarySceneLayerPath(path.GetStr())) {
-                return path.GetStr().ends_with(".prefab.world") ? scene::WorldFileKind::LAYERED_PREFAB : scene::WorldFileKind::LAYERED_SUBLAYER;
-            }
-            if (!fs) {
-                return scene::WorldFileKind::UNKNOWN;
-            }
-            const auto file = fs->OpenFile(path);
-            if (!file) {
-                return scene::WorldFileKind::UNKNOWN;
-            }
-            constexpr size_t HEADER_PEEK_BYTES = 4096;
-            if (const auto archive = file->ReadAsArchive()) {
-                std::string header(HEADER_PEEK_BYTES, '\0');
-                auto       &stream = archive->GetStream();
-                stream.read(header.data(), static_cast<std::streamsize>(header.size()));
-                const auto count = stream.gcount();
-                if (count > 0) {
-                    return scene::DetectWorldFileKind(std::string_view(header.data(), static_cast<size_t>(count)), path.GetStr());
-                }
-            }
-            return scene::WorldFileKind::UNKNOWN;
-        }
-    } // namespace
 
     std::string_view WorldBuilder::QueryType(const std::string &ext) const
     {
@@ -51,31 +24,34 @@ namespace sky::builder {
 
     bool WorldBuilder::IsPrimarySource(const FileSystemPtr &fs, const FilePath &path) const
     {
-        if (scene::IsAuxiliarySceneLayerPath(path.GetStr())) {
-            return false;
-        }
-        const auto kind = PeekFileKind(fs, path);
+        const auto kind = scene::PeekWorldFileKind(fs, path);
         return kind != scene::WorldFileKind::LAYERED_SUBLAYER && kind != scene::WorldFileKind::LAYERED_PREFAB;
     }
 
-    bool WorldBuilder::CollectAdditionalInputFiles(const FileSystemPtr      &fs,
-                                                   const FilePath           &path,
-                                                   std::vector<std::string> &outAbsolutePaths) const
+    ProductStatus WorldBuilder::GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const
     {
-        if (!fs) {
-            return true;
+        if (!view.filesystem) {
+            return {};
         }
-        const auto kind = PeekFileKind(fs, path);
+        scene::WorldFileKind kind = scene::WorldFileKind::UNKNOWN;
+        if (view.primaryFile) {
+            std::string header;
+            if (view.primaryFile->ReadString(header)) {
+                const size_t peek = std::min<size_t>(header.size(), 4096);
+                kind              = scene::DetectWorldFileKind(std::string_view(header.data(), peek), view.logicalPath.GetStr());
+            }
+        } else {
+            kind = scene::PeekWorldFileKind(view.filesystem, view.logicalPath);
+        }
         if (kind != scene::WorldFileKind::LAYERED_ASSEMBLY) {
-            return true;
+            return {};
         }
-        const std::string                   rootPath = (fs->GetPath() / path).GetStr();
-        std::unique_ptr<scene::SceneStage> stage;
-        if (!scene::SceneStage::Open(rootPath, stage)) {
-            return false;
+        std::vector<FilePath> auxPaths;
+        if (const auto status = scene::CollectLayeredWorldAuxiliaryPaths(view.filesystem, view.logicalPath, auxPaths); !status) {
+            return status;
         }
-        stage->CollectAuxiliaryFilePaths(outAbsolutePaths);
-        return true;
+        out.auxiliaryFiles.insert(out.auxiliaryFiles.end(), auxPaths.begin(), auxPaths.end());
+        return {};
     }
 
     void WorldBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
@@ -87,81 +63,32 @@ namespace sky::builder {
             return;
         }
 
-        const auto input = request.file->ReadAsArchive();
-        if (!input || !input->IsOpen()) {
-            result.error = "World source cannot be opened";
+        std::string absHint;
+        if (auto *db = AssetDataBase::Get()) {
+            db->GetAbsoluteSourcePath(request.assetInfo->uuid, absHint);
+        }
+        if (absHint.empty()) {
+            absHint = request.file->GetPath();
+        }
+        const FileSystemPtr fs = request.snapshot ? request.snapshot->mountFs : FileSystemPtr{};
+        WorldAssetData      cooked;
+        if (!scene::CompileWorldSource(fs, request.assetInfo->path, absHint, cooked, result.error, request.file)) {
             return;
         }
 
-        // Peek header to distinguish native layered .world scenes from legacy flat .world JSON.
-        constexpr size_t HEADER_PEEK_BYTES = 4096;
-        std::string      header(HEADER_PEEK_BYTES, '\0');
-        auto            &stream = input->GetStream();
-        stream.read(header.data(), static_cast<std::streamsize>(header.size()));
-        const auto readBytes = stream.gcount();
-        stream.clear();
-        stream.seekg(0, std::ios::beg);
-
-        const std::string relHint = request.assetInfo->path.GetStr();
-        const auto kind =
-            readBytes > 0 ? scene::DetectWorldFileKind(std::string_view(header.data(), static_cast<size_t>(readBytes)), relHint)
-                          : scene::WorldFileKind::UNKNOWN;
-
-        WorldAssetData cooked;
-        if (kind == scene::WorldFileKind::LAYERED_SUBLAYER || kind == scene::WorldFileKind::LAYERED_PREFAB) {
-            result.error = "Auxiliary scene sublayer or Prefab cannot be cooked as a standalone World";
+        const auto asset = CreateProduct<World>(request, result);
+        if (!asset) {
             return;
         }
-        if (kind == scene::WorldFileKind::LAYERED_ASSEMBLY) {
-            std::string sourcePath;
-            if (auto *db = AssetDataBase::Get()) {
-                db->GetAbsoluteSourcePath(request.assetInfo->uuid, sourcePath);
-            }
-            if (sourcePath.empty()) {
-                sourcePath = request.file->GetPath();
-            }
-            if (sourcePath.empty()) {
-                result.error = "Unable to resolve layered scene source path";
-                return;
-            }
-            std::unique_ptr<scene::SceneStage> stage;
-            if (const auto status = scene::SceneStage::Open(sourcePath, stage); !status) {
-                result.error = status.message;
-                return;
-            }
-            if (!scene::CompileSceneStageToWorld(*stage, cooked, result.error)) {
-                return;
-            }
-        } else {
-            if (!CookWorldJson(*input, cooked, result.error)) {
-                return;
-            }
-        }
-
-        auto      *manager = AssetManager::Get();
-        const auto product = manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<World>::ASSET_TYPE.data()));
-        if (!product || product->GetType() != Name(AssetTraits<World>::ASSET_TYPE.data())) {
-            result.error = "World asset handler is unavailable";
-            return;
-        }
-        auto asset    = std::static_pointer_cast<Asset<World>>(product);
         asset->Data() = std::move(cooked);
-        std::unordered_set<Uuid> dependencies;
         for (const auto &root : asset->Data().roots) {
             if (root.uuid == request.assetInfo->uuid) {
                 result.error = "World cannot depend on its own product";
                 return;
             }
-            if (dependencies.insert(root.uuid).second) {
-                AddAssetDependency(asset, request, root.uuid);
-            }
+            AddRuntimeDependency(asset, root.uuid, root.isSoft);
         }
-        const auto saved = manager->SaveAsset(asset, request.bundle, request.publication);
-        if (!saved) {
-            result.error = saved.Describe();
-            return;
-        }
-        result.retCode = AssetBuildRetCode::SUCCESS;
+        FinishProduct(asset, request, result);
     }
 
 } // namespace sky::builder

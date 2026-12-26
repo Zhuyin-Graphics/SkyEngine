@@ -4,6 +4,7 @@
 //
 
 #include <aurora/cook/lodgroup/HlodClusterBuilder.h>
+#include <aurora/cook/mesh/AuroraMeshBuilder.h>
 #include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 #include <aurora/cook/mesh/MeshBuildConfig.h>
@@ -13,6 +14,7 @@
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <core/archive/MemoryStreamArchive.h>
+#include <framework/asset/CookConfig.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/JsonArchive.h>
 
@@ -278,43 +280,59 @@ TEST(MeshCookWriterTest, VersionMismatchRejected)
     EXPECT_TRUE(loaded.attributes.empty());
 }
 
-TEST(MeshCookConfigTest, LoadJsonAndResolve)
+TEST(MeshCookConfigTest, ResolveFromCookConfigAndInheritance)
 {
-    const char *json =
-        R"({"defaultBundle":"mesh_pc","bundles":{"common":{"tangents":true,"optimize":true},"mesh_pc":{"tangents":true,"optimize":true,"defaultMaterial":"12345678-1234-1234-1234-123456789ABC"}}})";
-    MeshBuildPresets presets;
-    ASSERT_TRUE(presets.LoadJson(json));
+    CookConfig cookCfg;
+    std::string err;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "base": { "abstract": true, "mesh": { "tangents": true, "optimize": true, "lodLevels": 2 } },
+        "windows": { "extends": "base", "mesh": { "defaultMaterial": "12345678-1234-1234-1234-123456789ABC" } },
+        "android": { "extends": "base", "mesh": { "lodLevels": 4, "lodTargetRatio": 0.45, "lodTargetError": 0.03, "lodDistanceScale": 5.0 } }
+      }
+    })", &err)) << err;
 
-    ASSERT_EQ(presets.bundles.size(), 2u);
+    AuroraMeshBuilder builder;
+    Any               winAny;
+    ASSERT_TRUE(builder.ResolveSettings(cookCfg, "windows", {}, winAny, err)) << err;
+    const auto *winCfg = winAny.GetAsConst<MeshBuildConfig>();
+    ASSERT_NE(winCfg, nullptr);
+    EXPECT_TRUE(winCfg->optimize);
+    EXPECT_EQ(winCfg->lodLevels, 2u);
+    EXPECT_EQ(winCfg->defaultMaterial, Uuid::CreateFromString("12345678-1234-1234-1234-123456789ABC"));
 
-    std::string            key;
-    const MeshBuildConfig *cfg = presets.Resolve("mesh_pc", key);
-    ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(key, "mesh_pc");
-    EXPECT_TRUE(cfg->optimize);
-    EXPECT_EQ(cfg->defaultMaterial, Uuid::CreateFromString("12345678-1234-1234-1234-123456789ABC"));
-
-    // unknown key falls back to the default bundle
-    cfg = presets.Resolve("does_not_exist", key);
-    ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(key, "mesh_pc");
+    Any androidAny;
+    ASSERT_TRUE(builder.ResolveSettings(cookCfg, "android", {}, androidAny, err)) << err;
+    const auto *androidCfg = androidAny.GetAsConst<MeshBuildConfig>();
+    ASSERT_NE(androidCfg, nullptr);
+    EXPECT_EQ(androidCfg->lodLevels, 4u);
+    EXPECT_FLOAT_EQ(androidCfg->lodTargetRatio, 0.45f);
+    EXPECT_FLOAT_EQ(androidCfg->lodTargetError, 0.03f);
+    EXPECT_FLOAT_EQ(androidCfg->lodDistanceScale, 5.0f);
+    EXPECT_FALSE(androidCfg->defaultMaterial);
 }
 
-TEST(MeshCookConfigTest, InvalidDefaultMaterialPreservesConfiguration)
+TEST(MeshCookConfigTest, InvalidDomainValuesAndUnknownKeysFailClosed)
 {
-    MeshBuildPresets presets;
-    presets.defaultBundle = "previous";
-    presets.bundles.clear();
-    presets.bundles["previous"] = {};
-    for (const auto *json : {R"({"bundles":{"common":{"defaultMaterial":17}}})", R"({"bundles":{"common":{"defaultMaterial":"invalid"}}})",
-                             R"({"bundles":{"common":{"defaultMaterial":"12345678X1234-1234-1234-123456789ABC"}}})",
-                             R"({"bundles":{"common":{"defaultMaterial":"X2345678-1234-1234-1234-123456789ABC"}}})",
-                             R"({"bundles":{"common":{"defaultMaterial":"00000000-0000-0000-0000-000000000000"}}})",
-                             R"({"bundles":{"common":{"optimize":17}}})", R"({"bundles":null})", "[]", "invalid"}) {
-        EXPECT_FALSE(presets.LoadJson(json));
-        EXPECT_EQ(presets.defaultBundle, "previous");
-        ASSERT_EQ(presets.bundles.size(), 1u);
-        EXPECT_TRUE(presets.bundles.contains("previous"));
+    AuroraMeshBuilder builder;
+    for (const auto *json : {
+             R"({"targets":{"windows":{"mesh":{"defaultMaterial":17}}}})",
+             R"({"targets":{"windows":{"mesh":{"defaultMaterial":"invalid"}}}})",
+             R"({"targets":{"windows":{"mesh":{"defaultMaterial":"12345678X1234-1234-1234-123456789ABC"}}}})",
+             R"({"targets":{"windows":{"mesh":{"defaultMaterial":"X2345678-1234-1234-1234-123456789ABC"}}}})",
+             R"({"targets":{"windows":{"mesh":{"optimize":17}}}})",
+             R"({"targets":{"windows":{"mesh":{"meshlets":true}}}})",
+             R"({"targets":{"windows":{"mesh":{"lodLevels":0}}}})",
+             R"({"targets":{"windows":{"mesh":{"lodLevels":9}}}})",
+             R"({"targets":{"windows":{"mesh":{"lodTargetRatio":1.0}}}})",
+             R"({"targets":{"windows":{"mesh":{"lodTargetError":0.0}}}})",
+             R"({"targets":{"windows":{"mesh":{"lodDistanceScale":0.0}}}})",
+         }) {
+        CookConfig  cfg;
+        std::string err;
+        ASSERT_TRUE(cfg.Parse(json, &err)) << json << " -> " << err;
+        Any resolved;
+        EXPECT_FALSE(builder.ResolveSettings(cfg, "windows", {}, resolved, err)) << json;
     }
 }
 
@@ -335,47 +353,26 @@ TEST(MeshCookWriterTest, MaterialBindingHasNoImplicitFallbackAndPreservesValidOu
     EXPECT_EQ(asset.Data().materials, supplied);
 }
 
-TEST(MeshCookConfigTest, CommonOverridesDefaultsAndReloadKeepsOnlyDeclaredBundles)
+TEST(MeshCookConfigTest, ReflectedDiffAndPerAssetOverrides)
 {
-    MeshBuildPresets presets;
-    ASSERT_TRUE(presets.LoadJson(
-        R"({"bundles":{"common":{"tangents":false,"optimize":false,"skinning":false,"defaultMaterial":"12345678-1234-1234-1234-123456789ABC"}}})"));
-    ASSERT_EQ(presets.bundles.size(), 1u);
-    std::string key;
-    const auto *config = presets.Resolve("common", key);
-    ASSERT_NE(config, nullptr);
-    EXPECT_FALSE(config->tangents);
-    EXPECT_FALSE(config->optimize);
-    EXPECT_FALSE(config->skinning);
-    EXPECT_EQ(config->defaultMaterial, Uuid::CreateFromString("12345678-1234-1234-1234-123456789ABC"));
-    ASSERT_TRUE(presets.LoadJson(R"({"defaultBundle":"custom","bundles":{"custom":{"optimize":false}}})"));
-    ASSERT_EQ(presets.bundles.size(), 1u);
-    EXPECT_FALSE(presets.bundles.contains("common"));
-    config = presets.Resolve("common", key);
-    ASSERT_NE(config, nullptr);
-    EXPECT_EQ(key, "custom");
-    EXPECT_FALSE(config->optimize);
-    EXPECT_FALSE(config->defaultMaterial);
-}
+    CookConfig cookCfg;
+    ASSERT_TRUE(cookCfg.Parse(R"({
+      "targets": {
+        "windows": { "mesh": { "tangents": true, "optimize": true, "skinning": true, "lodLevels": 1 } }
+      }
+    })"));
 
-TEST(MeshCookConfigTest, LoadJsonParsesAndValidatesLodSettings)
-{
-    MeshBuildPresets presets;
-    ASSERT_TRUE(presets.LoadJson(
-        R"({"bundles":{"city":{"lodLevels":4,"lodTargetRatio":0.45,"lodTargetError":0.03,"lodDistanceScale":5.0}}})"));
-    std::string key;
-    const auto *cfg = presets.Resolve("city", key);
-    ASSERT_NE(cfg, nullptr);
-    EXPECT_EQ(cfg->lodLevels, 4u);
-    EXPECT_FLOAT_EQ(cfg->lodTargetRatio, 0.45f);
-    EXPECT_FLOAT_EQ(cfg->lodTargetError, 0.03f);
-    EXPECT_FLOAT_EQ(cfg->lodDistanceScale, 5.0f);
+    AuroraMeshBuilder builder;
+    const auto        baseline = builder.MakeBaselineSettings(cookCfg, "windows");
+    ASSERT_TRUE(builder.DiffSettings(cookCfg, "windows", baseline).empty());
 
-    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodLevels":0}}})"));
-    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodLevels":9}}})"));
-    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodTargetRatio":1.0}}})"));
-    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodTargetError":0.0}}})"));
-    EXPECT_FALSE(presets.LoadJson(R"({"bundles":{"bad":{"lodDistanceScale":0.0}}})"));
+    auto edited     = *baseline.GetAsConst<MeshBuildConfig>();
+    edited.lodLevels = 3;
+    edited.tangents  = false;
+    const auto diff  = builder.DiffSettings(cookCfg, "windows", Any(edited));
+    EXPECT_EQ(diff.size(), 2u);
+    EXPECT_EQ(diff.at("lodLevels"), "3");
+    EXPECT_EQ(diff.at("tangents"), "false");
 }
 
 TEST(MeshCookWriterTest, MeshOptimizerGeneratesSimplifiedExtraLodsAndRoundTripsV7)

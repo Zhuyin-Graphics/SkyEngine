@@ -1,4 +1,4 @@
-#include "PhysicsAssets.h"
+#include <jolt/PhysicsAssets.h>
 #include <jolt/components/PhysicsBodyComponent.h>
 
 #include <cmath>
@@ -12,7 +12,9 @@ namespace sky::phy {
         std::shared_ptr<AssetLoadRequest>      collisionRequest;
         std::shared_ptr<AssetLoadRequest>      materialRequest;
         Uuid                                   world;
-        Vector3                                scale = VEC3_ONE;
+        Vector3                                scale               = VEC3_ONE;
+        uint64_t                               collisionGeneration = 0;
+        uint64_t                               materialGeneration  = 0;
         std::shared_ptr<Asset<CollisionAsset>> collision;
         std::shared_ptr<Asset<MaterialAsset>>  material;
         std::shared_ptr<const ShapeDesc>       source;
@@ -45,14 +47,22 @@ namespace sky::phy {
             return fail({PhysicsError::InvalidState, "Physics subsystem is unavailable"});
         const auto   *transform = actor ? actor->GetComponent<TransformComponent>() : nullptr;
         const Vector3 scale     = transform ? transform->GetWorldTransform().scale : VEC3_ONE;
+        auto         *manager   = AssetManager::Get();
+        const uint64_t collisionGen =
+            (manager && data.shapeSource == PhysicsShapeSource::Asset && data.collisionAsset)
+                ? manager->GetAssetGeneration(data.collisionAsset.GetId())
+                : 0u;
+        const uint64_t materialGen = (manager && data.materialAsset) ? manager->GetAssetGeneration(data.materialAsset.GetId()) : 0u;
         if (resources && (resources->world != destination.GetRuntimeId() || resources->scale.x != scale.x || resources->scale.y != scale.y ||
-                          resources->scale.z != scale.z))
+                          resources->scale.z != scale.z || resources->collisionGeneration != collisionGen ||
+                          resources->materialGeneration != materialGen))
             resources.reset();
         if (!resources) {
-            resources        = std::make_unique<Resources>();
-            resources->world = destination.GetRuntimeId();
-            resources->scale = scale;
-            auto *manager    = AssetManager::Get();
+            resources                      = std::make_unique<Resources>();
+            resources->world               = destination.GetRuntimeId();
+            resources->scale               = scale;
+            resources->collisionGeneration = collisionGen;
+            resources->materialGeneration  = materialGen;
             if (data.shapeSource == PhysicsShapeSource::Asset) {
                 if (!data.collisionAsset)
                     return fail({PhysicsError::InvalidArgument, "Asset shape requires a Collision asset UUID"});
@@ -119,7 +129,7 @@ namespace sky::phy {
         desc.transform.scale = scale;
         desc.linearDamping   = Vector3(data.linearDamping, data.linearDamping, data.linearDamping);
         desc.angularDamping  = Vector3(data.angularDamping, data.angularDamping, data.angularDamping);
-        if (data.shapeSource > PhysicsShapeSource::Asset)
+        if (data.shapeSource >= PhysicsShapeSource::END)
             return fail({PhysicsError::InvalidArgument, "Unknown shape source"});
         if (!ValidateBodyDesc(desc, &error))
             return fail({PhysicsError::InvalidArgument, error});
@@ -206,8 +216,22 @@ namespace sky::phy {
 
     void PhysicsBodyComponent::Tick(float)
     {
-        if (!pendingBinding)
-            return;
+        if (!pendingBinding) {
+            if (resources && actor && actor->GetWorld()) {
+                if (auto *manager = AssetManager::Get()) {
+                    const bool collisionChanged = data.shapeSource == PhysicsShapeSource::Asset && data.collisionAsset &&
+                                                  manager->GetAssetGeneration(data.collisionAsset.GetId()) != resources->collisionGeneration;
+                    const bool materialChanged  = data.materialAsset &&
+                                                  manager->GetAssetGeneration(data.materialAsset.GetId()) != resources->materialGeneration;
+                    if (collisionChanged || materialChanged) {
+                        resources.reset();
+                        pendingBinding = true;
+                    }
+                }
+            }
+            if (!pendingBinding)
+                return;
+        }
         std::string error;
         PollWorldPreparation(error);
     }
@@ -216,12 +240,20 @@ namespace sky::phy {
     {
         auto next        = data;
         next.shapeSource = value;
+        if (value == PhysicsShapeSource::Asset) {
+            next.shape = ShapeDesc{};
+        } else {
+            next.collisionAsset.Reset();
+        }
         return Apply(next);
     }
     bool PhysicsBodyComponent::SetCollisionAsset(const Uuid &value)
     {
         auto next           = data;
         next.collisionAsset = TaggedAssetRef<"PhysicsCollision">(value);
+        if (next.shapeSource == PhysicsShapeSource::Asset) {
+            next.shape = ShapeDesc{};
+        }
         return Apply(next);
     }
     bool PhysicsBodyComponent::SetMaterialAsset(const Uuid &value)

@@ -85,12 +85,19 @@ TEST(AnimationAssetValidation, ObsoleteProductFailsWithRecookDiagnostic)
     auto                        asset = std::make_shared<Asset<AnimationClip>>();
     AssetHandler<AnimationClip> handler;
     EXPECT_FALSE(handler.Load(stream, asset));
-    EXPECT_EQ(asset->Data().validation.error, AnimationError::UnsupportedVersion);
-    EXPECT_NE(asset->Data().validation.message.find("recook"), std::string::npos);
+    EXPECT_FALSE(asset->Data().IsLoadValid());
+
+    IMemoryArchive     directStream(bytes.Data(), bytes.Size());
+    BinaryInputArchive reader(directStream);
+    const auto         loadStatus = asset->Data().Load(reader);
+    EXPECT_FALSE(loadStatus);
+    EXPECT_EQ(loadStatus.error, AnimationError::UnsupportedVersion);
+    EXPECT_NE(loadStatus.message.find("recook"), std::string::npos);
+    EXPECT_FALSE(asset->Data().IsLoadValid());
 
     AnimationStatus status;
     EXPECT_EQ(FetchOrCreateAnimationClipByAsset(asset, &status), nullptr);
-    EXPECT_EQ(status.error, AnimationError::UnsupportedVersion);
+    EXPECT_FALSE(status);
 }
 
 TEST(AnimationAssetValidation, InvalidBulkSlicesFailSafely)

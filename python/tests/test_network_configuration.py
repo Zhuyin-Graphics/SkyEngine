@@ -33,13 +33,19 @@ class NetworkManifestTest(unittest.TestCase):
                 modules = self.modules(path)
                 self.assertEqual(modules['Network.Transport.Udp']['buildOption'], 'SKY_BUILD_NETWORK_PLUGIN')
                 self.assertEqual(modules['Network.Transport.Stream']['buildOption'], 'SKY_BUILD_NETWORK_STREAM_PLUGIN')
+                self.assertEqual(modules['Network.Metadata']['buildOption'], 'SKY_BUILD_NETWORK')
                 self.assertEqual(modules['Network.World']['buildOption'], 'SKY_BUILD_NETWORK')
+                self.assertIn('Network.Metadata', modules['Network.World']['dependencies'])
                 self.assertIn('Network.Transport.Udp', modules['Network.World']['optionalDependencies'])
                 self.assertIn('Network.Transport.Stream', modules['Network.World']['optionalDependencies'])
                 self.assertNotIn('Network.Transport.Udp', modules['Network.World']['dependencies'])
                 self.assertNotIn('Network.Transport.Stream', modules['Network.World']['dependencies'])
         asset_tool = self.modules('configs/modules_asset_tool.json')
-        self.assertEqual(asset_tool['Network.World']['buildOption'], 'SKY_BUILD_NETWORK')
+        self.assertEqual(asset_tool['Network.Metadata']['buildOption'], 'SKY_BUILD_NETWORK')
+        self.assertNotIn('Network.World', asset_tool)
+        asset_audit = self.modules('configs/modules_asset_audit.json')
+        self.assertEqual(asset_audit['Network.Metadata']['buildOption'], 'SKY_BUILD_NETWORK')
+        self.assertNotIn('Network.World', asset_audit)
 
 
 @unittest.skipUnless(shutil.which('cmake'), 'CMake is required')
@@ -79,6 +85,7 @@ if(SKY_BUILD_NETWORK AND NOT SKY_MOBILE)
 endif()
 file(WRITE "${CMAKE_BINARY_DIR}/network-targets.txt" "")
 foreach(target Network NetworkTest NetworkBenchmark
+        Network.Metadata.Static Network.Metadata
         Network.World.Static Network.World NetworkWorldTest
         Network.Transport.Udp.Static Network.Transport.Udp NetworkUdpTransportTest
         Network.Transport.Stream.Static Network.Transport.Stream NetworkStreamTransportTest
@@ -134,6 +141,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                 self.assertNotIn('Framework', net_links)
                 self.assertNotIn('Network.Transport.Udp.Static', net_links)
 
+                self.assertEqual('Network.Metadata.Static' in targets, world)
+                self.assertEqual('Network.Metadata' in targets, world)
                 self.assertEqual('Network.World.Static' in targets, world)
                 self.assertEqual('Network.World' in targets, world)
                 self.assertEqual('SkyDedicatedServer.Static' in targets, effective_ds)
@@ -148,8 +157,10 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                 self.assertEqual('DedicatedServerTest' in targets, effective_ds and tests)
 
                 if world:
+                    meta_links = set(targets['Network.Metadata.Static'][2].split(';'))
+                    self.assertEqual(meta_links, {'Network', 'Framework'})
                     world_links = set(targets['Network.World.Static'][2].split(';'))
-                    self.assertEqual(world_links, {'Network', 'Framework'})
+                    self.assertEqual(world_links, {'Network', 'Network.Metadata.Static', 'Framework'})
                 if effective_ds:
                     ds_links = set(targets['SkyDedicatedServer.Static'][2].split(';'))
                     self.assertNotIn('Network.Transport.Udp.Static', ds_links)
@@ -157,6 +168,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
 
                 expected_modules = set()
                 if world:
+                    expected_modules.add('Network.Metadata')
                     expected_modules.add('Network.World')
                 if effective_plugin:
                     expected_modules.add('Network.Transport.Udp')
@@ -175,6 +187,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/static-modules.txt" "${modules}")
                     'engine/network/core/src/LoopbackTransport.cpp': 'Network',
                 }
                 if world:
+                    production['engine/network/adaptor/metadata/src/NetworkMetadata.cpp'] = 'Network.Metadata.Static'
                     production['engine/network/adaptor/src/NetworkWorldSession.cpp'] = 'Network.World.Static'
                 if effective_ds:
                     production['tools/dedicated_server/src/DedicatedServerHost.cpp'] = 'SkyDedicatedServer.Static'

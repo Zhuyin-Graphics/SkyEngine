@@ -5,6 +5,7 @@
 #pragma once
 
 #include <navigation/INavigationSystem.h>
+#include <navigation/NaviMeshAsset.h>
 #include <recast/NavigationSubSystemConfig.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@ namespace sky::ai {
         void OnNavMeshChanged() override;
         void OnNavMeshTilesChanged() override;
         bool SetupStreaming(const NaviMeshData &data) override;
+        bool SetupStreaming(const NaviMeshAssetPtr &asset);
         void SetStreamingEnabled(bool enable) override
         {
             streamingEnabled = enable;
@@ -104,8 +106,10 @@ namespace sky::ai {
         NaviMeshBuildParams                                            buildParams;
         bool                                                           hasParams        = false;
         bool                                                           streamingEnabled = false;
-        std::unordered_map<uint64_t, std::vector<NaviMeshTilePayload>> availableTiles;
-        std::unordered_set<uint64_t>                                   loadedTiles;
+        NaviMeshAssetPtr                                                 streamingAsset;
+        std::unordered_map<uint64_t, std::vector<NaviMeshTilePayload>>   availableTiles;
+        std::unordered_map<uint64_t, std::vector<NaviMeshTileBulkEntry>> availableBulkTiles;
+        std::unordered_set<uint64_t>                                     loadedTiles;
         std::unordered_map<uint64_t, TileRetry>                        tileRetries;
         Vector3                                                        focus;
         float                                                          loadRadius        = NaviDefaults::STREAMING_LOAD_RADIUS;

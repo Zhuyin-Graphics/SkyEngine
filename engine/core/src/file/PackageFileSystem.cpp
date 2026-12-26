@@ -6,6 +6,8 @@
 
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/crypto/crc32/Crc32.h>
+#include <core/file/BinaryCodec.h>
+#include <core/file/PackageFormat.h>
 #include <core/logger/Logger.h>
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <limits>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static const char *TAG = "PackageFileSystem";
@@ -40,80 +43,15 @@ namespace sky {
 
     namespace {
 
-        constexpr uint32_t PKG_HEADER_SIZE   = 48;
-        constexpr char     PKG_MAGIC[8]      = {'S', 'K', 'Y', 'P', 'G', 'K', '1', '\0'};
-        constexpr uint32_t PKG_MAX_ENTRIES   = 4000000u;
-        constexpr uint32_t PKG_MAX_TOC_BYTES = 256u * 1024u * 1024u;
-        constexpr uint32_t PKG_TOC_RECORD    = 33;
-
-        struct ByteReader {
-            const uint8_t *data = nullptr;
-            size_t         size = 0;
-            size_t         pos  = 0;
-
-            size_t Remaining() const { return size - pos; }
-
-            bool ReadBytes(void *dst, size_t count)
-            {
-                if (count > Remaining()) {
-                    return false;
-                }
-                std::memcpy(dst, data + pos, count);
-                pos += count;
-                return true;
+        bool ReadStringBytes(ByteSpanReader &reader, size_t count, std::string &out)
+        {
+            std::span<const uint8_t> bytes;
+            if (!reader.ReadSpan(count, bytes)) {
+                return false;
             }
-
-            bool ReadU8(uint8_t &out)
-            {
-                if (Remaining() < 1u) {
-                    return false;
-                }
-                out = data[pos++];
-                return true;
-            }
-
-            bool ReadU16(uint16_t &out)
-            {
-                if (Remaining() < 2u) {
-                    return false;
-                }
-                out = static_cast<uint16_t>(static_cast<uint16_t>(data[pos]) | (static_cast<uint16_t>(data[pos + 1]) << 8));
-                pos += 2u;
-                return true;
-            }
-
-            bool ReadU32(uint32_t &out)
-            {
-                if (Remaining() < 4u) {
-                    return false;
-                }
-                out = static_cast<uint32_t>(data[pos]) | (static_cast<uint32_t>(data[pos + 1]) << 8) |
-                      (static_cast<uint32_t>(data[pos + 2]) << 16) | (static_cast<uint32_t>(data[pos + 3]) << 24);
-                pos += 4u;
-                return true;
-            }
-
-            bool ReadU64(uint64_t &out)
-            {
-                uint32_t lo = 0;
-                uint32_t hi = 0;
-                if (!ReadU32(lo) || !ReadU32(hi)) {
-                    return false;
-                }
-                out = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-                return true;
-            }
-
-            bool ReadString(size_t count, std::string &out)
-            {
-                if (count > Remaining()) {
-                    return false;
-                }
-                out.assign(reinterpret_cast<const char *>(data + pos), count);
-                pos += count;
-                return true;
-            }
-        };
+            out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+            return true;
+        }
 
         struct VolumeHeader {
             uint64_t packageId   = 0;
@@ -125,64 +63,29 @@ namespace sky {
             uint32_t tocCrc      = 0;
         };
 
-        // Canonicalizes relative paths: forward slashes, collapses '.', rejects '..' and NUL.
-        bool NormalizeLookupPath(std::string_view input, std::string &out)
-        {
-            out.clear();
-            if (input.find('\0') != std::string_view::npos) {
-                return false;
-            }
-            size_t start = 0;
-            while (start < input.size()) {
-                const size_t           end     = input.find_first_of("/\\", start);
-                const std::string_view segment = input.substr(start, (end == std::string_view::npos ? input.size() : end) - start);
-                if (segment == "..") {
-                    out.clear();
-                    return false;
-                }
-                if (!segment.empty() && segment != ".") {
-                    if (!out.empty()) {
-                        out.push_back('/');
-                    }
-                    out.append(segment);
-                }
-                if (end == std::string_view::npos) {
-                    break;
-                }
-                start = end + 1;
-            }
-            return true;
-        }
-
-        bool IsCanonicalTocPath(std::string_view path)
-        {
-            std::string normalized;
-            return !path.empty() && NormalizeLookupPath(path, normalized) && normalized == path;
-        }
-
         bool ParseHeader(const uint8_t (&raw)[PKG_HEADER_SIZE], const std::string &volumePath, VolumeHeader &out)
         {
-            ByteReader reader{raw, PKG_HEADER_SIZE, 0};
-            char       magic[8] = {};
-            uint32_t   version  = 0;
+            ByteSpanReader reader(raw, PKG_HEADER_SIZE);
+            char           magic[8] = {};
+            uint32_t       version  = 0;
             if (!reader.ReadBytes(magic, sizeof(magic)) || std::memcmp(magic, PKG_MAGIC, sizeof(PKG_MAGIC)) != 0) {
                 LOG_E(TAG, "invalid pkg magic: %s", volumePath.c_str());
                 return false;
             }
-            if (!reader.ReadU32(version) || version != PackageFileSystem::FORMAT_VERSION) {
+            if (!reader.ReadU32LE(version) || version != PackageFileSystem::FORMAT_VERSION) {
                 LOG_E(TAG, "unsupported pkg version: %s", volumePath.c_str());
                 return false;
             }
-            if (!reader.ReadU64(out.packageId) || !reader.ReadU32(out.volumeIndex) || !reader.ReadU32(out.volumeCount) ||
-                !reader.ReadU32(out.entryCount) || !reader.ReadU64(out.tocOffset) || !reader.ReadU32(out.tocSize) ||
-                !reader.ReadU32(out.tocCrc)) {
+            if (!reader.ReadU64LE(out.packageId) || !reader.ReadU32LE(out.volumeIndex) || !reader.ReadU32LE(out.volumeCount) ||
+                !reader.ReadU32LE(out.entryCount) || !reader.ReadU64LE(out.tocOffset) || !reader.ReadU32LE(out.tocSize) ||
+                !reader.ReadU32LE(out.tocCrc)) {
                 LOG_E(TAG, "truncated pkg header: %s", volumePath.c_str());
                 return false;
             }
             if (out.volumeIndex == 0 || out.volumeCount == 0 || out.volumeCount > PackageFileSystem::MAX_VOLUMES ||
                 out.volumeIndex > out.volumeCount || out.entryCount > PKG_MAX_ENTRIES || out.tocOffset < PKG_HEADER_SIZE ||
                 out.tocSize > PKG_MAX_TOC_BYTES || out.tocOffset > std::numeric_limits<uint64_t>::max() - out.tocSize ||
-                (out.entryCount > 0 && out.tocSize < static_cast<uint64_t>(out.entryCount) * (2u + 1u + PKG_TOC_RECORD)) ||
+                (out.entryCount > 0 && out.tocSize < static_cast<uint64_t>(out.entryCount) * (2u + 1u + PKG_TOC_RECORD_SIZE)) ||
                 (out.entryCount == 0 && out.tocSize != 0)) {
                 LOG_E(TAG, "invalid pkg header: %s", volumePath.c_str());
                 return false;
@@ -214,7 +117,11 @@ namespace sky {
                 if (out == nullptr || readSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
                     return {FileReadError::IOError, 0};
                 }
-                return volume->ReadRange(offset + readOffset, readSize, out);
+                const auto res = volume->ReadRange(offset + readOffset, readSize, out);
+                if (res && res.bytesRead != readSize) {
+                    return {FileReadError::ShortRead, res.bytesRead};
+                }
+                return res;
             }
 
             void ReadData(uint64_t readOffset, uint64_t readSize, uint8_t *out) override
@@ -227,7 +134,8 @@ namespace sky {
                     return;
                 }
                 const uint64_t count = std::min(readSize, size - readOffset);
-                if (!volume->ReadRange(offset + readOffset, count, out)) {
+                const auto     res   = volume->ReadRange(offset + readOffset, count, out);
+                if (!res || res.bytesRead != count) {
                     std::memset(out, 0, static_cast<size_t>(readSize));
                     return;
                 }
@@ -286,9 +194,9 @@ namespace sky {
                 return ReadAllVerified(data->Data(), data->Size()) ? data : BinaryDataPtr{};
             }
 
-            uint64_t AppendData(const char * /*data*/, uint64_t /*size*/) override
+            std::optional<uint64_t> AppendData(const char * /*data*/, uint64_t /*size*/) override
             {
-                return 0;
+                return std::nullopt;
             }
 
             std::string GetPath() const override
@@ -340,6 +248,26 @@ namespace sky {
         return new PackageFileSystem(std::move(data));
     }
 
+    bool PackageFileSystem::ListFiles(std::vector<std::string> &out) const
+    {
+        out.clear();
+        if (!IsValid()) {
+            return false;
+        }
+        out.reserve(volume->entries.size());
+        for (const auto &[entryPath, entry] : volume->entries) {
+            (void)entry;
+            if (prefix.empty()) {
+                out.push_back(entryPath);
+            } else if (entryPath.size() > prefix.size() + 1 && entryPath.compare(0, prefix.size(), prefix) == 0 &&
+                       entryPath[prefix.size()] == '/') {
+                out.push_back(entryPath.substr(prefix.size() + 1));
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return true;
+    }
+
     bool PackageFileSystem::IsValid() const
     {
         return volume != nullptr && volume->valid;
@@ -385,6 +313,7 @@ namespace sky {
             return data;
         }
         data->source = source;
+        std::unordered_set<std::string> seenLowerPaths;
 
         for (const auto &group : groups) {
             if (group.volumes.empty() || group.volumes.size() > MAX_VOLUMES) {
@@ -406,8 +335,9 @@ namespace sky {
                     return data;
                 }
 
-                uint8_t rawHeader[PKG_HEADER_SIZE] = {};
-                if (!volumeFile->ReadRange(0, PKG_HEADER_SIZE, rawHeader)) {
+                uint8_t    rawHeader[PKG_HEADER_SIZE] = {};
+                const auto hdrRead                    = volumeFile->ReadRange(0, PKG_HEADER_SIZE, rawHeader);
+                if (!hdrRead || hdrRead.bytesRead != PKG_HEADER_SIZE) {
                     LOG_E(TAG, "cannot read pkg header: %s", spec.path.c_str());
                     return data;
                 }
@@ -417,7 +347,7 @@ namespace sky {
                 }
                 const uint64_t volumeSize   = header.tocOffset + header.tocSize;
                 uint64_t       physicalSize = 0;
-                if (volumeFile->GetSize(physicalSize) && physicalSize != volumeSize) {
+                if (!volumeFile->GetSize(physicalSize) || physicalSize != volumeSize) {
                     LOG_E(TAG, "pkg physical size mismatch (%llu != %llu): %s", static_cast<unsigned long long>(physicalSize),
                           static_cast<unsigned long long>(volumeSize), spec.path.c_str());
                     return data;
@@ -438,7 +368,8 @@ namespace sky {
 
                 std::vector<uint8_t> toc(header.tocSize, 0);
                 if (header.tocSize != 0) {
-                    if (!volumeFile->ReadRange(header.tocOffset, header.tocSize, toc.data())) {
+                    const auto tocRead = volumeFile->ReadRange(header.tocOffset, header.tocSize, toc.data());
+                    if (!tocRead || tocRead.bytesRead != header.tocSize) {
                         LOG_E(TAG, "corrupt or truncated pkg TOC: %s", spec.path.c_str());
                         return data;
                     }
@@ -449,6 +380,7 @@ namespace sky {
                 }
 
                 const uint32_t slot = static_cast<uint32_t>(data->volumes.size());
+                volumeFile->MarkImmutable(volumeSize);
                 data->volumes.push_back(volumeFile);
                 if (slot == 0) {
                     data->packageId   = header.packageId;
@@ -462,7 +394,7 @@ namespace sky {
                     return data;
                 }
                 data->entries.reserve(data->entries.size() + header.entryCount);
-                ByteReader reader{toc.data(), toc.size(), 0};
+                ByteSpanReader reader(toc);
                 for (uint32_t i = 0; i < header.entryCount; ++i) {
                     uint16_t    pathLength = 0;
                     std::string path;
@@ -471,9 +403,9 @@ namespace sky {
                     uint64_t uncompressed = 0;
                     uint8_t  compression  = 0;
                     uint32_t alignment    = 0;
-                    if (!reader.ReadU16(pathLength) || pathLength == 0 || !reader.ReadString(pathLength, path) ||
-                        !reader.ReadU64(entry.offset) || !reader.ReadU64(entry.size) || !reader.ReadU64(uncompressed) ||
-                        !reader.ReadU8(compression) || !reader.ReadU32(entry.crc) || !reader.ReadU32(alignment)) {
+                    if (!reader.ReadU16LE(pathLength) || pathLength == 0 || !ReadStringBytes(reader, pathLength, path) ||
+                        !reader.ReadU64LE(entry.offset) || !reader.ReadU64LE(entry.size) || !reader.ReadU64LE(uncompressed) ||
+                        !reader.ReadU8(compression) || !reader.ReadU32LE(entry.crc) || !reader.ReadU32LE(alignment)) {
                         LOG_E(TAG, "invalid pkg entry bounds in %s", spec.path.c_str());
                         return data;
                     }
@@ -483,8 +415,10 @@ namespace sky {
                         LOG_E(TAG, "invalid pkg entry '%s' in %s", path.c_str(), spec.path.c_str());
                         return data;
                     }
-                    if (!IsCanonicalTocPath(path) || !data->entries.emplace(std::move(path), entry).second) {
-                        LOG_E(TAG, "duplicate or non-canonical pkg entry in %s", spec.path.c_str());
+                    if (!IsCanonicalPackageTocPath(path) ||
+                        !seenLowerPaths.insert(FoldPackagePathAsciiLower(path)).second ||
+                        !data->entries.emplace(std::move(path), entry).second) {
+                        LOG_E(TAG, "duplicate, case-colliding, or non-canonical pkg entry in %s", spec.path.c_str());
                         return data;
                     }
                 }
@@ -510,7 +444,7 @@ namespace sky {
     bool PackageFileSystem::Resolve(const FilePath &path, std::string &out) const
     {
         std::string name;
-        if (!NormalizeLookupPath(path.GetStr(), name)) {
+        if (!NormalizePackageLookupPath(path.GetStr(), name)) {
             out.clear();
             return false;
         }
@@ -561,7 +495,7 @@ namespace sky {
             return nullptr;
         }
         std::string normalized;
-        if (!NormalizeLookupPath(path, normalized)) {
+        if (!NormalizePackageLookupPath(path, normalized)) {
             return nullptr;
         }
         std::string child = prefix;

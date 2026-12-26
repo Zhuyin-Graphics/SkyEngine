@@ -311,24 +311,27 @@ TEST_F(WeatherWorld, WeatherVolumeComponentSyncsInlineVolumesAndTransformOnPreTi
     EXPECT_TRUE(afterDisable->volumes.empty());
 }
 
-TEST_F(WeatherWorld, WeatherVolumeComponentPublishesPersistentPresetReferenceCollector)
+TEST_F(WeatherWorld, WeatherVolumeComponentPublishesReflectedPresetAndValidator)
 {
     const auto *factory   = ComponentFactory::Get();
-    const auto  collector = factory->GetPersistentAssetReferences(MakeComponentTypeId("WeatherVolumeComponent"));
-    ASSERT_NE(collector, nullptr);
+    const auto  compId    = MakeComponentTypeId("WeatherVolumeComponent");
+    const auto *dataType  = factory->GetPersistentDataType(compId);
+    const auto  validator = factory->GetPersistentDataValidator(compId);
+    ASSERT_NE(dataType, nullptr);
+    ASSERT_NE(validator, nullptr);
 
     WeatherVolumeSettings settings;
     settings.presetAsset = TaggedAssetRef<"WeatherPreset">(Uuid::Create());
     std::vector<ComponentAssetReference> refs;
     std::string                          error;
-    ASSERT_TRUE(collector(&settings, refs, error)) << error;
+    ASSERT_TRUE(validator(&settings, error)) << error;
+    CollectPersistentAssetReferences(dataType, &settings, refs);
     ASSERT_EQ(refs.size(), 1u);
     EXPECT_EQ(refs.front().uuid, settings.presetAsset.GetId());
     EXPECT_EQ(refs.front().type, "WeatherPreset");
 
     settings.weight = 2.f;
-    refs.clear();
-    EXPECT_FALSE(collector(&settings, refs, error));
+    EXPECT_FALSE(validator(&settings, error));
     EXPECT_FALSE(error.empty());
 }
 

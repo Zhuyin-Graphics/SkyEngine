@@ -34,7 +34,7 @@ namespace {
         void SetUp() override
         {
             auto       &registry = WorldSubSystemRegistry::Get();
-            const auto *schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
+            const auto schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
             ASSERT_NE(schema, nullptr);
             auto registration    = *schema;
             registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {

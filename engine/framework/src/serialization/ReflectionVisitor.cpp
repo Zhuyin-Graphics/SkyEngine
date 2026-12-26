@@ -33,17 +33,18 @@ namespace sky {
                    id == TypeInfo<Color>::RegisteredId() || id == TypeInfo<Matrix4>::RegisteredId();
         }
 
-        void AppendUniqueAssetReference(const Uuid &id, std::string_view type, std::vector<AssetProductReference> &out)
+        void AppendUniqueAssetReference(const Uuid &id, std::string_view type, bool isSoft, std::vector<AssetProductReference> &out)
         {
             if (!id || type.empty()) {
                 return;
             }
-            const bool exists = std::any_of(out.begin(), out.end(), [&](const AssetProductReference &ref) {
-                return ref.uuid == id && ref.type == type;
-            });
-            if (!exists) {
-                out.push_back({id, std::string(type)});
+            for (auto &existing : out) {
+                if (existing.uuid == id && existing.type == type) {
+                    existing.isSoft = existing.isSoft && isSoft;
+                    return;
+                }
             }
+            out.push_back({id, std::string(type), isSoft});
         }
 
         bool VisitConstInternal(const TypeInfoRT               *info,
@@ -117,7 +118,9 @@ namespace sky {
             switch (ClassifyReflectedType(info)) {
             case ReflectedTypeKind::AssetRef:
                 if (const auto *refInfo = GetAssetRefInfo(info); refInfo != nullptr && refInfo->readUuid != nullptr) {
-                    return visitor.OnAssetRef(ctx, refInfo->assetType, refInfo->readUuid(ptr));
+                    ReflectionVisitContext refCtx = ctx;
+                    refCtx.isSoft                 = refInfo->isSoft;
+                    return visitor.OnAssetRef(refCtx, refInfo->assetType, refInfo->readUuid(ptr));
                 }
                 return true;
             case ReflectedTypeKind::Enum:
@@ -349,9 +352,11 @@ namespace sky {
             case ReflectedTypeKind::AssetRef:
                 if (const auto *refInfo = GetAssetRefInfo(info);
                     refInfo != nullptr && refInfo->readUuid != nullptr && refInfo->writeUuid != nullptr) {
-                    Uuid id       = refInfo->readUuid(ptr);
-                    bool modified = false;
-                    if (!visitor.OnAssetRef(ctx, refInfo->assetType, id, modified)) {
+                    ReflectionVisitContext refCtx = ctx;
+                    refCtx.isSoft                 = refInfo->isSoft;
+                    Uuid id                       = refInfo->readUuid(ptr);
+                    bool modified                 = false;
+                    if (!visitor.OnAssetRef(refCtx, refInfo->assetType, id, modified)) {
                         return false;
                     }
                     if (modified) {
@@ -490,9 +495,9 @@ namespace sky {
             {
             }
 
-            bool OnAssetRef(const ReflectionVisitContext &, std::string_view assetType, const Uuid &id) override
+            bool OnAssetRef(const ReflectionVisitContext &ctx, std::string_view assetType, const Uuid &id) override
             {
-                AppendUniqueAssetReference(id, assetType, out);
+                AppendUniqueAssetReference(id, assetType, ctx.isSoft, out);
                 return true;
             }
         };

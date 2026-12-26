@@ -11,9 +11,27 @@
 
 namespace sky {
     inline constexpr uint32_t ASSET_PRODUCT_MAGIC                  = 0x44525053;
-    inline constexpr uint32_t ASSET_PRODUCT_VERSION                = 2;
+    inline constexpr uint32_t ASSET_PRODUCT_VERSION                = 3;
     inline constexpr uint64_t ASSET_PRODUCT_HEADER_BYTES           = 64;
     inline constexpr uint32_t ASSET_PRODUCT_FLAG_HEADER_COMPRESSED = 1u << 0;
+    inline constexpr uint8_t  ASSET_DEP_FLAG_SOFT                  = 1u << 0;
+
+    enum class AssetLoadError : uint8_t {
+        None = 0,
+        InvalidUuid,
+        MissingProduct,
+        InactiveGeneratedProduct,
+        CorruptProduct,
+        MissingHandler,
+        TypeMismatch,
+        DecodeFailed,
+        CookFailed,
+        DependencyCycle,
+        Cancelled,
+        END
+    };
+
+    const char *AssetLoadErrorToString(AssetLoadError error) noexcept;
 
     enum class ProductError : uint32_t {
         None = 0,
@@ -36,14 +54,18 @@ namespace sky {
     };
 
     struct AssetProductInspection {
-        std::string       type;
-        std::vector<Uuid> dependencies;
-        IStreamArchivePtr payload;
-        uint32_t          formatVersion = 0;
-        uint64_t          checksum      = 0;
-        uint64_t          bulkChecksum  = 0;
-        uint64_t          bulkSize      = 0;
-        uint64_t          bulkOffset    = 0;
+        std::string          type;
+        std::vector<Uuid>    dependencies;
+        std::vector<uint8_t> dependencyFlags;
+        IStreamArchivePtr    payload;
+        uint32_t             formatVersion = 0;
+        uint32_t             flags         = 0;
+        uint64_t             headerSize    = 0;
+        uint64_t             checksum      = 0;
+        uint64_t             bulkChecksum  = 0;
+        uint64_t             bulkSize      = 0;
+        uint64_t             bulkOffset    = 0;
+        FilePtr              bulkFile;
     };
 
     struct AssetRecoveryIssue {
@@ -74,6 +96,7 @@ namespace sky {
     struct AssetProductReference {
         Uuid        uuid;
         std::string type;
+        bool        isSoft = false;
     };
 
     class AssetPublicationScope {

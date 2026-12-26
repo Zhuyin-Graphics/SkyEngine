@@ -1,36 +1,70 @@
-"""Package boundary regressions with an optional real Android SDK asset-packaging check."""
+"""Package boundary regressions with real C++ AssetTool pack/audit and optional Android SDK check (V3)."""
 
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import stat
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
-from types import SimpleNamespace
+import uuid
 import zipfile
 
 if __package__:
-    from .asset_product_test_helpers import product_bytes
+    from .asset_product_test_helpers import (
+        asset_catalog_bytes,
+        checksum,
+        empty_shader_index_bytes,
+        parse_asset_catalog,
+        product_bytes,
+        write_valid_shader_distribution,
+    )
 else:
-    from asset_product_test_helpers import product_bytes
+    from asset_product_test_helpers import (
+        asset_catalog_bytes,
+        checksum,
+        empty_shader_index_bytes,
+        parse_asset_catalog,
+        product_bytes,
+        write_valid_shader_distribution,
+    )
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'package_project.py'
 SPEC = importlib.util.spec_from_file_location('package_project', SCRIPT)
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
-from shader_project import target_environments
+
+
+def _write_world_product(cooked_dir, logical_path, uid=None):
+    uid = (uid or str(uuid.uuid4())).upper()
+    kind = b'World'
+    payload = struct.pack('<IIIIIII', 0x444C5257, 3, 16, 0, 0, 0, 0)
+    body = struct.pack('<I', len(kind)) + kind + struct.pack('<I', 0) + struct.pack('<I', len(payload)) + payload
+    path = cooked_dir / uid[:2] / f'{uid}.bin'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(product_bytes(uid, body))
+    return {'uuid': uid, 'type': 'World', 'path': logical_path, 'headerSize': len(body), 'contentChecksum': checksum(body)}
 
 
 class NativePackageArtifactTest(unittest.TestCase):
+    def _asset_tool(self):
+        tool = PACKAGE.find_asset_tool(PACKAGE.REPO_ROOT)
+        if tool is None:
+            self.skipTest('Build AssetTool to run V3 C++ packaging boundary regressions')
+        return tool
+
     def test_framework_globs_regenerate_after_source_and_header_changes_without_reconfigure(self):
         if shutil.which('cmake') is None or shutil.which('ninja') is None:
             self.skipTest('CMake and Ninja are required for the incremental source inventory regression')
+        if os.name == 'nt' and not (shutil.which('cl') or os.environ.get('CXX')):
+            self.skipTest('Ninja CXX compiler environment (MSVC cl.exe) is not configured on Windows')
         framework = (PACKAGE.REPO_ROOT / 'engine/framework/CMakeLists.txt').read_text(encoding='utf-8')
         expressions = []
         for name in ('APP_SRC', 'APP_INC'):
@@ -69,23 +103,21 @@ class NativePackageArtifactTest(unittest.TestCase):
             run(['cmake', '--build', str(build)])
             self.assertEqual(inventory(), {'AssetProduct.cpp', 'AssetProduct.h'})
 
-    def test_full_cook_replaces_all_old_products_before_the_tool_runs(self):
+    def test_full_cook_preserves_ddc_and_targets_cooked_dir(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            products = project / 'products'
-            for relative in ('common/groups/old/current.bin', 'common/11/old.bin', 'shaders/old/index.bin'):
-                path = products / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b'stale')
+            ddc_marker = project / 'cache/ddc/v1/aa/marker.bin'
+            ddc_marker.parent.mkdir(parents=True)
+            ddc_marker.write_bytes(b'cached')
             source = project / 'assets/source.world'
             source.parent.mkdir()
             source.write_bytes(b'authoring source')
-            cooked = products / 'common/22/new.bin'
+            cooked = project / 'Intermediate/cooked/ios/22/new.bin'
 
             def cook(command, **kwargs):
-                self.assertFalse(products.exists())
+                self.assertTrue(ddc_marker.is_file())
                 self.assertIn('--cook-all', command)
-                self.assertEqual(command[-2:], ['--platform', 'ios'])
+                self.assertEqual(command[-2:], ['--target', 'ios'])
                 cooked.parent.mkdir(parents=True)
                 cooked.write_bytes(b'new product')
                 return SimpleNamespace(returncode=0)
@@ -93,57 +125,31 @@ class NativePackageArtifactTest(unittest.TestCase):
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
                     mock.patch.object(PACKAGE.subprocess, 'run', side_effect=cook):
                 self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'ios'))
-            self.assertEqual([path for path in products.rglob('*') if path.is_file()], [cooked])
+            self.assertTrue(cooked.is_file())
             self.assertEqual(source.read_bytes(), b'authoring source')
 
-    def test_failed_cook_discards_partial_products_and_missing_tool_never_claims_success(self):
+    def test_failed_cook_and_missing_tool_never_claim_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            marker = project / 'products/common/11/old.bin'
-            marker.parent.mkdir(parents=True)
-            marker.write_bytes(b'old product')
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=None), \
                     mock.patch.object(PACKAGE.subprocess, 'run') as run:
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'ios'))
                 run.assert_not_called()
-            self.assertEqual(marker.read_bytes(), b'old product')
-
-            def fail(*args, **kwargs):
-                self.assertFalse(marker.exists())
-                marker.parent.mkdir(parents=True)
-                marker.write_bytes(b'partial product')
-                return SimpleNamespace(returncode=7)
 
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', side_effect=fail):
+                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=7)):
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'ios'))
-            self.assertEqual(marker.read_bytes(), b'old product')
 
-    def test_interrupted_cook_restores_previous_products(self):
+    def test_shader_failure_fails_run_cook(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
-            marker = project / 'products/common/old.bin'
-            marker.parent.mkdir(parents=True)
-            marker.write_bytes(b'previous')
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', side_effect=KeyboardInterrupt), \
-                    self.assertRaises(KeyboardInterrupt):
-                PACKAGE.run_cook(Path('/engine'), project, 'macos')
-            self.assertEqual(marker.read_bytes(), b'previous')
-
-    def test_shader_failure_restores_previous_complete_products(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            project = Path(temporary)
-            marker = project / 'products/common/old.bin'
-            marker.parent.mkdir(parents=True)
-            marker.write_bytes(b'previous')
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
                     mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)), \
                     mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=False):
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'platform': 'macos'}))
-            self.assertEqual(marker.read_bytes(), b'previous')
 
     def test_layered_world_scenes_are_selected_and_cooked_through_unified_asset_tool(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary).resolve()
             source = project / 'assets/scenes/main.world'
@@ -175,22 +181,45 @@ class NativePackageArtifactTest(unittest.TestCase):
                 'defaultPrim': '/Crate',
                 'prims': {},
             }), encoding='utf-8')
-            worlds, _, error = PACKAGE.collect_world_documents(project, {})
-            self.assertIsNone(error)
-            self.assertEqual(worlds, [source])
-            _, _, explicit_sublayer_error = PACKAGE.collect_world_documents(
-                project, {'worlds': ['scenes/layers/main/base.layer.world']})
-            self.assertIsNotNone(explicit_sublayer_error)
-            _, _, explicit_prefab_error = PACKAGE.collect_world_documents(
-                project, {'worlds': ['prefabs/crate.prefab.world']})
-            self.assertIsNotNone(explicit_prefab_error)
+            payload_layer = project / 'assets/prefabs/crate.payload.world'
+            payload_layer.write_text(json.dumps({
+                'skySceneVersion': 1,
+                'role': 'prefab',
+                'defaultPrim': '/Crate',
+                'prims': {},
+            }), encoding='utf-8')
+
+            cooked = project / 'Intermediate/cooked/macos'
+            main_entry = _write_world_product(cooked, 'scenes/main.world')
+            (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([main_entry]))
+
+            # Auto-discovery picks only primary scenes/main.world and skips all auxiliary layers/prefabs/payloads.
+            out = Path(temporary) / 'out'
+            res = subprocess.run([
+                str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked), '--out', str(out)
+            ], cwd=str(tool.parent), capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([e['path'] for e in parse_asset_catalog((out / 'products/catalog.bin').read_bytes())],
+                             ['scenes/main.world'])
+
+            # Explicit selection of sublayer/prefab/payload is rejected by C++ AssetTool pack.
+            for aux in ('scenes/layers/main/base.layer.world', 'prefabs/crate.prefab.world', 'prefabs/crate.payload.world'):
+                bad = subprocess.run([
+                    str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                    '--world', aux, '--out', str(Path(temporary) / 'bad')
+                ], cwd=str(tool.parent), capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0, aux)
+
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True), \
+                    mock.patch.object(PACKAGE, 'prepare_shader_products', return_value=True) as shaders, \
                     mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as processes:
-                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'worlds': ['scenes/main.world']}))
+                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'platform': 'macos', 'worlds': ['scenes/main.world']}))
+                shaders.assert_called_once()
+                self.assertEqual(shaders.call_args.kwargs.get('cook_assets'), True)
+                processes.assert_not_called()
+                self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'macos'))
                 self.assertEqual(processes.call_count, 1)
                 self.assertIn('--cook-all', processes.call_args.args[0])
-                self.assertNotIn('--exclude-extension', processes.call_args.args[0])
 
     def test_every_platform_stops_before_shader_staging_and_native_build_after_cook_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -198,23 +227,22 @@ class NativePackageArtifactTest(unittest.TestCase):
             for platform in ('android', 'ios', 'macos'):
                 with self.subTest(platform=platform), \
                         mock.patch.object(PACKAGE, 'instantiate_template'), \
-                        mock.patch.object(PACKAGE, 'stage_configs', return_value=True), \
                         mock.patch.object(PACKAGE, 'find_apple_app', return_value=None), \
                         mock.patch.object(PACKAGE, 'prepare_ios_orientation', return_value='-DSKY_IOS_INFO_PLIST=unused'), \
                         mock.patch.object(PACKAGE, 'run_cook', return_value=False), \
                         mock.patch.object(PACKAGE, 'prepare_shader_products') as shaders, \
-                        mock.patch.object(PACKAGE, 'stage_bundles') as bundles, \
+                        mock.patch.object(PACKAGE, 'deploy_runtime_resources') as deploy, \
                         mock.patch.object(PACKAGE, 'run_cmake_preset') as native, \
                         mock.patch.object(PACKAGE, 'package_android') as android, \
                         mock.patch.object(PACKAGE, 'collect_apple_package') as apple:
                     result = PACKAGE._prepare(Path('/engine'), project, {'platform': platform, 'signing': 'off'},
                                               {'{{PROJECT_NAME}}': 'Smoke'}, {}, True)
                     self.assertEqual(result, 1)
-                    for step in (shaders, bundles, native, android, apple):
+                    for step in (shaders, deploy, native, android, apple):
                         step.assert_not_called()
 
     @unittest.skipIf(os.name == 'nt', 'requires unprivileged symlink creation')
-    def test_full_cook_retires_a_products_alias_without_deleting_its_target(self):
+    def test_full_cook_preserves_project_products_alias_and_cooks_to_intermediate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             project, external = root / 'project', root / 'external'
@@ -224,31 +252,39 @@ class NativePackageArtifactTest(unittest.TestCase):
             marker.write_bytes(b'external product')
             (project / 'products').symlink_to(external, target_is_directory=True)
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
+                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as processes:
                 self.assertTrue(PACKAGE.run_cook(Path('/engine'), project, 'ios'))
-            self.assertFalse((project / 'products').exists())
+                cmd = processes.call_args.args[0]
+                self.assertIn('--cook-all', cmd)
+                self.assertIn('--target', cmd)
+                self.assertIn('ios', cmd)
+            self.assertTrue((project / 'products').is_symlink())
             self.assertEqual(marker.read_bytes(), b'external product')
 
     def test_repackage_removes_deleted_configs_and_unselected_products(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
-            (project / 'configs/removed.json').write_text('{}')
-            PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
-            (project / 'configs/removed.json').unlink()
-            (resources / 'products/old_bundle').mkdir()
-            archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
+            (project / 'configs/removed.json').write_text('{}', encoding='utf-8')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
+                (project / 'configs/removed.json').unlink()
+                (resources / 'products/old_bundle').mkdir(parents=True, exist_ok=True)
+                archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
             with zipfile.ZipFile(archive) as output:
                 self.assertNotIn('Payload/Smoke.app/configs/removed.json', output.namelist())
                 self.assertFalse(any('/old_bundle' in name for name in output.namelist()))
 
     def test_shipping_retires_development_sources_and_compiler_files_from_a_reused_app(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             (resources / 'assets/shaders').mkdir(parents=True)
-            (resources / 'assets/shaders/Main.slang').write_text('source')
+            (resources / 'assets/shaders/Main.slang').write_text('source', encoding='utf-8')
             for name in ('libslang-compiler.dylib', 'libAurora.ShaderCompiler.dylib', 'libKeep.dylib'):
                 (app / 'Contents/MacOS' / name).write_bytes(b'library')
-            archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
             with zipfile.ZipFile(archive) as output:
                 self.assertFalse(any(name.endswith('.slang') or 'slang-compiler' in name or 'Aurora.ShaderCompiler' in name
                                      for name in output.namelist()))
@@ -276,10 +312,14 @@ class NativePackageArtifactTest(unittest.TestCase):
         preset = {'packing': 'static', 'cacheVariables': {'SKY_BUILD_TEST': False},
                   'compileDefinitions': ['NAME=$value'], 'compileFlags': ['-Wall'],
                   'extraConfigureArgs': ['-DEXTRA=with space']}
+        engine_path = Path("/engine's path\\root")
         with mock.patch.dict(os.environ, {'SKY_3RD_PATH': '/deps with space'}):
-            result = PACKAGE.android_cmake_args(Path("/engine's path\\root"), preset)
-        self.assertIn("'-DSKY_ENGINE_ROOT=/engine\\'s path\\\\root'", result)
+            result = PACKAGE.android_cmake_args(engine_path, preset)
+        expected_engine = str(engine_path).replace('\\', '\\\\').replace("'", "\\'")
+        self.assertIn("'-DSKY_ENGINE_ROOT=" + expected_engine + "'", result)
         self.assertIn("'-DSKY_MODULE_PACKAGING=static'", result)
+        self.assertIn("'-DSKY_DEVELOP=OFF'", result)
+        self.assertIn("'-DSKY_BUILD_TOOL=OFF'", result)
         self.assertIn("'-DSKY_BUILD_TEST=OFF'", result)
         self.assertIn("'-DSKY_EXTRA_CXX_DEFINITIONS=NAME=$value'", result)
         self.assertIn("'-DSKY_EXTRA_CXX_FLAGS=-Wall'", result)
@@ -305,13 +345,13 @@ class NativePackageArtifactTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             assets = root / 'assets'
+            uid = '11111111-2222-4333-8444-555555555555'
             records = {
-                'products/common/product.index': b'{"path":"main.world","id":"11111111-2222-4333-8444-555555555555"}\n',
-                'products/common/11/11111111-2222-4333-8444-555555555555.bin': product_bytes(
-                    '11111111-2222-4333-8444-555555555555', b'World\0binary payload'),
+                'products/catalog.bin': asset_catalog_bytes([{'uuid': uid, 'type': 'World', 'path': 'main.world'}]),
+                f'products/11/{uid}.bin': product_bytes(uid, b'World\0binary payload'),
             }
             ignored = {'.git/config': b'ignored', '.hidden.bin': b'ignored', '.hidden/nested.bin': b'ignored',
-                       'products/common/11/.hidden.bin': b'ignored', 'backup.bin~': b'ignored'}
+                       'products/11/.hidden.bin': b'ignored', 'backup.bin~': b'ignored'}
             for relative, data in {**records, **ignored}.items():
                 target = assets / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -349,184 +389,176 @@ class NativePackageArtifactTest(unittest.TestCase):
         (engine / 'configs/modules_game.json').write_text('{"modules": []}', encoding='utf-8')
         (project / 'configs').mkdir(parents=True)
         (project / 'configs/modules_game.json').write_text('{"modules": [{"name": "Smoke", "dependencies": []}]}', encoding='utf-8')
-        (project / 'products/common').mkdir(parents=True)
-        (project / 'products/common/asset.bin').write_bytes(b'cooked')
+        cooked = project / 'Intermediate/cooked' / platform
+        cooked.mkdir(parents=True)
+        (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([]))
+        write_valid_shader_distribution(project / 'Intermediate/shaders' / platform, platform, ['metal'], platform)
         return engine, project, app, resources
 
     def test_ios_archive_contains_payload_resources_and_executable_mode(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
             world = project / 'assets/scenes/lighting.world'
             world.parent.mkdir(parents=True)
-            content = b'{"actors": [{"name": "Cube"}], "assetRoots": []}\n'
-            world.write_bytes(content)
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
+            world.write_text('{"actors": [], "assetRoots": []}\n', encoding='utf-8')
+            cooked = project / 'Intermediate/cooked/ios'
+            entry = _write_world_product(cooked, 'scenes/lighting.world')
+            (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
                 archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
             self.assertTrue(archive.name.endswith('-unsigned.ipa'))
             with zipfile.ZipFile(archive) as output:
-                self.assertEqual(output.read('Payload/Smoke.app/products/common/asset.bin'), b'cooked')
+                uid = entry['uuid']
+                self.assertIn(f'Payload/Smoke.app/products/{uid[:2]}/{uid}.bin', output.namelist())
+                self.assertIn('Payload/Smoke.app/products/catalog.bin', output.namelist())
+                self.assertNotIn('Payload/Smoke.app/products/bundles.json', output.namelist())
+                self.assertNotIn('Payload/Smoke.app/products/asset-roots.json', output.namelist())
                 self.assertFalse(any(name.endswith('.world') for name in output.namelist()))
-                roots = json.loads(output.read('Payload/Smoke.app/products/asset-roots.json'))
-                self.assertEqual(roots['roots'], [{'path': 'scenes/lighting.world', 'type': 'World'}])
                 self.assertEqual(json.loads(output.read('Payload/Smoke.app/configs/modules_game.json')),
                                  {'modules': [{'name': 'Smoke', 'dependencies': []}]})
-                self.assertTrue(output.getinfo('Payload/Smoke.app/Smoke').external_attr >> 16 & stat.S_IXUSR)
+                if os.name != 'nt':
+                    self.assertTrue(output.getinfo('Payload/Smoke.app/Smoke').external_attr >> 16 & stat.S_IXUSR)
             self.assertFalse((project / 'build/ios/bin/products').exists())
 
-    def test_package_keeps_flat_products_and_index_without_publication_scratch_files(self):
+    def test_package_keeps_flat_products_and_catalog_without_publication_scratch_files(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temporary:
             engine, project, _, _ = self.make_app(Path(temporary), 'ios')
-            bundle = project / 'products/common'
-            identity = '11111111-2222-4333-8444-555555555555'
-            records = {
-                'product.index': ('{"path":"main.world","id":"' + identity + '"}\n').encode('utf-8'),
-                '11/' + identity + '.bin': product_bytes(identity, b'cooked binary payload'),
-            }
+            (project / 'assets').mkdir(parents=True)
+            (project / 'assets/main.world').write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
+            cooked = project / 'Intermediate/cooked/ios'
+            uid = '11111111-2222-4333-8444-555555555555'
+            entry = _write_world_product(cooked, 'main.world', uid=uid)
+            (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
             scratch = {
                 'product.lock': b'lock',
-                'product.index.abandoned.tmp': b'partial index',
-                '11/' + identity + '.bin.abandoned.tmp': b'partial product',
+                'catalog.bin.abandoned.tmp': b'partial catalog',
+                f'11/{uid}.bin.abandoned.tmp': b'partial product',
             }
-            for relative, data in {**records, **scratch}.items():
-                path = bundle / relative
+            for relative, data in scratch.items():
+                path = cooked / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-            archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
             with zipfile.ZipFile(archive) as output:
-                prefix = 'Payload/Smoke.app/products/common/'
-                for relative, data in records.items():
-                    self.assertEqual(output.read(prefix + relative), data)
+                prefix = 'Payload/Smoke.app/products/'
+                self.assertIn(prefix + 'catalog.bin', output.namelist())
+                self.assertIn(prefix + f'11/{uid}.bin', output.namelist())
                 for relative in scratch:
                     self.assertNotIn(prefix + relative, output.namelist())
             for relative, data in scratch.items():
-                self.assertEqual((bundle / relative).read_bytes(), data)
+                self.assertEqual((cooked / relative).read_bytes(), data)
 
-    def test_worlds_use_cooked_products_and_audit_logical_source_paths(self):
+    def test_worlds_selection_symlinks_default_world_and_rejection_in_cpp_pack(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
+            root = Path(temp)
+            project = root / 'project'
             assets = project / 'assets'
             (assets / 'scenes').mkdir(parents=True)
-            documents = {
-                'main.world': b'{"actors": [], "assetRoots": []}\n',
-                'scenes/lighting.world': b'{\n  "actors": [{"name": "Cube"}], "assetRoots": []\n}\n',
-            }
-            for path, content in documents.items():
-                (assets / path).write_bytes(content)
-            (assets / 'notes.json').write_text('not a World document', encoding='utf-8')
-            destination = Path(temp) / 'staged/products'
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as audit:
-                self.assertEqual(PACKAGE.stage_bundles(project, {}, destination), ['common'])
-            audit.assert_called_once()
-            self.assertFalse(list(destination.rglob('*.world')))
-            roots = json.loads((destination / 'asset-roots.json').read_text())
-            self.assertEqual(roots['roots'], [{'path': path, 'type': 'World'} for path in sorted(documents)])
+            (assets / 'shared').mkdir(parents=True)
+            (assets / 'main.world').write_text('{"actors": [], "assetRoots": []}\n', encoding='utf-8')
+            (assets / 'scenes/lighting.world').write_text('{"actors": [], "assetRoots": []}\n', encoding='utf-8')
+            (assets / 'notes.json').write_text('not a World', encoding='utf-8')
+            cooked = project / 'Intermediate/cooked/ios'
+            e_main = _write_world_product(cooked, 'main.world')
+            e_light = _write_world_product(cooked, 'scenes/lighting.world')
+            (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([e_main, e_light]))
 
-    def test_explicit_world_selection_drives_staging_and_dependency_audit_together(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
-            assets = project / 'assets'
-            (assets / 'scenes').mkdir(parents=True)
-            reference = {'uuid': '11111111-2222-4333-8444-555555555555', 'type': 'AuroraMaterial'}
-            selected = assets / 'scenes/selected.world'
-            content = json.dumps({'actors': [], 'assetRoots': [reference]}).encode('utf-8')
-            selected.write_bytes(content)
-            (assets / 'unselected.world').write_text('{"actors": []}', encoding='utf-8')
-            destination = Path(temp) / 'staged/products'
-            (destination / 'worlds').mkdir(parents=True)
-            (destination / 'worlds/removed.world').write_text('old package', encoding='utf-8')
-            preset = {'worlds': ['scenes/selected.world', 'scenes/selected.world']}
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as audit:
-                self.assertEqual(PACKAGE.stage_bundles(project, preset, destination), ['common'])
-            audit.assert_called_once()
-            self.assertFalse(list(destination.rglob('*.world')))
-            manifest = json.loads((destination / 'asset-roots.json').read_text(encoding='utf-8'))
-            self.assertEqual(manifest['roots'], [{'path': 'scenes/selected.world', 'type': 'World'}])
+            # Auto-discovers both primary worlds; ships zero authoring .world JSON.
+            out_all = root / 'out_all'
+            res = subprocess.run([
+                str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked), '--out', str(out_all)
+            ], cwd=str(tool.parent), capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse(list(out_all.rglob('*.world')))
+            self.assertEqual({e['path'] for e in parse_asset_catalog((out_all / 'products/catalog.bin').read_bytes())},
+                             {'main.world', 'scenes/lighting.world'})
 
-    @unittest.skipIf(os.name == 'nt', 'requires unprivileged symlink creation')
-    def test_internal_world_symlink_keeps_its_selected_logical_identity(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
-            assets = project / 'assets'
-            (assets / 'scenes').mkdir(parents=True)
-            (assets / 'shared').mkdir()
-            (assets / 'shared/main.world').write_text('{"actors": [], "assetRoots": []}')
-            (assets / 'scenes/start.world').symlink_to(assets / 'shared/main.world')
-            destination = Path(temp) / 'staged/products'
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
-                self.assertEqual(PACKAGE.stage_bundles(project, {'worlds': ['scenes\\start.world']}, destination), ['common'])
-            roots = json.loads((destination / 'asset-roots.json').read_text())
-            self.assertEqual(roots['roots'], [{'path': 'scenes/start.world', 'type': 'World'}])
+            # Explicit --world selection prunes unselected worlds.
+            out_sel = root / 'out_sel'
+            res = subprocess.run([
+                str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                '--world', 'scenes/lighting.world', '--world', 'scenes/lighting.world', '--out', str(out_sel)
+            ], cwd=str(tool.parent), capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([e['path'] for e in parse_asset_catalog((out_sel / 'products/catalog.bin').read_bytes())],
+                             ['scenes/lighting.world'])
+
+            # Missing defaultScene from selection fails before mutating output.
+            (project / 'Game.skyproj').write_text(json.dumps({'defaultScene': 'main.world'}), encoding='utf-8')
+            preserved = root / 'preserved'
+            preserved.mkdir()
+            marker = preserved / 'previous.bin'
+            marker.write_bytes(b'previous package')
+            fail_def = subprocess.run([
+                str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                '--world', 'scenes/lighting.world', '--out', str(preserved)
+            ], cwd=str(tool.parent), capture_output=True, text=True)
+            self.assertNotEqual(fail_def.returncode, 0)
+            self.assertEqual(marker.read_bytes(), b'previous package')
+
+            # Escape/missing world selection fails cleanly.
+            for bad_world in ('../outside.world', 'missing.world'):
+                bad = subprocess.run([
+                    str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                    '--world', bad_world, '--out', str(preserved)
+                ], cwd=str(tool.parent), capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(marker.read_bytes(), b'previous package')
+
+            # Internal symlink keeps logical identity; escaping symlink is rejected.
+            if os.name != 'nt':
+                (assets / 'shared/target.world').write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
+                (assets / 'scenes/start.world').symlink_to(assets / 'shared/target.world')
+                e_start = _write_world_product(cooked, 'scenes/start.world')
+                (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([e_main, e_light, e_start]))
+                (project / 'Game.skyproj').unlink()
+                out_link = root / 'out_link'
+                ok_link = subprocess.run([
+                    str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                    '--world', 'scenes\\start.world', '--out', str(out_link)
+                ], cwd=str(tool.parent), capture_output=True, text=True)
+                self.assertEqual(ok_link.returncode, 0, ok_link.stdout + ok_link.stderr)
+                self.assertEqual([e['path'] for e in parse_asset_catalog((out_link / 'products/catalog.bin').read_bytes())],
+                                 ['scenes/start.world'])
+
+                outside = root / 'outside.world'
+                outside.write_text('{"actors": []}', encoding='utf-8')
+                (assets / 'escape.world').symlink_to(outside)
+                bad_link = subprocess.run([
+                    str(tool.resolve()), 'pack', '--project', str(project), '--cooked', str(cooked),
+                    '--out', str(root / 'out_escape')
+                ], cwd=str(tool.parent), capture_output=True, text=True)
+                self.assertNotEqual(bad_link.returncode, 0)
 
     def test_missing_cooked_world_rejects_package_instead_of_shipping_authoring_json(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, _ = self.make_app(Path(temp), 'ios')
             (project / 'assets').mkdir()
-            (project / 'assets/main.world').write_text('{"actors": [], "assetRoots": []}')
-            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=Path('/engine/AssetTool')), \
-                    mock.patch.object(PACKAGE.subprocess, 'run', return_value=SimpleNamespace(returncode=1)):
+            (project / 'assets/main.world').write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
+            # catalog.bin is empty -> missing cooked world must fail packaging.
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
                 self.assertIsNone(PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke'))
             self.assertFalse(list((project / 'build/ios').glob('*.ipa')))
             self.assertFalse(list(app.rglob('*.world')))
 
-    def test_default_world_must_be_selected_before_replacing_package_products(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
-            (project / 'assets').mkdir(parents=True)
-            for name in ('default', 'other'):
-                (project / ('assets/' + name + '.world')).write_text('{"actors": [], "assetRoots": []}')
-            (project / 'Game.skyproj').write_text('{"defaultScene": "default.world"}')
-            destination = Path(temp) / 'staged/products'
-            destination.mkdir(parents=True)
-            marker = destination / 'previous.bin'
-            marker.write_bytes(b'previous package')
-            self.assertIsNone(PACKAGE.stage_bundles(project, {'worlds': ['other.world']}, destination))
-            self.assertEqual(marker.read_bytes(), b'previous package')
-
-    def test_world_selection_rejects_escape_missing_and_invalid_documents_before_staging(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
-            assets = project / 'assets'
-            assets.mkdir(parents=True)
-            outside = project / 'outside.world'
-            outside.write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
-            (assets / 'legacy.world').write_text('{"actors": []}', encoding='utf-8')
-            (assets / 'invalid.world').write_text('{"assetRoots": [{"uuid": 3, "type": "Mesh"}]}', encoding='utf-8')
-            destination = Path(temp) / 'staged/products'
-            destination.mkdir(parents=True)
-            marker = destination / 'keep.bin'
-            marker.write_bytes(b'previous package')
-            for path in ('../outside.world', str(outside), 'missing.world', 'legacy.world', 'invalid.world'):
-                with self.subTest(path=path):
-                    self.assertIsNone(PACKAGE.stage_bundles(project, {'worlds': [path]}, destination))
-                    self.assertEqual(marker.read_bytes(), b'previous package')
-
     @unittest.skipIf(os.name == 'nt', 'requires unprivileged symlink creation')
-    def test_world_symlink_cannot_escape_the_project_assets(self):
-        with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp) / 'project'
-            assets = project / 'assets'
-            assets.mkdir(parents=True)
-            outside = Path(temp) / 'outside.world'
-            outside.write_text('{"assetRoots": []}', encoding='utf-8')
-            (assets / 'linked.world').symlink_to(outside)
-            destination = Path(temp) / 'staged/products'
-            self.assertIsNone(PACKAGE.stage_bundles(project, {}, destination))
-            self.assertFalse(destination.exists())
-
     def test_macos_archive_preserves_framework_links_and_bundle_layout(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             executable_directory = app / 'Contents/MacOS'
             (executable_directory / 'library.1.dylib').write_bytes(b'library')
             (executable_directory / 'library.dylib').symlink_to('library.1.dylib')
-            archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
             with zipfile.ZipFile(archive) as output:
                 self.assertIn('Smoke.app/Contents/Info.plist', output.namelist())
-                self.assertIn('Smoke.app/Contents/Resources/products/bundles.json', output.namelist())
+                self.assertIn('Smoke.app/Contents/Resources/products/catalog.bin', output.namelist())
                 self.assertIn('Smoke.app/Contents/Resources/configs/modules_game.json', output.namelist())
                 self.assertIn('Smoke.app/Contents/MacOS/Smoke', output.namelist())
                 self.assertFalse(any(name.startswith('Smoke.app/Contents/MacOS/' + root)
@@ -536,6 +568,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertEqual(output.read(link), b'library.1.dylib')
 
     def test_macos_collection_retires_legacy_generated_data_without_touching_code_or_sources(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             executable_directory = app / 'Contents/MacOS'
@@ -548,13 +581,14 @@ class NativePackageArtifactTest(unittest.TestCase):
             source = project / 'assets/owned.txt'
             source.parent.mkdir()
             source.write_bytes(b'project source')
-            archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'macos'}, 'Smoke')
             self.assertEqual(runtime.read_bytes(), b'runtime code')
             self.assertEqual(source.read_bytes(), b'project source')
             self.assertFalse((executable_directory / 'products').exists())
             self.assertFalse((executable_directory / 'configs').exists())
             self.assertFalse((executable_directory / 'assets').exists())
-            self.assertTrue((resources / 'products/bundles.json').is_file())
+            self.assertTrue((resources / 'products/catalog.bin').is_file())
             with zipfile.ZipFile(archive) as output:
                 self.assertNotIn('Smoke.app/Contents/MacOS/products/old.bin', output.namelist())
 
@@ -582,11 +616,14 @@ class NativePackageArtifactTest(unittest.TestCase):
             source.mkdir()
             (source / 'build.gradle').write_text('arguments {{ANDROID_CMAKE_ARGUMENTS}}', encoding='utf-8')
             tokens = PACKAGE.base_tokens({'name': 'Smoke'})
-            tokens['{{ANDROID_CMAKE_ARGUMENTS}}'] = PACKAGE.android_cmake_args(Path('/引擎'), {})
+            engine_unicode = Path('/引擎')
+            tokens['{{ANDROID_CMAKE_ARGUMENTS}}'] = PACKAGE.android_cmake_args(engine_unicode, {})
             PACKAGE.instantiate_template(source, destination, tokens)
-            self.assertIn('/引擎', (destination / 'build.gradle').read_text(encoding='utf-8'))
+            expected_unicode = str(engine_unicode).replace('\\', '\\\\')
+            self.assertIn(expected_unicode, (destination / 'build.gradle').read_text(encoding='utf-8'))
 
     def test_native_ide_deploy_stages_shader_products_without_loading_the_compiler(self):
+        tool = self._asset_tool()
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
             (project / 'Smoke.skyproj').write_text('{"name":"Smoke"}', encoding='utf-8')
@@ -596,24 +633,24 @@ class NativePackageArtifactTest(unittest.TestCase):
                 {'name': 'Aurora.ShaderCompiler', 'dependencies': []},
                 {'name': 'Smoke', 'dependencies': ['Aurora.ShaderCompiler']}
             ]}), encoding='utf-8')
-            distribution = project / 'products/shaders/Smoke-ios'
-            (distribution / 'metal').mkdir(parents=True)
-            (distribution / 'distribution.json').write_text(json.dumps({'formatVersion': 2, 'platform': 'ios', 'targets': ['metal'],
-                'environments': target_environments('ios', ['metal'])[0]}), encoding='utf-8')
-            (distribution / 'metal/index.bin').write_bytes(b'cooked shader index')
+            distribution = project / 'Intermediate/shaders/Smoke-ios'
+            write_valid_shader_distribution(distribution, 'ios', ['metal'], 'Smoke-ios')
             args = SimpleNamespace(engine=str(engine), project=str(project), distribution='Smoke-ios',
                                    destination=str(resources), development=False)
-            self.assertEqual(PACKAGE.cmd_stage_runtime(args), 0)
-            self.assertEqual((resources / 'products/shaders/metal/index.bin').read_bytes(), b'cooked shader index')
+            with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
+                self.assertEqual(PACKAGE.cmd_stage_runtime(args), 0)
+            self.assertEqual((resources / 'products/shaders/metal/index.bin').read_bytes(), empty_shader_index_bytes())
             self.assertEqual(json.loads((resources / 'configs/modules_game.json').read_text())['modules'],
                              [{'name': 'Smoke', 'dependencies': []}])
             self.assertEqual(len(json.loads(startup.read_text())['modules']), 2)
 
     def test_apple_products_are_cooked_before_the_ide_build_deploy_runs(self):
         events = []
+
         def cook(engine, project, platform, preset):
             events.append('assets')
             return PACKAGE.prepare_shader_products(engine, project, preset)
+
         with mock.patch.object(PACKAGE, 'prepare_ios_orientation', return_value='-DSKY_IOS_INFO_PLIST=unused'), \
                 mock.patch.object(PACKAGE, 'run_cook', side_effect=cook), \
                 mock.patch.object(PACKAGE, 'prepare_shader_products', side_effect=lambda *args: events.append('shaders') or True), \
@@ -633,6 +670,8 @@ class NativePackageArtifactTest(unittest.TestCase):
             self.assertIn('if (!' + str(development).lower() + ')', text)
             self.assertIn('**/libAurora.ShaderCompiler.so', text)
             self.assertIn('**/libslang*.so', text)
+            self.assertIn('**/libAurora.Cook.so', text)
+            self.assertIn('**/lib*.Builder*.so', text)
             self.assertNotIn('merge${variantTaskName}Assets', text)
 
     def test_static_shipping_registration_omits_the_compiler_factory(self):
@@ -648,6 +687,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 'set(SKY_MODULE_PACKAGING static)\n'
                 'add_executable(Launcher main.cpp)\n'
                 'add_library(Aurora.Render INTERFACE)\nadd_library(Aurora.ShaderCompiler INTERFACE)\n'
+                'set_property(GLOBAL PROPERTY Launcher_DEP Aurora.Render Aurora.ShaderCompiler)\n'
                 'set_property(GLOBAL PROPERTY SKY_STATIC_MODULE_TARGETS Aurora.Render Aurora.ShaderCompiler)\n'
                 + registration, encoding='utf-8')
             for development in ('OFF', 'ON'):
@@ -660,6 +700,7 @@ class NativePackageArtifactTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires native Apple bundle generation')
     def test_building_only_the_launcher_deploys_products_inside_the_new_bundle(self):
+        self._asset_tool()
         template = (PACKAGE.REPO_ROOT / 'engine/templates/game/native/CMakeLists.txt').read_text()
         defaults = template[template.index('set(_sky_deploy_resources_default ON)'):
                             template.index('set(_sky_project_native_directory')]
@@ -670,11 +711,8 @@ class NativePackageArtifactTest(unittest.TestCase):
             shutil.rmtree(app)
             (project / 'Smoke.skyproj').write_text('{"name":"Smoke"}', encoding='utf-8')
             (project / 'export_presets.json').write_text('[{"name":"Smoke-macos","platform":"macos"}]', encoding='utf-8')
-            distribution = project / 'products/shaders/Smoke-macos'
-            (distribution / 'metal').mkdir(parents=True)
-            (distribution / 'distribution.json').write_text(json.dumps({'formatVersion': 2, 'platform': 'macos', 'targets': ['metal'],
-                'environments': target_environments('macos', ['metal'])[0]}), encoding='utf-8')
-            (distribution / 'metal/index.bin').write_bytes(b'shader index')
+            distribution = project / 'Intermediate/shaders/Smoke-macos'
+            write_valid_shader_distribution(distribution, 'macos', ['metal'], 'Smoke-macos')
             native = project / 'native'
             native.mkdir()
             (native / 'main.c').write_text('int main(void) { return 0; }\n')
@@ -691,7 +729,7 @@ class NativePackageArtifactTest(unittest.TestCase):
             subprocess.run(['cmake', '--build', str(project / 'cmake'), '--target', 'Launcher'],
                            check=True, capture_output=True, text=True)
             self.assertTrue((app / 'Contents/MacOS/Smoke').is_file())
-            self.assertEqual((resources / 'products/shaders/metal/index.bin').read_bytes(), b'shader index')
+            self.assertEqual((resources / 'products/shaders/metal/index.bin').read_bytes(), empty_shader_index_bytes())
 
 
 if __name__ == '__main__':

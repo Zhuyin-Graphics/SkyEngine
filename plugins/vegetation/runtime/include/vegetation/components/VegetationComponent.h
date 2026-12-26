@@ -8,10 +8,8 @@
 #include <framework/world/Component.h>
 
 #include <vegetation/VegetationAsset.h>
+#include <vegetation/VegetationComponentData.h>
 #include <vegetation/VegetationTypes.h>
-
-#include <framework/asset/AssetRef.h>
-#include <core/util/Uuid.h>
 
 namespace sky {
     class SerializationContext;
@@ -20,20 +18,6 @@ namespace sky {
 namespace sky::vegetation {
 
     class VegetationSystem;
-
-    // Logic-only vegetation component data: asset/source references, seed, density/LOD and streaming
-    // parameters. No render types.
-    struct VegetationComponentData {
-        AssetRef<VegetationAsset> vegetationAsset;
-        Uuid                      source;
-        uint32_t seed                 = 0;
-        float    pointsPerSquareMeter = 1.f;
-        float    loadRadius           = 64.f;
-        float    unloadRadius         = 96.f;
-        uint32_t loadBudget           = 8;
-
-        static void Reflect(SerializationContext *context);
-    };
 
     class VegetationComponent : public ComponentAdaptor<VegetationComponentData> {
     public:

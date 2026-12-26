@@ -104,7 +104,7 @@ namespace {
             directory = temporary / ("sky-animation-modules-" + Uuid::Create().ToString());
             products  = new NativeFileSystem(FilePath(directory / "products"));
             bundle    = Uuid::Create().ToString();
-            AssetManager::Get()->AddAssetProductBundle(new HashedAssetBundle(products, bundle));
+            AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(products, bundle));
             return true;
         }
 
@@ -140,6 +140,8 @@ namespace {
 
         void UseSourceCatalog()
         {
+            std::error_code ec;
+            std::filesystem::create_directories(directory / "sources", ec);
             sources       = new NativeFileSystem(FilePath(directory / "sources"));
             auto *catalog = AssetDataBase::Get();
             catalog->SetWorkSpaceFs(sources);
@@ -268,7 +270,7 @@ TEST(AnimationModules, MetadataOnlyCookBuildsSkeletonAnimClipAndGraphWithoutRunt
         AssetBuildRequest request;
         request.file      = products.sources->OpenFile(info->path);
         request.assetInfo = info;
-        request.bundle = request.target = products.bundle;
+        request.target = products.bundle;
         AssetBuildResult result{};
         builder->Request(request, result);
         ASSERT_EQ(result.retCode, AssetBuildRetCode::SUCCESS) << result.error;

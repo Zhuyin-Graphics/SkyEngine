@@ -1,6 +1,5 @@
 //
-// Aurora cook module: registers the aurora asset builders with the framework
-// offline builder (replaces the former SkyRender.Builder module).
+// Aurora cook module: registers aurora asset builders and reflected cook settings.
 //
 
 #include <aurora/cook/image/AuroraImageBuilder.h>
@@ -12,21 +11,12 @@
 #include <aurora/cook/mesh/AuroraProceduralMeshBuilder.h>
 #include <aurora/cook/mesh/AuroraSkinRigBuilder.h>
 #include <aurora/cook/mesh/MeshAuthoringCompiler.h>
+#include <aurora/cook/mesh/MeshBuildConfig.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/interface/IModule.h>
-#include <framework/serialization/SerializationContext.h>
 #include <physics/softbody/IMeshAuthoringCompiler.h>
 
 namespace sky::aurora {
-
-    namespace {
-        std::shared_ptr<cook::MeshBuildPresets> DefinitionMeshPresets()
-        {
-            // This module is process-resident; builders and recreated sessions share its definition state.
-            static const auto presets = std::make_shared<cook::MeshBuildPresets>();
-            return presets;
-        }
-    } // namespace
 
     class AuroraCookModule : public IModule {
     public:
@@ -47,11 +37,12 @@ namespace sky::aurora {
     void AuroraCookModule::RegisterMeta()
     {
         cook::RegisterImageCookSettings();
+        cook::RegisterMeshCookSettings();
 
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraImageBuilder());
-        AssetBuilderManager::Get()->RegisterBuilder(new AuroraMeshBuilder(DefinitionMeshPresets()));
-        AssetBuilderManager::Get()->RegisterBuilder(new AuroraProceduralMeshBuilder(DefinitionMeshPresets()));
-        AssetBuilderManager::Get()->RegisterBuilder(new AuroraSkinRigBuilder(DefinitionMeshPresets()));
+        AssetBuilderManager::Get()->RegisterBuilder(new AuroraMeshBuilder());
+        AssetBuilderManager::Get()->RegisterBuilder(new AuroraProceduralMeshBuilder());
+        AssetBuilderManager::Get()->RegisterBuilder(new AuroraSkinRigBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraMaterialInstanceBuilder());
         AssetBuilderManager::Get()->RegisterBuilder(new AuroraLodGroupBuilder());
@@ -59,7 +50,8 @@ namespace sky::aurora {
 
     bool AuroraCookModule::Init(const StartArguments &args)
     {
-        meshCompiler = cook::CreateMeshAuthoringCompiler(DefinitionMeshPresets());
+        (void)args;
+        meshCompiler = cook::CreateMeshAuthoringCompiler();
         if (!phy::MeshAuthoringCompilerRegistry::Get()->Register(meshCompiler)) {
             meshCompiler.reset();
             return false;
@@ -76,4 +68,4 @@ namespace sky::aurora {
     }
 
 } // namespace sky::aurora
-REGISTER_MODULE(sky::aurora::AuroraCookModule)
+REGISTER_MODULE_TAGGED(sky::aurora::AuroraCookModule)

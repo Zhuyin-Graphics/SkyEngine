@@ -1,11 +1,18 @@
 {
     "targets": [
         {
-            "name": "RecastNavigation",
+            "name": "RecastNavigation.Metadata",
             "dependencies": [
                 "Launcher",
                 "SandboxEditor",
                 "AssetTool"
+            ]
+        },
+        {
+            "name": "RecastNavigation",
+            "dependencies": [
+                "Launcher",
+                "SandboxEditor"
             ]
         },
         {

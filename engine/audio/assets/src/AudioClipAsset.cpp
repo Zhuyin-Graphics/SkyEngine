@@ -12,39 +12,22 @@
 namespace sky {
 
     namespace {
-
-        bool CanRead(BinaryInputArchive &archive, uint64_t bytes)
-        {
-            auto &stream = archive.GetStream().GetStream();
-            if (!archive.IsValid() || !stream) {
-                return false;
-            }
-            const auto position = stream.tellg();
-            stream.seekg(0, std::ios::end);
-            const auto end = stream.tellg();
-            stream.seekg(position);
-            return stream && position >= 0 && end >= position && bytes <= static_cast<uint64_t>(end - position);
-        }
-
-        bool ReadString(BinaryInputArchive &archive, std::string &value)
-        {
-            uint32_t size = 0;
-            archive.LoadValue(size);
-            if (!CanRead(archive, size)) {
-                archive.Invalidate();
-                return false;
-            }
-            value.resize(size);
-            archive.LoadValue(value.data(), size);
-            return archive.IsValid();
-        }
-
+        constexpr uint32_t MAX_AUDIO_STRING = 4096U;
     } // namespace
 
     void AudioClipData::Load(BinaryInputArchive &archive)
     {
         AudioClipData candidate;
-        if (!ReadString(archive, candidate.desc.source)) {
+        uint32_t      magic   = 0;
+        uint32_t      version = 0;
+        archive.LoadValue(magic);
+        archive.LoadValue(version);
+        if (!archive.IsValid() || magic != MAGIC || version != CURRENT_VERSION) {
+            archive.Invalidate();
+            return;
+        }
+
+        if (!archive.LoadStringBounded(candidate.desc.source, MAX_AUDIO_STRING)) {
             return;
         }
         uint32_t loadMode = 0;
@@ -54,50 +37,41 @@ namespace sky {
             return;
         }
         candidate.desc.loadMode = static_cast<AudioLoadMode>(loadMode);
-        if (!ReadString(archive, candidate.desc.defaultBus)) {
+        if (!archive.LoadStringBounded(candidate.desc.defaultBus, MAX_AUDIO_STRING)) {
             return;
         }
         archive.LoadValue(candidate.desc.loop);
         archive.LoadValue(candidate.desc.duration);
         archive.LoadValue(candidate.desc.channels);
         archive.LoadValue(candidate.desc.sampleRate);
+        archive.LoadValue(candidate.encodedOffset);
+        archive.LoadValue(candidate.encodedSize);
 
-        uint32_t size = 0;
-        archive.LoadValue(size);
-        if (!CanRead(archive, size)) {
+        if (!archive.IsValid() || candidate.encodedOffset > std::numeric_limits<uint64_t>::max() - candidate.encodedSize) {
             archive.Invalidate();
             return;
         }
-        candidate.rawData.storage.resize(size);
-        if (size > 0) {
-            archive.LoadValue(reinterpret_cast<char *>(candidate.rawData.storage.data()), size);
-        }
-        if (archive.IsValid()) {
-            *this = std::move(candidate);
-        }
+        *this = std::move(candidate);
     }
 
     void AudioClipData::Save(BinaryOutputArchive &archive) const
     {
-        if (static_cast<uint32_t>(desc.loadMode) >= static_cast<uint32_t>(AudioLoadMode::END) ||
-            desc.source.size() > std::numeric_limits<uint32_t>::max() || desc.defaultBus.size() > std::numeric_limits<uint32_t>::max() ||
-            rawData.storage.size() > std::numeric_limits<uint32_t>::max()) {
+        if (static_cast<uint32_t>(desc.loadMode) >= static_cast<uint32_t>(AudioLoadMode::END) || desc.source.size() > MAX_AUDIO_STRING ||
+            desc.defaultBus.size() > MAX_AUDIO_STRING || encodedOffset > std::numeric_limits<uint64_t>::max() - encodedSize) {
             archive.Invalidate();
             return;
         }
+        archive.SaveValue(MAGIC);
+        archive.SaveValue(CURRENT_VERSION);
         archive.SaveValue(desc.source);
-        archive.SaveValue(desc.loadMode);
+        archive.SaveValue(static_cast<uint32_t>(desc.loadMode));
         archive.SaveValue(desc.defaultBus);
         archive.SaveValue(desc.loop);
         archive.SaveValue(desc.duration);
         archive.SaveValue(desc.channels);
         archive.SaveValue(desc.sampleRate);
-
-        const auto size = static_cast<uint32_t>(rawData.storage.size());
-        archive.SaveValue(size);
-        if (size > 0) {
-            archive.SaveValue(reinterpret_cast<const char *>(rawData.storage.data()), size);
-        }
+        archive.SaveValue(encodedOffset);
+        archive.SaveValue(encodedSize);
     }
 
 } // namespace sky

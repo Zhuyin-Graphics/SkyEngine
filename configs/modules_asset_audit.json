@@ -1,3 +1,69 @@
 {
-  "modules": []
+  "modules": [
+    {
+      "name": "Content.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Animation.GraphAssets",
+      "dependencies": []
+    },
+    {
+      "name": "Aurora.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Audio.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "JoltPhysics.Metadata",
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": []
+    },
+    {
+      "name": "RecastNavigation.Metadata",
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": []
+    },
+    {
+      "name": "Terrain.Metadata",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": []
+    },
+    {
+      "name": "Vegetation.Metadata",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": []
+    },
+    {
+      "name": "PVS.Metadata",
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": []
+    },
+    {
+      "name": "SoftBody.Assets",
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": []
+    },
+    {
+      "name": "Particle.Assets",
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": []
+    },
+    {
+      "name": "Weather.Metadata",
+      "buildOption": "SKY_BUILD_WEATHER",
+      "dependencies": []
+    },
+    {
+      "name": "Network.Metadata",
+      "buildOption": "SKY_BUILD_NETWORK",
+      "dependencies": []
+    }
+  ]
 }

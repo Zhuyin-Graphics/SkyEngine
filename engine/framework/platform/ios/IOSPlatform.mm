@@ -46,7 +46,7 @@ namespace sky {
     bool IOSPlatform::Init(const PlatformInfo &info)
     {
         nativeApp        = info.application != nullptr ? info.application : (__bridge void *)[UIApplication sharedApplication];
-        bundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(FilePath(GetBundlePath()))));
+        bundleFileSystem = CreateBundleFileSystem(FileSystemPtr(new NativeFileSystem(FilePath(GetBundlePath()), true)));
         if (nativeApp == nullptr || bundleFileSystem == nullptr) {
             return false;
         }
@@ -112,6 +112,25 @@ namespace sky {
         std::filesystem::create_directories(configDir, ec);
 
         std::string result = configDir.string();
+        if (!result.empty() && result.back() != '/') {
+            result += '/';
+        }
+        return result;
+    }
+
+    std::string IOSPlatform::GetUserDataPath() const
+    {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (paths.count == 0) {
+            return PlatformBase::GetUserDataPath();
+        }
+        const std::filesystem::path dataDir = std::filesystem::path([[paths objectAtIndex:0] UTF8String]) / "SkyEngine";
+        std::error_code             ec;
+        std::filesystem::create_directories(dataDir, ec);
+        if (ec) {
+            return PlatformBase::GetUserDataPath();
+        }
+        std::string result = dataDir.string();
         if (!result.empty() && result.back() != '/') {
             result += '/';
         }

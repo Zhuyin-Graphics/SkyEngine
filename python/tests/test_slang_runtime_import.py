@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-FINDER = Path(__file__).resolve().parents[2] / "cmake/thirdparty/FindSlang.cmake"
+FINDER = Path(__file__).resolve().parents[2] / "cmake/thirdparty/Findslang.cmake"
 ARCHIVES = ("slang-compiler", "compiler-core", "slang-cpp-parser", "core", "cmark-gfm", "lz4", "miniz", "unexpected")
 
 
@@ -37,15 +37,18 @@ class SlangStaticImportTest(unittest.TestCase):
             f'include("{FINDER.as_posix()}")\n'
             'get_target_property(type 3rdParty::slang TYPE)\n'
             'get_target_property(dyn 3rdParty::slang INTERFACE_DYN_LIBS)\n'
-            'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/link.json" CONTENT\n'
+            'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/link-$<CONFIG>.json" CONTENT\n'
             ' "{\\"type\\":\\"${type}\\",\\"dyn\\":\\"${dyn}\\",'
             '\\"libs\\":\\"$<JOIN:$<TARGET_GENEX_EVAL:3rdParty::slang,'
             '$<TARGET_PROPERTY:3rdParty::slang,INTERFACE_LINK_LIBRARIES>>,|>\\"}")\n',
             encoding="utf-8")
         build = root / ("build-" + config)
-        run = subprocess.run(["cmake", "-S", str(source), "-B", str(build),
-                              "-DCMAKE_BUILD_TYPE=" + config], capture_output=True, text=True)
-        return run, build / "link.json"
+        run = subprocess.run([
+            "cmake", "-S", str(source), "-B", str(build),
+            "-DCMAKE_BUILD_TYPE=" + config,
+            "-DCMAKE_CONFIGURATION_TYPES=Debug;Release;Develop;RelWithDebInfo;MinSizeRel",
+        ], capture_output=True, text=True)
+        return run, build / f"link-{config}.json"
 
     def check(self, suffix, lib_prefix, windows):
         with tempfile.TemporaryDirectory() as temp:

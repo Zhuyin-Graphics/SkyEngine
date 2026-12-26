@@ -52,8 +52,9 @@ namespace sky {
         const TypeInfoRT                *ownerType = nullptr;
         const serialize::TypeMemberNode *member    = nullptr;
         std::string_view                 memberName;
-        uint32_t                         depth = 0u;
-        bool                             isKey = false;
+        uint32_t                         depth  = 0u;
+        bool                             isKey  = false;
+        bool                             isSoft = false;
     };
 
     struct ConstReflectionVisitor {

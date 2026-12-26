@@ -53,7 +53,11 @@ namespace {
         {
             return replacement ? sky::TypeInfoObj<ReplacementSettings>::Get()->RtInfo() : sky::TypeInfoObj<HistorySettings>::Get()->RtInfo();
         }
-        sky::Any MakeSettings(const sky::ProductBundleKey &, const sky::BuildSettingsOverride &values) const override
+        sky::Any MakeBaselineSettings(const sky::CookConfig &cfg, const std::string &target, std::string *error = nullptr) const override
+        {
+            return MakeSettings(cfg, target, {}, error);
+        }
+        sky::Any MakeSettings(const sky::CookConfig &, const std::string &, const sky::BuildSettingsOverride &values, std::string * = nullptr) const override
         {
             if (replacement) {
                 return sky::Any(std::in_place_type<ReplacementSettings>);
@@ -74,7 +78,7 @@ namespace {
             }
             return sky::Any(result);
         }
-        sky::BuildSettingsOverride DiffSettings(const sky::ProductBundleKey &, const sky::Any &value) const override
+        sky::BuildSettingsOverride DiffSettings(const sky::CookConfig &, const std::string &, const sky::Any &value) const override
         {
             sky::BuildSettingsOverride result;
             if (const auto *typed = value.GetAsConst<HistorySettings>()) {
@@ -110,8 +114,7 @@ namespace {
             builder = new HistoryBuilder();
             manager->RegisterBuilder(builder);
             sky::CookConfig config;
-            ASSERT_TRUE(config.Parse(R"({"bundles":["common","other"],"presets":{"windows":["common","other"]}})"));
-            config.SetActivePlatform("windows");
+            ASSERT_TRUE(config.Parse(R"({"targets":{"common":{},"other":{}}})"));
             manager->SetCookConfig(std::move(config));
             database->Reset();
             database->SetWorkSpaceFs(new sky::NativeFileSystem(sky::FilePath(root.string())));
@@ -184,7 +187,7 @@ TEST_F(AssetSettingsHistoryTest, UndoOwnsTargetSnapshotsAfterHeapModelReleaseAnd
     ASSERT_TRUE(commands.Undo());
     EXPECT_EQ(MaxSize("common"), 0u);
     EXPECT_EQ(MaxSize("other"), 77u);
-    const auto &config = manager->GetCookConfig();
+    const auto config = manager->GetCookConfig();
     EXPECT_TRUE(config.GetTargetSettings(database->GetCookJson(asset), "common").empty());
     EXPECT_EQ(config.GetTargetSettings(database->GetCookJson(asset), "other").at("maxSize"), "77");
     ASSERT_TRUE(commands.Redo());
@@ -253,8 +256,8 @@ TEST_F(AssetSettingsHistoryTest, MissingAssetRemovedTargetAndReplacementSchemaRe
     ASSERT_TRUE(commands.Redo());
 
     sky::CookConfig removed;
-    ASSERT_TRUE(removed.Parse(R"({"bundles":["other"],"presets":{"windows":["other"]}})"));
-    removed.SetActivePlatform("windows");
+    ASSERT_TRUE(removed.Parse(R"({"targets":{"other":{}}})"));
+    removed.SetActivePlatform("other");
     manager->SetCookConfig(std::move(removed));
     ASSERT_TRUE(commands.Undo());
     EXPECT_EQ(database->GetCookJson(asset), persisted);

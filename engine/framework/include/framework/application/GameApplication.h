@@ -15,8 +15,8 @@
 
 namespace sky {
 
-    // Writable/project config takes precedence over read-only packaged config.
-    FilePtr OpenGameConfig(const FileSystemPtr &workFs, const FileSystemPtr &bundleFs);
+    // Opens configs/modules_game.json; Shipping sets allowWorkOverride=false to prevent loose/user shadowing.
+    FilePtr OpenGameConfig(const FileSystemPtr &workFs, const FileSystemPtr &bundleFs, bool allowWorkOverride = true);
 
     class GameApplication : public Application, public IGameWorld {
     public:

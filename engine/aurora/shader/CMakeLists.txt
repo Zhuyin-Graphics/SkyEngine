@@ -2,53 +2,57 @@ file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)
 file(GLOB_RECURSE TEST_FILES test/*)
 
-sky_find_3rd(TARGET slang DIR slang)
+if (SKY_DEVELOP OR SKY_BUILD_TEST OR SKY_BUILD_TOOL)
+    sky_find_3rd(TARGET slang DIR slang)
 
-set(AuroraShaderExtLibs 3rdParty::slang)
-if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
-    # slang's DXIL backend loads dxcompiler.dll / dxil.dll at runtime; declare
-    # the dependency so the DLLs are copied next to the shader compiler module.
-    if (NOT TARGET 3rdParty::dxcompiler)
-        sky_find_3rd(TARGET dxcompiler DIR dxcompiler)
+    set(AuroraShaderExtLibs 3rdParty::slang)
+    if (${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
+        # slang's DXIL backend loads dxcompiler.dll / dxil.dll at runtime; declare
+        # the dependency so the DLLs are copied next to the shader compiler module.
+        if (NOT TARGET 3rdParty::dxcompiler)
+            sky_find_3rd(TARGET dxcompiler DIR dxcompiler)
+        endif ()
+        list(APPEND AuroraShaderExtLibs 3rdParty::dxcompiler)
+        if (TARGET Aurora.RHITest)
+            target_link_libraries(Aurora.RHITest 3rdParty::dxcompiler)
+        endif ()
     endif ()
-    list(APPEND AuroraShaderExtLibs 3rdParty::dxcompiler)
-    if (TARGET Aurora.RHITest)
-        target_link_libraries(Aurora.RHITest 3rdParty::dxcompiler)
-    endif ()
+
+    # Slang compiler implementation. Depends on aurora/core (ShaderRef / variants /
+    # ShaderFileSystem / RgBlockDesc) which stays slang-free.
+    sky_add_library(TARGET Aurora.ShaderCompiler.Static STATIC
+        SOURCES
+            ${SRC_FILES}
+            ${INC_FILES}
+        PRIVATE_INC
+            src
+        PUBLIC_INC
+            include
+        PRIVATE_DEFS
+            SLANG_STATIC
+        LINK_LIBS
+            Core
+            Aurora.Core.Static
+            Aurora.RHI.Static
+            ${AuroraShaderExtLibs}
+    )
 endif ()
 
-# Slang compiler implementation. Depends on aurora/core (ShaderRef / variants /
-# ShaderFileSystem / RgBlockDesc) which stays slang-free.
-sky_add_library(TARGET Aurora.ShaderCompiler.Static STATIC
-    SOURCES
-        ${SRC_FILES}
-        ${INC_FILES}
-    PRIVATE_INC
-        src
-    PUBLIC_INC
-        include
-    PRIVATE_DEFS
-        SLANG_STATIC
-    LINK_LIBS
-        Core
-        Aurora.Core.Static
-        Aurora.RHI.Static
-        ${AuroraShaderExtLibs}
-)
-
 # Optional framework module: registers the compiler into ShaderCompilerFactory.
-# Apps that omit it fall back to cache-only shader resolution.
-sky_add_module(TARGET Aurora.ShaderCompiler
-    SOURCES
-        module/AuroraShaderCompilerModule.cpp
-    LINK_LIBS
-        Aurora.ShaderCompiler.Static
-        Framework
-)
-sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher SandboxEditor AssetTool)
+# Shipping builds (SKY_DEVELOP=OFF) omit it and fall back to cooked shader caches.
+if (SKY_DEVELOP)
+    sky_add_module(TARGET Aurora.ShaderCompiler
+        SOURCES
+            module/AuroraShaderCompilerModule.cpp
+        LINK_LIBS
+            Aurora.ShaderCompiler.Static
+            Framework
+    )
+    sky_add_dependency(TARGET Aurora.ShaderCompiler DEPENDENCIES Launcher SandboxEditor AssetTool)
+endif ()
 
-# Offline tools are independent of C++ pass declarations.
-if (NOT SKY_MOBILE)
+# Offline tools are independent of C++ pass declarations and excluded from Shipping game builds.
+if (NOT SKY_MOBILE AND (SKY_DEVELOP OR SKY_BUILD_TOOL))
     sky_add_exe(TARGET ShaderHeaderTool
         SOURCES
             tool/ShaderHeaderTool.cpp

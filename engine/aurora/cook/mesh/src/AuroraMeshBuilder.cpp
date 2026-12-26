@@ -30,11 +30,6 @@ namespace sky::aurora {
         return AssetTraits<Mesh>::ASSET_TYPE;
     }
 
-    void AuroraMeshBuilder::LoadConfig(const FileSystemPtr &cfg)
-    {
-        presets->LoadFromConfig(cfg, TAG, true);
-    }
-
     void AuroraMeshBuilder::Request(const AssetBuildRequest &request, AssetBuildResult &result)
     {
         result.retCode = AssetBuildRetCode::FAILED;
@@ -44,15 +39,8 @@ namespace sky::aurora {
             return;
         }
 
-        if (!presets->loadError.empty()) {
-            result.error = presets->loadError;
-            return;
-        }
-        std::string                  bundleKey;
-        const std::string           &resolveKey = request.bundle.empty() ? request.target : request.bundle;
-        const cook::MeshBuildConfig *config     = presets->Resolve(resolveKey, bundleKey);
-        if (config == nullptr) {
-            result.error = "no mesh build configuration for bundle '" + resolveKey + "'";
+        cook::MeshBuildConfig config;
+        if (!cook::ResolveMeshCookSettingsFromRequest(request, config, result.error)) {
             LOG_E(TAG, "%s", result.error.c_str());
             return;
         }
@@ -71,7 +59,7 @@ namespace sky::aurora {
         }
         std::vector<cook::CookedMesh> cooked(sources.size());
         for (size_t i = 0; i < sources.size(); ++i) {
-            if (!config->skinning) {
+            if (!config.skinning) {
                 sources[i].skin = {};
                 sources[i].bones.clear();
                 for (auto &primitive : sources[i].primitives) {
@@ -79,12 +67,12 @@ namespace sky::aurora {
                     primitive.weights.clear();
                 }
             }
-            if (const auto status = cook::MeshAssembler({&sources[i], config, &cooked[i]}).DoWork(); !status) {
+            if (const auto status = cook::MeshAssembler({&sources[i], &config, &cooked[i]}).DoWork(); !status) {
                 result.error = status.message;
                 return;
             }
-            if (config->optimize || config->lodLevels > 1) {
-                if (const auto status = cook::MeshOptimizer({&cooked[i], config}).DoWork(); !status) {
+            if (config.optimize || config.lodLevels > 1) {
+                if (const auto status = cook::MeshOptimizer({&cooked[i], &config}).DoWork(); !status) {
                     result.error = status.message;
                     return;
                 }
@@ -95,9 +83,11 @@ namespace sky::aurora {
             result.error = "materialBindings must not be empty when supplied";
             return;
         }
-        const std::string_view         bindingJson = bindingSetting == request.settings.end() ? std::string_view{} : bindingSetting->second;
+        const std::string_view         bindingJson = !config.materialBindings.empty()
+                                                         ? std::string_view(config.materialBindings)
+                                                         : (bindingSetting == request.settings.end() ? std::string_view{} : bindingSetting->second);
         std::vector<std::vector<Uuid>> materials;
-        if (const auto status = cook::ResolveMeshSourceMaterials(*config, sources, bindingJson, materials); !status) {
+        if (const auto status = cook::ResolveMeshSourceMaterials(config, sources, bindingJson, materials); !status) {
             result.error = status.message;
             return;
         }
@@ -191,7 +181,7 @@ namespace sky::aurora {
             }
         }
         defaults["mesh"]              = "$source";
-        const auto             bundle = request.bundle.empty() ? bundleKey : request.bundle;
+        const auto            &target = request.target;
         GeneratedAssetManifest manifest;
         if (const auto status =
                 AssetDataBase::Get()->UpdateGeneratedProducts(request.assetInfo->uuid, descriptors, defaults, manifest, request.publication);
@@ -301,7 +291,7 @@ namespace sky::aurora {
             clipAsset->AddDependencies(rigUuid);
             products.push_back(clipProduct);
         }
-        if (const auto status = manager->SaveProducts(products, bundle, request.publication); !status) {
+        if (const auto status = manager->SaveProducts(products, target, request.publication); !status) {
             result.error = status.Describe();
             return;
         }

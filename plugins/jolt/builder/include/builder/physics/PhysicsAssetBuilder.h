@@ -9,4 +9,7 @@ namespace sky::phy {
         std::string_view                QueryType(const std::string &extension) const override;
         void                            Request(const AssetBuildRequest &request, AssetBuildResult &result) override;
     };
+
+    bool RegisterPhysicsCookGeometry();
+    void UnregisterPhysicsCookGeometry();
 } // namespace sky::phy

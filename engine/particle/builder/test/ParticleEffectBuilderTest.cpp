@@ -18,13 +18,13 @@ TEST(ParticleEffectBuilder, PublishesProductTracksDependenciesAndRejectsInvalidS
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-particle-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
     {
-        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+        NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
         auto               *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "particle-tests"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "particle-tests"));
         const auto file  = sourceFs->CreateOrOpenFile("spark.particle");
         const auto write = [&](std::string_view text) {
             const auto stream = file->WriteAsArchive();
@@ -110,13 +110,13 @@ TEST(ParticleEffectBuilder, ResolvesReferencedCurveAssetsTracksDependenciesAndRe
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-particle-curve-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
     {
-        NativeFileSystemPtr sourceFs = new NativeFileSystem(FilePath(root / "assets"));
-        NativeFileSystemPtr products = new NativeFileSystem(FilePath(root / "products"));
+        NativeFileSystemPtr sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
+        NativeFileSystemPtr products = NativeFileSystem::Create(FilePath(root / "products"));
         auto               *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "particle-curve-tests"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "particle-curve-tests"));
 
         const auto writeFile = [&](const std::string &path, std::string_view text) {
             const auto file   = sourceFs->CreateOrOpenFile(path);
@@ -172,8 +172,17 @@ TEST(ParticleEffectBuilder, ResolvesReferencedCurveAssetsTracksDependenciesAndRe
         ASSERT_EQ(cooked->Data().system.emitters.size(), 1u);
         EXPECT_NEAR(cooked->Data().system.emitters[0].lutAtlas.SampleChannel(0u, 0u, 0.5f), 0.875f, 0.02f);
 
+        // Curves are baked into LUTs at cook time: declared as build-only upstreamSources, never runtime product deps.
         const auto deps = cooked->GetDependencies();
-        EXPECT_NE(std::find(deps.begin(), deps.end(), curveInfo->uuid), deps.end());
+        EXPECT_EQ(std::find(deps.begin(), deps.end(), curveInfo->uuid), deps.end());
+
+        auto              *builder = AssetBuilderManager::Get()->QueryBuilder(".particle");
+        ASSERT_NE(builder, nullptr);
+        BuildInputManifest manifest;
+        SourceReadView     view{sourceFs, FilePath("curve_driven.particle"), "workspace", partInfo->uuid, catalog};
+        ASSERT_TRUE(builder->GatherBuildInputs(view, manifest));
+        EXPECT_NE(std::find(manifest.upstreamSources.begin(), manifest.upstreamSources.end(), curveInfo->uuid), manifest.upstreamSources.end());
+        EXPECT_TRUE(manifest.upstreamProducts.empty());
 
         // Assigning a 1-channel curve to 4-channel ColorOverLifeOp must fail cook cleanly.
         const std::string badParticle = std::string(R"({

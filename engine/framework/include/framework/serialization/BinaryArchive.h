@@ -5,11 +5,15 @@
 #pragma once
 
 #include <core/archive/StreamArchive.h>
+#include <core/math/Vector3.h>
 #include <core/template/Flags.h>
 #include <core/util/Uuid.h>
 #include <iostream>
+#include <limits>
 
 namespace sky {
+    inline constexpr uint32_t BINARY_ARCHIVE_FORMAT_VERSION = 2;
+
     struct ContainerInfo;
     struct TypeInfoRT;
 
@@ -76,6 +80,50 @@ namespace sky {
                 v = std::move(candidate);
         }
 
+        // Reads a bounded element count verified against maxCount and remaining stream bytes without clobbering out.
+        bool LoadCheckedCount(uint32_t &out, uint32_t maxCount, uint64_t minBytesPerElement = 1, uint64_t trailingBytes = 0)
+        {
+            uint32_t candidate = 0;
+            LoadValue(candidate);
+            if (!valid) {
+                return false;
+            }
+            if (candidate > maxCount) {
+                Invalidate();
+                return false;
+            }
+            const uint64_t remaining = GetRemainingBytes();
+            if (!valid || trailingBytes > remaining) {
+                Invalidate();
+                return false;
+            }
+            const uint64_t available = remaining - trailingBytes;
+            if (minBytesPerElement > 0u && static_cast<uint64_t>(candidate) > available / minBytesPerElement) {
+                Invalidate();
+                return false;
+            }
+            out = candidate;
+            return true;
+        }
+
+        // Reads a length-prefixed string bounded by maxLength and remaining stream bytes without clobbering out.
+        bool LoadStringBounded(std::string &out, uint32_t maxLength)
+        {
+            uint32_t length = 0;
+            if (!LoadCheckedCount(length, maxLength, 1u, 0u)) {
+                return false;
+            }
+            std::string candidate(length, '\0');
+            if (length != 0u) {
+                LoadValue(candidate.data(), length);
+            }
+            if (!valid) {
+                return false;
+            }
+            out = std::move(candidate);
+            return true;
+        }
+
         void LoadObject(void *ptr, const Uuid &id);
 
         const IStreamArchive &GetStream() const
@@ -121,12 +169,20 @@ namespace sky {
 
         void SaveValue(const std::string &v)
         {
+            if (v.length() > std::numeric_limits<uint32_t>::max()) {
+                Invalidate();
+                return;
+            }
             SaveValue(static_cast<uint32_t>(v.length()));
             SaveValue(v.data(), static_cast<uint32_t>(v.length()));
         }
 
         void SaveValue(const std::string_view &v)
         {
+            if (v.length() > std::numeric_limits<uint32_t>::max()) {
+                Invalidate();
+                return;
+            }
             SaveValue(static_cast<uint32_t>(v.length()));
             SaveValue(v.data(), static_cast<uint32_t>(v.length()));
         }
@@ -145,4 +201,22 @@ namespace sky {
         OStreamArchive &archive;
         bool            valid = true;
     };
+
+    inline void SaveVec3(BinaryOutputArchive &archive, const Vector3 &v)
+    {
+        archive.SaveValue(v.x);
+        archive.SaveValue(v.y);
+        archive.SaveValue(v.z);
+    }
+
+    inline void LoadVec3(BinaryInputArchive &archive, Vector3 &v)
+    {
+        Vector3 candidate;
+        archive.LoadValue(candidate.x);
+        archive.LoadValue(candidate.y);
+        archive.LoadValue(candidate.z);
+        if (archive.IsValid()) {
+            v = candidate;
+        }
+    }
 } // namespace sky

@@ -34,13 +34,15 @@ TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
     const auto      root = std::filesystem::temp_directory_path(error) / ("sky-graph-builder-" + Uuid::Create().ToString());
     ASSERT_FALSE(error);
     {
-        NativeFileSystemPtr  sourceFs = new NativeFileSystem(FilePath(root / "assets"));
+        std::filesystem::create_directories(root / "products", error);
+        ASSERT_FALSE(error);
+        NativeFileSystemPtr  sourceFs = NativeFileSystem::Create(FilePath(root / "assets"));
         CounterPtr<Products> products = new Products(FilePath(root / "products"));
         auto                *catalog  = AssetDataBase::Get();
         catalog->SetWorkSpaceFs(sourceFs);
         auto *manager = AssetManager::Get();
         manager->SetSourceCatalog(catalog);
-        manager->AddAssetProductBundle(new HashedAssetBundle(products, "graph-tests"));
+        manager->AddAssetProductBundle(new AssetProductBundle(products, "graph-tests"));
 
         ASSERT_TRUE(sourceFs->WriteFileExclusive("character.model", std::array<uint8_t, 1>{1}));
         const auto model = catalog->RegisterAsset("character.model", false);
@@ -87,8 +89,7 @@ TEST(GraphBuilder, GeneratedDependenciesAndFailedRecookPreservePublishedProduct)
         AssetBuildRequest request;
         request.file      = file;
         request.assetInfo = info;
-        request.bundle    = "graph-tests";
-        request.target    = request.bundle;
+        request.target    = "graph-tests";
 
         GraphBuilder     builder;
         AssetBuildResult result;

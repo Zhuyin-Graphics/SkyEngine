@@ -5,8 +5,20 @@
       "dependencies": []
     },
     {
+      "name": "Content.Builder.Module",
+      "dependencies": [
+        "Content.Metadata"
+      ]
+    },
+    {
       "name": "Animation.GraphAssets",
       "dependencies": []
+    },
+    {
+      "name": "Animation.Builder",
+      "dependencies": [
+        "Animation.GraphAssets"
+      ]
     },
     {
       "name": "Aurora.Metadata",
@@ -20,102 +32,109 @@
       ]
     },
     {
-      "name": "Weather.Builder",
-      "buildOption": "SKY_BUILD_WEATHER",
-      "dependencies": [
-        "Weather.Metadata"
-      ]
+      "name": "Audio.Metadata",
+      "dependencies": []
     },
     {
       "name": "SkyAudio.Builder",
+      "buildOption": "SKY_BUILD_AUDIO",
       "dependencies": [
         "Audio.Metadata"
-      ],
-      "buildOption": "SKY_BUILD_AUDIO"
-    },
-    {
-      "name": "JoltPhysicsModule",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_JOLT"
-    },
-    {
-      "name": "JoltPhysics.Builder",
-      "dependencies": [
-        "JoltPhysicsModule"
-      ],
-      "buildOption": "SKY_BUILD_JOLT"
-    },
-    {
-      "name": "RecastNavigation",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_RECAST"
-    },
-    {
-      "name": "SkyNavigation.Builder",
-      "dependencies": [
-        "RecastNavigation",
-        "Content.Metadata"
-      ],
-      "optionalDependencies": [
-        "JoltPhysicsModule"
-      ],
-      "buildOption": "SKY_BUILD_RECAST"
-    },
-    {
-      "name": "TerrainRender",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_TERRAIN"
-    },
-    {
-      "name": "SkyTerrain.Builder",
-      "dependencies": [
-        "TerrainRender"
-      ],
-      "buildOption": "SKY_BUILD_TERRAIN"
-    },
-    {
-      "name": "Content.Builder.Module",
-      "dependencies": [
-        "Content.Metadata"
       ]
     },
     {
-      "name": "Animation.Builder",
+      "name": "Script.Metadata",
+      "dependencies": []
+    },
+    {
+      "name": "JoltPhysics.Metadata",
+      "buildOption": "SKY_BUILD_JOLT",
+      "dependencies": []
+    },
+    {
+      "name": "JoltPhysics.Builder",
+      "buildOption": "SKY_BUILD_JOLT",
       "dependencies": [
-        "Animation.GraphAssets"
+        "JoltPhysics.Metadata"
+      ]
+    },
+    {
+      "name": "RecastNavigation.Metadata",
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": []
+    },
+    {
+      "name": "SkyNavigation.Builder",
+      "buildOption": "SKY_BUILD_RECAST",
+      "dependencies": [
+        "RecastNavigation.Metadata",
+        "Content.Metadata"
+      ],
+      "optionalDependencies": [
+        "JoltPhysics.Builder",
+        "SkyTerrain.Builder"
+      ]
+    },
+    {
+      "name": "Terrain.Metadata",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": []
+    },
+    {
+      "name": "SkyTerrain.Builder",
+      "buildOption": "SKY_BUILD_TERRAIN",
+      "dependencies": [
+        "Terrain.Metadata"
+      ]
+    },
+    {
+      "name": "Vegetation.Metadata",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": []
+    },
+    {
+      "name": "SkyVegetation.Builder",
+      "buildOption": "SKY_BUILD_VEGETATION",
+      "dependencies": [
+        "Vegetation.Metadata"
+      ]
+    },
+    {
+      "name": "PVS.Metadata",
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": []
+    },
+    {
+      "name": "PVS.Builder",
+      "buildOption": "SKY_BUILD_PVS",
+      "dependencies": [
+        "PVS.Metadata"
       ]
     },
     {
       "name": "SoftBody.Assets",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_SOFTBODY"
+      "buildOption": "SKY_BUILD_SOFTBODY",
+      "dependencies": []
     },
     {
       "name": "SoftBody.Builder",
+      "buildOption": "SKY_BUILD_SOFTBODY",
       "dependencies": [
         "SoftBody.Assets",
         "Aurora.Cook"
-      ],
-      "buildOption": "SKY_BUILD_SOFTBODY"
+      ]
     },
     {
       "name": "Particle.Assets",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_PARTICLE"
-    },
-    {
-      "name": "Particle.World",
-      "dependencies": [
-        "Particle.Assets"
-      ],
-      "buildOption": "SKY_BUILD_PARTICLE"
+      "buildOption": "SKY_BUILD_PARTICLE",
+      "dependencies": []
     },
     {
       "name": "Particle.Builder",
+      "buildOption": "SKY_BUILD_PARTICLE",
       "dependencies": [
         "Particle.Assets"
-      ],
-      "buildOption": "SKY_BUILD_PARTICLE"
+      ]
     },
     {
       "name": "Weather.Metadata",
@@ -123,47 +142,31 @@
       "dependencies": []
     },
     {
-      "name": "Weather.World",
+      "name": "Weather.Builder",
       "buildOption": "SKY_BUILD_WEATHER",
       "dependencies": [
         "Weather.Metadata"
       ]
     },
     {
-      "name": "Weather.Render",
-      "buildOption": "SKY_BUILD_WEATHER",
-      "dependencies": [
-        "Weather.Metadata",
-        "Aurora.Metadata"
-      ]
-    },
-    {
-      "name": "Audio.Metadata",
-      "dependencies": []
-    },
-    {
-      "name": "Script.Metadata",
+      "name": "Network.Metadata",
+      "buildOption": "SKY_BUILD_NETWORK",
       "dependencies": []
     },
     {
       "name": "SkyUsd.Metadata",
-      "dependencies": [],
-      "buildOption": "SKY_BUILD_USD"
+      "buildOption": "SKY_BUILD_USD",
+      "dependencies": []
     },
     {
       "name": "SkyUsd.Exporter",
+      "buildOption": "SKY_BUILD_USD",
       "dependencies": [
         "SkyUsd.Metadata",
         "Content.Metadata",
         "Aurora.Metadata",
         "Animation.GraphAssets"
-      ],
-      "buildOption": "SKY_BUILD_USD"
-    },
-    {
-      "name": "Network.World",
-      "buildOption": "SKY_BUILD_NETWORK",
-      "dependencies": []
+      ]
     }
   ]
 }

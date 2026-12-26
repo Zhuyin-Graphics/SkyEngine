@@ -11,7 +11,8 @@ import tempfile
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY / 'python'))
-from package_project import stage_bundles
+from package_project import deploy_runtime_resources
+from asset_product_test_helpers import asset_catalog_bytes
 
 
 def add_native_programs(project):
@@ -103,9 +104,11 @@ def copy_consumer(binary, destination, backend=None):
     return destination / binary.name
 
 
-def run_consumer(binary, filters, root, backend=None):
+def run_consumer(binary, filters, root, backend=None, requirements=None):
     environment = os.environ.copy()
     environment['SKY_SHADER_PACKAGE_ROOT'] = str(root)
+    if requirements is not None:
+        environment['SKY_SHADER_PACKAGE_REQUIREMENTS'] = str(requirements)
     if backend:
         environment['SKY_SHADER_PACKAGE_BACKEND'] = backend
     environment.pop('DYLD_LIBRARY_PATH', None)
@@ -159,20 +162,27 @@ def main():
             if log.is_file():
                 print(log.read_text(encoding='utf-8'), file=sys.stderr)
             return result.returncode
+        cooked = project / 'Intermediate/cooked' / platform
+        cooked.mkdir(parents=True, exist_ok=True)
+        (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([]))
         destination = work / 'relocated'
-        if not stage_bundles(project, {'name': 'shipping', 'platform': platform, 'bundles': ['common']}, destination):
+        if not deploy_runtime_resources(REPOSITORY, project, {'name': 'shipping', 'platform': platform}, destination, 'ShaderPackage', development=False):
             return 1
         if any(destination.rglob('*.slang')) or any(destination.rglob('*.slangh')):
             parser.error('Shipping package unexpectedly includes sources')
+        if (destination / 'products/shaders/requirements.json').exists():
+            parser.error('Shipping package unexpectedly includes requirements.json')
         for target in targets:
             if len(list(destination.rglob(target + '/index.bin'))) != 1:
                 parser.error('Expected exactly one distribution index for ' + target)
+        requirements_copy = work / 'shipping.usage.json'
+        shutil.copy2(project / 'build/shader-cook/shipping.usage.json', requirements_copy)
     shipping = work / 'stripped-host'
     if shipping.exists():
         shutil.rmtree(shipping)
     consumer = copy_consumer(core, shipping / 'core')
-    products = destination / 'shaders'
-    result = run_consumer(consumer, 'ShaderDistribution.*', products)
+    products = destination / 'products/shaders'
+    result = run_consumer(consumer, 'ShaderDistribution.*', products, requirements=requirements_copy)
     if result or args.skip_native:
         return result
     for target in targets:

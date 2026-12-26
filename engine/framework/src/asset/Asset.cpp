@@ -3,6 +3,7 @@
 //
 
 #include <framework/asset/Asset.h>
+#include <core/platform/Platform.h>
 #include <framework/asset/AssetExecutor.h>
 
 #include <cstring>
@@ -23,7 +24,6 @@ namespace sky {
         case AssetLoadError::DecodeFailed: return "DecodeFailed";
         case AssetLoadError::CookFailed: return "CookFailed";
         case AssetLoadError::DependencyCycle: return "DependencyCycle";
-        case AssetLoadError::DependencyFailed: return "DependencyFailed";
         case AssetLoadError::Cancelled: return "Cancelled";
         case AssetLoadError::END: break;
         }
@@ -48,61 +48,40 @@ namespace sky {
     ProductStatus AssetBase::SetImmutableBulk(std::shared_ptr<const ImmutableAssetBulk> payload)
     {
         std::lock_guard<std::mutex> lock(bulkMutex);
-        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || bulkFile != nullptr || ownedBulk != nullptr || GetWaitHandle().valid()) {
+        if (!payload || GetStatus() != Status::INITIAL || !bulk.empty() || bulkToken != nullptr || bulkSlice.IsValid() || GetWaitHandle().valid()) {
             return {ProductError::InvalidData, "Immutable bulk requires a fresh build asset with no mutable or streamed payload"};
         }
         immutableBulk = std::move(payload);
         return {};
     }
 
-    void AssetBase::BindProductBulk(FilePtr file, uint64_t offset, uint64_t size)
+    void AssetBase::BindBulkSlice(const BulkSliceRef &slice, BulkBackingTokenPtr token)
     {
-        std::lock_guard<std::mutex> lock(bulkMutex);
-        ownedBulk.reset();
-        if (file && size != 0) {
-            bulkFile   = std::move(file);
-            bulkOffset = offset;
-            bulkSize   = size;
-        } else {
-            bulkFile.Reset(nullptr);
-            bulkOffset = 0;
-            bulkSize   = 0;
-        }
-    }
-
-    void AssetBase::PinBulkForReload()
-    {
-        FilePtr  file;
-        uint64_t offset = 0;
-        uint64_t size   = 0;
+        BulkBackingTokenPtr previous;
         {
             std::lock_guard<std::mutex> lock(bulkMutex);
-            if (ownedBulk || !bulkFile || bulkSize == 0 || bulkSize > std::numeric_limits<size_t>::max()) {
-                return;
+            previous = std::move(bulkToken);
+            if (token != nullptr && slice.IsValid()) {
+                bulkSlice = slice;
+                bulkToken = std::move(token);
+            } else {
+                bulkSlice = {};
+                bulkToken.reset();
             }
-            file   = bulkFile;
-            offset = bulkOffset;
-            size   = bulkSize;
         }
-        auto pinned = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
-        if (!file->ReadRange(offset, size, pinned->data())) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(bulkMutex);
-        if (!ownedBulk && bulkFile.Get() == file.Get()) {
-            ownedBulk = std::move(pinned);
-            bulkFile.Reset(nullptr);
-            bulkOffset = 0;
-        }
+        // Drop previous token outside bulkMutex to preserve BulkIoService::mutex -> AssetBase::bulkMutex lock order.
+        previous.reset();
     }
 
     void AssetBase::ReleaseBulk()
     {
-        std::lock_guard<std::mutex> lock(bulkMutex);
-        ownedBulk.reset();
-        bulkFile.Reset(nullptr);
-        bulkOffset = 0;
-        bulkSize   = 0;
+        BulkBackingTokenPtr dropped;
+        {
+            std::lock_guard<std::mutex> lock(bulkMutex);
+            dropped   = std::move(bulkToken);
+            bulkSlice = {};
+        }
+        dropped.reset();
     }
 
     std::vector<uint8_t> AssetBase::ReadBulk(uint64_t offset, uint64_t size) const
@@ -111,10 +90,8 @@ namespace sky {
             return {};
         }
 
-        FilePtr                               file;
-        uint64_t                              baseOffset = 0;
-        uint64_t                              totalSize  = 0;
-        std::shared_ptr<std::vector<uint8_t>> pinned;
+        BulkSliceRef        slice;
+        BulkBackingTokenPtr token;
         {
             std::lock_guard<std::mutex> lock(bulkMutex);
             if (immutableBulk || !bulk.empty()) {
@@ -124,107 +101,121 @@ namespace sky {
                 }
                 return {bytes.begin() + static_cast<size_t>(offset), bytes.begin() + static_cast<size_t>(offset + size)};
             }
-            if (ownedBulk) {
-                pinned = ownedBulk;
-            } else if (bulkFile && bulkSize != 0) {
-                file       = bulkFile;
-                baseOffset = bulkOffset;
-                totalSize  = bulkSize;
-            }
+            slice = bulkSlice;
+            token = bulkToken;
         }
 
-        if (pinned) {
-            if (offset > pinned->size() || size > pinned->size() - offset) {
-                return {};
-            }
-            return {pinned->begin() + static_cast<size_t>(offset), pinned->begin() + static_cast<size_t>(offset + size)};
-        }
-
-        if (!file || offset > totalSize || size > totalSize - offset || baseOffset > std::numeric_limits<uint64_t>::max() - offset) {
+        if (!token || !slice.IsValid()) {
             return {};
         }
-        std::vector<uint8_t> out(static_cast<size_t>(size));
-        const auto           res = file->ReadRange(baseOffset + offset, size, out.data());
-        if (!res || res.bytesRead != size) {
+        std::vector<uint8_t> out;
+        if (BulkIoService::Get()->Read(token, slice, offset, size, out) != AssetLoadError::None) {
             return {};
         }
         return out;
     }
 
-    void AssetBase::ReadBulkAsync(uint64_t offset, uint64_t size, std::function<void(std::vector<uint8_t>)> onReady) const
+    void AssetBase::ReadBulkAsync(uint64_t                                  offset,
+                                  uint64_t                                  size,
+                                  std::function<void(std::vector<uint8_t>)> onReady,
+                                  BulkReadTokenPtr                          cancelToken,
+                                  BulkIoPriority                            priority) const
     {
         if (!onReady) {
             return;
         }
-        FilePtr                               file;
-        uint64_t                              baseOffset = 0;
-        uint64_t                              totalSize  = 0;
-        std::shared_ptr<std::vector<uint8_t>> pinned;
+        BulkSliceRef                              slice;
+        BulkBackingTokenPtr                       token;
         std::shared_ptr<const ImmutableAssetBulk> imm;
-        bool                                  hasMutableBulk = false;
+        bool                                      hasMutableBulk = false;
         {
             std::lock_guard<std::mutex> lock(bulkMutex);
             imm            = immutableBulk;
             hasMutableBulk = !bulk.empty();
-            pinned         = ownedBulk;
-            file           = bulkFile;
-            baseOffset     = bulkOffset;
-            totalSize      = bulkSize;
+            slice          = bulkSlice;
+            token          = bulkToken;
         }
+
         if (hasMutableBulk) {
-            auto bytes = ReadBulk(offset, size);
-            AssetExecutor::Get()->SubmitIoTask([cb = std::move(onReady), data = std::move(bytes)]() mutable { cb(std::move(data)); });
+            auto bytes = (cancelToken && cancelToken->IsCancelled()) ? std::vector<uint8_t>{} : ReadBulk(offset, size);
+            AssetExecutor::Get()->SubmitIoTask([cb = std::move(onReady), data = std::move(bytes), cancelToken = std::move(cancelToken)]() mutable {
+                if (cancelToken && cancelToken->IsCancelled()) {
+                    data.clear();
+                }
+                cb(std::move(data));
+            });
             return;
         }
-        AssetExecutor::Get()->SubmitIoTask([imm = std::move(imm),
-                                            pinned = std::move(pinned),
-                                            file = std::move(file),
-                                            baseOffset,
-                                            totalSize,
-                                            offset,
-                                            size,
-                                            cb = std::move(onReady)]() mutable {
-            std::vector<uint8_t> out;
-            if (size != 0 && size <= std::numeric_limits<size_t>::max()) {
-                if (imm) {
+
+        if (imm) {
+            AssetExecutor::Get()->SubmitIoTask([imm = std::move(imm),
+                                                offset,
+                                                size,
+                                                cancelToken = std::move(cancelToken),
+                                                cb = std::move(onReady)]() mutable {
+                std::vector<uint8_t> out;
+                if ((!cancelToken || !cancelToken->IsCancelled()) && size != 0 && size <= std::numeric_limits<size_t>::max()) {
                     const auto bytes = imm->Bytes();
                     if (offset <= bytes.size() && size <= bytes.size() - offset) {
                         out.assign(bytes.begin() + static_cast<size_t>(offset), bytes.begin() + static_cast<size_t>(offset + size));
                     }
-                } else if (pinned) {
-                    if (offset <= pinned->size() && size <= pinned->size() - offset) {
-                        out.assign(pinned->begin() + static_cast<size_t>(offset), pinned->begin() + static_cast<size_t>(offset + size));
-                    }
-                } else if (file && offset <= totalSize && size <= totalSize - offset &&
-                           baseOffset <= std::numeric_limits<uint64_t>::max() - offset) {
-                    out.resize(static_cast<size_t>(size));
-                    const auto res = file->ReadRange(baseOffset + offset, size, out.data());
-                    if (!res || res.bytesRead != size) {
-                        out.clear();
-                    }
                 }
-            }
-            cb(std::move(out));
+                cb(std::move(out));
+            });
+            return;
+        }
+
+        BulkReadRequest req;
+        req.token       = std::move(token);
+        req.slice       = slice;
+        req.sliceOffset = offset;
+        req.readSize    = size;
+        req.priority    = priority;
+        req.cancelToken = std::move(cancelToken);
+        BulkIoService::Get()->ReadAsync(std::move(req), [cb = std::move(onReady)](BulkReadResult res) mutable {
+            cb(res.Succeeded() ? std::move(res.bytes) : std::vector<uint8_t>{});
         });
     }
 
-    void AssetBase::AddDependencies(const Uuid &id)
+    void AssetBase::AddDependencies(const Uuid &id, bool isSoft)
     {
         dependencies.emplace_back(id);
+        dependencyFlags.emplace_back(isSoft ? ASSET_DEP_FLAG_SOFT : 0u);
     }
 
     void AssetBase::ResetDependencies()
     {
         dependencies.clear();
+        dependencyFlags.clear();
     }
 
     void AssetBase::BlockUntilLoaded() const
     {
-        // Copy the handle under the lock, then wait OUTSIDE it (the cook completion resolves under the
-        // same lock, so waiting while holding it would deadlock).
+        SKY_ASSERT(!AssetExecutor::IsIoThread() && !AssetExecutor::IsLoaderThread());
+        // Copy the handle under asyncMutex, then wait outside it so FinalizeLoad cannot deadlock.
         std::shared_future<void> handle = GetWaitHandle();
         if (handle.valid()) {
             handle.wait();
+        }
+    }
+
+    void AssetBase::AddCompletionCallback(std::function<void()> callback)
+    {
+        if (!callback) {
+            return;
+        }
+        bool alreadyTerminal = false;
+        {
+            std::lock_guard<std::mutex> lock(asyncMutex);
+            const Status                current = status.load(std::memory_order_acquire);
+            if (current == Status::LOADED || current == Status::FAILED) {
+                alreadyTerminal = true;
+            } else {
+                completionCallbacks.push_back(std::move(callback));
+            }
+        }
+        if (alreadyTerminal) {
+            callback();
         }
     }
 

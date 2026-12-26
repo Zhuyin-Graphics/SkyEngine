@@ -26,4 +26,7 @@ namespace sky::builder {
         std::vector<std::string> extensions = {".terrain"};
     };
 
+    bool RegisterTerrainCookGeometry();
+    void UnregisterTerrainCookGeometry();
+
 } // namespace sky::builder
