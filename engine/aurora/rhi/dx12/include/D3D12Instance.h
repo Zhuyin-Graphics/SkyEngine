@@ -30,6 +30,12 @@ namespace sky::aurora {
         {
             return dxgiFactory.Get();
         }
+#if defined(__ID3D12DeviceFactory_INTERFACE_DEFINED__)
+        ID3D12DeviceFactory *GetDeviceFactory() const
+        {
+            return deviceFactory.Get();
+        }
+#endif
         IDXGIAdapter1 *GetAdapter(uint32_t index = 0) const
         {
             return index < adapters.size() ? adapters[index].Get() : nullptr;
@@ -44,6 +50,9 @@ namespace sky::aurora {
         bool EnumAdapters();
 
         ComPtr<IDXGIFactory4>              dxgiFactory;
+#if defined(__ID3D12DeviceFactory_INTERFACE_DEFINED__)
+        ComPtr<ID3D12DeviceFactory>        deviceFactory;
+#endif
         ComPtr<ID3D12Debug>                debugController;
         std::vector<ComPtr<IDXGIAdapter1>> adapters;
 

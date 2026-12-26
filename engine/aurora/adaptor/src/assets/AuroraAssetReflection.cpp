@@ -12,8 +12,8 @@
 #include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
-#include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/renderer/ISkeletalRigSource.h>
+#include <aurora/renderer/SceneViewSettings.h>
 #include <core/shapes/Bounds.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/PropertyCommon.h>

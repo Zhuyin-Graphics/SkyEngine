@@ -4,9 +4,11 @@
 
 #pragma once
 
-#include <aurora/adaptor/ShaderCacheHost.h>
+#include <aurora/adaptor/renderer/RenderHostDriver.h>
 #include <aurora/adaptor/renderer/RenderSceneProxy.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/renderer/SceneEntityIdAllocator.h>
+#include <aurora/shader/ShaderCacheHost.h>
 #include <aurora/renderer/RenderCommands.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/VulkanConfig.h>
@@ -14,6 +16,7 @@
 #include <core/file/FileSystem.h>
 #include <editor/core/viewport/EditorCamera.h>
 #include <editor/render/CpuViewportPicker.h>
+#include <editor/render/EditorSceneGeometryTracker.h>
 #include <framework/window/IWindowEvent.h>
 #include <optional>
 #include <ui/UIPaintContext.h>
@@ -42,7 +45,6 @@ namespace sky::aurora {
 namespace sky::editor {
     class UiSnapshotProducer;
 
-    class EditorFramePacer;
     class EditorViewportState;
     class EditorPreviewSessions;
     class EditorRenderer : public sky::IWindowEvent {
@@ -270,29 +272,27 @@ namespace sky::editor {
         void                                          Poll();
         void                                          Fail(const aurora::RendererError &);
         bool                                          Submit();
-        aurora::RendererHost                          host;
-        aurora::RenderSceneProxy                      scene;
-        std::unique_ptr<aurora::FramePacket>          pending;
-        std::unique_ptr<EditorFramePacer>             framePacer;
-        std::unique_ptr<UiSnapshotProducer>           textures;
-        std::unique_ptr<EditorPreviewSessions>        previewSessions;
-        std::shared_ptr<aurora::IFrameGraphFeature>   feature;
-        std::vector<std::unique_ptr<Surface>>         surfaces;
-        uint64_t                                      sequence            = 0;
-        double                                        elapsedSeconds      = 0.0;
-        double                                        pendingDeltaSeconds = 0.0;
-        uint32_t                                      nextSurfaceId  = 1;
-        uint32_t                                      nextViewportId = 1024;
-        bool                                          started = false, withPreview = false;
-        bool                                          sceneReadbackRequested = false;
-        GuiPaintFn                                    guiSource;
-        bool                                          sceneWorldBound = false;
-        SceneSource                                   sceneSource;
-        std::unique_ptr<aurora::RenderSceneBridge>    sceneBridge;
-        std::shared_ptr<aurora::ISceneResourceSource> sceneResources;
-        aurora::ShaderResources                       shaderResources;
-        aurora::ShaderCacheHostConfig                 shaderCacheConfig;
-        bool                                          ownsLocalShaderCache = false;
+        aurora::RendererHost                            host;
+        aurora::RenderHostDriver                        driver{2};
+        aurora::RenderSceneProxy                        scene;
+        std::unique_ptr<aurora::FramePacket>            pending;
+        std::unique_ptr<UiSnapshotProducer>             textures;
+        std::unique_ptr<EditorPreviewSessions>          previewSessions;
+        std::shared_ptr<aurora::IFrameGraphFeature>     feature;
+        std::vector<std::unique_ptr<Surface>>           surfaces;
+        uint32_t                                        nextSurfaceId  = 1;
+        uint32_t                                        nextViewportId = 1024;
+        bool                                            started = false, withPreview = false;
+        bool                                            sceneReadbackRequested = false;
+        GuiPaintFn                                      guiSource;
+        bool                                            sceneWorldBound = false;
+        SceneSource                                     sceneSource;
+        std::shared_ptr<aurora::SceneEntityIdAllocator> sceneEntityIds = std::make_shared<aurora::SceneEntityIdAllocator>();
+        EditorSceneGeometryTracker                      sceneGeometry;
+        std::unique_ptr<aurora::RenderSceneBridge>      sceneBridge;
+        std::shared_ptr<aurora::ISceneResourceSource>   sceneResources;
+        aurora::ShaderResources                         shaderResources;
+        aurora::ShaderCacheHostConfig                   shaderCacheConfig;
         std::optional<uint32_t>                       prepareWorkersOverride;
         std::optional<uint32_t>                       encodeWorkersOverride;
         std::optional<aurora::TransientAliasingMode>  aliasingModeOverride;

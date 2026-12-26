@@ -1,5 +1,5 @@
-file(GLOB_RECURSE SRC_FILES src/*)
-file(GLOB_RECURSE INC_FILES include/*)
+file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS src/*)
+file(GLOB_RECURSE INC_FILES CONFIGURE_DEPENDS include/*)
 
 sky_add_library(TARGET Aurora.DX12 SHARED
     SOURCES
@@ -7,7 +7,6 @@ sky_add_library(TARGET Aurora.DX12 SHARED
         ${INC_FILES}
     PRIVATE_INC
         src
-        gen
     PUBLIC_INC
         include
     LINK_LIBS

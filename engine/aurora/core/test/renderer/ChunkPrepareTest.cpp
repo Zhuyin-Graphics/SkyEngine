@@ -1,4 +1,4 @@
-#include "frame/CpuRenderCoordinator.h"
+#include "prepare/ScenePrepareScheduler.h"
 #include <core/async/ThreadPool.h>
 #include <gtest/gtest.h>
 
@@ -39,15 +39,15 @@ namespace {
         const auto key = SceneAccessOwner(owner);
         desc.accesses  = {ComponentAccess<RenderTransform>("scene", key, AccessMode::READ),
                           ComponentAccess<RenderVisibility>("scene", key, AccessMode::READ),
-                          ComponentAccess<RenderMesh>("scene", key, AccessMode::READ),
+                          ComponentAccess<SceneMeshComponent>("scene", key, AccessMode::READ),
                           ComponentAccess<PreparedMesh>("scene", key, AccessMode::WRITE)};
         return desc;
     }
     void PrepareMeshObjects(const FrozenPrepareContext &context, SceneId owner)
     {
-        context.Write<PreparedMesh, RenderTransform, RenderVisibility, RenderMesh>(owner).ForEachDirty(
+        context.Write<PreparedMesh, RenderTransform, RenderVisibility, SceneMeshComponent>(owner).ForEachDirty(
             [](RenderEntityId, PreparedMesh::Value &object, const RenderTransform &transform, const RenderVisibility &visibility,
-               const RenderMesh &mesh) {
+               const SceneMeshComponent &mesh) {
                 object.world          = transform.world;
                 object.mesh           = mesh.mesh;
                 object.material       = mesh.material;
@@ -460,40 +460,40 @@ TEST(ChunkPrepare, RestrictedViewsCannotExpandAndRetainedInputPinsOnlyItsBoundRo
         EXPECT_FALSE(Object(store, i).valid);
 }
 
-TEST(ChunkPrepare, CoordinatorShutdownDrainsChunksThenAppliesAcceptedPacket)
+TEST(ChunkPrepare, SchedulerDrainsChunksAndAppliesSubsequentPacket)
 {
     Gate                 gate;
     std::atomic_uint32_t chunks = 0;
-    CpuRenderCoordinator coordinator;
-    ASSERT_FALSE(coordinator.Init({2, 2}, [&](const FrozenCpuFrame &) {
-        return CpuPrepareProgram{{DescribeMeshPrepare(1, scene)},
-                                 [&](const FrozenPrepareContext &context) {
-                                     ++chunks;
-                                     PrepareMeshObjects(context, scene);
-                                     if (context.Sequence() == 1)
-                                         gate.Enter();
-                                 },
-                                 {{1, scene, 2}}};
-    }));
-    auto first = std::make_unique<FramePacket>(Initial(4));
-    ASSERT_EQ(coordinator.TrySubmit(first).status, PacketSubmitStatus::ACCEPTED);
+    CpuSceneStore        store;
+    ASSERT_TRUE(store.Apply(Initial(4)).Succeeded());
+    auto firstFrame = store.Freeze();
+    ASSERT_TRUE(firstFrame);
+
+    auto created = ScenePrepareScheduler::Create(ScenePrepareInit{2});
+    ASSERT_TRUE(created.scheduler);
+
+    auto submitted = created.scheduler->Submit(
+        *firstFrame, {DescribeMeshPrepare(1, scene)},
+        [&](const FrozenPrepareContext &context) {
+            ++chunks;
+            PrepareMeshObjects(context, scene);
+            gate.Enter();
+        },
+        {{1, scene, 2}});
+    ASSERT_TRUE(submitted.Accepted());
     EXPECT_TRUE(gate.Await(2));
-    auto second      = std::make_unique<FramePacket>();
-    second->sequence = 2;
-    second->commands.emplace_back(DestroyRenderEntity{{scene, Entity(0)}});
-    EXPECT_EQ(coordinator.TrySubmit(second).status, PacketSubmitStatus::ACCEPTED);
-    coordinator.RequestShutdown();
-    EXPECT_EQ(coordinator.GetState(), CpuCoordinatorState::STOPPING);
-    std::array<CpuCoordinatorEvent, 3> events;
-    EXPECT_EQ(coordinator.PollEvents(events), 0u);
     gate.Release();
-    coordinator.Join();
-    ASSERT_EQ(coordinator.PollEvents(events), 3u);
-    EXPECT_TRUE(std::get<CpuPacketCompleted>(events[0]).Succeeded());
-    EXPECT_TRUE(std::get<CpuPacketCompleted>(events[1]).Succeeded());
-    EXPECT_EQ(std::get<CpuPacketCompleted>(events[1]).application.retirements.size(), 1u);
-    EXPECT_FALSE(std::get<CpuCoordinatorStopped>(events[2]).error);
-    EXPECT_EQ(chunks.load(), 4u);
+    const auto result = submitted.group->Wait();
+    ASSERT_TRUE(result.Succeeded());
+    EXPECT_EQ(chunks.load(), 2u);
+    firstFrame = {};
+
+    FramePacket second;
+    second.sequence = 2;
+    second.commands.emplace_back(DestroyRenderEntity{{scene, Entity(0)}});
+    const auto applied = store.Apply(second);
+    ASSERT_TRUE(applied.Succeeded());
+    EXPECT_EQ(applied.retirements.size(), 1u);
 }
 
 int main(int argc, char **argv)

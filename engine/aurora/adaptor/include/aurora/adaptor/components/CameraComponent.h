@@ -21,6 +21,7 @@ namespace sky::aurora {
         void SetFov(float value)
         {
             data.fov = value;
+            OnDataChanged("fov");
         }
         float GetFov() const
         {
@@ -30,6 +31,7 @@ namespace sky::aurora {
         void SetNearZ(float value)
         {
             data.nearZ = value;
+            OnDataChanged("nearZ");
         }
         float GetNearZ() const
         {
@@ -39,6 +41,7 @@ namespace sky::aurora {
         void SetFarZ(float value)
         {
             data.farZ = value;
+            OnDataChanged("farZ");
         }
         float GetFarZ() const
         {

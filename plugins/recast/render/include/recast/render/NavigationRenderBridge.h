@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
+#include <aurora/renderer/RenderResourceProxies.h>
 #include <navigation/NaviDebugGeometry.h>
 
 namespace sky::ai {
@@ -34,15 +35,18 @@ namespace sky::ai {
 
     private:
         bool PrepareMaterial(aurora::FramePacket &packet, aurora::RendererInfo info, aurora::ISceneResourceSource &resources, const Uuid &asset);
-        void ReleaseMaterial(aurora::FramePacket &packet);
+        void ReleaseMaterial();
         aurora::RenderEntityRef                entity;
         aurora::RenderResourceKey              mesh, material;
-        std::vector<aurora::RenderResourceKey> materialDependencies;
+        aurora::RenderMesh                     meshProxy;
+        aurora::RenderMaterial                 materialProxy;
+        aurora::RenderMaterialInstance         materialInstanceProxy;
+        std::vector<aurora::RenderTexture>     materialDependencies;
         Uuid                                   materialAsset;
         Vector4                                tint{0.1f, 0.85f, 0.25f, 0.6f};
         bool                                   tintDirty        = false;
         uint64_t                               resourceRevision = 0;
-        uint64_t                               deviceEpoch = 0, geometryHash = 0, revision = 0;
+        uint64_t                               geometryHash = 0, revision = 0;
         uint32_t                               generation = 1;
         bool                                   created = false, retiring = false, meshUploadPending = false;
         std::string                            error;

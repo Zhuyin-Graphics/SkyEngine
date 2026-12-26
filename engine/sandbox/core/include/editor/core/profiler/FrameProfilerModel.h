@@ -40,7 +40,6 @@ namespace sky::editor {
         uint32_t rasterPasses      = 0;
         uint32_t computePasses     = 0;
         uint32_t copyPasses        = 0;
-        uint32_t customPasses      = 0;
         uint32_t drawCalls         = 0;
         uint32_t computeDispatches = 0;
         uint32_t barriers          = 0;

@@ -7,12 +7,13 @@
 
 #pragma once
 
-#include <aurora/resource/Mesh.h>
+#include <aurora/resource/AssetTags.h>
 #include <core/math/MathUtil.h>
 #include <core/shapes/Bounds.h>
 #include <core/template/ReferenceObject.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -87,7 +88,7 @@ namespace sky::aurora {
         static float CalculateScreenSize(const BoundingBoxSphere &bounds, const Vector3 &viewOrigin, const Matrix4 &proj)
         {
             const float dist           = Length(bounds.center - viewOrigin);
-            const float screenMultiple = std::max(0.5f * proj.m[0][0], 0.5f * proj.m[1][1]);
+            const float screenMultiple = std::max(std::abs(0.5f * proj.m[0][0]), std::abs(0.5f * proj.m[1][1]));
             const float screenRadius   = screenMultiple * bounds.radius / std::max(1.0f, dist);
             return screenRadius * 2.0f;
         }

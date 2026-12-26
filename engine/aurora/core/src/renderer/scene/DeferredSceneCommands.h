@@ -39,6 +39,8 @@ namespace sky::aurora {
             return IsValidRenderTransform(cmd.world);
         } else if constexpr (std::is_same_v<T, SetRenderVisibility>) {
             return IsValidRenderVisibility(cmd.visibility);
+        } else if constexpr (std::is_same_v<T, SetRenderMesh>) {
+            return IsValidRenderMesh(cmd.mesh);
         } else if constexpr (std::is_same_v<T, SetRenderSkinning>) {
             return cmd.skinning != nullptr && IsValidRenderSkinning(*cmd.skinning);
         } else if constexpr (std::is_same_v<T, SetRenderInstances>) {

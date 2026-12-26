@@ -99,15 +99,15 @@ namespace sky::vegetation {
             Impl()          = default;
             virtual ~Impl() = default;
 
-            virtual IVegetationRenderAdaptor *CreateAdaptor() = 0;
+            virtual std::shared_ptr<IVegetationRenderAdaptor> CreateAdaptor() = 0;
         };
 
-        void                      Register(Impl *impl);
-        void                      UnRegister();
-        IVegetationRenderAdaptor *CreateAdaptor();
+        void                                      Register(std::shared_ptr<Impl> impl);
+        void                                      UnRegister();
+        std::shared_ptr<IVegetationRenderAdaptor> CreateAdaptor();
 
     private:
-        std::unique_ptr<Impl> factory;
+        std::shared_ptr<Impl> factory;
     };
 
 } // namespace sky::vegetation

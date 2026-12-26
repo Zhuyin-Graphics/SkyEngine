@@ -31,7 +31,7 @@ namespace sky::aurora {
         void                 Reset();
 
     private:
-        ShaderPtr decalShader;
+        ShaderHandle decalShader;
     };
 
 } // namespace sky::aurora

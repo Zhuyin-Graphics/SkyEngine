@@ -11,9 +11,6 @@
 namespace sky::aurora {
 
     class Device;
-
-    class GraphicsEncoder;
-    class ComputeEncoder;
     class BlitEncoder;
 
     class CommandBuffer {
@@ -34,9 +31,7 @@ namespace sky::aurora {
         // record blocks; backends route accordingly.
         virtual void PipelineBarrier(const BarrierInfo &info) = 0;
 
-        virtual std::unique_ptr<GraphicsEncoder> CreateGraphicsEncoder() = 0;
-        virtual std::unique_ptr<ComputeEncoder>  CreateComputeEncoder()  = 0;
-        virtual std::unique_ptr<BlitEncoder>     CreateBlitEncoder()     = 0;
+        virtual std::unique_ptr<BlitEncoder> CreateBlitEncoder() = 0;
     };
 
     class CommandPool {

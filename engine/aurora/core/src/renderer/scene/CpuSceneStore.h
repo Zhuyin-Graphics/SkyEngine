@@ -28,13 +28,16 @@ namespace sky::aurora {
     };
 
     // Archetype source components (attached only to entities carrying that capability).
-    struct RenderMesh {
-        RenderResourceBinding mesh;
-        RenderResourceBinding material;
-        uint32_t              subMesh       = 0;
-        bool                  castShadow    = false;
-        bool                  receiveShadow = false;
-        uint64_t              revision      = 0;
+    struct SceneMeshComponent {
+        RenderResourceBinding           mesh;
+        RenderResourceBinding           material;
+        uint32_t                        subMesh       = 0;
+        bool                            castShadow    = false;
+        bool                            receiveShadow = false;
+        uint64_t                        revision      = 0;
+        MeshResHandle                   meshHandle;
+        MaterialInstanceResHandle       materialHandle;
+        std::vector<RenderMeshLodEntry> lodChain;
     };
     struct RenderSkinning {
         std::shared_ptr<const RenderSkinningData> data;
@@ -55,6 +58,9 @@ namespace sky::aurora {
             Matrix4                                    world = RenderIdentityMatrix();
             RenderResourceBinding                      mesh;
             RenderResourceBinding                      material;
+            MeshResHandle                              meshHandle;
+            MaterialInstanceResHandle                  materialHandle;
+            std::vector<RenderMeshLodEntry>            lodChain;
             uint64_t                                   visibilityMask = 0;
             uint64_t                                   tags           = 0;
             uint32_t                                   subMesh        = 0;
@@ -63,11 +69,11 @@ namespace sky::aurora {
             uint64_t                                   temporalReset   = 0;
             float                                      minDrawDistance = 0.f;
             float                                      maxDrawDistance = 0.f;
-            std::shared_ptr<const RenderSkinningData>  skinning;
-            std::shared_ptr<const RenderInstanceData>  instances;
-            std::shared_ptr<const ResourceVersionData> selectedMesh;
-            std::shared_ptr<const ResourceVersionData> selectedMaterial;
-            std::optional<AABB>                        worldBounds;
+            std::shared_ptr<const RenderSkinningData> skinning;
+            std::shared_ptr<const RenderInstanceData> instances;
+            MeshResHandle                             cachedBoundsMesh;
+            uint64_t                                  cachedBoundsVersion = 0;
+            std::optional<AABB>                       worldBounds;
         } value;
         uint64_t sourceRevision   = 0;
         uint64_t preparedSequence = 0;
@@ -176,15 +182,14 @@ namespace sky::aurora {
         const CpuSceneState    *FindScene(SceneId id) const;
         const CpuViewState     *FindView(ViewId id) const;
         const CpuViewportState *FindViewport(ViewportId id) const;
-        // Domain-level mesh resource queries so runtime/catalog never touch internal EntityRegistry storage.
-        const RenderResourceBinding *FindMeshResourceBinding(RenderEntityRef entity, ResourceBindingSlot slot, uint64_t bindingRevision) const;
+        // Domain-level mesh entity traversal so runtime/catalog never touch internal EntityRegistry storage.
         template <typename Fn>
         void ForEachMeshEntity(SceneId sceneId, Fn &&fn) const
         {
             const auto *scene = FindScene(sceneId);
             if (!scene)
                 return;
-            const auto *meshPool = scene->registry.TryPool<RenderMesh>();
+            const auto *meshPool = scene->registry.TryPool<SceneMeshComponent>();
             if (!meshPool)
                 return;
             const auto &entities = meshPool->EntityArray();
@@ -207,7 +212,7 @@ namespace sky::aurora {
 
 SKY_TYPE_TAG(sky::aurora::RenderTransform, "sky.aurora.renderer.RenderTransform")
 SKY_TYPE_TAG(sky::aurora::RenderVisibility, "sky.aurora.renderer.RenderVisibility")
-SKY_TYPE_TAG(sky::aurora::RenderMesh, "sky.aurora.renderer.RenderMesh")
+SKY_TYPE_TAG(sky::aurora::SceneMeshComponent, "sky.aurora.renderer.SceneMeshComponent")
 SKY_TYPE_TAG(sky::aurora::RenderSkinning, "sky.aurora.renderer.RenderSkinning")
 SKY_TYPE_TAG(sky::aurora::RenderInstances, "sky.aurora.renderer.RenderInstances")
 SKY_TYPE_TAG(sky::aurora::RenderLight, "sky.aurora.renderer.RenderLight")

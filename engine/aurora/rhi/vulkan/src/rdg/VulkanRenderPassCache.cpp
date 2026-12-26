@@ -1,6 +1,7 @@
 #include "VulkanRenderPassCache.h"
 #include "VulkanAllocationCallbacks.h"
 #include "VulkanGraphResources.h"
+#include "VulkanRenderPassApi.h"
 #include <VulkanDevice.h>
 
 namespace sky::aurora {
@@ -9,12 +10,11 @@ namespace sky::aurora {
         if (handle)
             device.GetDeviceFn().vkDestroyRenderPass(device.GetNativeHandle(), handle, GetVulkanAllocationCallbacks());
     }
-    std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> VulkanRenderPassCache::Acquire(const VkRenderPassCreateInfo2 &info,
-                                                                                                     uint64_t                       epoch)
+    std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> VulkanRenderPassCache::Acquire(const VkRenderPassCreateInfo2 &info)
     {
         if (info.pNext)
             return FrameError{FrameErrorCode::UNSUPPORTED, "RenderPass cache extension is not represented in its key"};
-        std::vector<uint64_t> key{epoch, info.flags, info.attachmentCount, info.subpassCount, info.dependencyCount, info.correlatedViewMaskCount};
+        std::vector<uint64_t> key{info.flags, info.attachmentCount, info.subpassCount, info.dependencyCount, info.correlatedViewMaskCount};
         auto                  append    = [&](std::initializer_list<uint64_t> values) { key.insert(key.end(), values); };
         auto                  reference = [&](const VkAttachmentReference2 *value) {
             if (!value) {
@@ -68,8 +68,7 @@ namespace sky::aurora {
         return cache.Acquire(VulkanRenderPassKey{std::move(key), contentHash},
                              [&]() -> std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> {
                                  auto       pass   = std::make_shared<VulkanCachedRenderPass>(device);
-                                 const auto status = device.GetDeviceFn().vkCreateRenderPass2(
-                                     device.GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &pass->handle);
+                                 const auto status = VulkanRenderPassApi::CreateRenderPass(device, info, &pass->handle);
                                  if (status != VK_SUCCESS)
                                      return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
                                  pass->identity = identity;

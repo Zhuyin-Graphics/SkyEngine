@@ -110,6 +110,10 @@ VSOut VSMain(VSIn input, uint instanceId : SV_InstanceID)
 
     VSOut output;
     output.position = mul(gVegetation.viewProjection, float4(worldPos, 1.0));
+    // Clamp upstream shadow-caster depth to the cascade near plane (depth pancaking).
+    if (gVegetation.windParams.w > 0.5) {
+        output.position.z = max(output.position.z, 0.0);
+    }
     output.worldPos = worldPos;
     output.normal   = bentNorm;
     output.uvMeta   = float4(input.uvMeta.x, tipWeight, input.uvMeta.z, fadeAlpha);

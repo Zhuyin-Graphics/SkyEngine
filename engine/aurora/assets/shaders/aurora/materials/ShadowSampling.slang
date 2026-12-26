@@ -130,12 +130,13 @@ float SampleDirectionalShadow(float3 worldPosition,
                               float3 geometricNormal,
                               float3 toLight,
                               float2 screenPos,
-                              float  receiveShadowFlag)
+                              float  receiveShadowFlag,
+                              float3 cameraPosition)
 {
     if (receiveShadowFlag < 0.5 || gSceneLighting.shadowControl.x < 0.5)
         return 1.0;
 
-    float3 camPos = gOpaquePass.cameraPosition.xyz;
+    float3 camPos = cameraPosition;
     float3 camFwd = gSceneLighting.shadowCameraForward.xyz;
     float  maxDist = gSceneLighting.shadowCameraForward.w;
     float  viewDepth = dot(worldPosition - camPos, camFwd);

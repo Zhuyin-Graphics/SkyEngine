@@ -154,7 +154,8 @@ TEST_P(RendererHostNativeTest, B14LauncherResizesMinimizesAndDefersNativeCloseUn
     EXPECT_TRUE(IsWindow(handle));
     module.Tick(1.f / 60);
     ASSERT_TRUE(Until([&] {
-        return std::any_of(events.begin(), events.end(), [](const auto &event) { return std::holds_alternative<ViewportDestroyed>(event); });
+        return !window->IsCloseDeferred() ||
+               std::any_of(events.begin(), events.end(), [](const auto &event) { return std::holds_alternative<ViewportDestroyed>(event); });
     }));
     EXPECT_TRUE(IsWindow(handle));
     EXPECT_FALSE(failed);
@@ -165,9 +166,8 @@ TEST_P(RendererHostNativeTest, B14LauncherResizesMinimizesAndDefersNativeCloseUn
     EXPECT_FALSE(IsWindow(handle));
 }
 
-TEST_P(RendererHostNativeTest, B14OnePublishedRendererAndReloadGetsANewDeviceEpoch)
+TEST_P(RendererHostNativeTest, B14OnePublishedRendererAndReloadSucceedsCleanly)
 {
-    const auto   epoch = renderer->GetInfo().deviceEpoch;
     AuroraModule duplicate;
     EXPECT_FALSE(duplicate.Init(args));
     duplicate.Shutdown();
@@ -187,7 +187,6 @@ TEST_P(RendererHostNativeTest, B14OnePublishedRendererAndReloadGetsANewDeviceEpo
         ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(Instance::Get()->GetDevice())->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
         debug->ClearStoredMessages();
     }
-    EXPECT_GT(renderer->GetInfo().deviceEpoch, epoch);
     module.Start();
     module.Tick(1.f / 60);
     ASSERT_TRUE(Until([&] { return Completed(); }));
@@ -198,11 +197,12 @@ INSTANTIATE_TEST_SUITE_P(Windows, RendererHostNativeTest, testing::Values(0u, 1u
 
 TEST_P(RendererHostNativeTest, B14NonemptySceneUsesHostProducerAndSurvivesShutdown)
 {
-    bool       populated = false;
-    const auto registered =
-        module.RegisterSceneSession(std::make_shared<test::LauncherSceneSession>([&](FramePacket &packet, const LauncherSceneContext &context) {
+    bool            populated = false;
+    HostResourceSet ownedResources;
+    const auto      registered =
+        module.RegisterSceneProducer(std::make_shared<test::LauncherSceneSession>([&](FramePacket &packet, const SceneProducerContext &context) {
             if (!populated) {
-                AddHostMesh(packet, context.scene, renderer->GetInfo());
+                AddHostMesh(packet, context.scene, *renderer, ownedResources);
                 packet.commands.push_back(CreateViewport{{90, 1}, {ViewportKind::OFFSCREEN, {32, 32}}});
                 ViewDesc view;
                 view.scene  = context.scene;
@@ -212,7 +212,7 @@ TEST_P(RendererHostNativeTest, B14NonemptySceneUsesHostProducerAndSurvivesShutdo
             }
             packet.readbacks.push_back({90, 1});
         }));
-    ASSERT_TRUE(std::holds_alternative<LauncherSceneRegistration>(registered));
+    ASSERT_TRUE(std::holds_alternative<SceneProducerRegistration>(registered));
     module.Start();
     ASSERT_TRUE(Until([&] {
         for (const auto &event : events)

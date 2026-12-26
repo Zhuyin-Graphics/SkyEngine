@@ -54,6 +54,10 @@ namespace sky::aurora {
         {
             return reflection;
         }
+        uint64_t GetReflectionFingerprint() const noexcept
+        {
+            return reflectionFingerprint;
+        }
         bool IsGraphics() const noexcept;
 
     private:
@@ -62,6 +66,7 @@ namespace sky::aurora {
         ShaderFunctionPtr psOrCs; // used for both PS and CS since they are mutually exclusive
 
         ShaderReflection               reflection;
+        uint64_t                       reflectionFingerprint = 0;
         CounterPtr<D3D12RootSignature> rootSignature;
     };
 

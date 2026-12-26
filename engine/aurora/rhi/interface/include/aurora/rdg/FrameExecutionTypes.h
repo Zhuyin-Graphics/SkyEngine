@@ -5,29 +5,29 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace sky::aurora {
 
-    // IDs are issued/validated by the owning context, not host frame counters.
-    struct FrameContextIdentity {
-        API      backend                                        = API::DEFAULT;
-        uint64_t deviceEpoch                                    = 0;
-        uint64_t contextId                                      = 0;
-        bool     operator==(const FrameContextIdentity &) const = default;
-    };
+    // Generational frame slot leased from an IFrameContext.
+    struct BackendFrameSlot {
+        uint32_t slot       = UINT32_MAX;
+        uint64_t generation = 0;
 
-    struct DeviceFrameLease {
-        FrameContextIdentity context;
-        uint32_t             slot                                       = std::numeric_limits<uint32_t>::max();
-        uint64_t             generation                                 = 0;
-        bool                 operator==(const DeviceFrameLease &) const = default;
+        constexpr bool IsValid() const noexcept
+        {
+            return slot != UINT32_MAX && generation != 0;
+        }
+
+        bool operator==(const BackendFrameSlot &) const = default;
     };
 
     struct CompiledFrameIdentity {
-        DeviceFrameLease lease;
+        BackendFrameSlot slot;
         uint64_t         graphId                                         = 0;
         uint64_t         planId                                          = 0;
         bool             operator==(const CompiledFrameIdentity &) const = default;
@@ -40,7 +40,7 @@ namespace sky::aurora {
     };
 
     struct SubmissionToken {
-        DeviceFrameLease lease;
+        BackendFrameSlot slot;
         uint64_t         serial                                    = 0;
         bool             operator==(const SubmissionToken &) const = default;
     };
@@ -55,7 +55,6 @@ namespace sky::aurora {
         COMPILE_FAILED,
         ENCODE_FAILED,
         SUBMIT_REJECTED,
-        SUBMIT_UNCERTAIN,
         DEVICE_LOST
     };
 
@@ -97,7 +96,6 @@ namespace sky::aurora {
         uint32_t              computePasses           = 0;
         uint32_t              copyPasses              = 0;
         uint32_t              clearPasses             = 0;
-        uint32_t              customPasses            = 0;
         uint32_t              drawCalls               = 0;
         uint32_t              computeDispatches       = 0;
         uint32_t              barriers                = 0;
@@ -140,19 +138,80 @@ namespace sky::aurora {
         uint32_t              memorylessImages        = 0;
         uint64_t              memorylessSavedBytes    = 0;
         uint32_t              elidedStoreOps          = 0;
+        uint32_t              nativeObjectsCreated    = 0;
+        uint64_t              uploadPayloadBytes      = 0;
+        uint64_t              uploadCopyBytes         = 0;
+        uint64_t              ringHighWaterBytes      = 0;
+        uint64_t              bindingGroupCacheHits   = 0;
+        uint64_t              bindingGroupCacheMisses = 0;
     };
 
     struct FrameBusy {};
     struct FramePending {};
     struct FrameOperationComplete {};
-    using FrameOperationResult = std::variant<FrameError, FrameOperationComplete>;
-    using BeginSlotResult      = std::variant<FrameError, FrameBusy, DeviceFrameLease>;
+    using FrameOperationResult   = std::variant<FrameError, FrameOperationComplete>;
+    using BeginBackendSlotResult = std::variant<FrameError, FrameBusy, BackendFrameSlot>;
+
+    // Values are append-only: existing copy/raster validation ranges stay stable.
+    enum class CopyBufferState : uint8_t {
+        COMMON,
+        HOST_WRITE,
+        COPY_SOURCE,
+        COPY_DESTINATION,
+        HOST_READ,
+        RASTER_READ,
+        SHADER_READ,
+        UNORDERED_ACCESS,
+        END
+    };
+
+    constexpr bool IsValidFrameBufferState(CopyBufferState state) noexcept
+    {
+        return state < CopyBufferState::END;
+    }
+
+    constexpr uint32_t MAX_FRAME_IMAGE_SUBRESOURCES = 65536;
+
+    struct ImageContentSpan {
+        uint64_t begin = 0, end = 0;
+        bool     operator==(const ImageContentSpan &) const = default;
+    };
+    using ImageContentSnapshot = std::shared_ptr<const std::vector<ImageContentSpan>>;
+
+    struct ImageBoundaryState {
+        ImageBoundaryState(ImageLayout layout = ImageLayout::UNDEFINED) : layouts(layout)
+        {
+        }
+        explicit ImageBoundaryState(std::vector<ImageLayout> values) : layouts(std::move(values))
+        {
+        }
+        // Validate against the descriptor before indexing; explicit tables use layer * mipLevels + mip.
+        ImageLayout At(uint32_t subresource) const
+        {
+            const auto *uniform = std::get_if<ImageLayout>(&layouts);
+            return uniform ? *uniform : std::get<std::vector<ImageLayout>>(layouts)[subresource];
+        }
+        bool                                                operator==(const ImageBoundaryState &) const noexcept;
+        std::variant<ImageLayout, std::vector<ImageLayout>> layouts;
+    };
+    std::optional<FrameError> ValidateImageBoundaryState(const ImageBoundaryState &, uint64_t subresourceCount, bool final = false) noexcept;
 
     // Native passes, bindings, CPU encode tasks and GPU submission order remain backend-owned.
     class BackendCompiledFrame {
     public:
         virtual ~BackendCompiledFrame()                            = default;
         virtual CompiledFrameIdentity GetIdentity() const noexcept = 0;
+        const void                   *GetOwnerToken() const noexcept
+        {
+            return ownerToken;
+        }
+        void SetOwnerToken(const void *token) noexcept
+        {
+            ownerToken = token;
+        }
+
+    private:
+        const void *ownerToken = nullptr;
     };
 
     class FrozenFrameGraph;
@@ -169,6 +228,17 @@ namespace sky::aurora {
         {
             return nullptr;
         }
+        const void *GetOwnerToken() const noexcept
+        {
+            return ownerToken;
+        }
+        void SetOwnerToken(const void *token) noexcept
+        {
+            ownerToken = token;
+        }
+
+    private:
+        const void *ownerToken = nullptr;
     };
 
     struct FrameNoWork {};
@@ -186,11 +256,7 @@ namespace sky::aurora {
     struct SubmissionRejected {
         FrameError error;
     }; // definitely no GPU enqueue
-    struct SubmissionIndeterminate {
-        SubmissionToken token;
-        FrameError      error;
-    };
-    using FrameSubmitResult = std::variant<SubmissionRejected, SubmissionAccepted, SubmissionIndeterminate>;
+    using FrameSubmitResult = std::variant<SubmissionRejected, SubmissionAccepted>;
 
     enum class FrameCompletionStatus : uint8_t { COMPLETE, DEVICE_LOST, FAILED };
     struct FrameCompletion {

@@ -3,8 +3,9 @@
 //
 
 #include "AuroraTestHelper.h"
-#include <aurora/rdg/DeviceFrameContext.h>
-#include <aurora/rdg/DirectFrameContext.h>
+
+#include <aurora/backend/IFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 
 using namespace sky;
 using namespace sky::aurora;
@@ -32,16 +33,28 @@ TEST_F(DeviceTestVulkan, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
-TEST_F(DeviceTestVulkan, CreateFrameContext)
+TEST_F(DeviceTestVulkan, CreateRenderBackend)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
-    info.inflightNum        = 3;
-    info.parallelNum        = 2;
-    DeviceFrameContext *ctx = device->CreateFrameContext(info);
+    RenderBackendInit init{};
+    init.inflightFrames = 3;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->GetAPI(), API::VULKAN);
+    EXPECT_NE(backend->GetUploadTimelineId(), INVALID_TIMELINE_ID);
+
+    FrameContextInit ctxInit{};
+    ctxInit.inflightFrames = 3;
+    auto ctxCreated        = backend->CreateFrameContext(ctxInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxCreated));
+    auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxCreated));
     ASSERT_NE(ctx, nullptr);
-    delete ctx;
+    const auto slotRes = ctx->BeginSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(slotRes));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->Discard(std::get<BackendFrameSlot>(slotRes))));
 }
 
 #if defined(SKY_PLATFORM_WINDOWS)
@@ -59,27 +72,28 @@ TEST_F(DeviceTestD3D12, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
-TEST_F(DeviceTestD3D12, CreateDirectFrameContext)
+TEST_F(DeviceTestD3D12, CreateRenderBackend)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
-    info.inflightNum        = 3;
-    info.parallelNum        = 2;
-    DirectFrameContext *ctx = device->CreateDirectFrameContext(info);
+    RenderBackendInit init{};
+    init.inflightFrames = 3;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->GetAPI(), API::DX12);
+    EXPECT_NE(backend->GetUploadTimelineId(), INVALID_TIMELINE_ID);
+
+    FrameContextInit ctxInit{};
+    ctxInit.inflightFrames = 3;
+    auto ctxCreated        = backend->CreateFrameContext(ctxInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxCreated));
+    auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxCreated));
     ASSERT_NE(ctx, nullptr);
-
-    // Direct frame rotation requires a matching queue submission for each reset fence.
-    for (int i = 0; i < 6; ++i) {
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->TryBeginFrame()));
-        SubmitInfo submit;
-        submit.fence = ctx->GetFrameFence();
-        ASSERT_EQ(device->GetQueue(QueueType::GRAPHICS)->TrySubmit(submit).status, QueueSubmitStatus::ACCEPTED);
-        ASSERT_TRUE(submit.fence->WaitFor(5'000'000'000ULL));
-        ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->EndFrame()));
-    }
-
-    delete ctx;
+    const auto slotRes = ctx->BeginSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(slotRes));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->Discard(std::get<BackendFrameSlot>(slotRes))));
 }
 #endif
 
@@ -98,15 +112,27 @@ TEST_F(DeviceTestMetal, DeviceInfo)
     EXPECT_FALSE(info.empty());
 }
 
-TEST_F(DeviceTestMetal, CreateFrameContext)
+TEST_F(DeviceTestMetal, CreateRenderBackend)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
-    DeviceFrameContextInitInfo info{};
-    info.inflightNum        = 3;
-    info.parallelNum        = 2;
-    DeviceFrameContext *ctx = device->CreateFrameContext(info);
+    RenderBackendInit init{};
+    init.inflightFrames = 3;
+    auto created        = device->CreateRenderBackend(init);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->GetAPI(), API::METAL);
+    EXPECT_NE(backend->GetUploadTimelineId(), INVALID_TIMELINE_ID);
+
+    FrameContextInit ctxInit{};
+    ctxInit.inflightFrames = 3;
+    auto ctxCreated        = backend->CreateFrameContext(ctxInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxCreated));
+    auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxCreated));
     ASSERT_NE(ctx, nullptr);
-    delete ctx;
+    const auto slotRes = ctx->BeginSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(slotRes));
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->Discard(std::get<BackendFrameSlot>(slotRes))));
 }
 #endif

@@ -50,9 +50,9 @@ TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
     input.read(reinterpret_cast<char *>(&count), 4);
     ASSERT_EQ(magic, 0x31494753u);
     ASSERT_EQ(count, 25u);
-    const bool                           meshOnly = std::getenv("SKY_GI_SPONZA_MESH_ONLY") != nullptr;
-    std::optional<RenderResourcePayload> revisionMesh;
-    std::vector<TestEntity>              entities;
+    const bool                      meshOnly = std::getenv("SKY_GI_SPONZA_MESH_ONLY") != nullptr;
+    std::optional<MeshGeometryData> revisionMesh;
+    std::vector<TestEntity>         entities;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t vertices = 0, indices = 0;
         input.read(reinterpret_cast<char *>(&vertices), 4);
@@ -60,30 +60,18 @@ TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
         ASSERT_LT(vertices, 1000000u);
         ASSERT_LT(indices, 1572864u);
         ASSERT_EQ(indices % 3, 0u);
-        RenderResourcePayload mesh;
-        mesh.resource     = Key(2000 + i);
-        mesh.format       = Name("runtime-mesh");
-        const uint64_t vb = uint64_t(vertices) * sizeof(Vector3), ib = uint64_t(indices) * 4;
-        mesh.bytes.resize(vb + ib);
-        input.read(reinterpret_cast<char *>(mesh.bytes.data()), mesh.bytes.size());
+        std::vector<Vector3>  pos(vertices);
+        std::vector<uint32_t> idx(indices);
+        input.read(reinterpret_cast<char *>(pos.data()), pos.size() * sizeof(Vector3));
+        input.read(reinterpret_cast<char *>(idx.data()), idx.size() * sizeof(uint32_t));
         ASSERT_TRUE(input);
-        mesh.mesh = RenderMeshData{
-            {{0, vb, sizeof(Vector3)}}, {{0, 0, 0, Format::F_RGB32, "POSITION", 0}}, {{vb, ib, sky::aurora::IndexType::U32, {indices}}}};
-        AABB bounds;
-        for (uint32_t v = 0; v < vertices; ++v) {
-            Vector3 point;
-            std::memcpy(&point, mesh.bytes.data() + size_t(v) * sizeof(Vector3), sizeof(point));
-            if (v == 0)
-                bounds = {point, point};
-            else
-                for (uint32_t axis = 0; axis < 3; ++axis) {
-                    bounds.min.v[axis] = std::min(bounds.min.v[axis], point.v[axis]);
-                    bounds.max.v[axis] = std::max(bounds.max.v[axis], point.v[axis]);
-                }
-        }
-        mesh.metadata.bounds = bounds;
+        auto built = MeshBuilder().SetPositions(pos).SetIndices(idx).Build();
+        ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+        auto geom = std::get<MeshGeometryData>(std::move(built));
         if (meshOnly && i == 0)
-            revisionMesh = mesh;
+            revisionMesh = geom;
+        const auto meshKey = Key(2000 + i);
+        (void)PublishMeshResource(meshKey, std::move(geom));
         Vector4 tint{.58f, .50f, .38f, 1};
         if (i == 3)
             tint = {.08f, .22f, .045f, 1};
@@ -99,30 +87,25 @@ TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
             tint = {.12f, .32f, .10f, 1};
         if (i == 24)
             tint = {.24f, .13f, .07f, 1};
-        RenderResourcePayload material;
-        material.resource = Key(2100 + i);
-        material.format   = Name("runtime-material");
-        material.material = TestSceneMaterial(program, tint);
+        const auto matKey = Key(2100 + i);
+        (void)PublishMaterialResource(matKey, TestSceneMaterial(program, tint));
         TestEntity entity;
-        entity.mesh       = {mesh.resource, 1};
-        entity.material   = {material.resource, 1};
+        entity.mesh       = {meshKey, 1};
+        entity.material   = {matKey, 1};
         entity.castShadow = entity.receiveShadow = true;
         entities.push_back(entity);
         packet->commands.emplace_back(entity.Create({scene, {i, 1}}));
-        packet->commands.emplace_back(ResourceCpuReady{std::move(mesh)});
-        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
         triangles += indices / 3;
     }
     ASSERT_EQ(triangles, 262241u);
     RenderLightDesc light{{1, .94f, .84f}, 2, 0, RenderLightKind::DIRECTIONAL, {.45f, -1, .3f}, 0, .785398f, true};
     packet->commands.emplace_back(CreateRenderEntity{{scene, {25, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
-    auto movingMesh     = Mesh();
-    movingMesh.resource = Key(2200);
+    const auto movingKey = Key(2200);
+    (void)PublishMeshResource(movingKey, Mesh());
     TestEntity blocker;
-    blocker.mesh        = {movingMesh.resource, 1};
+    blocker.mesh        = {movingKey, 1};
     blocker.material    = {Key(2105), 1};
     blocker.world.v[13] = 2;
-    packet->commands.emplace_back(ResourceCpuReady{std::move(movingMesh)});
     packet->commands.emplace_back(blocker.Create({scene, {26, 1}}));
     SceneViewSettings settings;
     settings.hdr                  = 1;
@@ -146,7 +129,7 @@ TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
         [&] {
             return std::count_if(events.begin(), events.end(), [](const auto &e) {
                        const auto *r = std::get_if<ResourceStateChanged>(&e);
-                       return r && r->state == RenderResourceState::RESIDENT;
+                       return r && r->state == ResidencyState::RESIDENT;
                    }) >= 51;
         },
         60s));
@@ -452,24 +435,24 @@ TEST_P(RendererRuntimeBenchmarkTest, SponzaVctComparisonBenchmark)
         settings.gi.vctConeCount  = 4;
         render();
         for (uint32_t sample = 0; sample < 4; ++sample) {
-            auto mesh         = *revisionMesh;
-            mesh.resource     = Key(2000, sample + 2);
+            auto       geom   = *revisionMesh;
+            const auto readyKey = Key(2000, sample + 2);
             const float shift = sample % 2 ? -.05f : .05f;
-            for (size_t offset = 0; offset < mesh.mesh->streams[0].size; offset += sizeof(Vector3)) {
+            for (size_t offset = 0; offset < geom.vertexBytes.size(); offset += geom.vertexStride) {
                 float x;
-                std::memcpy(&x, mesh.bytes.data() + offset, sizeof(float));
+                std::memcpy(&x, geom.vertexBytes.data() + offset, sizeof(float));
                 x += shift;
-                std::memcpy(mesh.bytes.data() + offset, &x, sizeof(float));
+                std::memcpy(geom.vertexBytes.data() + offset, &x, sizeof(float));
             }
-            mesh.metadata.bounds->min.x += shift;
-            mesh.metadata.bounds->max.x += shift;
-            const auto readyKey = mesh.resource;
-            render({ResourceCpuReady{std::move(mesh)}});
+            geom.bounds.min.x += shift;
+            geom.bounds.max.x += shift;
+            (void)PublishMeshResource(readyKey, std::move(geom));
+            render();
             ASSERT_TRUE(Until(
                 [&] {
                     return std::ranges::any_of(events, [&](const auto &event) {
                         const auto *ready = std::get_if<ResourceStateChanged>(&event);
-                        return ready && ready->resource == readyKey && ready->state == RenderResourceState::RESIDENT;
+                        return ready && ready->resource == readyKey && ready->state == ResidencyState::RESIDENT;
                     });
                 },
                 60s));
@@ -607,18 +590,21 @@ TEST_P(RendererRuntimeBenchmarkTest, TsaaNativeConservativeXyPerformance)
         metadata << "validation_probe=ID3D12InfoQueue\nvalidation_probe_hresult=" << static_cast<int64_t>(debugQueueStatus) << '\n';
     }
     auto         mesh     = Mesh();
-    auto         material = TsaaMotionMaterial(renderer->GetInfo(), *mesh.mesh, false, {.75f, .25f, .1f, 1});
+    auto         material = TsaaMotionMaterial(renderer->GetInfo(), mesh, false, {.75f, .25f, .1f, 1});
+    const auto   meshKey  = Key(1201);
+    const auto   matKey   = Key(1202);
+    (void)PublishMeshResource(meshKey, std::move(mesh));
+    (void)PublishMaterialResource(matKey, std::move(material));
     ViewportDesc output{ViewportKind::NATIVE_WINDOW, extent, PixelFormat::BGRA8_UNORM, reinterpret_cast<uintptr_t>(window.handle)};
     ViewDesc     camera;
     camera.scene  = scene;
     camera.output = viewport;
-    auto initial  = Packet(
-        {CreateScene{scene, {}}, CreateViewport{viewport, output}, CreateView{view, camera}, ResourceCpuReady{mesh}, ResourceCpuReady{material}});
+    auto initial  = Packet({CreateScene{scene, {}}, CreateViewport{viewport, output}, CreateView{view, camera}});
     initial->featureCommands.push_back(RegisterRenderFeature{{63, 1}, feature->GetName(), feature});
     for (uint32_t i = 0; i <= outsideCount; ++i) {
         TestEntity object;
-        object.mesh        = {mesh.resource, 1};
-        object.material    = {material.resource, 1};
+        object.mesh        = {meshKey, 1};
+        object.material    = {matKey, 1};
         object.world.v[14] = .5f;
         if (i) {
             object.world.v[0] = object.world.v[5] = .02f;
@@ -654,7 +640,7 @@ TEST_P(RendererRuntimeBenchmarkTest, TsaaNativeConservativeXyPerformance)
         [&] {
             return std::ranges::any_of(events, [&](const auto &event) {
                 const auto *state = std::get_if<ResourceStateChanged>(&event);
-                return state && state->resource == mesh.resource && state->state == RenderResourceState::RESIDENT;
+                return state && state->resource == meshKey && state->state == ResidencyState::RESIDENT;
             });
         },
         60s));

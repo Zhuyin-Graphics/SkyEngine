@@ -34,24 +34,21 @@ if (SKY_BUILD_TEST)
         INCS ../../src/renderer
         LIBS Aurora.Core.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.StateTest>)
-    sky_add_test(TARGET Aurora.Renderer.CoordinatorTest
-        SOURCES RendererCoordinatorTest.cpp
-        INCS ../../src/renderer
-        LIBS Aurora.Core.Static 3rdParty::googletest
-        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.CoordinatorTest>)
 endif()
 
 if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.Renderer.ResourceTest
-        SOURCES ResourceCatalogTest.cpp PreparedSceneTest.cpp RenderMeshGeometryTest.cpp SceneGeometryResolverTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp
-        INCS ../../src/renderer
-        LIBS Aurora.Core.Static Aurora.FrameBackend.Static 3rdParty::googletest
+        SOURCES PreparedSceneTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp RenderThreadSystemTest.cpp RenderResourceManagerTest.cpp FrameOrchestratorTest.cpp Stage2OrchestratorAndResourceManagerCpuTest.cpp Stage3ParamPoolAndPrepareCpuTest.cpp Stage4UnifiedFovLodCpuTest.cpp ResourceLastUseAndRrmTest.cpp OrchestratorReuseAndSharedViewTest.cpp SceneGiAndPersistentBufferTest.cpp SimplifyRendererContractTest.cpp
+        INCS ../../src ../../src/renderer
+        LIBS Aurora.Core.Static Aurora.FrameBackend.Static Aurora.Pipeline.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ResourceTest>)
+    target_compile_definitions(Aurora.Renderer.ResourceTest PRIVATE
+        AURORA_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/aurora/assets/shaders")
 endif()
 
-if (SKY_BUILD_TEST AND WIN32)
+if (SKY_BUILD_TEST AND WIN32 AND SKY_BUILD_SANDBOX)
     sky_add_test(TARGET Aurora.Renderer.GpuSubmissionTest
-        SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp RendererRuntimeFeatureTest.cpp RendererRuntimeProtocolTest.cpp RendererRuntimeBenchmarkTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp ResourceUploadTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp
+        SOURCES GpuTestMain.cpp EditorHostNativeTest.cpp RendererHostNativeTest.cpp RendererRuntimeTest.cpp RendererRuntimeFeatureTest.cpp RendererRuntimeProtocolTest.cpp RendererRuntimeBenchmarkTest.cpp TsaaAcceptanceTest.cpp TsaaResolveNativeTest.cpp FrameSchedulerTest.cpp FrameResourceStateTest.cpp GpuSubmissionTest.cpp FrameContextTest.cpp FrameGraphTest.cpp VulkanFrameCompilerTest.cpp VulkanDeviceConfigTest.cpp D3D12FrameCompilerTest.cpp FrameAllocationTest.cpp IndexedRasterTest.cpp ImageSubresourceTest.cpp FrameTransientTest.cpp Stage1GpuBackendNativeTest.cpp Stage2GpuSubRegionAndRuntimeTest.cpp Stage3GpuSceneRegressionTest.cpp
         INCS ../../src/renderer
         LIBS EditorRender EditorShell Content.Editor.Static Aurora.Core.Static Aurora.Adaptor.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest 3rdParty::vulkan_headers 3rdParty::vma 3rdParty::d3d12ma
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.GpuSubmissionTest>
@@ -73,4 +70,24 @@ if (SKY_BUILD_TEST AND WIN32)
         SHADER_TEST_SOURCE_ROOT="$<TARGET_FILE_DIR:Aurora.Renderer.GpuSubmissionTest>/assets/shaders"
         AURORA_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/aurora/assets/shaders")
     sky_set_dependency(TARGET Aurora.Renderer.GpuSubmissionTest)
+endif()
+
+if (SKY_BUILD_TEST AND WIN32)
+    sky_add_test(TARGET Aurora.Renderer.UploadRoutingGpuTest
+        SOURCES UploadQueueRoutingTest.cpp
+        INCS ../../src/renderer
+        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 3rdParty::googletest
+        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.UploadRoutingGpuTest>
+        LABELS gpu)
+    add_dependencies(Aurora.Renderer.UploadRoutingGpuTest Aurora.Vulkan Aurora.DX12)
+    sky_set_dependency(TARGET Aurora.Renderer.UploadRoutingGpuTest)
+
+    sky_add_test(TARGET Aurora.Renderer.DescriptorsTierGpuTest
+        SOURCES DescriptorsAndCapabilityTierTest.cpp
+        INCS ../../src/renderer
+        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest
+        WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.DescriptorsTierGpuTest>
+        LABELS gpu)
+    add_dependencies(Aurora.Renderer.DescriptorsTierGpuTest Aurora.Vulkan Aurora.DX12)
+    sky_set_dependency(TARGET Aurora.Renderer.DescriptorsTierGpuTest)
 endif()

@@ -33,14 +33,15 @@ namespace sky::aurora {
     {
         type = desc.type;
 
-        VkSemaphoreTypeCreateInfo typeInfo = {};
-        typeInfo.sType                     = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-        typeInfo.semaphoreType             = (type == SemaphoreType::TIMELINE) ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY;
-        typeInfo.initialValue              = (type == SemaphoreType::TIMELINE) ? desc.initialValue : 0;
-
-        VkSemaphoreCreateInfo createInfo = {};
-        createInfo.sType                 = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        createInfo.pNext                 = &typeInfo;
+        VkSemaphoreTypeCreateInfo typeInfo   = {};
+        VkSemaphoreCreateInfo     createInfo = {};
+        createInfo.sType                     = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (type == SemaphoreType::TIMELINE) {
+            typeInfo.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            typeInfo.initialValue  = desc.initialValue;
+            createInfo.pNext       = &typeInfo;
+        }
 
         VkResult result = device.GetDeviceFn().vkCreateSemaphore(device.GetNativeHandle(), &createInfo, GetVulkanAllocationCallbacks(), &semaphore);
         if (result != VK_SUCCESS) {
@@ -53,6 +54,9 @@ namespace sky::aurora {
     uint64_t VulkanSemaphore::GetCurrentValue() const
     {
         SKY_ASSERT(type == SemaphoreType::TIMELINE);
+        if (!device.GetDeviceFn().vkGetSemaphoreCounterValue) {
+            return 0u;
+        }
         uint64_t value = 0;
         device.GetDeviceFn().vkGetSemaphoreCounterValue(device.GetNativeHandle(), semaphore, &value);
         return value;
@@ -61,6 +65,9 @@ namespace sky::aurora {
     bool VulkanSemaphore::Wait(uint64_t value, uint64_t timeoutNs)
     {
         SKY_ASSERT(type == SemaphoreType::TIMELINE);
+        if (!device.GetDeviceFn().vkWaitSemaphores) {
+            return false;
+        }
         VkSemaphoreWaitInfo waitInfo = {};
         waitInfo.sType               = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         waitInfo.semaphoreCount      = 1;
@@ -74,6 +81,9 @@ namespace sky::aurora {
     void VulkanSemaphore::Signal(uint64_t value)
     {
         SKY_ASSERT(type == SemaphoreType::TIMELINE);
+        if (!device.GetDeviceFn().vkSignalSemaphore) {
+            return;
+        }
         VkSemaphoreSignalInfo signalInfo = {};
         signalInfo.sType                 = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
         signalInfo.semaphore             = semaphore;

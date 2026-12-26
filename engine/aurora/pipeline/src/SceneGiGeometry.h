@@ -47,7 +47,7 @@ namespace sky::aurora {
         void                  Clear();
 
     private:
-        using MeshKey = std::tuple<Uuid, uint64_t, uint64_t, uint64_t, uint32_t>;
+        using MeshKey = std::tuple<uint32_t, uint32_t, Uuid, uint64_t, uint64_t, uint32_t>;
         struct Entry {
             std::shared_ptr<const SceneGiMesh> mesh;
             uint64_t                           lastUse = 0;

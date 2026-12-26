@@ -10,19 +10,22 @@
 #include <MetalImage.h>
 #include <MetalInstance.h>
 #include <MetalPipelineState.h>
-#include <MetalResourceGroup.h>
 #include <MetalSampler.h>
 #include <MetalShader.h>
 #include <MetalSwapChain.h>
 #include <MetalSync.h>
 #include <core/logger/Logger.h>
 
-#include "MetalBlitHelper.h"
+#include "MetalBindlessTable.h"
+#include <algorithm>
 #include <common/FrameTransientPool.h>
-#include <rdg/MetalDeviceFrameContext.h>
+#include <common/RhiRenderBackendBase.h>
+#include <rdg/MetalRenderBackend.h>
+#include <thread>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <TargetConditionals.h>
 
 // Autorelease pool push/pop (the same entry points @autoreleasepool lowers to);
 // not declared by the SDK headers but exported by libobjc.
@@ -90,17 +93,30 @@ namespace sky::aurora {
         }
     }
 
-    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst)
+    MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst), bindlessTable(std::make_unique<MetalBindlessTable>(*this))
     {
     }
 
     MetalDevice::~MetalDevice()
     {
+        WaitIdle();
+        if (bindlessTable) {
+            bindlessTable->Shutdown();
+        }
         pipelineCache.Clear();
         computePipelineCache.Clear();
         transientPool.reset();
+        bindlessTable.reset();
         for (auto &q : queues) {
             q.reset();
+        }
+        if (sharedEventListener != nullptr) {
+            if (@available(macOS 10.14, iOS 12.0, *)) {
+                (void)(__bridge_transfer MTLSharedEventListener *)sharedEventListener;
+            } else {
+                (void)(__bridge_transfer id)sharedEventListener;
+            }
+            sharedEventListener = nullptr;
         }
         if (metalDevice != nullptr) {
             (void)(__bridge_transfer id<MTLDevice>)metalDevice;
@@ -120,7 +136,15 @@ namespace sky::aurora {
         }
 
         metalDevice = (__bridge_retained void *)device;
-        blitHelper  = std::make_unique<MetalBlitHelper>(*this);
+
+        if (@available(macOS 10.14, iOS 12.0, *)) {
+            MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+            if (listener == nil) {
+                LOG_E(TAG, "failed to create Metal shared event listener");
+                return false;
+            }
+            sharedEventListener = (__bridge_retained void *)listener;
+        }
 
         for (size_t i = 0; i < queues.size(); ++i) {
             id<MTLCommandQueue> q = [device newCommandQueue];
@@ -151,8 +175,22 @@ namespace sky::aurora {
         capability.maxThreads       = std::max(std::thread::hardware_concurrency(), 1U);
         capability.anisotropyEnable = true;
 
-        auto *mtlDevice  = (__bridge id<MTLDevice>)metalDevice;
-        capability.isUMA = mtlDevice != nil && [mtlDevice hasUnifiedMemory];
+        auto *mtlDevice     = (__bridge id<MTLDevice>)metalDevice;
+        bool  unifiedMemory = false;
+        if (mtlDevice != nil) {
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                unifiedMemory = [mtlDevice hasUnifiedMemory];
+            } else {
+#if TARGET_OS_IOS
+                unifiedMemory = true;
+#elif TARGET_OS_OSX
+                unifiedMemory = [mtlDevice isLowPower];
+#else
+                unifiedMemory = true;
+#endif
+            }
+        }
+        capability.isUMA = unifiedMemory;
         // Metal guarantees 256-byte alignment for constant buffer offsets on
         // macOS; there is no MTLDevice query for it
         capability.minUniformBufferOffsetAlignment = 256u;
@@ -162,15 +200,23 @@ namespace sky::aurora {
             if (@available(macOS 10.15, iOS 13.0, *))
                 capability.supportsTransientHeapAliasing = true;
             // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
-            feature.meshShader = [mtlDevice supportsFamily:MTLGPUFamilyApple7] || [mtlDevice supportsFamily:MTLGPUFamilyMac2];
+            feature.meshShader = SupportsMetalFamily7OrMac2(mtlDevice);
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
-            feature.framebufferFetch                     = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                feature.framebufferFetch = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
+            } else {
+                feature.framebufferFetch = false;
+            }
             capability.supportsMemoryless                = feature.framebufferFetch;
             capability.supportsTileLocalRead             = feature.framebufferFetch;
             capability.supportsDepthTileLocalRead        = false;
             capability.tileLocalReadRequiresAlignedSlots = true;
             if (feature.framebufferFetch) {
-                capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                if (@available(macOS 10.15, iOS 13.0, *)) {
+                    capability.maxTileColorBytesPerPixel = [mtlDevice supportsFamily:MTLGPUFamilyApple4] ? 64u : 32u;
+                } else {
+                    capability.maxTileColorBytesPerPixel = 32u;
+                }
             } else {
                 capability.maxTileColorBytesPerPixel = 0u;
             }
@@ -178,10 +224,40 @@ namespace sky::aurora {
             feature.firstInstanceIndirect = true;
             // Metal loops the requested count through indirect encoders.
             feature.multiDrawIndirect = true;
-            // tier2 bindless argument-buffer heap needs shader-side argument
-            // buffer emission, which the slang MSL path does not produce yet
-            feature.descriptorHeap     = false;
-            feature.descriptorIndexing = false;
+            feature.descriptorHeap        = false;
+            feature.descriptorIndexing    = false;
+            supportsDepthStencilResolve   = false;
+            supportedDepthResolveModeMask = 0u;
+            if (@available(macOS 10.15, iOS 13.0, *)) {
+                if ([mtlDevice supportsFamily:MTLGPUFamilyApple3] || [mtlDevice supportsFamily:MTLGPUFamilyMac2]) {
+                    supportsDepthStencilResolve   = true;
+                    supportedDepthResolveModeMask = static_cast<uint8_t>(DepthResolveModeFlagBit::SAMPLE_ZERO) |
+                                                    static_cast<uint8_t>(DepthResolveModeFlagBit::MINIMUM) |
+                                                    static_cast<uint8_t>(DepthResolveModeFlagBit::MAXIMUM);
+                }
+            }
+            if (bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+                (void)bindlessTable->Init(4096u, 256u);
+            }
+            capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+            capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+            capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
+
+            supportsResidencySet = false;
+#if defined(__MAC_15_0) || defined(__IPHONE_18_0)
+            if (@available(macOS 15.0, iOS 18.0, *)) {
+                supportsResidencySet = bindlessTable && bindlessTable->HasResidencySet();
+                if (!supportsResidencySet) {
+                    @autoreleasepool {
+                        MTLResidencySetDescriptor *probeDesc = [[MTLResidencySetDescriptor alloc] init];
+                        probeDesc.initialCapacity            = 1u;
+                        NSError            *probeErr         = nil;
+                        id<MTLResidencySet> probeSet         = [mtlDevice newResidencySetWithDescriptor:probeDesc error:&probeErr];
+                        supportsResidencySet                 = (probeSet != nil);
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -244,9 +320,29 @@ namespace sky::aurora {
         return CreateAndInit<MetalSampler>(*this, desc);
     }
 
-    ResourceGroup *MetalDevice::CreateResourceGroup(const ResourceGroup::Descriptor &desc)
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
     {
-        return CreateAndInit<MetalResourceGroup>(*this, desc);
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    MetalDevice::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> MetalDevice::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
+    }
+
+    FrameOperationResult MetalDevice::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable"}};
     }
 
     SwapChain *MetalDevice::CreateSwapChain(const SwapChain::Descriptor &desc)
@@ -346,14 +442,16 @@ namespace sky::aurora {
         return result;
     }
 
-    DeviceFrameContext *MetalDevice::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> MetalDevice::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<MetalDeviceFrameContext>(this, info);
-    }
-
-    DirectFrameContext *MetalDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
-    {
-        return CreateRingDirectFrameContext(this, info);
+        if (auto err = ValidateRenderBackendInit(init)) {
+            return std::move(*err);
+        }
+        auto backend = std::make_unique<MetalRenderBackend>(*this);
+        if (!backend->InitBase(init)) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize MetalRenderBackend"};
+        }
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
     namespace {

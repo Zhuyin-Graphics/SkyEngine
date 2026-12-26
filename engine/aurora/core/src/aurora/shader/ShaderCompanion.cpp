@@ -46,9 +46,13 @@ namespace sky::aurora {
         };
         if (!unique(unique, doc, 0))
             return fail("Duplicate companion member or invalid nested value");
-        for (const char *key : {"sources", "variants", "vertex", "entries", "depends"})
-            if (doc.HasMember(key) && !doc[key].IsArray())
-                return fail(std::string("Companion field must be an array: ") + key);
+        for (const auto &member : doc.GetObject()) {
+            const std::string_view key(member.name.GetString(), member.name.GetStringLength());
+            if (key != "sources" && key != "variants" && key != "vertex" && key != "entries" && key != "depends")
+                return fail("Unknown companion field: " + std::string(key));
+            if (!member.value.IsArray())
+                return fail("Companion field must be an array: " + std::string(key));
+        }
         const auto stringField = [](const rapidjson::Value &object, const char *key) {
             return object.IsObject() && object.HasMember(key) && object[key].IsString() && object[key].GetStringLength() != 0;
         };
@@ -57,6 +61,13 @@ namespace sky::aurora {
         uint32_t                        running = 0;
         if (doc.HasMember("sources"))
             for (const auto &source : doc["sources"].GetArray()) {
+                if (!source.IsObject())
+                    return fail("Invalid companion source entry");
+                for (const auto &member : source.GetObject()) {
+                    const std::string_view key(member.name.GetString(), member.name.GetStringLength());
+                    if (key != "name" && key != "width")
+                        return fail("Unknown companion source field: " + std::string(key));
+                }
                 if (!stringField(source, "name") || !source.HasMember("width") || !source["width"].IsUint() || source["width"].GetUint() == 0 ||
                     source["width"].GetUint() > ShaderVariantSchema::kMaxLogicalBits ||
                     running + source["width"].GetUint() > ShaderVariantSchema::kMaxLogicalBits ||
@@ -68,10 +79,17 @@ namespace sky::aurora {
             }
         if (doc.HasMember("variants"))
             for (const auto &value : doc["variants"].GetArray()) {
-                if (!stringField(value, "key") || !stringField(value, "source"))
-                    return fail("Variant requires nonempty key and source names");
+                if (!value.IsObject())
+                    return fail("Invalid companion variant entry");
                 if (value.HasMember("spec"))
                     return fail("Numeric specialization IDs are no longer authored; associate the source symbol instead");
+                for (const auto &member : value.GetObject()) {
+                    const std::string_view key(member.name.GetString(), member.name.GetStringLength());
+                    if (key != "key" && key != "source" && key != "width" && key != "type" && key != "default" && key != "symbol" && key != "domain")
+                        return fail("Unknown companion variant field: " + std::string(key));
+                }
+                if (!stringField(value, "key") || !stringField(value, "source"))
+                    return fail("Variant requires nonempty key and source names");
                 const auto source = cursors.find(value["source"].GetString());
                 if (source == cursors.end())
                     return fail("Variant references an unknown source");
@@ -132,6 +150,13 @@ namespace sky::aurora {
         std::set<Name> vertexKeys;
         if (doc.HasMember("vertex"))
             for (const auto &value : doc["vertex"].GetArray()) {
+                if (!value.IsObject())
+                    return fail("Invalid vertex variant declaration");
+                for (const auto &member : value.GetObject()) {
+                    const std::string_view key(member.name.GetString(), member.name.GetStringLength());
+                    if (key != "name" && key != "semantics")
+                        return fail("Unknown companion vertex field: " + std::string(key));
+                }
                 if (!stringField(value, "name") || !value.HasMember("semantics") || !value["semantics"].IsArray() || value["semantics"].Empty())
                     return fail("Invalid vertex variant declaration");
                 VertexVariantDef def{Name(value["name"].GetString())};

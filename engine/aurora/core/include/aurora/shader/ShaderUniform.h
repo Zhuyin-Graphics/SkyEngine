@@ -1,7 +1,7 @@
 #pragma once
 
 #include <aurora/rhi/ShaderReflection.h>
-#include <aurora/shader/RgBlockDesc.h>
+#include <aurora/shader/ShaderFieldType.h>
 #include <cstddef>
 #include <span>
 #include <variant>

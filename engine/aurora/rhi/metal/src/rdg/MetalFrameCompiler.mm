@@ -1,44 +1,201 @@
 #include "MetalFrameCompiler.h"
 
-#include "MetalFormat.h"
-#include <Metal/Metal.h>
+#include "MetalBindlessTable.h"
+#include "MetalMSLSlots.h"
+#include "MetalUtils.h"
+#import <Metal/Metal.h>
 #include <MetalCommandPool.h>
 #include <MetalDevice.h>
 #include <MetalPipelineState.h>
-#include <MetalResourceGroup.h>
 #include <MetalSampler.h>
 #include <MetalShader.h>
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <aurora/rdg/FrameBindings.h>
-#include <aurora/rhi/DescriptorEncoder.h>
+#include <aurora/rhi/Encoder.h>
+#include <aurora/rhi/Shader.h>
 #include <common/RenderPassPlanner.h>
+#include <core/platform/Platform.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
+#include <utility>
 
 namespace sky::aurora {
     static_assert(sizeof(CmdDrawLinear) == sizeof(MTLDrawPrimitivesIndirectArguments));
     static_assert(sizeof(CmdDrawIndexed) == sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
     static_assert(sizeof(CmdDispatch) == sizeof(MTLDispatchThreadgroupsIndirectArguments));
     namespace {
-        struct CachedMetalGroup {
-            CounterPtr<ResourceGroup>              group;
-            std::vector<MetalSampledDepthCopyStep> refreshCopies;
+        struct DynamicBufferMeta {
+            uint32_t binding   = 0;
+            uint64_t baseOff   = 0;
+            uint64_t range     = 0;
+            uint64_t bufSize   = 0;
+            uint32_t alignment = 1;
         };
-        using MetalBindingCache = std::map<const FrameBindingGroup *, CachedMetalGroup, FrameBindingGroupLess>;
+
+        struct CachedMetalDirectGroup {
+            std::shared_ptr<MetalDirectBindingTable> table;
+            std::vector<DynamicBufferMeta>           dynamicMeta;
+            std::vector<MetalSampledDepthCopyStep>   refreshCopies;
+        };
+        using MetalBindingCache = std::map<const FrameBindingGroup *, CachedMetalDirectGroup, FrameBindingGroupLess>;
+
         FrameError MakeError(FrameErrorCode code, const char *message = nullptr)
         {
             return FrameError{code, message ? message : std::string{}};
         }
 
-        std::optional<FrameError> ValidateComputeInputs(MetalDevice &device, const FrameComputePass &pass, const FrameResourceBindings &bindings)
+        struct RenderEncoderGuard {
+            MetalCommandBuffer         *cmd = nullptr;
+            id<MTLRenderCommandEncoder> enc = nil;
+
+            RenderEncoderGuard(MetalCommandBuffer *command, id<MTLRenderCommandEncoder> encoder) noexcept : cmd(command), enc(encoder)
+            {
+            }
+            RenderEncoderGuard(const RenderEncoderGuard &)            = delete;
+            RenderEncoderGuard &operator=(const RenderEncoderGuard &) = delete;
+            ~RenderEncoderGuard()
+            {
+                if (enc != nil) {
+                    cmd->NotifyEncoderWillEnd();
+                    [enc endEncoding];
+                    enc = nil;
+                    cmd->NotifyEncoderEnd();
+                }
+            }
+        };
+
+        struct ComputeEncoderGuard {
+            MetalCommandBuffer          *cmd = nullptr;
+            id<MTLComputeCommandEncoder> enc = nil;
+
+            ComputeEncoderGuard(MetalCommandBuffer *command, id<MTLComputeCommandEncoder> encoder) noexcept : cmd(command), enc(encoder)
+            {
+            }
+            ComputeEncoderGuard(const ComputeEncoderGuard &)            = delete;
+            ComputeEncoderGuard &operator=(const ComputeEncoderGuard &) = delete;
+            ~ComputeEncoderGuard()
+            {
+                if (enc != nil) {
+                    cmd->NotifyEncoderWillEnd();
+                    [enc endEncoding];
+                    enc = nil;
+                    cmd->NotifyEncoderEnd();
+                }
+            }
+        };
+
+        ShaderTextureType InspectMetalTextureType(id<MTLTexture> texture, PixelFormat format) noexcept
+        {
+            ShaderTextureType    actual{};
+            const MTLTextureType type = texture.textureType;
+            switch (type) {
+            case MTLTextureType1D: actual.dimension = ShaderTextureDimension::D1; break;
+            case MTLTextureType1DArray:
+                actual.dimension = ShaderTextureDimension::D1;
+                actual.arrayed   = true;
+                break;
+            case MTLTextureType2D: actual.dimension = ShaderTextureDimension::D2; break;
+            case MTLTextureType2DArray:
+                actual.dimension = ShaderTextureDimension::D2;
+                actual.arrayed   = true;
+                break;
+            case MTLTextureType2DMultisample:
+                actual.dimension    = ShaderTextureDimension::D2;
+                actual.multisampled = true;
+                break;
+            case MTLTextureTypeCube: actual.dimension = ShaderTextureDimension::CUBE; break;
+            case MTLTextureTypeCubeArray:
+                actual.dimension = ShaderTextureDimension::CUBE;
+                actual.arrayed   = true;
+                break;
+            case MTLTextureType3D: actual.dimension = ShaderTextureDimension::D3; break;
+            default:
+                if (@available(macOS 10.14, iOS 14.0, *)) {
+                    if (type == MTLTextureType2DMultisampleArray) {
+                        actual.dimension    = ShaderTextureDimension::D2;
+                        actual.arrayed      = true;
+                        actual.multisampled = true;
+                    }
+                }
+                break;
+            }
+            actual.scalarType = InferPixelFormatScalarType(format);
+            return actual;
+        }
+
+        std::optional<FrameError> ValidateDirectBuffer(MetalDevice            &device,
+                                                       const MetalShader      &shader,
+                                                       uint32_t                set,
+                                                       const ShaderResource   &resource,
+                                                       MetalBuffer            *buffer,
+                                                       uint64_t                offset,
+                                                       uint64_t                range,
+                                                       uint64_t               &resolvedRange,
+                                                       uint32_t               &outAlignment)
+        {
+            const bool uniform =
+                resource.type == ShaderResourceType::UNIFORM_BUFFER || resource.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
+            const bool storage =
+                resource.type == ShaderResourceType::STORAGE_BUFFER || resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
+            const bool dynamic =
+                resource.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC || resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
+            if ((!uniform && !storage) || !buffer || buffer->GetDevice() != &device || offset >= buffer->GetSize() || (dynamic && !range) ||
+                (range && range > buffer->GetSize() - offset))
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal buffer binding type, owner, or range");
+            if (!buffer->GetNativeHandle() ||
+                !buffer->GetDescriptor().usage.TestBit(uniform ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE))
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal buffer binding has invalid native storage or usage");
+            resolvedRange = range ? range : buffer->GetSize() - offset;
+            if (uniform) {
+                outAlignment = std::max(1u, device.GetCapability().minUniformBufferOffsetAlignment);
+                if (offset % outAlignment)
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal uniform buffer offset is misaligned");
+                for (const auto &block : shader.GetReflection().blocks) {
+                    if (block.set == set && block.binding == resource.binding && resolvedRange < block.size)
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal uniform buffer range is smaller than target block");
+                }
+            } else {
+                outAlignment = resource.bufferKind == ShaderBufferKind::RAW ? 4u : resource.elementStride;
+                if (!outAlignment || offset % outAlignment || resolvedRange % outAlignment)
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal storage buffer range does not match reflected stride");
+            }
+            return {};
+        }
+
+        std::optional<FrameError> ValidateDirectTexture(MetalDevice          &device,
+                                                        const ShaderResource &resource,
+                                                        MetalImage           *image,
+                                                        bool                  storage)
+        {
+            if (!image || image->GetDevice() != &device)
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal image binding or owner");
+            const auto &desc  = image->GetDescriptor();
+            const auto  usage = storage ? ImageUsageFlagBit::STORAGE : ImageUsageFlagBit::SAMPLED;
+            if (!desc.usage.TestBit(usage))
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal image binding usage");
+            id<MTLTexture> texture = (__bridge id<MTLTexture>)image->GetNativeHandle();
+            if (!texture)
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal image binding has no native texture");
+            if (!MatchesShaderTextureShape(InspectMetalTextureType(texture, image->GetPixelFormat()), resource.texture))
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal texture shape or scalar type differs from target reflection");
+            return {};
+        }
+
+        std::optional<FrameError> ValidateComputeInputs(MetalDevice                     &device,
+                                                        const FrameComputePass          &pass,
+                                                        const FrameResourceBindings     &bindings,
+                                                        const ResolvedFrameGraphHandles &resolved)
         {
             const auto passBindings = ResolveComputeBindings(pass);
-            if (!pass.shader || pass.shader->GetDevice() != &device)
+            auto      *rawShader    = resolved.FindShader(pass.shader);
+            if (!rawShader || rawShader->GetDevice() != &device)
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute shader owner mismatch");
-            const auto *shader = static_cast<const MetalShader *>(pass.shader.Get());
+            const auto *shader = static_cast<const MetalShader *>(rawShader);
             if (!shader->GetComputeFunction() || shader->GetComputeFunction()->GetStage() != ShaderStageFlagBit::CS || shader->GetVertexFunction() ||
                 shader->GetFragmentFunction())
                 return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Compute pass requires a compute-only shader");
@@ -102,94 +259,180 @@ namespace sky::aurora {
 
         using SampledDepthCopies = std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, MetalSampledDepthCopyStep>;
 
-        std::variant<FrameError, const CachedMetalGroup *> MaterializeRasterGroup(MetalDevice                         &device,
-                                                                                  const FrameGraphData                &data,
-                                                                                  const FrameResourceBindings         &bindings,
-                                                                                  const FrameBindingGroup             &logical,
-                                                                                  std::vector<CounterPtr<MetalImage>> &views,
-                                                                                  MetalBindingCache                   &groupCache,
-                                                                                  SampledDepthCopies                  &sampledDepthCopies)
+        std::variant<FrameError, const CachedMetalDirectGroup *>
+        MaterializeRasterDirectGroup(MetalDevice                           &device,
+                                     const FrameGraphData                  &data,
+                                     const FrameResourceBindings           &bindings,
+                                     const ResolvedFrameGraphHandles       &resolved,
+                                     const FrameBindingGroup               &logical,
+                                     std::vector<CounterPtr<MetalImage>>   &views,
+                                     std::vector<CounterPtr<MetalSampler>> &pinnedSamplers,
+                                     MetalBindingCache                     &groupCache,
+                                     SampledDepthCopies                    &sampledDepthCopies,
+                                     uint64_t                              &cacheHits,
+                                     uint64_t                              &cacheMisses)
         {
-            if (const auto cached = groupCache.find(&logical); cached != groupCache.end())
+            if (const auto cached = groupCache.find(&logical); cached != groupCache.end()) {
+                ++cacheHits;
                 return &cached->second;
-            const auto               &groupData = logical.GetData();
-            CachedMetalGroup          materialized;
-            ResourceGroup::Descriptor groupDesc{groupData.layoutOwner.Get(), groupData.set};
-            CounterPtr<ResourceGroup> group(device.CreateResourceGroup(groupDesc));
-            if (!group)
-                return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster resource group creation failed");
-            auto encoder = group->CreateEncoder();
-            if (!encoder)
-                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal raster descriptor encoder creation failed");
-            for (const auto &buffer : groupData.buffers)
-                if (!encoder->WriteBuffer(buffer.binding, bindings.buffers[buffer.range.buffer.index].Get(), buffer.range.offset, buffer.range.size,
-                                          0))
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster buffer binding failed");
-            for (const auto &image : groupData.images) {
-                if (image.kind == FrameImageBindingKind::INPUT_ATTACHMENT)
-                    continue; // Apple GPU programmable blending reads [[color(N)]] directly from tile memory.
-                auto       *base     = static_cast<MetalImage *>(bindings.images[image.image.index].Get());
-                const auto &desc     = data.images[image.image.index].descriptor;
-                const auto  mipCount = image.view.mipCount ? image.view.mipCount : desc.mipLevels - image.view.baseMip;
-                const bool  restricted =
-                    image.view.baseMip || mipCount != desc.mipLevels || image.view.baseLayer || image.view.layerCount != desc.arrayLayers;
-                MetalImage *sampled = nullptr;
-                if (GetImageFormatInfo(desc.format).hasDepth && image.view.type == ImageViewType::VIEW_2D_ARRAY && restricted) {
-                    const auto key = std::make_tuple(image.image.index, image.view.baseMip, mipCount, image.view.baseLayer, image.view.layerCount);
-                    if (auto found = sampledDepthCopies.find(key); found != sampledDepthCopies.end()) {
-                        sampled = found->second.destination;
-                        materialized.refreshCopies.push_back(found->second);
-                    } else {
-                        auto copyDesc          = desc;
-                        copyDesc.extent.width  = std::max(1u, desc.extent.width >> image.view.baseMip);
-                        copyDesc.extent.height = std::max(1u, desc.extent.height >> image.view.baseMip);
-                        copyDesc.mipLevels     = mipCount;
-                        copyDesc.arrayLayers   = image.view.layerCount;
-                        copyDesc.usage         = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
-                        copyDesc.viewUsage     = {};
-                        copyDesc.memory        = MemoryType::GPU_ONLY;
-                        auto copy              = std::make_unique<MetalImage>(device);
-                        if (desc.samples != SampleCount::X1)
-                            return MakeError(FrameErrorCode::UNSUPPORTED, "Metal sampled depth copies require one sample");
-                        if (!copy->Init(copyDesc, true))
-                            return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled depth copy allocation failed");
-                        sampled = copy.release();
-                        views.emplace_back(sampled);
-                        // Restricted depth-array mip views can sample the wrong parent mip on Intel Metal.
-                        const MetalSampledDepthCopyStep refresh{base,
-                                                                sampled,
-                                                                image.view.baseMip,
-                                                                mipCount,
-                                                                image.view.baseLayer,
-                                                                image.view.layerCount,
-                                                                {copyDesc.extent.width, copyDesc.extent.height}};
-                        sampledDepthCopies.emplace(key, refresh);
-                        materialized.refreshCopies.push_back(refresh);
-                    }
-                } else {
-                    sampled = (restricted || image.view.layerCount != desc.arrayLayers ||
-                               (image.view.type == ImageViewType::VIEW_2D_ARRAY && desc.arrayLayers == 1))
-                                  ? MakeView(base, image.view.baseMip, mipCount, image.view.baseLayer, image.view.layerCount, views, image.view.type)
-                                  : base;
-                }
-                if (!sampled)
-                    return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled image view creation failed");
-                if (!encoder->WriteImage(image.binding, sampled, ImageLayout::SHADER_READ_ONLY, 0))
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster image binding failed");
             }
-            for (const auto &sampler : groupData.samplers)
-                if (!encoder->WriteSampler(sampler.binding, sampler.sampler.Get(), 0))
-                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster sampler binding failed");
-            if (!encoder->End())
-                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster descriptor commit failed");
-            materialized.group = std::move(group);
-            const auto cached  = groupCache.emplace(&logical, std::move(materialized));
+            ++cacheMisses;
+            const auto &groupData = logical.GetData();
+            auto       *rawShader = resolved.FindShader(groupData.layoutOwner);
+            if (!rawShader || rawShader->GetDevice() != &device)
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster group shader owner mismatch");
+            const auto *shader  = static_cast<const MetalShader *>(rawShader);
+            const auto *setPlan = shader->GetResourceSetPlan(groupData.set);
+            if (!setPlan)
+                return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster group has no linked resource set");
+
+            CachedMetalDirectGroup materialized;
+            materialized.table = std::make_shared<MetalDirectBindingTable>();
+
+            std::map<uint32_t, const FrameGroupBufferBinding *> bufMap;
+            for (const auto &b : groupData.buffers)
+                bufMap.emplace(b.binding, &b);
+            std::map<uint32_t, const FrameGroupImageBinding *> imgMap;
+            for (const auto &img : groupData.images)
+                imgMap.emplace(img.binding, &img);
+            std::map<uint32_t, const FrameGroupSamplerBinding *> smpMap;
+            for (const auto &smp : groupData.samplers)
+                smpMap.emplace(smp.binding, &smp);
+
+            std::vector<const ShaderResource *> setResources;
+            for (const auto &res : shader->GetReflection().resources) {
+                if (res.set == groupData.set)
+                    setResources.push_back(&res);
+            }
+            std::sort(setResources.begin(), setResources.end(),
+                      [](const ShaderResource *a, const ShaderResource *b) { return a->binding < b->binding; });
+
+            for (const ShaderResource *resPtr : setResources) {
+                const auto &res = *resPtr;
+                if (res.descriptorArray || res.count != 1)
+                    return MakeError(FrameErrorCode::UNSUPPORTED, "Unsupported Metal DirectArguments descriptor array");
+                if (res.type == ShaderResourceType::INPUT_ATTACHMENT)
+                    continue; // Apple GPU programmable blending reads [[color(N)]] directly from tile memory.
+
+                if (IsMetalBufferResource(res.type)) {
+                    const auto found = bufMap.find(res.binding);
+                    if (found == bufMap.end())
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal raster buffer binding");
+                    const auto &b             = *found->second;
+                    auto       *buf           = static_cast<MetalBuffer *>(bindings.buffers[b.range.buffer.index].Get());
+                    uint64_t    resolvedRange = 0;
+                    uint32_t    alignment     = 1;
+                    if (auto error = ValidateDirectBuffer(device, *shader, groupData.set, res, buf, b.range.offset, b.range.size, resolvedRange,
+                                                          alignment))
+                        return *error;
+                    const bool dynamic =
+                        res.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC || res.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
+                    uint32_t dynIdx = UINT32_MAX;
+                    if (dynamic) {
+                        dynIdx = static_cast<uint32_t>(materialized.dynamicMeta.size());
+                        materialized.dynamicMeta.push_back({res.binding, b.range.offset, resolvedRange, buf->GetSize(), alignment});
+                    }
+                    for (uint8_t st = 0; st < 2; ++st) {
+                        if (const auto slot = setPlan->stages[st].buffer.find(res.binding); slot != setPlan->stages[st].buffer.end())
+                            materialized.table->buffers.push_back({st, slot->second, buf, b.range.offset, dynIdx});
+                    }
+                } else if (IsMetalTextureResource(res.type)) {
+                    const auto found = imgMap.find(res.binding);
+                    if (found == imgMap.end())
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal raster image binding");
+                    const auto &image    = *found->second;
+                    auto       *base     = static_cast<MetalImage *>(bindings.images[image.image.index].Get());
+                    const auto &desc     = data.images[image.image.index].descriptor;
+                    const auto  mipCount = image.view.mipCount ? image.view.mipCount : desc.mipLevels - image.view.baseMip;
+                    const bool  restricted =
+                        image.view.baseMip || mipCount != desc.mipLevels || image.view.baseLayer || image.view.layerCount != desc.arrayLayers;
+                    MetalImage *sampled = nullptr;
+                    if (GetImageFormatInfo(desc.format).hasDepth && image.view.type == ImageViewType::VIEW_2D_ARRAY && restricted) {
+                        const auto key =
+                            std::make_tuple(image.image.index, image.view.baseMip, mipCount, image.view.baseLayer, image.view.layerCount);
+                        if (auto foundCopy = sampledDepthCopies.find(key); foundCopy != sampledDepthCopies.end()) {
+                            sampled = foundCopy->second.destination;
+                            materialized.refreshCopies.push_back(foundCopy->second);
+                        } else {
+                            auto copyDesc          = desc;
+                            copyDesc.extent.width  = std::max(1u, desc.extent.width >> image.view.baseMip);
+                            copyDesc.extent.height = std::max(1u, desc.extent.height >> image.view.baseMip);
+                            copyDesc.mipLevels     = mipCount;
+                            copyDesc.arrayLayers   = image.view.layerCount;
+                            copyDesc.usage         = ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_DST;
+                            copyDesc.viewUsage     = {};
+                            copyDesc.memory        = MemoryType::GPU_ONLY;
+                            auto copy              = std::make_unique<MetalImage>(device);
+                            if (desc.samples != SampleCount::X1)
+                                return MakeError(FrameErrorCode::UNSUPPORTED, "Metal sampled depth copies require one sample");
+                            if (!copy->Init(copyDesc, true))
+                                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled depth copy allocation failed");
+                            sampled = copy.release();
+                            views.emplace_back(sampled);
+                            // Restricted depth-array mip views can sample the wrong parent mip on Intel Metal.
+                            const MetalSampledDepthCopyStep refresh{base,
+                                                                    sampled,
+                                                                    image.view.baseMip,
+                                                                    mipCount,
+                                                                    image.view.baseLayer,
+                                                                    image.view.layerCount,
+                                                                    {copyDesc.extent.width, copyDesc.extent.height}};
+                            sampledDepthCopies.emplace(key, refresh);
+                            materialized.refreshCopies.push_back(refresh);
+                        }
+                    } else {
+                        sampled = (restricted || image.view.layerCount != desc.arrayLayers ||
+                                   (image.view.type == ImageViewType::VIEW_2D_ARRAY && desc.arrayLayers == 1))
+                                      ? MakeView(base, image.view.baseMip, mipCount, image.view.baseLayer, image.view.layerCount, views,
+                                                 image.view.type)
+                                      : base;
+                    }
+                    if (!sampled)
+                        return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled image view creation failed");
+                    if (auto error = ValidateDirectTexture(device, res, sampled, res.type == ShaderResourceType::STORAGE_IMAGE))
+                        return *error;
+                    for (uint8_t st = 0; st < 2; ++st) {
+                        if (const auto slot = setPlan->stages[st].texture.find(res.binding); slot != setPlan->stages[st].texture.end())
+                            materialized.table->textures.push_back({st, slot->second, sampled});
+                    }
+                } else if (res.type == ShaderResourceType::SAMPLER) {
+                    const auto found      = smpMap.find(res.binding);
+                    auto      *rawSampler = found != smpMap.end() ? resolved.FindSampler(found->second->sampler) : nullptr;
+                    if (found == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !rawSampler || rawSampler->GetDevice() != &device)
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal raster sampler binding");
+                    auto *smp = static_cast<MetalSampler *>(rawSampler);
+                    if (!smp->GetNativeHandle())
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal sampler has no native state");
+                    pinnedSamplers.emplace_back(smp);
+                    for (uint8_t st = 0; st < 2; ++st) {
+                        if (const auto slot = setPlan->stages[st].sampler.find(res.binding); slot != setPlan->stages[st].sampler.end())
+                            materialized.table->samplers.push_back({st, slot->second, smp});
+                    }
+                }
+            }
+
+            const auto cached = groupCache.emplace(&logical, std::move(materialized));
             return &cached.first->second;
+        }
+
+        std::optional<FrameError> ValidateDynamicOffsets(const CachedMetalDirectGroup &group, const std::vector<uint32_t> &offsets)
+        {
+            if (offsets.size() != group.dynamicMeta.size())
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal dynamic offset count mismatch");
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                const auto &meta = group.dynamicMeta[i];
+                const auto  off  = offsets[i];
+                if (!meta.alignment || (off % meta.alignment) != 0 || meta.baseOff > meta.bufSize || off > meta.bufSize - meta.baseOff ||
+                    meta.range > meta.bufSize - meta.baseOff - off)
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal dynamic offset exceeds alignment or buffer bounds");
+            }
+            return {};
         }
 
         std::optional<FrameError> ResolveDraws(MetalDevice                                       &device,
                                                const FrameGraphData                              &data,
                                                const FrameResourceBindings                       &bindings,
+                                               const ResolvedFrameGraphHandles                   &resolved,
                                                const FrameRasterPass                             &raster,
                                                const AttachmentFormat                            &unionFormat,
                                                uint32_t                                           activeColorMask,
@@ -197,38 +440,47 @@ namespace sky::aurora {
                                                bool                                               subpassUsesDepth,
                                                bool                                               subpassDepthReadOnly,
                                                std::vector<CounterPtr<MetalImage>>               &views,
+                                               std::vector<CounterPtr<MetalSampler>>             &pinnedSamplers,
                                                std::vector<MetalStep>                            &steps,
                                                std::vector<MetalDraw>                            &out,
                                                FramePipelineCache                                &pipelines,
                                                MetalBindingCache                                 &groupCache,
                                                SampledDepthCopies                                &sampledDepthCopies,
                                                std::set<const MetalImage *>                      &refreshedCopies,
-                                               uint64_t                                           epoch)
+                                               uint64_t                                          &cacheHits,
+                                               uint64_t                                          &cacheMisses)
         {
             const uint32_t fullMask = unionFormat.numColors ? ((1u << unionFormat.numColors) - 1u) : 0u;
             uint64_t       scopeKey = 0;
             if (activeColorMask != fullMask || !subpassUsesDepth || subpassDepthReadOnly) {
-                scopeKey = (uint64_t{activeColorMask} << 2) | (uint64_t{subpassUsesDepth ? 1u : 0u} << 1) |
-                           uint64_t{subpassDepthReadOnly ? 1u : 0u};
+                scopeKey = (uint64_t{activeColorMask} << 2) | (uint64_t{subpassUsesDepth ? 1u : 0u} << 1) | uint64_t{subpassDepthReadOnly ? 1u : 0u};
                 if (!scopeKey)
                     scopeKey = 1ull;
             }
             for (const auto &source : raster.draws) {
                 const auto sourceBindings = ResolveRasterBindings(source);
-                if (!source.shader || source.shader->GetDevice() != &device)
+                auto      *rawShader      = resolved.FindShader(source.shader);
+                if (!rawShader || rawShader->GetDevice() != &device)
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster shader owner mismatch");
-                for (const auto &sampler : sourceBindings.samplers)
-                    if (!sampler.sampler || sampler.sampler->GetDevice() != &device)
+                const auto *mtlShader = static_cast<const MetalShader *>(rawShader);
+                for (const auto &sampler : sourceBindings.samplers) {
+                    auto *rawSampler = resolved.FindSampler(sampler.sampler);
+                    if (!rawSampler || rawSampler->GetDevice() != &device)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal raster sampler owner mismatch");
+                }
                 const auto alignment = device.GetCapability().minUniformBufferOffsetAlignment;
                 for (const auto &uniform : sourceBindings.uniforms)
                     if (!alignment || uniform.range.offset % alignment || uniform.dynamicOffset % alignment)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal raster uniform offset alignment");
                 MetalDraw draw;
-                draw.command   = source.command;
-                draw.indexed   = source.indexed ? source.indexed->command : CmdDrawIndexed{};
-                draw.isIndexed = source.indexed.has_value();
-                draw.scissor   = source.scissor;
+                draw.command              = source.command;
+                draw.indexed              = source.indexed ? source.indexed->command : CmdDrawIndexed{};
+                draw.isIndexed            = source.indexed.has_value();
+                draw.scissor              = source.scissor;
+                draw.pushConstants        = source.pushConstants;
+                draw.pushConstantSlots[0] = mtlShader->GetPushConstantSlot(0);
+                draw.pushConstantSlots[1] = mtlShader->GetPushConstantSlot(1);
+                draw.pushConstantSize     = mtlShader->GetPushConstantSize();
                 if (source.indirect) {
                     if (source.indirect->drawCount > 1 && !device.GetFeature().multiDrawIndirect)
                         return MakeError(FrameErrorCode::UNSUPPORTED, "Metal device does not support multi-draw indirect");
@@ -261,9 +513,10 @@ namespace sky::aurora {
                 } else if (subpassDepthReadOnly) {
                     state.depthStencil.depthWrite = false;
                 }
-                GraphicsPipeline::Descriptor pipelineDesc{&state, source.shader.Get(), unionFormat};
+                GraphicsPipeline::Descriptor pipelineDesc{&state, rawShader, unionFormat};
                 auto                         pipeline = pipelines.Acquire(
-                    FramePipelineKey{source, unionFormat, epoch, scopeKey}, [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
+                    FramePipelineKey{source, unionFormat, scopeKey, 0u, state.blendStates, rawShader->GetUniqueId()},
+                    [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                         CounterPtr<GraphicsPipeline> created(device.CreatePipelineState(pipelineDesc));
                         if (!created)
                             return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal raster pipeline creation failed");
@@ -274,16 +527,16 @@ namespace sky::aurora {
                 draw.pipeline = std::move(std::get<CounterPtr<GraphicsPipeline>>(pipeline));
 
                 auto groupFor = [&](uint32_t set) -> std::optional<FrameError> {
-                    auto compiled = MaterializeRasterGroup(device, data, bindings, *source.groups[set].group, views, groupCache, sampledDepthCopies);
+                    auto compiled = MaterializeRasterDirectGroup(device, data, bindings, resolved, *source.groups[set].group, views, pinnedSamplers,
+                                                                 groupCache, sampledDepthCopies, cacheHits, cacheMisses);
                     if (const auto *error = std::get_if<FrameError>(&compiled))
                         return *error;
-                    const auto &materialized = *std::get<const CachedMetalGroup *>(compiled);
-                    // The native group is immutable, but copied depth contents must be refreshed after intervening passes.
+                    const auto &materialized = *std::get<const CachedMetalDirectGroup *>(compiled);
                     for (const auto &refresh : materialized.refreshCopies)
                         if (refreshedCopies.insert(refresh.destination).second)
                             steps.emplace_back(refresh);
                     std::vector<std::pair<uint32_t, uint32_t>> offsets;
-                    for (const auto &resource : source.shader->GetReflection().resources) {
+                    for (const auto &resource : mtlShader->GetReflection().resources) {
                         if (resource.set != set)
                             continue;
                         if (resource.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC)
@@ -297,9 +550,12 @@ namespace sky::aurora {
                         offsets.emplace_back(resource.binding, binding->dynamicOffset);
                     }
                     std::sort(offsets.begin(), offsets.end());
-                    MetalSet nativeSet{set, materialized.group, {}};
+                    MetalDirectBindingSet nativeSet{materialized.table, {}};
+                    nativeSet.dynamicOffsets.reserve(offsets.size());
                     for (const auto &[binding, offset] : offsets)
                         nativeSet.dynamicOffsets.push_back(offset);
+                    if (auto error = ValidateDynamicOffsets(materialized, nativeSet.dynamicOffsets))
+                        return error;
                     draw.sets.push_back(std::move(nativeSet));
                     return {};
                 };
@@ -326,27 +582,40 @@ namespace sky::aurora {
             }
             return {};
         }
+
         class MetalPassCompiler final {
         public:
-            MetalPassCompiler(MetalDevice                 *device,
-                              const FrameGraphData        &data,
-                              const FrameGraphAnalysis    &analysis,
-                              const FrameResourceBindings &bindings,
-                              MetalFrameEncoder           &plan,
-                              uint64_t                     epoch)
-                : device(device), data(data), analysis(analysis), bindings(bindings), plan(plan), epoch(epoch)
+            MetalPassCompiler(MetalDevice                     *device,
+                              const FrameGraphData            &data,
+                              const FrameResourceBindings     &bindings,
+                              const ResolvedFrameGraphHandles &resolved,
+                              MetalFrameEncoder               &plan,
+                              bool                             allowDepthStencilResolve,
+                              uint8_t                          depthResolveModeMask,
+                              std::vector<uint8_t>            *writtenAsColorScratch)
+                : device(device)
+                , data(data)
+                , bindings(bindings)
+                , resolved(resolved)
+                , plan(plan)
+                , allowDepthStencilResolve(allowDepthStencilResolve)
+                , depthResolveModeMask(depthResolveModeMask)
+                , writtenAsColorScratch(writtenAsColorScratch)
             {
             }
-            void SetCurrentPass(uint32_t passIndex) noexcept
+            uint64_t GetBindingGroupCacheHits() const noexcept
             {
-                currentPass = passIndex;
+                return bindingGroupCacheHits;
+            }
+            uint64_t GetBindingGroupCacheMisses() const noexcept
+            {
+                return bindingGroupCacheMisses;
             }
             std::optional<FrameError> Compile(const BufferCopyPass &copy)
             {
                 auto *source      = static_cast<MetalBuffer *>(bindings.buffers[copy.source.index].Get());
                 auto *destination = static_cast<MetalBuffer *>(bindings.buffers[copy.destination.index].Get());
                 plan.steps.emplace_back(MetalCopyBufferStep{source, destination, copy.size, copy.sourceOffset, copy.destinationOffset});
-
                 return {};
             }
             std::optional<FrameError> Compile(const BufferImageCopyPass &copy)
@@ -357,7 +626,6 @@ namespace sky::aurora {
                 if (!image->GetDescriptor().usage.TestBit(upload ? ImageUsageFlagBit::TRANSFER_DST : ImageUsageFlagBit::TRANSFER_SRC))
                     return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal image copy lacks declared transfer usage");
                 plan.steps.emplace_back(MetalCopyImageStep{buffer, image, copy.region, upload});
-
                 return {};
             }
             std::optional<FrameError> Compile(const ClearImagePass &clear)
@@ -393,11 +661,19 @@ namespace sky::aurora {
             }
             std::optional<FrameError> CompileRenderPass(const PlannedRenderPass &rp)
             {
+                for (const auto &sub : rp.subpasses) {
+                    if (sub.depthResolveAttachment != UINT32_MAX && !allowDepthStencilResolve) {
+                        return MakeError(FrameErrorCode::UNSUPPORTED, "Metal device or backend config does not support depth/stencil MSAA resolve");
+                    }
+                }
+
                 MetalRasterStep step;
                 step.colorCount = rp.colorAttachmentCount;
                 step.extent     = rp.extent;
 
-                std::vector<uint8_t> writtenAsColor(rp.colorAttachmentCount, 0u);
+                std::vector<uint8_t>  localWrittenAsColor;
+                std::vector<uint8_t> &writtenAsColor = writtenAsColorScratch ? *writtenAsColorScratch : localWrittenAsColor;
+                writtenAsColor.assign(rp.colorAttachmentCount, 0u);
                 for (const auto &sub : rp.subpasses)
                     for (const uint32_t u : sub.colorAttachments)
                         if (u != UINT32_MAX)
@@ -429,15 +705,14 @@ namespace sky::aurora {
                     unionFormat.colors[u] = desc.format;
                 }
 
-                // Tail color resolves belong to the final subpass of the merged render pass.
                 const auto &tailSub = rp.subpasses.back();
                 for (size_t i = 0; i < tailSub.colorAttachments.size(); ++i) {
                     const uint32_t u    = tailSub.colorAttachments[i];
                     const uint32_t rIdx = tailSub.colorResolveAttachments[i];
                     if (u == UINT32_MAX || rIdx == UINT32_MAX)
                         continue;
-                    const auto    &ra          = rp.attachments[rIdx];
-                    auto          *resolveBase = static_cast<MetalImage *>(bindings.images[ra.image.index].Get());
+                    const auto &ra          = rp.attachments[rIdx];
+                    auto       *resolveBase = static_cast<MetalImage *>(bindings.images[ra.image.index].Get());
                     step.resolves.colors[u] =
                         (ra.view.mip || ra.view.layer) ? MakeView(resolveBase, ra.view.mip, 1, ra.view.layer, 1, plan.views) : resolveBase;
                     if (!step.resolves.colors[u])
@@ -462,15 +737,24 @@ namespace sky::aurora {
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal depth view creation failed");
                     step.depthReadOnly = da.isReadOnly;
                     step.depthLoad     = da.isReadOnly ? LoadOp::LOAD : da.load;
-                    // On Apple TBDR, DontCare on an unmodified read-only depth skips DRAM writeback without altering backing.
-                    const bool elideDepthStore = da.store == StoreOp::DONT_CARE || (da.isReadOnly && device->GetFeature().framebufferFetch);
-                    step.depthStore            = elideDepthStore ? StoreOp::DONT_CARE : (da.isReadOnly ? StoreOp::STORE : da.store);
-                    step.depthClear            = ClearValue(0.f, 0.f, 0.f, 0.f);
+                    // Metal has no STORE_OP_NONE; preserve da.store so downstream reads/exports never see DONT_CARE.
+                    step.depthStore    = da.store;
+                    step.depthClear    = ClearValue(0.f, 0.f, 0.f, 0.f);
                     step.depthClear.depthStencil.depth = da.depthClear;
                     unionFormat.depthStencil           = desc.format;
 
                     if (tailSub.depthResolveAttachment != UINT32_MAX) {
-                        const auto &ra             = rp.attachments[tailSub.depthResolveAttachment];
+                        if (!allowDepthStencilResolve) {
+                            return MakeError(FrameErrorCode::UNSUPPORTED,
+                                             "Metal device or backend config does not support depth/stencil MSAA resolve");
+                        }
+                        const auto &ra = rp.attachments[tailSub.depthResolveAttachment];
+                        if ((ra.depthResolveMode == DepthResolveMode::MINIMUM &&
+                             (depthResolveModeMask & static_cast<uint8_t>(DepthResolveModeFlagBit::MINIMUM)) == 0u) ||
+                            (ra.depthResolveMode == DepthResolveMode::MAXIMUM &&
+                             (depthResolveModeMask & static_cast<uint8_t>(DepthResolveModeFlagBit::MAXIMUM)) == 0u)) {
+                            return MakeError(FrameErrorCode::UNSUPPORTED, "Metal depth resolve mode is unsupported");
+                        }
                         step.resolves.depthMaximum = ra.depthResolveMode == DepthResolveMode::MAXIMUM;
                         auto *resolveBase          = static_cast<MetalImage *>(bindings.images[ra.image.index].Get());
                         step.resolves.depth =
@@ -495,9 +779,10 @@ namespace sky::aurora {
                         if (loc < sub.colorAttachmentSources.size())
                             colorSourceIndices[u] = sub.colorAttachmentSources[loc];
                     }
-                    if (auto error = ResolveDraws(*device, data, bindings, raster, unionFormat, activeColorMask, colorSourceIndices,
-                                                  sub.depthAttachment != UINT32_MAX, sub.depthReadOnly, plan.views, plan.steps, step.draws,
-                                                  device->GetFramePipelineCache(), groupCache, sampledDepthCopies, refreshedCopies, epoch))
+                    if (auto error = ResolveDraws(*device, data, bindings, resolved, raster, unionFormat, activeColorMask, colorSourceIndices,
+                                                  sub.depthAttachment != UINT32_MAX, sub.depthReadOnly, plan.views, plan.pinnedSamplers, plan.steps,
+                                                  step.draws, device->GetFramePipelineCache(), groupCache, sampledDepthCopies, refreshedCopies,
+                                                  bindingGroupCacheHits, bindingGroupCacheMisses))
                         return error;
                 }
                 plan.steps.emplace_back(std::move(step));
@@ -510,9 +795,14 @@ namespace sky::aurora {
             std::optional<FrameError> Compile(const FrameComputePass &compute)
             {
                 const auto computeBindings = ResolveComputeBindings(compute);
-                if (const auto error = ValidateComputeInputs(*device, compute, bindings))
+                if (const auto error = ValidateComputeInputs(*device, compute, bindings, resolved))
                     return *error;
+                auto       *rawShader = resolved.FindShader(compute.shader);
+                const auto *mtlShader = static_cast<const MetalShader *>(rawShader);
                 MetalComputeStep step;
+                step.pushConstants    = compute.pushConstants;
+                step.pushConstantSlot = mtlShader->GetPushConstantSlot(2);
+                step.pushConstantSize = mtlShader->GetPushConstantSize();
                 if (const auto *direct = std::get_if<CmdDispatch>(&compute.dispatch)) {
                     step.groupsX = direct->x;
                     step.groupsY = direct->y;
@@ -522,9 +812,10 @@ namespace sky::aurora {
                     step.indirectBuffer   = static_cast<MetalBuffer *>(bindings.buffers[arguments.buffer.index].Get());
                     step.indirectOffset   = arguments.offset;
                 }
-                ComputePipeline::Descriptor pipelineDesc{compute.shader.Get()};
+                ComputePipeline::Descriptor pipelineDesc{rawShader};
                 auto                        cachedPipeline = device->GetFrameComputePipelineCache().Acquire(
-                    FrameComputePipelineKey{compute.shader, epoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
+                    FrameComputePipelineKey{compute.shader, rawShader->GetUniqueId()},
+                    [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                         CounterPtr<ComputePipeline> created(device->CreatePipelineState(pipelineDesc));
                         if (!created)
                             return MakeError(FrameErrorCode::COMPILE_FAILED, "Metal compute pipeline creation failed");
@@ -535,7 +826,7 @@ namespace sky::aurora {
                 step.pipeline                                           = std::move(std::get<CounterPtr<ComputePipeline>>(cachedPipeline));
                 const auto                              *pipeline       = static_cast<const MetalComputePipeline *>(step.pipeline.Get());
                 const auto                               nativePipeline = (__bridge id<MTLComputePipelineState>)pipeline->GetNativeHandle();
-                const auto                              &reflection     = compute.shader->GetReflection();
+                const auto                              &reflection     = mtlShader->GetReflection();
                 const FrameBindingLookup<ShaderResource> resourceBindings(reflection.resources);
                 uint64_t                                 threads = 1;
                 for (const auto size : reflection.threadGroupSize) {
@@ -546,7 +837,7 @@ namespace sky::aurora {
                 for (uint32_t set = 0; set < MAX_SHADER_SETS; ++set) {
                     if (!resourceBindings.HasSet(set))
                         continue;
-                    const auto *setPlan = static_cast<const MetalShader *>(compute.shader.Get())->GetResourceSetPlan(set);
+                    const auto *setPlan = mtlShader->GetResourceSetPlan(set);
                     if (setPlan == nullptr)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing linked Metal resource set");
                     const auto &slots = setPlan->stages[2];
@@ -565,95 +856,129 @@ namespace sky::aurora {
                     const auto *logical = compute.groups[set].group.get();
                     if (!logical)
                         return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal compute binding group");
+                    auto dynOffsets = ResolveComputeDynamicOffsets(compute, reflection, set);
                     if (const auto found = groupCache.find(logical); found != groupCache.end()) {
-                        step.sets.push_back({set, found->second.group, ResolveComputeDynamicOffsets(compute, set)});
+                        ++bindingGroupCacheHits;
+                        if (auto error = ValidateDynamicOffsets(found->second, dynOffsets))
+                            return error;
+                        step.sets.push_back({found->second.table, std::move(dynOffsets)});
                         continue;
                     }
-                    ResourceGroup::Descriptor groupDesc{compute.shader.Get(), set};
-                    CounterPtr<ResourceGroup> group(device->CreateResourceGroup(groupDesc));
-                    if (!group)
-                        return MakeError(FrameErrorCode::UNSUPPORTED, "Metal compute resource group creation failed");
-                    auto encoder = group->CreateEncoder();
-                    if (!encoder)
-                        return MakeError(FrameErrorCode::OUT_OF_MEMORY);
-                    for (const auto &binding : computeBindings.buffers)
-                        if (binding.set == set && !encoder->WriteBuffer(binding.binding, bindings.buffers[binding.range.buffer.index].Get(),
-                                                                        binding.range.offset, binding.range.size, 0))
-                            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute buffer binding failed");
-                    for (const auto &binding : computeBindings.images) {
-                        if (binding.set != set)
-                            continue;
-                        auto       *base     = static_cast<MetalImage *>(bindings.images[binding.image.index].Get());
-                        const auto &desc     = data.images[binding.image.index].descriptor;
-                        const auto *resource = resourceBindings.Find(binding.set, binding.binding);
-                        if (!resource)
-                            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing compute image reflection");
-                        const bool storage  = resource->type == ShaderResourceType::STORAGE_IMAGE;
-                        const auto resolved = ResolveFrameImageView(binding, desc, storage);
-                        if (const auto *error = std::get_if<FrameError>(&resolved))
-                            return *error;
-                        const auto &range = std::get<RasterImageView>(resolved);
-                        auto *view = (range.baseMip || range.mipCount != desc.mipLevels || range.baseLayer || range.layerCount != desc.arrayLayers ||
-                                      (range.type == ImageViewType::VIEW_2D_ARRAY && desc.arrayLayers == 1))
-                                         ? MakeView(base, range.baseMip, range.mipCount, range.baseLayer, range.layerCount, plan.views, range.type)
-                                         : base;
-                        if (!view)
-                            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute image view creation failed");
-                        if (!encoder->WriteImage(binding.binding, view, storage ? ImageLayout::GENERAL : ImageLayout::SHADER_READ_ONLY, 0))
-                            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute image binding failed");
-                    }
-                    for (const auto &binding : computeBindings.samplers)
-                        if (binding.set == set) {
-                            if (!binding.sampler || binding.sampler->GetDevice() != device)
-                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler owner mismatch");
-                            if (!encoder->WriteSampler(binding.binding, binding.sampler.Get(), 0))
-                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler binding failed");
+                    ++bindingGroupCacheMisses;
+                    CachedMetalDirectGroup materialized;
+                    materialized.table = std::make_shared<MetalDirectBindingTable>();
+
+                    std::map<uint32_t, const FrameBufferBinding *> bufMap;
+                    for (const auto &b : computeBindings.buffers)
+                        if (b.set == set)
+                            bufMap.emplace(b.binding, &b);
+                    std::map<uint32_t, const FrameImageBinding *> imgMap;
+                    for (const auto &img : computeBindings.images)
+                        if (img.set == set)
+                            imgMap.emplace(img.binding, &img);
+                    std::map<uint32_t, const RasterSamplerBinding *> smpMap;
+                    for (const auto &smp : computeBindings.samplers)
+                        if (smp.set == set)
+                            smpMap.emplace(smp.binding, &smp);
+
+                    std::vector<const ShaderResource *> setResources;
+                    for (const auto &res : reflection.resources)
+                        if (res.set == set)
+                            setResources.push_back(&res);
+                    std::sort(setResources.begin(), setResources.end(),
+                              [](const ShaderResource *a, const ShaderResource *b) { return a->binding < b->binding; });
+
+                    for (const ShaderResource *resPtr : setResources) {
+                        const auto &res = *resPtr;
+                        if (res.descriptorArray || res.count != 1)
+                            return MakeError(FrameErrorCode::UNSUPPORTED, "Unsupported Metal compute descriptor array");
+                        if (IsMetalBufferResource(res.type)) {
+                            const auto foundBuf = bufMap.find(res.binding);
+                            if (foundBuf == bufMap.end())
+                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal compute buffer binding");
+                            const auto &b             = *foundBuf->second;
+                            auto       *buf           = static_cast<MetalBuffer *>(bindings.buffers[b.range.buffer.index].Get());
+                            uint64_t    resolvedRange = 0;
+                            uint32_t    alignment     = 1;
+                            if (auto error = ValidateDirectBuffer(*device, *mtlShader, set, res, buf, b.range.offset, b.range.size, resolvedRange,
+                                                                  alignment))
+                                return error;
+                            const bool dynamic =
+                                res.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC || res.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
+                            uint32_t dynIdx = UINT32_MAX;
+                            if (dynamic) {
+                                dynIdx = static_cast<uint32_t>(materialized.dynamicMeta.size());
+                                materialized.dynamicMeta.push_back({res.binding, b.range.offset, resolvedRange, buf->GetSize(), alignment});
+                            }
+                            if (const auto slot = slots.buffer.find(res.binding); slot != slots.buffer.end())
+                                materialized.table->buffers.push_back({2u, slot->second, buf, b.range.offset, dynIdx});
+                        } else if (IsMetalTextureResource(res.type)) {
+                            const auto foundImg = imgMap.find(res.binding);
+                            if (foundImg == imgMap.end())
+                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Missing Metal compute image binding");
+                            const auto &binding  = *foundImg->second;
+                            auto       *base     = static_cast<MetalImage *>(bindings.images[binding.image.index].Get());
+                            const auto &desc     = data.images[binding.image.index].descriptor;
+                            const bool  storage  = res.type == ShaderResourceType::STORAGE_IMAGE;
+                            const auto  resolvedView = ResolveFrameImageView(binding, desc, storage);
+                            if (const auto *error = std::get_if<FrameError>(&resolvedView))
+                                return *error;
+                            const auto &range = std::get<RasterImageView>(resolvedView);
+                            auto       *view =
+                                (range.baseMip || range.mipCount != desc.mipLevels || range.baseLayer || range.layerCount != desc.arrayLayers ||
+                                 (range.type == ImageViewType::VIEW_2D_ARRAY && desc.arrayLayers == 1))
+                                    ? MakeView(base, range.baseMip, range.mipCount, range.baseLayer, range.layerCount, plan.views, range.type)
+                                    : base;
+                            if (!view)
+                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute image view creation failed");
+                            if (auto error = ValidateDirectTexture(*device, res, view, storage))
+                                return error;
+                            if (const auto slot = slots.texture.find(res.binding); slot != slots.texture.end())
+                                materialized.table->textures.push_back({2u, slot->second, view});
+                        } else if (res.type == ShaderResourceType::SAMPLER) {
+                            const auto foundSmp   = smpMap.find(res.binding);
+                            auto      *rawSampler = foundSmp != smpMap.end() ? resolved.FindSampler(foundSmp->second->sampler) : nullptr;
+                            if (foundSmp == smpMap.end() || res.sampler != ShaderSamplerType::REGULAR || !rawSampler ||
+                                rawSampler->GetDevice() != device)
+                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal compute sampler binding");
+                            auto *smp = static_cast<MetalSampler *>(rawSampler);
+                            if (!smp->GetNativeHandle())
+                                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute sampler has no native state");
+                            plan.pinnedSamplers.emplace_back(smp);
+                            if (const auto slot = slots.sampler.find(res.binding); slot != slots.sampler.end())
+                                materialized.table->samplers.push_back({2u, slot->second, smp});
                         }
-                    if (!encoder->End())
-                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal compute descriptor commit failed");
-                    groupCache.emplace(logical, CachedMetalGroup{group, {}});
-                    step.sets.push_back({set, group, ResolveComputeDynamicOffsets(compute, set)});
+                    }
+                    if (auto error = ValidateDynamicOffsets(materialized, dynOffsets))
+                        return error;
+                    auto table = materialized.table;
+                    groupCache.emplace(logical, std::move(materialized));
+                    step.sets.push_back({std::move(table), std::move(dynOffsets)});
                 }
                 plan.steps.emplace_back(std::move(step));
-
-                return {};
-            }
-            std::optional<FrameError> Compile(const FrameCustomPass &custom)
-            {
-                MetalCustomStep step;
-                step.encoder = custom.encoder;
-                for (const auto &binding : custom.buffers) {
-                    const auto *buffer  = static_cast<MetalBuffer *>(bindings.buffers[binding.range.buffer.index].Get());
-                    const bool  uniform = binding.kind == FrameBufferBindingKind::UNIFORM;
-                    if (!buffer->GetDescriptor().usage.TestBit(uniform ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE))
-                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Custom buffer kind does not match usage");
-                    step.buffers.push_back(bindings.buffers[binding.range.buffer.index].Get());
-                }
-                for (const auto &binding : custom.images) {
-                    const auto *image   = static_cast<MetalImage *>(bindings.images[binding.image.index].Get());
-                    const bool  storage = binding.kind == FrameImageBindingKind::STORAGE;
-                    if (!image->GetDescriptor().usage.TestBit(storage ? ImageUsageFlagBit::STORAGE : ImageUsageFlagBit::SAMPLED))
-                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Custom image kind does not match usage");
-                    step.images.push_back(bindings.images[binding.image.index].Get());
-                }
-                plan.steps.emplace_back(std::move(step));
-
                 return {};
             }
 
         private:
-            MetalDevice                 *device;
-            const FrameGraphData        &data;
-            const FrameGraphAnalysis    &analysis;
-            const FrameResourceBindings &bindings;
-            MetalFrameEncoder           &plan;
-            const uint64_t               epoch;
-            uint32_t                     currentPass = UINT32_MAX;
-            MetalBindingCache            groupCache;
+            MetalDevice                     *device;
+            const FrameGraphData            &data;
+            const FrameResourceBindings     &bindings;
+            const ResolvedFrameGraphHandles &resolved;
+            MetalFrameEncoder               &plan;
+            const bool                       allowDepthStencilResolve = false;
+            const uint8_t                    depthResolveModeMask     = 0u;
+            std::vector<uint8_t>            *writtenAsColorScratch    = nullptr;
+            uint64_t                         bindingGroupCacheHits    = 0u;
+            uint64_t                         bindingGroupCacheMisses  = 0u;
+            MetalBindingCache                groupCache;
         };
     } // namespace
 
-    MetalCompileResult MetalFrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph, uint64_t epoch)
+    MetalCompileResult MetalFrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph,
+                                                   const ResolvedFrameGraphHandles        &resolved,
+                                                   const BackendCapabilities              *backendCaps,
+                                                   std::shared_ptr<MetalEncoderPool>       encoderPool,
+                                                   MetalFrameCompilerScratch              *scratch)
     {
         auto analysis = AnalyzeFrameGraph(*graph);
         if (auto *error = std::get_if<FrameError>(&analysis))
@@ -687,7 +1012,7 @@ namespace sky::aurora {
 
         FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
                                          rpPlan.transientInputAttachmentImages};
-        auto acquired = device.GetTransientPool().Acquire(data, semantic, epoch, &hints);
+        auto acquired = device.GetTransientPool().Acquire(data, semantic, &hints, &resolved);
         if (auto *error = std::get_if<FrameError>(&acquired))
             return *error;
         auto bindings = std::move(std::get<FrameResourceBindings>(acquired));
@@ -748,10 +1073,28 @@ namespace sky::aurora {
         plan->memorylessImages     = rpPlan.memorylessImageCount;
         plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
         plan->elidedStoreOps       = rpPlan.elidedStoreOps;
-        plan->encoder              = std::make_unique<MetalFrameEncoder>();
-        MetalPassCompiler     compiler(&device, data, semantic, bindings, *plan->encoder, epoch);
-        std::vector<uint32_t> bufferRootFirstStep(data.buffers.size(), UINT32_MAX), bufferRootLastStep(data.buffers.size(), UINT32_MAX);
-        std::vector<uint32_t> imageRootFirstStep(data.images.size(), UINT32_MAX), imageRootLastStep(data.images.size(), UINT32_MAX);
+        plan->encoderPool          = encoderPool;
+        plan->encoder              = encoderPool ? encoderPool->Acquire() : std::make_unique<MetalFrameEncoder>();
+
+        const bool allowDepthStencilResolve =
+            device.SupportsDepthStencilResolve() && (backendCaps == nullptr || backendCaps->supportsDepthStencilResolve);
+        const uint8_t depthResolveModeMask =
+            backendCaps != nullptr ? backendCaps->supportedDepthResolveModeMask : device.GetSupportedDepthResolveModeMask();
+
+        MetalPassCompiler     compiler(&device, data, bindings, resolved, *plan->encoder, allowDepthStencilResolve,
+                                       depthResolveModeMask, scratch ? &scratch->writtenAsColor : nullptr);
+        std::vector<uint32_t> localBufFirst;
+        std::vector<uint32_t> localBufLast;
+        std::vector<uint32_t> localImgFirst;
+        std::vector<uint32_t> localImgLast;
+        auto                 &bufferRootFirstStep = scratch ? scratch->bufferRootFirstStep : localBufFirst;
+        auto                 &bufferRootLastStep  = scratch ? scratch->bufferRootLastStep : localBufLast;
+        auto                 &imageRootFirstStep  = scratch ? scratch->imageRootFirstStep : localImgFirst;
+        auto                 &imageRootLastStep   = scratch ? scratch->imageRootLastStep : localImgLast;
+        bufferRootFirstStep.assign(data.buffers.size(), UINT32_MAX);
+        bufferRootLastStep.assign(data.buffers.size(), UINT32_MAX);
+        imageRootFirstStep.assign(data.images.size(), UINT32_MAX);
+        imageRootLastStep.assign(data.images.size(), UINT32_MAX);
         auto                  recordStepSpan = [&](uint32_t logicalPass, uint32_t firstStep, uint32_t lastStep) {
             for (const auto &use : semantic.passResourceUses[logicalPass].buffers) {
                 const uint32_t root       = bindings.bufferBacking[use.range.buffer.index];
@@ -778,7 +1121,6 @@ namespace sky::aurora {
                     recordStepSpan(sub.logicalPass, firstStep, lastStep);
             } else {
                 const uint32_t index = plannedStep.index;
-                compiler.SetCurrentPass(index);
                 if (auto error = std::visit([&](const auto &pass) { return compiler.Compile(pass); }, data.passes[index]))
                     return *error;
                 const uint32_t stepEnd = static_cast<uint32_t>(plan->encoder->steps.size());
@@ -803,12 +1145,15 @@ namespace sky::aurora {
                 waits.push_back(fenceId);
         }
 
-        plan->resources = std::move(bindings);
-        plan->graph     = std::move(graph);
+        plan->bindingGroupCacheHits   = compiler.GetBindingGroupCacheHits();
+        plan->bindingGroupCacheMisses = compiler.GetBindingGroupCacheMisses();
+        plan->resources               = std::move(bindings);
+        plan->graph                   = std::move(graph);
         return plan;
     }
 
-    std::optional<FrameError> MetalFrameEncoder::Encode(MetalDevice &device, MetalCommandBuffer &buffer) const
+    std::optional<FrameError>
+    MetalFrameEncoder::Encode(MetalDevice &device, MetalCommandBuffer &buffer, bool bindlessEnabled, bool useResidencySet) const
     {
         auto                     *command = &buffer;
         std::optional<FrameError> encodeError;
@@ -854,69 +1199,376 @@ namespace sky::aurora {
                 [encoder endEncoding];
                 command->NotifyEncoderEnd();
             } else if (const auto *rasterPtr = std::get_if<MetalRasterStep>(&step)) {
-                const auto   &raster  = *rasterPtr;
-                auto          encoder = std::make_unique<MetalGraphicsEncoder>(device, command);
-                RenderingInfo info;
-                info.renderArea = {{0, 0}, raster.extent};
-                info.numColors  = raster.colorCount;
-                for (uint32_t i = 0; i < raster.colorCount; ++i) {
-                    info.colors[i].image      = raster.colors[i].image;
-                    info.colors[i].loadOp     = raster.colors[i].load;
-                    info.colors[i].storeOp    = raster.colors[i].store;
-                    info.colors[i].clearValue = raster.colors[i].clear;
-                }
-                if (raster.depth) {
-                    info.depthStencil.image        = raster.depth;
-                    info.depthStencil.depthLoadOp  = raster.depthLoad;
-                    info.depthStencil.depthStoreOp = raster.depthStore;
-                    info.depthStencil.clearValue   = raster.depthClear;
-                }
-                const auto begun = encoder->TryBeginRendering(info, raster.resolves);
-                if (!begun.Succeeded()) {
-                    encodeError = FrameError{FrameErrorCode::ENCODE_FAILED, "Metal raster encoder creation failed", begun.error};
+                const auto &raster = *rasterPtr;
+                auto        fail   = [&](GpuError error) {
+                    command->RecordError(error);
+                    encodeError = FrameError{FrameErrorCode::ENCODE_FAILED, "Metal raster encoder creation failed", error};
+                };
+                if (raster.colorCount > MAX_COLOR_ATTACHMENTS || (!raster.depth && raster.resolves.depth)) {
+                    fail({GpuErrorCode::INVALID_ARGUMENT});
                     break;
                 }
-                for (const auto &draw : raster.draws) {
-                    encoder->BindPipeline(draw.pipeline.Get());
-                    const auto scissor = draw.scissor.extent.width && draw.scissor.extent.height ? draw.scissor : Rect2D{{0, 0}, raster.extent};
-                    encoder->SetScissor(1, &scissor);
-                    for (const auto &set : draw.sets)
-                        encoder->BindResourceGroup(set.set, set.group.Get(), static_cast<uint32_t>(set.dynamicOffsets.size()),
-                                                   set.dynamicOffsets.data());
-                    if (!draw.vertexBuffers.empty())
-                        encoder->BindVertexBuffers(0, static_cast<uint32_t>(draw.vertexBuffers.size()), draw.vertexBuffers.data());
-                    if (draw.isIndexed)
-                        encoder->BindIndexBuffer(draw.indexBuffer, draw.indexOffset, draw.indexType);
-                    if (draw.indirectBuffer) {
-                        if (draw.isIndexed)
-                            encoder->DrawIndexedIndirect(draw.indirectBuffer, draw.indirectOffset, draw.indirectDrawCount, draw.indirectStride);
-                        else
-                            encoder->DrawIndirect(draw.indirectBuffer, draw.indirectOffset, draw.indirectDrawCount, draw.indirectStride);
-                    } else if (draw.isIndexed) {
-                        encoder->DrawIndexed(draw.indexed);
-                    } else {
-                        encoder->Draw(draw.command);
+                const auto validImage = [&](const MetalImage *image) {
+                    return image != nullptr && image->GetDevice() == &device && image->GetNativeHandle() != nullptr;
+                };
+                bool hasColorAttachment = false;
+                bool attachmentsValid   = true;
+                for (uint32_t i = 0; i < raster.colorCount; ++i) {
+                    if (raster.colors[i].image == nullptr) {
+                        if (raster.resolves.colors[i] != nullptr) {
+                            attachmentsValid = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    hasColorAttachment = true;
+                    if (!validImage(raster.colors[i].image) || (raster.resolves.colors[i] && !validImage(raster.resolves.colors[i]))) {
+                        attachmentsValid = false;
+                        break;
                     }
                 }
-                encoder->EndRendering();
-            } else if (const auto *compute = std::get_if<MetalComputeStep>(&step)) {
-                auto encoder = command->CreateComputeEncoder();
-                encoder->BindPipeline(compute->pipeline.Get());
-                for (const auto &set : compute->sets)
-                    encoder->BindResourceGroup(set.set, set.group.Get(), static_cast<uint32_t>(set.dynamicOffsets.size()), set.dynamicOffsets.data());
-                if (compute->indirectBuffer)
-                    encoder->DispatchIndirect(compute->indirectBuffer, compute->indirectOffset);
-                else
-                    encoder->Dispatch(compute->groupsX, compute->groupsY, compute->groupsZ);
-            } else if (const auto *custom = std::get_if<MetalCustomStep>(&step)) {
-                FrameCustomPassContext context{*command, std::span<Image *const>(custom->images), std::span<Buffer *const>(custom->buffers)};
-                if (auto result = custom->encoder->Encode(context); auto *error = std::get_if<FrameError>(&result)) {
-                    encodeError = std::move(*error);
+                if (!attachmentsValid || (raster.colorCount > 0 && !hasColorAttachment && raster.depth == nullptr) ||
+                    (raster.depth && !validImage(raster.depth)) || (raster.resolves.depth && !validImage(raster.resolves.depth))) {
+                    fail({GpuErrorCode::INVALID_ARGUMENT});
                     break;
+                }
+                MTLRenderPassDescriptor *rpDesc = [MTLRenderPassDescriptor renderPassDescriptor];
+                if (!rpDesc) {
+                    fail({GpuErrorCode::OUT_OF_MEMORY});
+                    break;
+                }
+                for (uint32_t i = 0; i < raster.colorCount; ++i) {
+                    const auto &src = raster.colors[i];
+                    if (src.image == nullptr)
+                        continue;
+                    id<MTLTexture> tex                     = (__bridge id<MTLTexture>)src.image->GetNativeHandle();
+                    rpDesc.colorAttachments[i].texture     = tex;
+                    rpDesc.colorAttachments[i].loadAction  = ToMetalLoadAction(src.load);
+                    rpDesc.colorAttachments[i].storeAction = ToMetalStoreAction(src.store);
+                    if (raster.resolves.colors[i]) {
+                        rpDesc.colorAttachments[i].resolveTexture = (__bridge id<MTLTexture>)raster.resolves.colors[i]->GetNativeHandle();
+                        rpDesc.colorAttachments[i].storeAction =
+                            src.store == StoreOp::STORE ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+                    }
+                    if (src.load == LoadOp::CLEAR) {
+                        const auto &c                         = src.clear.color;
+                        rpDesc.colorAttachments[i].clearColor = MTLClearColorMake(c.float32[0], c.float32[1], c.float32[2], c.float32[3]);
+                    }
+                }
+                if (raster.depth != nullptr) {
+                    id<MTLTexture> dsTex   = (__bridge id<MTLTexture>)raster.depth->GetNativeHandle();
+                    const auto    &fmtInfo = GetImageFormatInfo(raster.depth->GetPixelFormat());
+                    if (fmtInfo.hasDepth) {
+                        rpDesc.depthAttachment.texture     = dsTex;
+                        rpDesc.depthAttachment.loadAction  = ToMetalLoadAction(raster.depthLoad);
+                        rpDesc.depthAttachment.storeAction = ToMetalStoreAction(raster.depthStore);
+                        if (raster.resolves.depth) {
+                            rpDesc.depthAttachment.resolveTexture = (__bridge id<MTLTexture>)raster.resolves.depth->GetNativeHandle();
+                            rpDesc.depthAttachment.storeAction    = raster.depthStore == StoreOp::STORE ? MTLStoreActionStoreAndMultisampleResolve
+                                                                                                        : MTLStoreActionMultisampleResolve;
+                            rpDesc.depthAttachment.depthResolveFilter =
+                                raster.resolves.depthMaximum ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterMin;
+                        }
+                        if (raster.depthLoad == LoadOp::CLEAR) {
+                            rpDesc.depthAttachment.clearDepth = raster.depthClear.depthStencil.depth;
+                        }
+                    }
+                    if (fmtInfo.hasStencil) {
+                        rpDesc.stencilAttachment.texture     = dsTex;
+                        rpDesc.stencilAttachment.loadAction  = MTLLoadActionDontCare;
+                        rpDesc.stencilAttachment.storeAction = MTLStoreActionDontCare;
+                    }
+                }
+                id<MTLCommandBuffer>        cb        = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                id<MTLRenderCommandEncoder> nativeEnc = cb != nil ? [cb renderCommandEncoderWithDescriptor:rpDesc] : nil;
+                if (!nativeEnc) {
+                    fail({GpuErrorCode::OUT_OF_MEMORY});
+                    break;
+                }
+                RenderEncoderGuard encGuard(command, nativeEnc);
+                command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Render, (__bridge void *)nativeEnc);
+                if (const auto err = command->GetRecordingError(); err.code != GpuErrorCode::NONE) {
+                    encodeError = FrameError{FrameErrorCode::ENCODE_FAILED, "Metal raster encoder creation failed", err};
+                    break;
+                }
+                if (raster.extent.width > 0 && raster.extent.height > 0) {
+                    MTLViewport vp;
+                    vp.originX = 0.0;
+                    vp.originY = 0.0;
+                    vp.width   = raster.extent.width;
+                    vp.height  = raster.extent.height;
+                    vp.znear   = 0.0;
+                    vp.zfar    = 1.0;
+                    [nativeEnc setViewport:vp];
+                    MTLScissorRect sc;
+                    sc.x      = 0;
+                    sc.y      = 0;
+                    sc.width  = raster.extent.width;
+                    sc.height = raster.extent.height;
+                    [nativeEnc setScissorRect:sc];
+                }
+                if (bindlessEnabled) {
+                    if (const auto *bindless = device.GetBindlessTable(); bindless && bindless->GetCapability() != BindlessCapability::NONE) {
+                        if (void *resHandle = bindless->GetResourceTableBuffer(); resHandle != nullptr) {
+                            id<MTLBuffer> resBuf = (__bridge id<MTLBuffer>)resHandle;
+                            [nativeEnc setVertexBuffer:resBuf offset:0 atIndex:METAL_BINDLESS_VS_RESOURCE_BUFFER_SLOT];
+                            [nativeEnc setFragmentBuffer:resBuf offset:0 atIndex:METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT];
+                        }
+                        if (void *smpHandle = bindless->GetSamplerTableBuffer(); smpHandle != nullptr) {
+                            id<MTLBuffer> smpBuf = (__bridge id<MTLBuffer>)smpHandle;
+                            [nativeEnc setVertexBuffer:smpBuf offset:0 atIndex:METAL_BINDLESS_VS_SAMPLER_BUFFER_SLOT];
+                            [nativeEnc setFragmentBuffer:smpBuf offset:0 atIndex:METAL_BINDLESS_FS_CS_SAMPLER_BUFFER_SLOT];
+                        }
+                        void    *excluded[MAX_COLOR_ATTACHMENTS * 4 + 4]{};
+                        uint32_t excludedCount = 0u;
+                        auto     addExcluded   = [&](MetalImage *img) {
+                            if (!img)
+                                return;
+                            void *handle = img->GetNativeHandle();
+                            if (!handle)
+                                return;
+                            if (excludedCount < std::size(excluded))
+                                excluded[excludedCount++] = handle;
+                            id<MTLTexture> tex = (__bridge id<MTLTexture>)handle;
+                            if (id<MTLTexture> parent = [tex parentTexture]; parent != nil && excludedCount < std::size(excluded))
+                                excluded[excludedCount++] = (__bridge void *)parent;
+                        };
+                        for (uint32_t i = 0; i < raster.colorCount; ++i) {
+                            addExcluded(raster.colors[i].image);
+                            addExcluded(raster.resolves.colors[i]);
+                        }
+                        addExcluded(raster.depth);
+                        addExcluded(raster.resolves.depth);
+                        bindless->EncodeResidency((__bridge void *)nativeEnc, true, std::span<void *const>(excluded, excludedCount), useResidencySet);
+                    }
+                }
+                const MetalGraphicsPipeline *boundPipeline = nullptr;
+                bool                         hasScissor    = false;
+                Rect2D                       boundScissor{};
+                struct BoundBuffer {
+                    void      *handle = nullptr;
+                    NSUInteger offset = 0;
+                };
+                std::array<std::array<BoundBuffer, METAL_MAX_BUFFER_SLOTS>, 2> boundBuffers{};
+                std::array<std::array<void *, METAL_MAX_TEXTURE_SLOTS>, 2>     boundTextures{};
+                std::array<std::array<void *, METAL_MAX_SAMPLER_SLOTS>, 2>     boundSamplers{};
+
+                for (const auto &draw : raster.draws) {
+                    if (draw.pipeline.Get() != static_cast<const GraphicsPipeline *>(boundPipeline)) {
+                        if (draw.pipeline == nullptr || draw.pipeline->GetDevice() != &device) {
+                            encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Invalid Metal graphics pipeline or device mismatch");
+                            break;
+                        }
+                        const auto *mtlPso = static_cast<const MetalGraphicsPipeline *>(draw.pipeline.Get());
+                        [nativeEnc setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)mtlPso->GetNativeHandle()];
+                        if (void *dss = mtlPso->GetDepthStencilState(); dss != nullptr) {
+                            [nativeEnc setDepthStencilState:(__bridge id<MTLDepthStencilState>)dss];
+                            uint32_t refFront = 0, refBack = 0;
+                            mtlPso->GetStencilReference(refFront, refBack);
+                            [nativeEnc setStencilFrontReferenceValue:refFront backReferenceValue:refBack];
+                        }
+                        [nativeEnc setCullMode:ToMetalCullMode(mtlPso->GetCullMode())];
+                        [nativeEnc setFrontFacingWinding:ToMetalWinding(mtlPso->GetFrontFace())];
+                        [nativeEnc setTriangleFillMode:ToMetalFillMode(mtlPso->GetPolygonMode())];
+                        [nativeEnc setDepthClipMode:mtlPso->GetDepthClamp() ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
+                        float biasConstant = 0.f, biasClamp = 0.f, biasSlope = 0.f;
+                        if (mtlPso->GetDepthBias(biasConstant, biasClamp, biasSlope)) {
+                            [nativeEnc setDepthBias:biasConstant slopeScale:biasSlope clamp:biasClamp];
+                        } else {
+                            [nativeEnc setDepthBias:0.f slopeScale:0.f clamp:0.f];
+                        }
+                        boundPipeline = mtlPso;
+                    }
+                    const auto scissor = draw.scissor.extent.width && draw.scissor.extent.height ? draw.scissor : Rect2D{{0, 0}, raster.extent};
+                    if (!hasScissor || scissor.offset.x != boundScissor.offset.x || scissor.offset.y != boundScissor.offset.y ||
+                        scissor.extent.width != boundScissor.extent.width || scissor.extent.height != boundScissor.extent.height) {
+                        MTLScissorRect sc;
+                        sc.x      = static_cast<NSUInteger>(scissor.offset.x);
+                        sc.y      = static_cast<NSUInteger>(scissor.offset.y);
+                        sc.width  = static_cast<NSUInteger>(scissor.extent.width);
+                        sc.height = static_cast<NSUInteger>(scissor.extent.height);
+                        [nativeEnc setScissorRect:sc];
+                        boundScissor = scissor;
+                        hasScissor   = true;
+                    }
+                    for (const auto &set : draw.sets) {
+                        const auto &table = *set.table;
+                        for (const auto &b : table.buffers) {
+                            void            *handle = b.buffer->GetNativeHandle();
+                            const NSUInteger offset = static_cast<NSUInteger>(
+                                b.offset + (b.dynamicOffsetIndex != UINT32_MAX ? set.dynamicOffsets[b.dynamicOffsetIndex] : 0u));
+                            auto &cached = boundBuffers[b.stage][b.slot];
+                            if (cached.handle != handle || cached.offset != offset) {
+                                id<MTLBuffer> mtlBuf = (__bridge id<MTLBuffer>)handle;
+                                if (b.stage == 0)
+                                    [nativeEnc setVertexBuffer:mtlBuf offset:offset atIndex:b.slot];
+                                else
+                                    [nativeEnc setFragmentBuffer:mtlBuf offset:offset atIndex:b.slot];
+                                cached = {handle, offset};
+                            }
+                        }
+                        for (const auto &t : table.textures) {
+                            void *handle = t.image->GetNativeHandle();
+                            if (boundTextures[t.stage][t.slot] != handle) {
+                                id<MTLTexture> mtlTex = (__bridge id<MTLTexture>)handle;
+                                if (t.stage == 0)
+                                    [nativeEnc setVertexTexture:mtlTex atIndex:t.slot];
+                                else
+                                    [nativeEnc setFragmentTexture:mtlTex atIndex:t.slot];
+                                boundTextures[t.stage][t.slot] = handle;
+                            }
+                        }
+                        for (const auto &s : table.samplers) {
+                            void *handle = s.sampler->GetNativeHandle();
+                            if (boundSamplers[s.stage][s.slot] != handle) {
+                                id<MTLSamplerState> mtlSmp = (__bridge id<MTLSamplerState>)handle;
+                                if (s.stage == 0)
+                                    [nativeEnc setVertexSamplerState:mtlSmp atIndex:s.slot];
+                                else
+                                    [nativeEnc setFragmentSamplerState:mtlSmp atIndex:s.slot];
+                                boundSamplers[s.stage][s.slot] = handle;
+                            }
+                        }
+                    }
+                    if (draw.pushConstantSize > 0) {
+                        if (draw.pushConstantSlots[0] != UINT32_MAX && draw.pushConstantSlots[0] < METAL_MAX_BUFFER_SLOTS) {
+                            [nativeEnc setVertexBytes:draw.pushConstants.data.data()
+                                               length:draw.pushConstantSize
+                                              atIndex:draw.pushConstantSlots[0]];
+                            boundBuffers[0][draw.pushConstantSlots[0]] = {nullptr, 0};
+                        }
+                        if (draw.pushConstantSlots[1] != UINT32_MAX && draw.pushConstantSlots[1] < METAL_MAX_BUFFER_SLOTS) {
+                            [nativeEnc setFragmentBytes:draw.pushConstants.data.data()
+                                                 length:draw.pushConstantSize
+                                                atIndex:draw.pushConstantSlots[1]];
+                            boundBuffers[1][draw.pushConstantSlots[1]] = {nullptr, 0};
+                        }
+                    }
+                    SKY_ASSERT(draw.vertexBuffers.size() <= MAX_VERTEX_BINDINGS);
+                    for (uint32_t i = 0; i < draw.vertexBuffers.size(); ++i) {
+                        const Buffer *rawBuf = draw.vertexBuffers[i].buffer;
+                        if (rawBuf == nullptr || rawBuf->GetDevice() != &device) {
+                            encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Invalid Metal vertex buffer or device mismatch");
+                            break;
+                        }
+                        id<MTLBuffer> mtlBuf = (__bridge id<MTLBuffer>)static_cast<const MetalBuffer *>(rawBuf)->GetNativeHandle();
+                        [nativeEnc setVertexBuffer:mtlBuf
+                                            offset:static_cast<NSUInteger>(draw.vertexBuffers[i].offset)
+                                           atIndex:METAL_VERTEX_BUFFER_SLOT_BASE + i];
+                    }
+                    if (encodeError)
+                        break;
+                    const MTLPrimitiveType topology =
+                        ToMetalPrimitiveType(boundPipeline != nullptr ? boundPipeline->GetTopology() : PrimitiveTopology::TRIANGLE_LIST);
+                    if (draw.indirectBuffer) {
+                        id<MTLBuffer> indirectBuf = (__bridge id<MTLBuffer>)draw.indirectBuffer->GetNativeHandle();
+                        if (draw.isIndexed) {
+                            id<MTLBuffer>      ib              = (__bridge id<MTLBuffer>)draw.indexBuffer->GetNativeHandle();
+                            const MTLIndexType mtlIndexType    = ToMetalIndexType(draw.indexType);
+                            const uint32_t     effectiveStride =
+                                draw.indirectStride != 0 ? draw.indirectStride
+                                                         : static_cast<uint32_t>(sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
+                            SKY_ASSERT(effectiveStride >= sizeof(MTLDrawIndexedPrimitivesIndirectArguments));
+                            for (uint32_t i = 0; i < draw.indirectDrawCount; ++i) {
+                                [nativeEnc drawIndexedPrimitives:topology
+                                                       indexType:mtlIndexType
+                                                     indexBuffer:ib
+                                               indexBufferOffset:static_cast<NSUInteger>(draw.indexOffset)
+                                                  indirectBuffer:indirectBuf
+                                            indirectBufferOffset:static_cast<NSUInteger>(draw.indirectOffset + uint64_t(i) * effectiveStride)];
+                            }
+                        } else {
+                            const uint32_t effectiveStride =
+                                draw.indirectStride != 0 ? draw.indirectStride
+                                                         : static_cast<uint32_t>(sizeof(MTLDrawPrimitivesIndirectArguments));
+                            SKY_ASSERT(effectiveStride >= sizeof(MTLDrawPrimitivesIndirectArguments));
+                            for (uint32_t i = 0; i < draw.indirectDrawCount; ++i) {
+                                [nativeEnc drawPrimitives:topology
+                                           indirectBuffer:indirectBuf
+                                     indirectBufferOffset:static_cast<NSUInteger>(draw.indirectOffset + uint64_t(i) * effectiveStride)];
+                            }
+                        }
+                    } else if (draw.isIndexed) {
+                        id<MTLBuffer>      ib           = (__bridge id<MTLBuffer>)draw.indexBuffer->GetNativeHandle();
+                        const MTLIndexType mtlIndexType = ToMetalIndexType(draw.indexType);
+                        const uint32_t     indexStride  = (mtlIndexType == MTLIndexTypeUInt32) ? 4u : 2u;
+                        [nativeEnc drawIndexedPrimitives:topology
+                                              indexCount:draw.indexed.indexCount
+                                               indexType:mtlIndexType
+                                             indexBuffer:ib
+                                       indexBufferOffset:static_cast<NSUInteger>(draw.indexOffset + uint64_t(draw.indexed.firstIndex) * indexStride)
+                                           instanceCount:draw.indexed.instanceCount
+                                              baseVertex:draw.indexed.vertexOffset
+                                            baseInstance:draw.indexed.firstInstance];
+                    } else {
+                        [nativeEnc drawPrimitives:topology
+                                      vertexStart:draw.command.firstVertex
+                                      vertexCount:draw.command.vertexCount
+                                    instanceCount:draw.command.instanceCount
+                                     baseInstance:draw.command.firstInstance];
+                    }
+                }
+            } else if (const auto *compute = std::get_if<MetalComputeStep>(&step)) {
+                id<MTLCommandBuffer>         cb        = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                id<MTLComputeCommandEncoder> nativeEnc = cb != nil ? [cb computeCommandEncoder] : nil;
+                if (!nativeEnc) {
+                    command->RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                    encodeError = FrameError{FrameErrorCode::ENCODE_FAILED, "Metal compute encoder creation failed", {GpuErrorCode::OUT_OF_MEMORY}};
+                    break;
+                }
+                ComputeEncoderGuard encGuard(command, nativeEnc);
+                command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Compute, (__bridge void *)nativeEnc);
+                if (const auto err = command->GetRecordingError(); err.code != GpuErrorCode::NONE) {
+                    encodeError = FrameError{FrameErrorCode::ENCODE_FAILED, "Metal compute encoder creation failed", err};
+                    break;
+                }
+                if (bindlessEnabled) {
+                    if (const auto *bindless = device.GetBindlessTable(); bindless && bindless->GetCapability() != BindlessCapability::NONE) {
+                        if (void *resHandle = bindless->GetResourceTableBuffer(); resHandle != nullptr) {
+                            [nativeEnc setBuffer:(__bridge id<MTLBuffer>)resHandle offset:0 atIndex:METAL_BINDLESS_FS_CS_RESOURCE_BUFFER_SLOT];
+                        }
+                        if (void *smpHandle = bindless->GetSamplerTableBuffer(); smpHandle != nullptr) {
+                            [nativeEnc setBuffer:(__bridge id<MTLBuffer>)smpHandle offset:0 atIndex:METAL_BINDLESS_FS_CS_SAMPLER_BUFFER_SLOT];
+                        }
+                        bindless->EncodeResidency((__bridge void *)nativeEnc, false, {}, useResidencySet);
+                    }
+                }
+                if (compute->pipeline == nullptr || compute->pipeline->GetDevice() != &device) {
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Invalid Metal compute pipeline or device mismatch");
+                    break;
+                }
+                const auto *mtlPso = static_cast<const MetalComputePipeline *>(compute->pipeline.Get());
+                [nativeEnc setComputePipelineState:(__bridge id<MTLComputePipelineState>)mtlPso->GetNativeHandle()];
+                for (const auto &set : compute->sets) {
+                    const auto &table = *set.table;
+                    for (const auto &b : table.buffers) {
+                        const NSUInteger offset = static_cast<NSUInteger>(
+                            b.offset + (b.dynamicOffsetIndex != UINT32_MAX ? set.dynamicOffsets[b.dynamicOffsetIndex] : 0u));
+                        [nativeEnc setBuffer:(__bridge id<MTLBuffer>)b.buffer->GetNativeHandle() offset:offset atIndex:b.slot];
+                    }
+                    for (const auto &t : table.textures)
+                        [nativeEnc setTexture:(__bridge id<MTLTexture>)t.image->GetNativeHandle() atIndex:t.slot];
+                    for (const auto &s : table.samplers)
+                        [nativeEnc setSamplerState:(__bridge id<MTLSamplerState>)s.sampler->GetNativeHandle() atIndex:s.slot];
+                }
+                if (compute->pushConstantSize > 0 && compute->pushConstantSlot != UINT32_MAX) {
+                    [nativeEnc setBytes:compute->pushConstants.data.data() length:compute->pushConstantSize atIndex:compute->pushConstantSlot];
+                }
+                uint32_t tg[3] = {1, 1, 1};
+                mtlPso->GetThreadGroupSize(tg);
+                const MTLSize threadsPerGroup = MTLSizeMake(tg[0], tg[1], tg[2]);
+                if (compute->indirectBuffer) {
+                    id<MTLBuffer> indirectBuf = (__bridge id<MTLBuffer>)compute->indirectBuffer->GetNativeHandle();
+                    [nativeEnc dispatchThreadgroupsWithIndirectBuffer:indirectBuf
+                                                 indirectBufferOffset:static_cast<NSUInteger>(compute->indirectOffset)
+                                                threadsPerThreadgroup:threadsPerGroup];
+                } else {
+                    const MTLSize threadgroups = MTLSizeMake(compute->groupsX, compute->groupsY, compute->groupsZ);
+                    [nativeEnc dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
                 }
             }
             command->ClearStepAliasFences();
-            if (command->GetRecordingError().code != GpuErrorCode::NONE)
+            if (encodeError || command->GetRecordingError().code != GpuErrorCode::NONE)
                 break;
         }
         command->ClearStepAliasFences();

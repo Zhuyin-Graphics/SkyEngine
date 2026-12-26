@@ -6,7 +6,6 @@
 
 #include <D3D12Buffer.h>
 #include <D3D12CommandPool.h>
-#include <D3D12DescriptorAllocator.h>
 #include <D3D12Functions.h>
 #include <D3D12Image.h>
 #include <D3D12Queue.h>
@@ -14,6 +13,7 @@
 
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
+#include <core/async/ThreadPool.h>
 
 #include <D3D12MemAlloc.h>
 #include <array>
@@ -28,12 +28,12 @@
 
 namespace sky::aurora {
     class FrameTransientPool;
+    class D3D12BindlessTable;
 
     using Microsoft::WRL::ComPtr;
 
     class D3D12Device;
     class D3D12Instance;
-    class D3D12BlitHelper;
 
     struct D3D12Context : ThreadContext {
         D3D12Context(D3D12Device &dev, QueueType queue);
@@ -52,12 +52,10 @@ namespace sky::aurora {
         Fence     *CreateFence(const Fence::Descriptor &desc) override;
         Semaphore *CreateSema(const Semaphore::Descriptor &desc) override;
 
-        Buffer         *CreateBuffer(const Buffer::Descriptor &desc) override;
-        Image          *CreateImage(const Image::Descriptor &desc) override;
-        Sampler        *CreateSampler(const Sampler::Descriptor &desc) override;
-        ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &desc) override;
-        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) override;
-        SwapChain      *CreateSwapChain(const SwapChain::Descriptor &desc) override;
+        Buffer    *CreateBuffer(const Buffer::Descriptor &desc) override;
+        Image     *CreateImage(const Image::Descriptor &desc) override;
+        Sampler   *CreateSampler(const Sampler::Descriptor &desc) override;
+        SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) override;
 
         ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
         Shader           *CreateShader(const Shader::Descriptor &desc) override;
@@ -66,8 +64,8 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
@@ -76,6 +74,11 @@ namespace sky::aurora {
         Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
         bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
         TransientAliasingMode       GetTransientAliasingMode() const override;
+
+        std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
+        FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
 
         D3D12Queue  *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
@@ -96,17 +99,18 @@ namespace sky::aurora {
         {
             return allocator.Get();
         }
-        D3D12DescriptorAllocator *GetDescriptorAllocator() const
+        D3D12BindlessTable *GetBindlessTable() const noexcept
         {
-            return descriptorAllocator.get();
+            return bindlessTable.get();
+        }
+        const DXGI_ADAPTER_DESC1 &GetAdapterDesc() const noexcept
+        {
+            return adapterDesc;
         }
         IDXGIFactory4 *GetDXGIFactory() const;
 
         // Callers retain signatures through command execution; cache eviction only drops its own reference.
         std::variant<FrameError, ComPtr<ID3D12CommandSignature>> GetIndirectSignature(IndirectCommandKind kind, uint32_t stride);
-
-        // Lazily-created built-in fullscreen blit pipeline (scaled BlitImage).
-        D3D12BlitHelper *GetBlitHelper();
 
         FrameTransientPool &GetTransientPool() noexcept
         {
@@ -148,8 +152,7 @@ namespace sky::aurora {
         ComPtr<ID3D12Device>       device;
         ComPtr<D3D12MA::Allocator> allocator;
 
-        std::unique_ptr<D3D12DescriptorAllocator> descriptorAllocator;
-        std::unique_ptr<D3D12BlitHelper>          blitHelper;
+        std::unique_ptr<D3D12BindlessTable> bindlessTable;
 
         std::array<std::unique_ptr<D3D12Queue>, 3> queues; // by QueueType
 

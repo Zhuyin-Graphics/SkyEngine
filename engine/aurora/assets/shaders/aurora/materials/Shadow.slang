@@ -1,5 +1,5 @@
 #include <aurora/pipeline/ShadowPass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 
 #if SKINNED
 #include <aurora/materials/Skinning.slangh>
@@ -14,10 +14,11 @@ float4 VSMain(float3 position : POSITION) : SV_Position
 #if SKINNED
     position = SkinPosition(position, joints, weights);
 #endif
+    float4x4 objectWorld = LoadSceneObjectWorld(gDrawPush.objectIndex);
 #if INSTANCED
-    float4x4 drawWorld = mul(gSceneBatch.world, InstanceMatrix(instanceId));
+    float4x4 drawWorld = mul(objectWorld, InstanceMatrix(instanceId));
 #else
-    float4x4 drawWorld = gSceneBatch.world;
+    float4x4 drawWorld = objectWorld;
 #endif
     float4 clipPos = mul(gShadowPass.lightViewProjection, mul(drawWorld, float4(position, 1)));
     // Pancake casters behind the orthographic light near plane onto z=0 to avoid shadow holes.

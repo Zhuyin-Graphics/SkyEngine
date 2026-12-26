@@ -4,8 +4,8 @@
 
 #pragma once
 
-#include <aurora/adaptor/renderer/RenderSceneBridge.h>
 #include <editor/core/viewport/IViewportPicker.h>
+#include <editor/render/EditorSceneGeometryTracker.h>
 #include <memory>
 
 namespace sky::editor {
@@ -26,7 +26,7 @@ namespace sky::editor {
         explicit CpuViewportPicker(uint64_t byteBudget = 64ull * 1024 * 1024, size_t entryBudget = 128);
         ~CpuViewportPicker() override;
         void                             Reset();
-        void                             Prepare(std::shared_ptr<const aurora::SceneGeometrySnapshot> scene, ViewportPickContext context);
+        void                             Prepare(std::shared_ptr<const SceneGeometrySnapshot> scene, ViewportPickContext context);
         ViewportPickResult               Query(const ViewportPickRequest &request) override;
         ViewportPickResult               Submit(const ViewportPickRequest &request) override;
         ViewportPickResult               Poll(const ViewportPickContext &token) override;

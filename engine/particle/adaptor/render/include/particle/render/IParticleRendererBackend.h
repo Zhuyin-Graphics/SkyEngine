@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aurora/renderer/IRenderFeature.h>
+#include <aurora/renderer/IRenderStageContributor.h>
 #include <core/math/Matrix4.h>
 #include <core/util/Uuid.h>
 #include <particle/ParticleState.h>
@@ -62,12 +63,14 @@ namespace sky::particle {
                                                      const aurora::ShaderResources      &files,
                                                      bool                                needReactive)   = 0;
         virtual aurora::FrameOperationResult EncodeDraw(aurora::FrameGraphBuildContext           &context,
-                                                        const aurora::SceneRenderStageContext    &stage,
+                                                        const aurora::SceneStageViewContext      &stage,
                                                         const aurora::FrameExtensionPayload      &payload,
                                                         const ParticleRenderDataBinding          &binding,
                                                         const ParticleDecodedRenderer            &renderer,
                                                         aurora::FrameRasterPass                  &colorPass,
                                                         aurora::FrameRasterPass                  &reactivePass) = 0;
+        virtual void                         OnFrameCommitted(uint64_t) {}
+        virtual void                         OnFrameDiscarded(uint64_t) {}
         virtual void                         OnRetired()                                                 = 0;
     };
 

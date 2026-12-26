@@ -1,4 +1,4 @@
-set(CURRENT_FOLDER Engine)
+set(CURRENT_FOLDER Engine/Interfaces)
 
 file(GLOB_RECURSE SRC_FILES src/*)
 file(GLOB_RECURSE INC_FILES include/*)

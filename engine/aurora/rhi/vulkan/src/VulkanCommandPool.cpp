@@ -5,6 +5,7 @@
 #include <VulkanCommandPool.h>
 
 #include "VulkanAllocationCallbacks.h"
+#include "VulkanSync.h"
 #include <VulkanBuffer.h>
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
@@ -53,8 +54,6 @@ namespace sky::aurora {
 
     void VulkanCommandBuffer::PipelineBarrier(const BarrierInfo &info)
     {
-        const auto &fn = device.GetDeviceFn();
-
         const VkPipelineStageFlags2 srcStage = FromPipelineStageFlags2(info.srcStage);
         const VkPipelineStageFlags2 dstStage = FromPipelineStageFlags2(info.dstStage);
 
@@ -73,6 +72,8 @@ namespace sky::aurora {
         std::vector<VkBufferMemoryBarrier2> bufs;
         bufs.reserve(info.bufferBarriers.size());
         for (const auto &bb : info.bufferBarriers) {
+            if (!bb.buffer || bb.buffer->GetDevice() != &device)
+                continue;
             VkBufferMemoryBarrier2 b = {};
             b.sType                  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             b.srcStageMask           = srcStage;
@@ -90,6 +91,8 @@ namespace sky::aurora {
         std::vector<VkImageMemoryBarrier2> imgs;
         imgs.reserve(info.imageBarriers.size());
         for (const auto &ib : info.imageBarriers) {
+            if (!ib.image || ib.image->GetDevice() != &device)
+                continue;
             auto                 *img = static_cast<VulkanImage *>(ib.image);
             VkImageMemoryBarrier2 b   = {};
             b.sType                   = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -111,6 +114,9 @@ namespace sky::aurora {
             imgs.push_back(b);
         }
 
+        if (mems.empty() && bufs.empty() && imgs.empty())
+            return;
+
         VkDependencyInfo dep         = {};
         dep.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         dep.memoryBarrierCount       = static_cast<uint32_t>(mems.size());
@@ -120,21 +126,7 @@ namespace sky::aurora {
         dep.imageMemoryBarrierCount  = static_cast<uint32_t>(imgs.size());
         dep.pImageMemoryBarriers     = imgs.data();
 
-        fn.vkCmdPipelineBarrier2(cmdBuffer, &dep);
-    }
-
-    std::unique_ptr<GraphicsEncoder> VulkanCommandBuffer::CreateGraphicsEncoder()
-    {
-        if (!device.IsDynamicRenderingEnabled()) {
-            LOG_E(TAG, "legacy graphics encoders require dynamic rendering");
-            return {};
-        }
-        return std::make_unique<VulkanGraphicsEncoder>(device, cmdBuffer);
-    }
-
-    std::unique_ptr<ComputeEncoder> VulkanCommandBuffer::CreateComputeEncoder()
-    {
-        return std::make_unique<VulkanComputeEncoder>(device, cmdBuffer);
+        VulkanSync::CmdPipelineBarrier(device, cmdBuffer, dep);
     }
 
     std::unique_ptr<BlitEncoder> VulkanCommandBuffer::CreateBlitEncoder()

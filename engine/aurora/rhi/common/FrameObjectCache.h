@@ -2,14 +2,20 @@
 
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/PipelineState.h>
+#include <common/GraphicsPipelineKey.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
-#include <string_view>
 #include <list>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 
 namespace sky::aurora {
     namespace detail {
@@ -38,36 +44,60 @@ namespace sky::aurora {
         template <class Factory>
         std::variant<FrameError, Value> Acquire(Key key, Factory &&factory)
         {
-            {
-                std::lock_guard lock(mutex);
-                if (const auto found = index.find(&key); found != index.end()) {
-                    entries.splice(entries.begin(), entries, found->second);
-                    ++hits;
-                    return entries.front().value;
+            // Skip cache lookup/insertion for invalid keys (e.g., overflowed pipeline attribute limits).
+            if constexpr (requires(const Key &k) { k.valid; }) {
+                if (!key.valid) {
+                    return factory();
                 }
             }
-            // Compile outside the map lock so slow native PSO/render-pass builds never stall unrelated lookups.
+            {
+                std::shared_lock lock(mutex);
+                if (const auto found = index.find(&key); found != index.end()) {
+                    found->second->lastUsedTick.store(accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                    hitCounter.fetch_add(1u, std::memory_order_relaxed);
+                    return found->second->value;
+                }
+            }
+            // Compile outside the map lock so slow native PSO/render-pass builds never stall concurrent reads.
             auto result = factory();
             if (auto *value = std::get_if<Value>(&result); value && capacity) {
                 std::optional<Value> evicted;
+                std::optional<Value> winner;
+                std::optional<Value> loser;
                 {
-                    std::lock_guard lock(mutex);
+                    std::unique_lock lock(mutex);
                     if (const auto found = index.find(&key); found != index.end()) {
-                        entries.splice(entries.begin(), entries, found->second);
-                        ++hits;
-                        return entries.front().value;
-                    }
-                    ++misses;
-                    entries.push_front({std::move(key), *value});
-                    index.emplace(&entries.front().key, entries.begin());
-                    if (entries.size() > capacity) {
-                        index.erase(&entries.back().key);
-                        evicted.emplace(std::move(entries.back().value));
-                        entries.pop_back();
-                        ++evictions;
+                        found->second->lastUsedTick.store(accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                        hitCounter.fetch_add(1u, std::memory_order_relaxed);
+                        winner.emplace(found->second->value);
+                        loser.emplace(std::move(*value));
+                    } else {
+                        ++misses;
+                        const uint64_t tick = accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        entries.emplace_front(std::move(key), *value, tick);
+                        index.emplace(&entries.front().key, entries.begin());
+                        if (entries.size() > capacity) {
+                            auto victim = entries.begin();
+                            uint64_t minTick = victim->lastUsedTick.load(std::memory_order_relaxed);
+                            for (auto it = std::next(victim); it != entries.end(); ++it) {
+                                const uint64_t t = it->lastUsedTick.load(std::memory_order_relaxed);
+                                if (t < minTick) {
+                                    minTick = t;
+                                    victim  = it;
+                                }
+                            }
+                            index.erase(&victim->key);
+                            evicted.emplace(std::move(victim->value));
+                            entries.erase(victim);
+                            ++evictions;
+                        }
                     }
                 }
+                loser.reset();
                 evicted.reset();
+                if (winner) {
+                    return std::move(*winner);
+                }
             }
             return result;
         }
@@ -75,7 +105,7 @@ namespace sky::aurora {
         {
             EntryList removed;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 index.clear();
                 removed.swap(entries);
             }
@@ -85,10 +115,11 @@ namespace sky::aurora {
         {
             EntryList removed;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 index.clear();
                 removed.swap(entries);
-                hits      = 0;
+                hitCounter.store(0u, std::memory_order_relaxed);
+                accessClock.store(0u, std::memory_order_relaxed);
                 misses    = 0;
                 evictions = 0;
             }
@@ -96,14 +127,18 @@ namespace sky::aurora {
         }
         Stats GetStats() const noexcept
         {
-            std::lock_guard lock(mutex);
-            return {hits, misses, evictions, entries.size()};
+            std::shared_lock lock(mutex);
+            return {hitCounter.load(std::memory_order_relaxed), misses, evictions, entries.size()};
         }
 
     private:
         struct Entry {
-            Key   key;
-            Value value;
+            Entry(Key k, Value v, uint64_t tick) : key(std::move(k)), value(std::move(v)), lastUsedTick(tick)
+            {
+            }
+            Key                  key;
+            Value                value;
+            std::atomic_uint64_t lastUsedTick{0};
         };
         struct KeyPtrHash {
             size_t operator()(const Key *key) const noexcept
@@ -119,101 +154,58 @@ namespace sky::aurora {
         };
         using EntryList = std::list<Entry>;
         const size_t                                                                 capacity;
-        mutable std::mutex                                                           mutex;
+        mutable std::shared_mutex                                                    mutex;
         EntryList                                                                    entries;
         std::unordered_map<const Key *, typename EntryList::iterator, KeyPtrHash, KeyPtrEqual> index;
-        uint64_t                                                                     hits      = 0;
+        std::atomic_uint64_t                                                         hitCounter{0};
+        std::atomic_uint64_t                                                         accessClock{0};
         uint64_t                                                                     misses    = 0;
         uint64_t                                                                     evictions = 0;
     };
 
     struct FramePipelineKey {
-        FramePipelineKey(const RasterDraw &source, const AttachmentFormat &format, uint64_t epoch, uint64_t scope = 0, uint32_t subpass = 0)
-            : format(format), epoch(epoch), scope(scope), subpass(subpass)
+        FramePipelineKey(const RasterDraw           &source,
+                         const AttachmentFormat     &format,
+                         uint64_t                    scope          = 0,
+                         uint32_t                    subpass        = 0,
+                         std::span<const BlendState> resolvedBlends = {},
+                         uint64_t                    shaderUid      = 0)
         {
-            draw.shader     = source.shader;
-            draw.depth      = source.depth;
-            draw.cullMode   = source.cullMode;
-            draw.attributes = source.attributes;
-            for (const auto &stream : source.vertices)
-                draw.vertices.push_back({{}, stream.stride, stream.rate});
-            uint64_t h = 0xcbf29ce484222325ull;
-            h          = detail::MixHash64(h, epoch);
-            h          = detail::MixHash64(h, scope);
-            h          = detail::MixHash64(h, subpass);
-            h          = detail::MixHash64(h, reinterpret_cast<uintptr_t>(draw.shader.Get()));
-            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
-            draw.blendStates.reserve(clampedColors);
-            for (uint32_t i = 0; i < clampedColors; ++i)
-                draw.blendStates.push_back(ResolveDrawBlendState(source, i));
-            draw.blend = clampedColors ? draw.blendStates[0] : BlendState{};
-            h          = detail::MixHash64(h, clampedColors);
-            h          = detail::MixHash64(h, static_cast<uint64_t>(format.depthStencil));
-            h          = detail::MixHash64(h, static_cast<uint64_t>(format.sampleCount));
-            h          = detail::MixHash64(h, format.viewMask);
-            for (uint32_t i = 0; i < clampedColors; ++i) {
-                h               = detail::MixHash64(h, static_cast<uint64_t>(format.colors[i]));
-                const auto &b   = draw.blendStates[i];
-                h               = detail::MixHash64(h, (uint64_t(b.blendEn) << 0) | (uint64_t(b.srcColor) << 1) |
-                                                           (uint64_t(b.dstColor) << 9) | (uint64_t(b.colorBlendOp) << 17) |
-                                                           (uint64_t(b.srcAlpha) << 25) | (uint64_t(b.dstAlpha) << 33) |
-                                                           (uint64_t(b.alphaBlendOp) << 41) | (uint64_t(b.writeMask) << 49));
-            }
-            h = detail::MixHash64(h, (uint64_t(draw.depth.test) << 0) | (uint64_t(draw.depth.write) << 1) |
-                                         (uint64_t(draw.depth.compare) << 2) | (uint64_t(draw.cullMode.value) << 16));
-            h = detail::MixHash64(h, draw.vertices.size());
-            for (const auto &stream : draw.vertices)
-                h = detail::MixHash64(h, (uint64_t(stream.stride) << 8) | static_cast<uint64_t>(stream.rate));
-            h = detail::MixHash64(h, draw.attributes.size());
-            for (const auto &attr : draw.attributes) {
-                h = detail::MixHash64(h, (uint64_t(attr.location) << 48) | (uint64_t(attr.binding) << 32) |
-                                             (uint64_t(attr.offset) << 8) | static_cast<uint64_t>(attr.format));
-                h = detail::MixHash64(h, (uint64_t(attr.semanticIndex) << 32) ^ std::hash<std::string_view>{}(attr.semantic));
-            }
-            hash = h;
+            valid = GraphicsPipelineKey::TryBuild(source, format, scope, subpass, key, resolvedBlends, shaderUid);
         }
-        bool operator==(const FramePipelineKey &other) const
+
+        bool operator==(const FramePipelineKey &other) const noexcept
         {
-            if (hash != other.hash)
+            if (valid != other.valid) {
                 return false;
-            if (std::tie(epoch, scope, subpass, format.numColors, format.depthStencil, format.sampleCount, format.viewMask) !=
-                std::tie(other.epoch, other.scope, other.subpass, other.format.numColors, other.format.depthStencil, other.format.sampleCount,
-                         other.format.viewMask))
-                return false;
-            const uint32_t clampedColors = std::min<uint32_t>(format.numColors, MAX_COLOR_ATTACHMENTS);
-            for (uint32_t i = 0; i < clampedColors; ++i)
-                if (format.colors[i] != other.format.colors[i])
-                    return false;
-            return !RasterPipelineLess(draw, other.draw) && !RasterPipelineLess(other.draw, draw);
+            }
+            return !valid || key == other.key;
         }
-        // Only immutable pipeline inputs are retained; graph ranges and per-frame descriptors never enter the cache.
-        RasterDraw       draw;
-        AttachmentFormat format;
-        uint64_t         epoch, scope;
-        uint32_t         subpass;
-        uint64_t         hash = 0;
+
+        GraphicsPipelineKey key;
+        bool                valid = false;
     };
     struct FramePipelineKeyHash {
-        size_t operator()(const FramePipelineKey &key) const noexcept
+        size_t operator()(const FramePipelineKey &entry) const noexcept
         {
-            return static_cast<size_t>(key.hash);
+            return static_cast<size_t>(entry.key.hash);
         }
     };
     using FramePipelineCache = FrameObjectCache<FramePipelineKey, CounterPtr<GraphicsPipeline>, FramePipelineKeyHash>;
 
     struct FrameComputePipelineKey {
-        ShaderPtr shader;
-        uint64_t  epoch = 0;
+        ShaderHandle shader;
+        uint64_t     shaderUid = 0;
 
-        bool operator==(const FrameComputePipelineKey &other) const
-        {
-            return shader.Get() == other.shader.Get() && epoch == other.epoch;
-        }
+        bool operator==(const FrameComputePipelineKey &other) const = default;
     };
     struct FrameComputePipelineKeyHash {
         size_t operator()(const FrameComputePipelineKey &key) const noexcept
         {
-            return static_cast<size_t>(detail::MixHash64(key.epoch, reinterpret_cast<uintptr_t>(key.shader.Get())));
+            uint64_t h =
+                detail::MixHash64(14695981039346656037ull, (static_cast<uint64_t>(key.shader.generation) << 32u) | key.shader.index);
+            h = detail::MixHash64(h, key.shaderUid);
+            return static_cast<size_t>(h);
         }
     };
     using FrameComputePipelineCache = FrameObjectCache<FrameComputePipelineKey, CounterPtr<ComputePipeline>, FrameComputePipelineKeyHash>;

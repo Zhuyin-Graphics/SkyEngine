@@ -8,6 +8,7 @@
 #include <aurora/rhi/Fence.h>
 #include <aurora/rhi/Semaphore.h>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace sky::aurora {
@@ -38,14 +39,17 @@ namespace sky::aurora {
         GpuOperationResult ArmSubmission(void *commands, uint64_t &value);
 
     private:
-        FenceQueryResult      QuerySubmitted() const;
-        MetalDevice          &device;
-        void                 *sharedEvent      = nullptr; // id<MTLSharedEvent>
-        void                 *submittedCommand = nullptr; // owned NSArray<id<MTLCommandBuffer>>
-        std::mutex            mutex;
-        std::atomic<uint64_t> nextValue{0};
+        struct WaitCore;
+
+        FenceQueryResult          QuerySubmitted() const;
+        MetalDevice              &device;
+        void                     *sharedEvent      = nullptr; // id<MTLSharedEvent>
+        void                     *submittedCommand = nullptr; // owned NSArray<id<MTLCommandBuffer>>
+        std::shared_ptr<WaitCore> waitCore;
+        std::mutex                mutex;
+        std::atomic<uint64_t>     nextValue{0};
         // The native command batch must complete successfully before its event value can retire.
-        std::atomic<uint64_t> pendingValue{0};
+        std::atomic<uint64_t>     pendingValue{0};
     };
 
     class MetalSemaphore : public Semaphore {

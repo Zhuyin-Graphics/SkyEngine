@@ -43,21 +43,21 @@ namespace sky::aurora {
             if (!output)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             for (uint32_t i = 0; i < 2; ++i) {
-                if (shaders[i])
+                if (shaders[i].IsValid())
                     continue;
                 auto made = context.CreateShader(codes[i]);
                 if (const auto *error = std::get_if<FrameError>(&made))
                     return *error;
-                shaders[i] = std::get<ShaderPtr>(made);
+                shaders[i] = std::get<ShaderHandle>(made);
             }
-            if (!sampler) {
+            if (!sampler.IsValid()) {
                 Sampler::Descriptor desc;
                 desc.minFilter = desc.magFilter = Filter::NEAREST;
                 desc.mipmapMode                 = MipFilter::NEAREST;
                 auto made                       = context.CreateSampler(desc);
                 if (const auto *error = std::get_if<FrameError>(&made))
                     return *error;
-                sampler = std::get<SamplerPtr>(made);
+                sampler = std::get<SamplerHandle>(made);
             }
             Image::Descriptor desc;
             desc.extent    = {16, 16, 1};
@@ -92,7 +92,10 @@ namespace sky::aurora {
             RasterBindingDraft bindings;
             bindings.images   = {{1, 0, depth, {ImageViewType::VIEW_2D_ARRAY, 1, 1, 1, 1}}};
             bindings.samplers = {{1, 1, sampler}};
-            const auto bound  = SetRasterBindings(draw, std::move(bindings));
+            const auto refl   = context.GetShaderReflection(draw.shader);
+            if (!refl)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Depth sampling shader reflection unavailable"};
+            const auto bound  = SetRasterBindings(draw, *refl, std::move(bindings));
             if (const auto *error = std::get_if<FrameError>(&bound))
                 return *error;
             sample.draws.push_back(std::move(draw));
@@ -104,12 +107,12 @@ namespace sky::aurora {
         void OnRetired() override
         {
             shaders = {};
-            sampler.Reset(nullptr);
+            sampler = {};
         }
 
     private:
         std::array<RenderTechniqueData, 2> codes;
-        std::array<ShaderPtr, 2>           shaders;
-        SamplerPtr                         sampler;
+        std::array<ShaderHandle, 2>        shaders;
+        SamplerHandle                      sampler;
     };
 } // namespace sky::aurora

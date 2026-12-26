@@ -138,7 +138,8 @@ TEST(ShaderCompanionTest, TypedSourceAssociationsAndMalformedJsonAreTransactiona
     const auto fingerprint = companion.fingerprint;
     for (const char *invalid : {R"({"variants":[],"variants":[]})", R"({"sources":[{"name":"x","width":32769}]})",
                                 R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","type":"bool","default":1}]})",
-                                R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","spec":1}]})"}) {
+                                R"({"sources":[{"name":"x","width":8}],"variants":[{"key":"A","source":"x","spec":1}]})",
+                                R"({"schema": 2, "options": []})"}) {
         EXPECT_FALSE(ParseShaderCompanion(invalid, companion, &error));
         EXPECT_EQ(companion.fingerprint, fingerprint);
     }
@@ -156,12 +157,7 @@ TEST(ShaderCompanionTest, LogicalSelectionSupportsMoreThanThePackedKeyBudget)
     ASSERT_TRUE(ResolveShaderVariant(schema, {}, nullptr, nullptr, selected, error)) << error;
     ASSERT_EQ(selected.identity.size(), 5u);
     EXPECT_EQ(selected.identity.back().value, 4u);
-    ShaderVariantKey packed;
-    EXPECT_FALSE(packed.Set(schema, Name("VALUE4"), 4));
-    EXPECT_FALSE(packed.Get(schema, Name("VALUE4")));
-    EXPECT_EQ(packed.totalBits, 0u);
-    EXPECT_EQ(packed.words[0], 0u);
-    EXPECT_EQ(packed.words[1], 0u);
+    EXPECT_NE(selected.fingerprint, 0u);
 }
 
 TEST(ShaderCompanionTest, PipelineOwnershipPreservesStageSourceAssociations)

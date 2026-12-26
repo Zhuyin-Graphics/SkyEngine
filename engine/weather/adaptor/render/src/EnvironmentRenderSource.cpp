@@ -4,7 +4,7 @@
 #include <weather/adaptor/EnvironmentRenderSource.h>
 
 #include <algorithm>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <core/logger/Logger.h>
 #include <iterator>
 #include <utility>
@@ -34,11 +34,18 @@ namespace sky::weather {
     std::optional<aurora::RendererError> EnvironmentRenderSource::Append(aurora::FramePacket                       &packet,
                                                                          const aurora::SceneExtensionSourceContext &context)
     {
-        if (!id.IsValid() || !context.scene.IsValid() || !context.hostEpoch || !context.renderer.deviceEpoch)
+        if (!id.IsValid() || !context.scene.IsValid() || !context.hostEpoch)
             return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Environment source requires an active renderer"};
-        if (!context.shaders.sources)
+        if (context.shaders.mode >= aurora::ShaderResourceMode::END)
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Environment shader resource mode is invalid"};
+        const bool newSession = registeredScene != context.scene || hostEpoch != context.hostEpoch;
+        if (!newSession && shaders.mode != context.shaders.mode)
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Environment shader context changed within the host session"};
+        const bool shadersReady = (context.shaders.mode == aurora::ShaderResourceMode::DEVELOPMENT)
+                                      ? (context.shaders.sources != nullptr)
+                                      : (context.shaders.products.Get() != nullptr);
+        if (!shadersReady)
             return aurora::RendererError{aurora::RendererErrorCode::NOT_READY, "Environment host shader resources are unavailable"};
-        const bool newSession = registeredScene != context.scene || hostEpoch != context.hostEpoch || deviceEpoch != context.renderer.deviceEpoch;
         if (!newSession && (shaders.sources != context.shaders.sources || shaders.products.Get() != context.shaders.products.Get()))
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Environment shader context changed within the host session"};
 
@@ -107,7 +114,7 @@ namespace sky::weather {
                 if (auto error = ContinueEnvironmentMotion(frame, previous->frame))
                     return fail(view.world, *error);
             }
-            auto encoded = EncodeEnvironment(frame, view.output);
+            auto encoded = EncodeEnvironmentSnapshot(frame, view.output);
             if (const auto *error = std::get_if<aurora::RendererError>(&encoded))
                 return fail(view.world, {WeatherErrorCode::INVALID_ARGUMENT, error->message});
             if (!evaluated.localized && nextWorldFrames.find(view.world) == nextWorldFrames.end())
@@ -127,7 +134,6 @@ namespace sky::weather {
         }
         registeredScene = context.scene;
         hostEpoch       = context.hostEpoch;
-        deviceEpoch     = context.renderer.deviceEpoch;
         return {};
     }
     void EnvironmentRenderSource::RequestRetire()
@@ -135,6 +141,8 @@ namespace sky::weather {
         if (registeredScene.IsValid())
             aurora::SceneExtensionRetirementQueue::Get()->Request(id, registeredScene);
         registeredScene = {};
-        hostEpoch = deviceEpoch = 0;
+        hostEpoch       = 0;
+        feature.reset();
+        shaders = {};
     }
 } // namespace sky::weather

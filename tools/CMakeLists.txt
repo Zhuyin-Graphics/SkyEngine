@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Tools)
+
 # Out-of-process cook worker: built independent of SKY_BUILD_TOOL.
 add_subdirectory(asset_tool)
 

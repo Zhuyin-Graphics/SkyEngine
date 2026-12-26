@@ -1,17 +1,19 @@
 #pragma once
 
+#include <aurora/backend/BackendTypes.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
+#include <aurora/renderer/ISceneExtensionSnapshot.h>
 #include <aurora/renderer/PreparedFrameTypes.h>
-#include <aurora/renderer/SceneMedium.h>
-#include <aurora/rhi/Device.h>
 #include <aurora/rhi/SwapChain.h>
 #include <span>
 #include <utility>
 
 namespace sky::aurora {
 
-    class PreparePlanBuilder;
-    class FrameResourceTracking;
+    class IRenderBackend;
+    class IFrameContext;
+
     struct FrameRenderTarget {
         FrameOutputInfo  output;
         GraphImageHandle color;
@@ -24,26 +26,153 @@ namespace sky::aurora {
 
     class FramePersistentImage {
     public:
-        FramePersistentImage() = default;
-        // Imported graphs retain tracking through CPU/GPU retirement.
-        bool HasBorrowers() const
+        FramePersistentImage()                                        = default;
+        FramePersistentImage(const FramePersistentImage &)            = default;
+        FramePersistentImage &operator=(const FramePersistentImage &) = default;
+        FramePersistentImage(FramePersistentImage &&other) noexcept
+            : image(std::exchange(other.image, ImageHandle{}))
+            , descriptor(other.descriptor)
+            , owner(std::move(other.owner))
+            , borrowerPin(std::move(other.borrowerPin))
+            , ownerBackend(std::exchange(other.ownerBackend, nullptr))
+            , ownerContext(std::exchange(other.ownerContext, nullptr))
+            , ownerAnchor(std::exchange(other.ownerAnchor, std::weak_ptr<const void>{}))
         {
-            return tracking && tracking.use_count() > 1;
+        }
+        FramePersistentImage &operator=(FramePersistentImage &&other) noexcept
+        {
+            if (this != &other) {
+                image        = std::exchange(other.image, ImageHandle{});
+                descriptor   = other.descriptor;
+                owner        = std::move(other.owner);
+                borrowerPin  = std::move(other.borrowerPin);
+                ownerBackend = std::exchange(other.ownerBackend, nullptr);
+                ownerContext = std::exchange(other.ownerContext, nullptr);
+                ownerAnchor  = std::exchange(other.ownerAnchor, std::weak_ptr<const void>{});
+            }
+            return *this;
+        }
+        bool IsValid() const noexcept
+        {
+            return image.IsValid();
+        }
+        ImageHandle GetHandle() const noexcept
+        {
+            return image;
+        }
+        // Imported graphs retain borrowerPin through CPU/GPU retirement.
+        bool HasBorrowers() const noexcept
+        {
+            return borrowerPin && borrowerPin.use_count() > 1;
         }
 
     private:
         friend class FrameComposer;
-        FramePersistentImage(ImagePtr value, std::shared_ptr<const FrameResourceTracking> owner, FrameContextIdentity identity)
-            : image(std::move(value)), tracking(std::move(owner)), context(identity)
+        FramePersistentImage(ImageHandle                 value,
+                             Image::Descriptor           desc,
+                             std::shared_ptr<const void> ownerToken,
+                             std::shared_ptr<const void> borrowPin,
+                             const IRenderBackend       *backendOwner,
+                             const IFrameContext        *contextOwner,
+                             std::weak_ptr<const void>   anchorOwner)
+            : image(value)
+            , descriptor(desc)
+            , owner(std::move(ownerToken))
+            , borrowerPin(std::move(borrowPin))
+            , ownerBackend(backendOwner)
+            , ownerContext(contextOwner)
+            , ownerAnchor(std::move(anchorOwner))
         {
         }
-        ImagePtr                                     image;
-        std::shared_ptr<const FrameResourceTracking> tracking;
-        FrameContextIdentity                         context;
+        ImageHandle                 image;
+        Image::Descriptor           descriptor;
+        std::shared_ptr<const void> owner;
+        std::shared_ptr<const void> borrowerPin;
+        const IRenderBackend       *ownerBackend = nullptr;
+        const IFrameContext        *ownerContext = nullptr;
+        std::weak_ptr<const void>   ownerAnchor;
     };
     struct FrameImportedImage {
         GraphImageHandle image;
         bool             initialized = false;
+    };
+
+    class FramePersistentBuffer {
+    public:
+        FramePersistentBuffer()                                         = default;
+        FramePersistentBuffer(const FramePersistentBuffer &)            = default;
+        FramePersistentBuffer &operator=(const FramePersistentBuffer &) = default;
+        FramePersistentBuffer(FramePersistentBuffer &&other) noexcept
+            : buffer(std::exchange(other.buffer, BufferHandle{}))
+            , descriptor(other.descriptor)
+            , owner(std::move(other.owner))
+            , borrowerPin(std::move(other.borrowerPin))
+            , ownerBackend(std::exchange(other.ownerBackend, nullptr))
+            , ownerContext(std::exchange(other.ownerContext, nullptr))
+            , ownerAnchor(std::exchange(other.ownerAnchor, std::weak_ptr<const void>{}))
+        {
+        }
+        FramePersistentBuffer &operator=(FramePersistentBuffer &&other) noexcept
+        {
+            if (this != &other) {
+                buffer       = std::exchange(other.buffer, BufferHandle{});
+                descriptor   = other.descriptor;
+                owner        = std::move(other.owner);
+                borrowerPin  = std::move(other.borrowerPin);
+                ownerBackend = std::exchange(other.ownerBackend, nullptr);
+                ownerContext = std::exchange(other.ownerContext, nullptr);
+                ownerAnchor  = std::exchange(other.ownerAnchor, std::weak_ptr<const void>{});
+            }
+            return *this;
+        }
+        bool IsValid() const noexcept
+        {
+            return buffer.IsValid();
+        }
+        BufferHandle GetHandle() const noexcept
+        {
+            return buffer;
+        }
+        uint64_t GetSize() const noexcept
+        {
+            return descriptor.size;
+        }
+        // Imported graphs retain borrowerPin through CPU/GPU retirement.
+        bool HasBorrowers() const noexcept
+        {
+            return borrowerPin && borrowerPin.use_count() > 1;
+        }
+
+    private:
+        friend class FrameComposer;
+        FramePersistentBuffer(BufferHandle                value,
+                              Buffer::Descriptor          desc,
+                              std::shared_ptr<const void> ownerToken,
+                              std::shared_ptr<const void> borrowPin,
+                              const IRenderBackend       *backendOwner,
+                              const IFrameContext        *contextOwner,
+                              std::weak_ptr<const void>   anchorOwner)
+            : buffer(value)
+            , descriptor(desc)
+            , owner(std::move(ownerToken))
+            , borrowerPin(std::move(borrowPin))
+            , ownerBackend(backendOwner)
+            , ownerContext(contextOwner)
+            , ownerAnchor(std::move(anchorOwner))
+        {
+        }
+        BufferHandle                buffer;
+        Buffer::Descriptor          descriptor;
+        std::shared_ptr<const void> owner;
+        std::shared_ptr<const void> borrowerPin;
+        const IRenderBackend       *ownerBackend = nullptr;
+        const IFrameContext        *ownerContext = nullptr;
+        std::weak_ptr<const void>   ownerAnchor;
+    };
+
+    struct FrameImportedBuffer {
+        GraphBufferHandle buffer;
+        bool              initialized = false;
     };
     struct FrameImageStatisticsRequest {
         GraphImageHandle                 image;
@@ -51,6 +180,29 @@ namespace sky::aurora {
         ViewId                           view;
         Extent2D                         extent;
         std::vector<FrameStatisticValue> values;
+    };
+
+    struct ResolvedMeshDraw {
+        std::vector<RasterVertexStream>    vertices;
+        std::vector<RasterVertexAttribute> attributes;
+        RasterIndexedDraw                  indexed;
+        uint16_t                           vertexMask = 0;
+    };
+
+    struct ResolvedMaterialBinding {
+        ShaderHandle                                       shader;
+        MaterialRenderState                                renderState;
+        uint64_t                                           instanceVersion    = 0;
+        uint64_t                                           templateVersion    = 0;
+        uint64_t                                           textureVersionHash = 0;
+        bool                                               usesBindless       = false;
+        GraphBufferHandle                                  paramBuffer;
+        uint32_t                                           paramOffset        = 0;
+        uint32_t                                           paramSize          = 0;
+        uint32_t                                           uniformBinding     = 0;
+        std::vector<std::pair<uint32_t, GraphImageHandle>> textures;
+        std::vector<std::pair<uint32_t, SamplerHandle>>    samplers;
+        SceneSurfaceFacts                                  surfaceFacts;
     };
 
     inline std::optional<FrameError> ValidateFullscreenPass(const FrameRasterPass &pass)
@@ -78,14 +230,15 @@ namespace sky::aurora {
                 return std::move(*error);
             return Raster(std::move(pass));
         }
-        virtual FrameOperationResult Compute(FrameComputePass) = 0;
-        virtual FrameOperationResult Custom(FrameCustomPass)   = 0;
+        virtual FrameOperationResult Compute(FrameComputePass)  = 0;
         virtual FrameOperationResult ClearImage(ClearImagePass) = 0;
         virtual FrameOperationResult Export(GraphBufferExport) = 0;
         virtual FrameOperationResult Export(GraphImageHandle)  = 0;
-        // Imports a caller-owned persistent buffer; the graph retains it until submission completes.
-        virtual std::variant<FrameError, GraphBufferHandle> ImportBuffer(BufferPtr, CopyBufferState initial, CopyBufferState final, bool initialized)
+        // Imports a caller-owned persistent buffer handle; the graph validates it against backend metadata.
+        virtual std::variant<FrameError, GraphBufferHandle>
+        ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized)
         {
+            (void)buffer;
             (void)initial;
             (void) final;
             (void)initialized;
@@ -103,7 +256,7 @@ namespace sky::aurora {
     public:
         virtual ~FrameGraphServices()                                                                            = default;
         virtual const FrameBuildInputs                     &GetInputs() const                                    = 0;
-        virtual DeviceCapability                            GetDeviceCapability() const noexcept
+        virtual BackendCapabilities                         GetBackendCapabilities() const noexcept
         {
             return {};
         }
@@ -118,23 +271,68 @@ namespace sky::aurora {
         virtual std::optional<FrameRenderTarget>            GetOutput(ViewportId) const                          = 0;
         virtual std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const               = 0;
         virtual std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const        = 0;
-        virtual std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &)            = 0;
-        virtual std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &)           = 0;
+        virtual std::variant<FrameError, ShaderHandle>      CreateShader(const RenderTechniqueData &)            = 0;
+        virtual FrameOperationResult                        DestroyShader(ShaderHandle)
+        {
+            return FrameOperationComplete{};
+        }
+        virtual std::shared_ptr<const ShaderReflection>     GetShaderReflection(ShaderHandle) const noexcept
+        {
+            return {};
+        }
+        virtual std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle) const noexcept
+        {
+            return {};
+        }
+        virtual std::variant<FrameError, SamplerHandle>     CreateSampler(const Sampler::Descriptor &)           = 0;
+        virtual std::optional<BackendSamplerDesc>           GetSamplerDesc(SamplerHandle) const noexcept
+        {
+            return {};
+        }
         virtual std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) = 0;
         virtual std::variant<FrameError, RasterUniformBinding>
         WriteUniform(uint32_t set, uint32_t binding, std::span<const std::byte>, ShaderResourceType type = ShaderResourceType::UNIFORM_BUFFER) = 0;
         // Completes one raster parameter set; graph ranges still require Compile validation.
         virtual std::variant<FrameError, FrameBindingGroupUse>
-        MaterializeParameters(ShaderPtr, uint32_t set, const ShaderParameterTransactionState &, RasterBindingDraft resources);
+        MaterializeParameters(ShaderHandle, uint32_t set, const ShaderParameterTransactionState &, RasterBindingDraft resources);
         // Builds and interns one raster binding group whose uniform bytes are already uploaded.
         virtual std::variant<FrameError, FrameBindingGroupUse>
-        InternBindingGroup(ShaderPtr, uint32_t set, RasterBindingDraft resources);
-        // Resolves only the current BuildView snapshot, retaining its exact resource versions.
-        virtual std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-        ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *pipelineValues = nullptr) = 0;
+        InternBindingGroup(ShaderHandle, uint32_t set, RasterBindingDraft resources);
+        virtual uint64_t GetGraphId() const noexcept
+        {
+            return 0u;
+        }
+        virtual std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle, bool instanced = false) const noexcept
+        {
+            (void)instanced;
+            return {};
+        }
+        virtual std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle,
+                                                                                         Name                 tag,
+                                                                                         uint16_t             vertexMask,
+                                                                                         bool                 skinned,
+                                                                                         const ShaderVariant *pipelineValues = nullptr)
+        {
+            (void)tag;
+            (void)vertexMask;
+            (void)skinned;
+            (void)pipelineValues;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Material binding resolution is unavailable"};
+        }
+        virtual std::variant<FrameError, ResolvedMeshDraw>
+        ResolveMeshDraw(MeshResHandle, uint32_t lodIndex, uint32_t subMeshIndex, ShaderHandle shader, uint32_t instanceCount = 1u)
+        {
+            (void)lodIndex;
+            (void)subMeshIndex;
+            (void)shader;
+            (void)instanceCount;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Mesh draw resolution is unavailable"};
+        }
 
     protected:
-        static std::optional<FrameError> ValidateParameterResources(ShaderPtr,
+        static std::optional<FrameError> ValidateParameterResources(ShaderHandle,
+                                                                    const ShaderReflection &,
+                                                                    const ShaderParameterTable &,
                                                                     uint32_t,
                                                                     const ShaderParameterTransactionState &,
                                                                     const RasterBindingDraft &,
@@ -162,6 +360,16 @@ namespace sky::aurora {
             (void)finalLayout;
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature image import is unavailable"};
         }
+        virtual std::variant<FrameError, FramePersistentBuffer> CreatePersistentBuffer(const Buffer::Descriptor &)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffers are unavailable"};
+        }
+        virtual std::variant<FrameError, FrameImportedBuffer>
+        ImportPersistentBuffer(const FramePersistentBuffer &, CopyBufferState finalState = CopyBufferState::SHADER_READ)
+        {
+            (void)finalState;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffer import is unavailable"};
+        }
     };
 
     // Base wrapper that forwards all FrameGraphBuildContext calls so restricted views only override intercepted ops.
@@ -174,9 +382,9 @@ namespace sky::aurora {
         {
             return target.GetInputs();
         }
-        DeviceCapability GetDeviceCapability() const noexcept override
+        BackendCapabilities GetBackendCapabilities() const noexcept override
         {
-            return target.GetDeviceCapability();
+            return target.GetBackendCapabilities();
         }
         std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept override
         {
@@ -198,13 +406,29 @@ namespace sky::aurora {
         {
             return target.ResolveImage(key);
         }
-        std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &data) override
+        std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &data) override
         {
             return target.CreateShader(data);
         }
-        std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &desc) override
+        FrameOperationResult DestroyShader(ShaderHandle shader) override
+        {
+            return target.DestroyShader(shader);
+        }
+        std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle shader) const noexcept override
+        {
+            return target.GetShaderReflection(shader);
+        }
+        std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle shader) const noexcept override
+        {
+            return target.GetShaderParameterTable(shader);
+        }
+        std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &desc) override
         {
             return target.CreateSampler(desc);
+        }
+        std::optional<BackendSamplerDesc> GetSamplerDesc(SamplerHandle sampler) const noexcept override
+        {
+            return target.GetSamplerDesc(sampler);
         }
         std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> bytes, BufferUsageFlags usage, uint64_t alignment = 0) override
         {
@@ -216,19 +440,38 @@ namespace sky::aurora {
             return target.WriteUniform(set, binding, bytes, type);
         }
         std::variant<FrameError, FrameBindingGroupUse>
-        MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
+        MaterializeParameters(ShaderHandle shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
         {
-            return target.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+            return target.MaterializeParameters(shader, set, state, std::move(resources));
         }
         std::variant<FrameError, FrameBindingGroupUse>
-        InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources) override
+        InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources) override
         {
-            return target.InternBindingGroup(std::move(shader), set, std::move(resources));
+            return target.InternBindingGroup(shader, set, std::move(resources));
         }
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-        ResolveDraws(Name name, Rect2D scissor, PreparedDrawList list = PreparedDrawList::VISIBLE, const ShaderVariant *values = nullptr) override
+        uint64_t GetGraphId() const noexcept override
         {
-            return target.ResolveDraws(name, scissor, list, values);
+            return target.GetGraphId();
+        }
+        std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle mesh, bool instanced = false) const noexcept override
+        {
+            return target.ResolveMeshVertexMask(mesh, instanced);
+        }
+        std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle instance,
+                                                                                 Name                      tag,
+                                                                                 uint16_t                  vertexMask,
+                                                                                 bool                      skinned,
+                                                                                 const ShaderVariant      *pipelineValues = nullptr) override
+        {
+            return target.ResolveMaterialBinding(instance, tag, vertexMask, skinned, pipelineValues);
+        }
+        std::variant<FrameError, ResolvedMeshDraw> ResolveMeshDraw(MeshResHandle mesh,
+                                                                   uint32_t      lodIndex,
+                                                                   uint32_t      subMeshIndex,
+                                                                   ShaderHandle  shader,
+                                                                   uint32_t      instanceCount = 1u) override
+        {
+            return target.ResolveMeshDraw(mesh, lodIndex, subMeshIndex, shader, instanceCount);
         }
         std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &desc) override
         {
@@ -247,14 +490,23 @@ namespace sky::aurora {
         {
             return target.ImportPersistentImage(image, finalLayout);
         }
+        std::variant<FrameError, FramePersistentBuffer> CreatePersistentBuffer(const Buffer::Descriptor &desc) override
+        {
+            return target.CreatePersistentBuffer(desc);
+        }
+        std::variant<FrameError, FrameImportedBuffer>
+        ImportPersistentBuffer(const FramePersistentBuffer &buffer, CopyBufferState finalState = CopyBufferState::SHADER_READ) override
+        {
+            return target.ImportPersistentBuffer(buffer, finalState);
+        }
         FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
         {
             return target.CollectImageStatistics(std::move(request));
         }
         std::variant<FrameError, GraphBufferHandle>
-        ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+        ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
         {
-            return target.ImportBuffer(std::move(buffer), initial, final, initialized);
+            return target.ImportBuffer(buffer, initial, final, initialized);
         }
         FrameOperationResult Copy(BufferCopyPass pass) override
         {
@@ -271,10 +523,6 @@ namespace sky::aurora {
         FrameOperationResult Compute(FrameComputePass pass) override
         {
             return target.Compute(std::move(pass));
-        }
-        FrameOperationResult Custom(FrameCustomPass pass) override
-        {
-            return target.Custom(std::move(pass));
         }
         FrameOperationResult ClearImage(ClearImagePass pass) override
         {
@@ -296,48 +544,68 @@ namespace sky::aurora {
     // Coordinator preparation precedes graph declarations and output acquisition.
     class FrameFeaturePrepareContext {
     public:
-        virtual ~FrameFeaturePrepareContext()                                                 = default;
-        virtual RendererInfo                        GetRendererInfo() const                   = 0;
-        virtual const FrameBuildInputs             &GetInputs() const                         = 0;
-        virtual std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &) = 0;
-        // Caller-owned persistent device resource; release it after every importing frame retires.
-        virtual std::variant<FrameError, BufferPtr> CreatePersistentBuffer(const Buffer::Descriptor &)
+        virtual ~FrameFeaturePrepareContext()                                                    = default;
+        virtual RendererInfo                           GetRendererInfo() const                   = 0;
+        virtual const FrameBuildInputs                &GetInputs() const                         = 0;
+        virtual std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &) = 0;
+        virtual FrameOperationResult                   DestroyShader(ShaderHandle)
+        {
+            return FrameOperationComplete{};
+        }
+        virtual std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle) const noexcept
+        {
+            return {};
+        }
+        virtual std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle) const noexcept
+        {
+            return {};
+        }
+        // Caller-owned persistent backend buffer; destroy it after importing frames retire.
+        virtual std::variant<FrameError, BufferHandle> CreatePersistentBuffer(const Buffer::Descriptor &)
         {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent feature buffers are unavailable"};
         }
-    };
-
-    // Borrowed handles from the current frame graph, never persistent history.
-    struct SceneMediumLightingResources {
-        GraphImageHandle transmittance;
-        GraphImageHandle cloudOpticalDepth;
-        GraphImageHandle atmosphereIncident;
-        GraphImageHandle cloudScattering;
-    };
-
-    struct SceneMediumRenderQuality {
-        uint32_t resolutionDivisor           = 1;
-        float    continuityRelativeTolerance = 0.02f;
-        float    depthRelativeTolerance      = 0.04f;
-        float    opticalDepthTolerance       = 0.01f;
+        virtual FrameOperationResult DestroyPersistentBuffer(BufferHandle)
+        {
+            return FrameOperationComplete{};
+        }
+        virtual FrameOperationResult WritePersistentBuffer(BufferHandle, uint64_t offset, std::span<const std::byte>)
+        {
+            (void)offset;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent host buffer writes are unavailable"};
+        }
+        virtual std::optional<BackendBufferDesc> GetBufferDesc(BufferHandle) const noexcept
+        {
+            return {};
+        }
     };
 
     // Borrowed for the callback only; scene color/depth are owned by the scene feature.
     enum class SceneTemporalResponse : uint8_t { UNKNOWN, STABLE, REACTIVE, END };
     struct SceneRenderStageContext {
-        const PreparedViewData       &view;
-        GraphImageHandle              color;
-        GraphImageHandle              depth{};
-        Extent2D                      extent{};
-        std::optional<SceneHeightFog> medium;
-        SceneMediumLightingResources  mediumLighting;
-        SceneMediumRenderQuality      mediumQuality;
-        GraphImageHandle              temporalResponse;
+        const PreparedViewData &view;
+        GraphImageHandle        color;
+        GraphImageHandle        depth{};
+        Extent2D                extent{};
+        GraphImageHandle        temporalResponse;
+        void                   *blackboard = nullptr;
     };
+
+    class IRenderStageContributor;
 
     class ISceneRenderExtension {
     public:
         virtual ~ISceneRenderExtension() = default;
+        virtual IRenderStageContributor *AsStageContributor() noexcept
+        {
+            return nullptr;
+        }
+        // Zero-RTTI capability query for pipeline-level extension interfaces (e.g. ISceneMediumProvider).
+        virtual const void *QueryExtensionInterface(SceneExtensionTypeId interfaceId) const noexcept
+        {
+            (void)interfaceId;
+            return nullptr;
+        }
         virtual Name     GetName() const = 0;
         virtual uint32_t GetOrder() const
         {
@@ -359,10 +627,6 @@ namespace sky::aurora {
         {
             return SceneTemporalResponse::UNKNOWN;
         }
-        virtual std::variant<RendererError, std::optional<SceneHeightFog>> DescribeMedium(const FrameExtensionPayload &) const
-        {
-            return std::optional<SceneHeightFog>{};
-        }
         virtual FrameOperationResult Prepare(FrameFeaturePrepareContext &)
         {
             return FrameOperationComplete{};
@@ -378,14 +642,6 @@ namespace sky::aurora {
         virtual void OnRetired()
         {
         }
-    };
-
-    class IScenePrepareFeature {
-    public:
-        virtual ~IScenePrepareFeature()                                = default;
-        virtual Name GetName() const                                   = 0;
-        virtual void RegisterScenePrepare(PreparePlanBuilder &builder) = 0;
-        virtual void RegisterViewPrepare(PreparePlanBuilder &builder)  = 0;
     };
 
     // Registration/removal is coordinator-owned; unload waits for all plan CPU/GPU borrowers.

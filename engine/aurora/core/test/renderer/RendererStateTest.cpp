@@ -1,14 +1,10 @@
-#include "frame/FramePacketQueue.h"
 #include "prepare/SerialPrepareExecutor.h"
 #include "scene/CpuSceneStore.h"
 #include "scene/FrozenCpuFrame.h"
 #include <gtest/gtest.h>
 
 #include <array>
-#include <chrono>
-#include <future>
 #include <limits>
-#include <thread>
 
 using namespace sky;
 using namespace sky::aurora;
@@ -27,11 +23,6 @@ namespace {
         packet.sequence = sequence;
         packet.commands = std::move(commands);
         return packet;
-    }
-
-    std::unique_ptr<FramePacket> OwnedPacket(uint64_t sequence, std::vector<RenderCommand> commands = {})
-    {
-        return std::make_unique<FramePacket>(Packet(sequence, std::move(commands)));
     }
 
     FramePacket InitialPacket()
@@ -61,118 +52,6 @@ namespace {
         EXPECT_EQ(result.skipped[0].reason, reason);
     }
 } // namespace
-
-TEST(FramePacketQueue, ExactCapacityOwnershipSequenceAndCloseDrain)
-{
-    FramePacketQueue queue;
-    auto             early = OwnedPacket(1);
-    EXPECT_EQ(queue.TrySubmit(early).status, PacketSubmitStatus::REJECTED);
-    EXPECT_TRUE(early);
-    EXPECT_FALSE(queue.WaitPop());
-    EXPECT_FALSE(queue.Init(0));
-    ASSERT_TRUE(queue.Init(1));
-    EXPECT_FALSE(queue.Init(2));
-    auto first = OwnedPacket(1, {CreateScene{scene, {}}});
-    EXPECT_EQ(queue.TrySubmit(first).status, PacketSubmitStatus::ACCEPTED);
-    EXPECT_FALSE(first);
-    auto second = OwnedPacket(2);
-    second->extensions.push_back({{}, {1, 2, 3}});
-    const auto *original = second.get();
-    const auto *bytes    = second->extensions[0].bytes.data();
-    EXPECT_EQ(queue.TrySubmit(second).status, PacketSubmitStatus::BUSY);
-    EXPECT_EQ(second.get(), original);
-    EXPECT_EQ(second->extensions[0].bytes.data(), bytes);
-    auto duplicate = OwnedPacket(1);
-    EXPECT_EQ(queue.TrySubmit(duplicate).status, PacketSubmitStatus::REJECTED);
-    EXPECT_TRUE(duplicate);
-    auto popped = queue.TryPop();
-    ASSERT_TRUE(popped);
-    EXPECT_EQ(popped->sequence, 1u);
-    EXPECT_TRUE(std::holds_alternative<CreateScene>(popped->commands[0]));
-    EXPECT_EQ(queue.TrySubmit(second).status, PacketSubmitStatus::ACCEPTED);
-    queue.Close();
-    queue.Close();
-    auto third = OwnedPacket(3);
-    EXPECT_EQ(queue.TrySubmit(third).status, PacketSubmitStatus::REJECTED);
-    EXPECT_TRUE(third);
-    popped = queue.WaitPop();
-    ASSERT_TRUE(popped);
-    EXPECT_EQ(popped.get(), original);
-    EXPECT_EQ(popped->extensions[0].bytes, (std::vector<uint8_t>{1, 2, 3}));
-    EXPECT_FALSE(queue.WaitPop());
-    EXPECT_FALSE(queue.TryPop());
-}
-
-TEST(FramePacketQueue, InvalidPacketsAndExhaustedSequenceCannotWrap)
-{
-    FramePacketQueue queue;
-    ASSERT_TRUE(queue.Init(2));
-    std::unique_ptr<FramePacket> empty;
-    EXPECT_EQ(queue.TrySubmit(empty).status, PacketSubmitStatus::REJECTED);
-    auto zero = OwnedPacket(0);
-    EXPECT_EQ(queue.TrySubmit(zero).status, PacketSubmitStatus::REJECTED);
-    EXPECT_TRUE(zero);
-    auto last = OwnedPacket(std::numeric_limits<uint64_t>::max());
-    EXPECT_EQ(queue.TrySubmit(last).status, PacketSubmitStatus::ACCEPTED);
-    auto wrapped = OwnedPacket(1);
-    EXPECT_EQ(queue.TrySubmit(wrapped).status, PacketSubmitStatus::REJECTED);
-    EXPECT_TRUE(wrapped);
-}
-
-TEST(FramePacketQueue, CloseWakesIdleConsumer)
-{
-    FramePacketQueue queue;
-    ASSERT_TRUE(queue.Init(2));
-    std::promise<void> started;
-    std::promise<bool> finished;
-    auto               ready  = started.get_future();
-    auto               result = finished.get_future();
-    std::thread        consumer([&] {
-        started.set_value();
-        finished.set_value(queue.WaitPop() == nullptr);
-    });
-    ready.wait();
-    queue.Close();
-    EXPECT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    consumer.join();
-    EXPECT_TRUE(result.get());
-}
-
-TEST(FramePacketQueue, ConcurrentProducerConsumerPreserveEveryLifecyclePacket)
-{
-    FramePacketQueue queue;
-    ASSERT_TRUE(queue.Init(3));
-    std::vector<uint64_t> received;
-    std::thread           consumer([&] {
-        while (auto packet = queue.WaitPop()) {
-            received.push_back(packet->sequence);
-        }
-    });
-    const auto            deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    uint64_t              accepted = 0;
-    for (uint64_t sequence = 1; sequence <= 2000; ++sequence) {
-        auto               packet = OwnedPacket(sequence, {DestroyScene{scene}});
-        PacketSubmitStatus status;
-        do {
-            status = queue.TrySubmit(packet).status;
-            if (status == PacketSubmitStatus::BUSY) {
-                std::this_thread::yield();
-            }
-        } while (status == PacketSubmitStatus::BUSY && std::chrono::steady_clock::now() < deadline);
-        if (status != PacketSubmitStatus::ACCEPTED) {
-            ADD_FAILURE() << "Submission did not progress at " << sequence;
-            break;
-        }
-        ++accepted;
-    }
-    queue.Close();
-    consumer.join();
-    ASSERT_EQ(received.size(), accepted);
-    ASSERT_EQ(accepted, 2000u);
-    for (size_t i = 0; i < received.size(); ++i) {
-        EXPECT_EQ(received[i], i + 1);
-    }
-}
 
 TEST(CpuSceneStore, PersistentEcsAndIndependentViewsSelectSceneOnce)
 {
@@ -346,14 +225,12 @@ TEST(CpuSceneStore, PreflightRejectsEntireMalformedPacketWithoutApplyingEarlierC
 TEST(CpuSceneStore, UnsupportedPayloadsAreNotSilentlyConsumed)
 {
     CpuSceneStore store;
-    auto          packet = Packet(1, {CreateScene{scene, {}}, ResourceCpuReady{}});
-    auto         &bytes  = std::get<ResourceCpuReady>(packet.commands[1]).payload.bytes;
-    bytes                = {9, 8, 7};
-    auto result          = store.Apply(packet);
+    auto          packet = Packet(1, {CreateScene{scene, {}}});
+    packet.featureCommands.push_back(RegisterRenderFeature{{0, 1}, Name("unsupported"), {}});
+    auto result = store.Apply(packet);
     ASSERT_FALSE(result.Succeeded());
     EXPECT_EQ(result.error->code, RendererErrorCode::UNSUPPORTED);
     EXPECT_EQ(store.FindScene(scene), nullptr);
-    EXPECT_EQ(bytes, (std::vector<uint8_t>{9, 8, 7}));
     packet = Packet(2, {CreateScene{scene, {}}});
     packet.extensions.push_back({{}, {1}});
     EXPECT_FALSE(store.Apply(packet).Succeeded());
@@ -376,23 +253,16 @@ TEST(CpuSceneStore, SparseHostIndicesAndMaximumGenerationNeverReviveOldHandles)
     EXPECT_FALSE(store.Apply(Packet(5, {CreateScene{{std::numeric_limits<uint32_t>::max(), 1}, {}}})).Succeeded());
 }
 
-TEST(CpuSceneStore, QueueToStoreToSerialPrepareUsesSharedSceneAndSeparateViewResults)
+TEST(CpuSceneStore, StoreToSerialPrepareUsesSharedSceneAndSeparateViewResults)
 {
-    FramePacketQueue queue;
-    ASSERT_TRUE(queue.Init(2));
-    auto first  = std::make_unique<FramePacket>(InitialPacket());
-    auto second = OwnedPacket(2, {DestroyRenderEntity{entity}});
-    ASSERT_EQ(queue.TrySubmit(first).status, PacketSubmitStatus::ACCEPTED);
-    ASSERT_EQ(queue.TrySubmit(second).status, PacketSubmitStatus::ACCEPTED);
-    queue.Close();
+    std::array<FramePacket, 2> packets{InitialPacket(), Packet(2, {DestroyRenderEntity{entity}})};
     std::array<std::vector<RenderEntityId>, 2> visible;
     uint32_t                                   sceneRuns = 0;
     CpuSceneStore                              store;
     for (uint64_t frame = 1; frame <= 2; ++frame) {
-        auto packet = queue.WaitPop();
-        ASSERT_TRUE(packet);
-        ASSERT_EQ(packet->sequence, frame);
-        ASSERT_TRUE(store.Apply(*packet).Succeeded());
+        const auto &packet = packets[frame - 1];
+        ASSERT_EQ(packet.sequence, frame);
+        ASSERT_TRUE(store.Apply(packet).Succeeded());
         const auto selection = store.SelectPrepareInputs();
         ASSERT_EQ(selection.scenes.size(), 1u);
         ASSERT_EQ(selection.views.size(), 2u);
@@ -427,7 +297,6 @@ TEST(CpuSceneStore, QueueToStoreToSerialPrepareUsesSharedSceneAndSeparateViewRes
         EXPECT_EQ(visible[0].size(), frame == 1 ? 1u : 0u);
         EXPECT_TRUE(visible[1].empty());
     }
-    EXPECT_FALSE(queue.WaitPop());
 }
 
 TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPools)
@@ -449,17 +318,17 @@ TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPool
     ASSERT_NE(state, nullptr);
     const auto meshEcs  = state->FindEntity(meshEntity.entity)->entity;
     const auto lightEcs = state->FindEntity(lightEntity.entity)->entity;
-    EXPECT_NE(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_NE(state->registry.Get<SceneMeshComponent>(meshEcs), nullptr);
     EXPECT_NE(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderLight>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedLight>(meshEcs), nullptr);
     EXPECT_NE(state->registry.Get<RenderLight>(lightEcs), nullptr);
     EXPECT_NE(state->registry.Get<PreparedLight>(lightEcs), nullptr);
-    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
 
     ASSERT_TRUE(store.Apply(Packet(2, {RemoveRenderMesh{meshEntity, 1}, RemoveRenderLight{lightEntity, 1}})).Succeeded());
-    EXPECT_EQ(state->registry.Get<RenderMesh>(meshEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(meshEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderLight>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedLight>(lightEcs), nullptr);
@@ -479,7 +348,7 @@ TEST(CpuSceneStore, OrthogonalArchetypesAndIncrementalCommandsIsolateDerivedPool
     ASSERT_TRUE(store.Apply(Packet(4, {SetRenderSkinning{lightEntity, skin, 3}})).Succeeded());
     EXPECT_NE(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
     ASSERT_TRUE(store.Apply(Packet(5, {RemoveRenderMesh{lightEntity, 4}})).Succeeded());
-    EXPECT_EQ(state->registry.Get<RenderMesh>(lightEcs), nullptr);
+    EXPECT_EQ(state->registry.Get<SceneMeshComponent>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<PreparedMesh>(lightEcs), nullptr);
     EXPECT_EQ(state->registry.Get<RenderSkinning>(lightEcs), nullptr);
     const auto frozen = store.Freeze();

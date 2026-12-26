@@ -1,7 +1,13 @@
 #pragma once
 
 #include "prepare/FrozenPrepareExecutor.h"
+#include <common/FrameGraphArena.h>
 #include <core/async/Completion.h>
+
+namespace sky {
+    class ThreadContext;
+    class ThreadPool;
+}
 
 namespace sky::aurora {
 
@@ -14,15 +20,20 @@ namespace sky::aurora {
         size_t   scratchBytes = 0;
     };
     struct ScenePrepareInit {
-        uint32_t workers             = 2;
-        uint32_t maxParallelNodes    = 256;
-        size_t   maxBoundRows        = 1024 * 1024;
-        size_t   maxTaskNodes        = 4096;
-        size_t   maxScratchBytes     = 16 * 1024 * 1024;
-        size_t   maxOutputRecords    = 65536;
-        size_t   maxOutputBytes      = 16 * 1024 * 1024;
-        size_t   maxDeferredCommands = 65536;
+        uint32_t    workers             = 2;
+        uint32_t    maxParallelNodes    = 256;
+        size_t      maxBoundRows        = 1024 * 1024;
+        size_t      maxTaskNodes        = 4096;
+        size_t      maxScratchBytes     = 16 * 1024 * 1024;
+        size_t      maxOutputRecords    = 65536;
+        size_t      maxOutputBytes      = 16 * 1024 * 1024;
+        size_t      maxDeferredCommands = 65536;
+        ThreadPool *externalPool        = nullptr; // Optional borrowed RenderFramePool; must outlive scheduler.
+        std::function<FrameGraphArena *(ThreadContext &, uint32_t)> acquireWorkerArena;
     };
+
+    // Active worker arena for the current Prepare kernel invocation (nullptr when no worker arena is bound).
+    FrameGraphArena *CurrentPrepareWorkerArena() noexcept;
 
     // Completion proves kernel drain; escaped views and continuation captures independently pin frozen storage.
     class PrepareJobGroup {
@@ -72,7 +83,9 @@ namespace sky::aurora {
                                       std::vector<SystemDesc>          systems,
                                       PrepareKernel                    kernel,
                                       std::vector<ElementWisePrepare>  partitions = {},
-                                      std::vector<PrepareOutputConfig> outputs    = {});
+                                      std::vector<PrepareOutputConfig> outputs    = {},
+                                      std::function<void()>            onFinished = {},
+                                      uint32_t                         arenaParity = 0u);
 
     private:
         struct State;

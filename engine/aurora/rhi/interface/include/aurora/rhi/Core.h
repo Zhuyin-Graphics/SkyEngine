@@ -471,42 +471,12 @@ namespace sky::aurora {
 
     struct PushConstantRange {
         ShaderStageFlags stageFlags;
-        uint32_t         offset;
-        uint32_t         size;
+        uint32_t         offset         = 0;
+        uint32_t         size           = 0;
+        // Native CBV register (DXIL) or [[buffer(N)]] slot (MSL); UINT32_MAX for SPIR-V / unspecified.
+        uint32_t         nativeRegister = UINT32_MAX;
+        uint32_t         nativeSpace    = 0;
     };
-
-    struct IUploadStream : public RefObject {
-        IUploadStream()                                                               = default;
-        ~IUploadStream() override                                                     = default;
-        virtual const uint8_t *Data(uint64_t offset)                                  = 0;
-        virtual void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) = 0;
-    };
-
-    struct BufferUploadRequest {
-        CounterPtr<IUploadStream> source;
-        uint64_t                  offset    = 0; // source offset into the stream
-        uint64_t                  size      = 0;
-        uint64_t                  dstOffset = 0; // destination offset into the buffer
-    };
-
-    struct ImageUploadRequest {
-        CounterPtr<IUploadStream> source;
-        uint64_t                  offset   = 0; // source offset into the stream (bytes)
-        uint64_t                  size     = 0; // bytes to read (strided data included)
-        uint32_t                  mipLevel = 0;
-        uint32_t                  layer    = 0;
-        // Source buffer row length / slice height in texels. 0 means tightly
-        // packed (= imageExtent.width / imageExtent.height). Non-zero for a
-        // strided sub-region whose source row/slice pitch is larger than the
-        // copied extent.
-        uint32_t bufferRowLength   = 0;
-        uint32_t bufferImageHeight = 0;
-        Offset3D imageOffset       = {0, 0, 0};
-        Extent3D imageExtent       = {0, 0, 0};
-    };
-
-    // Opaque waitable handle returned by Queue upload operations.
-    using TransferTaskHandle = uint32_t;
 
     struct ImageFormatInfo {
         uint32_t components   = 1;
@@ -543,21 +513,6 @@ namespace sky::aurora {
         AspectFlags aspectMask;
     };
 
-    struct BlitInfo {
-        ImageSubRangeLayers srcRange;
-        ImageSubRangeLayers dstRange;
-        Offset3D            srcOffsets[2];
-        Offset3D            dstOffsets[2];
-    };
-
-    struct ResolveInfo {
-        ImageSubRangeLayers srcRange;
-        ImageSubRangeLayers dstRange;
-        Offset3D            srcOffset;
-        Offset3D            dstOffset;
-        Extent3D            extent;
-    };
-
     struct StencilState {
         StencilOp failOp      = StencilOp::KEEP;
         StencilOp passOp      = StencilOp::KEEP;
@@ -589,6 +544,8 @@ namespace sky::aurora {
         BlendFactor dstAlpha     = BlendFactor::ZERO;
         BlendOp     colorBlendOp = BlendOp::ADD;
         BlendOp     alphaBlendOp = BlendOp::ADD;
+
+        bool operator==(const BlendState &) const = default;
     };
 
     struct RasterState {

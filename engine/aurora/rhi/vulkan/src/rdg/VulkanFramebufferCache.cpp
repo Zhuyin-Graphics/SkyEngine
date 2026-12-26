@@ -15,7 +15,6 @@ namespace sky::aurora {
     void VulkanFramebufferKey::FinalizeHash() noexcept
     {
         uint64_t h = 0xcbf29ce484222325ull;
-        h          = detail::MixHash64(h, epoch);
         h          = detail::MixHash64(h, renderPassIdentity);
         h          = detail::MixHash64(h, static_cast<uint64_t>(std::hash<VkRenderPass>{}(renderPassHandle)));
         h          = detail::MixHash64(h, (uint64_t(width) << 32) | height);
@@ -33,9 +32,8 @@ namespace sky::aurora {
 
     bool VulkanFramebufferKey::operator==(const VulkanFramebufferKey &other) const noexcept
     {
-        if (hash != other.hash || epoch != other.epoch || renderPassIdentity != other.renderPassIdentity ||
-            renderPassHandle != other.renderPassHandle || width != other.width || height != other.height || layers != other.layers ||
-            attachmentCount != other.attachmentCount)
+        if (hash != other.hash || renderPassIdentity != other.renderPassIdentity || renderPassHandle != other.renderPassHandle ||
+            width != other.width || height != other.height || layers != other.layers || attachmentCount != other.attachmentCount)
             return false;
         const uint32_t clamped = std::min<uint32_t>(attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
         for (uint32_t i = 0; i < clamped; ++i)
@@ -72,11 +70,11 @@ namespace sky::aurora {
         key.FinalizeHash();
 
         {
-            std::lock_guard lock(mutex);
+            std::shared_lock lock(mutex);
             if (const auto found = index.find(&key); found != index.end()) {
-                entries.splice(entries.begin(), entries, found->second);
-                ++hits;
-                return entries.front().value;
+                found->second->lastUsedTick.store(accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                hitCounter.fetch_add(1u, std::memory_order_relaxed);
+                return found->second->value;
             }
         }
 
@@ -94,41 +92,57 @@ namespace sky::aurora {
 
         auto                                     created = std::make_shared<VulkanCachedFramebuffer>(device, std::move(renderPass), fb);
         std::shared_ptr<VulkanCachedFramebuffer> evicted;
+        std::shared_ptr<VulkanCachedFramebuffer> winner;
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (const auto found = index.find(&key); found != index.end()) {
-                entries.splice(entries.begin(), entries, found->second);
-                ++hits;
-                return entries.front().value;
-            }
-            ++misses;
-            if (capacity) {
-                entries.push_front({std::move(key), created});
-                const auto it = entries.begin();
-                index.emplace(&it->key, it);
-                const uint32_t clamped = std::min<uint32_t>(it->key.attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
-                for (uint32_t i = 0; i < clamped; ++i) {
-                    const uint64_t imageId = it->key.attachments[i].imageId;
-                    if (!imageId)
-                        continue;
-                    bool duplicate = false;
-                    for (uint32_t j = 0; j < i; ++j)
-                        if (it->key.attachments[j].imageId == imageId) {
-                            duplicate = true;
-                            break;
+                found->second->lastUsedTick.store(accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                hitCounter.fetch_add(1u, std::memory_order_relaxed);
+                winner = found->second->value;
+            } else {
+                ++misses;
+                if (capacity) {
+                    const uint64_t tick = accessClock.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    entries.emplace_front(std::move(key), created, tick);
+                    const auto it = entries.begin();
+                    index.emplace(&it->key, it);
+                    const uint32_t clamped = std::min<uint32_t>(it->key.attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
+                    for (uint32_t i = 0; i < clamped; ++i) {
+                        const uint64_t imageId = it->key.attachments[i].imageId;
+                        if (!imageId)
+                            continue;
+                        bool duplicate = false;
+                        for (uint32_t j = 0; j < i; ++j)
+                            if (it->key.attachments[j].imageId == imageId) {
+                                duplicate = true;
+                                break;
+                            }
+                        if (!duplicate)
+                            imageIndex[imageId].push_back(it);
+                    }
+                    if (entries.size() > capacity) {
+                        auto     victim  = entries.begin();
+                        uint64_t minTick = victim->lastUsedTick.load(std::memory_order_relaxed);
+                        for (auto cur = std::next(victim); cur != entries.end(); ++cur) {
+                            const uint64_t t = cur->lastUsedTick.load(std::memory_order_relaxed);
+                            if (t < minTick) {
+                                minTick = t;
+                                victim  = cur;
+                            }
                         }
-                    if (!duplicate)
-                        imageIndex[imageId].push_back(it);
-                }
-                if (entries.size() > capacity) {
-                    const auto back = std::prev(entries.end());
-                    index.erase(&back->key);
-                    UnlinkFromImageIndex(back);
-                    evicted = std::move(back->value);
-                    entries.pop_back();
-                    ++evictions;
+                        index.erase(&victim->key);
+                        UnlinkFromImageIndex(victim);
+                        evicted = std::move(victim->value);
+                        entries.erase(victim);
+                        ++evictions;
+                    }
                 }
             }
+        }
+        evicted.reset();
+        if (winner) {
+            created.reset();
+            return winner;
         }
         return created;
     }
@@ -139,7 +153,7 @@ namespace sky::aurora {
             return;
         std::vector<std::shared_ptr<VulkanCachedFramebuffer>> removed;
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             const auto      found = imageIndex.find(imageId);
             if (found == imageIndex.end())
                 return;

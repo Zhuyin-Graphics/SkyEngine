@@ -6,6 +6,7 @@
 
 #include <aurora/rhi/Device.h>
 #include <aurora/rhi/Image.h>
+#include <atomic>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -46,6 +47,8 @@ namespace sky::aurora {
             return defaultView;
         }
         VkResult GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView);
+        VkImageViewCreateInfo BuildViewCreateInfo(const VulkanImageViewKey &key) const noexcept;
+        VkImageViewCreateInfo BuildDefaultViewCreateInfo(bool depthOnly = false) const noexcept;
         size_t   GetCachedViewCount() const noexcept
         {
             std::lock_guard lock(viewCacheMutex);
@@ -63,6 +66,14 @@ namespace sky::aurora {
         uint64_t GetId() const
         {
             return mId;
+        }
+        uint64_t GetBindingVersion() const noexcept
+        {
+            return bindingVersion.load(std::memory_order_acquire);
+        }
+        void BumpBindingVersion() noexcept
+        {
+            bindingVersion.fetch_add(1u, std::memory_order_acq_rel);
         }
         uint64_t GetMipLayerCount() const noexcept override
         {
@@ -95,6 +106,7 @@ namespace sky::aurora {
         PixelFormat   pixelFormat = PixelFormat::UNDEFINED;
         bool          owned       = true;
         uint64_t      mId         = 0;
+        std::atomic_uint64_t bindingVersion{1u};
     };
 
 } // namespace sky::aurora

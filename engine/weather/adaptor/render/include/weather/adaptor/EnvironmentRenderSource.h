@@ -59,7 +59,6 @@ namespace sky::weather {
         std::shared_ptr<EnvironmentFrameEvaluator>                     evaluator;
         aurora::RenderFeatureId                                        id;
         aurora::RenderFeatureId                                        registeredScene;
-        uint64_t                                                       hostEpoch   = 0;
-        uint64_t                                                       deviceEpoch = 0;
+        uint64_t                                                       hostEpoch = 0;
     };
 } // namespace sky::weather

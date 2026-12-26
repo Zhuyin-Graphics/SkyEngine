@@ -7,7 +7,9 @@
 #import <Metal/Metal.h>
 #include <MetalDevice.h>
 #include <MetalEncoder.h>
+#include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/Core.h>
+#include <aurora/rhi/Image.h>
 #include <core/logger/Logger.h>
 
 namespace sky::aurora {
@@ -109,27 +111,42 @@ namespace sky::aurora {
     {
         if (recordingError.code != GpuErrorCode::NONE)
             return;
-        // No-op fast path: empty BarrierInfo.
-        if (info.imageBarriers.empty() && info.bufferBarriers.empty() && info.memoryBarriers.empty()) {
+        // Filter null or foreign-device barriers before deferring or computing barrier scope.
+        BarrierInfo owned{};
+        owned.srcStage       = info.srcStage;
+        owned.dstStage       = info.dstStage;
+        owned.memoryBarriers = info.memoryBarriers;
+        owned.bufferBarriers.reserve(info.bufferBarriers.size());
+        for (const auto &bb : info.bufferBarriers) {
+            if (bb.buffer != nullptr && bb.buffer->GetDevice() == &device) {
+                owned.bufferBarriers.push_back(bb);
+            }
+        }
+        owned.imageBarriers.reserve(info.imageBarriers.size());
+        for (const auto &ib : info.imageBarriers) {
+            if (ib.image != nullptr && ib.image->GetDevice() == &device) {
+                owned.imageBarriers.push_back(ib);
+            }
+        }
+        if (owned.imageBarriers.empty() && owned.bufferBarriers.empty() && owned.memoryBarriers.empty()) {
             return;
         }
 
         if (activeEncoder == nullptr) {
-            // No encoder yet; defer until next CreateXxxEncoder.
-            pendingBarriers.push_back(info);
+            // No encoder yet; defer until next encoder begins.
+            pendingBarriers.push_back(std::move(owned));
             return;
         }
 
-        // Route to active encoder. Layout transitions are no-ops on Metal;
-        // we only emit memory ordering.
-        const MTLBarrierScope scope = ScopeForBarrierInfo(info);
+        // Route to active encoder; layout transitions are no-ops on Metal.
+        const MTLBarrierScope scope = ScopeForBarrierInfo(owned);
 
         switch (activeKind) {
         case ActiveEncoderKind::Render: {
             if (@available(macOS 10.14, iOS 16.0, *)) {
                 id<MTLRenderCommandEncoder> e      = (__bridge id<MTLRenderCommandEncoder>)activeEncoder;
-                const MTLRenderStages       after  = StagesForRender(info.srcStage);
-                const MTLRenderStages       before = StagesForRender(info.dstStage);
+                const MTLRenderStages       after  = StagesForRender(owned.srcStage);
+                const MTLRenderStages       before = StagesForRender(owned.dstStage);
                 [e memoryBarrierWithScope:scope afterStages:after beforeStages:before];
             } else {
                 // Splitting requires attachment preservation and encoder state replay, which this recorder cannot provide.
@@ -139,8 +156,13 @@ namespace sky::aurora {
             break;
         }
         case ActiveEncoderKind::Compute: {
-            id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)activeEncoder;
-            [e memoryBarrierWithScope:scope];
+            if (@available(macOS 10.14, iOS 12.0, *)) {
+                id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)activeEncoder;
+                [e memoryBarrierWithScope:scope];
+            } else {
+                recordingError = {GpuErrorCode::UNSUPPORTED};
+                LOG_E("AuroraMetal", "compute encoder memory barriers require iOS 12 or macOS 10.14; submission will be rejected");
+            }
             break;
         }
         case ActiveEncoderKind::Blit:
@@ -238,16 +260,6 @@ namespace sky::aurora {
     {
         activeEncoder = nullptr;
         activeKind    = ActiveEncoderKind::None;
-    }
-
-    std::unique_ptr<GraphicsEncoder> MetalCommandBuffer::CreateGraphicsEncoder()
-    {
-        return std::make_unique<MetalGraphicsEncoder>(device, this);
-    }
-
-    std::unique_ptr<ComputeEncoder> MetalCommandBuffer::CreateComputeEncoder()
-    {
-        return std::make_unique<MetalComputeEncoder>(device, this);
     }
 
     std::unique_ptr<BlitEncoder> MetalCommandBuffer::CreateBlitEncoder()

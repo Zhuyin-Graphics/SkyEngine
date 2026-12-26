@@ -58,10 +58,47 @@ namespace sky::weather {
         return payload;
     }
 
+    std::variant<aurora::RendererError, aurora::FrameExtensionPayload> EncodeEnvironmentSnapshot(const EnvironmentFrame &frame, aurora::ViewportId output)
+    {
+        if (auto error = ValidateEnvironmentFrame(frame))
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, error->message};
+        if (!frame.enabled || !output.IsValid())
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_ARGUMENT, "Environment output or enabled state is invalid"};
+        auto snapshot                = std::make_shared<EnvironmentFrameSnapshot>();
+        snapshot->wire.values        = frame.values;
+        snapshot->wire.celestial     = frame.celestial;
+        snapshot->wire.skyEnabled    = frame.skyEnabled ? 1u : 0u;
+        snapshot->wire.cloudOffset   = frame.cloudOffset;
+        snapshot->wire.animationSeconds = frame.animationSeconds;
+        snapshot->wire.hasSource     = frame.source ? 1u : 0u;
+        snapshot->wire.weatherClock  = frame.weatherClock ? 1u : 0u;
+        if (frame.source)
+            snapshot->wire.source = *frame.source;
+        aurora::FrameExtensionPayload payload;
+        payload.feature  = Name("weather.environment");
+        payload.outputs  = {output};
+        payload.snapshot = std::move(snapshot);
+        return payload;
+    }
+
     std::variant<aurora::RendererError, EnvironmentPayload> DecodeEnvironment(const aurora::FrameExtensionPayload &payload)
     {
         if (payload.feature != Name("weather.environment") || payload.outputs.size() != 1 || !payload.outputs.front().IsValid() ||
-            payload.bytes.size() != sizeof(EnvironmentPayload) || !payload.resources.empty())
+            !payload.resources.empty())
+            return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid environment payload envelope"};
+        if (const auto *snap = aurora::CastExtensionSnapshot<EnvironmentFrameSnapshot>(payload.snapshot)) {
+            if (!payload.bytes.empty())
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Snapshot environment payload must not carry raw bytes"};
+            const auto &wire = snap->wire;
+            if (wire.version != EnvironmentPayload::VERSION || wire.skyEnabled > 1 || wire.hasSource > 1 || wire.weatherClock > 1 ||
+                (!wire.hasSource &&
+                 (wire.source.world || wire.source.generation || wire.source.revision || wire.source.tick || wire.source.clockRevision)))
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid environment payload version, flags or source"};
+            if (auto error = ValidateEnvironmentFrame(ToFrame(wire)))
+                return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, error->message};
+            return wire;
+        }
+        if (payload.bytes.size() != sizeof(EnvironmentPayload))
             return aurora::RendererError{aurora::RendererErrorCode::INVALID_PACKET, "Invalid environment payload envelope"};
         constexpr auto fogFlagOffset =
             offsetof(EnvironmentPayload, values) + offsetof(EnvironmentValues, physical) + offsetof(PhysicalEnvironmentSettings, volumetricFog);

@@ -22,7 +22,6 @@ namespace sky::aurora {
 
     D3D12Queue::~D3D12Queue()
     {
-        ReleasePendingUploads();
         if (idleEvent != nullptr) {
             ::CloseHandle(idleEvent);
             idleEvent = nullptr;
@@ -49,8 +48,6 @@ namespace sky::aurora {
 
     QueueSubmitResult D3D12Queue::TrySubmit(const SubmitInfo &info) noexcept
     {
-        bool attempted = false;
-
         if (info.commandBuffers.size() > UINT32_MAX)
             return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
         std::vector<ID3D12CommandList *> lists;
@@ -82,48 +79,72 @@ namespace sky::aurora {
             if (native->GetPendingValue() >= UINT64_MAX - 1)
                 return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
         }
-        const auto failure = [&](HRESULT hr) {
+        const auto failure = [&](HRESULT hr, bool executed) {
             const auto lost = device.GetFunctions().removed(device.GetNativeHandle());
-            return QueueSubmitResult{attempted ? QueueSubmitStatus::INDETERMINATE : QueueSubmitStatus::REJECTED,
-                                     FAILED(lost) ? GpuError{GpuErrorCode::DEVICE_LOST, lost} : D3D12Error(hr)};
+            if (FAILED(lost))
+                return QueueSubmitResult{QueueSubmitStatus::REJECTED, {GpuErrorCode::DEVICE_LOST, lost}};
+            if (executed) {
+                // Drain executed command lists on the native queue so REJECTED never leaves live GPU work.
+                ++idleValue;
+                const HRESULT drainHr = idleFence ? queue->Signal(idleFence.Get(), idleValue) : E_FAIL;
+                if (FAILED(drainHr)) {
+                    const auto postLost = device.GetFunctions().removed(device.GetNativeHandle());
+                    return QueueSubmitResult{QueueSubmitStatus::REJECTED,
+                                             {GpuErrorCode::DEVICE_LOST, FAILED(postLost) ? postLost : drainHr}};
+                }
+                UINT64 completed = idleFence->GetCompletedValue();
+                if (completed < idleValue) {
+                    const auto eventResult = idleEvent ? idleFence->SetEventOnCompletion(idleValue, idleEvent) : E_FAIL;
+                    if (SUCCEEDED(eventResult)) {
+                        ::WaitForSingleObject(idleEvent, INFINITE);
+                    } else {
+                        while ((completed = idleFence->GetCompletedValue()) < idleValue) {
+                            ::Sleep(1);
+                        }
+                    }
+                    completed = idleFence->GetCompletedValue();
+                }
+                if (completed == UINT64_MAX) {
+                    const auto postLost = device.GetFunctions().removed(device.GetNativeHandle());
+                    return QueueSubmitResult{QueueSubmitStatus::REJECTED,
+                                             {GpuErrorCode::DEVICE_LOST, FAILED(postLost) ? postLost : DXGI_ERROR_DEVICE_REMOVED}};
+                }
+            }
+            return QueueSubmitResult{QueueSubmitStatus::REJECTED, D3D12Error(hr)};
         };
         if (const auto lost = device.GetFunctions().removed(device.GetNativeHandle()); FAILED(lost))
-            return failure(lost);
+            return failure(lost, false);
 
-        // After the first native queue operation, any failure may leave partially enqueued work.
         for (const auto &w : info.waitSemaphores) {
             auto        *sema  = static_cast<D3D12Semaphore *>(w.semaphore);
             const UINT64 value = (sema->GetType() == SemaphoreType::TIMELINE) ? w.value : sema->GetBinaryWaitValue();
-            attempted          = true;
-            const auto hr      = device.GetFunctions().wait(queue.Get(), sema->GetNativeHandle(), value);
+            const auto   hr    = device.GetFunctions().wait(queue.Get(), sema->GetNativeHandle(), value);
             if (FAILED(hr))
-                return failure(hr);
+                return failure(hr, false);
         }
 
-        if (!lists.empty()) {
-            attempted = true;
+        const bool executed = !lists.empty();
+        if (executed) {
             device.GetFunctions().execute(queue.Get(), static_cast<UINT>(lists.size()), lists.data());
         }
 
         for (const auto &s : info.signalSemaphores) {
             auto        *sema  = static_cast<D3D12Semaphore *>(s.semaphore);
             const UINT64 value = (sema->GetType() == SemaphoreType::TIMELINE) ? s.value : sema->AdvanceBinarySignalValue();
-            attempted          = true;
-            const auto hr      = device.GetFunctions().signal(queue.Get(), sema->GetNativeHandle(), value);
+            const auto   hr    = device.GetFunctions().signal(queue.Get(), sema->GetNativeHandle(), value);
             if (FAILED(hr))
-                return failure(hr);
+                return failure(hr, executed);
         }
 
         if (info.fence != nullptr) {
             auto        *fence = static_cast<D3D12Fence *>(info.fence);
             const UINT64 v     = fence->BumpPendingValue();
-            attempted          = true;
-            const auto hr      = device.GetFunctions().signal(queue.Get(), fence->GetNativeHandle(), v);
+            const auto   hr    = device.GetFunctions().signal(queue.Get(), fence->GetNativeHandle(), v);
             if (FAILED(hr))
-                return failure(hr);
+                return failure(hr, executed);
         }
         if (const auto lost = device.GetFunctions().removed(device.GetNativeHandle()); FAILED(lost))
-            return failure(lost);
+            return failure(lost, executed);
         return {QueueSubmitStatus::ACCEPTED};
     }
 

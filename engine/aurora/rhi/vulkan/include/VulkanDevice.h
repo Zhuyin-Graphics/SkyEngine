@@ -13,6 +13,7 @@
 #include <VulkanShader.h>
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
+#include <core/async/ThreadPool.h>
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,7 @@ namespace sky::aurora {
     class FrameTransientPool;
     class VulkanFramebufferCache;
     class VulkanRenderPassCache;
+    class VulkanBindlessTable;
 
     class VulkanDevice;
     class VulkanInstance;
@@ -49,12 +51,10 @@ namespace sky::aurora {
         Fence     *CreateFence(const Fence::Descriptor &desc) override;
         Semaphore *CreateSema(const Semaphore::Descriptor &desc) override;
 
-        Buffer         *CreateBuffer(const Buffer::Descriptor &desc) override;
-        Image          *CreateImage(const Image::Descriptor &desc) override;
-        Sampler        *CreateSampler(const Sampler::Descriptor &desc) override;
-        ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &desc) override;
-        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) override;
-        SwapChain      *CreateSwapChain(const SwapChain::Descriptor &desc) override;
+        Buffer    *CreateBuffer(const Buffer::Descriptor &desc) override;
+        Image     *CreateImage(const Image::Descriptor &desc) override;
+        Sampler   *CreateSampler(const Sampler::Descriptor &desc) override;
+        SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) override;
 
         ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
         Shader           *CreateShader(const Shader::Descriptor &desc) override;
@@ -63,8 +63,8 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
@@ -73,6 +73,11 @@ namespace sky::aurora {
         Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
         bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
         TransientAliasingMode       GetTransientAliasingMode() const override;
+
+        std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
+        FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
 
         Queue       *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
@@ -165,17 +170,51 @@ namespace sky::aurora {
         {
             return dynamicRenderingLocalRead;
         }
+        bool IsSynchronization2Enabled() const noexcept
+        {
+            return synchronization2Enabled;
+        }
+        bool IsDepthStencilResolveEnabled() const noexcept
+        {
+            return depthStencilResolveEnabled;
+        }
+        bool HasDedicatedTransferQueue() const noexcept
+        {
+            return dedicatedTransferQueue;
+        }
+        bool HasGeometryShader() const noexcept
+        {
+            return gpuFeatures.geometryShader == VK_TRUE;
+        }
+        bool HasTessellationShader() const noexcept
+        {
+            return gpuFeatures.tessellationShader == VK_TRUE;
+        }
+        bool IsDescriptorIndexingEnabled() const noexcept
+        {
+            return descriptorIndexingEnabled;
+        }
+        VulkanBindlessTable *GetBindlessTable() const noexcept
+        {
+            return bindlessTable.get();
+        }
         VkResolveModeFlags GetSupportedDepthResolveModes() const;
+        uint8_t            GetSupportedDepthResolveModeMask() const noexcept;
         VkResult           GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const;
 
     private:
-        bool                                   dynamicRenderingRequested = false;
-        bool                                   dynamicRenderingSupported = false;
-        bool                                   dynamicRenderingEnabled   = false;
-        bool                                   dynamicRenderingLocalRead = false;
-        bool                                   swapchainMaintenance      = false;
-        bool                                   renderPass2               = false;
-        bool                                   storeOpNone               = false;
+        bool                                    dynamicRenderingRequested  = false;
+        bool                                    dynamicRenderingSupported  = false;
+        bool                                    dynamicRenderingEnabled    = false;
+        bool                                    dynamicRenderingLocalRead  = false;
+        bool                                    synchronization2Enabled    = false;
+        bool                                    depthStencilResolveEnabled = false;
+        bool                                    dedicatedTransferQueue     = false;
+        bool                                    descriptorIndexingEnabled  = false;
+        bool                                    descriptorIndexingUniforms = false;
+        bool                                    swapchainMaintenance       = false;
+        bool                                    storeOpNone                = false;
+        std::unique_ptr<VulkanBindlessTable>    bindlessTable;
         std::unique_ptr<FrameTransientPool>     transientPool;
         FramePipelineCache                      pipelineCache;
         FrameComputePipelineCache               computePipelineCache;

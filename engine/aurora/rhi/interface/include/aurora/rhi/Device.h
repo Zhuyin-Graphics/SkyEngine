@@ -4,35 +4,31 @@
 
 #pragma once
 
+#include <aurora/backend/BindlessTypes.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Core.h>
-#include <aurora/rhi/DescriptorEncoder.h>
-#include <aurora/rhi/DescriptorHeap.h>
 #include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Fence.h>
 #include <aurora/rhi/Image.h>
 #include <aurora/rhi/PipelineState.h>
 #include <aurora/rhi/Queue.h>
-#include <aurora/rhi/ResourceGroup.h>
 #include <aurora/rhi/Sampler.h>
 #include <aurora/rhi/Semaphore.h>
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/SubmitInfo.h>
 #include <aurora/rhi/SwapChain.h>
-#include <core/async/ThreadPool.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace sky::aurora {
-
-    class DeviceFrameContext;
-    class DirectFrameContext;
-    struct DeviceFrameContextInitInfo;
 
     enum class TransientHeapClass : uint8_t {
         BUFFER = 0,
@@ -80,11 +76,7 @@ namespace sky::aurora {
         bool anisotropyEnable = false;
         bool isUMA            = false;
 
-        // Clip-space Y axis of the backend's NDC:
-        //   true  -> +Y points down (Vulkan; NDC origin top-left)
-        //   false -> +Y points up   (D3D12 / Metal; NDC origin bottom-left)
-        // Projection builders authored for a +Y-up convention must flip Y when
-        // this is true. The backend fills it in UpdateDeviceCaps().
+        // Clip-space Y axis of the backend's FrameGraph NDC (unified to +Y up across Vulkan/DX12/Metal).
         bool     clipSpaceYDown                    = false;
         bool     supportsTransientHeapAliasing     = false;
         bool     supportsMemoryless                = false;
@@ -94,7 +86,10 @@ namespace sky::aurora {
         bool     supportsDepthTileLocalRead        = false;
         bool     tileLocalReadRequiresAlignedSlots = false;
         // Zero means unbounded (desktop IMR); Apple/mobile TBDR GPUs report per-pixel on-chip tile color budget.
-        uint32_t maxTileColorBytesPerPixel         = 0;
+        uint32_t           maxTileColorBytesPerPixel = 0;
+        BindlessCapability bindlessCapability        = BindlessCapability::NONE;
+        uint32_t           maxBindlessResources      = 0;
+        uint32_t           maxBindlessSamplers       = 0;
     };
 
     class Device {
@@ -120,12 +115,10 @@ namespace sky::aurora {
         virtual Semaphore *CreateSema(const Semaphore::Descriptor &desc) = 0;
 
         // hardware resource
-        virtual Buffer              *CreateBuffer(const Buffer::Descriptor &desc)                           = 0;
-        virtual Image               *CreateImage(const Image::Descriptor &desc)                             = 0;
-        virtual Sampler             *CreateSampler(const Sampler::Descriptor &desc)                         = 0;
-        virtual ResourceGroup       *CreateResourceGroup(const ResourceGroup::Descriptor &desc)              = 0;
-        virtual DescriptorHeap      *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc)            = 0;
-        virtual SwapChain           *CreateSwapChain(const SwapChain::Descriptor &desc)                     = 0;
+        virtual Buffer    *CreateBuffer(const Buffer::Descriptor &desc)       = 0;
+        virtual Image     *CreateImage(const Image::Descriptor &desc)         = 0;
+        virtual Sampler   *CreateSampler(const Sampler::Descriptor &desc)     = 0;
+        virtual SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) = 0;
 
         // layout object
         virtual ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc)  = 0;
@@ -135,8 +128,8 @@ namespace sky::aurora {
 
         virtual PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const = 0;
 
-        virtual DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) = 0;
-        virtual DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) = 0;
+        virtual std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) = 0;
 
         // Optional placement heap hooks for cross-descriptor transient memory aliasing.
         virtual TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &) const
@@ -168,6 +161,24 @@ namespace sky::aurora {
             return TransientAliasingMode::OBJECT;
         }
 
+        // Unified generational bindless registration across Vulkan/DX12/Metal.
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *, BindlessResourceKind)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless images are unsupported on this device"};
+        }
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *, BindlessResourceKind, uint64_t = 0, uint64_t = 0)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless buffers are unsupported on this device"};
+        }
+        virtual std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless samplers are unsupported on this device"};
+        }
+        virtual FrameOperationResult UnregisterBindless(BindlessHandle)
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless unregistration is unsupported on this device"};
+        }
+
         // queue
         virtual Queue *GetQueue(QueueType type) = 0;
 
@@ -184,12 +195,18 @@ namespace sky::aurora {
             return feature;
         }
 
+        uint64_t AllocateObjectUid() const noexcept
+        {
+            return nextObjectUid.fetch_add(1u, std::memory_order_relaxed);
+        }
+
     protected:
         virtual bool OnInit(const DeviceInit &init) = 0;
         virtual void UpdateDeviceCaps()             = 0;
 
-        DeviceCapability capability;
-        DeviceFeature    feature;
+        DeviceCapability              capability;
+        DeviceFeature                 feature;
+        mutable std::atomic<uint64_t> nextObjectUid{1u};
     };
 
 } // namespace sky::aurora

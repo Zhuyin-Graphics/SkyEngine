@@ -7,6 +7,7 @@
 #ifndef VK_NO_PROTOTYPES
     #define VK_NO_PROTOTYPES
 #endif
+#include <cstdint>
 #include <vulkan/vulkan.h>
 
 namespace sky::aurora {
@@ -165,6 +166,7 @@ namespace sky::aurora {
         PFN_vkCmdSetRenderingAttachmentLocationsKHR    vkCmdSetRenderingAttachmentLocations    = nullptr;
         PFN_vkCmdSetRenderingInputAttachmentIndicesKHR vkCmdSetRenderingInputAttachmentIndices = nullptr;
 #endif
+        // render pass (Vulkan 1.2 RenderPass2)
         PFN_vkCreateRenderPass2   vkCreateRenderPass2   = nullptr;
         PFN_vkDestroyRenderPass   vkDestroyRenderPass   = nullptr;
         PFN_vkCreateFramebuffer   vkCreateFramebuffer   = nullptr;
@@ -196,10 +198,9 @@ namespace sky::aurora {
         PFN_vkCmdCopyBuffer        vkCmdCopyBuffer        = nullptr;
         PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage = nullptr;
         PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer = nullptr;
-        PFN_vkCmdBlitImage         vkCmdBlitImage         = nullptr;
-        PFN_vkCmdResolveImage      vkCmdResolveImage      = nullptr;
 
         // synchronization
+        PFN_vkCmdPipelineBarrier  vkCmdPipelineBarrier  = nullptr;
         PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2 = nullptr;
     };
 
@@ -222,7 +223,7 @@ namespace sky::aurora {
                              VulkanDeviceFunctions  &fn,
                              uint32_t                apiVersion,
                              bool                    dynamicRendering,
-                             bool                    renderPass2,
-                             bool                    dynamicRenderingLocalRead = false);
+                             bool                    dynamicRenderingLocalRead = false,
+                             bool                    synchronization2          = true);
 
 } // namespace sky::aurora

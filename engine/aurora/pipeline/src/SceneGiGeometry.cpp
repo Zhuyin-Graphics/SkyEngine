@@ -4,7 +4,6 @@
 #include "SceneGiGeometry.h"
 
 #include <algorithm>
-#include <aurora/pipeline/SceneMaterialContract.h>
 #include <chrono>
 #include <cmath>
 #include <core/shapes/RayQuery.h>
@@ -38,7 +37,8 @@ namespace sky::aurora {
         }
         bool Same(const PreparedDrawPacket &a, const PreparedDrawPacket &b)
         {
-            return a.entity == b.entity && a.mesh.resource == b.mesh.resource && a.material.resource == b.material.resource &&
+            return a.entity == b.entity && a.meshHandle == b.meshHandle && a.materialHandle == b.materialHandle &&
+                   a.mesh.resource == b.mesh.resource && a.material.resource == b.material.resource &&
                    a.subMesh == b.subMesh && a.lod == b.lod && a.skinning == b.skinning && !std::memcmp(a.world.v, b.world.v, sizeof(Matrix4));
         }
         template <typename T>
@@ -135,7 +135,7 @@ namespace sky::aurora {
         result->contributors.resize(draws.size());
         const auto meshKey = [](const PreparedDrawPacket &draw) {
             const auto &key = draw.mesh.resource;
-            return MeshKey{key.product, key.revision, key.usageVariant, key.deviceEpoch, draw.subMesh};
+            return MeshKey{draw.meshHandle.index, draw.meshHandle.generation, key.product, key.revision, key.usageVariant, draw.subMesh};
         };
         std::map<SceneGiInstanceKey, const SceneGiInstance *> old;
         if (previous)
@@ -159,8 +159,8 @@ namespace sky::aurora {
                 instance = *found->second;
             if (found == old.end() || !Same(draw, instance.source))
                 ++stats.changedInstances;
-            if (found == old.end() || draw.mesh.resource != instance.source.mesh.resource ||
-                draw.material.resource != instance.source.material.resource) {
+            if (found == old.end() || draw.meshHandle != instance.source.meshHandle || draw.materialHandle != instance.source.materialHandle ||
+                draw.mesh.resource != instance.source.mesh.resource || draw.material.resource != instance.source.material.resource) {
                 pending.push_back(draw);
                 destinations.push_back(i);
             }
@@ -198,12 +198,14 @@ namespace sky::aurora {
         std::set<MeshKey> queued;
         for (size_t i = 0; i < resolved.size(); ++i) {
             const auto &draw = resolved[i];
-            if (!Same(draw.instance, pending[i]) || !draw.geometry || !draw.material || draw.instance.subMesh >= draw.geometry->views.size())
+            if (!Same(draw.instance, pending[i]) || !draw.geometry || draw.instance.subMesh >= draw.geometry->views.size())
                 return RendererError{RendererErrorCode::INVALID_ARGUMENT, "Invalid resolved GI geometry"};
-            const auto diffuse = ResolveSceneGiDiffuse(*draw.material);
-            if (const auto *error = std::get_if<RendererError>(&diffuse))
-                return *error;
-            result->contributors[destinations[i]].albedo = std::get<Vector3>(diffuse);
+            if (!draw.surfaceFacts.giEligible)
+                return RendererError{RendererErrorCode::UNSUPPORTED, "GI contributors require an eligible opaque surface"};
+            for (float value : draw.surfaceFacts.giDiffuse.v)
+                if (!std::isfinite(value))
+                    return RendererError{RendererErrorCode::INVALID_ARGUMENT, "GI albedo must be finite"};
+            result->contributors[destinations[i]].albedo = draw.surfaceFacts.giDiffuse;
             const auto key                               = meshKey(draw.instance);
             if (!selected.contains(key) && queued.insert(key).second) {
                 const auto count = draw.geometry->views[draw.instance.subMesh].numTris;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <core/file/MultiFileSystem.h>
+#include <cstddef>
 #include <gtest/gtest.h>
 #include <limits>
 #include <type_traits>
@@ -234,14 +235,77 @@ TEST(ShaderCacheStoreTest, IndexRejectsCorruptionOversizedCountsAndOldFormat)
     bytes.push_back(0);
     EXPECT_FALSE(DecodeIndex(bytes, output));
     bytes    = EncodeIndex(index);
-    bytes[0] = 5;
+    bytes[0] = 11; // v11 obsolete format must be rejected
     EXPECT_FALSE(DecodeIndex(bytes, output));
     bytes = EncodeIndex(index);
     std::fill(bytes.begin() + 4, bytes.begin() + 8, 255);
     EXPECT_FALSE(DecodeIndex(bytes, output));
-    index.paths[0].second.artifacts[0].second.key.producer.version = "tampered";
+    auto tamperedKey = index;
+    tamperedKey.paths[0].second.artifacts[0].second.key.producer.version = "tampered";
+    EXPECT_FALSE(ValidateIndex(tamperedKey));
+    index.paths[0].second.artifacts[0].second.identity.sourcePath = "tampered.slang";
     EXPECT_FALSE(DecodeIndex(EncodeIndex(index), output));
     EXPECT_EQ(output.paths[0].second.artifacts[0].second.key, key);
+}
+
+TEST(ShaderCacheStoreTest, Fnv1aBasisMatchesStandard64BitConstant)
+{
+    EXPECT_EQ(kFnv1aBasis, 14695981039346656037ull);
+    EXPECT_EQ(kFnv1aBasis, 0xcbf29ce484222325ull);
+    EXPECT_EQ(HashString(""), kFnv1aBasis);
+    EXPECT_EQ(HashString("foobar"), 0x85944171f73967e8ull);
+}
+
+TEST(ShaderCacheStoreTest, IndexLookupProvidesO1ArtifactPublishedAndSelectionHits)
+{
+    ShaderVariantSchema schema;
+    schema.sources   = {{Name("material"), 0, 2}};
+    schema.entries   = {{Name("FLAG_A"), Name("material"), 0, 1, 0, ShaderVariantDomain::SHADER, 0, ShaderVariantType::BOOL},
+                        {Name("FLAG_B"), Name("material"), 1, 1, 0, ShaderVariantDomain::SHADER, 0, ShaderVariantType::BOOL}};
+    schema.totalBits = 2;
+
+    auto index = std::make_shared<ShaderCacheIndex>();
+    std::vector<ShaderCacheKey> keys;
+    for (uint32_t a = 0; a < 2; ++a) {
+        for (uint32_t b = 0; b < 2; ++b) {
+            auto key = TestCacheKey(schema, "shader/multi.slang");
+            key.variants = {{"FLAG_A", a, ShaderVariantType::BOOL}, {"FLAG_B", b, ShaderVariantType::BOOL}};
+            key.variantHash = HashShaderVariants(key.variants);
+            auto art        = TestArtifact(key);
+            art.selection   = key.variants;
+            ASSERT_TRUE(UpsertArtifact(*index, key.sourcePath, schema, key.schemaFp, key, art, {}));
+            keys.push_back(key);
+        }
+    }
+
+    ASSERT_TRUE(ValidateIndex(*index));
+    const auto lookup = ShaderCacheIndexLookup::Build(index);
+    ASSERT_NE(lookup, nullptr);
+
+    for (const auto &key : keys) {
+        const auto *byKey = lookup->FindArtifact(key.sourcePath, key);
+        ASSERT_NE(byKey, nullptr);
+        EXPECT_EQ(byKey->key, key);
+
+        const auto  pubReq = PublishedRequest(key);
+        const auto *byPub  = lookup->FindPublishedArtifact(key.sourcePath, pubReq);
+        ASSERT_NE(byPub, nullptr);
+        EXPECT_EQ(byPub->key, key);
+
+        bool        ambiguous = false;
+        const auto *bySel     = lookup->FindPublishedSelection(key.sourcePath, pubReq, key.variants, &ambiguous);
+        EXPECT_FALSE(ambiguous);
+        ASSERT_NE(bySel, nullptr);
+        EXPECT_EQ(bySel->key, key);
+    }
+
+    auto missing        = keys.front();
+    missing.sourceEntry = "missingEntry";
+    missing.entryHash   = HashEntryName(missing.sourceEntry);
+    EXPECT_EQ(lookup->FindArtifact(missing.sourcePath, missing), nullptr);
+    EXPECT_EQ(lookup->FindPublishedArtifact(missing.sourcePath, PublishedRequest(missing)), nullptr);
+    EXPECT_EQ(lookup->FindPublishedSelection(missing.sourcePath, PublishedRequest(missing), missing.variants), nullptr);
+    EXPECT_EQ(lookup->FindArtifact("nonexistent.slang", keys.front()), nullptr);
 }
 
 TEST(ShaderCacheStoreTest, BlobIsPublishedByArtifactIdBeforeIndex)

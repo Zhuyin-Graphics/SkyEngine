@@ -56,6 +56,7 @@ function(sky_register_module_resources)
     if (NOT TARGET ShaderHeaders.Check)
         add_custom_target(ShaderHeaders.Check ALL)
         add_custom_target(ShaderHeaders.Update)
+        set_target_properties(ShaderHeaders.Check ShaderHeaders.Update PROPERTIES FOLDER "Tools/Shaders")
     endif ()
     set_property(TARGET ShaderHeaders.Check APPEND PROPERTY SKY_MODULE_RESOURCE_CONFIGS "${RESOURCE_CONFIG}")
     # Resolve imports after all registrations; each target writes only its own exports.
@@ -67,6 +68,7 @@ function(sky_register_module_resources)
     add_custom_target(ShaderHeaders.${owner}.Update
         COMMAND "${Python3_EXECUTABLE}" "${exporter}" --config "${RESOURCE_CONFIG}"
             --context-config "${contexts}" --update COMMAND_EXPAND_LISTS VERBATIM)
+    set_target_properties(ShaderHeaders.${owner}.Check ShaderHeaders.${owner}.Update PROPERTIES FOLDER "Tools/Shaders")
     add_dependencies(ShaderHeaders.Check ShaderHeaders.${owner}.Check)
     add_dependencies(ShaderHeaders.Update ShaderHeaders.${owner}.Update)
 endfunction()
@@ -87,6 +89,7 @@ function(sky_stage_shader_resources)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../python/module_resources.py"
                 ${arguments} --stage "${STAGE_DESTINATION}" VERBATIM)
     endif()
+    set_target_properties(${STAGE_TARGET} PROPERTIES FOLDER "Tools/Shaders")
     foreach(consumer IN LISTS STAGE_CONSUMERS)
         if(TARGET ${consumer})
             add_dependencies(${consumer} ${STAGE_TARGET})

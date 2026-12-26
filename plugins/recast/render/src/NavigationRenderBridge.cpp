@@ -4,13 +4,16 @@
 
 #include <recast/render/NavigationRenderBridge.h>
 
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/resource/MeshBuilder.h>
 #include <core/profile/Profiler.h>
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace sky::ai {
     using namespace aurora;
@@ -48,7 +51,7 @@ namespace sky::ai {
         }
     }
 
-    bool NavigationRenderBridge::PrepareMaterial(FramePacket &packet, RendererInfo info, ISceneResourceSource &resources, const Uuid &asset)
+    bool NavigationRenderBridge::PrepareMaterial(FramePacket &, RendererInfo info, ISceneResourceSource &resources, const Uuid &asset)
     {
         SKY_PROFILE_NAME("NavRenderBridge::PrepareMaterial")
         const auto sourceRevision = resources.Revision();
@@ -68,13 +71,13 @@ namespace sky::ai {
         const auto *ready = std::get_if<std::shared_ptr<const SceneMaterialResources>>(&resolved);
         if (!ready || !*ready)
             return false;
-        if (!(*ready)->material.material) {
+        const RenderMaterialData *baseMat = (*ready)->materialData.get();
+        if (!baseMat) {
             error = "Navigation overlay requires a scene material";
             return false;
         }
-        auto copy     = (*ready)->material;
-        copy.resource = {Uuid::Create(), 1, 1, info.deviceEpoch};
-        for (auto &technique : copy.material->techniques) {
+        auto copyData = std::make_shared<RenderMaterialData>(*baseMat);
+        for (auto &technique : copyData->techniques) {
             ConfigureProgram(technique.program);
             for (auto &variant : technique.variants)
                 ConfigureProgram(variant.program);
@@ -82,18 +85,22 @@ namespace sky::ai {
                 if (value.name == Name("gMaterial.tint") || value.name == Name("tint"))
                     value.value = MakeShaderData(tint);
         }
-        if (std::ranges::any_of((*ready)->dependencies, [](const auto &dependency) { return !dependency; }))
-            return false;
-        ReleaseMaterial(packet);
-        for (const auto &dependency : (*ready)->dependencies) {
-            materialDependencies.push_back(dependency->resource);
-            packet.commands.emplace_back(ResourceCpuReady{*dependency});
+
+        ReleaseMaterial();
+        const RenderResourceKey nextKey{Uuid::Create(), 1u, 1u};
+        if (auto host = resources.GetResourceHost(); host && !host->IsClosed()) {
+            materialProxy = host->CreateMaterialWithData(std::move(copyData), nextKey.product, nextKey.revision, nextKey.usageVariant);
+            if (!materialProxy.IsValid()) {
+                error = "Failed to allocate navigation overlay RenderMaterial proxy";
+                return false;
+            }
+            materialInstanceProxy = materialProxy.GetDefaultInstance();
+            materialDependencies  = (*ready)->dependencyTextures;
         }
-        material         = copy.resource;
+        material         = nextKey;
         materialAsset    = asset;
         resourceRevision = sourceRevision;
         tintDirty        = false;
-        packet.commands.emplace_back(ResourceCpuReady{std::move(copy)});
         return true;
     }
 
@@ -106,11 +113,7 @@ namespace sky::ai {
     {
         SKY_PROFILE_NAME("NavRenderBridge::Append")
         error.clear();
-        if (info.deviceEpoch != deviceEpoch) {
-            OnRendererStopped();
-            deviceEpoch = info.deviceEpoch;
-        }
-        if (!info.deviceEpoch || !slot.scene.IsValid() || !slot.entity.IsValid()) {
+        if (!slot.scene.IsValid() || !slot.entity.IsValid()) {
             error = "Navigation overlay requires a live renderer and entity slot";
             return false;
         }
@@ -129,8 +132,6 @@ namespace sky::ai {
             Clear(packet);
         if (retiring)
             return true;
-        // Wait for an in-flight mesh upload to finish before replacing or releasing it,
-        // otherwise dropping the sole subscriber mid-upload cancels the catalog entry.
         if (created && meshUploadPending)
             return true;
         const auto previousMaterial = material;
@@ -143,31 +144,44 @@ namespace sky::ai {
             error = "Navigation overlay revision exhausted";
             return false;
         }
-        const auto            count = static_cast<uint32_t>(geometry.vertices.size());
-        RenderResourcePayload payload;
-        payload.resource       = {mesh.product ? mesh.product : Uuid::Create(), revision + 1, 1, info.deviceEpoch};
-        payload.format         = Name("runtime-mesh");
-        const auto vertexBytes = geometry.vertices.size() * sizeof(Vector3);
-        payload.bytes.resize(vertexBytes + geometry.vertices.size() * sizeof(uint32_t));
-
-        Vector3 firstPos = geometry.vertices.front().position;
-        firstPos.y += DEBUG_Y_OFFSET;
-        AABB bounds{firstPos, firstPos};
+        const auto count = static_cast<uint32_t>(geometry.vertices.size());
+        std::vector<Vector3>  positions(count);
+        std::vector<uint32_t> indices(count);
         for (uint32_t i = 0; i < count; ++i) {
-            auto position = geometry.vertices[i].position;
-            position.y += DEBUG_Y_OFFSET;
-            std::memcpy(payload.bytes.data() + i * sizeof(Vector3), &position, sizeof(position));
-            std::memcpy(payload.bytes.data() + vertexBytes + i * sizeof(uint32_t), &i, sizeof(i));
-            bounds.min = {std::min(bounds.min.x, position.x), std::min(bounds.min.y, position.y), std::min(bounds.min.z, position.z)};
-            bounds.max = {std::max(bounds.max.x, position.x), std::max(bounds.max.y, position.y), std::max(bounds.max.z, position.z)};
+            Vector3 p = geometry.vertices[i].position;
+            p.y += DEBUG_Y_OFFSET;
+            positions[i] = p;
+            indices[i]   = i;
         }
-        payload.metadata.bounds = bounds;
-        payload.mesh            = RenderMeshData{{{0, vertexBytes, sizeof(Vector3)}},
-                                                 {{0, 0, 0, Format::F_RGB32, "POSITION", 0}},
-                                                 {{vertexBytes, size_t(count) * sizeof(uint32_t), IndexType::U32, {count, 1}}}};
+        auto built = MeshBuilder().SetPositions(positions).SetIndices(indices).Build();
+        if (const auto *err = std::get_if<FrameError>(&built)) {
+            error = err->message;
+            return false;
+        }
+        auto geom = std::get<MeshGeometryData>(std::move(built));
+
+        const RenderResourceKey nextMeshKey{mesh.product ? mesh.product : Uuid::Create(), revision + 1, 1};
+        if (auto host = resources.GetResourceHost(); host && !host->IsClosed()) {
+            if (meshProxy.IsValid()) {
+                const auto hr = host->HotReloadMesh(meshProxy, std::move(geom), nextMeshKey.revision);
+                if (const auto *err = std::get_if<FrameError>(&hr)) {
+                    error = err->message;
+                    return false;
+                }
+            } else {
+                meshProxy = host->CreateMeshWithMetadata(std::move(geom), nextMeshKey.product, nextMeshKey.revision, 1u);
+                if (!meshProxy.IsValid()) {
+                    error = "Failed to allocate navigation overlay RenderMesh proxy";
+                    return false;
+                }
+            }
+        }
+
         RenderMeshDesc meshDesc;
-        meshDesc.mesh       = {payload.resource, revision + 1};
-        meshDesc.material   = {material, revision + 1};
+        meshDesc.mesh           = {nextMeshKey, revision + 1};
+        meshDesc.material       = {material, revision + 1};
+        meshDesc.meshHandle     = meshProxy.GetHandle();
+        meshDesc.materialHandle = materialInstanceProxy.GetHandle();
         meshDesc.castShadow = meshDesc.receiveShadow = false;
         // The scene pass sorts tags first; draw translucent debug surfaces after ordinary geometry.
         RenderVisibilityDesc visibility;
@@ -176,13 +190,9 @@ namespace sky::ai {
         if (created) {
             packet.commands.emplace_back(SetRenderMesh{entity, meshDesc, revision + 1});
         } else {
-            packet.commands.emplace_back(
-                CreateRenderEntity{.id = entity, .visibility = visibility, .mesh = meshDesc});
+            packet.commands.emplace_back(CreateRenderEntity{.id = entity, .visibility = visibility, .mesh = meshDesc});
         }
-        if (mesh.product)
-            packet.releasedResources.push_back(mesh);
-        mesh = payload.resource;
-        packet.commands.emplace_back(ResourceCpuReady{std::move(payload)});
+        mesh              = nextMeshKey;
         geometryHash      = hash;
         ++revision;
         created           = true;
@@ -196,30 +206,28 @@ namespace sky::ai {
             packet.commands.emplace_back(DestroyRenderEntity{entity});
             retiring = true;
         }
-        if (mesh.product)
-            packet.releasedResources.push_back(mesh);
-        ReleaseMaterial(packet);
+        ReleaseMaterial();
+        meshProxy         = {};
         mesh              = {};
         geometryHash      = 0;
         meshUploadPending = false;
     }
 
-    void NavigationRenderBridge::ReleaseMaterial(FramePacket &packet)
+    void NavigationRenderBridge::ReleaseMaterial()
     {
-        if (material.product)
-            packet.releasedResources.push_back(material);
-        packet.releasedResources.insert(packet.releasedResources.end(), materialDependencies.begin(), materialDependencies.end());
         materialDependencies.clear();
-        material         = {};
-        materialAsset    = {};
-        resourceRevision = 0;
+        materialInstanceProxy = {};
+        materialProxy         = {};
+        material              = {};
+        materialAsset         = {};
+        resourceRevision      = 0;
     }
 
     void NavigationRenderBridge::OnEvent(const RendererEvent &event)
     {
         if (const auto *changed = std::get_if<ResourceStateChanged>(&event); changed && changed->resource == mesh) {
-            if (changed->state == RenderResourceState::RESIDENT || changed->state == RenderResourceState::FAILED ||
-                changed->state == RenderResourceState::CANCELLED) {
+            if (changed->state == ResidencyState::RESIDENT || changed->state == ResidencyState::FAILED ||
+                changed->state == ResidencyState::EVICTING || changed->state == ResidencyState::UNLOADED) {
                 meshUploadPending = false;
             }
         }
@@ -241,11 +249,10 @@ namespace sky::ai {
     {
         created = retiring = meshUploadPending = false;
         entity             = {};
-        mesh = material = {};
-        materialDependencies.clear();
-        materialAsset    = {};
-        resourceRevision = 0;
-        deviceEpoch = geometryHash = revision = 0;
+        meshProxy          = {};
+        mesh = material    = {};
+        ReleaseMaterial();
+        geometryHash = revision = 0;
         generation                            = 1;
         tintDirty                             = false;
         error.clear();
