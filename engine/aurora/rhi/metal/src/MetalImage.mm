@@ -123,6 +123,11 @@ namespace sky::aurora {
         textureDesc.arrayLength      = desc.arrayLayers;
         textureDesc.sampleCount      = ToMetalSampleCount(desc.samples);
         textureDesc.storageMode      = ToMetalStorageMode(desc.usage, desc.memory, device.GetFeature().framebufferFetch);
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            if (textureDesc.storageMode != MTLStorageModeMemoryless) {
+                textureDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            }
+        }
         textureDesc.usage            = ToMetalTextureUsage(desc.usage);
 
         auto *nativeTexture = [metalDevice newTextureWithDescriptor:textureDesc];

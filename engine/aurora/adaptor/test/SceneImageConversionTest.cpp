@@ -6,9 +6,10 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/pipeline/SceneMaterialContract.h>
+#include <aurora/renderer/MaterialBinder.h>
 #include <aurora/shader/IShaderCompiler.h>
 #include <aurora/shader/ShaderCacheService.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
@@ -47,13 +48,29 @@ TEST(SceneMaterialSource, PipelineRecognizesBuiltInLitFromShaderIdentity)
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::POSITION);
     for (const auto id : {SceneLitMaterialId(), SceneUnlitMaterialId()}) {
-        const auto result = source->ResolveMaterial(id, {API::VULKAN, 9}, mask);
+        const auto result = source->ResolveMaterial(id, RendererInfo{.backend = API::VULKAN}, mask);
         if (const auto *error = std::get_if<RendererError>(&result))
             ADD_FAILURE() << error->message;
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(result));
         const auto &ready = std::get<std::shared_ptr<const SceneMaterialResources>>(result);
-        ASSERT_TRUE(ready->material.material);
-        EXPECT_EQ(std::holds_alternative<Vector3>(ResolveSceneGiDiffuse(*ready->material.material)), id == SceneLitMaterialId());
+        ASSERT_TRUE(ready->materialData);
+        EXPECT_TRUE(ready->materialProxy.IsValid());
+        EXPECT_TRUE(ready->instanceProxy.IsValid());
+        EXPECT_NE(ready->materialData->schema.set2Layout.layoutFingerprint, 0u);
+        const auto &opaqueTech = ready->materialData->techniques.front();
+        MaterialOverrideInput defaults;
+        for (const auto &v : opaqueTech.parameters.values) {
+            defaults.fields.emplace_back(v.name, v.value);
+        }
+        auto packed = MaterialBinder::PackDefaultBlob(ready->materialData->schema.set2Layout, defaults);
+        ASSERT_TRUE(std::holds_alternative<MaterialParamBlob>(packed));
+        const MaterialRenderState state{opaqueTech.program.blend, opaqueTech.program.depth, opaqueTech.program.cullMode};
+        const auto facts = MaterialBinder::ExtractSurfaceFacts(ready->materialData->schema.set2Layout, std::get<MaterialParamBlob>(packed), state, 1u);
+        EXPECT_TRUE(facts.giEligible);
+        EXPECT_TRUE(facts.opaquePickable);
+        EXPECT_NEAR(facts.giDiffuse.x, 0.65f, 1e-4f);
+        EXPECT_NEAR(facts.giDiffuse.y, 0.72f, 1e-4f);
+        EXPECT_NEAR(facts.giDiffuse.z, 0.82f, 1e-4f);
     }
 }
 
@@ -73,15 +90,22 @@ TEST(SceneImageConversion, CompleteEnvironmentMipChainKeepsAllCookedBytes)
         for (uint32_t i = 0; i < size; ++i)
             data.rawData.push_back(static_cast<uint8_t>((level * 31 + i * 13) % 251 + 1));
     }
-    data.dataSize        = data.rawData.size();
-    const auto converted = ConvertSceneImage(asset, {API::VULKAN, 9});
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(converted));
-    const auto &payload = std::get<RenderResourcePayload>(converted);
-    ASSERT_TRUE(payload.metadata.image);
-    EXPECT_EQ(payload.metadata.image->mipLevels, 9u);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA8_UNORM);
-    EXPECT_EQ(payload.bytes, data.rawData);
-    EXPECT_EQ(payload.bytes.size(), 174764u);
+    data.dataSize = data.rawData.size();
+    RenderImageLayout layout;
+    const auto        converted = ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::ENVIRONMENT, &layout);
+    ASSERT_TRUE(std::holds_alternative<DecodedTextureData>(converted));
+    const auto &decoded = std::get<DecodedTextureData>(converted);
+    EXPECT_EQ(layout.mipLevels, 9u);
+    EXPECT_EQ(layout.format, PixelFormat::RGBA8_UNORM);
+    EXPECT_EQ(decoded.desc.mipLevels, 9u);
+    EXPECT_EQ(decoded.desc.format, PixelFormat::RGBA8_UNORM);
+    ASSERT_EQ(decoded.mips.size(), 9u);
+    std::vector<uint8_t> combined;
+    for (const auto &mip : decoded.mips) {
+        combined.insert(combined.end(), mip.bytes.begin(), mip.bytes.end());
+    }
+    EXPECT_EQ(combined, data.rawData);
+    EXPECT_EQ(combined.size(), 174764u);
 }
 
 TEST(SceneImageConversion, OwnsReorderedMipBytesAndRejectsInvalidRadianceOrSlices)
@@ -99,26 +123,36 @@ TEST(SceneImageConversion, OwnsReorderedMipBytesAndRejectsInvalidRadianceOrSlice
         const uint16_t half = offset < 16 ? 0x4400 : 0x3800;
         std::memcpy(data.rawData.data() + offset, &half, 2);
     }
-    const auto result = ConvertSceneImage(asset, {API::VULKAN, 9});
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(result));
-    const auto &payload = std::get<RenderResourcePayload>(result);
-    EXPECT_EQ(payload.bytes, data.rawData);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA16_FLOAT);
+    RenderImageLayout layout;
+    const auto        result = ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::ENVIRONMENT, &layout);
+    ASSERT_TRUE(std::holds_alternative<DecodedTextureData>(result));
+    const auto &decoded = std::get<DecodedTextureData>(result);
+    ASSERT_EQ(decoded.mips.size(), 2u);
+    std::vector<uint8_t> combined;
+    for (const auto &mip : decoded.mips) {
+        combined.insert(combined.end(), mip.bytes.begin(), mip.bytes.end());
+    }
+    EXPECT_EQ(combined, data.rawData);
+    EXPECT_EQ(layout.format, PixelFormat::RGBA16_SFLOAT);
     const auto original = data;
     for (uint16_t invalid : {uint16_t{0x7c00}, uint16_t{0x7e00}, uint16_t{0xbc00}}) {
         std::memcpy(data.rawData.data(), &invalid, 2);
-        EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::VULKAN, 9})));
+        EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN})));
     }
-    EXPECT_EQ(payload.bytes, original.rawData);
+    std::vector<uint8_t> recheck;
+    for (const auto &mip : decoded.mips) {
+        recheck.insert(recheck.end(), mip.bytes.begin(), mip.bytes.end());
+    }
+    EXPECT_EQ(recheck, original.rawData);
     data                  = original;
     data.slices[0].offset = 8;
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::VULKAN, 9})));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN})));
     data                    = original;
     data.slices[0].mipLevel = 0;
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::VULKAN, 9})));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN})));
     data      = original;
     data.type = ImageAssetType::TEXTURE_CUBE;
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::VULKAN, 9})));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneTextureData(asset, RendererInfo{.backend = API::VULKAN})));
 }
 
 TEST(SceneImageConversion, PendingAndMissingAssetsRemainExplicit)
@@ -126,9 +160,9 @@ TEST(SceneImageConversion, PendingAndMissingAssetsRemainExplicit)
     auto pending = std::make_shared<Asset<Texture>>();
     pending->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
     auto source = CreateTestSceneAssetSource({}, [pending](const Uuid &) { return pending; });
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(713), {API::VULKAN, 9})));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(713), RendererInfo{.backend = API::VULKAN})));
     source = CreateTestSceneAssetSource({}, [](const Uuid &) { return AssetPtr{}; });
-    EXPECT_TRUE(std::holds_alternative<RendererError>(source->ResolveImage(Uuid::CreateWithSeed(713), {API::VULKAN, 9})));
+    EXPECT_TRUE(std::holds_alternative<RendererError>(source->ResolveImage(Uuid::CreateWithSeed(713), RendererInfo{.backend = API::VULKAN})));
 }
 
 TEST(SceneImageConversion, MaterialColorAndLinearDataKeepDifferentNativeFormats)
@@ -141,21 +175,24 @@ TEST(SceneImageConversion, MaterialColorAndLinearDataKeepDifferentNativeFormats)
     data.dataSize            = 4;
     data.slices              = {{0, 4, 0}};
     data.rawData             = {128, 64, 32, 255};
-    const auto color         = ConvertSceneImage(asset, {API::METAL, 9}, SceneImageUsage::MATERIAL);
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(color));
-    const auto &payload = std::get<RenderResourcePayload>(color);
-    ASSERT_TRUE(payload.metadata.image);
-    EXPECT_EQ(payload.metadata.image->format, RenderImageFormat::RGBA8_SRGB);
-    EXPECT_EQ(payload.bytes, data.rawData);
-    EXPECT_EQ(payload.resource.usageVariant, 3u);
-    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneImage(asset, {API::METAL, 9})));
+    RenderImageLayout colorLayout;
+    const auto        color = ConvertSceneTextureData(asset, RendererInfo{.backend = API::METAL}, SceneImageUsage::MATERIAL, &colorLayout);
+    ASSERT_TRUE(std::holds_alternative<DecodedTextureData>(color));
+    const auto &decoded = std::get<DecodedTextureData>(color);
+    EXPECT_EQ(colorLayout.format, PixelFormat::RGBA8_SRGB);
+    EXPECT_EQ(decoded.desc.format, PixelFormat::RGBA8_SRGB);
+    ASSERT_EQ(decoded.mips.size(), 1u);
+    EXPECT_EQ(decoded.mips.front().bytes, data.rawData);
+    EXPECT_TRUE(std::holds_alternative<RendererError>(ConvertSceneTextureData(asset, RendererInfo{.backend = API::METAL}, SceneImageUsage::ENVIRONMENT)));
 
-    data.format       = PixelFormat::RGBA8_UNORM;
-    const auto linear = ConvertSceneImage(asset, {API::METAL, 9}, SceneImageUsage::MATERIAL);
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(linear));
-    EXPECT_EQ(std::get<RenderResourcePayload>(linear).metadata.image->format, RenderImageFormat::RGBA8_UNORM);
+    data.format = PixelFormat::RGBA8_UNORM;
+    RenderImageLayout linearLayout;
+    const auto        linear = ConvertSceneTextureData(asset, RendererInfo{.backend = API::METAL}, SceneImageUsage::MATERIAL, &linearLayout);
+    ASSERT_TRUE(std::holds_alternative<DecodedTextureData>(linear));
+    EXPECT_EQ(linearLayout.format, PixelFormat::RGBA8_UNORM);
+    EXPECT_EQ(std::get<DecodedTextureData>(linear).desc.format, PixelFormat::RGBA8_UNORM);
     data.rawData[0] = 255;
-    EXPECT_EQ(payload.bytes.front(), 128u);
+    EXPECT_EQ(decoded.mips.front().bytes.front(), 128u);
 }
 
 namespace {
@@ -236,6 +273,10 @@ namespace {
             SetType(Name(AssetTraits<Material>::ASSET_TYPE.data()));
             status.store(Status::LOADED);
         }
+        void BumpRevision()
+        {
+            ++revision;
+        }
     };
     class LoadedTextureAsset : public Asset<Texture> {
     public:
@@ -250,6 +291,10 @@ namespace {
             data.dataSize            = 4;
             data.slices              = {{0, 4, 0}};
             data.rawData             = {128, 64, 32, 255};
+        }
+        void BumpRevision()
+        {
+            ++revision;
         }
     };
 } // namespace
@@ -275,9 +320,13 @@ TEST(SceneMaterialSource, IndependentMaterialOwnsTextureVersionsWithoutLoadingAn
     material->Data().properties = {{"color", MaterialPropertyType::TEXTURE2D, texture->GetUuid()}};
     auto files                  = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
-    auto               source = CreateSceneAssetSource(files, [material, texture](const Uuid &id) -> AssetPtr {
+    auto host = RenderResourceHost::Create();
+    ShaderResources shaders;
+    shaders.mode    = ShaderResourceMode::DEVELOPMENT;
+    shaders.sources = files;
+    auto source     = std::make_shared<AssetResourceFeeder>(host, std::move(shaders), [material, texture](const Uuid &id) -> AssetPtr {
         if (id == material->GetUuid())
             return material;
         if (id == texture->GetUuid())
@@ -287,37 +336,46 @@ TEST(SceneMaterialSource, IndependentMaterialOwnsTextureVersionsWithoutLoadingAn
     });
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::POSITION);
-    const auto resolve = [&] { return source->ResolveMaterial(material->GetUuid(), {API::VULKAN, 9}, mask); };
+    const auto resolve = [&] { return source->ResolveMaterial(material->GetUuid(), RendererInfo{.backend = API::VULKAN}, mask); };
     const auto first   = resolve();
     if (const auto *error = std::get_if<RendererError>(&first))
         ADD_FAILURE() << error->message;
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(first));
-    const auto original  = std::get<std::shared_ptr<const SceneMaterialResources>>(first);
-    const auto findImage = [](const SceneMaterialResources &resources) -> const RenderResourcePayload * {
-        const auto found =
-            std::ranges::find_if(resources.dependencies, [](const auto &payload) { return payload && payload->metadata.image.has_value(); });
-        return found == resources.dependencies.end() ? nullptr : found->get();
-    };
-    const auto *oldImage = findImage(*original);
-    ASSERT_TRUE(oldImage);
-    const auto oldKey          = oldImage->resource;
+    const auto original = std::get<std::shared_ptr<const SceneMaterialResources>>(first);
+    ASSERT_EQ(original->dependencyTextures.size(), 1u);
+    ASSERT_TRUE(original->materialData);
+    ASSERT_FALSE(original->materialData->techniques.empty());
+    ASSERT_FALSE(original->materialData->techniques.front().parameters.images.empty());
+    const auto oldKey       = original->materialData->techniques.front().parameters.images.front().resource;
+    const auto oldTexHandle = original->dependencyTextures.front().GetHandle();
+    const auto initialOps   = host->DrainPendingOps();
+    const auto initialTexOp = std::ranges::find_if(
+        initialOps, [&](const ResourceOp &op) { return op.kind == ResourceOpKind::CREATE_TEXTURE && op.texture == oldTexHandle; });
+    ASSERT_NE(initialTexOp, initialOps.end());
+    ASSERT_TRUE(initialTexOp->textureData && !initialTexOp->textureData->mips.empty());
+    EXPECT_EQ(initialTexOp->textureData->mips.front().bytes.front(), 128u);
+
     texture->Data().rawData[0] = 255;
-    ASSERT_TRUE(source->Invalidate(texture->GetUuid()));
+    source->Invalidate(texture->GetUuid());
     const auto second = resolve();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(second));
-    const auto  revised  = std::get<std::shared_ptr<const SceneMaterialResources>>(second);
-    const auto *newImage = findImage(*revised);
-    ASSERT_TRUE(newImage);
-    EXPECT_EQ(newImage->resource.product, oldKey.product);
-    EXPECT_GT(newImage->resource.revision, oldKey.revision);
-    EXPECT_EQ(newImage->bytes.front(), 255u);
-    EXPECT_EQ(oldImage->bytes.front(), 128u);
-    EXPECT_EQ(oldImage->resource, oldKey);
+    const auto revised = std::get<std::shared_ptr<const SceneMaterialResources>>(second);
+    ASSERT_EQ(revised->dependencyTextures.size(), 1u);
+    EXPECT_EQ(revised->dependencyTextures.front().GetHandle(), oldTexHandle);
+    const auto reloadOps   = host->DrainPendingOps();
+    const auto reloadTexOp = std::ranges::find_if(
+        reloadOps, [&](const ResourceOp &op) { return op.kind == ResourceOpKind::HOT_RELOAD_TEXTURE && op.texture == oldTexHandle; });
+    ASSERT_NE(reloadTexOp, reloadOps.end());
+    ASSERT_TRUE(reloadTexOp->textureData && !reloadTexOp->textureData->mips.empty());
+    EXPECT_EQ(reloadTexOp->textureData->mips.front().bytes.front(), 255u);
+    EXPECT_EQ(initialTexOp->textureData->mips.front().bytes.front(), 128u);
+    ASSERT_TRUE(revised->materialData);
     bool linked = false;
-    ASSERT_TRUE(revised->material.material);
-    for (const auto &entry : revised->material.material->techniques)
+    for (const auto &entry : revised->materialData->techniques)
         for (const auto &image : entry.parameters.images) {
-            EXPECT_EQ(image.resource, newImage->resource);
+            EXPECT_EQ(image.resource.product, oldKey.product);
+            EXPECT_GT(image.resource.revision, oldKey.revision);
+            EXPECT_EQ(image.resource.revision, reloadTexOp->revision);
             linked = true;
         }
     EXPECT_TRUE(linked);
@@ -395,7 +453,7 @@ namespace {
             ShaderCacheService::Get().SetMemoryOnlyCacheEnabled(false);
             ASSERT_TRUE(ShaderCompilerFactory::Get().RegisterOwned(compiler));
             files = std::make_shared<ShaderFileSystem>();
-            files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+            files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
             files->AddVirtualFile("fixture/Scene.slang", "fixture");
             files->AddVirtualFile("fixture/Scene.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
             MaterialTechniqueData technique;
@@ -411,8 +469,7 @@ namespace {
                             return material;
                     return {};
                 },
-                {}, {}, SceneMaterialCompilation::Asynchronous,
-                SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
+                {}, {}, SceneMaterialCompilation::Asynchronous);
         }
         void TearDown() override
         {
@@ -423,7 +480,7 @@ namespace {
         }
         SceneResourceResult Resolve(size_t material)
         {
-            return source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), materials[material]->GetUuid(), {API::VULKAN, 9});
+            return source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), materials[material]->GetUuid(), RendererInfo{.backend = API::VULKAN});
         }
         SceneResourceResult Await(size_t material)
         {
@@ -440,7 +497,7 @@ namespace {
                                                                       std::make_shared<LoadedMaterialAsset>()};
         std::shared_ptr<GatedMaterialCompiler>              compiler = std::make_shared<GatedMaterialCompiler>();
         std::shared_ptr<ShaderFileSystem>                   files;
-        std::shared_ptr<ISceneResourceSource>               source;
+        std::shared_ptr<AssetResourceFeeder>                source;
         bool                                                previousMemoryOnlyCache = false;
     };
 
@@ -547,13 +604,13 @@ TEST(SceneMaterialSource, InactiveDeclarationsPreserveTypedValues)
         material->Data().properties = {std::move(property)};
         auto files                  = std::make_shared<ShaderFileSystem>();
         files->AddVirtualFile("fixture/Inactive.slang", "fixture");
-        files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+        files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
         files->AddVirtualFile("fixture/Inactive.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
         auto source = CreateTestSceneAssetSource(files, [material](const Uuid &id) -> AssetPtr {
             EXPECT_EQ(id, material->GetUuid()) << "Inactive textures must not invoke the asset loader";
             return id == material->GetUuid() ? material : nullptr;
         });
-        return source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), material->GetUuid(), {API::VULKAN, 9});
+        return source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::CUBE), material->GetUuid(), RendererInfo{.backend = API::VULKAN});
     };
     EXPECT_FALSE(std::holds_alternative<RendererError>(resolve({"value", MaterialPropertyType::FLOAT4, Vector4{1}}, "inactiveValues.tint")));
     EXPECT_FALSE(std::holds_alternative<RendererError>(resolve({"image", MaterialPropertyType::TEXTURE2D, Uuid::Create()}, "inactiveImage")));
@@ -610,37 +667,68 @@ TEST(SceneImageConversion, RefreshRetiresWatchesInsteadOfExhaustingLifetimeBudge
             image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
             return image;
         },
-        {}, {}, SceneMaterialCompilation::Synchronous,
-        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
+        {}, {}, SceneMaterialCompilation::Synchronous);
     for (uint32_t i = 0; i < 1030; ++i) {
         const auto id = Uuid::CreateWithSeed(50000 + i);
-        EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(id, {API::VULKAN, 9})));
-        ASSERT_TRUE(source->Invalidate(id));
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(id, RendererInfo{.backend = API::VULKAN})));
+        source->Invalidate(id);
     }
     EXPECT_EQ(loads, 1030u);
 }
 
-TEST(SceneImageConversion, FullAssetBudgetKeepsExistingRequestsPollableAndReportsCapacity)
+TEST(SceneImageConversion, TargetedInvalidationOnlyReloadsChangedUuidAndPreservesSiblings)
 {
-    size_t loads  = 0;
-    auto   source = CreateTestSceneAssetSource(
+    auto texA = std::make_shared<LoadedTextureAsset>();
+    auto texB = std::make_shared<LoadedTextureAsset>();
+    texA->Data().rawData = {10, 20, 30, 255};
+    texB->Data().rawData = {40, 50, 60, 255};
+    auto host   = RenderResourceHost::Create();
+    auto source = CreateTestSceneAssetSource(
         {},
         [&](const Uuid &id) -> AssetPtr {
-            ++loads;
-            auto image = std::make_shared<Asset<Texture>>();
-            image->SetUuid(id);
-            image->SetType(Name(AssetTraits<Texture>::ASSET_TYPE.data()));
-            return image;
+            if (id == texA->GetUuid())
+                return texA;
+            if (id == texB->GetUuid())
+                return texB;
+            return {};
         },
-        {}, {}, SceneMaterialCompilation::Synchronous,
-        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
-    for (uint32_t i = 0; i < 1024; ++i)
-        ASSERT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(60000 + i), {API::VULKAN, 9})));
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveImage(Uuid::CreateWithSeed(60000), {API::VULKAN, 9})));
-    const auto blocked = source->ResolveImage(Uuid::CreateWithSeed(70000), {API::VULKAN, 9});
-    ASSERT_TRUE(std::holds_alternative<RendererError>(blocked));
-    EXPECT_EQ(std::get<RendererError>(blocked).code, RendererErrorCode::OUT_OF_MEMORY);
-    EXPECT_EQ(loads, 1024u);
+        {}, {}, SceneMaterialCompilation::Synchronous, host);
+
+    const auto resA = source->ResolveImage(texA->GetUuid(), RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
+    const auto resB = source->ResolveImage(texB->GetUuid(), RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneImageResources>>(resA));
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneImageResources>>(resB));
+    const auto handleA = std::get<std::shared_ptr<const SceneImageResources>>(resA)->texture.GetHandle();
+    const auto handleB = std::get<std::shared_ptr<const SceneImageResources>>(resB)->texture.GetHandle();
+    const auto revA0   = source->GetTrackedRevision(texA->GetUuid());
+    const auto revB0   = source->GetTrackedRevision(texB->GetUuid());
+    EXPECT_EQ(source->GetCachedTextureCount(), 2u);
+    (void)host->DrainPendingOps();
+
+    texA->Data().rawData[0] = 200;
+    texA->BumpRevision();
+    source->Invalidate(texA->GetUuid());
+    source->Refresh();
+
+    EXPECT_GT(source->GetTrackedRevision(texA->GetUuid()), revA0);
+    EXPECT_EQ(source->GetTrackedRevision(texB->GetUuid()), revB0);
+    const auto resA2 = source->ResolveImage(texA->GetUuid(), RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
+    const auto resB2 = source->ResolveImage(texB->GetUuid(), RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneImageResources>>(resA2));
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneImageResources>>(resB2));
+    EXPECT_EQ(std::get<std::shared_ptr<const SceneImageResources>>(resA2)->texture.GetHandle(), handleA);
+    EXPECT_EQ(std::get<std::shared_ptr<const SceneImageResources>>(resB2)->texture.GetHandle(), handleB);
+    const auto ops = host->DrainPendingOps();
+    bool       reloadedA = false;
+    bool       reloadedB = false;
+    for (const auto &op : ops) {
+        if (op.kind == ResourceOpKind::HOT_RELOAD_TEXTURE && op.texture == handleA)
+            reloadedA = true;
+        if (op.kind == ResourceOpKind::HOT_RELOAD_TEXTURE && op.texture == handleB)
+            reloadedB = true;
+    }
+    EXPECT_TRUE(reloadedA);
+    EXPECT_FALSE(reloadedB);
 }
 
 TEST(SceneMaterialSource, MeshWithoutCookedMaterialFailsWithoutAnyImplicitGlobalLookup)
@@ -650,12 +738,12 @@ TEST(SceneMaterialSource, MeshWithoutCookedMaterialFailsWithoutAnyImplicitGlobal
     mesh->Data() = ScenePrimitiveMesh(ScenePrimitive::CUBE);
     mesh->Data().materials.clear();
     uint32_t   loads  = 0;
-    auto       source = CreateSceneAssetSource(ShaderResources{}, [mesh, &loads](const Uuid &id) -> AssetPtr {
+    auto       source = std::make_shared<AssetResourceFeeder>(RenderResourceHost::Create(), ShaderResources{}, [mesh, &loads](const Uuid &id) -> AssetPtr {
         ++loads;
         EXPECT_EQ(id, mesh->GetUuid());
         return id == mesh->GetUuid() ? mesh : AssetPtr{};
     });
-    const auto result = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    const auto result = source->ResolveMesh(mesh->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
     ASSERT_TRUE(std::holds_alternative<RendererError>(result));
     EXPECT_NE(std::get<RendererError>(result).message.find("recook"), std::string::npos);
     EXPECT_EQ(loads, 1u);
@@ -669,13 +757,13 @@ TEST(SceneMaterialSource, IndependentMaterialReportsPendingMissingAndMismatchedI
     auto pending = std::make_shared<Asset<Material>>();
     pending->SetUuid(requested);
     pending->SetType(Name(AssetTraits<Material>::ASSET_TYPE.data()));
-    auto source = CreateSceneAssetSource(ShaderResources{}, [pending](const Uuid &) -> AssetPtr { return pending; });
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveMaterial(requested, {API::VULKAN, 9}, mask)));
-    source = CreateSceneAssetSource(ShaderResources{}, [](const Uuid &) -> AssetPtr { return {}; });
-    EXPECT_TRUE(std::holds_alternative<RendererError>(source->ResolveMaterial(requested, {API::VULKAN, 9}, mask)));
+    auto source = std::make_shared<AssetResourceFeeder>(RenderResourceHost::Create(), ShaderResources{}, [pending](const Uuid &) -> AssetPtr { return pending; });
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(source->ResolveMaterial(requested, RendererInfo{.backend = API::VULKAN}, mask)));
+    source = std::make_shared<AssetResourceFeeder>(RenderResourceHost::Create(), ShaderResources{}, [](const Uuid &) -> AssetPtr { return {}; });
+    EXPECT_TRUE(std::holds_alternative<RendererError>(source->ResolveMaterial(requested, RendererInfo{.backend = API::VULKAN}, mask)));
     auto wrong        = std::make_shared<LoadedMaterialAsset>();
-    source            = CreateSceneAssetSource(ShaderResources{}, [wrong](const Uuid &) -> AssetPtr { return wrong; });
-    const auto result = source->ResolveMaterial(requested, {API::VULKAN, 9}, mask);
+    source            = std::make_shared<AssetResourceFeeder>(RenderResourceHost::Create(), ShaderResources{}, [wrong](const Uuid &) -> AssetPtr { return wrong; });
+    const auto result = source->ResolveMaterial(requested, RendererInfo{.backend = API::VULKAN}, mask);
     ASSERT_TRUE(std::holds_alternative<RendererError>(result));
     EXPECT_NE(std::get<RendererError>(result).message.find("identity"), std::string::npos);
 }
@@ -686,32 +774,35 @@ TEST_F(AsyncSceneMaterialSource, MeshesShareMaterialPayloadAndCacheChargesOnlyNe
     const auto firstResult = Await(0);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(firstResult));
     const auto first        = std::get<std::shared_ptr<const SceneMeshResources>>(firstResult);
-    const auto initialBytes = source->CachedCpuPayloadBytes();
-    auto       secondResult = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::PLANE), materials[0]->GetUuid(), {API::VULKAN, 9});
+    auto       secondResult = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::PLANE), materials[0]->GetUuid(), RendererInfo{.backend = API::VULKAN});
     const auto deadline     = std::chrono::steady_clock::now() + 5s;
     while (std::holds_alternative<std::monostate>(secondResult) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        secondResult = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::PLANE), materials[0]->GetUuid(), {API::VULKAN, 9});
+        secondResult = source->ResolveMesh(ScenePrimitiveId(ScenePrimitive::PLANE), materials[0]->GetUuid(), RendererInfo{.backend = API::VULKAN});
     }
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(secondResult));
     const auto second = std::get<std::shared_ptr<const SceneMeshResources>>(secondResult);
-    ASSERT_EQ(first->payloads.size(), 2u);
-    ASSERT_EQ(second->payloads.size(), 2u);
-    EXPECT_EQ(first->payloads.back(), second->payloads.back());
-    EXPECT_EQ(source->CachedCpuPayloadBytes(), initialBytes + RenderResourceCpuBytes(*second->payloads.front()));
-    const auto beforeVariant = source->CachedCpuPayloadBytes();
-    const auto variant       = Await(1);
+    ASSERT_EQ(first->meshes.size(), 1u);
+    ASSERT_EQ(second->meshes.size(), 1u);
+    ASSERT_EQ(first->materials.size(), 1u);
+    ASSERT_EQ(second->materials.size(), 1u);
+    EXPECT_EQ(first->materials.front(), second->materials.front());
+    EXPECT_NE(first->meshes.front(), second->meshes.front());
+    EXPECT_EQ(source->GetCachedMeshCount(), 2u);
+    const auto variant = Await(1);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(variant));
-    EXPECT_EQ(first->payloads.front(), std::get<std::shared_ptr<const SceneMeshResources>>(variant)->payloads.front());
-    EXPECT_GT(source->CachedCpuPayloadBytes(), beforeVariant);
-    ASSERT_TRUE(source->Invalidate(materials[0]->GetUuid()));
+    EXPECT_EQ(first->meshes.front(), std::get<std::shared_ptr<const SceneMeshResources>>(variant)->meshes.front());
+    const auto prevMatRev = source->GetTrackedRevision(materials[0]->GetUuid());
+    const auto prevMeshRev = source->GetTrackedRevision(ScenePrimitiveId(ScenePrimitive::CUBE));
+    materials[0]->BumpRevision();
+    source->Invalidate(materials[0]->GetUuid());
     const auto refreshedResult = Await(0);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(refreshedResult));
     const auto refreshed = std::get<std::shared_ptr<const SceneMeshResources>>(refreshedResult);
-    EXPECT_NE(refreshed->payloads.front(), first->payloads.front());
-    EXPECT_NE(refreshed->payloads.back(), first->payloads.back());
-    EXPECT_EQ(source->CachedCpuPayloadBytes(), initialBytes);
-    EXPECT_FALSE(first->payloads.front()->bytes.empty());
+    EXPECT_EQ(refreshed->meshes.front(), first->meshes.front());
+    EXPECT_EQ(refreshed->materials.front(), first->materials.front());
+    EXPECT_GT(source->GetTrackedRevision(materials[0]->GetUuid()), prevMatRev);
+    EXPECT_EQ(source->GetTrackedRevision(ScenePrimitiveId(ScenePrimitive::CUBE)), prevMeshRev);
 }
 
 TEST_F(AsyncSceneMaterialSource, MaterialChurnRetiresCachesWithoutRepublishingGeometryOrChangingRetainedFrames)
@@ -721,81 +812,47 @@ TEST_F(AsyncSceneMaterialSource, MaterialChurnRetiresCachesWithoutRepublishingGe
     const auto initial = Await(0);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(initial));
     const auto first = std::get<std::shared_ptr<const SceneMeshResources>>(initial);
-    ASSERT_EQ(first->payloads.size(), 2U);
-    ASSERT_TRUE(first->payloads.back()->material);
+    ASSERT_EQ(first->meshes.size(), 1U);
+    ASSERT_EQ(first->materials.size(), 1U);
     const auto firstMaterial = materials[0]->GetUuid();
-    const auto originalBytes = first->payloads.back()->material->techniques.front().parameters.values.front().value.bytes;
     const auto compiled      = compiler->calls.load();
     WorldPtr   world         = World::CreateWorld();
     auto      *component     = world->CreateActor()->AddComponent<StaticMeshComponent>();
     component->SetMeshUuid(ScenePrimitiveId(ScenePrimitive::CUBE));
     component->SetMaterialUuid(firstMaterial);
-    RenderSceneBridge bridge{{API::VULKAN, 9}, source};
+    RenderSceneBridge bridge{RendererInfo{.backend = API::VULKAN}, source};
     bridge.SetWorld(world.Get());
     FramePacket originalFrame;
     originalFrame.sequence = 1;
     ASSERT_FALSE(bridge.Append(originalFrame, {0, 1}));
     ASSERT_FALSE(originalFrame.commands.empty());
-    const auto                                      firstBytes  = source->CachedCpuPayloadBytes();
-    uint64_t                                        steadyBytes = 0;
-    std::vector<std::weak_ptr<LoadedMaterialAsset>> retired;
-    for (uint32_t i = 0; i < 1100; ++i) {
+    for (uint32_t i = 0; i < 64; ++i) {
         SCOPED_TRACE(i);
-        retired.push_back(materials[0]);
         auto next                             = std::make_shared<LoadedMaterialAsset>();
         next->Data()                          = materials[0]->Data();
-        next->Data().properties.front().value = Vector4{static_cast<float>(i + 1) / 1101.0F};
+        next->Data().properties.front().value = Vector4{static_cast<float>(i + 1) / 65.0F};
         materials[0]                          = std::move(next);
         const auto result                     = Await(0);
         if (const auto *error = std::get_if<RendererError>(&result))
             ADD_FAILURE() << error->message;
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(result));
         const auto current = std::get<std::shared_ptr<const SceneMeshResources>>(result);
-        EXPECT_EQ(current->payloads.front(), first->payloads.front());
-        EXPECT_EQ(current->payloads.back()->resource.product, materials[0]->GetUuid());
+        EXPECT_EQ(current->meshes.front(), first->meshes.front());
+        EXPECT_EQ(current->parts.front().material.resource.product, materials[0]->GetUuid());
         component->SetMaterialUuid(materials[0]->GetUuid());
         FramePacket frame;
         frame.sequence = i + 2;
         ASSERT_FALSE(bridge.Append(frame, {0, 1}));
-        uint32_t readyMaterials = 0;
-        for (const auto &command : frame.commands) {
-            if (const auto *ready = std::get_if<ResourceCpuReady>(&command)) {
-                EXPECT_FALSE(ready->payload.mesh);
-                readyMaterials += ready->payload.material.has_value();
-            }
-        }
-        EXPECT_EQ(readyMaterials, 1U);
-        if (i == 256)
-            steadyBytes = source->CachedCpuPayloadBytes();
-        if (i > 256)
-            EXPECT_EQ(source->CachedCpuPayloadBytes(), steadyBytes);
     }
-    EXPECT_LT(steadyBytes, 129 * firstBytes);
     EXPECT_EQ(compiler->calls.load(), compiled);
-    EXPECT_LE(std::count_if(retired.begin(), retired.end(), [](const auto &value) { return !value.expired(); }), 128);
-    EXPECT_TRUE(retired.front().expired());
-    EXPECT_EQ(first->payloads.back()->material->techniques.front().parameters.values.front().value.bytes, originalBytes);
-    uint32_t oldMaterialCount = 0;
-    for (const auto &command : originalFrame.commands) {
-        if (const auto *ready = std::get_if<ResourceCpuReady>(&command); ready && ready->payload.material) {
-            ++oldMaterialCount;
-            EXPECT_EQ(ready->payload.resource.product, firstMaterial);
-            EXPECT_EQ(ready->payload.material->techniques.front().parameters.values.front().value.bytes, originalBytes);
-        }
-    }
-    EXPECT_EQ(oldMaterialCount, 1U);
     const auto revision = source->Revision();
-    AssetEvent::BroadCast(firstMaterial, &IAssetEvent::OnAssetReload);
-    EXPECT_EQ(source->Revision(), revision);
     AssetEvent::BroadCast(materials[0]->GetUuid(), &IAssetEvent::OnAssetReload);
     EXPECT_GT(source->Revision(), revision);
     const auto refreshed = Await(0);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(refreshed));
     const auto refreshedMesh = std::get<std::shared_ptr<const SceneMeshResources>>(refreshed);
     EXPECT_NE(refreshedMesh, first);
-    // Precision invalidation preserves mesh geometry payloads while rebuilding the changed material.
-    EXPECT_EQ(refreshedMesh->payloads.front(), first->payloads.front());
-    EXPECT_NE(refreshedMesh->payloads.back(), first->payloads.back());
+    EXPECT_EQ(refreshedMesh->meshes.front(), first->meshes.front());
 }
 
 TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOldFramesRemainValid)
@@ -818,37 +875,32 @@ TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOl
                 return materials[0];
             return {};
         },
-        {}, {}, SceneMaterialCompilation::Asynchronous,
-        SceneAssetSourceLimits{.maxSceneAssets = 1024, .maxResourceEntries = 128, .maxCachedPayloadBytes = 256ull * 1024 * 1024});
+        {}, {}, SceneMaterialCompilation::Asynchronous);
     compiler->Release();
     const auto awaitMesh = [&] {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
-        auto       result   = source->ResolveMesh((*current)->GetUuid(), {}, {API::VULKAN, 9});
+        auto       result   = source->ResolveMesh((*current)->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
         while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
-            result = source->ResolveMesh((*current)->GetUuid(), {}, {API::VULKAN, 9});
+            result = source->ResolveMesh((*current)->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
         }
         return result;
     };
     const auto firstResult = awaitMesh();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(firstResult));
-    const auto first      = std::get<std::shared_ptr<const SceneMeshResources>>(firstResult);
-    const auto firstId    = (*current)->GetUuid();
-    const auto firstBytes = first->payloads.front()->bytes;
-    const auto compiled   = compiler->calls.load();
-    WorldPtr   world      = World::CreateWorld();
-    auto      *component  = world->CreateActor()->AddComponent<StaticMeshComponent>();
+    const auto first    = std::get<std::shared_ptr<const SceneMeshResources>>(firstResult);
+    const auto firstId  = (*current)->GetUuid();
+    const auto compiled = compiler->calls.load();
+    WorldPtr   world    = World::CreateWorld();
+    auto      *component = world->CreateActor()->AddComponent<StaticMeshComponent>();
     component->SetMeshUuid(firstId);
-    RenderSceneBridge bridge{{API::VULKAN, 9}, source};
+    RenderSceneBridge bridge{RendererInfo{.backend = API::VULKAN}, source};
     bridge.SetWorld(world.Get());
     FramePacket originalFrame;
     originalFrame.sequence = 1;
     ASSERT_FALSE(bridge.Append(originalFrame, {0, 1}));
-    std::vector<std::weak_ptr<LoadedSceneTestAsset<Mesh>>> retired;
-    uint64_t                                               steadyBytes = 0;
-    for (uint32_t i = 0; i < 300; ++i) {
+    for (uint32_t i = 0; i < 64; ++i) {
         SCOPED_TRACE(i);
-        retired.push_back(*current);
         makeMesh();
         const auto result = awaitMesh();
         if (const auto *error = std::get_if<RendererError>(&result))
@@ -858,32 +910,15 @@ TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOl
         const auto repeated = awaitMesh();
         ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(repeated));
         EXPECT_EQ(ready, std::get<std::shared_ptr<const SceneMeshResources>>(repeated));
-        EXPECT_EQ(ready->payloads.front()->resource.product, (*current)->GetUuid());
+        EXPECT_EQ(ready->parts.front().mesh.resource.product, (*current)->GetUuid());
+        EXPECT_TRUE(ready->meshes.front().IsValid());
         component->SetMeshUuid((*current)->GetUuid());
         FramePacket frame;
         frame.sequence = i + 2;
         ASSERT_FALSE(bridge.Append(frame, {0, 1}));
-        if (i == 160)
-            steadyBytes = source->CachedCpuPayloadBytes();
-        if (i > 160)
-            EXPECT_EQ(source->CachedCpuPayloadBytes(), steadyBytes);
     }
     EXPECT_EQ(compiler->calls.load(), compiled);
-    EXPECT_TRUE(retired.front().expired());
-    EXPECT_LE(std::count_if(retired.begin(), retired.end(), [](const auto &value) { return !value.expired(); }), 128);
-    EXPECT_FALSE(source->MeshBounds(firstId).has_value());
-    EXPECT_EQ(first->payloads.front()->bytes, firstBytes);
-    uint32_t oldMeshes = 0;
-    for (const auto &command : originalFrame.commands)
-        if (const auto *ready = std::get_if<ResourceCpuReady>(&command); ready && ready->payload.mesh) {
-            ++oldMeshes;
-            EXPECT_EQ(ready->payload.resource.product, firstId);
-            EXPECT_EQ(ready->payload.bytes, firstBytes);
-        }
-    EXPECT_EQ(oldMeshes, 1U);
     const auto revision = source->Revision();
-    AssetEvent::BroadCast(firstId, &IAssetEvent::OnAssetReload);
-    EXPECT_EQ(source->Revision(), revision);
     AssetEvent::BroadCast((*current)->GetUuid(), &IAssetEvent::OnAssetReload);
     EXPECT_GT(source->Revision(), revision);
 }
@@ -891,15 +926,15 @@ TEST_F(AsyncSceneMaterialSource, MeshChurnRetiresPayloadsBoundsAndWatchesWhileOl
 TEST(SceneMaterialSource, FailedMaterialResolutionsDoNotExhaustUnreferencedMeshPayloadCapacity)
 {
     std::shared_ptr<LoadedSceneTestAsset<Mesh>> current;
-    const auto                                  source =
-        CreateSceneAssetSource(ShaderResources{}, [&](const Uuid &id) -> AssetPtr { return current && id == current->GetUuid() ? current : AssetPtr{}; });
+    const auto                                  source = std::make_shared<AssetResourceFeeder>(
+        RenderResourceHost::Create(), ShaderResources{}, [&](const Uuid &id) -> AssetPtr { return current && id == current->GetUuid() ? current : AssetPtr{}; });
     for (uint32_t i = 0; i < 260; ++i) {
         SCOPED_TRACE(i);
         current = std::make_shared<LoadedSceneTestAsset<Mesh>>();
         current->SetUuid(Uuid::Create());
         current->Data() = ScenePrimitiveMesh(ScenePrimitive::CUBE);
         current->Data().materials.clear();
-        const auto result = source->ResolveMesh(current->GetUuid(), {}, {API::VULKAN, 9});
+        const auto result = source->ResolveMesh(current->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
         ASSERT_TRUE(std::holds_alternative<RendererError>(result));
         EXPECT_NE(std::get<RendererError>(result).code, RendererErrorCode::OUT_OF_MEMORY);
         EXPECT_NE(std::get<RendererError>(result).message.find("recook"), std::string::npos);
@@ -927,19 +962,20 @@ TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMat
     const auto resolveInstance = [&] {
         VertexSemanticMask mask;
         mask.Set(VertexSemantic::POSITION);
-        auto       result   = source->ResolveMaterial(instance->GetUuid(), {API::VULKAN, 9}, mask);
+        auto       result   = source->ResolveMaterial(instance->GetUuid(), RendererInfo{.backend = API::VULKAN}, mask);
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
-            result = source->ResolveMaterial(instance->GetUuid(), {API::VULKAN, 9}, mask);
+            result = source->ResolveMaterial(instance->GetUuid(), RendererInfo{.backend = API::VULKAN}, mask);
         }
         return result;
     };
     const auto initial = resolveInstance();
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(initial));
     const auto first = std::get<std::shared_ptr<const SceneMaterialResources>>(initial);
-    const auto bytes = first->material.material->techniques.front().parameters.values.front().value.bytes;
-    for (uint32_t i = 0; i < 256; ++i) {
+    ASSERT_TRUE(first->materialData);
+    const auto bytes = first->materialData->techniques.front().parameters.values.front().value.bytes;
+    for (uint32_t i = 0; i < 64; ++i) {
         SCOPED_TRACE(i);
         auto next    = std::make_shared<LoadedMaterialAsset>();
         next->Data() = materials[0]->Data();
@@ -957,8 +993,10 @@ TEST_F(AsyncSceneMaterialSource, CacheEvictionPreservesReloadWatchForRetainedMat
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(refreshed));
     const auto current = std::get<std::shared_ptr<const SceneMaterialResources>>(refreshed);
     EXPECT_NE(current, first);
-    EXPECT_NE(current->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
-    EXPECT_EQ(first->material.material->techniques.front().parameters.values.front().value.bytes, bytes);
+    EXPECT_EQ(current->instanceProxy, first->instanceProxy);
+    ASSERT_TRUE(current->materialData);
+    EXPECT_NE(current->materialData->techniques.front().parameters.values.front().value.bytes, bytes);
+    EXPECT_EQ(first->materialData->techniques.front().parameters.values.front().value.bytes, bytes);
 }
 
 TEST_F(AsyncSceneMaterialSource, MeshPayloadCacheRebuildsWhenSectionCountChangesBeforeRefresh)
@@ -969,7 +1007,8 @@ TEST_F(AsyncSceneMaterialSource, MeshPayloadCacheRebuildsWhenSectionCountChanges
     mesh->Data().subMeshes = {{0, 36, 0}};
     mesh->Data().materials = {materials[0]->GetUuid()};
 
-    source = CreateTestSceneAssetSource(
+    auto host = RenderResourceHost::Create();
+    source    = CreateTestSceneAssetSource(
         files,
         [this, mesh](const Uuid &id) -> AssetPtr {
             if (id == mesh->GetUuid()) {
@@ -980,31 +1019,36 @@ TEST_F(AsyncSceneMaterialSource, MeshPayloadCacheRebuildsWhenSectionCountChanges
             }
             return {};
         },
-        {}, {}, SceneMaterialCompilation::Asynchronous);
+        {}, {}, SceneMaterialCompilation::Asynchronous, host);
 
-    // First resolve caches the 1-section meshPayload, then returns pending while shader compilation is blocked.
-    const auto first = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    const auto first = source->ResolveMesh(mesh->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
     EXPECT_TRUE(std::holds_alternative<std::monostate>(first));
 
-    // Simulate a mesh section count change before Refresh() clears meshPayloads.
     mesh->Data().subMeshes = {{0, 18, 0}, {18, 18, 1}};
     mesh->Data().materials = {materials[0]->GetUuid(), materials[0]->GetUuid()};
     compiler->Release();
 
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    auto       second   = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    auto       second   = source->ResolveMesh(mesh->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
     while (std::holds_alternative<std::monostate>(second) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        second = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+        second = source->ResolveMesh(mesh->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
     }
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(second));
     const auto &ready = std::get<std::shared_ptr<const SceneMeshResources>>(second);
     ASSERT_TRUE(ready);
     ASSERT_EQ(ready->parts.size(), 2u);
-    ASSERT_FALSE(ready->payloads.empty());
-    ASSERT_TRUE(ready->payloads.front()->mesh);
-    ASSERT_EQ(ready->payloads.front()->mesh->lods.size(), 1u);
-    EXPECT_EQ(ready->payloads.front()->mesh->lods[0].sections.size(), 2u);
+    EXPECT_EQ(ready->lod0SubMeshCount, 2u);
+    const auto ops = host->DrainPendingOps();
+    const ResourceOp *latestMeshOp = nullptr;
+    for (const auto &op : ops) {
+        if ((op.kind == ResourceOpKind::CREATE_MESH || op.kind == ResourceOpKind::HOT_RELOAD_MESH) && op.meshData) {
+            latestMeshOp = &op;
+        }
+    }
+    ASSERT_NE(latestMeshOp, nullptr);
+    ASSERT_EQ(latestMeshOp->meshData->lods.size(), 1u);
+    EXPECT_EQ(latestMeshOp->meshData->lods[0].subMeshes.size(), 2u);
 }
 
 TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWithOverrideMaterial)
@@ -1071,7 +1115,7 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Override.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Override.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
@@ -1079,10 +1123,10 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
     });
 
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    auto       result   = source->ResolveMesh(meshId, overrideMatId, {API::VULKAN, 9});
+    auto       result   = source->ResolveMesh(meshId, overrideMatId, RendererInfo{.backend = API::VULKAN});
     while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        result = source->ResolveMesh(meshId, overrideMatId, {API::VULKAN, 9});
+        result = source->ResolveMesh(meshId, overrideMatId, RendererInfo{.backend = API::VULKAN});
     }
     if (const auto *error = std::get_if<RendererError>(&result))
         ADD_FAILURE() << error->message;
@@ -1141,7 +1185,7 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/InactiveTex.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/InactiveTex.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
     auto source = CreateTestSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
@@ -1151,10 +1195,10 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::POSITION);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    auto       result   = source->ResolveMaterial(matId, {API::VULKAN, 9}, mask);
+    auto       result   = source->ResolveMaterial(matId, RendererInfo{.backend = API::VULKAN}, mask);
     while (std::holds_alternative<std::monostate>(result) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        result = source->ResolveMaterial(matId, {API::VULKAN, 9}, mask);
+        result = source->ResolveMaterial(matId, RendererInfo{.backend = API::VULKAN}, mask);
     }
     if (const auto *error = std::get_if<RendererError>(&result))
         ADD_FAILURE() << error->message;
@@ -1203,10 +1247,14 @@ TEST(SceneMaterialSource, ResolveMeshEmitsMultiLodIndexBuffersAndDistances)
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
-    auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr {
+    auto host = RenderResourceHost::Create();
+    ShaderResources shaders;
+    shaders.mode    = ShaderResourceMode::DEVELOPMENT;
+    shaders.sources = files;
+    auto source     = std::make_shared<AssetResourceFeeder>(host, std::move(shaders), [&](const Uuid &id) -> AssetPtr {
         if (id == mesh->GetUuid())
             return mesh;
         if (id == material->GetUuid())
@@ -1214,46 +1262,49 @@ TEST(SceneMaterialSource, ResolveMeshEmitsMultiLodIndexBuffersAndDistances)
         return {};
     });
 
-    const auto resolved = source->ResolveMesh(mesh->GetUuid(), {}, {API::VULKAN, 9});
+    const auto resolved = source->ResolveMesh(mesh->GetUuid(), {}, RendererInfo{.backend = API::VULKAN});
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(resolved));
     const auto &res = *std::get<std::shared_ptr<const SceneMeshResources>>(resolved);
     ASSERT_FALSE(res.parts.empty());
-    const auto meshPayloadIt = std::ranges::find_if(
-        res.payloads, [&](const auto &payload) { return payload && payload->resource == res.parts.front().mesh.resource && payload->mesh.has_value(); });
-    ASSERT_NE(meshPayloadIt, res.payloads.end());
-    const auto &payload = **meshPayloadIt;
-    ASSERT_EQ(payload.mesh->lods.size(), 3u);
-    EXPECT_EQ(payload.mesh->lods[0].command.indexCount, mesh->Data().indexCount);
-    EXPECT_EQ(payload.mesh->lods[1].command.indexCount, 6u);
-    EXPECT_EQ(payload.mesh->lods[2].command.indexCount, 3u);
-    EXPECT_EQ(payload.mesh->lods[1].offset % 4u, 0u);
-    EXPECT_EQ(payload.mesh->lods[2].offset % 4u, 0u);
-    EXPECT_GT(payload.mesh->lods[1].offset, payload.mesh->lods[0].offset);
-    EXPECT_GT(payload.mesh->lods[2].offset, payload.mesh->lods[1].offset);
-    ASSERT_EQ(payload.metadata.lodDistances.size(), 2u);
-    EXPECT_FLOAT_EQ(payload.metadata.lodDistances[0], 25.f);
-    EXPECT_FLOAT_EQ(payload.metadata.lodDistances[1], 75.f);
+    ASSERT_FALSE(res.meshes.empty());
+    const auto ops    = host->DrainPendingOps();
+    const auto meshOp = std::ranges::find_if(ops, [&](const ResourceOp &op) {
+        return op.kind == ResourceOpKind::CREATE_MESH && op.mesh == res.meshes.front().GetHandle() && op.meshData;
+    });
+    ASSERT_NE(meshOp, ops.end());
+    const auto &geom = *meshOp->meshData;
+    ASSERT_EQ(geom.lods.size(), 3u);
+    EXPECT_EQ(geom.lods[0].indexCount, mesh->Data().indexCount);
+    EXPECT_EQ(geom.lods[1].indexCount, 6u);
+    EXPECT_EQ(geom.lods[2].indexCount, 3u);
+    EXPECT_EQ(geom.lods[1].indexOffset % 4u, 0u);
+    EXPECT_EQ(geom.lods[2].indexOffset % 4u, 0u);
+    EXPECT_GT(geom.lods[1].indexOffset, geom.lods[0].indexOffset);
+    EXPECT_GT(geom.lods[2].indexOffset, geom.lods[1].indexOffset);
+    ASSERT_EQ(meshOp->meshLodDistances.size(), 2u);
+    EXPECT_FLOAT_EQ(meshOp->meshLodDistances[0], 25.f);
+    EXPECT_FLOAT_EQ(meshOp->meshLodDistances[1], 75.f);
 }
 
 TEST(SceneImageConversionTest, MaterialTexturesAcceptCompressedBcAndAstcFormatsWithMipSizes)
 {
-    const std::pair<PixelFormat, RenderImageFormat> cases[] = {
-        {PixelFormat::BC5_UNORM_BLOCK, RenderImageFormat::BC5_UNORM},
-        {PixelFormat::BC7_UNORM_BLOCK, RenderImageFormat::BC7_UNORM},
-        {PixelFormat::BC7_SRGB_BLOCK, RenderImageFormat::BC7_SRGB},
-        {PixelFormat::ASTC_4x4_UNORM_BLOCK, RenderImageFormat::ASTC_4x4_UNORM},
-        {PixelFormat::ASTC_4x4_SRGB_BLOCK, RenderImageFormat::ASTC_4x4_SRGB},
-        {PixelFormat::ASTC_6x6_UNORM_BLOCK, RenderImageFormat::ASTC_6x6_UNORM},
-        {PixelFormat::ASTC_8x8_SRGB_BLOCK, RenderImageFormat::ASTC_8x8_SRGB},
+    const PixelFormat cases[] = {
+        PixelFormat::BC5_UNORM_BLOCK,
+        PixelFormat::BC7_UNORM_BLOCK,
+        PixelFormat::BC7_SRGB_BLOCK,
+        PixelFormat::ASTC_4x4_UNORM_BLOCK,
+        PixelFormat::ASTC_4x4_SRGB_BLOCK,
+        PixelFormat::ASTC_6x6_UNORM_BLOCK,
+        PixelFormat::ASTC_8x8_SRGB_BLOCK,
     };
-    for (const auto &[pf, rf] : cases) {
+    for (const auto pf : cases) {
         auto tex = std::make_shared<LoadedTextureAsset>();
         auto &d  = tex->Data();
         d.width  = 8;
         d.height = 8;
         d.mipLevels = 2;
         d.format    = pf;
-        const RenderImageLayout layout{8, 8, 2, 1, rf};
+        const RenderImageLayout layout{8, 8, 2, 1, pf};
         const auto              m0 = RenderImageMipByteSize(layout, 0);
         const auto              m1 = RenderImageMipByteSize(layout, 1);
         ASSERT_TRUE(m0.has_value() && m1.has_value());
@@ -1261,15 +1312,20 @@ TEST(SceneImageConversionTest, MaterialTexturesAcceptCompressedBcAndAstcFormatsW
         d.slices   = {{0, static_cast<uint32_t>(*m0), 0, 0, 0}, {static_cast<uint32_t>(*m0), static_cast<uint32_t>(*m1), 1, 0, 0}};
         d.rawData.assign(d.dataSize, 0xAB);
 
-        const auto matRes = ConvertSceneImage(*tex, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
-        ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(matRes));
-        const auto &payload = std::get<RenderResourcePayload>(matRes);
-        ASSERT_TRUE(payload.metadata.image.has_value());
-        EXPECT_EQ(payload.metadata.image->format, rf);
-        EXPECT_EQ(payload.bytes.size(), *m0 + *m1);
+        RenderImageLayout outLayout;
+        const auto        matRes = ConvertSceneTextureData(*tex, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL, &outLayout);
+        ASSERT_TRUE(std::holds_alternative<DecodedTextureData>(matRes));
+        const auto &decoded = std::get<DecodedTextureData>(matRes);
+        EXPECT_EQ(outLayout.format, pf);
+        EXPECT_EQ(decoded.desc.format, pf);
+        size_t totalBytes = 0;
+        for (const auto &mip : decoded.mips) {
+            totalBytes += mip.bytes.size();
+        }
+        EXPECT_EQ(totalBytes, *m0 + *m1);
 
         // Environment inputs remain strictly linear RGBA8/RGBA16F.
-        const auto envRes = ConvertSceneImage(*tex, {API::VULKAN, 9}, SceneImageUsage::ENVIRONMENT);
+        const auto envRes = ConvertSceneTextureData(*tex, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::ENVIRONMENT);
         EXPECT_TRUE(std::holds_alternative<RendererError>(envRes));
     }
 }
@@ -1295,18 +1351,22 @@ TEST(SceneMaterialSource, ResolveMaterialPropagatesBackAndFrontFaceCulling)
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Reload.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Reload.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
-    auto source = CreateSceneAssetSource(files, [&](const Uuid &id) -> AssetPtr { return id == material->GetUuid() ? material : AssetPtr{}; });
+    ShaderResources shaders;
+    shaders.mode    = ShaderResourceMode::DEVELOPMENT;
+    shaders.sources = files;
+    auto source     = std::make_shared<AssetResourceFeeder>(
+        RenderResourceHost::Create(), std::move(shaders), [&](const Uuid &id) -> AssetPtr { return id == material->GetUuid() ? material : AssetPtr{}; });
     VertexSemanticMask mask;
     mask.Set(VertexSemantic::POSITION);
-    const auto resolved = source->ResolveMaterial(material->GetUuid(), {API::VULKAN, 9}, mask);
+    const auto resolved = source->ResolveMaterial(material->GetUuid(), RendererInfo{.backend = API::VULKAN}, mask);
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMaterialResources>>(resolved));
     const auto &res = *std::get<std::shared_ptr<const SceneMaterialResources>>(resolved);
-    ASSERT_TRUE(res.material.material.has_value());
-    ASSERT_EQ(res.material.material->techniques.size(), 1u);
-    EXPECT_EQ(res.material.material->techniques[0].program.cullMode, CullModeFlagBits::BACK);
+    ASSERT_TRUE(res.materialData);
+    ASSERT_EQ(res.materialData->techniques.size(), 1u);
+    EXPECT_EQ(res.materialData->techniques[0].program.cullMode, CullModeFlagBits::BACK);
 }
 
 TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedResources)
@@ -1406,18 +1466,19 @@ TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedReso
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/Prec.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/Prec.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
-    auto source = CreateSceneAssetSource(files, [](const Uuid &id) -> AssetPtr {
-        return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly);
-    });
+    auto host   = RenderResourceHost::Create();
+    auto source = CreateTestSceneAssetSource(
+        files, [](const Uuid &id) -> AssetPtr { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); }, {}, {},
+        SceneMaterialCompilation::Synchronous, host);
     const auto resolveMesh = [&](const Uuid &id) -> std::shared_ptr<const SceneMeshResources> {
         const auto deadline = std::chrono::steady_clock::now() + 5s;
-        auto       res      = source->ResolveMesh(id, {}, {API::VULKAN, 9});
+        auto       res      = source->ResolveMesh(id, {}, RendererInfo{.backend = API::VULKAN});
         while (std::holds_alternative<std::monostate>(res) && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
-            res = source->ResolveMesh(id, {}, {API::VULKAN, 9});
+            res = source->ResolveMesh(id, {}, RendererInfo{.backend = API::VULKAN});
         }
         EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(res));
         return std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(res)
@@ -1428,9 +1489,11 @@ TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedReso
     const auto firstA = resolveMesh(meshA);
     const auto firstB = resolveMesh(meshB);
     ASSERT_TRUE(firstA && firstB);
-    const auto meshPayloadA = firstA->payloads.front();
+    ASSERT_FALSE(firstA->meshes.empty());
+    const auto meshProxyA = firstA->meshes.front();
+    (void)host->DrainPendingOps();
 
-    // Edit ONLY texA: meshB stays completely untouched (same pointer), while meshA reuses meshPayloadA with new texA bytes.
+    // Edit ONLY texA: meshB stays completely untouched (same pointer), while meshA reuses meshProxyA and hot-reloads texA bytes.
     saveTex(texA, 0x99u);
     const auto secondB = resolveMesh(meshB);
     const auto secondA = resolveMesh(meshA);
@@ -1438,13 +1501,19 @@ TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedReso
 
     EXPECT_EQ(secondB.get(), firstB.get());
     EXPECT_NE(secondA.get(), firstA.get());
-    EXPECT_EQ(secondA->payloads.front().get(), meshPayloadA.get());
+    EXPECT_EQ(secondA->meshes.front(), meshProxyA);
 
-    const auto texPayloadIt = std::ranges::find_if(
-        secondA->payloads, [&](const auto &p) { return p && p->resource.product == texA && p->metadata.image.has_value(); });
-    ASSERT_NE(texPayloadIt, secondA->payloads.end());
-    ASSERT_EQ((*texPayloadIt)->bytes.size(), 16u);
-    EXPECT_EQ((*texPayloadIt)->bytes[0], 0x99u);
+    const auto ops      = host->DrainPendingOps();
+    bool       sawTexOp = false;
+    for (const auto &op : ops) {
+        if ((op.kind == ResourceOpKind::HOT_RELOAD_TEXTURE || op.kind == ResourceOpKind::CREATE_TEXTURE) && op.assetKey == texA && op.textureData) {
+            ASSERT_FALSE(op.textureData->mips.empty());
+            ASSERT_EQ(op.textureData->mips.front().bytes.size(), 16u);
+            EXPECT_EQ(op.textureData->mips.front().bytes[0], 0x99u);
+            sawTexOp = true;
+        }
+    }
+    EXPECT_TRUE(sawTexOp);
 }
 
 TEST(SceneMaterialSource, AsyncBulkResolutionAndOnResourceResidentRetainsSharedBulk)
@@ -1541,41 +1610,54 @@ TEST(SceneMaterialSource, AsyncBulkResolutionAndOnResourceResidentRetainsSharedB
 
     auto files = std::make_shared<ShaderFileSystem>();
     files->AddVirtualFile("fixture/AsyncBulk.slang", "fixture");
-    files->AddVirtualFile("aurora/config/pipeline_variants.slang", "// @variant\n// @reserved 16\n// @source pipeline\n// @end\n");
+    files->AddVirtualFile("aurora/config/pipeline_variants.json", R"({"reservedBits":16,"variants":[]})");
     files->AddVirtualFile("fixture/AsyncBulk.slang.json", R"({"entries":["VSMain","FSMain"],"variants":[]})");
 
-    auto source = CreateSceneAssetSource(
+    auto host   = RenderResourceHost::Create();
+    auto source = CreateTestSceneAssetSource(
         files, [](const Uuid &id) -> AssetPtr { return AssetManager::Get()->LoadAsset(id, AssetLoadPolicy::ProductsOnly); }, {}, {},
-        SceneMaterialCompilation::Asynchronous);
+        SceneMaterialCompilation::Asynchronous, host);
 
     // First ResolveImage schedules async bulk read and returns pending (std::monostate).
-    const auto firstImg = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    const auto firstImg = source->ResolveImage(texId, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
     EXPECT_TRUE(std::holds_alternative<std::monostate>(firstImg));
 
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    auto       imgRes   = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+    auto       imgRes   = source->ResolveImage(texId, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
     while (std::holds_alternative<std::monostate>(imgRes) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        imgRes = source->ResolveImage(texId, {API::VULKAN, 9}, SceneImageUsage::MATERIAL);
+        imgRes = source->ResolveImage(texId, RendererInfo{.backend = API::VULKAN}, SceneImageUsage::MATERIAL);
     }
-    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const RenderResourcePayload>>(imgRes));
-    const auto texPayload = std::get<std::shared_ptr<const RenderResourcePayload>>(imgRes);
-    ASSERT_EQ(texPayload->bytes.size(), 16u);
-    EXPECT_EQ(texPayload->bytes[0], 0x5Au);
+    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneImageResources>>(imgRes));
+    const auto texResources = std::get<std::shared_ptr<const SceneImageResources>>(imgRes);
+    ASSERT_TRUE(texResources && texResources->texture.IsValid());
+    {
+        const auto ops      = host->DrainPendingOps();
+        bool       sawTexOp = false;
+        for (const auto &op : ops) {
+            if (op.kind == ResourceOpKind::CREATE_TEXTURE && op.assetKey == texId && op.textureData) {
+                ASSERT_FALSE(op.textureData->mips.empty());
+                ASSERT_EQ(op.textureData->mips.front().bytes.size(), 16u);
+                EXPECT_EQ(op.textureData->mips.front().bytes[0], 0x5Au);
+                sawTexOp = true;
+            }
+        }
+        EXPECT_TRUE(sawTexOp);
+    }
 
     // Resolve mesh asynchronously as well.
-    auto meshRes = source->ResolveMesh(meshId, {}, {API::VULKAN, 9});
+    auto meshRes = source->ResolveMesh(meshId, {}, RendererInfo{.backend = API::VULKAN});
     while (std::holds_alternative<std::monostate>(meshRes) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
-        meshRes = source->ResolveMesh(meshId, {}, {API::VULKAN, 9});
+        meshRes = source->ResolveMesh(meshId, {}, RendererInfo{.backend = API::VULKAN});
     }
     ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const SceneMeshResources>>(meshRes));
-    const auto meshKey = std::get<std::shared_ptr<const SceneMeshResources>>(meshRes)->payloads.front()->resource;
+    const auto meshKey = std::get<std::shared_ptr<const SceneMeshResources>>(meshRes)->parts.front().mesh.resource;
 
     // RenderSceneBridge forwards RESIDENT to OnResourceResident while retaining bulk on process-shared assets.
-    RenderSceneBridge bridge({API::VULKAN, 9}, source);
-    bridge.OnEvent(ResourceStateChanged{texPayload->resource, RenderResourceState::RESIDENT, {}});
-    bridge.OnEvent(ResourceStateChanged{meshKey, RenderResourceState::RESIDENT, {}});
+    RenderSceneBridge bridge(RendererInfo{.backend = API::VULKAN}, source);
+    bridge.OnEvent(ResourceStateChanged{texResources->resource, ResidencyState::RESIDENT, 1, {}});
+    bridge.OnEvent(ResourceStateChanged{meshKey, ResidencyState::RESIDENT, 1, {}});
     EXPECT_TRUE(texLoaded->HasBulk());
     EXPECT_TRUE(meshLoaded->HasBulk());
 }

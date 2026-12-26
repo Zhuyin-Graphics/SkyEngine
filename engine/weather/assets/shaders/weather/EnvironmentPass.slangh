@@ -1,5 +1,5 @@
 // Generated from weather/EnvironmentPass.h; do not edit.
-// Inputs: b26779ef387bb4a242211afb16d99a1eb2b7485be1fd167bcb81c69fdeffeee2; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
+// Inputs: bfe2501e76783cd59534c2ee027470f74bd5b61a792f791ae65a485bacb6596b; exporter: 174f37053867de2346f094df3c8e163f679af16a82b19440ceb3eb47ad614ce4
 #pragma once
 
 #ifndef AURORA_DECLARATION_ATTRIBUTES
@@ -10,7 +10,7 @@ struct AuroraResourceAttribute { int logicalSet; int logicalBinding; string owne
 struct AuroraFieldAttribute { string path; };
 #endif
 
-#include <aurora/shader/SceneMediumLayout.slangh>
+#include <aurora/pipeline/SceneMediumLayout.slangh>
 struct EnvironmentParams
 {
     [AuroraField("inverseViewProjection")] column_major float4x4 inverseViewProjection;

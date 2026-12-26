@@ -39,7 +39,7 @@ namespace sky::aurora {
         // Dynamic rendering path (Vulkan 1.3+ / VK_KHR_dynamic_rendering + optional local read)
         bool Init(const Descriptor &desc, const VulkanDynamicLocalReadInfo *localRead = nullptr);
 
-        // Legacy render pass path
+        // RenderPass2 path
         bool Init(const Descriptor &desc, const SubpassInfo &subpassInfo);
 
         VkPipeline GetNativeHandle() const

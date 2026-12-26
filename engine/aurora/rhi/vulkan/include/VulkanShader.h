@@ -68,6 +68,18 @@ namespace sky::aurora {
         {
             return layout;
         }
+        VkShaderStageFlags GetPushConstantStages() const noexcept
+        {
+            return pushConstantStages;
+        }
+        uint32_t GetPushConstantSize() const noexcept
+        {
+            return pushConstantSize;
+        }
+        bool HasBindlessIndexingSet() const noexcept
+        {
+            return hasBindlessIndexingSet;
+        }
         const ShaderSpecialization &GetSpecialization() const
         {
             return specialization;
@@ -90,6 +102,9 @@ namespace sky::aurora {
         // set index. Returns VK_NULL_HANDLE if absent or creation failed.
         VkDescriptorUpdateTemplate GetDescriptorUpdateTemplate(uint32_t set) const;
 
+        // Canonical descriptor-set layout fingerprint for cross-frame BindingGroupCache keys.
+        uint64_t GetSetLayoutFingerprint(uint32_t set) const noexcept;
+
     private:
         bool              CreatePipelineLayout();
         VulkanBindingPlan bindingPlan;
@@ -102,7 +117,11 @@ namespace sky::aurora {
         ShaderSpecialization                           specialization;
         std::map<uint32_t, VkDescriptorSetLayout>      descriptorSetLayouts;      // set index -> layout
         std::map<uint32_t, VkDescriptorUpdateTemplate> descriptorUpdateTemplates; // set index -> template
-        VkPipelineLayout                               layout = VK_NULL_HANDLE;
+        std::map<uint32_t, uint64_t>                   setLayoutFingerprints;     // set index -> layout hash
+        VkPipelineLayout                               layout                 = VK_NULL_HANDLE;
+        VkShaderStageFlags                             pushConstantStages     = 0;
+        uint32_t                                       pushConstantSize       = 0;
+        bool                                           hasBindlessIndexingSet = false;
     };
 
 } // namespace sky::aurora

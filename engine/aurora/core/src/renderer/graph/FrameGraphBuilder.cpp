@@ -5,8 +5,118 @@
 #include <core/environment/Singleton.h>
 #include <core/memory/Memory.h>
 #include <mutex>
+#include <utility>
 
 namespace sky::aurora {
+    namespace {
+        void ClearFrameGraphDataKeepingCapacity(FrameGraphData &data) noexcept
+        {
+            data.buffers.clear();
+            data.images.clear();
+            data.passes.clear();
+            data.exports.clear();
+            data.imageExports.clear();
+            data.shaders.clear();
+            data.samplers.clear();
+            data.payload.reset();
+        }
+
+        size_t FrameGraphDataCapacityScore(const FrameGraphData &data) noexcept
+        {
+            return data.buffers.capacity() + data.images.capacity() + data.passes.capacity() + data.exports.capacity() +
+                   data.imageExports.capacity() + data.shaders.capacity() + data.samplers.capacity();
+        }
+    } // namespace
+
+    std::shared_ptr<FrozenFrameGraphPool> FrozenFrameGraphPool::Create()
+    {
+        return std::make_shared<FrozenFrameGraphPool>(CreateTag{});
+    }
+
+    FrozenFrameGraphPool::~FrozenFrameGraphPool()
+    {
+        std::lock_guard lock(mutex);
+        for (Slot *slot : freeSlots) {
+            delete slot;
+        }
+        freeSlots.clear();
+    }
+
+    void FrozenFrameGraphPool::AcquireData(FrameGraphData &into) noexcept
+    {
+        ClearFrameGraphDataKeepingCapacity(into);
+        std::lock_guard lock(mutex);
+        if (freeSlots.empty()) {
+            return;
+        }
+        // Warm cleared slots live at the back; rotate emptied slots to the front for Construct().
+        Slot *warm = freeSlots.back();
+        if (FrameGraphDataCapacityScore(warm->graph.data) > FrameGraphDataCapacityScore(into)) {
+            std::swap(into, warm->graph.data);
+            freeSlots.pop_back();
+            freeSlots.push_front(warm);
+        }
+    }
+
+    std::shared_ptr<const FrozenFrameGraph> FrozenFrameGraphPool::Construct(uint64_t id, FrameGraphData &&data) noexcept
+    {
+        Slot *slot = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            if (!freeSlots.empty()) {
+                slot = freeSlots.front();
+                freeSlots.pop_front();
+                reuseCount.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (slot == nullptr) {
+            slot = new Slot(id, std::move(data));
+            totalAllocations.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            slot->graph.id   = id;
+            slot->graph.data = std::move(data);
+        }
+        auto weak = weak_from_this();
+        return std::shared_ptr<const FrozenFrameGraph>(&slot->graph, [weak = std::move(weak), slot](const FrozenFrameGraph *) noexcept {
+            if (auto locked = weak.lock()) {
+                slot->graph.id = 0u;
+                ClearFrameGraphDataKeepingCapacity(slot->graph.data);
+                locked->ReturnSlot(slot);
+            } else {
+                delete slot;
+            }
+        });
+    }
+
+    void FrozenFrameGraphPool::ReturnSlot(Slot *slot) noexcept
+    {
+        if (slot == nullptr) {
+            return;
+        }
+        std::lock_guard lock(mutex);
+        if (freeSlots.size() < kMaxPooledSlots) {
+            freeSlots.push_back(slot);
+            return;
+        }
+        delete slot;
+    }
+
+    size_t FrozenFrameGraphPool::FreeSlotCount() const noexcept
+    {
+        std::lock_guard lock(mutex);
+        return freeSlots.size();
+    }
+
+    uint64_t FrozenFrameGraphPool::TotalAllocations() const noexcept
+    {
+        return totalAllocations.load(std::memory_order_relaxed);
+    }
+
+    uint64_t FrozenFrameGraphPool::ReuseCount() const noexcept
+    {
+        return reuseCount.load(std::memory_order_relaxed);
+    }
+
     class FrameGraphIds : public Singleton<FrameGraphIds> {
     public:
         uint64_t Next()
@@ -52,11 +162,13 @@ namespace sky::aurora {
 #endif
         FrameGraphBuffer buffer;
         buffer.size      = descriptor.size;
+        buffer.usage     = descriptor.usage;
         buffer.transient = descriptor;
         const GraphBufferHandle handle{id, static_cast<uint32_t>(data.buffers.size())};
         data.buffers.push_back(std::move(buffer));
         return handle;
     }
+
     std::variant<FrameError, GraphImageHandle> FrameGraphBuilder::CreateTransient(Image::Descriptor descriptor) noexcept
     {
         SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
@@ -83,19 +195,31 @@ namespace sky::aurora {
         data.images.push_back(std::move(image));
         return handle;
     }
-    std::variant<FrameError, GraphBufferHandle>
-    FrameGraphBuilder::Import(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) noexcept
+
+    std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::Import(BufferHandle     buffer,
+                                                                          uint64_t         size,
+                                                                          BufferUsageFlags usage,
+                                                                          CopyBufferState  initial,
+                                                                          CopyBufferState  final,
+                                                                          bool             initialized) noexcept
     {
-        const auto size = buffer ? buffer->GetSize() : 0;
-        return Import(FrameGraphBuffer{std::move(buffer), size, initial, final, initialized});
+        FrameGraphBuffer entry;
+        entry.buffer      = buffer;
+        entry.size        = size;
+        entry.usage       = usage;
+        entry.initial     = initial;
+        entry.final       = final;
+        entry.initialized = initialized;
+        return Import(std::move(entry));
     }
+
     std::variant<FrameError, GraphBufferHandle> FrameGraphBuilder::Import(FrameGraphBuffer buffer) noexcept
     {
         SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        if (!buffer.buffer || buffer.transient || !buffer.size || buffer.size != buffer.buffer->GetSize() ||
-            !IsValidFrameBufferState(buffer.initial) || !IsValidFrameBufferState(buffer.final))
+        if (!buffer.buffer.IsValid() || buffer.transient || !buffer.size || !IsValidFrameBufferState(buffer.initial) ||
+            !IsValidFrameBufferState(buffer.final))
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
         std::vector<BufferContentRange> contents;
         if (!buffer.initializedRanges.empty()) {
@@ -109,11 +233,11 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        for (uint32_t i = 0; i < data.buffers.size(); ++i) {
-            const auto &existing = data.buffers[i];
-            if (existing.buffer.Get() != buffer.buffer.Get())
-                continue;
-            if (existing.size != buffer.size || existing.initial != buffer.initial || existing.final != buffer.final)
+        if (const auto found = importedBufferIndices.find(buffer.buffer); found != importedBufferIndices.end()) {
+            const uint32_t i        = found->second;
+            const auto    &existing = data.buffers[i];
+            if (existing.size != buffer.size || existing.usage != buffer.usage || existing.initial != buffer.initial ||
+                existing.final != buffer.final)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             if (existing.initializedRanges.empty() && buffer.initializedRanges.empty()) {
                 if (existing.initialized != buffer.initialized)
@@ -128,15 +252,20 @@ namespace sky::aurora {
         }
         if (data.buffers.size() >= MAX_GRAPH_BUFFERS)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
+        const uint32_t index = static_cast<uint32_t>(data.buffers.size());
+        importedBufferIndices.emplace(buffer.buffer, index);
         data.buffers.push_back(std::move(buffer));
-        return GraphBufferHandle{id, static_cast<uint32_t>(data.buffers.size() - 1)};
+        return GraphBufferHandle{id, index};
     }
+
     std::variant<FrameError, GraphImageHandle> FrameGraphBuilder::Import(FrameGraphImage image) noexcept
     {
         SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        if (!image.image || image.transient)
+        if ((!image.image.IsValid() && !image.surface.IsValid()) || image.transient)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT};
+        if (image.surface.IsValid() && !image.surfaceAcquireSerial)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT};
         const auto contents = ResolveInitializedImageContents(image);
         if (std::holds_alternative<FrameError>(contents))
@@ -146,28 +275,83 @@ namespace sky::aurora {
             id = FrameGraphIds::Get()->Next();
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
-        for (uint32_t i = 0; i < data.images.size(); ++i) {
+
+        auto checkMatch = [&](uint32_t i) -> std::variant<FrameError, GraphImageHandle> {
             const auto &existing = data.images[i];
-            if (existing.image.Get() != image.image.Get())
-                continue;
-            if (!existing.image.HasSameLifetime(image.image) || !IsSameImageStorage(existing.descriptor, image.descriptor) ||
+            if (existing.image != image.image || existing.surface != image.surface ||
+                existing.surfaceAcquireSerial != image.surfaceAcquireSerial || !IsSameImageStorage(existing.descriptor, image.descriptor) ||
                 existing.initial != image.initial || existing.final != image.final ||
-                std::get<ResolvedImageContents>(ResolveInitializedImageContents(existing)).ranges != std::get<ResolvedImageContents>(contents).ranges)
+                std::get<ResolvedImageContents>(ResolveInitializedImageContents(existing)).ranges !=
+                    std::get<ResolvedImageContents>(contents).ranges)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             return GraphImageHandle{id, i};
+        };
+
+        if (image.image.IsValid()) {
+            if (const auto found = importedImageIndices.find(image.image); found != importedImageIndices.end())
+                return checkMatch(found->second);
         }
+        if (image.surface.IsValid()) {
+            if (const auto found = importedSurfaceIndices.find({image.surface, image.surfaceAcquireSerial});
+                found != importedSurfaceIndices.end())
+                return checkMatch(found->second);
+        }
+
         if (data.images.size() >= MAX_GRAPH_IMAGES)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 #if SKY_ENABLE_RESOURCE_NAME
         image.descriptor.name = InternName(image.descriptor.name);
 #endif
+        const uint32_t index = static_cast<uint32_t>(data.images.size());
+        if (image.image.IsValid())
+            importedImageIndices.emplace(image.image, index);
+        if (image.surface.IsValid())
+            importedSurfaceIndices.emplace(SurfaceAcquireKey{image.surface, image.surfaceAcquireSerial}, index);
         data.images.push_back(std::move(image));
-        return GraphImageHandle{id, static_cast<uint32_t>(data.images.size() - 1)};
+        return GraphImageHandle{id, index};
     }
+
+    FrameOperationResult FrameGraphBuilder::RegisterShaderMetadata(ShaderHandle handle, std::shared_ptr<const ShaderReflection> reflection) noexcept
+    {
+        if (sealed)
+            return FrameError{FrameErrorCode::INVALID_STATE};
+        if (!handle.IsValid() || !reflection)
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Shader metadata requires valid handle and reflection"};
+        if (const auto found = shaderMetaIndices.find(handle); found != shaderMetaIndices.end()) {
+            const auto &existing = data.shaders[found->second];
+            if (existing.reflection.get() != reflection.get() &&
+                ShaderReflectionFingerprint(*existing.reflection) != ShaderReflectionFingerprint(*reflection))
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Conflicting shader reflection metadata for handle"};
+            return FrameOperationComplete{};
+        }
+        const uint32_t index = static_cast<uint32_t>(data.shaders.size());
+        shaderMetaIndices.emplace(handle, index);
+        data.shaders.push_back({handle, std::move(reflection)});
+        return FrameOperationComplete{};
+    }
+
+    FrameOperationResult FrameGraphBuilder::RegisterSamplerMetadata(SamplerHandle handle, const BackendSamplerDesc &descriptor) noexcept
+    {
+        if (sealed)
+            return FrameError{FrameErrorCode::INVALID_STATE};
+        if (!handle.IsValid())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Sampler metadata requires valid handle"};
+        if (const auto found = samplerMetaIndices.find(handle); found != samplerMetaIndices.end()) {
+            if (!(data.samplers[found->second].desc == descriptor))
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Conflicting sampler metadata for handle"};
+            return FrameOperationComplete{};
+        }
+        const uint32_t index = static_cast<uint32_t>(data.samplers.size());
+        samplerMetaIndices.emplace(handle, index);
+        data.samplers.push_back({handle, descriptor});
+        return FrameOperationComplete{};
+    }
+
     FrameOperationResult FrameGraphBuilder::Copy(BufferCopyPass pass) noexcept
     {
         return Add(pass);
     }
+
     bool FrameGraphBuilder::CanExtendTailBufferCopy(GraphBufferHandle source,
                                                     GraphBufferHandle destination,
                                                     uint64_t          sourceEnd,
@@ -179,6 +363,7 @@ namespace sky::aurora {
         return copy && !copy->sideEffect && copy->source == source && copy->destination == destination &&
                copy->sourceOffset + copy->size == sourceEnd && copy->destinationOffset + copy->size == destinationEnd;
     }
+
     bool FrameGraphBuilder::TryExtendTailBufferCopy(GraphBufferHandle source,
                                                     GraphBufferHandle destination,
                                                     uint64_t          sourceEnd,
@@ -191,46 +376,62 @@ namespace sky::aurora {
         copy.size += deltaSize;
         return true;
     }
+
     FrameOperationResult FrameGraphBuilder::Copy(BufferImageCopyPass pass) noexcept
     {
         return Add(pass);
     }
+
     FrameOperationResult FrameGraphBuilder::Raster(FrameRasterPass pass) noexcept
     {
         return Add(std::move(pass));
     }
+
     FrameOperationResult FrameGraphBuilder::Fullscreen(FrameRasterPass pass) noexcept
     {
         if (auto error = ValidateFullscreenPass(pass))
             return std::move(*error);
         return Raster(std::move(pass));
     }
+
     FrameOperationResult FrameGraphBuilder::Compute(FrameComputePass pass) noexcept
     {
         return Add(std::move(pass));
     }
-    FrameOperationResult FrameGraphBuilder::Custom(FrameCustomPass pass) noexcept
-    {
-        return Add(std::move(pass));
-    }
+
     FrameOperationResult FrameGraphBuilder::ClearImage(ClearImagePass pass) noexcept
     {
         return Add(std::move(pass));
     }
+
     FrameOperationResult FrameGraphBuilder::Reset() noexcept
     {
         if (!retired.expired())
             return FrameError{FrameErrorCode::INVALID_STATE, "Frozen graph has active borrowers"};
+        ResetKeepingCapacity();
+        return FrameOperationComplete{};
+    }
+
+    void FrameGraphBuilder::ResetKeepingCapacity(FrozenFrameGraphPool *pool) noexcept
+    {
         retired.reset();
         retained.clear();
 #if SKY_ENABLE_RESOURCE_NAME
         debugNames.reset();
 #endif
-        data   = {};
+        ClearFrameGraphDataKeepingCapacity(data);
+        if (pool != nullptr) {
+            pool->AcquireData(data);
+        }
+        importedBufferIndices.clear();
+        importedImageIndices.clear();
+        importedSurfaceIndices.clear();
+        shaderMetaIndices.clear();
+        samplerMetaIndices.clear();
         id     = 0;
         sealed = false;
-        return FrameOperationComplete{};
     }
+
     std::optional<FrameError> FrameGraphBuilder::CheckPassCapacity() const noexcept
     {
         if (sealed)
@@ -239,6 +440,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
         return {};
     }
+
     FrameOperationResult FrameGraphBuilder::Add(FrameGraphPass pass) noexcept
     {
         if (const auto error = CheckPassCapacity())
@@ -246,6 +448,7 @@ namespace sky::aurora {
         data.passes.push_back(std::move(pass));
         return FrameOperationComplete{};
     }
+
     FrameOperationResult FrameGraphBuilder::Export(GraphBufferExport output) noexcept
     {
         if (sealed)
@@ -256,6 +459,7 @@ namespace sky::aurora {
         data.exports.push_back(output);
         return FrameOperationComplete{};
     }
+
     FrameOperationResult FrameGraphBuilder::KeepAlive(std::shared_ptr<const void> payload) noexcept
     {
         if (sealed)
@@ -264,6 +468,7 @@ namespace sky::aurora {
             retained.push_back(std::move(payload));
         return FrameOperationComplete{};
     }
+
     FrameOperationResult FrameGraphBuilder::Export(GraphImageHandle output) noexcept
     {
         if (sealed)
@@ -276,7 +481,8 @@ namespace sky::aurora {
         data.imageExports.push_back(output);
         return FrameOperationComplete{};
     }
-    std::variant<FrameError, std::shared_ptr<const FrozenFrameGraph>> FrameGraphBuilder::Freeze() noexcept
+
+    std::variant<FrameError, std::shared_ptr<const FrozenFrameGraph>> FrameGraphBuilder::Freeze(FrozenFrameGraphPool *pool) noexcept
     {
         SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
         if (sealed)
@@ -292,7 +498,8 @@ namespace sky::aurora {
 #endif
         if (!retained.empty())
             data.payload = std::make_shared<const std::vector<std::shared_ptr<const void>>>(std::move(retained));
-        auto graph = std::make_shared<const FrozenFrameGraph>(id, std::move(data));
+        auto graph = pool != nullptr ? pool->Construct(id, std::move(data))
+                                     : std::make_shared<const FrozenFrameGraph>(id, std::move(data));
         retired    = graph;
         sealed     = true;
         return graph;

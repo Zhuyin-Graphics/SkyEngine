@@ -7,17 +7,16 @@
 #include "ProjectQuery.h"
 #include "ToolCommon.h"
 #include <aurora/adaptor/assets/MaterialAsset.h>
-#include <aurora/pipeline/GlobalVariantLayout.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/ShaderArtifact.h>
+#include <aurora/shader/GlobalVariantLayout.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <aurora/shader/ShaderCompanion.h>
 #include <aurora/shader/ShaderDistribution.h>
 #include <aurora/shader/ShaderFileSystem.h>
 #include <aurora/shader/ShaderUsage.h>
 #include <aurora/shader/ShaderVariant.h>
-#include <aurora/shader/gen/ShaderVariantGen.h>
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/file/FileIO.h>
 #include <core/file/FileSystem.h>
@@ -298,11 +297,7 @@ namespace sky {
                 error = "missing material shader source: " + shaderPath;
                 return false;
             }
-            uint16_t reserved = 0;
-            if (!aurora::ShaderVariantGen::Parse(src, outSchema, reserved, error)) {
-                return false;
-            }
-            // A valid zero-option stage shader declares an empty schema and must not inherit foreign stage variants.
+            // A valid zero-option stage shader without a .slang.json companion declares an empty schema.
             outHasSchema = true;
             return true;
         }
@@ -667,9 +662,9 @@ namespace sky {
         aurora::GlobalVariantLayout        globalLayout;
         std::vector<aurora::ShaderVariant> pipelineRequests;
         std::string                        pipeSrc;
-        if (sources.ReadFile("aurora/config/pipeline_variants.slang", pipeSrc)) {
-            if (!globalLayout.Load(sources, "aurora/config/pipeline_variants.slang", &err)) {
-                return asset_tool::Invalid("failed to parse pipeline_variants.slang: " + err);
+        if (sources.ReadFile("aurora/config/pipeline_variants.json", pipeSrc)) {
+            if (!globalLayout.Load(sources, "aurora/config/pipeline_variants.json", &err)) {
+                return asset_tool::Invalid("failed to parse pipeline_variants.json: " + err);
             }
             pipelineRequests = aurora::ScenePipelineRequests(globalLayout.schema);
         }

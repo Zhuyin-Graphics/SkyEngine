@@ -35,7 +35,7 @@ TEST(VegetationRenderModuleTest, LoadsRegistersFactoryAndExtensionSourceAcrossMu
         EXPECT_FALSE(aurora::SceneRenderExtensionSourceRegistry::Get()->Empty());
 
         // Core factory seam must produce a live adaptor while Vegetation.AuroraRender is loaded.
-        std::unique_ptr<IVegetationRenderAdaptor> adaptor(VegetationRenderFactory::Get()->CreateAdaptor());
+        std::shared_ptr<IVegetationRenderAdaptor> adaptor = VegetationRenderFactory::Get()->CreateAdaptor();
         EXPECT_NE(adaptor, nullptr);
         adaptor.reset();
 

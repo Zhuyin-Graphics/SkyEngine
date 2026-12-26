@@ -5,6 +5,7 @@
 #pragma once
 
 #include <aurora/rhi/Core.h>
+#include <aurora/rhi/Image.h>
 #include <aurora/rhi/ShaderArtifact.h>
 #include <aurora/rhi/ShaderParameters.h>
 #include <core/archive/BinaryData.h>
@@ -128,6 +129,15 @@ namespace sky::aurora {
         Shader()           = default;
         ~Shader() override = default;
 
+        uint64_t GetUniqueId() const noexcept
+        {
+            return uniqueId;
+        }
+        void SetUniqueId(uint64_t id) noexcept
+        {
+            uniqueId = id;
+        }
+
     protected:
         struct CachedUniformPlan {
             uint32_t                                 set = 0, binding = 0;
@@ -139,9 +149,15 @@ namespace sky::aurora {
         ShaderParameterTable           parameters;
         mutable std::mutex             uniformPlanMutex;
         mutable std::vector<CachedUniformPlan> uniformPlans;
+        uint64_t                       uniqueId = 0;
     };
     using ShaderPtr = CounterPtr<Shader>;
 
     bool BuildShaderProgramReflection(const Shader::Descriptor &desc, const Device &device, ShaderReflection &reflection, std::string &error);
+
+    ShaderScalarType  InferPixelFormatScalarType(PixelFormat format) noexcept;
+    ShaderTextureType InferImageTextureShape(const Image::Descriptor &desc) noexcept;
+    bool              MatchesShaderTextureShape(const ShaderTextureType &actual, const ShaderTextureType &expected) noexcept;
+    bool              MatchesShaderTextureShape(const Image::Descriptor &desc, const ShaderTextureType &expected) noexcept;
 
 } // namespace sky::aurora

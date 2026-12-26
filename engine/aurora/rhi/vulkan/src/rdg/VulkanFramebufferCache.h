@@ -3,10 +3,12 @@
 #include "VulkanRenderPassCache.h"
 #include <VulkanImage.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -36,7 +38,6 @@ namespace sky::aurora {
     };
 
     struct VulkanFramebufferKey {
-        uint64_t                                                                    epoch              = 0;
         uint64_t                                                                    renderPassIdentity = 0;
         VkRenderPass                                                                renderPassHandle   = VK_NULL_HANDLE;
         uint32_t                                                                    width              = 0;
@@ -83,7 +84,7 @@ namespace sky::aurora {
         {
             std::vector<std::shared_ptr<VulkanCachedFramebuffer>> removed;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 removed.reserve(entries.size());
                 for (auto &entry : entries)
                     removed.push_back(std::move(entry.value));
@@ -97,14 +98,15 @@ namespace sky::aurora {
         {
             std::vector<std::shared_ptr<VulkanCachedFramebuffer>> removed;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 removed.reserve(entries.size());
                 for (auto &entry : entries)
                     removed.push_back(std::move(entry.value));
                 index.clear();
                 imageIndex.clear();
                 entries.clear();
-                hits          = 0;
+                hitCounter.store(0u, std::memory_order_relaxed);
+                accessClock.store(0u, std::memory_order_relaxed);
                 misses        = 0;
                 evictions     = 0;
                 invalidations = 0;
@@ -113,14 +115,19 @@ namespace sky::aurora {
         }
         Stats GetStats() const noexcept
         {
-            std::lock_guard lock(mutex);
-            return {hits, misses, evictions, invalidations, entries.size()};
+            std::shared_lock lock(mutex);
+            return {hitCounter.load(std::memory_order_relaxed), misses, evictions, invalidations, entries.size()};
         }
 
     private:
         struct Entry {
+            Entry(VulkanFramebufferKey k, std::shared_ptr<VulkanCachedFramebuffer> v, uint64_t tick)
+                : key(std::move(k)), value(std::move(v)), lastUsedTick(tick)
+            {
+            }
             VulkanFramebufferKey                     key;
             std::shared_ptr<VulkanCachedFramebuffer> value;
+            std::atomic_uint64_t                     lastUsedTick{0};
         };
         struct KeyPtrHash {
             size_t operator()(const VulkanFramebufferKey *key) const noexcept
@@ -140,11 +147,12 @@ namespace sky::aurora {
 
         VulkanDevice                                                                                  &device;
         const size_t                                                                                   capacity;
-        mutable std::mutex                                                                             mutex;
+        mutable std::shared_mutex                                                                      mutex;
         EntryList                                                                                      entries;
         std::unordered_map<const VulkanFramebufferKey *, EntryList::iterator, KeyPtrHash, KeyPtrEqual> index;
         std::unordered_map<uint64_t, std::vector<EntryList::iterator>>                                 imageIndex;
-        uint64_t                                                                                       hits          = 0;
+        std::atomic_uint64_t                                                                           hitCounter{0};
+        std::atomic_uint64_t                                                                           accessClock{0};
         uint64_t                                                                                       misses        = 0;
         uint64_t                                                                                       evictions     = 0;
         uint64_t                                                                                       invalidations = 0;

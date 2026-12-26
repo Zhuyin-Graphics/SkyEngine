@@ -55,6 +55,11 @@ namespace sky::aurora {
             return layer;
         }
 
+        // Encodes presentDrawable directly onto the frame's last MTLCommandBuffer prior to commit.
+        bool AttachPresentToCommandBuffer(uint64_t serial, void *mtlCmdBuf, bool encodeDrawable = true) noexcept;
+        // Detaches an uncommitted present on submit rejection so RetireFrame(abandon=true) succeeds.
+        void DetachPendingPresent(uint64_t serial) noexcept;
+
     private:
         struct Slot {
             void                       *drawable     = nullptr;

@@ -14,15 +14,30 @@
 using namespace sky::aurora;
 
 namespace {
+    // Compile-time check for the simplified 5-field VulkanConfig surface.
+    template <class T>
+    concept HasVulkanConfigLegacyFields = requires(const T &cfg) { cfg.bindingMode; } ||
+                                          requires(const T &cfg) { cfg.allowTimelineSemaphore; } ||
+                                          requires(const T &cfg) { cfg.allowRenderPass2; };
+    static_assert(!HasVulkanConfigLegacyFields<VulkanConfig>, "Legacy VulkanConfig fields must be removed");
+    static_assert(requires(const VulkanConfig &cfg) {
+        cfg.dynamicRendering;
+        cfg.allowSynchronization2;
+        cfg.allowDescriptorIndexing;
+        cfg.allowDepthStencilResolve;
+        cfg.allowDedicatedTransferQueue;
+    });
+
     struct FeatureProbe {
-        bool                         timeline        = true;
-        bool                         synchronization = true;
-        bool                         rendering       = true;
-        bool                         localRead       = true;
-        bool                         maintenance     = true;
+        bool                         timeline              = true;
+        bool                         synchronization       = true;
+        bool                         rendering             = true;
+        bool                         localRead             = true;
+        bool                         maintenance           = true;
         bool                         multiDrawIndirect     = true;
         bool                         firstInstanceIndirect = true;
-        uint32_t                     calls           = 0;
+        bool                         descriptorIndexing    = true;
+        uint32_t                     calls                 = 0;
         std::vector<VkStructureType> structures;
     };
     struct FunctionProbe {
@@ -35,7 +50,7 @@ namespace {
     void VKAPI_CALL QueryFeatures(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *value)
     {
         ++features->calls;
-        value->features.samplerAnisotropy = VK_TRUE;
+        value->features.samplerAnisotropy         = VK_TRUE;
         value->features.multiDrawIndirect         = features->multiDrawIndirect;
         value->features.drawIndirectFirstInstance = features->firstInstanceIndirect;
         value->features.geometryShader            = VK_TRUE;
@@ -64,6 +79,20 @@ namespace {
                 static_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT *>(static_cast<void *>(entry))->swapchainMaintenance1 =
                     features->maintenance;
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+                auto          *idx = static_cast<VkPhysicalDeviceDescriptorIndexingFeatures *>(static_cast<void *>(entry));
+                const VkBool32 enabled                                     = features->descriptorIndexing ? VK_TRUE : VK_FALSE;
+                idx->shaderSampledImageArrayNonUniformIndexing             = enabled;
+                idx->shaderStorageImageArrayNonUniformIndexing             = enabled;
+                idx->shaderStorageBufferArrayNonUniformIndexing            = enabled;
+                idx->descriptorBindingSampledImageUpdateAfterBind          = enabled;
+                idx->descriptorBindingStorageImageUpdateAfterBind          = enabled;
+                idx->descriptorBindingStorageBufferUpdateAfterBind         = enabled;
+                idx->descriptorBindingUpdateUnusedWhilePending             = enabled;
+                idx->descriptorBindingPartiallyBound                       = enabled;
+                idx->runtimeDescriptorArray                                = enabled;
+                break;
+            }
             default: ADD_FAILURE() << "Unexpected feature structure " << entry->sType; break;
             }
         }
@@ -89,6 +118,14 @@ namespace {
     std::set<std::string> EnabledExtensions(const VulkanDeviceNegotiation &value)
     {
         return {value.extensions.begin(), value.extensions.end()};
+    }
+    VulkanDeviceFunctions MakeCore12BaseFunctions()
+    {
+        VulkanDeviceFunctions fn;
+        fn.vkQueueSubmit        = reinterpret_cast<PFN_vkQueueSubmit>(NativeEntry);
+        fn.vkCmdPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(NativeEntry);
+        fn.vkDestroyRenderPass  = reinterpret_cast<PFN_vkDestroyRenderPass>(NativeEntry);
+        return fn;
     }
     class VulkanDeviceCapabilityTest : public ::testing::Test {
     protected:
@@ -143,8 +180,10 @@ TEST_F(VulkanDeviceCapabilityTest, Vulkan11QueriesAdvertisedKHRFeaturesAndUsesTh
     VulkanDeviceNegotiation negotiated;
     ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, extensions, negotiated), nullptr);
     EXPECT_FALSE(negotiated.dynamicRendering);
-    EXPECT_TRUE(negotiated.renderPass2);
+    EXPECT_TRUE(negotiated.synchronization2);
+    EXPECT_TRUE(negotiated.depthStencilResolve);
     EXPECT_EQ(negotiated.draw.shaderDrawParameters, VK_TRUE);
+    EXPECT_EQ(negotiated.timeline.timelineSemaphore, VK_TRUE);
     EXPECT_EQ(negotiated.core.features.samplerAnisotropy, VK_TRUE);
     EXPECT_EQ(featureProbe.structures, (std::vector<VkStructureType>{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
                                                                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
@@ -160,7 +199,8 @@ TEST_F(VulkanDeviceCapabilityTest, Core13DoesNotRequirePromotedExtensionNames)
     VulkanDeviceNegotiation negotiated;
     ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, {}, negotiated), nullptr);
     EXPECT_TRUE(negotiated.dynamicRendering);
-    EXPECT_TRUE(negotiated.renderPass2);
+    EXPECT_TRUE(negotiated.synchronization2);
+    EXPECT_TRUE(negotiated.depthStencilResolve);
     EXPECT_TRUE(negotiated.extensions.empty());
     EXPECT_EQ(featureProbe.structures.size(), 4U);
     EXPECT_EQ(featureProbe.structures.back(), VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
@@ -188,6 +228,7 @@ TEST_F(VulkanDeviceCapabilityTest, Core12UsesItsCoreTimelineAndRenderPassWithKHR
     VulkanDeviceNegotiation negotiated;
     ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_2, extensions, negotiated), nullptr);
     EXPECT_TRUE(negotiated.dynamicRendering);
+    EXPECT_TRUE(negotiated.synchronization2);
     EXPECT_EQ(EnabledExtensions(negotiated),
               (std::set<std::string>{VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME}));
 }
@@ -227,29 +268,80 @@ TEST_F(VulkanDeviceCapabilityTest, AdvertisedButFalseDynamicFeatureIsNotEnabled)
     EXPECT_EQ(EnabledExtensions(negotiated), (std::set<std::string>{VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME}));
 }
 
-TEST_F(VulkanDeviceCapabilityTest, MissingRequiredExtensionFailsBeforeAnyFeatureQuery)
+TEST_F(VulkanDeviceCapabilityTest, Vulkan12FloorRejectsMissingTimelineOrRenderPass2)
 {
-    for (const auto *missing :
-         {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME}) {
+    // Bare Vulkan 1.1 without required KHR timeline/RP2 extensions is rejected.
+    {
+        VulkanDeviceNegotiation baseline;
+        EXPECT_NE(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, {}, baseline), nullptr);
+        EXPECT_EQ(featureProbe.calls, 0U);
+    }
+
+    // Vulkan 1.1 missing either VK_KHR_timeline_semaphore or VK_KHR_create_renderpass2 is rejected.
+    for (const auto *missing : {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME}) {
+        SCOPED_TRACE(missing);
         auto extensions = Extensions(
             {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME});
         std::erase_if(extensions, [&](const auto &extension) { return std::strcmp(extension.extensionName, missing) == 0; });
         VulkanDeviceNegotiation negotiated;
         EXPECT_NE(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, extensions, negotiated), nullptr);
     }
-    EXPECT_EQ(featureProbe.calls, 0U);
+
+    // Physical device reporting timelineSemaphore == VK_FALSE is rejected on both Vulkan 1.1 and Vulkan 1.2+.
+    featureProbe.timeline = false;
+    {
+        const auto              exts = Extensions({VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME});
+        VulkanDeviceNegotiation neg11, neg12;
+        EXPECT_NE(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, exts, neg11), nullptr);
+        EXPECT_NE(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_2, {}, neg12), nullptr);
+    }
 }
 
-TEST_F(VulkanDeviceCapabilityTest, RequiredFeaturesCannotBeInventedFromExtensionNames)
+TEST_F(VulkanDeviceCapabilityTest, Sync2FallbackNegotiatesCleanlyWhenSync2MissingFalseOrDisabled)
 {
-    const auto extensions =
-        Extensions({VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME});
-    for (const bool missingTimeline : {false, true}) {
-        featureProbe.timeline        = !missingTimeline;
-        featureProbe.synchronization = missingTimeline;
+    // Vulkan 1.1 with required timeline + RP2 but no sync2 extension falls back to sync1 cleanly.
+    {
+        const auto              exts = Extensions({VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME});
         VulkanDeviceNegotiation negotiated;
-        EXPECT_NE(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, extensions, negotiated), nullptr);
-        EXPECT_TRUE(negotiated.extensions.empty());
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, exts, negotiated), nullptr);
+        EXPECT_FALSE(negotiated.synchronization2);
+        EXPECT_EQ(negotiated.synchronization.synchronization2, VK_FALSE);
+        EXPECT_EQ(negotiated.draw.pNext, &negotiated.timeline);
+        EXPECT_EQ(negotiated.timeline.pNext, nullptr);
+        EXPECT_EQ(EnabledExtensions(negotiated),
+                  (std::set<std::string>{VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME}));
+        EXPECT_EQ(std::count(featureProbe.structures.begin(), featureProbe.structures.end(),
+                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES),
+                  0);
+    }
+
+    // Advertised sync2 extension with false physical device feature falls back without enabling the extension.
+    {
+        featureProbe.structures.clear();
+        featureProbe.synchronization = false;
+        const auto exts =
+            Extensions({VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME});
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, exts, negotiated), nullptr);
+        EXPECT_FALSE(negotiated.synchronization2);
+        EXPECT_FALSE(EnabledExtensions(negotiated).contains(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
+        EXPECT_EQ(negotiated.timeline.pNext, nullptr);
+    }
+
+    // Config allowSynchronization2 = false disables sync2 even on Vulkan 1.3 core.
+    {
+        featureProbe.structures.clear();
+        featureProbe.synchronization = true;
+        VulkanConfig cfg;
+        cfg.allowSynchronization2 = false;
+        VulkanDeviceNegotiation negotiated;
+        ASSERT_EQ(NegotiateVulkanDevice(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, {}, negotiated, cfg), nullptr);
+        EXPECT_FALSE(negotiated.synchronization2);
+        EXPECT_TRUE(negotiated.dynamicRendering);
+        EXPECT_EQ(negotiated.timeline.pNext, &negotiated.rendering);
+        EXPECT_EQ(std::count(featureProbe.structures.begin(), featureProbe.structures.end(),
+                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES),
+                  0);
     }
 }
 
@@ -263,9 +355,9 @@ TEST_F(VulkanDeviceCapabilityTest, Vulkan10OrMissingFeatureQueryIsRejected)
 
 TEST_F(VulkanDeviceCapabilityTest, Vulkan11UsesKHRCommandsEvenWhenCoreTrampolinesExist)
 {
-    VulkanDeviceFunctions fn;
-    fn.vkCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(NativeEntry);
-    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_1, false, true, fn);
+    VulkanDeviceFunctions fn = MakeCore12BaseFunctions();
+    fn.vkCmdBeginRendering   = reinterpret_cast<PFN_vkCmdBeginRendering>(NativeEntry);
+    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_1, false, fn);
     ASSERT_EQ(functionProbe.requested.size(), 9U);
     EXPECT_TRUE(HasVulkanRequiredFunctions(fn, false, true));
     EXPECT_EQ(fn.vkCmdBeginRendering, nullptr);
@@ -275,12 +367,22 @@ TEST_F(VulkanDeviceCapabilityTest, Vulkan11UsesKHRCommandsEvenWhenCoreTrampoline
     EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkQueueSubmit2KHR"), 1);
     EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkGetSemaphoreCounterValueKHR"), 1);
     EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkCreateRenderPass2KHR"), 1);
+
+    // Sync1 fallback still requires timeline + RP2 KHR entry points (7 total), clearing sync2 pointers.
+    functionProbe.requested.clear();
+    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_1, false, fn, false, false);
+    ASSERT_EQ(functionProbe.requested.size(), 7U);
+    EXPECT_TRUE(HasVulkanRequiredFunctions(fn, false, false));
+    EXPECT_EQ(fn.vkQueueSubmit2, nullptr);
+    EXPECT_EQ(fn.vkCmdPipelineBarrier2, nullptr);
+    EXPECT_NE(fn.vkGetSemaphoreCounterValue, nullptr);
+    EXPECT_NE(fn.vkCreateRenderPass2, nullptr);
 }
 
 TEST_F(VulkanDeviceCapabilityTest, Vulkan13UsesCoreCommandsWithoutRequiringKHRExports)
 {
-    VulkanDeviceFunctions fn;
-    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_3, true, true, fn);
+    VulkanDeviceFunctions fn = MakeCore12BaseFunctions();
+    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_3, true, fn);
     ASSERT_EQ(functionProbe.requested.size(), 11U);
     EXPECT_TRUE(HasVulkanRequiredFunctions(fn, true, true));
     for (const auto &name : functionProbe.requested)
@@ -289,8 +391,8 @@ TEST_F(VulkanDeviceCapabilityTest, Vulkan13UsesCoreCommandsWithoutRequiringKHREx
 
 TEST_F(VulkanDeviceCapabilityTest, Vulkan12LoadsTheCorrectMixedCommandFamilies)
 {
-    VulkanDeviceFunctions fn;
-    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_2, true, true, fn);
+    VulkanDeviceFunctions fn = MakeCore12BaseFunctions();
+    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_2, true, fn);
     EXPECT_TRUE(HasVulkanRequiredFunctions(fn, true, true));
     EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkGetSemaphoreCounterValue"), 1);
     EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkCreateRenderPass2"), 1);
@@ -300,12 +402,27 @@ TEST_F(VulkanDeviceCapabilityTest, Vulkan12LoadsTheCorrectMixedCommandFamilies)
 
 TEST_F(VulkanDeviceCapabilityTest, AnEnabledFeatureWithAMissingRequiredCommandIsRejected)
 {
+    VulkanDeviceFunctions baseline = MakeCore12BaseFunctions();
+    LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_2, false, baseline, false, false);
+    ASSERT_TRUE(HasVulkanRequiredFunctions(baseline, false, false));
+    {
+        VulkanDeviceFunctions missingSubmit = baseline;
+        missingSubmit.vkQueueSubmit         = nullptr;
+        EXPECT_FALSE(HasVulkanRequiredFunctions(missingSubmit, false, false));
+        VulkanDeviceFunctions missingBarrier = baseline;
+        missingBarrier.vkCmdPipelineBarrier  = nullptr;
+        EXPECT_FALSE(HasVulkanRequiredFunctions(missingBarrier, false, false));
+        VulkanDeviceFunctions missingDestroyRp = baseline;
+        missingDestroyRp.vkDestroyRenderPass   = nullptr;
+        EXPECT_FALSE(HasVulkanRequiredFunctions(missingDestroyRp, false, false));
+    }
+
     for (const auto *missing : {"vkQueueSubmit2KHR", "vkCmdPipelineBarrier2KHR", "vkGetSemaphoreCounterValueKHR", "vkWaitSemaphoresKHR",
                                 "vkSignalSemaphoreKHR", "vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR", "vkCmdNextSubpass2KHR",
                                 "vkCmdEndRenderPass2KHR", "vkCmdBeginRenderingKHR", "vkCmdEndRenderingKHR"}) {
-        functionProbe.missing = {missing};
-        VulkanDeviceFunctions fn;
-        LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_1, true, true, fn);
+        functionProbe.missing    = {missing};
+        VulkanDeviceFunctions fn = MakeCore12BaseFunctions();
+        LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_1, true, fn);
         EXPECT_FALSE(HasVulkanRequiredFunctions(fn, true, true)) << missing;
     }
 }
@@ -320,7 +437,6 @@ TEST_F(VulkanDeviceCapabilityTest, DisabledDynamicPreferenceKeepsSupportButDoesN
     EXPECT_EQ(negotiated.rendering.dynamicRendering, VK_FALSE);
     EXPECT_EQ(negotiated.synchronization.pNext, nullptr);
     EXPECT_FALSE(EnabledExtensions(negotiated).contains(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
-    EXPECT_TRUE(negotiated.renderPass2);
     EXPECT_FALSE(negotiated.storeOpNone);
 }
 
@@ -352,6 +468,30 @@ TEST_F(VulkanDeviceCapabilityTest, StoreOpNoneUsesCore13DynamicRenderingOrExtens
     }
 }
 
+TEST_F(VulkanDeviceCapabilityTest, DescriptorIndexingNegotiatesCore12AndVulkan11Extensions)
+{
+    {
+        VkPhysicalDeviceDescriptorIndexingFeatures feat{};
+        std::vector<const char *>                  enabled;
+        EXPECT_TRUE(NegotiateVulkanDescriptorIndexing(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_2, {}, feat, enabled));
+        EXPECT_TRUE(enabled.empty());
+        EXPECT_EQ(feat.descriptorBindingPartiallyBound, VK_TRUE);
+    }
+    {
+        const auto                                 exts = Extensions({VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_KHR_MAINTENANCE_3_EXTENSION_NAME});
+        VkPhysicalDeviceDescriptorIndexingFeatures feat{};
+        std::vector<const char *>                  enabled;
+        EXPECT_TRUE(NegotiateVulkanDescriptorIndexing(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_1, exts, feat, enabled));
+        EXPECT_EQ(enabled.size(), 2u);
+    }
+    {
+        featureProbe.descriptorIndexing = false;
+        VkPhysicalDeviceDescriptorIndexingFeatures feat{};
+        std::vector<const char *>                  enabled;
+        EXPECT_FALSE(NegotiateVulkanDescriptorIndexing(QueryFeatures, VK_NULL_HANDLE, VK_API_VERSION_1_3, {}, feat, enabled));
+    }
+}
+
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
 TEST_F(VulkanDeviceCapabilityTest, DynamicRenderingLocalReadNegotiatesExtensionAndLoadsCommands)
 {
@@ -365,7 +505,7 @@ TEST_F(VulkanDeviceCapabilityTest, DynamicRenderingLocalReadNegotiatesExtensionA
         EXPECT_EQ(EnabledExtensions(negotiated), (std::set<std::string>{VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME}));
 
         VulkanDeviceFunctions fn;
-        LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_3, true, true, fn, true);
+        LoadVulkanPromotedFunctions(QueryFunction, VK_NULL_HANDLE, VK_API_VERSION_1_3, true, fn, true);
         EXPECT_NE(fn.vkCmdSetRenderingAttachmentLocations, nullptr);
         EXPECT_NE(fn.vkCmdSetRenderingInputAttachmentIndices, nullptr);
         EXPECT_EQ(std::count(functionProbe.requested.begin(), functionProbe.requested.end(), "vkCmdSetRenderingAttachmentLocationsKHR"), 1);

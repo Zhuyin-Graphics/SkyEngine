@@ -25,9 +25,9 @@ namespace sky::aurora {
             return {a * inv, b * inv, c * inv, d * inv};
         }
 
-        float ReduceDepth(float a, float b, bool reverseZ) noexcept
+        float ReduceDepth(float a, float b, bool reverseZ, bool nearestMode) noexcept
         {
-            return reverseZ ? std::min(a, b) : std::max(a, b);
+            return (reverseZ != nearestMode) ? std::min(a, b) : std::max(a, b);
         }
 
         bool FrustumTestAabbCpu(const AABB &bounds, const std::array<Vector4, 6> &planes) noexcept
@@ -110,9 +110,9 @@ namespace sky::aurora {
         }
 
         FrameOperationResult
-        CompileCompute(FrameFeaturePrepareContext &context, const ShaderResources &shaders, API backend, const char *path, ShaderPtr &out)
+        CompileCompute(FrameFeaturePrepareContext &context, const ShaderResources &shaders, API backend, const char *path, ShaderHandle &out)
         {
-            if (out) {
+            if (out.IsValid()) {
                 return FrameOperationComplete{};
             }
             const ShaderTechnique technique{.compute = {.relativePath = path, .entry = "CSMain"}};
@@ -124,7 +124,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            out = std::get<ShaderPtr>(created);
+            out = std::get<ShaderHandle>(created);
             return FrameOperationComplete{};
         }
     } // namespace
@@ -162,12 +162,14 @@ namespace sky::aurora {
         return {std::max(1u, baseExtent.width >> mip), std::max(1u, baseExtent.height >> mip)};
     }
 
-    HiZPyramidCpu BuildHiZPyramidCpu(std::span<const float> depthBuffer, Extent2D extent, bool reverseZ)
+    HiZPyramidCpu BuildHiZPyramidCpu(std::span<const float> depthBuffer, Extent2D extent, bool reverseZ, HiZReductionMode mode)
     {
         HiZPyramidCpu pyramid;
         pyramid.baseWidth  = extent.width;
         pyramid.baseHeight = extent.height;
         pyramid.reverseZ   = reverseZ;
+        pyramid.mode       = mode;
+        const bool nearest = mode == HiZReductionMode::NEAREST;
         if (extent.width == 0 || extent.height == 0 || depthBuffer.size() < static_cast<size_t>(extent.width) * extent.height) {
             return pyramid;
         }
@@ -197,16 +199,17 @@ namespace sky::aurora {
                 for (uint32_t x = 0; x < dstExt.width; ++x) {
                     const uint32_t bx = x * 2u;
                     const uint32_t by = y * 2u;
-                    float          r  = ReduceDepth(ReduceDepth(sampleSrc(bx, by), sampleSrc(bx + 1u, by), reverseZ),
-                                                    ReduceDepth(sampleSrc(bx, by + 1u), sampleSrc(bx + 1u, by + 1u), reverseZ), reverseZ);
+                    float          r  = ReduceDepth(ReduceDepth(sampleSrc(bx, by), sampleSrc(bx + 1u, by), reverseZ, nearest),
+                                                    ReduceDepth(sampleSrc(bx, by + 1u), sampleSrc(bx + 1u, by + 1u), reverseZ, nearest), reverseZ,
+                                                    nearest);
                     if (extraX) {
-                        r = ReduceDepth(r, ReduceDepth(sampleSrc(bx + 2u, by), sampleSrc(bx + 2u, by + 1u), reverseZ), reverseZ);
+                        r = ReduceDepth(r, ReduceDepth(sampleSrc(bx + 2u, by), sampleSrc(bx + 2u, by + 1u), reverseZ, nearest), reverseZ, nearest);
                     }
                     if (extraY) {
-                        r = ReduceDepth(r, ReduceDepth(sampleSrc(bx, by + 2u), sampleSrc(bx + 1u, by + 2u), reverseZ), reverseZ);
+                        r = ReduceDepth(r, ReduceDepth(sampleSrc(bx, by + 2u), sampleSrc(bx + 1u, by + 2u), reverseZ, nearest), reverseZ, nearest);
                     }
                     if (extraX && extraY) {
-                        r = ReduceDepth(r, sampleSrc(bx + 2u, by + 2u), reverseZ);
+                        r = ReduceDepth(r, sampleSrc(bx + 2u, by + 2u), reverseZ, nearest);
                     }
                     dst[static_cast<size_t>(y) * dstExt.width + x] = r;
                 }
@@ -248,26 +251,44 @@ namespace sky::aurora {
         }
     }
 
-    FrameOperationResult SceneOcclusionCuller::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    FrameOperationResult SceneOcclusionCuller::PrepareHiZ(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
         const API backend = context.GetRendererInfo().backend;
         auto      hiZ     = hiZShader;
-        auto      cull    = cullShader;
         if (auto r = CompileCompute(context, shaders, backend, "aurora/pipeline/HiZDownsample.slang", hiZ); std::holds_alternative<FrameError>(r)) {
             return r;
         }
+        hiZShader = std::move(hiZ);
+        return FrameOperationComplete{};
+    }
+
+    FrameOperationResult SceneOcclusionCuller::PrepareGpuCull(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
+    {
+        const API backend = context.GetRendererInfo().backend;
+        auto      cull    = cullShader;
         if (auto r = CompileCompute(context, shaders, backend, "aurora/pipeline/GpuCull.slang", cull); std::holds_alternative<FrameError>(r)) {
             return r;
         }
-        hiZShader  = std::move(hiZ);
         cullShader = std::move(cull);
         return FrameOperationComplete{};
     }
 
-    std::variant<FrameError, HiZPyramidResult>
-    SceneOcclusionCuller::BuildHiZPyramid(FrameGraphBuildContext &context, GraphImageHandle sceneDepth, Extent2D extent, RenderDepthMode depthMode)
+    FrameOperationResult SceneOcclusionCuller::Prepare(FrameFeaturePrepareContext &context, const ShaderResources &shaders)
     {
-        if (!hiZShader) {
+        if (auto r = PrepareHiZ(context, shaders); std::holds_alternative<FrameError>(r)) {
+            return r;
+        }
+        return PrepareGpuCull(context, shaders);
+    }
+
+    std::variant<FrameError, HiZPyramidResult>
+    SceneOcclusionCuller::BuildHiZPyramid(FrameGraphBuildContext &context,
+                                          GraphImageHandle        sceneDepth,
+                                          Extent2D                extent,
+                                          RenderDepthMode         depthMode,
+                                          HiZReductionMode        mode)
+    {
+        if (!hiZShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Hi-Z compute shader was not prepared"};
         }
         if (extent.width == 0 || extent.height == 0) {
@@ -283,8 +304,9 @@ namespace sky::aurora {
         if (const auto *error = std::get_if<FrameError>(&img)) {
             return *error;
         }
-        const GraphImageHandle hiZImage = std::get<GraphImageHandle>(img);
-        const bool             reverseZ = depthMode == RenderDepthMode::REVERSE;
+        const GraphImageHandle hiZImage    = std::get<GraphImageHandle>(img);
+        const bool             reverseZ    = depthMode == RenderDepthMode::REVERSE;
+        const float            nearestFlag = mode == HiZReductionMode::NEAREST ? 1.f : 0.f;
 
         for (uint32_t mip = 0; mip < mipCount; ++mip) {
             const Extent2D srcExt = mip == 0 ? extent : ComputeHiZMipExtent(extent, mip - 1u);
@@ -293,12 +315,14 @@ namespace sky::aurora {
             shared::HiZParams params{};
             params.sourceExtent = {static_cast<float>(srcExt.width), static_cast<float>(srcExt.height), static_cast<float>(dstExt.width),
                                    static_cast<float>(dstExt.height)};
-            params.control      = {reverseZ ? 1.f : 0.f, static_cast<float>(mip), 0.f, 0.f};
+            params.control      = {reverseZ ? 1.f : 0.f, static_cast<float>(mip), nearestFlag, 0.f};
 
-            const auto ubo = context.Upload(std::as_bytes(std::span{&params, 1}), BufferUsageFlagBit::UNIFORM);
-            if (const auto *error = std::get_if<FrameError>(&ubo)) {
+            const auto uboRes = context.WriteUniform(shared::HiZPassBindings::gHiZ.set, shared::HiZPassBindings::gHiZ.binding,
+                                                     std::as_bytes(std::span{&params, 1}));
+            if (const auto *error = std::get_if<FrameError>(&uboRes)) {
                 return *error;
             }
+            const auto &ubo = std::get<RasterUniformBinding>(uboRes);
 
             FrameComputePass pass;
             pass.shader       = hiZShader;
@@ -306,8 +330,8 @@ namespace sky::aurora {
             pass.profileLabel = "scene.hiz.mip" + std::to_string(mip);
 
             ComputeBindingDraft draft;
-            draft.buffers.push_back({shared::HiZPassBindings::gHiZ.set, shared::HiZPassBindings::gHiZ.binding,
-                                     std::get<RasterBufferRange>(ubo), 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM});
+            draft.buffers.push_back({shared::HiZPassBindings::gHiZ.set, shared::HiZPassBindings::gHiZ.binding, ubo.range, ubo.dynamicOffset,
+                                     FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM});
             const GraphImageHandle srcHandle = mip == 0 ? sceneDepth : hiZImage;
             const RasterImageView  srcView{.type = ImageViewType::VIEW_2D, .baseMip = mip == 0 ? 0u : mip - 1u, .mipCount = 1u};
             const RasterImageView  dstView{.type = ImageViewType::VIEW_2D, .baseMip = mip, .mipCount = 1u};
@@ -322,7 +346,7 @@ namespace sky::aurora {
                 return std::get<FrameError>(built);
             }
         }
-        return HiZPyramidResult{.image = hiZImage, .extent = extent, .mipCount = mipCount};
+        return HiZPyramidResult{.image = hiZImage, .extent = extent, .mipCount = mipCount, .mode = mode};
     }
 
     std::variant<FrameError, GpuCullPassResult> SceneOcclusionCuller::BuildGpuCullPass(FrameGraphBuildContext           &context,
@@ -333,13 +357,13 @@ namespace sky::aurora {
                                                                                        RenderDepthMode                   depthMode,
                                                                                        std::span<const GpuCullCandidate> candidates)
     {
-        if (!cullShader) {
+        if (!cullShader.IsValid()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GPU cull compute shader was not prepared"};
         }
         if (candidates.empty()) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "GPU cull pass requires at least one candidate"};
         }
-        if (!hiZSampler) {
+        if (!hiZSampler.IsValid()) {
             Sampler::Descriptor desc;
             desc.minFilter   = Filter::NEAREST;
             desc.magFilter   = Filter::NEAREST;
@@ -351,7 +375,7 @@ namespace sky::aurora {
             if (const auto *error = std::get_if<FrameError>(&created)) {
                 return *error;
             }
-            hiZSampler = std::get<SamplerPtr>(std::move(created));
+            hiZSampler = std::get<SamplerHandle>(created);
         }
 
         const bool reverseZ = depthMode == RenderDepthMode::REVERSE;
@@ -380,7 +404,8 @@ namespace sky::aurora {
             packedInputs.push_back(c.draw.firstInstance);
         }
 
-        const auto uboUpload    = context.Upload(std::as_bytes(std::span{&params, 1}), BufferUsageFlagBit::UNIFORM);
+        const auto uboUpload    = context.WriteUniform(shared::GpuCullPassBindings::gGpuCull.set, shared::GpuCullPassBindings::gGpuCull.binding,
+                                                       std::as_bytes(std::span{&params, 1}));
         const auto boundsUpload = context.Upload(std::as_bytes(std::span{packedBounds}), BufferUsageFlagBit::STORAGE);
         const auto inputsUpload = context.Upload(std::as_bytes(std::span{packedInputs}), BufferUsageFlagBit::STORAGE);
         if (const auto *error = std::get_if<FrameError>(&uboUpload))
@@ -389,6 +414,7 @@ namespace sky::aurora {
             return *error;
         if (const auto *error = std::get_if<FrameError>(&inputsUpload))
             return *error;
+        const auto &cullUbo = std::get<RasterUniformBinding>(uboUpload);
 
         const uint64_t outBytes = static_cast<uint64_t>(candidates.size()) * 5u * sizeof(uint32_t);
         const auto     outBuf   = context.CreateBuffer(
@@ -419,8 +445,8 @@ namespace sky::aurora {
         pass.profileLabel = "scene.gpucull";
 
         ComputeBindingDraft draft;
-        draft.buffers.push_back({shared::GpuCullPassBindings::gGpuCull.set, shared::GpuCullPassBindings::gGpuCull.binding,
-                                 std::get<RasterBufferRange>(uboUpload), 0, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM});
+        draft.buffers.push_back({shared::GpuCullPassBindings::gGpuCull.set, shared::GpuCullPassBindings::gGpuCull.binding, cullUbo.range,
+                                 cullUbo.dynamicOffset, FrameAccessMode::READ, FrameBufferBindingKind::UNIFORM});
         draft.buffers.push_back({shared::GpuCullPassBindings::gCullBounds.set, shared::GpuCullPassBindings::gCullBounds.binding,
                                  std::get<RasterBufferRange>(boundsUpload), 0, FrameAccessMode::READ, FrameBufferBindingKind::STORAGE,
                                  ShaderResourceAccess::READ_ONLY, ShaderBufferKind::STRUCTURED, sizeof(Vector4)});
@@ -452,9 +478,9 @@ namespace sky::aurora {
 
     void SceneOcclusionCuller::Reset()
     {
-        hiZShader.Reset(nullptr);
-        cullShader.Reset(nullptr);
-        hiZSampler.Reset(nullptr);
+        hiZShader  = {};
+        cullShader = {};
+        hiZSampler = {};
     }
 
 } // namespace sky::aurora

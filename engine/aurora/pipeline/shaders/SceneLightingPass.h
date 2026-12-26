@@ -22,13 +22,13 @@
     F(T, FLOAT4, clusterProjection)                                                                                                                  \
     F(T, MAT4, clusterView)
 
-// Bindings (0, 2..3) keep clustered light buffers in invariant Set 0 so Set 1 (0..31) has room for TransparentPass (29..31).
+// View-invariant Set 0 lighting, clustered light lists, and CSM shadow atlas (bindings 2..6).
 #define AURORA_SCENE_LIGHTING_PASS_RESOURCES(R)                                                                                                      \
-    R(UNIFORM, SceneLightingParams, gSceneLighting, 1, 1, AURORA_SCENE_LIGHTING_PASS_FIELDS)                                                         \
-    R(TEXTURE, TEXTURE2D_ARRAY, FLOAT, gShadowImage, 1, 2)                                                                                           \
-    R(SAMPLER, REGULAR, gShadowSampler, 1, 3)                                                                                                        \
     R(STRUCTURED, FLOAT4, gSceneLights, 0, 2)                                                                                                        \
-    R(STRUCTURED, FLOAT4, gLightClusters, 0, 3)
+    R(STRUCTURED, FLOAT4, gLightClusters, 0, 3)                                                                                                      \
+    R(UNIFORM, SceneLightingParams, gSceneLighting, 0, 4, AURORA_SCENE_LIGHTING_PASS_FIELDS)                                                         \
+    R(TEXTURE, TEXTURE2D_ARRAY, FLOAT, gShadowImage, 0, 5)                                                                                           \
+    R(SAMPLER, REGULAR, gShadowSampler, 0, 6)
 
 AURORA_SHADER_PASS(sky::aurora::shared, SceneLightingPass, AURORA_SCENE_LIGHTING_PASS_RESOURCES)
 

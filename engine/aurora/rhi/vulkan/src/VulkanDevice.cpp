@@ -4,8 +4,10 @@
 
 #include <VulkanDevice.h>
 #include <common/FrameTransientPool.h>
+#include <common/RhiRenderBackendBase.h>
 
 #include "VulkanAllocationCallbacks.h"
+#include "VulkanBindlessTable.h"
 #include "VulkanDeviceCapabilities.h"
 #include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
@@ -14,12 +16,13 @@
 #include <VulkanFence.h>
 #include <VulkanInstance.h>
 #include <VulkanPipelineState.h>
-#include <VulkanResourceGroup.h>
 #include <VulkanSemaphore.h>
 #include <VulkanSwapChain.h>
+#include <algorithm>
 #include <core/logger/Logger.h>
 #include <cstring>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
+#include <thread>
 #include <vector>
 
 static const char *TAG                          = "AuroraVulkan";
@@ -28,7 +31,8 @@ static const char *PORTABILITY_SUBSET_EXTENSION = "VK_KHR_portability_subset";
 namespace sky::aurora {
 
     VulkanDevice::VulkanDevice(VulkanInstance &inst)
-        : renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
+        : bindlessTable(std::make_unique<VulkanBindlessTable>(*this)),
+          renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
           framebufferCache(std::make_unique<VulkanFramebufferCache>(*this)),
           instance(inst)
     {
@@ -43,11 +47,14 @@ namespace sky::aurora {
     VulkanDevice::~VulkanDevice()
     {
         WaitIdle();
+        if (bindlessTable)
+            bindlessTable->Shutdown();
         pipelineCache.Clear();
         computePipelineCache.Clear();
         if (framebufferCache)
             framebufferCache->Clear();
         transientPool.reset();
+        bindlessTable.reset();
         framebufferCache.reset();
         renderPassCache.reset();
         for (auto &q : queues) {
@@ -57,7 +64,7 @@ namespace sky::aurora {
             vmaDestroyAllocator(allocator);
             allocator = VK_NULL_HANDLE;
         }
-        if (device != VK_NULL_HANDLE) {
+        if (device != VK_NULL_HANDLE && deviceFn.vkDestroyDevice != nullptr) {
             deviceFn.vkDestroyDevice(device, GetVulkanAllocationCallbacks());
         }
     }
@@ -88,10 +95,33 @@ namespace sky::aurora {
             return false;
         }
 
+        if (descriptorIndexingEnabled) {
+            VkPhysicalDeviceDescriptorIndexingProperties indexingProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+            VkPhysicalDeviceProperties2                  props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexingProps};
+            instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
+            const uint32_t minResLimit = std::min({indexingProps.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                                   indexingProps.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                                                   indexingProps.maxPerStageDescriptorUpdateAfterBindStorageBuffers});
+            const uint32_t maxSmp = std::min<uint32_t>(256u, indexingProps.maxPerStageDescriptorUpdateAfterBindSamplers);
+            const uint32_t stageBudget =
+                indexingProps.maxPerStageUpdateAfterBindResources > maxSmp ? (indexingProps.maxPerStageUpdateAfterBindResources - maxSmp) : 0u;
+            const uint32_t maxResNoUbo   = std::min<uint32_t>({4096u, minResLimit, stageBudget / 3u});
+            const uint32_t maxResWithUbo = std::min<uint32_t>(
+                {4096u, minResLimit, stageBudget / 4u, indexingProps.maxPerStageDescriptorUpdateAfterBindUniformBuffers});
+            const bool     supportUniforms = descriptorIndexingUniforms && maxResWithUbo >= maxResNoUbo && maxResWithUbo > 0u;
+            const uint32_t maxRes          = supportUniforms ? maxResWithUbo : maxResNoUbo;
+            if (maxRes > 0u && maxSmp > 0u) {
+                if (!bindlessTable->InitDescriptorIndexing(maxRes, maxSmp, supportUniforms)) {
+                    LOG_W(TAG, "failed to initialize Vulkan descriptor indexing bindless table");
+                }
+            }
+        }
+
         cachedFormatPropsFn      = instFn.vkGetPhysicalDeviceFormatProperties;
         cachedProps2Fn           = instFn.vkGetPhysicalDeviceProperties2;
         cachedImageFormatPropsFn = instFn.vkGetPhysicalDeviceImageFormatProperties;
-        {
+        cachedDepthResolveModes  = 0;
+        if (depthStencilResolveEnabled) {
             VkPhysicalDeviceDepthStencilResolveProperties resolve{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
             VkPhysicalDeviceProperties2                   props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
             instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
@@ -115,8 +145,8 @@ namespace sky::aurora {
         capability.minUniformBufferOffsetAlignment = gpuProperties.properties.limits.minUniformBufferOffsetAlignment;
         capability.minStorageBufferOffsetAlignment = gpuProperties.properties.limits.minStorageBufferOffsetAlignment;
 
-        // Vulkan NDC has +Y pointing down.
-        capability.clipSpaceYDown              = true;
+        // Vulkan 1.1 negative viewport unifies FrameGraph clip space to +Y up across all backends.
+        capability.clipSpaceYDown              = false;
         capability.supportsTransientHeapAliasing = allocator != VK_NULL_HANDLE && deviceFn.vkCreateImage != nullptr &&
                                                    deviceFn.vkGetImageMemoryRequirements != nullptr && deviceFn.vkCreateBuffer != nullptr &&
                                                    deviceFn.vkDestroyBuffer != nullptr && deviceFn.vkGetBufferMemoryRequirements != nullptr;
@@ -124,7 +154,7 @@ namespace sky::aurora {
         capability.isUMA                             = false;
         capability.supportsMemoryless                = false;
         capability.supportsDynamicRenderingLocalRead = dynamicRenderingLocalRead;
-        const bool tileLocalRead                     = (!dynamicRenderingEnabled && renderPass2) || dynamicRenderingLocalRead;
+        const bool tileLocalRead                     = !dynamicRenderingEnabled || dynamicRenderingLocalRead;
         capability.supportsTileLocalRead             = tileLocalRead;
         capability.supportsDepthTileLocalRead        = tileLocalRead;
         capability.tileLocalReadRequiresAlignedSlots = false;
@@ -141,13 +171,15 @@ namespace sky::aurora {
             }
         }
 
-        // tier2 bindless descriptor heap (VK_EXT_descriptor_heap) is not
-        // implemented on Vulkan yet; keep the feature off explicitly so callers
-        // can gate on GetFeature() instead of getting a silent nullptr.
-        feature.descriptorHeap = false;
+        feature.descriptorIndexing      = descriptorIndexingEnabled;
+        feature.depthStencilResolve     = depthStencilResolveEnabled;
+        capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+        capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+        capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
 
         LOG_I(TAG, "sampler anisotropy: %s", capability.anisotropyEnable ? "enabled" : "disabled");
-        LOG_I(TAG, "isUMA: %s", capability.isUMA ? "yes" : "no");
+        LOG_I(TAG, "isUMA: %s, bindless: %u (res=%u smp=%u)", capability.isUMA ? "yes" : "no",
+              static_cast<unsigned>(capability.bindlessCapability), capability.maxBindlessResources, capability.maxBindlessSamplers);
     }
 
     std::string VulkanDevice::GetDeviceInfo() const
@@ -157,7 +189,7 @@ namespace sky::aurora {
 
     void VulkanDevice::WaitIdle() const
     {
-        if (device != VK_NULL_HANDLE) {
+        if (device != VK_NULL_HANDLE && deviceFn.vkDeviceWaitIdle != nullptr) {
             deviceFn.vkDeviceWaitIdle(device);
         }
     }
@@ -177,19 +209,40 @@ namespace sky::aurora {
         for (const auto &extension : supportedExtensions) {
             LOG_I(TAG, "device extension: %s (spec %u)", extension.extensionName, extension.specVersion);
         }
+        const VulkanConfig     &effectiveConfig = instance.GetConfig();
         VulkanDeviceNegotiation negotiated;
         if (const auto *error = NegotiateVulkanDevice(instFn.vkGetPhysicalDeviceFeatures2, gpu, gpuProperties.properties.apiVersion,
-                                                      supportedExtensions, negotiated, instance.GetConfig())) {
+                                                      supportedExtensions, negotiated, effectiveConfig)) {
             LOG_E(TAG, "%s", error);
             return false;
         }
-        gpuFeatures               = negotiated.enabledCore;
-        dynamicRenderingSupported = negotiated.dynamicRenderingSupported;
-        dynamicRenderingEnabled   = negotiated.dynamicRendering;
-        dynamicRenderingLocalRead = negotiated.dynamicRenderingLocalRead;
-        renderPass2               = negotiated.renderPass2;
-        storeOpNone               = negotiated.storeOpNone;
-        enabledExtensions         = negotiated.extensions;
+        gpuFeatures                = negotiated.enabledCore;
+        synchronization2Enabled    = negotiated.synchronization2;
+        dynamicRenderingSupported  = negotiated.dynamicRenderingSupported;
+        dynamicRenderingEnabled    = negotiated.dynamicRendering;
+        dynamicRenderingLocalRead  = negotiated.dynamicRenderingLocalRead;
+        depthStencilResolveEnabled = negotiated.depthStencilResolve;
+        storeOpNone                = negotiated.storeOpNone;
+        enabledExtensions          = negotiated.extensions;
+
+        VkPhysicalDeviceDescriptorIndexingFeatures descriptorIndexingFeature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+        descriptorIndexingEnabled  = false;
+        descriptorIndexingUniforms = false;
+        if (effectiveConfig.allowDescriptorIndexing &&
+            NegotiateVulkanDescriptorIndexing(instFn.vkGetPhysicalDeviceFeatures2, gpu, gpuProperties.properties.apiVersion, supportedExtensions,
+                                              descriptorIndexingFeature, enabledExtensions)) {
+            // Query optional uniform-buffer update-after-bind separately so we never enable an unsupported bit.
+            VkPhysicalDeviceDescriptorIndexingFeatures probe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+            VkPhysicalDeviceFeatures2                  probe2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &probe};
+            instFn.vkGetPhysicalDeviceFeatures2(gpu, &probe2);
+            if (probe.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE &&
+                probe.shaderUniformBufferArrayNonUniformIndexing == VK_TRUE) {
+                descriptorIndexingFeature.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
+                descriptorIndexingFeature.shaderUniformBufferArrayNonUniformIndexing    = VK_TRUE;
+                descriptorIndexingUniforms                                              = true;
+            }
+            descriptorIndexingEnabled = true;
+        }
 
         // enumerate queue families
         uint32_t queueFamilyCount = 0;
@@ -220,8 +273,9 @@ namespace sky::aurora {
                 computeQueueFamily = i;
             }
             // prefer a dedicated transfer queue (no graphics or compute bit)
-            if ((props.queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 && (props.queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0 &&
-                (props.queueFlags & VK_QUEUE_COMPUTE_BIT) == 0 && transferQueueFamily == UINT32_MAX) {
+            if (effectiveConfig.allowDedicatedTransferQueue && (props.queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 &&
+                (props.queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0 && (props.queueFlags & VK_QUEUE_COMPUTE_BIT) == 0 &&
+                transferQueueFamily == UINT32_MAX) {
                 transferQueueFamily = i;
             }
         }
@@ -230,7 +284,9 @@ namespace sky::aurora {
         if (computeQueueFamily == UINT32_MAX) {
             computeQueueFamily = graphicsQueueFamily;
         }
-        if (transferQueueFamily == UINT32_MAX) {
+        dedicatedTransferQueue =
+            effectiveConfig.allowDedicatedTransferQueue && transferQueueFamily != UINT32_MAX && transferQueueFamily != graphicsQueueFamily;
+        if (!dedicatedTransferQueue) {
             transferQueueFamily = graphicsQueueFamily;
         }
 
@@ -276,18 +332,13 @@ namespace sky::aurora {
                                                                    supportedExtensions, maintenance, enabledExtensions);
         for (const char *extension : enabledExtensions)
             LOG_I(TAG, "enabled device extension: %s", extension);
-        LOG_I(TAG, "enabled rendering paths: dynamic=%u render-pass2=%u", dynamicRenderingEnabled, renderPass2);
+        LOG_I(TAG, "enabled rendering paths: dynamic=%u render-pass2=1", dynamicRenderingEnabled);
 
         if (swapchainMaintenance) {
-#ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-            if (dynamicRenderingLocalRead)
-                negotiated.localRead.pNext = &maintenance;
-            else
-#endif
-            if (dynamicRenderingEnabled)
-                negotiated.rendering.pNext = &maintenance;
-            else
-                negotiated.synchronization.pNext = &maintenance;
+            AppendVulkanDeviceFeature(negotiated, &maintenance);
+        }
+        if (descriptorIndexingEnabled) {
+            AppendVulkanDeviceFeature(negotiated, &descriptorIndexingFeature);
         }
 
         VkDeviceCreateInfo createInfo      = {};
@@ -307,18 +358,17 @@ namespace sky::aurora {
 
         // Load device-level function pointers
         LoadDeviceFunctions(instFn.vkGetDeviceProcAddr, device, deviceFn, gpuProperties.properties.apiVersion, dynamicRenderingEnabled,
-                            renderPass2, dynamicRenderingLocalRead);
-        if (!HasVulkanRequiredFunctions(deviceFn, false, renderPass2)) {
-            LOG_E(TAG, "enabled Vulkan features have missing device commands");
+                            dynamicRenderingLocalRead, synchronization2Enabled);
+        if (!HasVulkanRequiredFunctions(deviceFn, false, false)) {
+            LOG_E(TAG, "required Vulkan 1.2 timeline semaphore or renderPass2 entry points are missing");
             return false;
         }
-
+        if (synchronization2Enabled && (!deviceFn.vkQueueSubmit2 || !deviceFn.vkCmdPipelineBarrier2)) {
+            LOG_W(TAG, "synchronization2 entry points unavailable; using VulkanSync sync1 exit");
+            synchronization2Enabled = false;
+        }
         if (dynamicRenderingEnabled && (!deviceFn.vkCmdBeginRendering || !deviceFn.vkCmdEndRendering)) {
-            if (!renderPass2) {
-                LOG_E(TAG, "dynamic rendering commands are missing and render-pass2 is unavailable");
-                return false;
-            }
-            LOG_W(TAG, "dynamic rendering entry points are unavailable; using render passes");
+            LOG_W(TAG, "dynamic rendering entry points are unavailable; using RenderPass2");
             dynamicRenderingEnabled   = false;
             dynamicRenderingLocalRead = false;
         }
@@ -329,22 +379,27 @@ namespace sky::aurora {
             dynamicRenderingLocalRead = false;
         }
 #endif
-        LOG_I(TAG, "dynamic rendering: requested=%s supported=%s enabled=%s localRead=%s", dynamicRenderingRequested ? "yes" : "no",
-              dynamicRenderingSupported ? "yes" : "no", dynamicRenderingEnabled ? "yes" : "no", dynamicRenderingLocalRead ? "yes" : "no");
+        LOG_I(TAG, "Vulkan 1.2 tiers: sync2=%s dynamic=%s localRead=%s depthResolve=%s dedicatedTransfer=%s",
+              synchronization2Enabled ? "yes" : "sync1", dynamicRenderingEnabled ? "yes" : "no", dynamicRenderingLocalRead ? "yes" : "no",
+              depthStencilResolveEnabled ? "yes" : "no", dedicatedTransferQueue ? "yes" : "no");
 
         // retrieve queues
         VkQueue graphicsQueue = VK_NULL_HANDLE;
         VkQueue computeQueue  = VK_NULL_HANDLE;
-        VkQueue transferQueue = VK_NULL_HANDLE;
         deviceFn.vkGetDeviceQueue(device, graphicsQueueFamily, 0, &graphicsQueue);
         deviceFn.vkGetDeviceQueue(device, computeQueueFamily, 0, &computeQueue);
-        deviceFn.vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
 
         queues[static_cast<size_t>(QueueType::GRAPHICS)] =
             std::make_unique<VulkanQueue>(*this, QueueType::GRAPHICS, graphicsQueue, graphicsQueueFamily);
         queues[static_cast<size_t>(QueueType::COMPUTE)] = std::make_unique<VulkanQueue>(*this, QueueType::COMPUTE, computeQueue, computeQueueFamily);
-        queues[static_cast<size_t>(QueueType::TRANSFER)] =
-            std::make_unique<VulkanQueue>(*this, QueueType::TRANSFER, transferQueue, transferQueueFamily);
+        if (dedicatedTransferQueue) {
+            VkQueue transferQueue = VK_NULL_HANDLE;
+            deviceFn.vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
+            queues[static_cast<size_t>(QueueType::TRANSFER)] =
+                std::make_unique<VulkanQueue>(*this, QueueType::TRANSFER, transferQueue, transferQueueFamily);
+        } else {
+            queues[static_cast<size_t>(QueueType::TRANSFER)].reset();
+        }
 
         return true;
     }
@@ -399,14 +454,15 @@ namespace sky::aurora {
         return pool;
     }
 
-    DeviceFrameContext *VulkanDevice::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> VulkanDevice::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<VulkanDeviceFrameContext>(this, info);
-    }
-
-    DirectFrameContext *VulkanDevice::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
-    {
-        return CreateRingDirectFrameContext(this, info);
+        if (auto err = ValidateRenderBackendInit(init)) {
+            return std::move(*err);
+        }
+        auto backend = std::make_unique<VulkanRenderBackend>(*this);
+        if (!backend->InitBase(init))
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize VulkanRenderBackend"};
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
     Fence *VulkanDevice::CreateFence(const Fence::Descriptor &desc)
@@ -614,20 +670,29 @@ namespace sky::aurora {
         return smp;
     }
 
-    ResourceGroup *VulkanDevice::CreateResourceGroup(const ResourceGroup::Descriptor &desc)
+    std::variant<FrameError, BindlessHandle> VulkanDevice::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
     {
-        auto *group = new VulkanResourceGroup(*this);
-        if (!group->Init(desc)) {
-            delete group;
-            return nullptr;
-        }
-        return group;
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
     }
 
-    DescriptorHeap *VulkanDevice::CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc)
+    std::variant<FrameError, BindlessHandle>
+    VulkanDevice::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
     {
-        (void)desc;
-        return nullptr; // TODO: VK_EXT_descriptor_heap (aurora-resource-group tier2)
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> VulkanDevice::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
+    }
+
+    FrameOperationResult VulkanDevice::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"}};
     }
 
     SwapChain *VulkanDevice::CreateSwapChain(const SwapChain::Descriptor &desc)
@@ -682,6 +747,8 @@ namespace sky::aurora {
 
     VkResolveModeFlags VulkanDevice::GetSupportedDepthResolveModes() const
     {
+        if (!depthStencilResolveEnabled)
+            return 0;
         const auto &instFn = instance.GetInstanceFn();
         if (hasCachedCapabilities && instFn.vkGetPhysicalDeviceProperties2 == cachedProps2Fn)
             return cachedDepthResolveModes;
@@ -689,6 +756,21 @@ namespace sky::aurora {
         VkPhysicalDeviceProperties2                   props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
         instFn.vkGetPhysicalDeviceProperties2(gpu, &props2);
         return resolve.supportedDepthResolveModes;
+    }
+
+    uint8_t VulkanDevice::GetSupportedDepthResolveModeMask() const noexcept
+    {
+        if (!depthStencilResolveEnabled)
+            return 0u;
+        const VkResolveModeFlags vkModes = GetSupportedDepthResolveModes();
+        uint8_t                  mask    = 0u;
+        if (vkModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+            mask |= static_cast<uint8_t>(DepthResolveModeFlagBit::SAMPLE_ZERO);
+        if (vkModes & VK_RESOLVE_MODE_MIN_BIT)
+            mask |= static_cast<uint8_t>(DepthResolveModeFlagBit::MINIMUM);
+        if (vkModes & VK_RESOLVE_MODE_MAX_BIT)
+            mask |= static_cast<uint8_t>(DepthResolveModeFlagBit::MAXIMUM);
+        return mask;
     }
 
     VkResult VulkanDevice::GetImageFormatProperties2D(VkFormat format, VkImageUsageFlags usage, VkImageFormatProperties &out) const

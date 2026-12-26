@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanFrameCompiler.h"
+#include "VulkanSync.h"
 #include <VulkanBuffer.h>
 #include <VulkanImage.h>
 #include <VulkanPipelineState.h>
@@ -14,6 +15,7 @@
 #include <unordered_map>
 
 namespace sky::aurora {
+    class VulkanFrameContext;
     class VulkanShader;
     struct VulkanResourceAccess {
         VkPipelineStageFlags2 stage  = 0;
@@ -23,11 +25,13 @@ namespace sky::aurora {
         std::vector<VkMemoryBarrier2>       memory;
         std::vector<VkBufferMemoryBarrier2> buffers;
         std::vector<VkImageMemoryBarrier2>  images;
+        VulkanSync1Barriers                 sync1Cache;
         uint32_t                            Count() const noexcept
         {
             return static_cast<uint32_t>(memory.size() + buffers.size() + images.size());
         }
-        void                                Encode(const VulkanDeviceFunctions &, VkCommandBuffer) const noexcept;
+        void FinalizeForDevice(const VulkanDevice &device, VkDependencyFlags depFlags = 0);
+        void Encode(const VulkanDevice &device, VkCommandBuffer command) const noexcept;
     };
     struct VulkanTransferStep {
         VulkanBarriers    before;
@@ -37,7 +41,7 @@ namespace sky::aurora {
         VkBufferCopy      bufferRegion{};
         VkBufferImageCopy imageRegion{};
         uint32_t          profilePass = UINT32_MAX;
-        void              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
+        void              Encode(const VulkanDevice &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
     };
     struct VulkanDescriptorSet {
         uint32_t              set        = 0;
@@ -61,27 +65,31 @@ namespace sky::aurora {
         VkDeviceSize                       indirectOffset    = 0;
         uint32_t                           indirectDrawCount = 0;
         uint32_t                           indirectStride    = 0;
-        VkPipelineLayout                   layout            = VK_NULL_HANDLE;
+        VkPipelineLayout                   layout             = VK_NULL_HANDLE;
+        bool                               bindBindlessSet    = false;
         std::vector<VulkanDescriptorSet>   sets;
+        FramePushConstants                 pushConstants;
+        VkShaderStageFlags                 pushConstantStages = 0;
+        uint32_t                           pushConstantSize   = 0;
     };
     struct VulkanComputeStep {
         VulkanBarriers                    before;
         CounterPtr<VulkanComputePipeline> pipeline;
-        VkPipelineLayout                  layout = VK_NULL_HANDLE;
+        VkPipelineLayout                  layout          = VK_NULL_HANDLE;
+        bool                              bindBindlessSet = false;
         std::vector<VulkanDescriptorSet>  sets;
+        FramePushConstants                pushConstants;
+        VkShaderStageFlags                pushConstantStages = 0;
+        uint32_t                          pushConstantSize   = 0;
         uint32_t                          groupsX = 1, groupsY = 1, groupsZ = 1;
         VkBuffer                          indirect       = VK_NULL_HANDLE;
         VkDeviceSize                      indirectOffset = 0;
         uint32_t                          profilePass    = UINT32_MAX;
-        void                              Encode(const VulkanDeviceFunctions &, VkCommandBuffer, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
-    };
-    struct VulkanCustomStep {
-        VulkanBarriers                                before;
-        std::shared_ptr<const FrameCustomPassEncoder> encoder;
-        std::vector<Image *>                          images;
-        std::vector<Buffer *>                         buffers;
-        uint32_t                                      profilePass = UINT32_MAX;
-        FrameOperationResult Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &, VkQueryPool = VK_NULL_HANDLE, uint32_t querySlot = UINT32_MAX) const noexcept;
+        void                              Encode(const VulkanDevice &,
+                                                 VkCommandBuffer,
+                                                 bool        bindlessEnabled,
+                                                 VkQueryPool = VK_NULL_HANDLE,
+                                                 uint32_t    querySlot = UINT32_MAX) const noexcept;
     };
     struct VulkanInputAttachmentContext {
         bool                                        dynamicLocalRead   = false;
@@ -103,10 +111,10 @@ namespace sky::aurora {
         uint64_t                   scopeIdentity = 0;
     };
     class VulkanGraphResources;
-    void EncodeVulkanDraws(const VulkanDeviceFunctions &, VkCommandBuffer, VkExtent2D, std::span<const VulkanDraw>) noexcept;
+    void EncodeVulkanDraws(const VulkanDevice &, VkCommandBuffer, bool bindlessEnabled, VkExtent2D, std::span<const VulkanDraw>) noexcept;
     std::variant<FrameError, std::vector<VulkanDraw>> ResolveVulkanDraws(VulkanDevice                       &device,
-                                                                         VulkanDeviceFrameContext           &context,
-                                                                         const DeviceFrameLease             &lease,
+                                                                         VulkanFrameContext                 &ctx,
+                                                                         BackendFrameSlot                    slot,
                                                                          VulkanGraphResources               &resources,
                                                                          const FrameRasterPass              &pass,
                                                                          const ResolvedRasterColors         &colors,
@@ -115,8 +123,8 @@ namespace sky::aurora {
                                                                          const VulkanDynamicDrawScope       *dynamicScope = nullptr,
                                                                          const VulkanInputAttachmentContext *inputCtx     = nullptr);
     std::variant<FrameError, VulkanComputeStep>       ResolveVulkanCompute(VulkanDevice &,
-                                                                           VulkanDeviceFrameContext &,
-                                                                           const DeviceFrameLease &,
+                                                                           VulkanFrameContext &,
+                                                                           BackendFrameSlot,
                                                                            VulkanGraphResources &,
                                                                            const FrameComputePass &,
                                                                            const FramePassResourceUses &);
@@ -125,13 +133,31 @@ namespace sky::aurora {
     // Allocation helpers and access tracking; each compiler decides scopes, transitions and command order.
     class VulkanGraphResources {
     public:
-        VulkanGraphResources(VulkanDevice &device, const FrameGraphData &data, uint64_t epoch) : epoch(epoch), device(device), data(data)
+        explicit VulkanGraphResources(VulkanDevice &device) noexcept : device(device)
         {
         }
-        std::optional<FrameError>                    Resolve(const FrameGraphAnalysis &, const FrameTransientAcquireHints *hints = nullptr);
+        VulkanGraphResources(VulkanDevice &device, const FrameGraphData &dataIn, const ResolvedFrameGraphHandles &resolvedIn)
+            : device(device), data(&dataIn), resolvedHandles(&resolvedIn)
+        {
+        }
+        void Reset(const FrameGraphData &dataIn, const ResolvedFrameGraphHandles &resolvedIn) noexcept;
+        void ClearFrameState() noexcept;
+        const FrameGraphData &GetGraphData() const noexcept
+        {
+            return *data;
+        }
+        Shader *FindShader(ShaderHandle handle) const noexcept
+        {
+            return resolvedHandles ? resolvedHandles->FindShader(handle) : nullptr;
+        }
+        Sampler *FindSampler(SamplerHandle handle) const noexcept
+        {
+            return resolvedHandles ? resolvedHandles->FindSampler(handle) : nullptr;
+        }
+        std::optional<FrameError>
+        Resolve(const FrameGraphAnalysis &, bool allowDepthStencilResolve, const FrameTransientAcquireHints *hints = nullptr);
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferCopyPass &, const FramePassResourceUses &);
         std::variant<FrameError, VulkanTransferStep> Copy(const BufferImageCopyPass &, const FramePassResourceUses &);
-        std::variant<FrameError, VulkanCustomStep>   Custom(const FrameCustomPass &, const FramePassResourceUses &);
         std::optional<FrameError>                    RasterInputs(const FramePassResourceUses &,
                                                                   VulkanBarriers &,
                                                                   std::optional<uint32_t> readOnlyDepthPhysical = {});
@@ -151,8 +177,8 @@ namespace sky::aurora {
             void Flush(VulkanDevice &device) noexcept;
         };
         std::variant<FrameError, VulkanFrameBindings>
-        ResolveBindings(VulkanDeviceFrameContext &,
-                        const DeviceFrameLease &,
+        ResolveBindings(VulkanFrameContext &,
+                        BackendFrameSlot,
                         VulkanShader &,
                         const FrameBindingGroups &,
                         std::optional<uint32_t>             readOnlyDepthPhysical = {},
@@ -180,11 +206,14 @@ namespace sky::aurora {
         FrameResourceBindings       bindings;
         std::vector<VulkanBuffer *> buffers;
         std::vector<VulkanImage *>  images;
+        uint64_t bindingGroupCacheHits   = 0;
+        uint64_t bindingGroupCacheMisses = 0;
+        uint32_t nativeObjectsCreated    = 0;
 
     private:
-        uint64_t                              epoch;
-        VulkanDevice                         &device;
-        const FrameGraphData                 &data;
+        VulkanDevice                    &device;
+        const FrameGraphData            *data            = nullptr;
+        const ResolvedFrameGraphHandles *resolvedHandles = nullptr;
         std::vector<VulkanResourceAccess>       bufferStates;
         std::vector<std::vector<VkImageLayout>> imageStates;
         struct AliasPred {
@@ -199,13 +228,16 @@ namespace sky::aurora {
                                                                     VulkanBarriers                              &out);
         struct BindingGroupKey {
             const FrameBindingGroup *group          = nullptr;
+            uint64_t                 groupHash      = 0;
+            const VulkanShader      *shader         = nullptr;
             uint32_t                 depthOverride  = UINT32_MAX;
             uint64_t                 inputLayoutKey = 0;
         };
         struct BindingGroupKeyHash {
             size_t operator()(const BindingGroupKey &k) const noexcept
             {
-                uint64_t h = k.group ? k.group->GetHash() : 0ull;
+                uint64_t h = k.groupHash;
+                h ^= reinterpret_cast<uintptr_t>(k.shader) * 0x517cc1b727220a95ull;
                 h ^= static_cast<uint64_t>(k.depthOverride) * 0x9e3779b97f4a7c15ull;
                 h ^= k.inputLayoutKey + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
                 return static_cast<size_t>(h);
@@ -214,8 +246,8 @@ namespace sky::aurora {
         struct BindingGroupKeyEqual {
             bool operator()(const BindingGroupKey &a, const BindingGroupKey &b) const noexcept
             {
-                return a.depthOverride == b.depthOverride && a.inputLayoutKey == b.inputLayoutKey &&
-                       FrameBindingGroupEqual{}(a.group, b.group);
+                return a.groupHash == b.groupHash && a.shader == b.shader && a.depthOverride == b.depthOverride &&
+                       a.inputLayoutKey == b.inputLayoutKey && FrameBindingGroupEqual{}(a.group, b.group);
             }
         };
         std::unordered_map<BindingGroupKey, VulkanFrameBindings, BindingGroupKeyHash, BindingGroupKeyEqual> bindingGroups;
@@ -224,91 +256,39 @@ namespace sky::aurora {
     struct VulkanPreparedCompile {
         FrameGraphAnalysis                    semantic;
         RenderPassPlan                        rpPlan;
-        std::unique_ptr<VulkanGraphResources> resources;
+        std::unique_ptr<VulkanGraphResources> ownedResources;
+        VulkanGraphResources                 *resources = nullptr;
         std::unique_ptr<VulkanCompiledFrame>  plan;
     };
 
-    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
-    PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept;
+    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile> PrepareVulkanCompile(VulkanDevice                    &device,
+                                                                                      VulkanFrameContext              &ctx,
+                                                                                      const FrozenFrameGraph          &graph,
+                                                                                      const ResolvedFrameGraphHandles &resolved,
+                                                                                      bool                             dynamicRendering,
+                                                                                      VulkanGraphResources            *reusableResources = nullptr) noexcept;
 
     template <class StepVariant, class ClearStep>
-    bool EncodeVulkanCommonStep(const VulkanDeviceFunctions &fn,
-                                VkCommandBuffer              command,
-                                CommandBuffer               &rhi,
-                                VkQueryPool                  profilePool,
-                                const auto                  &querySlotOf,
-                                const StepVariant           &step,
-                                std::optional<FrameError>   &encodeError) noexcept
+    bool EncodeVulkanCommonStep(const VulkanDevice &device,
+                                VkCommandBuffer     command,
+                                bool                bindlessEnabled,
+                                VkQueryPool         profilePool,
+                                const auto         &querySlotOf,
+                                const StepVariant  &step) noexcept
     {
         if (const auto *copy = std::get_if<VulkanTransferStep>(&step)) {
-            copy->Encode(fn, command, profilePool, querySlotOf(copy->profilePass));
+            copy->Encode(device, command, profilePool, querySlotOf(copy->profilePass));
             return true;
         }
         if (const auto *compute = std::get_if<VulkanComputeStep>(&step)) {
-            compute->Encode(fn, command, profilePool, querySlotOf(compute->profilePass));
-            return true;
-        }
-        if (const auto *custom = std::get_if<VulkanCustomStep>(&step)) {
-            if (auto result = custom->Encode(fn, command, rhi, profilePool, querySlotOf(custom->profilePass));
-                auto *error = std::get_if<FrameError>(&result)) {
-                encodeError = std::move(*error);
-            }
+            compute->Encode(device, command, bindlessEnabled, profilePool, querySlotOf(compute->profilePass));
             return true;
         }
         if (const auto *clear = std::get_if<ClearStep>(&step)) {
-            clear->Encode(fn, command, profilePool, querySlotOf(clear->logicalPass));
+            clear->Encode(device, command, profilePool, querySlotOf(clear->logicalPass));
             return true;
         }
         return false;
-    }
-
-    template <class StepVariant>
-    std::optional<FrameError> LowerVulkanNonRasterPass(VulkanDevice                &device,
-                                                       VulkanDeviceFrameContext    &context,
-                                                       const DeviceFrameLease      &lease,
-                                                       VulkanGraphResources        &resources,
-                                                       const FramePassResourceUses &uses,
-                                                       uint32_t                     passIndex,
-                                                       const FrameGraphPass        &pass,
-                                                       std::vector<StepVariant>    &steps)
-    {
-        if (const auto *copy = std::get_if<BufferCopyPass>(&pass)) {
-            auto step = resources.Copy(*copy, uses);
-            if (auto *error = std::get_if<FrameError>(&step))
-                return std::move(*error);
-            auto transfer        = std::move(std::get<VulkanTransferStep>(step));
-            transfer.profilePass = copy->profileLabel.empty() ? UINT32_MAX : passIndex;
-            steps.emplace_back(std::move(transfer));
-            return {};
-        }
-        if (const auto *copy = std::get_if<BufferImageCopyPass>(&pass)) {
-            auto step = resources.Copy(*copy, uses);
-            if (auto *error = std::get_if<FrameError>(&step))
-                return std::move(*error);
-            auto transfer        = std::move(std::get<VulkanTransferStep>(step));
-            transfer.profilePass = copy->profileLabel.empty() ? UINT32_MAX : passIndex;
-            steps.emplace_back(std::move(transfer));
-            return {};
-        }
-        if (const auto *compute = std::get_if<FrameComputePass>(&pass)) {
-            auto step = ResolveVulkanCompute(device, context, lease, resources, *compute, uses);
-            if (auto *error = std::get_if<FrameError>(&step))
-                return std::move(*error);
-            auto comp        = std::move(std::get<VulkanComputeStep>(step));
-            comp.profilePass = compute->profileLabel.empty() ? UINT32_MAX : passIndex;
-            steps.emplace_back(std::move(comp));
-            return {};
-        }
-        if (const auto *custom = std::get_if<FrameCustomPass>(&pass)) {
-            auto step = resources.Custom(*custom, uses);
-            if (auto *error = std::get_if<FrameError>(&step))
-                return std::move(*error);
-            auto cust        = std::move(std::get<VulkanCustomStep>(step));
-            cust.profilePass = custom->profileLabel.empty() ? UINT32_MAX : passIndex;
-            steps.emplace_back(std::move(cust));
-            return {};
-        }
-        return FrameError{FrameErrorCode::INVALID_STATE, "Expected non-raster pass"};
     }
 
     inline std::vector<VulkanFragmentRange> PlanVulkanDrawChunks(VulkanCompiledFrame      &plan,

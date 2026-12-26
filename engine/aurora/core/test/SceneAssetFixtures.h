@@ -1,7 +1,7 @@
 #pragma once
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/SceneAssets.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/rhi/VertexSemantic.h>
 #include <cstring>
 #include <framework/asset/AssetManager.h>
@@ -90,13 +90,13 @@ namespace sky::aurora {
                                     {"surface", MaterialPropertyType::FLOAT4, Vector4{.5f, 0, 0, 0}}};
         return asset;
     }
-    inline std::shared_ptr<ISceneResourceSource>
+    inline std::shared_ptr<AssetResourceFeeder>
     CreateTestSceneAssetSource(std::shared_ptr<ShaderFileSystem>                    files,
                                std::function<AssetPtr(const Uuid &)>                loader       = {},
                                FileSystemPtr                                        products     = {},
                                std::shared_ptr<const SceneMaterialCapabilitySource> capabilities = {},
                                SceneMaterialCompilation                             compilation  = SceneMaterialCompilation::Synchronous,
-                               SceneAssetSourceLimits                               limits       = {})
+                               std::shared_ptr<RenderResourceHost>                  host         = {})
     {
         auto surface     = std::make_shared<SceneMaterialCapabilitySource>();
         surface->resolve = [capabilities](const Uuid &id, const MaterialAssetData &data, uint64_t revision) {
@@ -104,14 +104,21 @@ namespace sky::aurora {
                 return SceneSurfaceFacts::StaticOpaque(revision);
             return capabilities && capabilities->resolve ? capabilities->resolve(id, data, revision) : SceneSurfaceFacts{};
         };
-        return CreateSceneAssetSource(
-            std::move(files),
+        ShaderResources shaders;
+        shaders.mode     = products ? ShaderResourceMode::PRODUCTS : ShaderResourceMode::DEVELOPMENT;
+        shaders.sources  = std::move(files);
+        shaders.products = std::move(products);
+        if (!host) {
+            host = RenderResourceHost::Create();
+        }
+        return std::make_shared<AssetResourceFeeder>(
+            std::move(host), std::move(shaders),
             [loader = std::move(loader)](const Uuid &id) {
                 if (auto asset = SceneFixtureAsset(id))
                     return asset;
                 return loader ? loader(id) : AssetManager::Get()->LoadAsset(id);
             },
-            std::move(products), std::move(surface), compilation, limits);
+            std::move(surface), compilation);
     }
     class SceneFixtureCatalog final : public ISourceCatalog {
     public:

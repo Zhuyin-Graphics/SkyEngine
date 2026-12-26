@@ -227,7 +227,7 @@ namespace {
     };
 } // namespace
 
-TEST_F(VulkanSubmissionFault, NativeSubmitErrorsPreserveDefiniteVersusUncertainOutcome)
+TEST_F(VulkanSubmissionFault, NativeSubmitErrorsRejectFailFastWithErrorCause)
 {
     auto      &functions = const_cast<VulkanDeviceFunctions &>(device->GetDeviceFn());
     const auto original  = functions.vkQueueSubmit2;
@@ -243,8 +243,11 @@ TEST_F(VulkanSubmissionFault, NativeSubmitErrorsPreserveDefiniteVersusUncertainO
         submitCalls    = 0;
         auto result    = queue->TrySubmit(info);
         EXPECT_EQ(submitCalls, 1u);
-        EXPECT_EQ(result.status, error == VK_ERROR_OUT_OF_HOST_MEMORY || error == VK_ERROR_OUT_OF_DEVICE_MEMORY ? QueueSubmitStatus::REJECTED
-                                                                                                                : QueueSubmitStatus::INDETERMINATE);
+        EXPECT_EQ(result.status, QueueSubmitStatus::REJECTED);
+        const auto expectedCode = (error == VK_ERROR_OUT_OF_HOST_MEMORY || error == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                                      ? GpuErrorCode::OUT_OF_MEMORY
+                                      : (error == VK_ERROR_DEVICE_LOST ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::NATIVE_ERROR);
+        EXPECT_EQ(result.error.code, expectedCode);
         EXPECT_EQ(result.error.nativeCode, error);
         EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
     }

@@ -1,5 +1,5 @@
 //
-// Typed logical selection is independent of the legacy 128-bit packed key.
+// Typed logical shader variant declarations and canonical selection.
 // Shader declarations and target support determine macro/native lowering.
 //
 
@@ -113,43 +113,6 @@ namespace sky::aurora {
     ShaderVariantSchema MergeVariantSchemas(const ShaderVariantSchema &shader, const ShaderVariantSchema *pipeline);
     ShaderVariantSchema SelectVariantDomain(const ShaderVariantSchema &schema, bool pipeline);
     bool MergeStageVariantSchemas(const ShaderVariantSchema &first, const ShaderVariantSchema &second, ShaderVariantSchema &out, std::string &error);
-
-    // ---- 128-bit bitmask key ----
-    class ShaderVariantKey {
-    public:
-        static constexpr uint32_t kMaxBits = 128;
-
-        uint64_t words[2]  = {0, 0};
-        uint32_t totalBits = 0;
-
-        bool                    Set(const ShaderVariantSchema &schema, Name key, uint32_t value);
-        std::optional<uint32_t> Get(const ShaderVariantSchema &schema, Name key) const;
-        void                    SetPipelineBit(uint16_t bitOffset, bool on);
-        uint32_t                GetPipelineBit(uint16_t bitOffset) const;
-
-        // 16-bit vertex semantic region at `offset`
-        void               SetVertexSemantics(uint16_t offset, const VertexSemanticMask &mask);
-        VertexSemanticMask GetVertexSemantics(uint16_t offset) const;
-
-        // human-readable "key=value, key=value" dump of the per-shader keys
-        std::string ToString(const ShaderVariantSchema &schema) const;
-
-        // same, but reading keys at `baseOffset` (for composed keys where the
-        // per-shader region starts after the reserved pipeline bits)
-        std::string ToString(const ShaderVariantSchema &schema, uint16_t baseOffset) const;
-
-        ShaderVariantKey &operator|=(const ShaderVariantKey &other);
-        ShaderVariantKey &operator<<=(uint32_t bits);
-
-        bool operator==(const ShaderVariantKey &other) const
-        {
-            return words[0] == other.words[0] && words[1] == other.words[1] && totalBits == other.totalBits;
-        }
-
-    private:
-        uint32_t GetBits(uint16_t offset, uint8_t width) const;
-        void     SetBits(uint16_t offset, uint8_t width, uint32_t value);
-    };
 
     // ---- unified cache key + reserved cache interface ----
     struct ShaderCacheKey {

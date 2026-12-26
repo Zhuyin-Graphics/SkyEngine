@@ -1,3 +1,5 @@
+set(CURRENT_FOLDER Engine/Animation)
+
 file(GLOB_RECURSE ASSET_FILES src/* include/*)
 sky_add_library(TARGET Animation.Assets.Static STATIC
     SOURCES ${ASSET_FILES}

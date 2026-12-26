@@ -53,9 +53,42 @@ namespace sky::aurora {
 
     bool D3D12Instance::CreateFactory(const Instance::Descriptor &desc)
     {
-        UINT dxgiFlags = 0;
+        (void)desc;
+        UINT dxgiFlags           = 0;
+        bool factoryDebugEnabled = false;
 
-        if (enableDebugLayer) {
+#if defined(__ID3D12DeviceFactory_INTERFACE_DEFINED__)
+        deviceFactory.Reset();
+        debugController.Reset();
+
+        static constexpr GUID kClsidDeviceFactory = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+        static constexpr GUID kClsidDebug         = {0xf2352aeb, 0xdd84, 0x49fe, {0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f}};
+        using PfnD3D12GetInterface                = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
+
+        if (const HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll")) {
+            if (const auto getInterface = reinterpret_cast<PfnD3D12GetInterface>(GetProcAddress(d3d12Mod, "D3D12GetInterface"))) {
+                if (SUCCEEDED(getInterface(kClsidDeviceFactory, IID_PPV_ARGS(&deviceFactory))) && deviceFactory) {
+                    // Isolate SkyEngine DX12 devices from process-wide adapter singletons and debug state.
+                    (void)deviceFactory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
+                    if (enableDebugLayer) {
+                        if (SUCCEEDED(deviceFactory->GetConfigurationInterface(kClsidDebug, IID_PPV_ARGS(&debugController))) && debugController) {
+                            debugController->EnableDebugLayer();
+                            dxgiFlags |= DXGI_CREATE_FACTORY_DEBUG;
+                            factoryDebugEnabled = true;
+                            LOG_I(TAG, "factory-scoped D3D12 debug layer enabled");
+                        } else {
+                            debugController.Reset();
+                            deviceFactory.Reset();
+                        }
+                    }
+                } else {
+                    deviceFactory.Reset();
+                }
+            }
+        }
+#endif
+
+        if (enableDebugLayer && !factoryDebugEnabled) {
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
                 debugController->EnableDebugLayer();
                 dxgiFlags |= DXGI_CREATE_FACTORY_DEBUG;
@@ -78,12 +111,15 @@ namespace sky::aurora {
     {
         IDXGIAdapter1 *dxgiAdapter = nullptr;
         for (UINT i = 0; dxgiFactory->EnumAdapters1(i, &dxgiAdapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            ComPtr<IDXGIAdapter1> wrapped;
+            wrapped.Attach(dxgiAdapter);
+            dxgiAdapter = nullptr;
+
             DXGI_ADAPTER_DESC1 desc = {};
-            dxgiAdapter->GetDesc1(&desc);
+            wrapped->GetDesc1(&desc);
 
             // skip software adapters
             if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
-                dxgiAdapter->Release();
                 continue;
             }
 
@@ -92,9 +128,9 @@ namespace sky::aurora {
             // prefer discrete GPU (NVIDIA / AMD first)
             if (desc.VendorId == static_cast<UINT>(VendorID::AMD) ||
                 desc.VendorId == static_cast<UINT>(VendorID::NVIDIA)) {
-                adapters.insert(adapters.begin(), ComPtr<IDXGIAdapter1>(dxgiAdapter));
+                adapters.insert(adapters.begin(), std::move(wrapped));
             } else {
-                adapters.emplace_back(dxgiAdapter);
+                adapters.push_back(std::move(wrapped));
             }
         }
 

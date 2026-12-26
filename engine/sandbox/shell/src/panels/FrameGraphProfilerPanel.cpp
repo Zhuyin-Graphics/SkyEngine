@@ -280,8 +280,8 @@ namespace sky::editor {
             }
             {
                 char kindBuf[96];
-                std::snprintf(kindBuf, sizeof(kindBuf), "R:%u  C:%u  Copy:%u  Custom:%u",
-                              s.rasterPasses, s.computePasses, s.copyPasses, s.customPasses);
+                std::snprintf(kindBuf, sizeof(kindBuf), "R:%u  C:%u  Copy:%u",
+                              s.rasterPasses, s.computePasses, s.copyPasses);
                 drawKV("Pass Breakdown", kindBuf);
             }
             {

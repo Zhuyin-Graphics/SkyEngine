@@ -9,9 +9,9 @@ Aurora 是 SkyEngine 在 `dev_refactor_rhi` 分支上重写的 RHI（取代旧 `
 
 Aurora 属于 foundation，接口与实现均留在 `engine/aurora`，不得创建 Aurora plugin。Renderer 接口位于 `core/include/aurora/renderer`，实现位于 `core/src/renderer`，测试位于 `core/test/renderer`；实现并入 Aurora.Core.Static，Framework 注册归 Aurora.Adaptor.Static，沿用 Aurora.Render 模块入口。Aurora.Renderer.Interface 仅暴露接口依赖，不建立第二套 core/adaptor/runtime。原生后端保留 `engine/aurora/rhi/{vulkan,dx12,metal}`，`rhi/common` 共享 slot/提交生命周期、有界 buffer 分配和 device transient 池/借用绑定，不统一后端 compiler/executor。目录命名如需调整另行 review，不迁入 plugins。
 
-B11 的输出调度位于 `core/src/renderer/frame/FrameScheduler`，先 CPU prepare/可用 lease，再 timeout=0 acquire/复核，Compile 不获取窗口。输出借用、提交同步与 presentation 退休分别保活，完成只由现有 poll owner 转发；没有新 target 或第二个 ring。B12 已接生产 provider/主循环，B13 沿用单图合成前 acquire。
+输出与帧调度位于 `core/src/renderer/FrameOrchestrator`，先 CPU prepare / 申请 `BackendFrameSlot`，再 acquire/复核 surface，Compile 不获取窗口。输出借用、提交同步与 presentation 退休分别保活，完成只由现有 poll owner 转发；没有新 target 或第二个 ring。
 
-B14 的 Windows AuroraModule 与 EditorRenderer 均消费 IRenderer；RendererHost 在既有 adaptor 中管理唯一服务与停止事件泵，SceneProxy 只追加 owned 生命周期命令。TrySubmit/PollEvents 归单一宿主 producer，不能让多个模块各用一套 sequence 或分抢事件。编辑器主线程完成所有窗口 UI 布局、字体/图标更新后生成 owned 快照，渲染端只解析精确资源和逻辑 ViewOutput；模块代码进程常驻，帧借用仍保活 feature 实例。Win32 窗口延迟 WM_CLOSE 的原生销毁，收到退休回执后才释放；拥有窗口的 Application 派生类须在窗口成员析构前调用幂等 Shutdown。Windows 旧 GPU loop 编译排除，非 Windows 保持原整套宿主路径；World 自动提取归独立 scene-bridge。
+`AuroraModule` 与 `EditorRenderer` 均消费 `IRenderer`；`RendererHost` 位于零 Framework 的 `core`（`aurora/renderer/RendererHost.h`）管理唯一服务与停止事件泵，`adaptor` 的 `RenderHostDriver` / `AssetResourceFeeder` / `RenderSceneBridge` 与 `RenderSceneProxy` 负责 World/资产对接与 owned 生命周期命令。TrySubmit/PollEvents 归单一宿主 producer，不能让多个模块各用一套 sequence 或分抢事件。编辑器主线程完成所有窗口 UI 布局、字体/图标更新后生成 owned 快照，渲染端只解析精确资源和逻辑 ViewOutput；模块代码进程常驻，帧借用仍保活 feature 实例。Win32 窗口延迟 WM_CLOSE 的原生销毁，收到退休回执后才释放；拥有窗口的 Application 派生类须在窗口成员析构前调用幂等 Shutdown。Windows 旧 GPU loop 已移除，World 自动提取归独立 `RenderSceneBridge`。
 
 ## 命名空间
 
@@ -47,16 +47,16 @@ B14 的 Windows AuroraModule 与 EditorRenderer 均消费 IRenderer；RendererHo
 1. `OnInit(devInit)` — 后端创建 native device
 2. **`UpdateDeviceCaps()`** — 后端填 `capability.maxThreads` 等
 
-并行编码的 ThreadPool / ThreadContext 目标归 `DeviceFrameContext` 持有，`parallelNum` 只表示 GPU 编码并行度。
-当前 Vulkan/DX12 已实现 slot/coordinator command 资源、typed buffer copy 冻结图及各自串行 Compile/Dispatch；Vulkan 双 compiler/encoder 覆盖单 color image upload/raster/readback，并已验证同 attachment 连续 LOAD 的多 subpass、独立 dynamic scopes 和模式对应 inheritance 计划。shader local read 显式拒绝。Vulkan parallelNum>1 已按 slot/实际 worker/ordinal 录制 secondary，TryCollect 在 coordinator 收齐并稳定组装 primary；单 worker 不建 pool，仍走 inline。Vulkan native 故障/取消/teardown 已验证；错误汇总不得掩盖任一 DeviceLost。DX12 已由独立 compiler/encoder 生成单 color image/raster/copy 计划，按实际 worker/slot/ordinal 并行录制 DIRECT lists 并稳定提交；紧密行 copy 的 footprint scratch 随计划退休，Close 失败后丢弃 list 并安全重建。B04 已实现 Vulkan/DX12 的 descriptor/staging/UBO/scratch 显式 lease 分区和容量检查；B07 已补 scalar UBO、indexed/depth raster、ShaderResolver 前置解析及 scope 内 PSO 复用；B10 已补当前纹理/MSAA/resolve/cache 子集，所有平台已切换 RendererHost；Metal 新协议已支持 slot/clear/copy/raster draw、D32 depth、RGBA8 MSAA resolve 与 mip/layer view；compute/custom 已接声明访问、barrier/内容分析与后端编码（Metal 实机待 P02）；iOS/Android 实机验收仍待实施。CPU prepare 使用独立 pool，不从 context 取得 pool/arena。
+并行编码的 ThreadPool / ThreadContext 归生产 `IRenderBackend` / `RenderThreadSystem` 协同管理，`parallelNum` 只表示 GPU 编码并行度。
+当前 Vulkan/DX12 已实现 slot/coordinator command 资源、typed buffer copy 冻结图及各自串行 Compile/Dispatch；Vulkan 双 compiler/encoder 覆盖单 color image upload/raster/readback，并已验证同 attachment 连续 LOAD 的多 subpass、独立 dynamic scopes 和模式对应 inheritance 计划。shader local read 显式拒绝。Vulkan parallelNum>1 已按 slot/实际 worker/ordinal 录制 secondary，TryCollect 在 coordinator 收齐并稳定组装 primary；单 worker 不建 pool，仍走 inline。Vulkan native 故障/取消/teardown 已验证；错误汇总不得掩盖任一 DeviceLost。DX12 已由独立 compiler/encoder 生成单 color image/raster/copy 计划，按实际 worker/slot/ordinal 并行录制 DIRECT lists 并稳定提交；紧密行 copy 的 footprint scratch 随计划退休，Close 失败后丢弃 list 并安全重建。Vulkan/DX12 的 descriptor/staging/UBO/scratch 显式 slot 分区和容量检查、scalar UBO、indexed/depth raster、ShaderResolver 前置解析、scope 内 PSO 复用及纹理/MSAA/resolve/cache 子集均已落地，所有平台已统一经核心 `RendererHost` 接入；Metal 后端已支持 slot/clear/copy/raster draw、D32 depth、RGBA8 MSAA resolve 与 mip/layer view；compute/custom 已接声明访问、barrier/内容分析与后端编码（Metal 实机待 P02）；iOS/Android 实机验收仍待实施。CPU prepare 使用独立 pool，不从后端取得 pool/arena。
 
-B05 的 `ResourceCatalog` 位于 Aurora core 的 renderer/resource，只在 coordinator 修改；prepare 只消费冻结 CPU metadata，backing pins 留给 coordinator/submission。`usageVariant` 表示布局兼容族，回退必须成组选择同版本 metadata/backing。`ResourceUploader` 已接通 buffer/RGBA8 2D image 共用分块上传：必须核验全部 native RecordedFrame copy 回执、Accepted 和成功完成，才能经内部 `AdoptResident` 发布。uploader 独占该 context 的完成轮询并透传其它完成；取消和错误不替代 GPU drain。每版本仅一个未决块，Accepted/完成进度分离，完整内容才 InGraph/Resident；部分 backing 单独限额，销毁 owner 不保留可被新 backing 误用的完成前缀。两种资源共享 pending backing 的逻辑字节/数量预算；第十三子批已自动纳管 backing，tracking 租约随 Resident/冻结版本转交，最后 owner 和 GPU 使用退出后由 context 回收；第十四子批已接逐 mip/layer 边界与混合状态续传；其它格式和跨队列仍待后续。
+资源生命周期与上传由 Aurora core 的 `renderer/resource`（`RenderResourceHost`、`RenderResourceManager`、`UnifiedGeometryPool`）与 `IRenderBackend::SubmitUploadBatch` 管理：宿主通过薄值代理提交创建/热重载/局部更新操作，coordinator 统一消费并发布常驻句柄；prepare 只消费冻结 CPU metadata，backing pins 留给 coordinator/submission。`usageVariant` 表示布局兼容族，回退必须成组选择同版本 metadata/backing；取消和错误不替代 GPU drain，所有资源与暂态 backing 在最后 owner 和 GPU serial 退休后回收。
 
-B08 的 PreparedScene 在 Aurora core 的 renderer/prepare 复用 CPU scheduler：每 Scene 融合 Object/Bounds/point-light，每 View 分块只读提取；资源版本变化参与 dirty 判断。只把 CPU metadata/逻辑键放进 PreparedFrame，不把 RHI backing 交给 worker。PreparedRaster 在渲染 coordinator 解析精确版本；失败不得偷偷换 mesh。原固定 View/Material/Object UBO 已由 `fix-aurora-pass-resource-contract` 移出通用层：Pipeline 的 SceneRenderFeature 消费 OpaquePass/ShadowPass 与各自 Batch 声明，宿主显式注册；其它 Pass 可使用不同布局或省略 View。
+`PreparedScene` 在 Aurora core 的 `renderer/prepare` 复用 CPU scheduler：每 Scene 融合 Object/Bounds/point-light，每 View 分块只读提取；资源版本变化参与 dirty 判断。只把 CPU metadata/逻辑键放进 `PreparedFrame`，不把 RHI backing 交给 worker。`FrameComposer` 与 `FrameGraphServices`（`ResolveMeshDraw` / `ResolveMaterialBinding`）在渲染 coordinator 解析精确版本；失败不得偷偷换 mesh。原固定 View/Material/Object UBO 已由 `fix-aurora-pass-resource-contract` 移出通用层：Pipeline 的 `SceneRenderPipeline`/`SceneRenderFeature` 消费 OpaquePass/ShadowPass 与各自 Batch 声明，宿主显式注册；其它 Pass 可使用不同布局或省略 View。
 
-资源层级保持 **Global（set 0）/ Pass（set 1，View 按需）/ Material（set 2）/ Batch（set 3）**；Material 接口跨 P/V variant 固定，Material 与 Batch 不混放。具体 Pass 维护权威 `.h` 声明源，C++ 直接包含它，shader 包含由声明导出的持久化 `.slangh`；导出位于模块 `assets/shaders/<owner>/...` 并入版本控制。C++ 编译不得依赖 Slang/ShaderHeaderTool 生成镜像；CMake 负责导出检查与统一资源清单部署，实际 shader 反射负责校验布局与资源；不得手写第二套结构/字段表或以固定 80/64 字节、Material=set 1 取代此契约。PreparedRaster/RendererRuntime 消费实际 Pass 声明，不决定所有 shader 的业务布局。不可变布局可共享，可变数据仍遵守 frame lease 与 GPU 退休。
+资源层级保持 **Global（set 0）/ Pass（set 1，View 按需）/ Material（set 2）/ Batch（set 3）**；Material 接口跨 P/V variant 固定，Material 与 Batch 不混放。具体 Pass 维护权威 `.h` 声明源，C++ 直接包含它，shader 包含由声明导出的持久化 `.slangh`；导出位于模块 `assets/shaders/<owner>/...` 并入版本控制。C++ 编译不得依赖 Slang/ShaderHeaderTool 生成镜像；CMake 负责导出检查与统一资源清单部署，实际 shader 反射负责校验布局与资源；不得手写第二套结构/字段表或以固定 80/64 字节、Material=set 1 取代此契约。`FrameComposer`/`RendererRuntime` 消费实际 Pass 声明，不决定所有 shader 的业务布局。不可变布局可共享，可变数据仍遵守 slot lease 与 GPU 退休。
 
-生产场景 Pass 由 `RegisterScenePass` 追加到宿主首个 packet；Adaptor 单向依赖 Pipeline，Core 不引用具体 Pass。缺少/禁用场景 feature 时没有隐式 Raster fallback。FrameGraphBuildContext 的 ResolveDraws 只借用当前 BuildView 快照，完整 catalog/feature owners 由协调器交给冻结图保活；WriteUniform 按显式类型分配并绑定实际 payload 长度，不把对齐 padding 计入可读参数范围。
+生产场景 Pass 由 `RegisterScenePass` 追加到宿主首个 packet；Adaptor 单向依赖 Pipeline，Core 不引用具体 Pass。缺少/禁用场景 feature 时没有隐式 Raster fallback。`FrameGraphServices` 的 `ResolveMeshDraw`/`ResolveMaterialBinding` 只借用当前构建快照，完整资源与 feature owners 由协调器交给冻结图保活；`WriteUniform` 按显式类型分配并绑定实际 payload 长度，不把对齐 padding 计入可读参数范围。
 
 B09 的 Core Completion/ContinuationExecutor 已接入 prepare：终态只在 kernels 收齐、内部归并/借用清理后发布，用户 continuation 在指定 executor 执行。串行回退为同一 prepare pool 的单任务，仍可取消。CancelRequested 不代表完成，外部 read views/continuation captures 另行阻挡下一 packet 和 CPU 存储释放。RequestShutdown 仍收齐已接受包；主动取消走 RequestCancelPrepare。当前 CPU coordinator 失败/取消后须完整重建，生产模块卸载与 arena/GPU 组合仍待 B12/B13。
 
@@ -85,17 +85,17 @@ B10 已实现 image 重复导入统一、完整 mip/layer copy、descriptor-only
 
 历史记录：`aurora-frame-descriptor-batch` 于 2026-09-14 增加过跨 set 的 `DescriptorBatch`；2026-10-27 的 `refactor-aurora-framegraph-contracts` 确认它只有测试调用，已移除接口、Device 工厂和三个后端实现。跨 set 原生写入使用各 group 的 numeric writer，生产图使用后端按 lease 管理的 materializer，不恢复第二套 batch/Flush/Reset 协议。
 
-## Frame context 的两种公开协议（2026-10-27）
+## 生产执行后端与直接兼容上下文
 
-- `Device::CreateFrameContext(info)` 返回只公开 lease 协议的 `DeviceFrameContext`：取 slot、分配、Compile、Dispatch/收齐、Submit、丢弃与完成查询。生产 renderer 的全部 viewport 共用此 context。
-- `Device::CreateDirectFrameContext(info)` 显式创建独立 `DirectFrameContext` compatibility 接口（独立 `RingDirectFrameContext`，不继承 `BackendFrameContext`，不分配显式 RDG 池，析构时自动 `WaitIdle`），只有 `TryBeginFrame/EndFrame/GetFrameFence`；getter 不选择协议、不推进 slot。
-- direct begin 非阻塞检查 `Fence::Query`，PENDING 返回 Busy 且不 reset；SIGNALED 后检查 `TryReset`，native 错误显式返回。begin/end 必须配对，调用方负责直接提交及销毁前的 GPU 退休。不能通过 direct 接口访问图分配/状态账本，也不能把其 fence reset 规则带回 lease 取槽路径。
+- 生产渲染统一通过 `IRenderBackend` 与 generational `BackendFrameSlot` 协议执行：`BeginFrameSlot`、`AllocateFrameUpload`、`CompileFrame`、`DispatchEncode`/`TryCollectEncode`、`SubmitFrame`、`DiscardFrameSlot` 与 `PollCompletedFrames`。生产 renderer 的全部 viewport 共用同一 `IRenderBackend` 实例。
+- `Device::CreateDirectFrameContext(info)` 显式创建独立 `DirectFrameContext` compatibility 接口（独立 `RingDirectFrameContext`，独立于生产 `IRenderBackend`，不分配显式 RDG 池，析构时自动 `WaitIdle`），只有 `TryBeginFrame/EndFrame/GetFrameFence`；getter 不选择协议、不推进 slot。
+- direct begin 非阻塞检查 `Fence::Query`，PENDING 返回 Busy 且不 reset；SIGNALED 后检查 `TryReset`，native 错误显式返回。begin/end 必须配对，调用方负责直接提交及销毁前的 GPU 退休。不能通过 direct 接口访问图分配/状态账本，也不能把其 fence reset 规则带回生产 `BackendFrameSlot` 取槽路径。
 
 ## Dynamic UBO pack（batch tier / set 3）
 
-Batch set 3 的数据由当前 DeviceFrameLease 保活。只有 `Shader::Descriptor::bindingPolicies` 显式选择时才使用 dynamic UBO；不得直接修改目标反射来切换类型。
+Batch set 3 的数据由当前 `BackendFrameSlot` 租约保活。只有 `Shader::Descriptor::bindingPolicies` 显式选择时才使用 dynamic UBO；不得直接修改目标反射来切换类型。
 
-- CPU 参数通过实际 shader 的 `UniformUploadPlan` 编码，再用 `DeviceFrameContext::WriteFrameBuffer` 分配；目标逻辑 range 与分配 padding 分开。
+- CPU 参数通过实际 shader 的 `UniformUploadPlan` 编码，再经 `IRenderBackend::AllocateFrameUpload`（图内经 `FrameGraphServices::WriteUniform`）分配；目标逻辑 range 与分配 padding 分开。
 - dynamic binding 保留 base offset、range 与 dynamicOffset，按真实 set/binding 编码；零 range、越界、对齐错误显式失败。
 - backend compiler 在 Compile 冻结 descriptors，worker 不修改；GPU 完成或安全 teardown 前不可复用 backing。不得恢复独立 Reset 的旧 batch allocator。
 
@@ -157,8 +157,8 @@ format 的 hasDepth/hasStencil 通过 `GetImageFormatInfo(pixelFormat)` 查询�
 
 ### Viewport / present 编排
 
-- inflight frame 全局化：`DeviceFrameContext` 是 slot ring 的唯一所有者；新路径经 lease、Submit/PollCompleted 驱动。direct 宿主通过独立工厂取得独立轻量 `DirectFrameContext`（析构保证 `WaitIdle`）；`RenderViewport`/`ClientViewport` 已退役，多 viewport 共用同一 lease。
-- 输出导入：FrameScheduler 取得有效输出 lease 后由 FrameComposer 导入图；Compile 不 acquire/present，borrowed swapchain image 不构造拥有删除权的 CounterPtr。
+- inflight frame 全局化：`IRenderBackend` 是 slot ring 的唯一所有者；生产路径经 `BackendFrameSlot`、`SubmitFrame`/`PollCompletedFrames` 驱动。direct 宿主通过独立工厂取得独立轻量 `DirectFrameContext`（析构保证 `WaitIdle`）；`RenderViewport`/`ClientViewport` 已退役，多 viewport 共用同一 `BackendFrameSlot`。
+- 输出导入：`FrameOrchestrator` 取得有效 surface acquire 后由 `FrameComposer` 导入图；Compile 不 acquire/present，borrowed swapchain image 不构造拥有删除权的 CounterPtr。
 
 ## Barrier 用法
 
@@ -212,7 +212,7 @@ Vulkan validation 严格检查 stage ↔ access。stage 由调用方显式填 `B
 生产图由 `core/src/renderer/graph/FrameComposer` 与 `FrameGraphBuilder` 构建，通过 `FrameGraphBuildContext` 调用已注册 feature，Freeze 后成为不可变 `FrozenFrameGraph`。公共 IR 与纯分析留在 `rhi/interface`。
 
 1. 声明资源、typed copy/raster/compute/custom passes 和 exports；handle 包含 graph identity，跨图或越界返回显式错误。
-2. 使用有效 DeviceFrameLease 调用活动后端 `DeviceFrameContext::Compile`，校验内容/依赖并生成 native plan、barriers 与冻结 bindings。
+2. 使用有效 `BackendFrameSlot` 调用活动后端 `IRenderBackend::CompileFrame`，校验内容/依赖并生成 native plan、barriers 与冻结 bindings。
 3. Dispatch/收齐编码结果，再显式 Submit；GPU、CPU borrow 与 presentation 按各自退休条件保活。
 
 Vulkan 的两套 compiler、DX12 frame compiler 与 Metal frame context 保留各自 native 编译策略；共享 `FrameTransientPool` 只管理 device backing/lease，不统一 encoder。Custom 仅访问声明资源，不自行插入 barrier。

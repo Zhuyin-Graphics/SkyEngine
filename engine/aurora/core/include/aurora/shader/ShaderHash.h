@@ -12,7 +12,7 @@
 
 namespace sky::aurora {
 
-    constexpr uint64_t kFnv1aBasis = 1469598103934665603ull;
+    constexpr uint64_t kFnv1aBasis = 14695981039346656037ull;
     constexpr uint64_t kFnv1aPrime = 1099511628211ull;
 
     inline uint64_t HashMixU64(uint64_t hash, uint64_t data)

@@ -19,7 +19,7 @@ if (SKY_DEVELOP OR SKY_BUILD_TEST OR SKY_BUILD_TOOL)
     endif ()
 
     # Slang compiler implementation. Depends on aurora/core (ShaderRef / variants /
-    # ShaderFileSystem / RgBlockDesc) which stays slang-free.
+    # ShaderFileSystem) which stays slang-free.
     sky_add_library(TARGET Aurora.ShaderCompiler.Static STATIC
         SOURCES
             ${SRC_FILES}
@@ -53,17 +53,6 @@ endif ()
 
 # Offline tools are independent of C++ pass declarations and excluded from Shipping game builds.
 if (NOT SKY_MOBILE AND (SKY_DEVELOP OR SKY_BUILD_TOOL))
-    sky_add_exe(TARGET ShaderHeaderTool
-        SOURCES
-            tool/ShaderHeaderTool.cpp
-        INCS
-            include
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-        LIBS
-            Aurora.Core.Static
-            Core
-    )
-
     # offline shader cook: usage.json -> index/blobs
     sky_add_exe(TARGET ShaderCookTool
         SOURCES
@@ -72,7 +61,19 @@ if (NOT SKY_MOBILE AND (SKY_DEVELOP OR SKY_BUILD_TOOL))
             include
         LIBS
             Aurora.ShaderCompiler.Static
-            Aurora.Pipeline.Static
+            Aurora.Core.Static
+            Core
+    )
+
+    # offline shader metadata header generator: .slang -> C++ struct/slot header
+    sky_add_exe(TARGET ShaderMetaTool
+        SOURCES
+            tool/ShaderMetaTool.cpp
+        INCS
+            include
+        LIBS
+            Aurora.ShaderCompiler.Static
+            Aurora.Core.Static
             Core
     )
 endif()

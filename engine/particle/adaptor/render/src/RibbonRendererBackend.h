@@ -16,7 +16,7 @@ namespace sky::particle {
                                              const aurora::ShaderResources      &files,
                                              bool                                needReactive) override;
         aurora::FrameOperationResult EncodeDraw(aurora::FrameGraphBuildContext        &context,
-                                                const aurora::SceneRenderStageContext &stage,
+                                                const aurora::SceneStageViewContext   &stage,
                                                 const aurora::FrameExtensionPayload   &payload,
                                                 const ParticleRenderDataBinding       &binding,
                                                 const ParticleDecodedRenderer         &renderer,
@@ -56,13 +56,11 @@ namespace sky::particle {
             std::unordered_map<uint32_t, TrailTrack> tracks;
         };
 
-        aurora::ShaderPtr                                             ribbonShader;
-        aurora::ShaderPtr                                             reactiveShader;
-        aurora::SamplerPtr                                            ribbonSampler;
-        aurora::SamplerPtr                                            ribbonRepeatUSampler;
-        aurora::API                                                   shaderBackend = aurora::API::DEFAULT;
-        uint64_t                                                      shaderEpoch   = 0u;
-        uint64_t                                                      frameCounter  = 0u;
+        aurora::ShaderHandle                                          ribbonShader;
+        aurora::ShaderHandle                                          reactiveShader;
+        aurora::SamplerHandle                                         ribbonSampler;
+        aurora::SamplerHandle                                         ribbonRepeatUSampler;
+        uint64_t                                                      frameCounter = 0u;
         std::unordered_map<TrailKey, EmitterTrailState, TrailKeyHash> emitterTrails;
         std::vector<Vector4>                                          segmentScratch;
     };

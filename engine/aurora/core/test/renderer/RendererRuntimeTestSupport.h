@@ -21,8 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <aurora/adaptor/renderer/RendererHost.h>
-#include <aurora/adaptor/renderer/UiRenderFeature.h>
+#include <aurora/renderer/RendererHost.h>
+#include <editor/render/UiRenderFeature.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
 #include <aurora/pipeline/TextureToScreenFeature.h>
@@ -56,6 +56,12 @@ using namespace sky::aurora::test;
 using namespace std::chrono_literals;
 
 namespace sky::aurora::test {
+    inline HostResourceSet *&ActiveHostResourceSet() noexcept
+    {
+        static HostResourceSet *active = nullptr;
+        return active;
+    }
+
     struct TestEntity {
         RenderResourceBinding                     mesh;
         RenderResourceBinding                     material;
@@ -65,16 +71,28 @@ namespace sky::aurora::test {
         bool                                      receiveShadow = false;
         std::shared_ptr<const RenderSkinningData> skinning;
         std::optional<RenderLightDesc>            light;
+        MeshResHandle                             meshHandle;
+        MaterialInstanceResHandle                 materialHandle;
 
         RenderMeshDesc MeshDesc() const
         {
-            return RenderMeshDesc{mesh, material, 0, castShadow, receiveShadow};
+            MeshResHandle             mh = meshHandle;
+            MaterialInstanceResHandle th = materialHandle;
+            if (const auto *active = ActiveHostResourceSet()) {
+                if (!mh.IsValid() && mesh.resource.product) {
+                    mh = active->FindMeshHandle(mesh.resource);
+                }
+                if (!th.IsValid() && material.resource.product) {
+                    th = active->FindMaterialHandle(material.resource);
+                }
+            }
+            return RenderMeshDesc{mesh, material, 0, castShadow, receiveShadow, mh, th};
         }
 
         CreateRenderEntity Create(RenderEntityRef id) const
         {
             std::optional<RenderMeshDesc> meshComponent;
-            if (mesh.resource.product || material.resource.product || castShadow || receiveShadow)
+            if (mesh.resource.product || material.resource.product || meshHandle.IsValid() || materialHandle.IsValid() || castShadow || receiveShadow)
                 meshComponent = MeshDesc();
             return CreateRenderEntity{id, world, visibility, meshComponent, skinning, light};
         }
@@ -112,7 +130,7 @@ namespace sky::aurora::test {
                 return *error;
             const auto       target = std::get<GraphImageHandle>(image);
             FrameComputePass dispatch;
-            dispatch.shader   = std::get<ShaderPtr>(cs);
+            dispatch.shader   = std::get<ShaderHandle>(cs);
             dispatch.dispatch = CmdDispatch{desc.extent.width, desc.extent.height, 1};
             ComputeBindingDraft dispatchBindings;
             dispatchBindings.images.push_back({1, 0, target, {}, FrameAccessMode::WRITE});
@@ -126,13 +144,16 @@ namespace sky::aurora::test {
             if (const auto *error = std::get_if<FrameError>(&sampler))
                 return *error;
             RasterDraw draw;
-            draw.shader              = std::get<ShaderPtr>(raster);
+            draw.shader              = std::get<ShaderHandle>(raster);
             draw.command.vertexCount = 3;
             draw.scissor.extent      = output->output.extent;
             RasterBindingDraft bindings;
             bindings.images.push_back({1, 0, target});
-            bindings.samplers.push_back({1, 1, std::get<SamplerPtr>(sampler)});
-            const auto boundRaster = SetRasterBindings(draw, std::move(bindings));
+            bindings.samplers.push_back({1, 1, std::get<SamplerHandle>(sampler)});
+            const auto rasterRefl = context.GetShaderReflection(draw.shader);
+            if (!rasterRefl)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Explicit fullscreen shader reflection unavailable"};
+            const auto boundRaster = SetRasterBindings(draw, *rasterRefl, std::move(bindings));
             if (const auto *error = std::get_if<FrameError>(&boundRaster))
                 return *error;
             FrameRasterPass pass;
@@ -211,11 +232,11 @@ namespace sky::aurora::test {
             const auto output = context.GetOutput(payload.outputs.front());
             if (!output)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing color pass output"};
-            if (!shader) {
+            if (!shader.IsValid()) {
                 auto created = context.CreateShader(code);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
-                shader = std::get<ShaderPtr>(created);
+                shader = std::get<ShaderHandle>(created);
             }
             const auto &layout = shared::GetOpaquePassParamsLayout();
             auto        written =
@@ -230,7 +251,10 @@ namespace sky::aurora::test {
             bindings.uniforms.push_back(std::get<RasterUniformBinding>(written));
             if (shortRange)
                 bindings.uniforms.front().range.size -= 4;
-            const auto bound = SetRasterBindings(draw, std::move(bindings));
+            const auto refl = context.GetShaderReflection(draw.shader);
+            if (!refl)
+                return FrameError{FrameErrorCode::INVALID_STATE, "Header color shader reflection unavailable"};
+            const auto bound = SetRasterBindings(draw, *refl, std::move(bindings));
             if (const auto *error = std::get_if<FrameError>(&bound))
                 return *error;
             FrameRasterPass pass;
@@ -249,7 +273,7 @@ namespace sky::aurora::test {
     private:
         RenderTechniqueData code;
         bool                shortRange;
-        ShaderPtr           shader;
+        ShaderHandle        shader;
     };
 
     inline std::shared_ptr<IFrameGraphFeature> HeaderColor(RendererInfo info, bool shortRange = false)
@@ -355,7 +379,7 @@ namespace sky::aurora::test {
         std::atomic_bool           triggered = false;
     };
 
-    enum class LifecycleFault : uint8_t { NONE, BUILD, COMPILE, ENCODE };
+    enum class LifecycleFault : uint8_t { NONE, BUILD, COMPILE };
     class LifecycleFaultFeature final : public IFrameGraphFeature {
     public:
         Name GetName() const override
@@ -376,19 +400,6 @@ namespace sky::aurora::test {
                     return *error;
                 // Exporting unwritten contents passes declaration but must fail backend Compile.
                 return context.Export(std::get<GraphImageHandle>(image));
-            }
-            case LifecycleFault::ENCODE: {
-                class FailedEncoder final : public FrameCustomPassEncoder {
-                    FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
-                    {
-                        return FrameError{FrameErrorCode::ENCODE_FAILED, "Injected post-TSAA encoding failure"};
-                    }
-                };
-                FrameCustomPass pass;
-                pass.name       = "test.lifecycle.encode.failure";
-                pass.encoder    = std::make_shared<FailedEncoder>();
-                pass.sideEffect = true;
-                return context.Custom(std::move(pass));
             }
             default: return FrameOperationComplete{};
             }
@@ -411,43 +422,6 @@ namespace sky::aurora::test {
         std::atomic_uint32_t        discardCount = 0, retired = 0;
     };
 
-    struct IndeterminateFault {
-        explicit IndeterminateFault(Device &device) : owner(&device)
-        {
-            active = this;
-            if (device.GetAPI() == API::VULKAN) {
-                vk                 = &const_cast<VulkanDeviceFunctions &>(static_cast<VulkanDevice &>(device).GetDeviceFn());
-                savedVk            = vk->vkQueueSubmit2;
-                vk->vkQueueSubmit2 = [](VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) -> VkResult {
-                    return !active->triggered.exchange(true) ? VK_ERROR_UNKNOWN : active->savedVk(queue, count, submits, fence);
-                };
-            } else {
-                dx         = &const_cast<D3D12Functions &>(static_cast<D3D12Device &>(device).GetFunctions());
-                savedDx    = dx->signal;
-                dx->signal = [](ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value) -> HRESULT {
-                    return !active->triggered.exchange(true) ? E_FAIL : active->savedDx(queue, fence, value);
-                };
-            }
-        }
-        ~IndeterminateFault()
-        {
-            if (Instance::Get()->GetDevice() == owner) {
-                if (vk)
-                    vk->vkQueueSubmit2 = savedVk;
-                if (dx)
-                    dx->signal = savedDx;
-            }
-            active = nullptr;
-        }
-        static inline IndeterminateFault *active = nullptr;
-        Device                           *owner;
-        std::atomic_bool                  triggered                     = false;
-        VulkanDeviceFunctions            *vk                            = nullptr;
-        PFN_vkQueueSubmit2                savedVk                       = nullptr;
-        D3D12Functions                   *dx                            = nullptr;
-        HRESULT (*savedDx)(ID3D12CommandQueue *, ID3D12Fence *, UINT64) = nullptr;
-    };
-
     struct ScopeExit {
         std::function<void()> action;
         ~ScopeExit()
@@ -456,48 +430,48 @@ namespace sky::aurora::test {
         }
     };
 
-    inline RenderResourcePayload TsaaMotionMaterial(RendererInfo info, const RenderMeshData &mesh, bool skinned, Vector4 tint = {1, 1, 1, 1})
+    inline RenderMaterialData TsaaMotionMaterial(RendererInfo info, const MeshGeometryData &mesh, bool skinned, Vector4 tint = {1, 1, 1, 1})
     {
-        auto              material      = HostMaterial(info);
         const std::string prefix        = skinned ? "#define SKINNED 1\n" : "";
         auto              opaque        = CompileHostRaster(info, prefix + "#include <aurora/materials/Unlit.slang>\n");
         opaque.depth                    = {true, true, CompareOp::LESS_OR_EQUAL};
-        material.material               = TestSceneMaterial(std::move(opaque), tint);
-        auto motion                     = material.material->techniques.front();
+        auto material                   = TestSceneMaterial(std::move(opaque), tint);
+        auto motion                     = material.techniques.front();
         motion.tag                      = Name("motion");
         motion.program                  = CompileHostRaster(info, prefix + "#include <aurora/materials/Motion.slang>\n");
-        motion.program.parameterAliases = material.material->techniques.front().program.parameterAliases;
+        motion.program.parameterAliases = material.techniques.front().program.parameterAliases;
         motion.program.depth            = {true, false, CompareOp::EQUAL};
-        material.material->techniques.push_back(std::move(motion));
+        material.techniques.push_back(std::move(motion));
         if (skinned)
-            for (auto &technique : material.material->techniques)
-                technique.variants.push_back(
-                    {.program = technique.program, .skinned = true, .vertexMask = RenderVertexMask(mesh.streams, mesh.attributes).mask});
+            for (auto &technique : material.techniques)
+                technique.variants.push_back({.program = technique.program, .skinned = true, .vertexMask = mesh.semanticMask.mask});
         return material;
     }
 
-    inline RenderResourcePayload TsaaSkinnedMesh(RendererInfo info)
+    inline MeshGeometryData TsaaSkinnedMesh(RendererInfo)
     {
-        auto mesh = HostMesh(info);
-        struct Vertex {
-            float   position[3];
-            uint8_t joints[4];
-            float   weights[4];
+        const std::array<Vector3, 4> positions = {
+            Vector3{-.5f, -.5f, 0.f},
+            Vector3{-.5f, .5f, 0.f},
+            Vector3{.5f, -.5f, 0.f},
+            Vector3{.5f, .5f, 0.f},
         };
-        const Vertex   vertices[] = {{{-.5f, -.5f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
-                                     {{-.5f, .5f, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}},
-                                     {{.5f, -.5f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}},
-                                     {{.5f, .5f, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}}};
-        const uint16_t indices[]{0, 1, 2, 2, 1, 3};
-        mesh.bytes.resize(sizeof(vertices) + sizeof(indices));
-        std::memcpy(mesh.bytes.data(), vertices, sizeof(vertices));
-        std::memcpy(mesh.bytes.data() + sizeof(vertices), indices, sizeof(indices));
-        mesh.metadata.bounds = AABB{{-.5f, -.5f, 0}, {.5f, .5f, 0}};
-        mesh.mesh            = RenderMeshData{
-                       {{0, sizeof(vertices), sizeof(Vertex)}},
-                       {{0, 0, 0, Format::F_RGB32, "POSITION", 0}, {1, 0, 12, Format::U_RGBA8, "JOINTS", 0}, {2, 0, 16, Format::F_RGBA32, "WEIGHTS", 0}},
-                       {{sizeof(vertices), sizeof(indices), sky::aurora::IndexType::U16, {6}}}};
-        return mesh;
+        const std::array<std::array<uint8_t, 4>, 4> joints = {
+            std::array<uint8_t, 4>{0, 0, 0, 0},
+            std::array<uint8_t, 4>{0, 0, 0, 0},
+            std::array<uint8_t, 4>{1, 0, 0, 0},
+            std::array<uint8_t, 4>{1, 0, 0, 0},
+        };
+        const std::array<Vector4, 4> weights = {
+            Vector4{1, 0, 0, 0},
+            Vector4{1, 0, 0, 0},
+            Vector4{1, 0, 0, 0},
+            Vector4{1, 0, 0, 0},
+        };
+        const std::array<uint16_t, 6> indices = {0, 1, 2, 2, 1, 3};
+        auto                          built   = MeshBuilder().SetPositions(positions).SetSkinWeights(joints, weights).SetIndices(indices).Build();
+        EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+        return std::holds_alternative<MeshGeometryData>(built) ? std::get<MeshGeometryData>(std::move(built)) : MeshGeometryData{};
     }
 
     class MappedSceneFeature final : public IFrameGraphFeature {
@@ -516,10 +490,8 @@ namespace sky::aurora::test {
                 if (target) {
                     target->transform     = transform;
                     target->logicalToClip = ViewportMapping{target->output.extent, transform}.ClipTransform();
-                    if (backend == API::DX12) {
-                        target->logicalToClip.v[1] *= -1;
-                        target->logicalToClip.v[5] *= -1;
-                    }
+                    target->logicalToClip.v[1] *= -1;
+                    target->logicalToClip.v[5] *= -1;
                 }
                 return target;
             }
@@ -531,13 +503,41 @@ namespace sky::aurora::test {
             {
                 return source.ResolveImage(value);
             }
-            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &value) override
             {
                 return source.CreateShader(value);
             }
-            std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &value) override
+            FrameOperationResult DestroyShader(ShaderHandle handle) override
+            {
+                return source.DestroyShader(handle);
+            }
+            std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderReflection(handle);
+            }
+            std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderParameterTable(handle);
+            }
+            std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &value) override
             {
                 return source.CreateSampler(value);
+            }
+            std::optional<BackendSamplerDesc> GetSamplerDesc(SamplerHandle handle) const noexcept override
+            {
+                return source.GetSamplerDesc(handle);
+            }
+            BackendCapabilities GetBackendCapabilities() const noexcept override
+            {
+                return source.GetBackendCapabilities();
+            }
+            std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept override
+            {
+                return source.GetImageDescriptor(image);
+            }
+            bool IsTransientImage(GraphImageHandle image) const noexcept override
+            {
+                return source.IsTransientImage(image);
             }
             std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage, uint64_t alignment = 0) override
             {
@@ -548,10 +548,29 @@ namespace sky::aurora::test {
             {
                 return source.WriteUniform(set, binding, value, type);
             }
-            std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-            ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list, const ShaderVariant *pipeline) override
+            uint64_t GetGraphId() const noexcept override
             {
-                return source.ResolveDraws(tag, scissor, list, pipeline);
+                return source.GetGraphId();
+            }
+            std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle mesh, bool instanced = false) const noexcept override
+            {
+                return source.ResolveMeshVertexMask(mesh, instanced);
+            }
+            std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle handle,
+                                                                                     Name                      tag,
+                                                                                     uint16_t                  vertexMask,
+                                                                                     bool                      skinned,
+                                                                                     const ShaderVariant      *pipelineValues = nullptr) override
+            {
+                return source.ResolveMaterialBinding(handle, tag, vertexMask, skinned, pipelineValues);
+            }
+            std::variant<FrameError, ResolvedMeshDraw> ResolveMeshDraw(MeshResHandle mesh,
+                                                                       uint32_t      lodIndex,
+                                                                       uint32_t      subMeshIndex,
+                                                                       ShaderHandle  shader,
+                                                                       uint32_t      instanceCount = 1u) override
+            {
+                return source.ResolveMeshDraw(mesh, lodIndex, subMeshIndex, shader, instanceCount);
             }
             std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &value) override
             {
@@ -577,10 +596,6 @@ namespace sky::aurora::test {
             {
                 return source.Compute(std::move(value));
             }
-            FrameOperationResult Custom(FrameCustomPass value) override
-            {
-                return source.Custom(std::move(value));
-            }
             FrameOperationResult ClearImage(ClearImagePass value) override
             {
                 return source.ClearImage(std::move(value));
@@ -594,9 +609,19 @@ namespace sky::aurora::test {
                 return source.Export(value);
             }
             std::variant<FrameError, GraphBufferHandle>
-            ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+            ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
             {
-                return source.ImportBuffer(std::move(buffer), initial, final, initialized);
+                return source.ImportBuffer(buffer, initial, final, initialized);
+            }
+            std::variant<FrameError, FrameBindingGroupUse>
+            MaterializeParameters(ShaderHandle shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
+            {
+                return source.MaterializeParameters(shader, set, state, std::move(resources));
+            }
+            std::variant<FrameError, FrameBindingGroupUse>
+            InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources) override
+            {
+                return source.InternBindingGroup(shader, set, std::move(resources));
             }
             std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &value) override
             {
@@ -606,6 +631,15 @@ namespace sky::aurora::test {
                                                                                ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override
             {
                 return source.ImportPersistentImage(value, finalLayout);
+            }
+            std::variant<FrameError, FramePersistentBuffer> CreatePersistentBuffer(const Buffer::Descriptor &value) override
+            {
+                return source.CreatePersistentBuffer(value);
+            }
+            std::variant<FrameError, FrameImportedBuffer>
+            ImportPersistentBuffer(const FramePersistentBuffer &value, CopyBufferState finalState = CopyBufferState::SHADER_READ) override
+            {
+                return source.ImportPersistentBuffer(value, finalState);
             }
             FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
             {
@@ -717,13 +751,33 @@ namespace sky::aurora::test {
             {
                 return inputs;
             }
-            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &value) override
             {
                 return source.CreateShader(value);
             }
-            std::variant<FrameError, BufferPtr> CreatePersistentBuffer(const Buffer::Descriptor &value) override
+            FrameOperationResult DestroyShader(ShaderHandle handle) override
+            {
+                return source.DestroyShader(handle);
+            }
+            std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderReflection(handle);
+            }
+            std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderParameterTable(handle);
+            }
+            std::variant<FrameError, BufferHandle> CreatePersistentBuffer(const Buffer::Descriptor &value) override
             {
                 return source.CreatePersistentBuffer(value);
+            }
+            FrameOperationResult DestroyPersistentBuffer(BufferHandle handle) override
+            {
+                return source.DestroyPersistentBuffer(handle);
+            }
+            FrameOperationResult WritePersistentBuffer(BufferHandle handle, uint64_t offset, std::span<const std::byte> data) override
+            {
+                return source.WritePersistentBuffer(handle, offset, data);
             }
 
         private:
@@ -756,13 +810,41 @@ namespace sky::aurora::test {
             {
                 return source.ResolveImage(value);
             }
-            std::variant<FrameError, ShaderPtr> CreateShader(const RenderTechniqueData &value) override
+            std::variant<FrameError, ShaderHandle> CreateShader(const RenderTechniqueData &value) override
             {
                 return source.CreateShader(value);
             }
-            std::variant<FrameError, SamplerPtr> CreateSampler(const Sampler::Descriptor &value) override
+            FrameOperationResult DestroyShader(ShaderHandle handle) override
+            {
+                return source.DestroyShader(handle);
+            }
+            std::shared_ptr<const ShaderReflection> GetShaderReflection(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderReflection(handle);
+            }
+            std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle handle) const noexcept override
+            {
+                return source.GetShaderParameterTable(handle);
+            }
+            std::variant<FrameError, SamplerHandle> CreateSampler(const Sampler::Descriptor &value) override
             {
                 return source.CreateSampler(value);
+            }
+            std::optional<BackendSamplerDesc> GetSamplerDesc(SamplerHandle handle) const noexcept override
+            {
+                return source.GetSamplerDesc(handle);
+            }
+            BackendCapabilities GetBackendCapabilities() const noexcept override
+            {
+                return source.GetBackendCapabilities();
+            }
+            std::optional<Image::Descriptor> GetImageDescriptor(GraphImageHandle image) const noexcept override
+            {
+                return source.GetImageDescriptor(image);
+            }
+            bool IsTransientImage(GraphImageHandle image) const noexcept override
+            {
+                return source.IsTransientImage(image);
             }
             std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte> value, BufferUsageFlags usage, uint64_t alignment = 0) override
             {
@@ -773,10 +855,29 @@ namespace sky::aurora::test {
             {
                 return source.WriteUniform(set, binding, value, type);
             }
-            std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-            ResolveDraws(Name tag, Rect2D scissor, PreparedDrawList list, const ShaderVariant *pipeline) override
+            uint64_t GetGraphId() const noexcept override
             {
-                return source.ResolveDraws(tag, scissor, list, pipeline);
+                return source.GetGraphId();
+            }
+            std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle mesh, bool instanced = false) const noexcept override
+            {
+                return source.ResolveMeshVertexMask(mesh, instanced);
+            }
+            std::variant<FrameError, ResolvedMaterialBinding> ResolveMaterialBinding(MaterialInstanceResHandle handle,
+                                                                                     Name                      tag,
+                                                                                     uint16_t                  vertexMask,
+                                                                                     bool                      skinned,
+                                                                                     const ShaderVariant      *pipelineValues = nullptr) override
+            {
+                return source.ResolveMaterialBinding(handle, tag, vertexMask, skinned, pipelineValues);
+            }
+            std::variant<FrameError, ResolvedMeshDraw> ResolveMeshDraw(MeshResHandle mesh,
+                                                                       uint32_t      lodIndex,
+                                                                       uint32_t      subMeshIndex,
+                                                                       ShaderHandle  shader,
+                                                                       uint32_t      instanceCount = 1u) override
+            {
+                return source.ResolveMeshDraw(mesh, lodIndex, subMeshIndex, shader, instanceCount);
             }
             std::variant<FrameError, GraphBufferHandle> CreateBuffer(const Buffer::Descriptor &value) override
             {
@@ -806,7 +907,7 @@ namespace sky::aurora::test {
                     Image::Descriptor image;
                     image.format = PixelFormat::RGBA8_UNORM;
                     image.extent = {extent.width, extent.height, 1};
-                    image.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
+                    image.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_SRC;
                     auto created = source.CreateImage(image);
                     if (const auto *error = std::get_if<FrameError>(&created))
                         return *error;
@@ -822,17 +923,22 @@ namespace sky::aurora::test {
                     capture       = BufferPtr(device.CreateBuffer(buffer));
                     if (!capture)
                         return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Native comparison capture allocation failed"};
-                    auto imported = source.ImportBuffer(capture, CopyBufferState::HOST_READ, CopyBufferState::HOST_READ, false);
-                    if (const auto *error = std::get_if<FrameError>(&imported))
+                    Buffer::Descriptor copyDesc{};
+                    copyDesc.size   = buffer.size;
+                    copyDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+                    copyDesc.memory = MemoryType::GPU_ONLY;
+                    auto copyBuf    = source.CreateBuffer(copyDesc);
+                    if (const auto *error = std::get_if<FrameError>(&copyBuf))
                         return *error;
-                    BufferImageCopyPass copy;
-                    copy.buffer             = std::get<GraphBufferHandle>(imported);
-                    copy.image              = std::get<GraphImageHandle>(created);
-                    copy.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
-                    copy.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
-                    copy.region.imageExtent = {extent.width, extent.height, 1};
-                    copy.sideEffect         = true;
-                    return source.Copy(copy);
+                    BufferImageCopyPass copyPass{};
+                    copyPass.buffer                 = std::get<GraphBufferHandle>(copyBuf);
+                    copyPass.image                  = std::get<GraphImageHandle>(created);
+                    copyPass.direction              = ImageCopyDirection::IMAGE_TO_BUFFER;
+                    copyPass.region.subRange        = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+                    copyPass.region.imageExtent     = {extent.width, extent.height, 1};
+                    copyPass.sideEffect             = true;
+                    copyPass.profileLabel           = "test.tsaa.native.output.copy";
+                    return source.Copy(std::move(copyPass));
                 }
                 RasterCounts *counts = value.profileLabel == "scene.opaque"        ? &observation.opaque
                                        : value.profileLabel == "scene.tsaa.motion" ? &observation.motion
@@ -860,10 +966,6 @@ namespace sky::aurora::test {
             {
                 return source.Compute(std::move(value));
             }
-            FrameOperationResult Custom(FrameCustomPass value) override
-            {
-                return source.Custom(std::move(value));
-            }
             FrameOperationResult ClearImage(ClearImagePass value) override
             {
                 return source.ClearImage(std::move(value));
@@ -877,9 +979,9 @@ namespace sky::aurora::test {
                 return source.Export(value);
             }
             std::variant<FrameError, GraphBufferHandle>
-            ImportBuffer(BufferPtr buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
+            ImportBuffer(BufferHandle buffer, CopyBufferState initial, CopyBufferState final, bool initialized) override
             {
-                return source.ImportBuffer(std::move(buffer), initial, final, initialized);
+                return source.ImportBuffer(buffer, initial, final, initialized);
             }
             std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &value) override
             {
@@ -890,20 +992,29 @@ namespace sky::aurora::test {
             {
                 return source.ImportPersistentImage(value, finalLayout);
             }
+            std::variant<FrameError, FramePersistentBuffer> CreatePersistentBuffer(const Buffer::Descriptor &value) override
+            {
+                return source.CreatePersistentBuffer(value);
+            }
+            std::variant<FrameError, FrameImportedBuffer>
+            ImportPersistentBuffer(const FramePersistentBuffer &value, CopyBufferState finalState = CopyBufferState::SHADER_READ) override
+            {
+                return source.ImportPersistentBuffer(value, finalState);
+            }
             FrameOperationResult CollectImageStatistics(FrameImageStatisticsRequest request) override
             {
                 return source.CollectImageStatistics(std::move(request));
             }
 
             std::variant<FrameError, FrameBindingGroupUse>
-            MaterializeParameters(ShaderPtr shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
+            MaterializeParameters(ShaderHandle shader, uint32_t set, const ShaderParameterTransactionState &state, RasterBindingDraft resources) override
             {
-                return source.MaterializeParameters(std::move(shader), set, state, std::move(resources));
+                return source.MaterializeParameters(shader, set, state, std::move(resources));
             }
             std::variant<FrameError, FrameBindingGroupUse>
-            InternBindingGroup(ShaderPtr shader, uint32_t set, RasterBindingDraft resources) override
+            InternBindingGroup(ShaderHandle shader, uint32_t set, RasterBindingDraft resources) override
             {
-                return source.InternBindingGroup(std::move(shader), set, std::move(resources));
+                return source.InternBindingGroup(shader, set, std::move(resources));
             }
 
         private:
@@ -939,7 +1050,7 @@ namespace sky::aurora::test {
             const auto target = context.GetOutput(view.view.output);
             if (!target)
                 return FrameError{FrameErrorCode::INVALID_STATE, "Native benchmark requires an acquired output"};
-            Observation next{context.GetInputs().prepared->packetSequence, view.draws.size(), target->output.extent};
+            Observation next{context.GetInputs().prepared->packetSequence, view.preparedDraws.size(), target->output.extent};
             Context     measured(context, device, next, capture.load(), source->GetName());
             const auto  result = source->BuildView(measured, view);
             if (std::holds_alternative<FrameError>(result))
@@ -1036,7 +1147,7 @@ namespace sky::aurora::test {
                 Image::Descriptor descriptor;
                 descriptor.extent = {8, 8, 1};
                 descriptor.format = PixelFormat::RGBA16_SFLOAT;
-                descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED;
+                descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::TRANSFER_SRC;
                 auto created      = context.CreatePersistentImage(descriptor);
                 if (const auto *error = std::get_if<FrameError>(&created))
                     return *error;
@@ -1056,37 +1167,58 @@ namespace sky::aurora::test {
             }
             if (!retainPose)
                 return context.Export(handle);
-            auto pose = retainedPose.lock();
-            if (!readOnly) {
-                auto current = std::make_shared<RenderSkinningData>();
-                current->matrices.assign(128, RenderIdentityMatrix());
-                pose = std::move(current);
+            constexpr uint64_t kImageBytes = 8ull * 8ull * 8ull;
+            if (!buffer || (!readOnly && buffer->HasBorrowers())) {
+                Buffer::Descriptor bufDesc{};
+                bufDesc.size   = kImageBytes;
+                bufDesc.usage  = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
+                bufDesc.memory = MemoryType::GPU_ONLY;
+                auto created   = context.CreatePersistentBuffer(bufDesc);
+                if (const auto *error = std::get_if<FrameError>(&created))
+                    return *error;
+                buffer = std::get<FramePersistentBuffer>(std::move(created));
             }
-            if (!pose)
-                return FrameError{FrameErrorCode::INVALID_STATE, "Reader requires the retained writer pose"};
-            retainedPose = pose;
-            class PoseEncoder final : public FrameCustomPassEncoder {
-            public:
-                explicit PoseEncoder(std::shared_ptr<const RenderSkinningData> pose) : pose(std::move(pose))
-                {
-                }
-                FrameOperationResult Encode(FrameCustomPassContext &) const noexcept override
-                {
-                    return FrameOperationComplete{};
-                }
-
-            private:
-                std::shared_ptr<const RenderSkinningData> pose;
-            };
-            FrameCustomPass retain;
-            retain.name       = "test.persistent.pose";
-            retain.encoder    = std::make_shared<PoseEncoder>(std::move(pose));
-            retain.sideEffect = true;
-            if (readOnly)
-                retain.images.push_back({0, 0, handle, {}, FrameAccessMode::READ, FrameImageBindingKind::SAMPLED});
-            const auto retained = context.Custom(std::move(retain));
-            if (const auto *error = std::get_if<FrameError>(&retained))
+            const auto importedBuf = context.ImportPersistentBuffer(*buffer, CopyBufferState::COMMON);
+            if (const auto *error = std::get_if<FrameError>(&importedBuf))
                 return *error;
+            const auto bufHandle = std::get<FrameImportedBuffer>(importedBuf).buffer;
+            if (!readOnly) {
+                BufferImageCopyPass copyPass{};
+                copyPass.buffer             = bufHandle;
+                copyPass.image              = handle;
+                copyPass.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
+                copyPass.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+                copyPass.region.imageExtent = {8, 8, 1};
+                copyPass.sideEffect         = true;
+                const auto copied           = context.Copy(std::move(copyPass));
+                if (const auto *error = std::get_if<FrameError>(&copied))
+                    return *error;
+                if (const auto res = context.Export(GraphBufferExport{bufHandle, 0, kImageBytes}); std::holds_alternative<FrameError>(res))
+                    return res;
+            } else {
+                Buffer::Descriptor scratchDesc{};
+                scratchDesc.size   = kImageBytes;
+                scratchDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
+                scratchDesc.memory = MemoryType::GPU_ONLY;
+                const auto scratch = context.CreateBuffer(scratchDesc);
+                if (const auto *error = std::get_if<FrameError>(&scratch))
+                    return *error;
+                BufferImageCopyPass readImg{};
+                readImg.buffer             = std::get<GraphBufferHandle>(scratch);
+                readImg.image              = handle;
+                readImg.direction          = ImageCopyDirection::IMAGE_TO_BUFFER;
+                readImg.region.subRange    = {0, 0, 1, AspectFlagBit::COLOR_BIT};
+                readImg.region.imageExtent = {8, 8, 1};
+                readImg.sideEffect         = true;
+                if (const auto res = context.Copy(std::move(readImg)); std::holds_alternative<FrameError>(res))
+                    return res;
+                const auto scratchBuf = context.CreateBuffer(scratchDesc);
+                if (const auto *error = std::get_if<FrameError>(&scratchBuf))
+                    return *error;
+                BufferCopyPass readBuf{bufHandle, std::get<GraphBufferHandle>(scratchBuf), 0, 0, kImageBytes, true};
+                if (const auto res = context.Copy(std::move(readBuf)); std::holds_alternative<FrameError>(res))
+                    return res;
+            }
             return context.Export(handle);
         }
         void OnFrameSubmitted(uint64_t sequence) override
@@ -1101,14 +1233,15 @@ namespace sky::aurora::test {
         }
         void OnRetired() override
         {
-            borrowedAtRetirement = image && image->HasBorrowers();
+            borrowedAtRetirement = (image && image->HasBorrowers()) || (buffer && buffer->HasBorrowers());
             image.reset();
+            buffer.reset();
             std::lock_guard lock(gateMutex);
             gate = nullptr;
             ++retired;
         }
-        std::optional<FramePersistentImage>     image;
-        std::weak_ptr<const RenderSkinningData> retainedPose;
+        std::optional<FramePersistentImage>  image;
+        std::optional<FramePersistentBuffer> buffer;
         std::atomic_uint64_t                    submitted = 0, discarded = 0;
         std::atomic_uint32_t                    allocations = 0, retired = 0, discardCount = 0;
         std::atomic_bool                        readOnly = false, blockEncoding = false, entered = false, exited = false;
@@ -1275,6 +1408,7 @@ namespace sky::aurora::test {
                 if (!enabled || std::string_view(enabled) != "1")
                     GTEST_SKIP() << "Set SKY_TSAA_NATIVE_XY_PERFORMANCE=1 for native-window ABBA GPU measurements";
             }
+            ActiveHostResourceSet()      = &ownedResources;
             info.backend                 = GetParam() == 2 ? API::DX12 : API::VULKAN;
             info.vulkan.dynamicRendering = GetParam() != 1;
             info.prepareWorkers          = 3;
@@ -1300,7 +1434,6 @@ namespace sky::aurora::test {
             renderer = std::move(std::get<std::unique_ptr<IRenderer>>(created));
             ASSERT_TRUE(renderer);
             EXPECT_EQ(renderer->GetInfo().backend, info.backend);
-            EXPECT_NE(renderer->GetInfo().deviceEpoch, 0u);
             if (info.backend == API::DX12 && info.enableValidation) {
                 ASSERT_TRUE(
                     SUCCEEDED(static_cast<D3D12Device *>(Instance::Get()->GetDevice())->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
@@ -1310,6 +1443,7 @@ namespace sky::aurora::test {
         void TearDown() override
         {
             Stop();
+            ActiveHostResourceSet() = nullptr;
             provider.reset();
             Instance::Destroy();
         }
@@ -1351,12 +1485,15 @@ namespace sky::aurora::test {
         }
         void Stop()
         {
-            if (!renderer)
+            if (!renderer) {
+                ownedResources.Clear();
                 return;
+            }
             renderer->RequestShutdown();
             EXPECT_TRUE(Until([&] { return Find<RendererStopped>(); }));
             EXPECT_EQ(renderer->GetState(), RendererState::STOPPED);
             renderer.reset();
+            ownedResources.Clear();
             if (debug) {
                 for (UINT64 i = 0; i < debug->GetNumStoredMessages(); ++i) {
                     SIZE_T size = 0;
@@ -1388,8 +1525,37 @@ namespace sky::aurora::test {
             packet->readbacks.push_back(viewport);
             return packet;
         }
+        void ResolvePacketResourceHandles(FramePacket &packet) const noexcept
+        {
+            const auto patchMeshDesc = [&](RenderMeshDesc &desc) {
+                if (!desc.meshHandle.IsValid() && desc.mesh.resource.product) {
+                    desc.meshHandle = ownedResources.FindMeshHandle(desc.mesh.resource);
+                }
+                if (!desc.materialHandle.IsValid() && desc.material.resource.product) {
+                    desc.materialHandle = ownedResources.FindMaterialHandle(desc.material.resource);
+                }
+                for (auto &lod : desc.lodChain) {
+                    if (!lod.meshHandle.IsValid() && lod.mesh.resource.product) {
+                        lod.meshHandle = ownedResources.FindMeshHandle(lod.mesh.resource);
+                    }
+                    if (!lod.materialHandle.IsValid() && lod.material.resource.product) {
+                        lod.materialHandle = ownedResources.FindMaterialHandle(lod.material.resource);
+                    }
+                }
+            };
+            for (auto &cmd : packet.commands) {
+                if (auto *create = std::get_if<CreateRenderEntity>(&cmd); create && create->mesh) {
+                    patchMeshDesc(*create->mesh);
+                } else if (auto *setMesh = std::get_if<SetRenderMesh>(&cmd)) {
+                    patchMeshDesc(setMesh->mesh);
+                }
+            }
+        }
         void Submit(std::unique_ptr<FramePacket> packet)
         {
+            if (packet) {
+                ResolvePacketResourceHandles(*packet);
+            }
             EXPECT_TRUE(Until([&] { return renderer->TrySubmit(packet).status != PacketSubmitStatus::BUSY; }));
             EXPECT_FALSE(packet);
         }
@@ -1410,55 +1576,75 @@ namespace sky::aurora::test {
         }
         RenderResourceKey Key(uint32_t id, uint64_t revision = 1) const
         {
-            return {Uuid::CreateWithSeed(id), revision, 1, renderer->GetInfo().deviceEpoch};
+            return {Uuid::CreateWithSeed(id), revision, 1};
         }
-        RenderResourcePayload Mesh()
+        MeshGeometryData Mesh()
         {
-            return HostMesh(renderer->GetInfo());
+            return HostMeshGeometry();
         }
         void CheckGiLocalScale(SceneGiMethod method);
         enum class GiHistoryChange { LIGHTING, DISABLE, LAYOUT, RESOLUTION };
-        void                  CheckGiRejectedHistory(SceneGiMethod method, GiHistoryChange change = GiHistoryChange::LIGHTING);
-        RenderResourcePayload Material()
+        void               CheckGiRejectedHistory(SceneGiMethod method, GiHistoryChange change = GiHistoryChange::LIGHTING);
+        RenderMaterialData Material()
         {
-            return HostMaterial(renderer->GetInfo());
+            return HostMaterialData(renderer->GetInfo());
+        }
+        RenderMesh PublishMeshResource(RenderResourceKey key, MeshGeometryData geom, std::vector<float> lodDistances = {})
+        {
+            auto host = renderer->GetResourceHost();
+            EXPECT_TRUE(host);
+            return host ? PublishMesh(*host, key, std::move(geom), ownedResources, std::move(lodDistances)) : RenderMesh{};
+        }
+        RenderMaterial PublishMaterialResource(RenderResourceKey key, RenderMaterialData data)
+        {
+            auto host = renderer->GetResourceHost();
+            EXPECT_TRUE(host);
+            return host ? PublishMaterial(*host, key, std::move(data), ownedResources) : RenderMaterial{};
+        }
+        RenderTexture PublishTextureResource(RenderResourceKey key, DecodedTextureData data)
+        {
+            auto host = renderer->GetResourceHost();
+            EXPECT_TRUE(host);
+            return host ? PublishTexture(*host, key, std::move(data), ownedResources) : RenderTexture{};
         }
         std::shared_ptr<IFrameGraphFeature> Ui()
         {
-            auto code           = CompileHostRaster(renderer->GetInfo(), std::string(RenderUiShaderSource()));
+            auto code           = CompileHostRaster(renderer->GetInfo(), std::string(editor::RenderUiShaderSource()));
             code.blend.blendEn  = true;
             code.blend.srcColor = BlendFactor::SRC_ALPHA;
             code.blend.dstColor = BlendFactor::ONE_MINUS_SRC_ALPHA;
             code.blend.srcAlpha = BlendFactor::ONE;
             code.blend.dstAlpha = BlendFactor::ONE_MINUS_SRC_ALPHA;
-            auto created        = CreateUiRenderFeature(Name("ui"), std::move(code));
+            auto created        = editor::CreateUiRenderFeature(Name("ui"), std::move(code));
             EXPECT_TRUE(std::holds_alternative<std::shared_ptr<IFrameGraphFeature>>(created));
             return std::get<std::shared_ptr<IFrameGraphFeature>>(created);
         }
         FrameExtensionPayload UiSnapshot(ViewportId target, ViewOutputRef source, float alpha = 1)
         {
-            RenderUiSnapshot snapshot;
+            editor::RenderUiSnapshot snapshot;
             snapshot.output   = target;
             snapshot.vertices = {{0, 0, 0, 0}, {1, 0, 1, 0}, {0, 1, 0, 1}, {1, 1, 1, 1}};
             for (auto &vertex : snapshot.vertices)
                 vertex.color[3] = alpha;
             snapshot.indices = {0, 1, 2, 2, 1, 3};
             snapshot.draws   = {{source, 0, 6}};
-            auto encoded     = EncodeRenderUiSnapshot(Name("ui"), snapshot);
+            auto encoded     = editor::EncodeRenderUiSnapshot(Name("ui"), snapshot);
             EXPECT_TRUE(std::holds_alternative<FrameExtensionPayload>(encoded));
             return std::get<FrameExtensionPayload>(std::move(encoded));
         }
         void AddMesh(FramePacket &packet)
         {
+            (void)PublishMeshResource(Key(1201), Mesh());
+            (void)PublishMaterialResource(Key(1202), Material());
             TestEntity entity;
             entity.mesh     = {Key(1201), 1};
             entity.material = {Key(1202), 1};
             packet.commands.push_back(entity.Create({scene, {0, 1}}));
-            packet.commands.push_back(ResourceCpuReady{Mesh()});
-            packet.commands.push_back(ResourceCpuReady{Material()});
         }
         void AddStaticBatches(FramePacket &packet, uint32_t count)
         {
+            (void)PublishMeshResource(Key(1201), Mesh());
+            (void)PublishMaterialResource(Key(1202), HostMaterialData(renderer->GetInfo(), false, false, false));
             for (uint32_t i = 0; i < count; ++i) {
                 TestEntity entity;
                 entity.mesh       = {Key(1201), 1};
@@ -1466,8 +1652,25 @@ namespace sky::aurora::test {
                 entity.world[3].x = static_cast<float>(i) * .0001f;
                 packet.commands.push_back(entity.Create({scene, {i, 1}}));
             }
-            packet.commands.push_back(ResourceCpuReady{Mesh()});
-            packet.commands.push_back(ResourceCpuReady{HostMaterial(renderer->GetInfo(), false, false, false)});
+        }
+        void AddDistinctMaterialBatches(FramePacket &packet, uint32_t count)
+        {
+            (void)PublishMeshResource(Key(1201), Mesh());
+            auto host = renderer->GetResourceHost();
+            ASSERT_TRUE(host != nullptr);
+            auto tpl = PublishMaterialResource(Key(1202), HostMaterialData(renderer->GetInfo(), false, false, false));
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto instKey = Key(1500u + i);
+                auto       inst    = host->CreateMaterialInstanceWithData(tpl, {}, instKey.product, instKey.revision, instKey.usageVariant);
+                ASSERT_TRUE(inst.IsValid());
+                ownedResources.materialHandles[instKey] = inst.GetHandle();
+                ownedResources.instances.push_back(std::move(inst));
+                TestEntity entity;
+                entity.mesh       = {Key(1201), 1};
+                entity.material   = {instKey, 1};
+                entity.world[3].x = static_cast<float>(i) * .0001f;
+                packet.commands.push_back(entity.Create({scene, {i, 1}}));
+            }
         }
         const ViewportReadback *Pixels(uint64_t seq, ViewportId id) const
         {
@@ -1490,6 +1693,7 @@ namespace sky::aurora::test {
         ComPtr<ID3D12InfoQueue>            debug;
         std::unique_ptr<IRendererProvider> provider;
         std::unique_ptr<IRenderer>         renderer;
+        HostResourceSet                    ownedResources;
         std::vector<RendererEvent>         events;
         uint64_t                           sequence         = 0;
         bool                               benchmarkPolling = false;
@@ -1533,13 +1737,11 @@ inline void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
     packet->commands.emplace_back(CreateView{{1, 1}, {.scene = scaledScene, .output = scaledOutput}});
     std::array<TestEntity, 3> entities;
     for (uint32_t i = 0; i < entities.size(); ++i) {
-        RenderResourcePayload material;
-        material.resource    = Key(1301 + i);
-        material.format      = Name("runtime-material");
-        material.material    = TestSceneMaterial(program, i == 0 ? Vector4{1, 1, 1, 1} : i == 1 ? Vector4{1, .02f, .02f, 1} : Vector4{0, 0, 0, 1});
+        const auto matKey = Key(1301 + i);
+        (void)PublishMaterialResource(
+            matKey, TestSceneMaterial(program, i == 0 ? Vector4{1, 1, 1, 1} : i == 1 ? Vector4{1, .02f, .02f, 1} : Vector4{0, 0, 0, 1}));
         entities[i].mesh     = {Key(1201), 1};
-        entities[i].material = {material.resource, 1};
-        packet->commands.emplace_back(ResourceCpuReady{std::move(material)});
+        entities[i].material = {matKey, 1};
     }
     entities[0].world.v[14] = .5f;
     entities[1].world.v[0] = entities[1].world.v[5] = -4;
@@ -1554,7 +1756,7 @@ inline void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
             packet->commands.emplace_back(entities[i].Create({target, {i, 1}}));
         packet->commands.emplace_back(CreateRenderEntity{{target, {3, 1}}, RenderIdentityMatrix(), {}, std::nullopt, nullptr, light});
     }
-    packet->commands.emplace_back(ResourceCpuReady{Mesh()});
+    (void)PublishMeshResource(Key(1201), Mesh());
     Submit(std::move(packet));
     Complete(sequence, 60s);
     const auto waitResident = [&](RenderResourceKey key) {
@@ -1562,7 +1764,7 @@ inline void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
             [&] {
                 return std::ranges::any_of(events, [&](const auto &event) {
                     const auto *ready = std::get_if<ResourceStateChanged>(&event);
-                    return ready && ready->resource == key && ready->state == RenderResourceState::RESIDENT;
+                    return ready && ready->resource == key && ready->state == ResidencyState::RESIDENT;
                 });
             },
             60s));
@@ -1596,22 +1798,9 @@ inline void RendererRuntimeTest::CheckGiLocalScale(SceneGiMethod method)
     for (size_t variant = 0; variant < scales.size(); ++variant) {
         SCOPED_TRACE(variant);
         const auto scale = scales[variant];
-        auto       mesh  = Mesh();
-        mesh.resource    = Key(1202, variant + 1);
-        for (size_t vertex = 0; vertex < 4; ++vertex)
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                float coordinate;
-                std::memcpy(&coordinate, mesh.bytes.data() + vertex * 12 + axis * 4, 4);
-                coordinate *= scale.v[axis];
-                std::memcpy(mesh.bytes.data() + vertex * 12 + axis * 4, &coordinate, 4);
-            }
-        ASSERT_TRUE(mesh.metadata.bounds);
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            mesh.metadata.bounds->min.v[axis] *= scale.v[axis];
-            mesh.metadata.bounds->max.v[axis] *= scale.v[axis];
-        }
-        const auto key = mesh.resource;
-        Submit(Packet({ResourceCpuReady{std::move(mesh)}}));
+        const auto key   = Key(1202, variant + 1);
+        (void)PublishMeshResource(key, HostMeshGeometry(scale));
+        Submit(Packet());
         Complete(sequence, 60s);
         waitResident(key);
         for (uint32_t state = 0; state < 3; ++state) {
@@ -1714,13 +1903,6 @@ inline void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, Gi
         ASSERT_TRUE(program.vertex && program.fragment);
         program.depth.test  = true;
         program.depth.write = true;
-        const auto material = [&](uint32_t id, const Vector4 &color) {
-            RenderResourcePayload result;
-            result.resource = Key(id);
-            result.format   = Name("runtime-material");
-            result.material = TestSceneMaterial(program, color);
-            return result;
-        };
         constexpr SceneId pinScene{999, 1};
         auto              bootstrap = Packet({CreateScene{pinScene, {}}});
         ASSERT_FALSE(RegisterScenePass(*bootstrap, {63, 1}, TestShaderSources()));
@@ -1730,17 +1912,17 @@ inline void RendererRuntimeTest::CheckGiRejectedHistory(SceneGiMethod method, Gi
             pin.material = {Key(1301 + i), 1};
             bootstrap->commands.emplace_back(pin.Create({pinScene, {i, 1}}));
         }
-        bootstrap->commands.emplace_back(ResourceCpuReady{Mesh()});
-        bootstrap->commands.emplace_back(ResourceCpuReady{material(1301, {1, 1, 1, 1})});
-        bootstrap->commands.emplace_back(ResourceCpuReady{material(1302, {1, .02f, .02f, 1})});
-        bootstrap->commands.emplace_back(ResourceCpuReady{material(1303, {0, 0, 0, 1})});
+        (void)PublishMeshResource(Key(1201), Mesh());
+        (void)PublishMaterialResource(Key(1301), TestSceneMaterial(program, {1, 1, 1, 1}));
+        (void)PublishMaterialResource(Key(1302), TestSceneMaterial(program, {1, .02f, .02f, 1}));
+        (void)PublishMaterialResource(Key(1303), TestSceneMaterial(program, {0, 0, 0, 1}));
         Submit(std::move(bootstrap));
         Complete(sequence, 60s);
         ASSERT_TRUE(Until(
             [&] {
                 return std::ranges::any_of(events, [&](const auto &event) {
                     const auto *ready = std::get_if<ResourceStateChanged>(&event);
-                    return ready && ready->resource == Key(1201) && ready->state == RenderResourceState::RESIDENT;
+                    return ready && ready->resource == Key(1201) && ready->state == ResidencyState::RESIDENT;
                 });
             },
             60s));

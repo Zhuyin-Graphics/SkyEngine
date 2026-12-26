@@ -88,6 +88,10 @@ namespace sky::aurora {
         {
             return pushConstantSlot;
         }
+        uint32_t GetPushConstantSlot(uint32_t stageIndex) const noexcept
+        {
+            return stageIndex < 3u ? pushConstantSlots[stageIndex] : UINT32_MAX;
+        }
         // Vertex-stage extent protects the reserved vertex input slots; compute uses its own extent.
         uint32_t GetBufferSlotCount() const
         {
@@ -108,9 +112,10 @@ namespace sky::aurora {
         CounterPtr<MetalShaderFunction>                    computeFunction;
         ShaderReflection                                   reflection;
         std::unordered_map<uint32_t, MetalResourceSetPlan> resourceSetPlans;
-        uint32_t                                           pushConstantSlot = 0;
-        uint32_t                                           bufferSlotCount  = 0;
-        uint32_t                                           pushConstantSize = 0;
+        std::array<uint32_t, 3>                            pushConstantSlots = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        uint32_t                                           pushConstantSlot  = 0;
+        uint32_t                                           bufferSlotCount   = 0;
+        uint32_t                                           pushConstantSize  = 0;
     };
 
 } // namespace sky::aurora

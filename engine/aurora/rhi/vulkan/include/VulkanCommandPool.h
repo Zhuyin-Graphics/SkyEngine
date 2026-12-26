@@ -23,9 +23,7 @@ namespace sky::aurora {
         const Device *GetDevice() const noexcept override;
         void          PipelineBarrier(const BarrierInfo &info) override;
 
-        std::unique_ptr<GraphicsEncoder> CreateGraphicsEncoder() override;
-        std::unique_ptr<ComputeEncoder>  CreateComputeEncoder() override;
-        std::unique_ptr<BlitEncoder>     CreateBlitEncoder() override;
+        std::unique_ptr<BlitEncoder> CreateBlitEncoder() override;
 
         VkCommandBuffer GetNativeHandle() const
         {

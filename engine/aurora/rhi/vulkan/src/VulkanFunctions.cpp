@@ -151,8 +151,8 @@ namespace sky::aurora {
                              VulkanDeviceFunctions  &fn,
                              uint32_t                apiVersion,
                              bool                    dynamicRendering,
-                             bool                    renderPass2,
-                             bool                    dynamicRenderingLocalRead)
+                             bool                    dynamicRenderingLocalRead,
+                             bool                    synchronization2)
     {
 #define LOAD_DEVICE(name) fn.name = reinterpret_cast<PFN_##name>(gdpa(device, #name))
         LOAD_DEVICE(vkDestroyDevice);
@@ -254,11 +254,12 @@ namespace sky::aurora {
         LOAD_DEVICE(vkCmdCopyBuffer);
         LOAD_DEVICE(vkCmdCopyBufferToImage);
         LOAD_DEVICE(vkCmdCopyImageToBuffer);
-        LOAD_DEVICE(vkCmdBlitImage);
-        LOAD_DEVICE(vkCmdResolveImage);
+
+        // synchronization (core 1.0/1.1)
+        LOAD_DEVICE(vkCmdPipelineBarrier);
 
 #undef LOAD_DEVICE
-        LoadVulkanPromotedFunctions(gdpa, device, apiVersion, dynamicRendering, renderPass2, fn, dynamicRenderingLocalRead);
+        LoadVulkanPromotedFunctions(gdpa, device, apiVersion, dynamicRendering, fn, dynamicRenderingLocalRead, synchronization2);
     }
 
 } // namespace sky::aurora

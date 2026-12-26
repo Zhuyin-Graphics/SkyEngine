@@ -2,9 +2,10 @@
 // Created on 2026/10/23.
 //
 
+#include <editor/render/CpuViewportPicker.h>
+
 #include "ViewportPickIndex.h"
 #include "ViewportPickMath.h"
-#include <editor/render/CpuViewportPicker.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,7 +38,7 @@ namespace sky::editor {
     namespace {
         using namespace aurora;
         using Clock = std::chrono::steady_clock;
-        using Key   = std::tuple<Uuid, uint64_t, uint64_t, uint64_t, uint64_t>;
+        using Key   = std::tuple<Uuid, uint64_t, uint64_t, uint64_t>;
         auto TargetKey(const ViewportPickTarget &target)
         {
             return std::tuple{target.actor, target.component, target.instance, target.generation, target.provider, target.part, target.subelement};
@@ -72,61 +73,27 @@ namespace sky::editor {
             distance = static_cast<float>(t);
             return true;
         }
-        Key GeometryKey(const RenderResourcePayload &payload)
+        RenderMesh FindMeshProxy(const SceneGeometryInstance &instance, const SceneResourcePart &part)
         {
-            uint64_t   layout = 14695981039346656037ull;
-            const auto mix    = [&](uint64_t value) { layout = (layout ^ value) * 1099511628211ull; };
-            if (payload.mesh) {
-                for (const auto &stream : payload.mesh->streams) {
-                    mix(stream.offset);
-                    mix(stream.size);
-                    mix(stream.stride);
-                    mix(uint64_t(stream.rate));
-                }
-                for (const auto &attribute : payload.mesh->attributes) {
-                    mix(attribute.binding);
-                    mix(attribute.offset);
-                    mix(uint64_t(attribute.format));
-                    mix(attribute.semanticIndex);
-                    for (const auto c : attribute.semantic)
-                        mix(uint8_t(c));
-                }
-                if (!payload.mesh->lods.empty()) {
-                    const auto &lod = payload.mesh->lods.front();
-                    mix(lod.offset);
-                    mix(lod.size);
-                    mix(uint64_t(lod.type));
-                    const auto draw = [&](const CmdDrawIndexed &command) {
-                        mix(command.firstIndex);
-                        mix(command.indexCount);
-                        mix(uint64_t(command.vertexOffset));
-                        mix(command.instanceCount);
-                    };
-                    draw(lod.command);
-                    for (const auto &section : lod.sections)
-                        draw(section);
-                }
-            }
-            const auto &key = payload.resource;
-            return {key.product, key.revision, key.usageVariant, key.deviceEpoch, layout};
-        }
-        std::shared_ptr<const RenderResourcePayload> Geometry(const SceneGeometryInstance &instance, const SceneResourcePart &part)
-        {
-            for (const auto &payload : instance.resources->payloads)
-                if (payload && payload->resource == part.mesh.resource)
-                    return payload;
+            if (!instance.resources || !part.meshHandle.IsValid())
+                return {};
+            for (const auto &mesh : instance.resources->meshes)
+                if (mesh.GetHandle() == part.meshHandle)
+                    return mesh;
             return {};
         }
-        uint64_t TriangleCount(const RenderResourcePayload &payload)
+        Key CpuGeometryKey(const RenderResourceKey &key, MeshResHandle handle)
         {
-            if (!payload.mesh || payload.mesh->lods.empty())
-                return 0;
-            const auto &lod = payload.mesh->lods.front();
-            if (lod.sections.empty())
-                return lod.command.indexCount / 3;
+            const uint64_t layout = (static_cast<uint64_t>(handle.generation) << 32u) | static_cast<uint64_t>(handle.index) | 0x8000000000000000ull;
+            return {key.product, key.revision, key.usageVariant, layout};
+        }
+        uint64_t CpuTriangleCount(const CpuPickableGeometry &cpu)
+        {
+            if (cpu.subMeshes.empty())
+                return cpu.indices.size() / 3u;
             uint64_t count = 0;
-            for (const auto &section : lod.sections)
-                count += section.indexCount / 3;
+            for (const auto &sm : cpu.subMeshes)
+                count += sm.indexCount / 3u;
             return count;
         }
         struct GeometryData {
@@ -136,51 +103,34 @@ namespace sky::editor {
             uint64_t           degenerate         = 0;
             double             decodeMilliseconds = 0;
         };
-        void Build(const RenderResourcePayload &payload, GeometryData &out, const std::atomic<bool> &cancelled)
+        void BuildFromCpuGeometry(const CpuPickableGeometry &cpu, GeometryData &out, const std::atomic<bool> &cancelled)
         {
             const auto decodeStart = Clock::now();
             out.message            = "Invalid static triangle mesh layout or range";
-            if (!payload.mesh || payload.mesh->lods.empty())
+            if (cpu.positions.empty() || cpu.indices.empty())
                 return;
-            const auto &mesh  = *payload.mesh;
-            const auto  found = std::find_if(mesh.attributes.begin(), mesh.attributes.end(),
-                                             [](const auto &a) { return a.semantic == "POSITION" && a.semanticIndex == 0; });
-            if (found == mesh.attributes.end() || found->format != Format::F_RGB32 || found->binding >= mesh.streams.size())
-                return;
-            const auto &stream = mesh.streams[found->binding];
-            if (stream.rate != VertexInputRate::PER_VERTEX || stream.stride < 12 || found->offset > stream.stride - 12 ||
-                stream.offset > payload.bytes.size() || stream.size > payload.bytes.size() - stream.offset || stream.size % stream.stride)
-                return;
-            const auto &lod = mesh.lods.front();
-            if ((lod.type != IndexType::U16 && lod.type != IndexType::U32) || lod.offset > payload.bytes.size() ||
-                lod.size > payload.bytes.size() - lod.offset)
-                return;
-            const uint64_t indexSize = lod.type == IndexType::U16 ? 2 : 4;
-            if (lod.size % indexSize)
-                return;
-            const auto count = TriangleCount(payload);
+            const auto count = CpuTriangleCount(cpu);
             if (count > UINT32_MAX)
                 return;
             std::vector<PickTriangle> triangles;
             triangles.reserve(static_cast<size_t>(count));
-            const size_t parts = std::max(size_t{1}, lod.sections.size());
+            const size_t parts = std::max(size_t{1}, cpu.subMeshes.size());
             for (size_t part = 0; part < parts; ++part) {
-                const auto &command = lod.sections.empty() ? lod.command : lod.sections[part];
-                if (command.indexCount % 3 || command.instanceCount != 1 || command.firstInstance != 0 || command.firstIndex > lod.size / indexSize ||
-                    command.indexCount > lod.size / indexSize - command.firstIndex)
+                const CpuSubMeshRange range = cpu.subMeshes.empty()
+                                                  ? CpuSubMeshRange{.firstIndex = 0u, .indexCount = static_cast<uint32_t>(cpu.indices.size())}
+                                                  : cpu.subMeshes[part];
+                if ((range.indexCount % 3u) != 0u || range.firstIndex > cpu.indices.size() || range.indexCount > cpu.indices.size() - range.firstIndex)
                     return;
-                for (uint32_t i = 0; i < command.indexCount; i += 3) {
+                for (uint32_t i = 0; i < range.indexCount; i += 3u) {
                     if (cancelled.load(std::memory_order_relaxed))
                         return;
                     PickTriangle triangle;
                     Vector3     *points[] = {&triangle.a, &triangle.b, &triangle.c};
-                    for (uint32_t vertex = 0; vertex < 3; ++vertex) {
-                        uint32_t index = 0;
-                        std::memcpy(&index, payload.bytes.data() + lod.offset + (uint64_t(command.firstIndex) + i + vertex) * indexSize, indexSize);
-                        const int64_t adjusted = int64_t(index) + command.vertexOffset;
-                        if (adjusted < 0 || uint64_t(adjusted) >= stream.size / stream.stride)
+                    for (uint32_t vertex = 0; vertex < 3u; ++vertex) {
+                        const uint64_t adjusted = static_cast<uint64_t>(cpu.indices[range.firstIndex + i + vertex]) + range.vertexOffset;
+                        if (adjusted >= cpu.positions.size())
                             return;
-                        std::memcpy(points[vertex], payload.bytes.data() + stream.offset + uint64_t(adjusted) * stream.stride + found->offset, 12);
+                        *points[vertex] = cpu.positions[static_cast<size_t>(adjusted)];
                         if (!Finite(*points[vertex])) {
                             out.message = "Mesh contains non-finite positions";
                             return;
@@ -413,13 +363,13 @@ namespace sky::editor {
             uint64_t                      used = 0, request = 0;
         };
         struct Job {
-            Key                                                  key;
-            uint64_t                                             document = 0, scene = 0, request = 0;
-            std::shared_ptr<const aurora::RenderResourcePayload> payload;
-            std::shared_ptr<GeometryData>                        data = std::make_shared<GeometryData>();
-            std::atomic<bool>                                    done{false}, cancelled{false};
-            double                                               milliseconds = 0;
-            std::thread                                          thread;
+            Key                                                key;
+            uint64_t                                           document = 0, scene = 0, request = 0;
+            std::shared_ptr<const aurora::CpuPickableGeometry> cpuGeometry;
+            std::shared_ptr<GeometryData>                      data = std::make_shared<GeometryData>();
+            std::atomic<bool>                                  done{false}, cancelled{false};
+            double                                             milliseconds = 0;
+            std::thread                                        thread;
             ~Job()
             {
                 cancelled.store(true);
@@ -428,11 +378,12 @@ namespace sky::editor {
             }
         };
         struct Part {
-            std::shared_ptr<const aurora::RenderResourcePayload> payload;
-            Key                                                  key;
+            aurora::RenderMesh meshProxy;
+            Key                key;
+            bool               hasKey = false;
         };
         struct Instance {
-            aurora::SceneGeometryInstance source;
+            SceneGeometryInstance source;
             Matrix4                       inverse;
             std::vector<Part>             parts;
             uint32_t                      leaf     = ViewportPickIndex::NONE;
@@ -446,7 +397,7 @@ namespace sky::editor {
         std::set<uint32_t>                                   unknown;
         std::vector<uint32_t>                                unknownList;
         ViewportPickIndex                                    index{8ull * 1024 * 1024};
-        std::shared_ptr<const aurora::SceneGeometrySnapshot> syncing;
+        std::shared_ptr<const SceneGeometrySnapshot> syncing;
         uint64_t                                             appliedVersion = 0, indexGeneration = 1, syncEpoch = 0;
         size_t                                               syncCursor = 0, removeCursor = 0;
         bool                                                 fullSync = false;
@@ -490,12 +441,13 @@ namespace sky::editor {
         std::pair<uint64_t, uint64_t>                        nextView{};
         uint64_t                                             budget, serial = 0, use = 0;
         size_t                                               entryBudget;
-        std::map<Key, Entry>                                 cache;
-        std::unique_ptr<Job>                                 job;
-        std::shared_ptr<const aurora::RenderResourcePayload> wanted;
+        std::map<Key, Entry>                               cache;
+        std::unique_ptr<Job>                               job;
+        std::shared_ptr<const aurora::CpuPickableGeometry> wantedCpu;
+        Key                                                wantedCpuKey;
         uint64_t                                             wantedRequest = 0, rejectedRequest = 0;
         std::optional<Key>                                   rejected;
-        std::shared_ptr<const aurora::SceneGeometrySnapshot> scene;
+        std::shared_ptr<const SceneGeometrySnapshot> scene;
         ViewportPickContext                                  context;
         ViewportPickStatistics                               stats;
 
@@ -506,7 +458,7 @@ namespace sky::editor {
         void ReleaseParts(Instance &instance)
         {
             for (const auto &part : instance.parts) {
-                if (!part.payload)
+                if (!part.hasKey)
                     continue;
                 const auto found = geometryUsers.find(part.key);
                 if (found != geometryUsers.end() && --found->second == 0)
@@ -535,10 +487,10 @@ namespace sky::editor {
             return bytes + instancePartBytes + instanceMessageBytes;
         }
         uint64_t instancePartBytes = 0, instanceMessageBytes = 0;
-        void     UpdateInstance(const aurora::SceneGeometryInstance &source)
+        void     UpdateInstance(const SceneGeometryInstance &source)
         {
             const auto partCount = source.resources ? source.resources->parts.size() : 0;
-            if (partCount > 256 || (source.resources && source.resources->payloads.size() > 512) || source.message.size() > 4096 ||
+            if (partCount > 256 || source.message.size() > 4096 ||
                 IndexBytes() + 2 * index.Bytes() + sizeof(Instance) + 512 + partCount * (sizeof(Part) + 128) + source.message.size() >
                     32ull * 1024 * 1024) {
                 indexError  = "Picking instance index exceeds its memory budget";
@@ -592,11 +544,14 @@ namespace sky::editor {
                 instancePartBytes += instance.parts.capacity() * sizeof(Part);
                 if (source.resources)
                     for (const auto &part : source.resources->parts) {
-                        auto payload = Geometry(source, part);
-                        auto key     = payload ? GeometryKey(*payload) : Key{};
-                        if (payload)
+                        auto meshProxy = FindMeshProxy(source, part);
+                        if (meshProxy.IsValid()) {
+                            auto key = CpuGeometryKey(part.mesh.resource, meshProxy.GetHandle());
                             ++geometryUsers[key];
-                        instance.parts.push_back({std::move(payload), key});
+                            instance.parts.push_back({std::move(meshProxy), key, true});
+                        } else {
+                            instance.parts.push_back({{}, {}, false});
+                        }
                     }
             }
             if (instance.occupied)
@@ -610,11 +565,16 @@ namespace sky::editor {
             std::optional<AABB> local = source.bounds;
             if (!local && !instance.parts.empty()) {
                 for (const auto &part : instance.parts) {
-                    if (!part.payload || !part.payload->metadata.bounds || !ValidBounds(*part.payload->metadata.bounds)) {
+                    std::optional<AABB> partBounds;
+                    if (part.meshProxy.IsValid()) {
+                        if (const auto cpu = part.meshProxy.GetCpuGeometry())
+                            partBounds = cpu->bounds;
+                    }
+                    if (!partBounds || !ValidBounds(*partBounds)) {
                         local.reset();
                         break;
                     }
-                    local = local ? Merge(*local, *part.payload->metadata.bounds) : *part.payload->metadata.bounds;
+                    local = local ? Merge(*local, *partBounds) : *partBounds;
                 }
             }
             std::optional<AABB> world;
@@ -654,7 +614,7 @@ namespace sky::editor {
                     unknown.insert(id);
             }
         }
-        void SyncIndex(const std::shared_ptr<const aurora::SceneGeometrySnapshot> &next)
+        void SyncIndex(const std::shared_ptr<const SceneGeometrySnapshot> &next)
         {
             const auto start = Clock::now();
             if (!next)
@@ -739,14 +699,16 @@ namespace sky::editor {
                 job.reset();
                 stats.publicationMilliseconds = Milliseconds(publicationStart);
             }
-            if (job || !wanted)
+            if (job || !wantedCpu)
                 return;
-            const auto payload = std::move(wanted);
-            const auto key     = GeometryKey(*payload);
+            const auto cpu = std::move(wantedCpu);
+            const auto key = wantedCpuKey;
             if (!Present(key) || cache.contains(key))
                 return;
-            const uint64_t reserve = TriangleCount(*payload) * (2 * sizeof(PickTriangle) + 2 * sizeof(BvhNode)) +
-                                     Bvh<PickTriangle>::BuildScratchBytes(TriangleCount(*payload)) + payload->bytes.size();
+            const uint64_t triCount = CpuTriangleCount(*cpu);
+            const uint64_t srcBytes = cpu->positions.size() * sizeof(Vector3) + cpu->indices.size() * sizeof(uint32_t);
+            const uint64_t reserve =
+                triCount * (2 * sizeof(PickTriangle) + 2 * sizeof(BvhNode)) + Bvh<PickTriangle>::BuildScratchBytes(triCount) + srcBytes;
             while (!cache.empty() && (cache.size() >= entryBudget || reserve > budget - stats.bytes)) {
                 auto victim = cache.end();
                 for (auto it = cache.begin(); it != cache.end(); ++it)
@@ -774,10 +736,10 @@ namespace sky::editor {
             job->document       = context.document;
             job->scene          = context.scene;
             job->request        = wantedRequest;
-            job->payload        = payload;
+            job->cpuGeometry    = cpu;
             job->thread         = std::thread([work = job.get()]() {
                 const auto start = Clock::now();
-                Build(*work->payload, *work->data, work->cancelled);
+                BuildFromCpuGeometry(*work->cpuGeometry, *work->data, work->cancelled);
                 work->milliseconds = Milliseconds(start);
                 work->done.store(true, std::memory_order_release);
             });
@@ -793,7 +755,7 @@ namespace sky::editor {
     void CpuViewportPicker::Reset()
     {
         impl->job.reset();
-        impl->wanted.reset();
+        impl->wantedCpu.reset();
         impl->rejected.reset();
         impl->scene.reset();
         impl->cache.clear();
@@ -819,10 +781,10 @@ namespace sky::editor {
         impl->stats             = {};
         ++impl->serial;
     }
-    void CpuViewportPicker::Prepare(std::shared_ptr<const aurora::SceneGeometrySnapshot> scene, ViewportPickContext context)
+    void CpuViewportPicker::Prepare(std::shared_ptr<const SceneGeometrySnapshot> scene, ViewportPickContext context)
     {
         if (context.document != impl->context.document) {
-            impl->wanted.reset();
+            impl->wantedCpu.reset();
             impl->rejected.reset();
             for (auto &[key, entry] : impl->cache)
                 entry.request = 0;
@@ -930,14 +892,15 @@ namespace sky::editor {
             if (source.bounds)
                 merge(AABB::Transform(*source.bounds, source.world));
             if (source.resources) {
-                bool supported = source.state == aurora::SceneGeometryState::READY && !source.resources->parts.empty();
+                bool supported = source.state == SceneGeometryState::READY && !source.resources->parts.empty();
                 for (const auto &part : source.resources->parts)
-                    supported &= aurora::SupportsSceneHighlight(*source.resources, part);
+                    supported &= SupportsSceneHighlight(*source.resources, part);
                 result.surface = supported;
-                if (!result.bounds)
-                    for (const auto &payload : source.resources->payloads)
-                        if (payload && payload->mesh && payload->metadata.bounds)
-                            merge(AABB::Transform(*payload->metadata.bounds, source.world));
+                if (!result.bounds) {
+                    for (const auto &mesh : source.resources->meshes)
+                        if (const auto cpu = mesh.GetCpuGeometry())
+                            merge(AABB::Transform(cpu->bounds, source.world));
+                }
             }
         }
         if (impl->preparedProviders == impl->providers->generation && impl->proxyStatus == ViewportPickStatus::HIT) {
@@ -1325,14 +1288,19 @@ namespace sky::editor {
                 nextInstance();
                 continue;
             }
-            if (!prepared.payload) {
-                defer(work.entry, ViewportPickStatus::ERROR, "Missing owned mesh payload");
+            if (!prepared.meshProxy.IsValid()) {
+                defer(work.entry, ViewportPickStatus::ERROR, "Missing owned mesh proxy");
+                nextPart();
+                continue;
+            }
+            const auto cpuGeometry = prepared.meshProxy.GetCpuGeometry();
+            if (!cpuGeometry) {
+                defer(work.entry, ViewportPickStatus::PENDING, "Picking: waiting for CPU geometry subscription");
                 nextPart();
                 continue;
             }
             float entry = work.entry;
-            if (prepared.payload->metadata.bounds &&
-                !Bounds(*prepared.payload->metadata.bounds, origin, direction, request.nearDistance, limit, entry)) {
+            if (!Bounds(cpuGeometry->bounds, origin, direction, request.nearDistance, limit, entry)) {
                 nextPart();
                 continue;
             }
@@ -1348,8 +1316,9 @@ namespace sky::editor {
                         defer(entry, ViewportPickStatus::ERROR, "Picking geometry exceeds the bounded cache budget",
                               ViewportPickReason::RESOURCE_LIMIT);
                     else {
-                        if (!state.wanted) {
-                            state.wanted        = prepared.payload;
+                        if (!state.wantedCpu) {
+                            state.wantedCpu     = cpuGeometry;
+                            state.wantedCpuKey  = prepared.key;
                             state.wantedRequest = request.context.request;
                         }
                         defer(entry, ViewportPickStatus::PENDING, "Picking: preparing triangle BVH");

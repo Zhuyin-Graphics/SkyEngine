@@ -2,18 +2,16 @@
 // Aurora Metal Queue.
 //
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-
 #include <MetalQueue.h>
 
-#include <MetalBuffer.h>
 #include <MetalCommandPool.h>
 #include <MetalDevice.h>
-#include <MetalImage.h>
 #include <MetalSync.h>
 #include <aurora/rhi/SubmitInfo.h>
 #include <core/logger/Logger.h>
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <algorithm>
 
@@ -25,7 +23,6 @@ namespace sky::aurora {
 
     MetalQueue::~MetalQueue()
     {
-        ReleasePendingUploads();
         if (queue != nullptr) {
             id<MTLCommandQueue> q = (__bridge_transfer id<MTLCommandQueue>)queue;
             q                     = nil;
@@ -105,20 +102,36 @@ namespace sky::aurora {
                 [last encodeSignalEvent:event
                                   value:semaphore->GetType() == SemaphoreType::TIMELINE ? signal.value : semaphore->AdvanceBinarySignalValue()];
             }
+            auto drainCommitted = [&]() {
+                if (waits) {
+                    [waits waitUntilCompleted];
+                }
+                for (auto command : commands) {
+                    [command waitUntilCompleted];
+                }
+            };
             if (waits) {
                 [waits commit];
                 if (waits.status == MTLCommandBufferStatusError) {
-                    // No commands are retried after native queue work begins.
-                    for (auto command : commands)
+                    const int64_t nativeErr = waits.error ? waits.error.code : 0;
+                    // Drain committed work before returning REJECTED so callers can safely reuse slot resources.
+                    for (auto command : commands) {
                         [command commit];
-                    return {QueueSubmitStatus::INDETERMINATE, {GpuErrorCode::NATIVE_ERROR, waits.error ? waits.error.code : 0}};
+                    }
+                    drainCommitted();
+                    return {QueueSubmitStatus::REJECTED, {GpuErrorCode::NATIVE_ERROR, nativeErr}};
                 }
             }
-            for (auto command : commands)
+            for (auto command : commands) {
                 [command commit];
-            for (auto command : commands)
-                if (command.status == MTLCommandBufferStatusError)
-                    return {QueueSubmitStatus::INDETERMINATE, {GpuErrorCode::NATIVE_ERROR, command.error ? command.error.code : 0}};
+            }
+            for (auto command : commands) {
+                if (command.status == MTLCommandBufferStatusError) {
+                    const int64_t nativeErr = command.error ? command.error.code : 0;
+                    drainCommitted();
+                    return {QueueSubmitStatus::REJECTED, {GpuErrorCode::NATIVE_ERROR, nativeErr}};
+                }
+            }
             return {QueueSubmitStatus::ACCEPTED, {}};
         }
     }

@@ -8,7 +8,8 @@
 
 namespace sky::aurora {
     class VulkanDevice;
-    class VulkanDeviceFrameContext;
+    class VulkanFrameContext;
+    class VulkanGraphResources;
 
     struct VulkanRenderPassInheritance {
         VkRenderPass  renderPass  = VK_NULL_HANDLE;
@@ -63,15 +64,13 @@ namespace sky::aurora {
     class VulkanFrameEncoder {
     public:
         virtual ~VulkanFrameEncoder() = default;
-        // Custom callbacks run on the coordinator and may fail while encoding.
-        virtual void Encode(const VulkanDeviceFunctions &, VkCommandBuffer, CommandBuffer &, std::span<const VkCommandBuffer>) noexcept = 0;
+        virtual void Encode(const VulkanDevice &, VkCommandBuffer, std::span<const VkCommandBuffer>) noexcept = 0;
         virtual void
-        EncodeFragment(const VulkanDeviceFunctions &, VkCommandBuffer, const VulkanRasterPassPlan &, const VulkanEncodeTask &) const noexcept = 0;
-        std::optional<FrameError> encodeError;
-        VkQueryPool               profilePool = VK_NULL_HANDLE;
+        EncodeFragment(const VulkanDevice &, VkCommandBuffer, const VulkanRasterPassPlan &, const VulkanEncodeTask &) const noexcept = 0;
+        VkQueryPool profilePool = VK_NULL_HANDLE;
         // Dense query slot per logical pass (UINT32_MAX when unprofiled); always written in [0, queryCount).
-        std::vector<uint32_t>     profileQuerySlots;
-        uint32_t                  totalBarrierCount = 0;
+        std::vector<uint32_t> profileQuerySlots;
+        uint32_t              totalBarrierCount = 0;
 
         uint32_t QuerySlot(uint32_t logicalPass) const noexcept
         {
@@ -93,38 +92,43 @@ namespace sky::aurora {
         // Bindings are frozen; fragment nodes are independent. The coordinator joins in encoder order.
         std::vector<VulkanEncodeTask>       encodeTasks;
         std::unique_ptr<VulkanFrameEncoder> encoder;
-        uint32_t                            mergedRenderPasses   = 0;
-        uint32_t                            mergedSubpasses      = 0;
-        uint32_t                            memorylessImages     = 0;
-        uint64_t                            memorylessSavedBytes = 0;
-        uint32_t                            elidedStoreOps       = 0;
+        uint32_t                            mergedRenderPasses      = 0;
+        uint32_t                            mergedSubpasses         = 0;
+        uint32_t                            memorylessImages        = 0;
+        uint64_t                            memorylessSavedBytes    = 0;
+        uint32_t                            elidedStoreOps          = 0;
+        uint64_t                            bindingGroupCacheHits   = 0;
+        uint64_t                            bindingGroupCacheMisses = 0;
+        uint32_t                            nativeObjectsCreated    = 0;
+        uint64_t                            uploadPayloadBytes      = 0;
+        uint64_t                            uploadCopyBytes         = 0;
     };
     using VulkanCompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<VulkanCompiledFrame>>;
 
     class VulkanFrameCompiler {
     public:
         virtual ~VulkanFrameCompiler() = default;
-        virtual VulkanCompileResult
-        Compile(std::shared_ptr<const FrozenFrameGraph>, VulkanDeviceFrameContext &, const DeviceFrameLease &) noexcept = 0;
+        virtual VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>,
+                                            VulkanFrameContext &,
+                                            BackendFrameSlot,
+                                            const ResolvedFrameGraphHandles &,
+                                            VulkanGraphResources *reusableResources = nullptr) noexcept = 0;
     };
-    class VulkanDynamicRenderingCompiler final : public VulkanFrameCompiler {
+
+    class VulkanGraphCompiler final : public VulkanFrameCompiler {
     public:
-        explicit VulkanDynamicRenderingCompiler(VulkanDevice &device) : device(device)
-        {
-        }
-        VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>, VulkanDeviceFrameContext &, const DeviceFrameLease &) noexcept override;
+        VulkanGraphCompiler(VulkanDevice &device, bool dynamicRendering, bool bindlessEnabled = true);
+        ~VulkanGraphCompiler() override;
+
+        VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>,
+                                    VulkanFrameContext &,
+                                    BackendFrameSlot,
+                                    const ResolvedFrameGraphHandles &,
+                                    VulkanGraphResources *reusableResources = nullptr) noexcept override;
 
     private:
         VulkanDevice &device;
-    };
-    class VulkanRenderPassCompiler final : public VulkanFrameCompiler {
-    public:
-        explicit VulkanRenderPassCompiler(VulkanDevice &device) : device(device)
-        {
-        }
-        VulkanCompileResult Compile(std::shared_ptr<const FrozenFrameGraph>, VulkanDeviceFrameContext &, const DeviceFrameLease &) noexcept override;
-
-    private:
-        VulkanDevice &device;
+        bool          dynamicRendering = false;
+        bool          bindlessEnabled  = true;
     };
 } // namespace sky::aurora

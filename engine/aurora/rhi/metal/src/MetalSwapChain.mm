@@ -112,8 +112,12 @@ namespace sky::aurora {
         if (HasFrames() || (directProtocol && std::any_of(slots.begin(), slots.end(), [](const auto &slot) { return slot.drawable; })))
             device.GetQueue(QueueType::GRAPHICS)->WaitIdle();
         for (auto &slot : slots) {
-            if (slot.presentation)
-                [(__bridge id<MTLCommandBuffer>)slot.presentation waitUntilCompleted];
+            if (slot.presentation) {
+                id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)slot.presentation;
+                if (cmd.status == MTLCommandBufferStatusCommitted || cmd.status == MTLCommandBufferStatusScheduled) {
+                    [cmd waitUntilCompleted];
+                }
+            }
             ReleaseSlot(slot);
         }
         if (layer)
@@ -216,6 +220,37 @@ namespace sky::aurora {
         slot.image->RebindBorrowed((__bridge void *)texture, borrowedDesc);
         slot.serial = ++presentationSerial;
         return {{PresentationStatus::READY}, {slot.serial, static_cast<uint32_t>(found - slots.begin())}};
+    }
+
+    bool MetalSwapChain::AttachPresentToCommandBuffer(uint64_t serial, void *mtlCmdBuf, bool encodeDrawable) noexcept
+    {
+        if (directProtocol || !serial || !mtlCmdBuf)
+            return false;
+        auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return slot.serial == serial; });
+        if (found == slots.end() || !found->drawable || found->presentation)
+            return false;
+        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)mtlCmdBuf;
+        if (command == nil || command.status != MTLCommandBufferStatusNotEnqueued)
+            return false;
+        if (encodeDrawable) {
+            [command presentDrawable:(__bridge id<CAMetalDrawable>)found->drawable];
+        }
+        found->presentation = (__bridge_retained void *)command;
+        return true;
+    }
+
+    void MetalSwapChain::DetachPendingPresent(uint64_t serial) noexcept
+    {
+        if (directProtocol || !serial)
+            return;
+        auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return slot.serial == serial; });
+        if (found == slots.end() || !found->presentation)
+            return;
+        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)found->presentation;
+        if (command.status == MTLCommandBufferStatusNotEnqueued) {
+            (void)(__bridge_transfer id<MTLCommandBuffer>)found->presentation;
+            found->presentation = nullptr;
+        }
     }
 
     PresentationResult MetalSwapChain::TryPresentFrame(uint64_t serial, bool gpuComplete) noexcept

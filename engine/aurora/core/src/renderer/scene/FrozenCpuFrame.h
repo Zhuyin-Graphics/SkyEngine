@@ -67,7 +67,7 @@ namespace sky::aurora {
         static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedAll; }
     };
     template <>
-    struct RenderComponentTraits<RenderMesh> {
+    struct RenderComponentTraits<SceneMeshComponent> {
         static constexpr bool REGISTERED = true;
         static constexpr bool DERIVED    = false;
         static std::span<const EntityId> Ordered(const CpuSceneState &s) noexcept { return s.orderedMeshes; }
@@ -104,7 +104,7 @@ namespace sky::aurora {
     };
 
     using RenderComponentList =
-        std::tuple<RenderTransform, RenderVisibility, RenderMesh, RenderSkinning, RenderInstances, RenderLight, PreparedMesh, PreparedLight>;
+        std::tuple<RenderTransform, RenderVisibility, SceneMeshComponent, RenderSkinning, RenderInstances, RenderLight, PreparedMesh, PreparedLight>;
 
     template <typename T>
     inline constexpr bool IsDerivedComponent = RenderComponentTraits<T>::DERIVED;

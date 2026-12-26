@@ -15,7 +15,7 @@
 #include <aurora/adaptor/AuroraReflection.h>
 #include <aurora/adaptor/assets/AuroraAssetReflection.h>
 #include <aurora/adaptor/components/EnvironmentComponent.h>
-#include <aurora/adaptor/renderer/SceneExtensionRetirementQueue.h>
+#include <aurora/renderer/SceneExtensionRetirementQueue.h>
 #include <content/assets/WorldAsset.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/World.h>
@@ -40,12 +40,11 @@ TEST(EnvironmentSource, WorldsFreezeIndependentlyAndErrorsAreAtomic)
     EXPECT_FALSE(registry->Attach(a, duplicate));
     registry->Detach(a, duplicate);
     ASSERT_NE(registry->Find(a), nullptr);
-    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::WEATHER, 1});
+    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     aurora::SceneExtensionSourceView    views[] = {{a, {0, 1}}, {b, {1, 1}}};
     aurora::SceneExtensionSourceContext context;
     context.scene                = {63, 1};
     context.hostEpoch            = 1;
-    context.renderer.deviceEpoch = 1;
     context.shaders.sources      = std::make_shared<aurora::ShaderFileSystem>();
     context.views                = views;
     aurora::FramePacket packet;
@@ -77,16 +76,16 @@ TEST(EnvironmentSource, WorldsFreezeIndependentlyAndErrorsAreAtomic)
     std::vector<aurora::SceneExtensionRetirement> retired;
     aurora::SceneExtensionRetirementQueue::Get()->Drain(retired);
     ASSERT_EQ(retired.size(), 1u);
-    EXPECT_EQ(retired.front().extension, (aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::WEATHER, 1}));
+    EXPECT_EQ(retired.front().extension, (aurora::RenderFeatureId{aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1}));
     registry->Detach(a, first);
 }
 
 TEST(EnvironmentSource, HostShaderContextIsRequiredAndOwnedByEachRegisteredFeature)
 {
-    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::WEATHER, 1});
+    EnvironmentRenderSource             source({aurora::BuiltinRenderFeatureIndex::FIRST_DYNAMIC_CONTRIBUTOR, 1});
     aurora::SceneExtensionSourceContext context;
     context.scene     = {aurora::BuiltinRenderFeatureIndex::EDITOR_SCENE, 1};
-    context.hostEpoch = context.renderer.deviceEpoch = 1;
+    context.hostEpoch = 1;
     aurora::FramePacket first;
     EXPECT_TRUE(source.Append(first, context));
     EXPECT_TRUE(first.featureCommands.empty());
@@ -260,7 +259,7 @@ TEST(EnvironmentSource, CelestialBindingsOverrideExtractionWithoutChangingAuthor
             Interface<aurora::ISceneLightInputProvider>::Get()->UnRegister();
         }
     } cleanup;
-    aurora::RenderSceneBridge bridge({aurora::API::VULKAN, 1}, std::make_shared<EmptyResources>());
+    aurora::RenderSceneBridge bridge(aurora::RendererInfo{.backend = aurora::API::VULKAN}, std::make_shared<EmptyResources>());
     bridge.SetWorld(world.Get());
     aurora::FramePacket packet;
     packet.sequence = 1;

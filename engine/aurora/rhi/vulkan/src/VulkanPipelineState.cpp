@@ -284,9 +284,8 @@ namespace sky::aurora {
         ci.basePipelineHandle           = VK_NULL_HANDLE;
         ci.basePipelineIndex            = -1;
 
-        // Determine path: dynamic rendering vs legacy render pass
+        // Determine path: dynamic rendering vs RenderPass2
         if (subpassInfo != nullptr && subpassInfo->renderPass != VK_NULL_HANDLE) {
-            // Legacy render pass path
             ci.renderPass = subpassInfo->renderPass;
             ci.subpass    = subpassInfo->subpass;
         } else {
@@ -344,9 +343,8 @@ namespace sky::aurora {
 
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.layout                      = layoutHandle;
-
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.sType                 = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage                 = VK_SHADER_STAGE_COMPUTE_BIT;
         if (desc.cs != nullptr) {
             const auto *cs = vkShader->GetComputeFunction();
             if (cs != nullptr) {

@@ -38,7 +38,10 @@ namespace sky::aurora {
             return false;
         }
 
-        auto  options      = ToMetalBufferOptions(desc.usage, desc.memory);
+        auto options = ToMetalBufferOptions(desc.usage, desc.memory);
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            options |= MTLResourceHazardTrackingModeTracked;
+        }
         auto *nativeBuffer = [metalDevice newBufferWithLength:desc.size options:options];
         if (nativeBuffer == nil) {
             LOG_E(TAG, "newBufferWithLength failed, size = %llu", desc.size);

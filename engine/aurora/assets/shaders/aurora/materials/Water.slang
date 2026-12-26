@@ -1,9 +1,8 @@
 #include <aurora/pipeline/GlobalBlock.slangh>
-#include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/pipeline/TransparentPass.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/WaterMaterialBlock.slangh>
 #include <aurora/pipeline/SceneLightingPass.slangh>
-#include <aurora/pipeline/SceneSurfaceBatch.slangh>
 #include <aurora/pipeline/SceneEnvironmentPass.slangh>
 #define AURORA_MEDIUM_TRANSMITTANCE_TEXTURE gMediumTransmittance
 #define AURORA_MEDIUM_CLOUD_OPTICAL_TEXTURE gCloudOpticalDepth
@@ -21,10 +20,11 @@ struct WaterVarying
 WaterVarying VSMain(float3 position : POSITION, float3 normal : NORMAL)
 {
     WaterVarying result;
-    float4 world = mul(gSceneBatch.world, float4(position, 1.0));
-    result.position = mul(gOpaquePass.viewProjection, world);
+    float4x4 objectWorld = LoadSceneObjectWorld(gDrawPush.objectIndex);
+    float4 world = mul(objectWorld, float4(position, 1.0));
+    result.position = mul(gTransparentPass.viewProjection, world);
     result.worldPosition = world.xyz;
-    float3 wNormal = mul((float3x3)gSceneBatch.world, normal);
+    float3 wNormal = mul((float3x3)objectWorld, normal);
     float nLen = length(wNormal);
     result.worldNormal = nLen > 1e-5 ? (wNormal / nLen) : float3(0.0, 1.0, 0.0);
     return result;
@@ -60,7 +60,7 @@ float4 FSMain(WaterVarying input) : SV_Target
     float t = gGlobal.frameTime.x;
     float3 N = EvaluateWaterNormal(input.worldPosition.xz, gWaterMaterial.waveParams.x, gWaterMaterial.waveParams.y,
                                    gWaterMaterial.waveParams.z, t);
-    float3 toEye = gOpaquePass.cameraPosition.xyz - input.worldPosition;
+    float3 toEye = gTransparentPass.cameraPosition.xyz - input.worldPosition;
     float dist = max(length(toEye), 0.0001);
     float3 eye = toEye / dist;
     float NoV = saturate(dot(N, eye));
@@ -98,7 +98,7 @@ float4 FSMain(WaterVarying input) : SV_Target
         float3 toLight = -dirKind.xyz;
         float lightScale = coneFl.z > 0.5 ? coneFl.w : SURFACE_PI;
         float shadow = gSceneLighting.shadowControl.x == float(i + 1u)
-            ? SampleDirectionalShadow(input.worldPosition, geoNormal, toLight, input.position.xy, gSceneSurface.surface.x)
+            ? SampleDirectionalShadow(input.worldPosition, geoNormal, toLight, input.position.xy, DrawReceivesShadow() ? 1.0 : 0.0, gTransparentPass.cameraPosition.xyz)
             : 1.0;
         if (gSceneLighting.shadowControl.x == float(i + 1u))
             sunShadow = shadow;

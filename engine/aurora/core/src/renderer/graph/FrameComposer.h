@@ -4,119 +4,163 @@
 
 #pragma once
 
+#include "BackendHandleOwner.h"
 #include "graph/FrameGraphBuilder.h"
-#include "graph/PreparedRaster.h"
 #include <algorithm>
 #include <array>
+#include <aurora/backend/IFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/renderer/IRenderFeature.h>
 #include <cstring>
 #include <list>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace sky::aurora {
-    class Device;
-    class DeviceFrameContext;
-    std::optional<FrameError>           ValidateFrameShader(const RenderTechniqueData &);
-    std::variant<FrameError, ShaderPtr> CreateFrameShader(Device &, const RenderTechniqueData &);
+    class RenderResourceManager;
+    std::optional<FrameError>              ValidateFrameShader(const RenderTechniqueData &);
+    std::variant<FrameError, ShaderHandle> CreateFrameShader(IRenderBackend &, const RenderTechniqueData &);
+
+    // Tracks feature- and extension-owned persistent shaders/buffers for automatic retirement on unload/shutdown.
+    class FeatureResourceTracker final {
+    public:
+        static uint64_t PackOwner(RenderFeatureId id) noexcept
+        {
+            return (static_cast<uint64_t>(id.generation) << 32u) | static_cast<uint64_t>(id.index);
+        }
+
+        void SetActiveOwner(RenderFeatureId id) noexcept
+        {
+            std::lock_guard lock(mutex);
+            activeOwner = PackOwner(id);
+        }
+
+        void TrackShader(ShaderHandle handle)
+        {
+            if (!handle.IsValid()) {
+                return;
+            }
+            std::lock_guard lock(mutex);
+            shaderOwners[handle] = activeOwner;
+        }
+
+        void TrackBuffer(BufferHandle handle)
+        {
+            if (!handle.IsValid()) {
+                return;
+            }
+            std::lock_guard lock(mutex);
+            bufferOwners[handle] = activeOwner;
+        }
+
+        bool UntrackShader(ShaderHandle handle) noexcept
+        {
+            std::lock_guard lock(mutex);
+            return shaderOwners.erase(handle) > 0u;
+        }
+
+        bool UntrackBuffer(BufferHandle handle) noexcept
+        {
+            std::lock_guard lock(mutex);
+            return bufferOwners.erase(handle) > 0u;
+        }
+
+        void TakeOwnerResources(RenderFeatureId ownerId, std::vector<ShaderHandle> &outShaders, std::vector<BufferHandle> &outBuffers)
+        {
+            std::lock_guard lock(mutex);
+            const uint64_t  key = PackOwner(ownerId);
+            for (auto it = shaderOwners.begin(); it != shaderOwners.end();) {
+                if (it->second == key) {
+                    outShaders.push_back(it->first);
+                    it = shaderOwners.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = bufferOwners.begin(); it != bufferOwners.end();) {
+                if (it->second == key) {
+                    outBuffers.push_back(it->first);
+                    it = bufferOwners.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        void TakeAllResources(std::vector<ShaderHandle> &outShaders, std::vector<BufferHandle> &outBuffers)
+        {
+            std::lock_guard lock(mutex);
+            outShaders.reserve(outShaders.size() + shaderOwners.size());
+            for (const auto &[handle, owner] : shaderOwners) {
+                outShaders.push_back(handle);
+            }
+            shaderOwners.clear();
+            outBuffers.reserve(outBuffers.size() + bufferOwners.size());
+            for (const auto &[handle, owner] : bufferOwners) {
+                outBuffers.push_back(handle);
+            }
+            bufferOwners.clear();
+        }
+
+    private:
+        mutable std::mutex                                                             mutex;
+        uint64_t                                                                       activeOwner = 0u;
+        std::unordered_map<ShaderHandle, uint64_t, BackendHandleHash<ShaderHandleTag>> shaderOwners;
+        std::unordered_map<BufferHandle, uint64_t, BackendHandleHash<BufferHandleTag>> bufferOwners;
+    };
+
     struct PendingImageStatistics {
-        FrameImageStatistics statistics;
-        BufferPtr            buffer;
+        FrameImageStatistics        statistics;
+        BufferHandle                buffer;
+        uint64_t                    bytes      = 0;
+        uint64_t                    readbackId = 0;
+        std::shared_ptr<const void> owner;
     };
 
     class FrameSamplerCache {
     public:
-        std::variant<FrameError, SamplerPtr> Acquire(Device &device, uint64_t deviceEpoch, const Sampler::Descriptor &desc);
-        void                                 Clear() noexcept;
+        FrameSamplerCache() = default;
+        ~FrameSamplerCache()
+        {
+            Clear();
+        }
+        FrameSamplerCache(const FrameSamplerCache &)            = delete;
+        FrameSamplerCache &operator=(const FrameSamplerCache &) = delete;
+
+        std::variant<FrameError, SamplerHandle> Acquire(IRenderBackend &backend, const Sampler::Descriptor &desc);
+        void                                    Clear(bool backendIsIdle = true) noexcept;
 
     private:
         struct Key {
-            Filter    magFilter        = Filter::LINEAR;
-            Filter    minFilter        = Filter::LINEAR;
-            MipFilter mipmapMode       = MipFilter::LINEAR;
-            WrapMode  addressModeU     = WrapMode::REPEAT;
-            WrapMode  addressModeV     = WrapMode::REPEAT;
-            WrapMode  addressModeW     = WrapMode::REPEAT;
-            uint32_t  minLodBits       = 0;
-            uint32_t  maxLodBits       = 0;
+            Filter    magFilter         = Filter::LINEAR;
+            Filter    minFilter         = Filter::LINEAR;
+            MipFilter mipmapMode        = MipFilter::LINEAR;
+            WrapMode  addressModeU      = WrapMode::REPEAT;
+            WrapMode  addressModeV      = WrapMode::REPEAT;
+            WrapMode  addressModeW      = WrapMode::REPEAT;
+            uint32_t  minLodBits        = 0;
+            uint32_t  maxLodBits        = 0;
             uint32_t  maxAnisotropyBits = 0;
-            bool      anisotropyEnable = false;
+            bool      anisotropyEnable  = false;
             bool      operator<(const Key &other) const noexcept;
         };
-        using LruList = std::list<std::pair<Key, SamplerPtr>>;
-        const Device                       *owner = nullptr;
-        uint64_t                            epoch = 0;
-        LruList                             lru;
-        std::map<Key, LruList::iterator>    entries;
+        using LruList = std::list<std::pair<Key, SamplerHandle>>;
+        IRenderBackend                  *owner = nullptr;
+        LruList                          lru;
+        std::map<Key, LruList::iterator> entries;
     };
 
-    class FrameComposer final : public FrameGraphBuildContext {
-    public:
-        FrameComposer(Device &, DeviceFrameContext &, FrameGraphBuilder &, const FrameBuildInputs &, FrameSamplerCache * = nullptr);
-        void                                        AddImage(RenderResourceKey, GraphImageHandle);
-        std::optional<GraphImageHandle>             ResolveImage(const RenderResourceKey &) const override;
-        void                                        AddOutput(FrameRenderTarget, bool sampleable);
-        const FrameBuildInputs                     &GetInputs() const override;
-        DeviceCapability                            GetDeviceCapability() const noexcept override;
-        std::optional<Image::Descriptor>            GetImageDescriptor(GraphImageHandle) const noexcept override;
-        bool                                        IsTransientImage(GraphImageHandle) const noexcept override;
-        std::optional<FrameRenderTarget>            GetOutput(ViewportId) const override;
-        std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const override;
-        std::variant<FrameError, ShaderPtr>         CreateShader(const RenderTechniqueData &) override;
-        std::variant<FrameError, SamplerPtr>        CreateSampler(const Sampler::Descriptor &) override;
-        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) override;
-        std::variant<FrameError, RasterUniformBinding>
-            WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType = ShaderResourceType::UNIFORM_BUFFER) override;
-        std::variant<FrameError, FrameBindingGroupUse>
-        MaterializeParameters(ShaderPtr, uint32_t, const ShaderParameterTransactionState &, RasterBindingDraft) override;
-        std::variant<FrameError, FrameBindingGroupUse> InternBindingGroup(ShaderPtr, uint32_t, RasterBindingDraft) override;
-        // The coordinator retains the catalog in the frozen graph; this view borrow ends before BuildFrame.
-        void SetPreparedView(const PreparedViewData *, const PreparedRasterIndex *);
-        std::variant<FrameError, std::vector<ResolvedRasterDraw>>
-        ResolveDraws(Name, Rect2D, PreparedDrawList, const ShaderVariant *pipelineValues = nullptr) override;
-        std::variant<FrameError, GraphBufferHandle>    CreateBuffer(const Buffer::Descriptor &) override;
-        std::variant<FrameError, GraphBufferHandle>    ImportBuffer(BufferPtr, CopyBufferState, CopyBufferState, bool) override;
-        std::variant<FrameError, GraphImageHandle>     CreateImage(const Image::Descriptor &) override;
-        std::variant<FrameError, FramePersistentImage> CreatePersistentImage(const Image::Descriptor &) override;
-        std::variant<FrameError, FrameImportedImage>
-        ImportPersistentImage(const FramePersistentImage &, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override;
-        FrameOperationResult                           Copy(BufferCopyPass) override;
-        FrameOperationResult                           Copy(BufferImageCopyPass) override;
-        FrameOperationResult                           Raster(FrameRasterPass) override;
-        FrameOperationResult                           Compute(FrameComputePass) override;
-        FrameOperationResult                           Custom(FrameCustomPass) override;
-        FrameOperationResult                           ClearImage(ClearImagePass) override;
-        FrameOperationResult                           Export(GraphBufferExport) override;
-        FrameOperationResult                           Export(GraphImageHandle) override;
-        FrameOperationResult                           CollectImageStatistics(FrameImageStatisticsRequest) override;
-        struct UploadTelemetry {
-            uint32_t pages      = 0;
-            uint32_t copyPasses = 0;
-            uint64_t bytes      = 0;
-        };
-        std::vector<PendingImageStatistics>            TakeImageStatistics();
-        UploadTelemetry                                GetUploadTelemetry() const noexcept
-        {
-            return {uploadPagesCount, uploadCopyCount, uploadBytesTotal};
-        }
-
-    private:
-        struct ParameterGroupKey {
-            ShaderPtr                                                  shader;
-            uint32_t                                                   set = 0;
-            std::map<uint32_t, std::map<std::string, ShaderDataValue>> fields;
-            std::shared_ptr<const FrameBindingGroup>                   resources;
-        };
-        struct ParameterGroupLess {
-            bool operator()(const ParameterGroupKey &, const ParameterGroupKey &) const;
-        };
+    // Reusable per-slot compose scratch tables keeping container capacities across frames.
+    struct FrameComposerScratch {
         struct UniformUploadView {
             uint32_t                   set = 0, binding = 0;
             ShaderResourceType         type = ShaderResourceType::UNIFORM_BUFFER;
             std::span<const std::byte> bytes;
             uint64_t                   hash = 0;
-            static uint64_t            ComputeHash(uint32_t set, uint32_t binding, ShaderResourceType type, std::span<const std::byte> bytes) noexcept
+            static uint64_t ComputeHash(uint32_t set, uint32_t binding, ShaderResourceType type, std::span<const std::byte> bytes) noexcept
             {
                 uint64_t h = 14695981039346656037ull;
                 h          = (h ^ ((uint64_t(set) << 32) | (uint64_t(binding) << 8) | uint64_t(type))) * 1099511628211ull;
@@ -138,14 +182,14 @@ namespace sky::aurora {
             }
         };
         struct UniformUploadKey {
-            static constexpr size_t    kInlineCapacity = 64;
-            uint32_t                   set             = 0;
-            uint32_t                   binding         = 0;
-            ShaderResourceType         type            = ShaderResourceType::UNIFORM_BUFFER;
-            uint64_t                   hash            = 0;
-            uint32_t                   inlineSize      = 0;
+            static constexpr size_t                kInlineCapacity = 64;
+            uint32_t                               set             = 0;
+            uint32_t                               binding         = 0;
+            ShaderResourceType                     type            = ShaderResourceType::UNIFORM_BUFFER;
+            uint64_t                               hash            = 0;
+            uint32_t                               inlineSize      = 0;
             std::array<std::byte, kInlineCapacity> inlineBytes{};
-            std::vector<std::byte>     heapBytes;
+            std::vector<std::byte>                 heapBytes;
 
             UniformUploadKey(uint32_t s, uint32_t b, ShaderResourceType t, std::span<const std::byte> src, uint64_t h)
                 : set(s), binding(b), type(t), hash(h)
@@ -188,35 +232,6 @@ namespace sky::aurora {
             FrameRenderTarget target;
             bool              sampleable = false;
         };
-        struct RenderResourceKeyHash {
-            size_t operator()(const RenderResourceKey &key) const noexcept
-            {
-                uint64_t h = key.product.word[0] ^ (key.product.word[1] * 0x9e3779b97f4a7c15ull);
-                h ^= key.revision + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-                h ^= key.usageVariant + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-                h ^= key.deviceEpoch + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-                return static_cast<size_t>(h);
-            }
-        };
-        struct UploadPage {
-            GraphBufferHandle gpuBuffer;
-            GraphBufferHandle stagingBuffer;
-            const Buffer     *stagingRaw     = nullptr;
-            uint64_t          capacity       = 0;
-            uint64_t          gpuOffset      = 0;
-            uint64_t          lastStagingEnd = 0;
-        };
-        Device                                                               &device;
-        DeviceFrameContext                                                   &context;
-        FrameGraphBuilder                                                    &builder;
-        const FrameBuildInputs                                               &inputs;
-        FrameSamplerCache                                                    *externalSamplers = nullptr;
-        FrameSamplerCache                                                     localSamplers;
-        std::vector<Output>                                                   outputs;
-        std::unordered_map<RenderResourceKey, GraphImageHandle, RenderResourceKeyHash> images;
-        std::optional<UploadPage>                                             activeUploadPage;
-        const PreparedViewData                                               *view      = nullptr;
-        const PreparedRasterIndex                                            *rasterIndex = nullptr;
         struct InternedGroupHash {
             size_t operator()(const std::shared_ptr<const FrameBindingGroup> &g) const noexcept
             {
@@ -229,19 +244,133 @@ namespace sky::aurora {
                 return FrameBindingGroupEqual{}(a.get(), b.get());
             }
         };
-        std::map<ParameterGroupKey, FrameBindingGroupUse, ParameterGroupLess> parameterGroups;
+
+        std::vector<Output>                                                                               outputs;
         std::unordered_map<std::shared_ptr<const FrameBindingGroup>,
                            std::shared_ptr<const FrameBindingGroup>,
                            InternedGroupHash,
                            InternedGroupEqual>
-                                                                                                    internedGroups;
+                                                                                                          internedGroups;
         std::unordered_map<UniformUploadKey, RasterUniformBinding, UniformUploadHash, UniformUploadEqual> uniformUploads;
-        const Buffer                                                                               *lastUniformBufferRaw = nullptr;
-        GraphBufferHandle                                                                           lastUniformBufferHandle{};
-        std::vector<PendingImageStatistics>                                   imageStatistics;
-        uint64_t                                                              statisticsBytes  = 0;
-        uint32_t                                                              uploadPagesCount = 0;
-        uint32_t                                                              uploadCopyCount  = 0;
-        uint64_t                                                              uploadBytesTotal = 0;
+        std::vector<PendingImageStatistics>                                                               imageStatistics;
+
+        void ResetKeepingCapacity() noexcept
+        {
+            outputs.clear();
+            internedGroups.clear();
+            uniformUploads.clear();
+            imageStatistics.clear();
+        }
+    };
+
+    class FrameComposer final : public FrameGraphBuildContext {
+    public:
+        FrameComposer(IRenderBackend                        &backend,
+                      FrameGraphBuilder                     &builder,
+                      const FrameBuildInputs                &inputs,
+                      FrameSamplerCache                     *samplers         = nullptr,
+                      std::shared_ptr<BackendLifetimeAnchor> anchor           = nullptr,
+                      RenderResourceManager                 *resourceManager  = nullptr,
+                      FeatureResourceTracker                *featureResources = nullptr,
+                      IFrameContext                         *frameContext     = nullptr,
+                      FrameComposerScratch                  *scratch          = nullptr);
+        void                                        SetResourceManager(RenderResourceManager *manager) noexcept
+        {
+            resources = manager;
+        }
+        void                                        SetActiveFeatureOwner(RenderFeatureId ownerId) noexcept
+        {
+            if (featureResources != nullptr) {
+                featureResources->SetActiveOwner(ownerId);
+            }
+        }
+        std::optional<GraphImageHandle> ResolveImage(const RenderResourceKey &) const override;
+        void                            AddOutput(FrameRenderTarget, bool sampleable);
+        const FrameBuildInputs                     &GetInputs() const override;
+        BackendCapabilities                         GetBackendCapabilities() const noexcept override;
+        std::optional<Image::Descriptor>            GetImageDescriptor(GraphImageHandle) const noexcept override;
+        bool                                        IsTransientImage(GraphImageHandle) const noexcept override;
+        std::optional<FrameRenderTarget>            GetOutput(ViewportId) const override;
+        std::optional<GraphImageHandle>             ResolveViewOutput(ViewOutputRef) const override;
+        std::variant<FrameError, ShaderHandle>      CreateShader(const RenderTechniqueData &) override;
+        FrameOperationResult                        DestroyShader(ShaderHandle) override;
+        std::shared_ptr<const ShaderReflection>     GetShaderReflection(ShaderHandle) const noexcept override;
+        std::shared_ptr<const ShaderParameterTable> GetShaderParameterTable(ShaderHandle) const noexcept override;
+        std::variant<FrameError, SamplerHandle>     CreateSampler(const Sampler::Descriptor &) override;
+        std::optional<BackendSamplerDesc>           GetSamplerDesc(SamplerHandle) const noexcept override;
+        std::variant<FrameError, RasterBufferRange> Upload(std::span<const std::byte>, BufferUsageFlags, uint64_t alignment = 0) override;
+        std::variant<FrameError, RasterUniformBinding>
+        WriteUniform(uint32_t, uint32_t, std::span<const std::byte>, ShaderResourceType = ShaderResourceType::UNIFORM_BUFFER) override;
+        std::variant<FrameError, FrameBindingGroupUse>
+        MaterializeParameters(ShaderHandle, uint32_t, const ShaderParameterTransactionState &, RasterBindingDraft) override;
+        std::variant<FrameError, FrameBindingGroupUse> InternBindingGroup(ShaderHandle, uint32_t, RasterBindingDraft) override;
+        uint64_t                GetGraphId() const noexcept override;
+        std::optional<uint16_t> ResolveMeshVertexMask(MeshResHandle, bool instanced = false) const noexcept override;
+        std::variant<FrameError, ResolvedMaterialBinding>
+        ResolveMaterialBinding(MaterialInstanceResHandle, Name tag, uint16_t vertexMask, bool skinned, const ShaderVariant *pipelineValues = nullptr) override;
+        std::variant<FrameError, ResolvedMeshDraw>
+        ResolveMeshDraw(MeshResHandle, uint32_t lodIndex, uint32_t subMeshIndex, ShaderHandle shader, uint32_t instanceCount = 1u) override;
+        std::variant<FrameError, GraphBufferHandle>     CreateBuffer(const Buffer::Descriptor &) override;
+        std::variant<FrameError, GraphBufferHandle>     ImportBuffer(BufferHandle, CopyBufferState, CopyBufferState, bool) override;
+        std::variant<FrameError, GraphImageHandle>      CreateImage(const Image::Descriptor &) override;
+        std::variant<FrameError, FramePersistentImage>  CreatePersistentImage(const Image::Descriptor &) override;
+        std::variant<FrameError, FrameImportedImage>
+        ImportPersistentImage(const FramePersistentImage &, ImageLayout finalLayout = ImageLayout::SHADER_READ_ONLY) override;
+        std::variant<FrameError, FramePersistentBuffer> CreatePersistentBuffer(const Buffer::Descriptor &) override;
+        std::variant<FrameError, FrameImportedBuffer>
+        ImportPersistentBuffer(const FramePersistentBuffer &, CopyBufferState finalState = CopyBufferState::SHADER_READ) override;
+        FrameOperationResult                            Copy(BufferCopyPass) override;
+        FrameOperationResult                            Copy(BufferImageCopyPass) override;
+        FrameOperationResult                            Raster(FrameRasterPass) override;
+        FrameOperationResult Compute(FrameComputePass) override;
+        FrameOperationResult ClearImage(ClearImagePass) override;
+        FrameOperationResult                            Export(GraphBufferExport) override;
+        FrameOperationResult                            Export(GraphImageHandle) override;
+        FrameOperationResult                            CollectImageStatistics(FrameImageStatisticsRequest) override;
+        struct UploadTelemetry {
+            uint32_t pages      = 0;
+            uint32_t copyPasses = 0;
+            uint64_t bytes      = 0;
+        };
+        std::vector<PendingImageStatistics>             TakeImageStatistics();
+        UploadTelemetry                                 GetUploadTelemetry() const noexcept
+        {
+            return {uploadPagesCount, uploadCopyCount, uploadBytesTotal};
+        }
+
+    private:
+        SyncPoint                                   CurrentSyncPoint() const noexcept;
+        std::optional<FrameError>                   RegisterShaderMeta(ShaderHandle handle);
+        std::optional<FrameError>                   RegisterSamplerMeta(SamplerHandle handle);
+        std::optional<FrameError>                   RegisterGroupsMeta(const FrameBindingGroups &groups);
+        std::variant<FrameError, GraphBufferHandle> ImportCachedBuffer(BufferHandle handle, CopyBufferState initial, CopyBufferState final);
+        std::variant<FrameError, GraphImageHandle>
+        ImportCachedSampledImage(ImageHandle handle, const Image::Descriptor &desc, ImageLayout layout = ImageLayout::SHADER_READ_ONLY) const;
+        struct UploadPage {
+            GraphBufferHandle gpuBuffer;
+            GraphBufferHandle stagingBuffer;
+            BufferHandle      stagingHandle;
+            uint64_t          capacity       = 0;
+            uint64_t          gpuOffset      = 0;
+            uint64_t          lastStagingEnd = 0;
+        };
+        IRenderBackend                         &backend;
+        IFrameContext                          *frameContext     = nullptr;
+        FrameGraphBuilder                      &builder;
+        const FrameBuildInputs                 &inputs;
+        FrameSamplerCache                      *externalSamplers = nullptr;
+        FrameSamplerCache                       localSamplers;
+        std::shared_ptr<BackendLifetimeAnchor>  anchor;
+        FrameComposerScratch                    localScratch;
+        FrameComposerScratch                   &scratch;
+        std::optional<UploadPage>               activeUploadPage;
+        RenderResourceManager                  *resources        = nullptr;
+        FeatureResourceTracker                 *featureResources = nullptr;
+        BufferHandle                            lastUniformBuffer;
+        GraphBufferHandle                       lastUniformBufferHandle{};
+        uint64_t                                statisticsBytes  = 0;
+        uint32_t                                uploadPagesCount = 0;
+        uint32_t                                uploadCopyCount  = 0;
+        uint64_t                                uploadBytesTotal = 0;
     };
 } // namespace sky::aurora

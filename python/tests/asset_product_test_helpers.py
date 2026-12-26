@@ -288,13 +288,13 @@ def parse_asset_catalog(data):
     return result
 
 
-SHADER_CACHE_INDEX_VERSION = 11
+SHADER_CACHE_INDEX_VERSION = 12
 SKYPGK2_MAGIC = b'SKYPGK2\x00'
 SKYPGK2_HEADER = struct.Struct('<8sIQIIIQII')
 
 
 def empty_shader_index_bytes():
-    """Return a valid empty Aurora ShaderCacheIndex binary (formatVersion == 11)."""
+    """Return a valid empty Aurora ShaderCacheIndex binary (formatVersion == 12)."""
     return struct.pack('<II', SHADER_CACHE_INDEX_VERSION, 0)
 
 

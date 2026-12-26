@@ -2,11 +2,11 @@
 // Created on 2026/12/13.
 //
 
-#include "common/FrameObjectCache.h"
-#include "common/FrameTransientPool.h"
-#include "common/TransientHeapPlanner.h"
 #include <algorithm>
 #include <aurora/rhi/Device.h>
+#include <common/FrameObjectCache.h>
+#include <common/FrameTransientPool.h>
+#include <common/TransientHeapPlanner.h>
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -296,16 +296,16 @@ TEST(FrameTransientPool, MultiHeapEvictionPreservesBlockPointersAndDestroysOutsi
         Buffer         *CreateBuffer(const Buffer::Descriptor &d) override { return new MockBuffer(this, d); }
         Image          *CreateImage(const Image::Descriptor &d) override { return new MockImage(this, d); }
         Sampler        *CreateSampler(const Sampler::Descriptor &) override { return nullptr; }
-        ResourceGroup  *CreateResourceGroup(const ResourceGroup::Descriptor &) override { return nullptr; }
-        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &) override { return nullptr; }
         SwapChain      *CreateSwapChain(const SwapChain::Descriptor &) override { return nullptr; }
         ShaderFunction *CreateShaderFunction(const ShaderFunction::Descriptor &) override { return nullptr; }
         Shader         *CreateShader(const Shader::Descriptor &) override { return nullptr; }
         GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &) override { return nullptr; }
         ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &) override { return nullptr; }
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat) const override { return {}; }
-        DeviceFrameContext     *CreateFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
-        DirectFrameContext     *CreateDirectFrameContext(const DeviceFrameContextInitInfo &) override { return nullptr; }
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>> CreateRenderBackend(const RenderBackendInit &) override
+        {
+            return FrameError{FrameErrorCode::UNSUPPORTED};
+        }
         Queue                  *GetQueue(QueueType) override { return nullptr; }
         CommandPool            *CreateCommandPool(QueueType) override { return nullptr; }
         bool                    OnInit(const DeviceInit &) override { return true; }
@@ -361,7 +361,7 @@ TEST(FrameTransientPool, MultiHeapEvictionPreservesBlockPointersAndDestroysOutsi
             analysis.usedBuffers.push_back(i);
             analysis.bufferLifetimes.push_back({i * 2, i * 2 + 1});
         }
-        auto acquired = pool.Acquire(data, analysis, 1);
+        auto acquired = pool.Acquire(data, analysis);
         ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(acquired));
         const auto &b = std::get<FrameResourceBindings>(acquired);
         EXPECT_EQ(b.transientHeapBlocks, 1u);
@@ -393,7 +393,7 @@ TEST(FrameTransientPool, MultiHeapEvictionPreservesBlockPointersAndDestroysOutsi
         addImg(256, 192, ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE, 0, 1);
         addImg(256, 160, ImageUsageFlagBit::SAMPLED | ImageUsageFlagBit::STORAGE, 2, 3);
 
-        auto acquired = pool.Acquire(data, analysis, 1);
+        auto acquired = pool.Acquire(data, analysis);
         ASSERT_TRUE(std::holds_alternative<FrameResourceBindings>(acquired));
         const auto &b = std::get<FrameResourceBindings>(acquired);
         ASSERT_EQ(b.transientHeapBlocks, 2u);

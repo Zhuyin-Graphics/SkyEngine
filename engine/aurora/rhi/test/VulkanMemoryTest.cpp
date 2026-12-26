@@ -8,6 +8,7 @@
     #include "VulkanAllocationCallbacks.h"
 #endif
 
+#include <aurora/backend/RenderWorkerContext.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rhi/Device.h>
 #include <common/FrameEncodingDispatcher.h>
@@ -64,184 +65,6 @@ namespace {
         return true;
     }
 
-    struct MemDummyBuffer final : Buffer {
-        Device    *dev = nullptr;
-        Descriptor desc;
-
-        explicit MemDummyBuffer(Device *d, const Descriptor &in)
-            : dev(d)
-            , desc(in)
-        {
-        }
-
-        const Device *GetDevice() const noexcept override
-        {
-            return dev;
-        }
-
-        uint64_t GetSize() const override
-        {
-            return desc.size;
-        }
-
-        const Descriptor &GetDescriptor() const override
-        {
-            return desc;
-        }
-    };
-
-    struct MemDummyImage final : Image {
-        Device    *dev = nullptr;
-        Descriptor desc;
-
-        explicit MemDummyImage(Device *d, const Descriptor &in)
-            : dev(d)
-            , desc(in)
-        {
-        }
-
-        const Device *GetDevice() const noexcept override
-        {
-            return dev;
-        }
-
-        const Descriptor &GetDescriptor() const noexcept override
-        {
-            return desc;
-        }
-
-        uint64_t GetMipLayerCount() const noexcept override
-        {
-            return static_cast<uint64_t>(desc.mipLevels) * static_cast<uint64_t>(desc.arrayLayers);
-        }
-    };
-
-    struct MemDummyDevice final : Device {
-        MemDummyDevice()
-        {
-            capability.supportsTransientHeapAliasing = true;
-            capability.supportsMemoryless            = true;
-            capability.maxTileColorBytesPerPixel     = 64u;
-        }
-
-        API GetAPI() const override
-        {
-            return API::VULKAN;
-        }
-
-        void WaitIdle() const override
-        {
-        }
-
-        Fence *CreateFence(const Fence::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        sky::aurora::Semaphore *CreateSema(const sky::aurora::Semaphore::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        Buffer *CreateBuffer(const Buffer::Descriptor &d) override
-        {
-            return new MemDummyBuffer(this, d);
-        }
-
-        Image *CreateImage(const Image::Descriptor &d) override
-        {
-            return new MemDummyImage(this, d);
-        }
-
-        Sampler *CreateSampler(const Sampler::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        ResourceGroup *CreateResourceGroup(const ResourceGroup::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        DescriptorHeap *CreateDescriptorHeap(const DescriptorHeap::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        SwapChain *CreateSwapChain(const SwapChain::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        ShaderFunction *CreateShaderFunction(const ShaderFunction::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        Shader *CreateShader(const Shader::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        ComputePipeline *CreatePipelineState(const ComputePipeline::Descriptor &) override
-        {
-            return nullptr;
-        }
-
-        PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat) const override
-        {
-            return {};
-        }
-
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &) override
-        {
-            return nullptr;
-        }
-
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &) override
-        {
-            return nullptr;
-        }
-
-        Queue *GetQueue(QueueType) override
-        {
-            return nullptr;
-        }
-
-        CommandPool *CreateCommandPool(QueueType) override
-        {
-            return nullptr;
-        }
-
-        bool OnInit(const DeviceInit &) override
-        {
-            return true;
-        }
-
-        void UpdateDeviceCaps() override
-        {
-        }
-    };
-
-    struct MemDummyShader final : Shader {
-        ShaderReflection refl;
-
-        explicit MemDummyShader(ShaderReflection r)
-            : refl(std::move(r))
-        {
-        }
-
-        const ShaderReflection &GetReflection() const override
-        {
-            return refl;
-        }
-    };
-
     FrameGraphImage MakeTransientColorImage(PixelFormat fmt, uint32_t w, uint32_t h)
     {
         FrameGraphImage img;
@@ -270,7 +93,7 @@ namespace {
         return img;
     }
 
-    FrameGraphImage MakeImportedColorImage(MemDummyDevice &dev, PixelFormat fmt, uint32_t w, uint32_t h)
+    FrameGraphImage MakeImportedColorImage(ImageHandle handle, PixelFormat fmt, uint32_t w, uint32_t h)
     {
         Image::Descriptor desc;
         desc.format = fmt;
@@ -279,7 +102,7 @@ namespace {
         desc.memory = MemoryType::GPU_ONLY;
 
         FrameGraphImage img;
-        img.image      = ImagePtr(dev.CreateImage(desc));
+        img.image      = handle;
         img.descriptor = desc;
         img.initial    = ImageLayout::UNDEFINED;
         img.final      = ImageLayout::TRANSFER_SRC;
@@ -287,7 +110,7 @@ namespace {
         return img;
     }
 
-    ShaderPtr MakeInputAttachmentShader(std::initializer_list<uint32_t> slots)
+    std::pair<ShaderHandle, ShaderReflection> MakeInputAttachmentShader(FrameGraphData &data, std::initializer_list<uint32_t> slots)
     {
         ShaderReflection refl;
         refl.complete     = true;
@@ -311,22 +134,23 @@ namespace {
             refl.nativeBindings.push_back({1u, binding, ShaderStageFlagBit::FS, binding, ShaderNativeCategory::DESCRIPTOR, 1u, 1u});
             ++binding;
         }
-        return ShaderPtr(new MemDummyShader(std::move(refl)));
+        const ShaderHandle handle{1u, 1u};
+        data.shaders.push_back({handle, std::make_shared<const ShaderReflection>(refl)});
+        return {handle, std::move(refl)};
     }
 
-    FrozenFrameGraph BuildDeferredTestGraph(MemDummyDevice &device)
+    FrozenFrameGraph BuildDeferredTestGraph()
     {
-        FrameGraphData     data;
-        Buffer::Descriptor srcDesc{512u, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::GPU_ONLY};
-        Buffer::Descriptor dstDesc{512u, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_ONLY};
-        data.buffers.push_back({BufferPtr(device.CreateBuffer(srcDesc)), 512u, CopyBufferState::COPY_SOURCE, CopyBufferState::COPY_SOURCE, true});
+        FrameGraphData data;
         data.buffers.push_back(
-            {BufferPtr(device.CreateBuffer(dstDesc)), 512u, CopyBufferState::COMMON, CopyBufferState::COPY_DESTINATION, false});
+            {BufferHandle{1u, 1u}, BufferUsageFlagBit::TRANSFER_SRC, 512u, CopyBufferState::COPY_SOURCE, CopyBufferState::COPY_SOURCE, true});
+        data.buffers.push_back(
+            {BufferHandle{2u, 1u}, BufferUsageFlagBit::TRANSFER_DST, 512u, CopyBufferState::COMMON, CopyBufferState::COPY_DESTINATION, false});
 
         data.images.push_back(MakeTransientColorImage(PixelFormat::RGBA8_UNORM, 128u, 128u));
         data.images.push_back(MakeTransientColorImage(PixelFormat::RGBA16_SFLOAT, 128u, 128u));
         data.images.push_back(MakeTransientDepthImage(128u, 128u));
-        data.images.push_back(MakeImportedColorImage(device, PixelFormat::RGBA16_SFLOAT, 128u, 128u));
+        data.images.push_back(MakeImportedColorImage(ImageHandle{1u, 1u}, PixelFormat::RGBA16_SFLOAT, 128u, 128u));
 
         {
             FrameRasterPass gbuffer;
@@ -352,14 +176,15 @@ namespace {
                 {1u, GraphImageHandle{kMemTestGraphId, 1u}, {}},
             };
             RasterDraw draw;
-            draw.shader              = MakeInputAttachmentShader({0u, 1u});
-            draw.command.vertexCount = 3u;
+            auto [shaderHandle, shaderRefl] = MakeInputAttachmentShader(data, {0u, 1u});
+            draw.shader                     = shaderHandle;
+            draw.command.vertexCount        = 3u;
             RasterBindingDraft draft;
             draft.inputAttachments = {
                 {1u, 0u, GraphImageHandle{kMemTestGraphId, 0u}, {}},
                 {1u, 1u, GraphImageHandle{kMemTestGraphId, 1u}, {}},
             };
-            static_cast<void>(SetRasterBindings(draw, std::move(draft)));
+            EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(SetRasterBindings(draw, shaderRefl, std::move(draft))));
             lighting.draws.push_back(std::move(draw));
             data.passes.push_back(std::move(lighting));
         }
@@ -660,8 +485,7 @@ TEST(VulkanMemoryTest, HostAllocationsAttributeToAuroraRHITag)
 
 TEST(VulkanMemoryTest, RdgPlannersSteadyStateUnwindScratchAndAvoidChunkGrowth)
 {
-    MemDummyDevice                             device;
-    const FrozenFrameGraph                     graph = BuildDeferredTestGraph(device);
+    const FrozenFrameGraph                     graph = BuildDeferredTestGraph();
     const std::vector<TransientAllocationItem> items = BuildTransientWorkload();
 
     RenderPassMergePolicy policy;
@@ -773,11 +597,17 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
 
     // Single-worker pool guarantees sequential fragment execution on the same thread to prove per-fragment rewind.
     {
-        ThreadPool pool(1u, [](uint32_t idx) -> ThreadContext * {
-            return new FrameEncodeWorker(idx);
+        std::vector<RenderWorkerContext *> contexts(1u, nullptr);
+        ThreadPool                         pool(1u, [&contexts](uint32_t idx) -> ThreadContext * {
+            auto *ctx     = new RenderWorkerContext();
+            contexts[idx] = ctx;
+            return ctx;
         });
+        const auto wrapped = RenderWorkerPool::Wrap(pool, 1u, contexts);
+        ASSERT_TRUE(std::holds_alternative<RenderWorkerPool>(wrapped));
+        const auto &workerPool = std::get<RenderWorkerPool>(wrapped);
 
-        auto               batch = std::make_unique<TestBatch>();
+        auto               batch = std::make_shared<TestBatch>();
         std::promise<void> completed;
         auto               doneFuture = completed.get_future();
 
@@ -785,7 +615,7 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
         std::atomic<uint32_t> wrongTagCount{0u};
 
         const auto err = DispatchParallelBatch(
-            pool,
+            workerPool,
             16u,
             batch,
             8u,
@@ -794,8 +624,8 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
             },
             "budget",
             "reject",
-            [&](TestBatch &b, uint32_t item, uint32_t workerIndex) -> bool {
-                EXPECT_EQ(workerIndex, 0u);
+            [&](TestBatch &b, uint32_t item, const RenderWorkerContext &workerCtx) -> bool {
+                EXPECT_EQ(workerCtx.workerIndex, 0u);
 #if SKY_USE_CUSTOM_MEMORY
                 if (SkyMem_CurrentTag() != static_cast<uint8_t>(MemoryTag::AuroraRHI)) {
                     wrongTagCount.fetch_add(1u, std::memory_order_relaxed);
@@ -841,12 +671,18 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
 
     // Multi-worker pool (4 threads) executes 64 parallel fragments with tag scope + scratch rewind + error path.
     {
-        ThreadPool pool(4u, [](uint32_t idx) -> ThreadContext * {
-            return new FrameEncodeWorker(idx);
+        std::vector<RenderWorkerContext *> contexts(4u, nullptr);
+        ThreadPool                         pool(4u, [&contexts](uint32_t idx) -> ThreadContext * {
+            auto *ctx     = new RenderWorkerContext();
+            contexts[idx] = ctx;
+            return ctx;
         });
+        const auto wrapped = RenderWorkerPool::Wrap(pool, 4u, contexts);
+        ASSERT_TRUE(std::holds_alternative<RenderWorkerPool>(wrapped));
+        const auto &workerPool = std::get<RenderWorkerPool>(wrapped);
 
         constexpr size_t   kItemCount = 64u;
-        auto               batch      = std::make_unique<TestBatch>();
+        auto               batch      = std::make_shared<TestBatch>();
         std::promise<void> completed;
         auto               doneFuture = completed.get_future();
 
@@ -855,7 +691,7 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
         std::atomic<uint32_t> executedCount{0u};
 
         const auto err = DispatchParallelBatch(
-            pool,
+            workerPool,
             128u,
             batch,
             kItemCount,
@@ -864,8 +700,8 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
             },
             "budget",
             "reject",
-            [&](TestBatch &b, uint32_t item, uint32_t workerIndex) -> bool {
-                if (workerIndex >= 4u) {
+            [&](TestBatch &b, uint32_t item, const RenderWorkerContext &workerCtx) -> bool {
+                if (workerCtx.workerIndex >= 4u) {
                     return false;
                 }
 #if SKY_USE_CUSTOM_MEMORY
@@ -918,31 +754,31 @@ TEST(VulkanMemoryTest, DispatchParallelBatchSetsAuroraRHITagAndRewindsPerFragmen
         }
 
         // Over-budget and empty-batch edge cases.
-        auto       overBatch = std::make_unique<TestBatch>();
+        auto       overBatch = std::make_shared<TestBatch>();
         const auto overErr   = DispatchParallelBatch(
-            pool,
+            workerPool,
             4u,
             overBatch,
             5u,
             {},
             "budget",
             "reject",
-            [](TestBatch &, uint32_t, uint32_t) -> bool {
+            [](TestBatch &, uint32_t, const RenderWorkerContext &) -> bool {
                 return true;
             });
         ASSERT_TRUE(overErr.has_value());
         EXPECT_EQ(overErr->code, FrameErrorCode::OUT_OF_MEMORY);
 
-        auto       emptyBatch = std::make_unique<TestBatch>();
+        auto       emptyBatch = std::make_shared<TestBatch>();
         const auto emptyErr   = DispatchParallelBatch(
-            pool,
+            workerPool,
             4u,
             emptyBatch,
             0u,
             {},
             "budget",
             "reject",
-            [](TestBatch &, uint32_t, uint32_t) -> bool {
+            [](TestBatch &, uint32_t, const RenderWorkerContext &) -> bool {
                 return true;
             });
         EXPECT_FALSE(emptyErr.has_value());

@@ -1,9 +1,8 @@
 #include <aurora/pipeline/GlobalBlock.slangh>
 #include <aurora/pipeline/OpaquePass.slangh>
-#include <aurora/pipeline/SceneBatch.slangh>
+#include <aurora/materials/DrawPushConstants.slangh>
 #include <aurora/pipeline/PbrMaterialBlock.slangh>
 #include <aurora/pipeline/SceneLightingPass.slangh>
-#include <aurora/pipeline/SceneSurfaceBatch.slangh>
 #include <aurora/pipeline/SceneEnvironmentPass.slangh>
 #define AURORA_MEDIUM_TRANSMITTANCE_TEXTURE gMediumTransmittance
 #define AURORA_MEDIUM_CLOUD_OPTICAL_TEXTURE gCloudOpticalDepth
@@ -36,10 +35,11 @@ PbrVarying VSMain(float3 position : POSITION, float3 normal : NORMAL, float4 tan
 #endif
 {
     PbrVarying result;
+    float4x4 objectWorld = LoadSceneObjectWorld(gDrawPush.objectIndex);
 #if INSTANCED
-    float4x4 drawWorld = mul(gSceneBatch.world, InstanceMatrix(instanceId));
+    float4x4 drawWorld = mul(objectWorld, InstanceMatrix(instanceId));
 #else
-    float4x4 drawWorld = gSceneBatch.world;
+    float4x4 drawWorld = objectWorld;
 #endif
     float3 localPos = position;
     float3 localNormal = normal;
@@ -111,7 +111,7 @@ float3 EvaluatePbrLight(uint lightIndex, float4 posRange, float4 dirKind, float4
         attenuation *= saturate((cone - coneFlags.y) / max(coneFlags.x - coneFlags.y, 0.0001));
     }
     float shadow = gSceneLighting.shadowControl.x == float(lightIndex + 1)
-        ? SampleDirectionalShadow(worldPosition, geoNormal, toLight, screenPos, gSceneSurface.surface.x)
+        ? SampleDirectionalShadow(worldPosition, geoNormal, toLight, screenPos, DrawReceivesShadow() ? 1.0 : 0.0, gOpaquePass.cameraPosition.xyz)
         : 1.0;
     float3 transmission = kind == 1.0 ? MediumSurfaceTransmittance(medium, worldPosition, toLight) : float3(1.0, 1.0, 1.0);
     float lightScale = physical ? coneFlags.w : SURFACE_PI;

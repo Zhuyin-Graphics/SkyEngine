@@ -201,9 +201,8 @@ namespace sky::aurora {
     }
     bool ShaderCacheWriter::LookupArtifact(const ShaderCacheKey &key, ShaderCacheArtifact &out) const
     {
-        const auto snapshot = Snapshot(key.target);
-        const auto *entry   = snapshot != nullptr ? snapshot->FindPath(key.sourcePath) : nullptr;
-        const auto *record  = entry != nullptr ? FindArtifact(*entry, key) : nullptr;
+        const auto  snapshot = Snapshot(key.target);
+        const auto *record   = snapshot != nullptr ? snapshot->FindArtifact(key.sourcePath, key) : nullptr;
         if (record == nullptr) {
             return false;
         }

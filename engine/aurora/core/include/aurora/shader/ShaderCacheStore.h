@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sky {
@@ -40,24 +41,40 @@ namespace sky::aurora {
         std::vector<std::pair<uint64_t, ShaderCacheArtifact>> artifacts;
     };
     struct ShaderCacheIndex {
-        static constexpr uint32_t                                 kFormatVersion = 11;
+        static constexpr uint32_t                                 kFormatVersion = 12;
         uint32_t                                                  formatVersion  = kFormatVersion;
         std::vector<std::pair<std::string, ShaderCachePathEntry>> paths;
     };
     struct ShaderCacheIndexLookup {
+        struct PathLookup {
+            size_t                                            pathIndex = 0;
+            std::unordered_map<uint64_t, std::vector<size_t>> byCompileHash;
+            std::unordered_map<uint64_t, std::vector<size_t>> byPublishedHash;
+            std::unordered_map<uint64_t, std::vector<size_t>> bySelectionHash;
+        };
+
         std::shared_ptr<const ShaderCacheIndex> index;
         std::unordered_map<std::string, size_t> pathToIndex;
+        std::vector<PathLookup>                 pathLookups;
 
         static std::shared_ptr<const ShaderCacheIndexLookup> Build(std::shared_ptr<const ShaderCacheIndex> index);
         const ShaderCachePathEntry                          *FindPath(const std::string &path) const;
+        const ShaderCacheArtifact                           *FindArtifact(const std::string &path, const ShaderCacheKey &key) const;
+        const ShaderCacheArtifact                           *FindPublishedArtifact(const std::string &path, const ShaderPublishedRequest &request) const;
+        const ShaderCacheArtifact                           *FindPublishedSelection(const std::string                     &path,
+                                                                                    const ShaderPublishedRequest          &request,
+                                                                                    const std::vector<ShaderVariantValue> &selection,
+                                                                                    bool                                  *ambiguous = nullptr) const;
     };
     using ShaderCacheBlob = ShaderStageArtifact;
 
     const char                 *ShaderTargetDirName(uint32_t target);
+    ShaderCacheKey              MakeCacheKeyFromIdentity(const ShaderStageIdentity &identity);
     uint64_t                    CompileHash(const ShaderCacheKey &key);
     ShaderPublishedRequest      PublishedRequest(const ShaderCacheKey &key);
     uint64_t                    ArtifactKey(const ShaderPublishedRequest &request);
     bool                        ValidateCacheRecord(const ShaderCacheArtifact &record, std::string &error);
+    bool                        ValidateIndex(const ShaderCacheIndex &index);
     bool                        ArtifactMatchesKey(const ShaderStageArtifact &artifact, const ShaderCacheKey &key);
     ShaderCachePathEntry       *FindPathEntry(ShaderCacheIndex &index, const std::string &path);
     const ShaderCachePathEntry *FindPathEntry(const ShaderCacheIndex &index, const std::string &path);

@@ -25,40 +25,6 @@
 
 namespace sky::aurora {
 
-    bool AppendMaterialShaderOptions(const ShaderVariantSchema            &schema,
-                                     std::span<const MaterialPropertyData> properties,
-                                     ShaderVariant                        &values,
-                                     std::string                          &error)
-    {
-        auto candidate = values;
-        for (const auto &property : properties) {
-            const auto *option = schema.FindEntry(Name(property.name.c_str()));
-            if (!option || option->domain != ShaderVariantDomain::SHADER) {
-                continue;
-            }
-            ShaderVariantEntry value{option->key};
-            if (const auto *v = std::get_if<bool>(&property.value)) {
-                value.type  = ShaderVariantType::BOOL;
-                value.value = *v ? 1u : 0u;
-            } else if (const auto *v = std::get_if<int32_t>(&property.value)) {
-                value.type  = ShaderVariantType::INT32;
-                value.value = std::bit_cast<uint32_t>(*v);
-            } else if (const auto *v = std::get_if<uint32_t>(&property.value)) {
-                value.value = *v;
-            } else {
-                error = "Material option requires bool/int32/uint32: " + property.name;
-                return false;
-            }
-            if (!MaterialPropertyValueMatches(property.type, property.value) || !ValidateShaderVariantValue(*option, value)) {
-                error = "Material option type or value does not match its declaration: " + property.name;
-                return false;
-            }
-            candidate.entries.push_back(value);
-        }
-        values = std::move(candidate);
-        return true;
-    }
-
     namespace {
 
         bool LoadPropertyValueJson(MaterialPropertyValue &out, uint32_t index, const rapidjson::Value &v)
@@ -188,9 +154,9 @@ namespace sky::aurora {
             return true;
         }
 
-        bool LoadRenderStateJson(const rapidjson::Value &v, MaterialRenderState &out)
+        bool LoadRenderStateJson(const rapidjson::Value &v, MaterialAssetRenderState &out)
         {
-            MaterialRenderState candidate = out;
+            MaterialAssetRenderState candidate = out;
             constexpr uint32_t  kValidCullMask =
                 static_cast<uint32_t>(CullModeFlagBits::FRONT) | static_cast<uint32_t>(CullModeFlagBits::BACK);
             constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
@@ -491,7 +457,7 @@ namespace sky::aurora {
             ar.EndObject();
         }
 
-        void SaveRenderStateJson(sky::JsonOutputArchive &ar, const MaterialRenderState &rs)
+        void SaveRenderStateJson(sky::JsonOutputArchive &ar, const MaterialAssetRenderState &rs)
         {
             ar.StartObject();
             ar.Key("depthStencil");
@@ -833,7 +799,7 @@ namespace sky {
             return OneOf(value, KEEP, ZERO, REPLACE, INCREMENT_AND_CLAMP, DECREMENT_AND_CLAMP, INVERT, INCREMENT_AND_WRAP, DECREMENT_AND_WRAP);
         }
 
-        bool ValidRenderState(const aurora::MaterialRenderState &value)
+        bool ValidRenderState(const aurora::MaterialAssetRenderState &value)
         {
             using namespace aurora;
             const auto &depth  = value.depthStencil;

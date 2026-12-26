@@ -5,10 +5,12 @@
 #include <VulkanShader.h>
 
 #include "VulkanAllocationCallbacks.h"
+#include "VulkanBindlessTable.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <core/logger/Logger.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 
@@ -115,11 +117,20 @@ namespace sky::aurora {
 
         // Pipeline layout positions are real set indices, including unused holes.
         descriptorSetLayouts.clear();
+        setLayoutFingerprints.clear();
+        hasBindlessIndexingSet = false;
         std::vector<VkDescriptorSetLayout> setLayouts;
-        const uint32_t                     setCount = setBindings.empty() ? 0 : setBindings.rbegin()->first + 1;
+        const auto                        *bindlessTable = device.GetBindlessTable();
+        const bool                         attachBindlessSet4 =
+            bindlessTable && bindlessTable->GetCapability() == BindlessCapability::DESCRIPTOR_INDEXING &&
+            bindlessTable->GetIndexingSetLayout() != VK_NULL_HANDLE && device.GetLimits().maxBoundDescriptorSets >= (MAX_SHADER_SETS + 1u) &&
+            (setBindings.empty() || setBindings.rbegin()->first < MAX_SHADER_SETS);
+        uint32_t setCount = setBindings.empty() ? 0u : setBindings.rbegin()->first + 1u;
         if (!setBindings.empty() && setBindings.rbegin()->first >= device.GetLimits().maxBoundDescriptorSets)
             return false;
-        setLayouts.reserve(setCount);
+        if (attachBindlessSet4 && setCount <= MAX_SHADER_SETS)
+            setCount = MAX_SHADER_SETS;
+        setLayouts.reserve(setCount + (attachBindlessSet4 ? 1u : 0u));
         for (uint32_t set = 0; set < setCount; ++set) {
             const auto                     &bindings = setBindings[set];
             VkDescriptorSetLayoutCreateInfo ci       = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -135,11 +146,26 @@ namespace sky::aurora {
             }
             descriptorSetLayouts[set] = setLayout;
             setLayouts.push_back(setLayout);
+            uint64_t fp = 14695981039346656037ull;
+            auto     mix = [&](uint64_t v) noexcept {
+                fp ^= v;
+                fp *= 1099511628211ull;
+            };
+            mix(set);
+            mix(bindings.size());
+            for (const auto &b : bindings) {
+                mix((static_cast<uint64_t>(b.binding) << 32u) | static_cast<uint64_t>(b.descriptorType));
+                mix((static_cast<uint64_t>(b.descriptorCount) << 32u) | static_cast<uint64_t>(b.stageFlags));
+            }
+            setLayoutFingerprints[set] = fp ? fp : 1ull;
+        }
+        // Reserved Set 4 shares the device-owned bindless indexing layout (not stored in descriptorSetLayouts so ~VulkanShader does not destroy it).
+        if (attachBindlessSet4) {
+            setLayouts.push_back(bindlessTable->GetIndexingSetLayout());
+            hasBindlessIndexingSet = true;
         }
 
-        // create one VkDescriptorUpdateTemplate per set (Vulkan 1.1 core, always
-        // available on our 1.3 floor). Failure leaves VK_NULL_HANDLE -> encoder
-        // falls back to vkUpdateDescriptorSets.
+        // Create one VkDescriptorUpdateTemplate per set; fallback uses vkUpdateDescriptorSets if creation fails.
         descriptorUpdateTemplates.clear();
         for (auto &entry : setTemplateEntries) {
             const uint32_t set      = entry.first;
@@ -163,14 +189,27 @@ namespace sky::aurora {
             }
         }
 
-        // push constants
+        // Merge stage push-constant ranges into one canonical [0, pushConstantSize) range for VUID compliance.
+        pushConstantStages = 0;
+        pushConstantSize   = 0;
         std::vector<VkPushConstantRange> pushRanges;
-        pushRanges.reserve(reflection.pushConstants.size());
         for (const auto &pc : reflection.pushConstants) {
-            VkPushConstantRange range = {};
-            range.stageFlags          = FromShaderStageFlags(pc.stageFlags);
-            range.offset              = pc.offset;
-            range.size                = pc.size;
+            if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > 128u || pc.size > 128u - pc.offset) {
+                LOG_E(TAG, "Invalid Vulkan push constant range (offset=%u size=%u)", pc.offset, pc.size);
+                return false;
+            }
+            pushConstantStages |= FromShaderStageFlags(pc.stageFlags);
+            pushConstantSize = std::max(pushConstantSize, pc.offset + pc.size);
+        }
+        if (pushConstantSize > 0) {
+            if (!pushConstantStages || pushConstantSize > device.GetLimits().maxPushConstantsSize) {
+                LOG_E(TAG, "Vulkan push constant range exceeds device limit (%u > %u)", pushConstantSize, device.GetLimits().maxPushConstantsSize);
+                return false;
+            }
+            VkPushConstantRange range{};
+            range.stageFlags = pushConstantStages;
+            range.offset     = 0;
+            range.size       = pushConstantSize;
             pushRanges.push_back(range);
         }
 
@@ -199,6 +238,12 @@ namespace sky::aurora {
     {
         auto it = descriptorUpdateTemplates.find(set);
         return it != descriptorUpdateTemplates.end() ? it->second : VK_NULL_HANDLE;
+    }
+
+    uint64_t VulkanShader::GetSetLayoutFingerprint(uint32_t set) const noexcept
+    {
+        const auto it = setLayoutFingerprints.find(set);
+        return it != setLayoutFingerprints.end() ? it->second : 0ull;
     }
 
     bool VulkanShader::Init(const Descriptor &desc)

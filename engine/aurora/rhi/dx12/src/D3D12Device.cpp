@@ -4,37 +4,43 @@
 
 #include <D3D12Device.h>
 
-#include <D3D12BlitHelper.h>
+#include "D3D12BindlessTable.h"
 #include <D3D12CommandPool.h>
 #include <D3D12Conversion.h>
-#include <D3D12DescriptorHeap.h>
 #include <D3D12Fence.h>
 #include <D3D12Instance.h>
 #include <D3D12PipelineState.h>
 #include <D3D12Queue.h>
-#include <D3D12ResourceGroup.h>
 #include <D3D12Semaphore.h>
 #include <D3D12ShaderFunction.h>
 #include <D3D12SwapChain.h>
+#include <algorithm>
 #include <common/FrameTransientPool.h>
+#include <common/RhiRenderBackendBase.h>
 #include <core/logger/Logger.h>
-#include <rdg/D3D12DeviceFrameContext.h>
+#include <rdg/D3D12RenderBackend.h>
+#include <thread>
 
 static const char    *TAG  = "AuroraDX12";
 static const wchar_t *TAGW = L"AuroraDX12";
 
 namespace sky::aurora {
 
-    D3D12Device::D3D12Device(D3D12Instance &inst) : instance(inst)
+    D3D12Device::D3D12Device(D3D12Instance &inst) : instance(inst), bindlessTable(std::make_unique<D3D12BindlessTable>(*this))
     {
     }
 
     D3D12Device::~D3D12Device()
     {
+        WaitIdle();
+        if (bindlessTable) {
+            bindlessTable->Shutdown();
+        }
         pipelineCache.Clear();
         computePipelineCache.Clear();
         indirectSignatures.Clear();
         transientPool.reset();
+        bindlessTable.reset();
         for (auto &q : queues) {
             q.reset();
         }
@@ -63,12 +69,6 @@ namespace sky::aurora {
             return false;
         }
         if (!CreateCommandQueues()) {
-            return false;
-        }
-
-        descriptorAllocator = std::make_unique<D3D12DescriptorAllocator>();
-        if (!descriptorAllocator->Init(*this, 4096, 1024)) {
-            LOG_E(TAG, "failed to create descriptor allocator");
             return false;
         }
 
@@ -104,11 +104,28 @@ namespace sky::aurora {
         feature.multiDrawIndirect     = true;
         feature.firstInstanceIndirect = true;
 
-        // Directly-indexed ResourceDescriptorHeap needs Shader Model 6.6.
+        // Directly-indexed ResourceDescriptorHeap needs Shader Model 6.6 + Resource Binding Tier 3 (or Tier 2+ for unbounded SRV/CBV/UAV).
         D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {};
         shaderModel.HighestShaderModel              = D3D_SHADER_MODEL_6_6;
-        feature.descriptorHeap = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
-                                 shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts       = {};
+        const bool hasSm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
+                             shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+        const bool hasTier = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts))) &&
+                             opts.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+        feature.descriptorHeap = hasSm66 && hasTier;
+        if (feature.descriptorHeap && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+            constexpr uint32_t kMaxBindlessResources = 4096u;
+            constexpr uint32_t kMaxBindlessSamplers  = 128u;
+            constexpr uint32_t kNonBindlessResources = 262144u;
+            const uint32_t     kNonBindlessSamplers  = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - kMaxBindlessSamplers;
+            (void)bindlessTable->Init(kMaxBindlessResources, kMaxBindlessSamplers, kNonBindlessResources, kNonBindlessSamplers);
+        }
+        capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
+        capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
+        capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
+
+        // Warm cached depth-resolve probe during device init; live hooks still bypass the cache.
+        (void)CheckDepthResolveSupport();
     }
 
     std::string D3D12Device::GetDeviceInfo() const
@@ -135,7 +152,16 @@ namespace sky::aurora {
 
     bool D3D12Device::CreateDevice()
     {
-        HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+        HRESULT hr = E_FAIL;
+#if defined(__ID3D12DeviceFactory_INTERFACE_DEFINED__)
+        if (auto *factory = instance.GetDeviceFactory(); factory != nullptr) {
+            hr = factory->CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+        } else {
+            hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+        }
+#else
+        hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+#endif
         if (FAILED(hr)) {
             LOG_E(TAG, "failed to create D3D12 device, HRESULT: 0x%08x", hr);
             return false;
@@ -227,14 +253,44 @@ namespace sky::aurora {
         return pool;
     }
 
-    DeviceFrameContext *D3D12Device::CreateFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, std::unique_ptr<IRenderBackend>> D3D12Device::CreateRenderBackend(const RenderBackendInit &init)
     {
-        return BackendFrameContext::Create<D3D12DeviceFrameContext>(this, info);
+        if (auto err = ValidateRenderBackendInit(init)) {
+            return *err;
+        }
+        if (init.samplerDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
+            init.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "RenderBackend descriptor budget exceeds DX12 heap limits"};
+        }
+        auto backend = std::make_unique<D3D12RenderBackend>(*this);
+        if (!backend->InitBase(init))
+            return FrameError{FrameErrorCode::INVALID_STATE, "Failed to initialize D3D12RenderBackend"};
+        return std::unique_ptr<IRenderBackend>(std::move(backend));
     }
 
-    DirectFrameContext *D3D12Device::CreateDirectFrameContext(const DeviceFrameContextInitInfo &info)
+    std::variant<FrameError, BindlessHandle> D3D12Device::RegisterBindlessImage(Image *image, BindlessResourceKind kind)
     {
-        return CreateRingDirectFrameContext(this, info, [this](uint32_t slot) { descriptorAllocator->BeginFrame(slot); });
+        return bindlessTable ? bindlessTable->RegisterImage(image, kind)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle>
+    D3D12Device::RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset, uint64_t range)
+    {
+        return bindlessTable ? bindlessTable->RegisterBuffer(buffer, kind, offset, range)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    std::variant<FrameError, BindlessHandle> D3D12Device::RegisterBindlessSampler(Sampler *sampler)
+    {
+        return bindlessTable ? bindlessTable->RegisterSampler(sampler)
+                             : std::variant<FrameError, BindlessHandle>{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
+    }
+
+    FrameOperationResult D3D12Device::UnregisterBindless(BindlessHandle handle)
+    {
+        return bindlessTable ? bindlessTable->Unregister(handle)
+                             : FrameOperationResult{FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"}};
     }
 
     Fence *D3D12Device::CreateFence(const Fence::Descriptor &desc)
@@ -467,18 +523,6 @@ namespace sky::aurora {
         });
     }
 
-    D3D12BlitHelper *D3D12Device::GetBlitHelper()
-    {
-        if (blitHelper == nullptr) {
-            auto helper = std::make_unique<D3D12BlitHelper>();
-            if (!helper->Init(*this)) {
-                return nullptr;
-            }
-            blitHelper = std::move(helper);
-        }
-        return blitHelper.get();
-    }
-
     Buffer *D3D12Device::CreateBuffer(const Buffer::Descriptor &desc)
     {
         auto *buf = new D3D12Buffer(*this);
@@ -507,29 +551,6 @@ namespace sky::aurora {
             return nullptr;
         }
         return smp;
-    }
-
-    DescriptorHeap *D3D12Device::CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc)
-    {
-        if (!feature.descriptorHeap) {
-            return nullptr;
-        }
-        auto *heap = new D3D12DescriptorHeap();
-        if (!heap->Init(*this, desc)) {
-            delete heap;
-            return nullptr;
-        }
-        return heap;
-    }
-
-    ResourceGroup *D3D12Device::CreateResourceGroup(const ResourceGroup::Descriptor &desc)
-    {
-        auto *group = new D3D12ResourceGroup(*this);
-        if (!group->Init(desc)) {
-            delete group;
-            return nullptr;
-        }
-        return group;
     }
 
     ShaderFunction *D3D12Device::CreateShaderFunction(const ShaderFunction::Descriptor &desc)

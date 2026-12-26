@@ -16,72 +16,91 @@ using namespace sky::aurora::test;
 
 namespace {
 
-CounterPtr<Image> MakeColorRT(Device *device, uint32_t w, uint32_t h)
-{
-    Image::Descriptor d = {};
-    d.imageType   = ImageType::IMAGE_2D;
-    d.format      = PixelFormat::RGBA8_UNORM;
-    d.extent      = {w, h, 1};
-    d.mipLevels   = 1;
-    d.arrayLayers = 1;
-    d.samples     = SampleCount::X1;
-    d.usage       = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
-    d.memory      = MemoryType::GPU_ONLY;
-    return CounterPtr<Image>(device->CreateImage(d));
-}
+    CounterPtr<Image> MakeTransferImage(Device *device, uint32_t w, uint32_t h)
+    {
+        Image::Descriptor d = {};
+        d.imageType         = ImageType::IMAGE_2D;
+        d.format            = PixelFormat::RGBA8_UNORM;
+        d.extent            = {w, h, 1};
+        d.mipLevels         = 1;
+        d.arrayLayers       = 1;
+        d.samples           = SampleCount::X1;
+        d.usage             = ImageUsageFlagBit::TRANSFER_DST | ImageUsageFlagBit::TRANSFER_SRC | ImageUsageFlagBit::SAMPLED;
+        d.memory            = MemoryType::GPU_ONLY;
+        return CounterPtr<Image>(device->CreateImage(d));
+    }
 
-BarrierInfo MakeImageTransition(Image *img, AccessFlags srcAccess, AccessFlags dstAccess,
-                                PipelineStageFlags srcStage, PipelineStageFlags dstStage)
-{
-    ImageBarrierInfo ib{};
-    ib.image     = img;
-    ib.srcAccess = srcAccess;
-    ib.dstAccess = dstAccess;
-    ib.oldLayout = InferLayoutForAccess(srcAccess);
-    ib.newLayout = InferLayoutForAccess(dstAccess);
-    ib.subRange.aspectMask = AspectFlagBit::COLOR_BIT;
+    CounterPtr<Buffer> MakeTransferBuffer(Device *device, uint64_t size, BufferUsageFlags usage, MemoryType memory)
+    {
+        Buffer::Descriptor d = {};
+        d.size               = size;
+        d.usage              = usage;
+        d.memory             = memory;
+        return CounterPtr<Buffer>(device->CreateBuffer(d));
+    }
 
-    BarrierInfo info{};
-    info.srcStage = srcStage;
-    info.dstStage = dstStage;
-    info.imageBarriers.push_back(ib);
-    return info;
-}
+    BarrierInfo MakeImageTransition(Image             *img,
+                                    AccessFlags        srcAccess,
+                                    AccessFlags        dstAccess,
+                                    PipelineStageFlags srcStage,
+                                    PipelineStageFlags dstStage)
+    {
+        ImageBarrierInfo ib{};
+        ib.image               = img;
+        ib.srcAccess           = srcAccess;
+        ib.dstAccess           = dstAccess;
+        ib.oldLayout           = InferLayoutForAccess(srcAccess);
+        ib.newLayout           = InferLayoutForAccess(dstAccess);
+        ib.subRange.aspectMask = AspectFlagBit::COLOR_BIT;
+
+        BarrierInfo info{};
+        info.srcStage = srcStage;
+        info.dstStage = dstStage;
+        info.imageBarriers.push_back(ib);
+        return info;
+    }
 
 } // namespace
 
 using BarrierTestVulkan = AuroraVulkanTest;
 
-TEST_F(BarrierTestVulkan, ImageTransitionBeforeRendering)
+TEST_F(BarrierTestVulkan, ImageTransitionBeforeBlitCopy)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
 
-    auto image = MakeColorRT(device, 32, 32);
+    constexpr uint32_t kExtent = 32;
+    constexpr uint64_t kBytes  = kExtent * kExtent * 4;
+    auto               image   = MakeTransferImage(device, kExtent, kExtent);
+    auto               staging = MakeTransferBuffer(device, kBytes, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
     ASSERT_NE(image.Get(), nullptr);
+    ASSERT_NE(staging.Get(), nullptr);
 
-    auto pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
-    auto fence  = MakeFence(device);
-    auto *queue = device->GetQueue(QueueType::GRAPHICS);
+    auto  pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
+    auto  fence  = MakeFence(device);
+    auto *queue  = device->GetQueue(QueueType::GRAPHICS);
     auto *cmdBuf = pool->Allocate();
 
     cmdBuf->Begin();
     {
-        // UNDEFINED -> COLOR_ATTACHMENT
-        BarrierInfo pre = MakeImageTransition(image.Get(),
-            AccessFlagBit::NONE, AccessFlagBit::RTV,
-            PipelineStageBit::TOP, PipelineStageBit::COLOR_OUTPUT);
+        BarrierInfo pre = MakeImageTransition(image.Get(), AccessFlagBit::NONE, AccessFlagBit::COPY_DST, PipelineStageBit::TOP,
+                                              PipelineStageBit::TRANSFER);
         cmdBuf->PipelineBarrier(pre);
 
-        auto enc = cmdBuf->CreateGraphicsEncoder();
-        RenderingInfo info{};
-        info.renderArea = {{0, 0}, {32, 32}};
-        info.numColors  = 1;
-        info.colors[0].image   = image.Get();
-        info.colors[0].loadOp  = LoadOp::CLEAR;
-        info.colors[0].storeOp = StoreOp::STORE;
-        enc->BeginRendering(info);
-        enc->EndRendering();
+        auto enc = cmdBuf->CreateBlitEncoder();
+        ASSERT_NE(enc, nullptr);
+        BufferImageCopy region{};
+        region.subRange.level      = 0;
+        region.subRange.baseLayer  = 0;
+        region.subRange.layers     = 1;
+        region.subRange.aspectMask = AspectFlagBit::COLOR_BIT;
+        region.imageOffset         = {0, 0, 0};
+        region.imageExtent         = {kExtent, kExtent, 1};
+        enc->CopyBufferToImage(staging.Get(), image.Get(), {region});
+
+        BarrierInfo post = MakeImageTransition(image.Get(), AccessFlagBit::COPY_DST, AccessFlagBit::SRV, PipelineStageBit::TRANSFER,
+                                               PipelineStageBit::FRAGMENT_SHADER);
+        cmdBuf->PipelineBarrier(post);
     }
     cmdBuf->End();
 
@@ -98,14 +117,13 @@ TEST_F(BarrierTestVulkan, MemoryBarrierBetweenComputeDispatches)
     auto *device = GetDevice();
     auto *queue  = device->GetQueue(QueueType::GRAPHICS);
 
-    auto pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
-    auto fence  = MakeFence(device);
+    auto  pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
+    auto  fence  = MakeFence(device);
     auto *cmdBuf = pool->Allocate();
 
     cmdBuf->Begin();
     {
-        // Empty cmdbuf with a single memory barrier -- exercise the barrier
-        // emission path even without an encoder before/after.
+        // Exercise standalone memory barrier emission without an active encoder.
         BarrierInfo info{};
         info.srcStage = PipelineStageBit::COMPUTE_SHADER;
         info.dstStage = PipelineStageBit::COMPUTE_SHADER;
@@ -128,34 +146,39 @@ TEST_F(BarrierTestVulkan, MemoryBarrierBetweenComputeDispatches)
 #if defined(SKY_PLATFORM_MACOS) || defined(SKY_PLATFORM_IOS)
 using BarrierTestMetal = AuroraMetalTest;
 
-TEST_F(BarrierTestMetal, BarrierBeforeRenderEncoderFlushesOnBegin)
+TEST_F(BarrierTestMetal, BarrierBeforeBlitEncoderFlushesOnBegin)
 {
-    // On Metal, PipelineBarrier issued before any encoder must be queued and
-    // flushed when the next encoder begins. This test verifies the path.
+    // On Metal, PipelineBarrier issued before an encoder is queued and flushed on encoder begin.
     auto *device = GetDevice();
     auto *queue  = device->GetQueue(QueueType::GRAPHICS);
 
-    auto image  = MakeColorRT(device, 32, 32);
-    auto pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
-    auto fence  = MakeFence(device);
+    constexpr uint32_t kExtent = 32;
+    constexpr uint64_t kBytes  = kExtent * kExtent * 4;
+    auto               image   = MakeTransferImage(device, kExtent, kExtent);
+    auto               staging = MakeTransferBuffer(device, kBytes, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU);
+    ASSERT_NE(image.Get(), nullptr);
+    ASSERT_NE(staging.Get(), nullptr);
+
+    auto  pool   = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
+    auto  fence  = MakeFence(device);
     auto *cmdBuf = pool->Allocate();
 
     cmdBuf->Begin();
     {
-        BarrierInfo pre = MakeImageTransition(image.Get(),
-            AccessFlagBit::NONE, AccessFlagBit::RTV,
-            PipelineStageBit::TOP, PipelineStageBit::COLOR_OUTPUT);
-        cmdBuf->PipelineBarrier(pre);   // queued (no active encoder yet)
+        BarrierInfo pre = MakeImageTransition(image.Get(), AccessFlagBit::NONE, AccessFlagBit::COPY_DST, PipelineStageBit::TOP,
+                                              PipelineStageBit::TRANSFER);
+        cmdBuf->PipelineBarrier(pre);
 
-        auto enc = cmdBuf->CreateGraphicsEncoder();
-        RenderingInfo info{};
-        info.renderArea = {{0, 0}, {32, 32}};
-        info.numColors  = 1;
-        info.colors[0].image   = image.Get();
-        info.colors[0].loadOp  = LoadOp::CLEAR;
-        info.colors[0].storeOp = StoreOp::STORE;
-        enc->BeginRendering(info);     // expect pending barriers flushed here
-        enc->EndRendering();
+        auto enc = cmdBuf->CreateBlitEncoder();
+        ASSERT_NE(enc, nullptr);
+        BufferImageCopy region{};
+        region.subRange.level      = 0;
+        region.subRange.baseLayer  = 0;
+        region.subRange.layers     = 1;
+        region.subRange.aspectMask = AspectFlagBit::COLOR_BIT;
+        region.imageOffset         = {0, 0, 0};
+        region.imageExtent         = {kExtent, kExtent, 1};
+        enc->CopyBufferToImage(staging.Get(), image.Get(), {region});
     }
     cmdBuf->End();
 

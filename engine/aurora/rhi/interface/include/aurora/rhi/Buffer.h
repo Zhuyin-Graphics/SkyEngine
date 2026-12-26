@@ -5,14 +5,13 @@
 #pragma once
 
 #include <aurora/rhi/Core.h>
-#include <aurora/rhi/Resource.h>
 #include <core/template/ReferenceObject.h>
 
 namespace sky::aurora {
 
     class Device;
 
-    class Buffer : public RefObject, public IDelayReleaseResource {
+    class Buffer : public RefObject {
     public:
         // Unknown owners cannot enter backend-specific native paths.
         virtual const Device *GetDevice() const noexcept

@@ -1,6 +1,7 @@
 #include <common/RenderPassPlanner.h>
 
 #include <aurora/rdg/FrameBindings.h>
+#include <aurora/rdg/GraphIntervalSet.h>
 #include <core/memory/ArenaContainers.h>
 #include <core/memory/Memory.h>
 #include <core/memory/ScratchArena.h>
@@ -10,33 +11,10 @@
 
 namespace sky::aurora {
     namespace {
-        bool RangesOverlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) noexcept
-        {
-            return a0 < b1 && b0 < a1;
-        }
-
-        bool SubrangesOverlap(const ImageSubRange &a, const ImageSubRange &b) noexcept
-        {
-            const bool mipOverlap = a.baseLevel < b.baseLevel + b.levels && b.baseLevel < a.baseLevel + a.levels;
-            const bool lyrOverlap = a.baseLayer < b.baseLayer + b.layers && b.baseLayer < a.baseLayer + a.layers;
-            return mipOverlap && lyrOverlap;
-        }
-
         bool PassHasSideEffect(const FrameGraphPass &pass) noexcept
         {
             return std::visit([](const auto &p) { return p.sideEffect; }, pass);
         }
-
-        struct BufferHazardInterval {
-            uint32_t buffer = 0;
-            uint64_t begin  = 0;
-            uint64_t end    = 0;
-        };
-
-        struct ImageHazardRange {
-            uint32_t      image = 0;
-            ImageSubRange range{};
-        };
 
         struct PassHazardSummary {
             explicit PassHazardSummary(ScratchArena &arena)

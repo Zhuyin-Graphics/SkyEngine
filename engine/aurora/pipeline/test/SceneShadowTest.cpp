@@ -39,11 +39,21 @@ namespace sky::aurora {
                     {0.f, 0.f, nearZ, 0.f}};
         }
 
-        PreparedDrawPacket MakeBoxPacket(const Vector3 &minPt, const Vector3 &maxPt)
+        void AddBoxObject(PreparedViewData &view, const Vector3 &minPt, const Vector3 &maxPt, bool addDraw, bool addShadowCaster)
         {
-            PreparedDrawPacket pkt;
-            pkt.worldBounds = AABB{minPt, maxPt};
-            return pkt;
+            const uint32_t     objectIndex = static_cast<uint32_t>(view.preparedObjects.size());
+            PreparedObjectData obj{};
+            obj.worldBounds = AABB{minPt, maxPt};
+            view.preparedObjects.push_back(obj);
+
+            PreparedDrawItem item{};
+            item.objectIndex = objectIndex;
+            if (addDraw) {
+                view.preparedDraws.push_back(item);
+            }
+            if (addShadowCaster) {
+                view.preparedShadowCasters.push_back(item);
+            }
         }
 
         RenderLightDesc MakeSunLight(const Vector3 &dir = {0.35f, -0.85f, -0.39f}, float shadowDist = 600.f)
@@ -65,8 +75,7 @@ namespace sky::aurora {
         viewA.view.cameraPosition = {0.f, 50.f, 0.f};
         viewA.view.view           = MakeLookAtView(viewA.view.cameraPosition, {0.f, 40.f, -200.f});
         viewA.view.projection     = MakePerspectiveStandard(1.0472f, 16.f / 9.f, 0.25f, 4000.f);
-        viewA.draws.push_back(MakeBoxPacket({-2500.f, 0.f, -2500.f}, {2500.f, 200.f, 2500.f}));
-        viewA.shadowCasters = viewA.draws;
+        AddBoxObject(viewA, {-2500.f, 0.f, -2500.f}, {2500.f, 200.f, 2500.f}, true, true);
 
         PreparedViewData viewB = viewA;
         viewB.view.view        = MakeLookAtView(viewB.view.cameraPosition, {170.f, 15.f, -110.f});
@@ -93,8 +102,7 @@ namespace sky::aurora {
         viewA.view.cameraPosition = {10.f, 30.f, 20.f};
         viewA.view.view           = MakeLookAtView(viewA.view.cameraPosition, {10.f, 25.f, -100.f});
         viewA.view.projection     = MakePerspectiveStandard(1.0472f, 16.f / 9.f, 0.25f, 4000.f);
-        viewA.draws.push_back(MakeBoxPacket({-2000.f, 0.f, -2000.f}, {2000.f, 150.f, 2000.f}));
-        viewA.shadowCasters = viewA.draws;
+        AddBoxObject(viewA, {-2000.f, 0.f, -2000.f}, {2000.f, 150.f, 2000.f}, true, true);
 
         PreparedViewData viewB    = viewA;
         viewB.view.cameraPosition = {10.17f, 30.09f, 19.83f};
@@ -126,7 +134,7 @@ namespace sky::aurora {
         view.view.projection     = MakePerspectiveStandard(1.0472f, 16.f / 9.f, 0.25f, 4000.f);
 
         // Large ground plane forces full 500m shadow distance.
-        view.draws.push_back(MakeBoxPacket({-2500.f, 0.f, -2500.f}, {2500.f, 1.f, 2500.f}));
+        AddBoxObject(view, {-2500.f, 0.f, -2500.f}, {2500.f, 1.f, 2500.f}, true, false);
 
         // 1) Near building inside Cascade 0.
         const AABB nearTower{{-5.f, 0.f, -20.f}, {5.f, 30.f, -10.f}};
@@ -137,10 +145,10 @@ namespace sky::aurora {
         // 4) Underground slab strictly downstream of Cascade 0 receivers along +lightDir (y in [-400, -350]).
         const AABB downstreamSlab{{-10.f, -400.f, -25.f}, {10.f, -350.f, -5.f}};
 
-        view.shadowCasters.push_back(MakeBoxPacket(nearTower.min, nearTower.max));
-        view.shadowCasters.push_back(MakeBoxPacket(overheadBridge.min, overheadBridge.max));
-        view.shadowCasters.push_back(MakeBoxPacket(distantTile.min, distantTile.max));
-        view.shadowCasters.push_back(MakeBoxPacket(downstreamSlab.min, downstreamSlab.max));
+        AddBoxObject(view, nearTower.min, nearTower.max, false, true);
+        AddBoxObject(view, overheadBridge.min, overheadBridge.max, false, true);
+        AddBoxObject(view, distantTile.min, distantTile.max, false, true);
+        AddBoxObject(view, downstreamSlab.min, downstreamSlab.max, false, true);
 
         const auto sun = MakeSunLight({0.f, -1.f, 0.f}, 500.f);
         const auto res = BuildDirectionalShadowCascades(view, sun);
@@ -166,8 +174,7 @@ namespace sky::aurora {
         revView.view.view           = MakeLookAtView(revView.view.cameraPosition, {0.f, 20.f, -200.f});
         revView.view.projection     = MakePerspectiveReverseInfinite(1.0472f, 16.f / 9.f, 0.25f);
         revView.view.depthMode      = RenderDepthMode::REVERSE;
-        revView.draws.push_back(MakeBoxPacket({-1000.f, 0.f, -1000.f}, {1000.f, 80.f, 1000.f}));
-        revView.shadowCasters = revView.draws;
+        AddBoxObject(revView, {-1000.f, 0.f, -1000.f}, {1000.f, 80.f, 1000.f}, true, true);
 
         const auto sun    = MakeSunLight();
         const auto revRes = BuildDirectionalShadowCascades(revView, sun);
@@ -183,8 +190,7 @@ namespace sky::aurora {
         orthoView.view.cameraPosition = {0.f, 0.f, -1.f};
         orthoView.view.view           = RenderIdentityMatrix();
         orthoView.view.projection     = RenderIdentityMatrix();
-        orthoView.draws.push_back(MakeBoxPacket({-1.f, -1.f, 0.2f}, {1.f, 1.f, 0.8f}));
-        orthoView.shadowCasters = orthoView.draws;
+        AddBoxObject(orthoView, {-1.f, -1.f, 0.2f}, {1.f, 1.f, 0.8f}, true, true);
 
         const auto orthoRes = BuildDirectionalShadowCascades(orthoView, sun);
         ASSERT_TRUE(std::holds_alternative<ShadowCascadePlan>(orthoRes));
@@ -219,7 +225,10 @@ namespace sky::aurora {
         EXPECT_FLOAT_EQ(clean.normalBiasTexels, 1.5f);
 
         PreparedViewData missingBounds;
-        missingBounds.shadowCasters.push_back(PreparedDrawPacket{});
+        missingBounds.preparedObjects.push_back(PreparedObjectData{});
+        PreparedDrawItem missingCaster{};
+        missingCaster.objectIndex = 0u;
+        missingBounds.preparedShadowCasters.push_back(missingCaster);
         const auto err = BuildDirectionalShadowCascades(missingBounds, MakeSunLight());
         ASSERT_TRUE(std::holds_alternative<FrameError>(err));
         EXPECT_EQ(std::get<FrameError>(err).code, FrameErrorCode::UNSUPPORTED);

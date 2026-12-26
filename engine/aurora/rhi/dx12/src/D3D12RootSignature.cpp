@@ -45,12 +45,14 @@ namespace sky::aurora {
 
     bool D3D12RootSignature::Init(const RootSignatureDescriptor &desc)
     {
-        if (rootSignature || desc.sets.size() != desc.setIndices.size() || !desc.pushConstants.empty())
+        if (rootSignature || desc.sets.size() != desc.setIndices.size())
             return false;
         rangeSets.clear();
         parameters.clear();
         setParams.clear();
-        uint32_t rootCost = 0;
+        pushConstantRootParam = INVALID_INDEX;
+        pushConstantDwords    = 0;
+        uint32_t rootCost     = 0;
         for (size_t i = 0; i < desc.sets.size(); ++i) {
             const auto setIndex = desc.setIndices[i];
             if (setIndex >= 64) {
@@ -121,12 +123,54 @@ namespace sky::aurora {
             }
         }
 
+        if (!desc.pushConstants.empty()) {
+            uint32_t         nativeReg   = UINT32_MAX;
+            uint32_t         nativeSpace = 0;
+            uint32_t         maxEndBytes = 0;
+            ShaderStageFlags combinedStages;
+            for (const auto &pc : desc.pushConstants) {
+                if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > 128u || pc.size > 128u - pc.offset ||
+                    pc.nativeRegister == UINT32_MAX) {
+                    LOG_E(TAG, "Invalid DX12 push constant range or missing native register");
+                    return false;
+                }
+                if (nativeReg == UINT32_MAX) {
+                    nativeReg   = pc.nativeRegister;
+                    nativeSpace = pc.nativeSpace;
+                } else if (nativeReg != pc.nativeRegister || nativeSpace != pc.nativeSpace) {
+                    LOG_E(TAG, "DX12 push constant stages must share one native register and space");
+                    return false;
+                }
+                maxEndBytes = std::max(maxEndBytes, pc.offset + pc.size);
+                combinedStages |= pc.stageFlags;
+            }
+            const uint32_t num32BitValues = maxEndBytes / 4u;
+            if (!num32BitValues || num32BitValues > 64u - rootCost) {
+                LOG_E(TAG, "DX12 root signature budget exceeded by 32-bit root constants");
+                return false;
+            }
+            D3D12_ROOT_PARAMETER param{};
+            param.ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            param.Constants.ShaderRegister = nativeReg;
+            param.Constants.RegisterSpace  = nativeSpace;
+            param.Constants.Num32BitValues = num32BitValues;
+            param.ShaderVisibility         = ToShaderVisibility(combinedStages);
+            pushConstantRootParam          = static_cast<uint32_t>(parameters.size());
+            pushConstantDwords             = num32BitValues;
+            parameters.push_back(param);
+            rootCost += num32BitValues;
+        }
+
         D3D12_ROOT_SIGNATURE_DESC signatureDesc = {};
         signatureDesc.NumParameters             = static_cast<UINT>(parameters.size());
         signatureDesc.pParameters               = parameters.data();
         signatureDesc.NumStaticSamplers         = 0;
         signatureDesc.pStaticSamplers           = nullptr;
         signatureDesc.Flags                     = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        if (device.GetCapability().bindlessCapability == BindlessCapability::INDEX_HEAP) {
+            signatureDesc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                                   D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        }
 
         ComPtr<ID3DBlob> signature;
         ComPtr<ID3DBlob> error;

@@ -10,6 +10,7 @@
 #include <aurora/rhi/ShaderReflection.h>
 
 #include <D3D12MemAlloc.h>
+#include <atomic>
 #include <d3d12.h>
 #include <optional>
 #include <wrl/client.h>
@@ -58,6 +59,14 @@ namespace sky::aurora {
         void                      CreateCBV(D3D12_CPU_DESCRIPTOR_HANDLE handle, uint64_t offset, uint64_t range) const;
         std::optional<FrameError> CheckStorageRange(const ShaderResource &, uint64_t offset, uint64_t range) const;
         std::optional<FrameError> CreateStorageView(D3D12_CPU_DESCRIPTOR_HANDLE, const ShaderResource &, uint64_t offset, uint64_t range) const;
+        uint64_t                  GetBindingVersion() const noexcept
+        {
+            return bindingVersion.load(std::memory_order_acquire);
+        }
+        void BumpBindingVersion() noexcept
+        {
+            bindingVersion.fetch_add(1u, std::memory_order_acq_rel);
+        }
 
     private:
         HRESULT                     mapResult    = S_OK;
@@ -68,6 +77,7 @@ namespace sky::aurora {
         ComPtr<D3D12MA::Allocation> allocation;
         TransientMemoryHeapPtr      owningHeap;
         uint64_t                    size = 0;
+        std::atomic_uint64_t        bindingVersion{1u};
     };
 
 } // namespace sky::aurora

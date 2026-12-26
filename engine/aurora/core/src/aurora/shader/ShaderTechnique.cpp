@@ -126,8 +126,12 @@ namespace sky::aurora {
                 ShaderCompileResult compiled;
                 if (!resolver.ResolveShader(request, compiled, &error))
                     return Invalid("Technique compile failed: " + error);
-                if (!compiled.reflection.pushConstants.empty())
-                    return Invalid("Technique push constants are not supported");
+                for (const auto &pc : compiled.reflection.pushConstants) {
+                    if (!pc.size || (pc.offset % 4u) != 0u || (pc.size % 4u) != 0u || pc.offset > MAX_PUSH_CONSTANT_BYTES ||
+                        pc.size > MAX_PUSH_CONSTANT_BYTES - pc.offset) {
+                        return Invalid("Technique push constant range exceeds 128 bytes or 4-byte alignment");
+                    }
+                }
                 if (!MergeShaderReflections(compiled.reflection, result.reflection, error) ||
                     !BuildShaderSpecialization(&values, compiled, result.specialization, error))
                     return Invalid(error);

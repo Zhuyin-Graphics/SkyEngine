@@ -6,7 +6,10 @@
 #include <editor/render/CpuViewportPicker.h>
 
 #include "ViewportPickIndex.h"
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/resource/MeshBuilder.h>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -18,35 +21,57 @@ using namespace sky;
 using namespace sky::aurora;
 using namespace sky::editor;
 namespace {
-    std::shared_ptr<SceneMeshResources>
-    PickMesh(std::vector<Vector3> vertices = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}}, uint64_t revision = 1, uint32_t seed = 1)
+    MeshGeometryData MakeMinimalValidMeshGeometry()
     {
-        auto                  result = std::make_shared<SceneMeshResources>();
-        RenderResourcePayload payload;
-        payload.resource = {Uuid::CreateWithSeed(seed), revision, 1, 1};
-        payload.format   = Name("runtime-mesh");
-        auto &mesh       = payload.mesh.emplace();
-        mesh.streams.push_back({0, vertices.size() * sizeof(Vector3), sizeof(Vector3)});
-        mesh.attributes.push_back({.format = Format::F_RGB32, .semantic = "POSITION"});
-        const size_t indexOffset = vertices.size() * sizeof(Vector3);
-        payload.bytes.resize(indexOffset + vertices.size() * sizeof(uint32_t));
-        std::memcpy(payload.bytes.data(), vertices.data(), indexOffset);
-        for (uint32_t i = 0; i < vertices.size(); ++i)
-            std::memcpy(payload.bytes.data() + indexOffset + i * sizeof(uint32_t), &i, sizeof(i));
-        RenderMeshLod lod;
-        lod.offset             = indexOffset;
-        lod.size               = vertices.size() * sizeof(uint32_t);
-        lod.command.indexCount = static_cast<uint32_t>(vertices.size());
-        mesh.lods.push_back(lod);
+        const std::array<Vector3, 3>  positions{{{-1.f, -1.f, 0.f}, {1.f, -1.f, 0.f}, {0.f, 1.f, 0.f}}};
+        const std::array<uint32_t, 3> indices{0u, 1u, 2u};
+        auto                          built = MeshBuilder().SetPositions(positions).SetIndices(indices).Build();
+        EXPECT_TRUE(std::holds_alternative<MeshGeometryData>(built));
+        return std::get<MeshGeometryData>(std::move(built));
+    }
+
+    std::shared_ptr<SceneMeshResources> PickMeshWithCpuGeometry(const std::shared_ptr<RenderResourceHost> &host,
+                                                                std::shared_ptr<const CpuPickableGeometry> cpu,
+                                                                uint64_t                                   revision = 1,
+                                                                uint32_t                                   seed     = 1)
+    {
+        auto                    result = std::make_shared<SceneMeshResources>();
+        const RenderResourceKey key{Uuid::CreateWithSeed(seed), revision, 1u};
+        auto                    meshProxy =
+            host->CreateMeshWithMetadata(MakeMinimalValidMeshGeometry(), key.product, revision, 1u, {}, [cpu]() { return cpu; });
+        EXPECT_TRUE(meshProxy.IsValid());
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(meshProxy.SubscribeCpuGeometry()));
+        result->parts.push_back(
+            {.mesh = {key, 1u}, .meshHandle = meshProxy.GetHandle(), .surface = SceneSurfaceFacts::StaticOpaque()});
+        result->meshes.push_back(std::move(meshProxy));
+        result->lod0SubMeshCount = 1u;
+        return result;
+    }
+
+    std::shared_ptr<SceneMeshResources> PickMesh(const std::shared_ptr<RenderResourceHost> &host,
+                                                 std::vector<Vector3>                       vertices = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}},
+                                                 uint64_t                                   revision = 1,
+                                                 uint32_t                                   seed     = 1)
+    {
+        auto cpu = std::make_shared<CpuPickableGeometry>();
+        cpu->positions = vertices;
+        cpu->indices.resize(vertices.size());
+        for (uint32_t i = 0; i < static_cast<uint32_t>(vertices.size()); ++i) {
+            cpu->indices[i] = i;
+        }
+        cpu->subMeshes.push_back({.firstIndex = 0u, .indexCount = static_cast<uint32_t>(vertices.size()), .vertexOffset = 0});
         AABB bounds{Vector3{INFINITY}, Vector3{-INFINITY}};
-        for (auto point : vertices) {
+        bool allFinite = !vertices.empty();
+        for (const auto &point : vertices) {
+            if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+                allFinite = false;
+                break;
+            }
             bounds.min = Min(bounds.min, point);
             bounds.max = Max(bounds.max, point);
         }
-        payload.metadata.bounds = bounds;
-        result->parts.push_back({.mesh = {payload.resource, 1}, .surface = SceneSurfaceFacts::StaticOpaque()});
-        result->payloads.push_back(std::make_shared<const RenderResourcePayload>(std::move(payload)));
-        return result;
+        cpu->bounds = allFinite ? bounds : AABB{Vector3{-1.f, -1.f, 0.f}, Vector3{1.f, 1.f, 0.f}};
+        return PickMeshWithCpuGeometry(host, std::move(cpu), revision, seed);
     }
     SceneGeometryInstance Instance(std::shared_ptr<const SceneMeshResources> mesh, float z = 0, uint32_t id = 100)
     {
@@ -60,9 +85,16 @@ namespace {
     }
     class CpuViewportPickerTest : public testing::Test {
     protected:
+        std::shared_ptr<RenderResourceHost>    host  = RenderResourceHost::Create();
         std::shared_ptr<SceneGeometrySnapshot> scene = std::make_shared<SceneGeometrySnapshot>();
         ViewportPickRequest                    request{{.document = 1, .scene = 1, .camera = 1, .request = 1}, {0, 0, 5}, {0, 0, -1}, .1f, 100.f};
         CpuViewportPicker                      picker;
+        std::shared_ptr<SceneMeshResources>    PickMesh(std::vector<Vector3> vertices = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}},
+                                                        uint64_t             revision = 1,
+                                                        uint32_t             seed     = 1) const
+        {
+            return ::PickMesh(host, std::move(vertices), revision, seed);
+        }
         ViewportPickResult                     Resolve(CpuViewportPicker &target, std::chrono::seconds timeout = std::chrono::seconds(10))
         {
             scene->revision          = request.context.scene;
@@ -143,11 +175,12 @@ TEST_F(CpuViewportPickerTest, ParallelBoundaryRayHitsAndDegeneratesAreSkipped)
 
 TEST_F(CpuViewportPickerTest, InvalidRangesAndPositionsReturnExplicitErrors)
 {
-    auto mesh                                 = PickMesh();
-    auto invalid                              = std::make_shared<RenderResourcePayload>(*mesh->payloads[0]);
-    invalid->mesh->streams[0].stride          = 4;
-    mesh->payloads[0]                         = invalid;
-    scene->instances                          = {Instance(mesh)};
+    auto badRange       = std::make_shared<CpuPickableGeometry>();
+    badRange->positions = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+    badRange->indices   = {0u, 1u, 99u};
+    badRange->subMeshes = {{.firstIndex = 0u, .indexCount = 3u, .vertexOffset = 0}};
+    badRange->bounds    = {{-1, -1, 0}, {1, 1, 0}};
+    scene->instances    = {Instance(PickMeshWithCpuGeometry(host, badRange, 1, 1))};
     EXPECT_EQ(Resolve().status, ViewportPickStatus::ERROR);
     scene->instances = {Instance(PickMesh({{NAN, 0, 0}, {1, 0, 0}, {0, 1, 0}}, 2))};
     EXPECT_EQ(Resolve().status, ViewportPickStatus::ERROR);
@@ -183,13 +216,19 @@ TEST_F(CpuViewportPickerTest, MaterialSupportAndU16SectionsAreExplicit)
     asset.SetUuid(Uuid::CreateWithSeed(50));
     asset.Data()           = ScenePrimitiveMesh(ScenePrimitive::CUBE);
     asset.Data().subMeshes = {{0, 6, 0}, {6, 30, 1}};
-    auto converted         = ConvertSceneMesh(asset, {API::VULKAN, 1});
-    ASSERT_TRUE(std::holds_alternative<RenderResourcePayload>(converted));
+    auto converted         = ConvertSceneMeshGeometry(asset, RendererInfo{.backend = API::VULKAN});
+    ASSERT_TRUE(std::holds_alternative<MeshGeometryData>(converted));
+    auto                    geom      = std::get<MeshGeometryData>(std::move(converted));
+    const RenderResourceKey key{asset.GetUuid(), 1u, 1u};
+    auto                    meshProxy = host->CreateMeshWithMetadata(std::move(geom), key.product, 1u, 1u);
+    ASSERT_TRUE(meshProxy.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(meshProxy.SubscribeCpuGeometry()));
     auto data = std::make_shared<SceneMeshResources>();
-    data->payloads.push_back(std::make_shared<const RenderResourcePayload>(std::get<RenderResourcePayload>(converted)));
-    data->parts.push_back({.mesh = {data->payloads[0]->resource, 1}, .surface = SceneSurfaceFacts::StaticOpaque()});
-    data->parts.push_back({.part = 1, .mesh = {data->payloads[0]->resource, 1}, .surface = SceneSurfaceFacts::StaticOpaque()});
-    scene->instances = {Instance(data)};
+    data->parts.push_back({.part = 0, .mesh = {key, 1u}, .meshHandle = meshProxy.GetHandle(), .surface = SceneSurfaceFacts::StaticOpaque()});
+    data->parts.push_back({.part = 1, .mesh = {key, 1u}, .meshHandle = meshProxy.GetHandle(), .surface = SceneSurfaceFacts::StaticOpaque()});
+    data->meshes.push_back(std::move(meshProxy));
+    data->lod0SubMeshCount = 2u;
+    scene->instances       = {Instance(data)};
     EXPECT_NEAR(Resolve().distance, 4.5f, 1.e-5f);
     EXPECT_EQ(Resolve().part, 1u);
     data->parts[0].surface = {};

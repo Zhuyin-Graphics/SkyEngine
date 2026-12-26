@@ -112,7 +112,6 @@ namespace sky::aurora {
 
     struct RendererInfo {
         API                   backend               = API::DEFAULT; // resolved backend after successful Create
-        uint64_t              deviceEpoch           = 0;            // nonzero, stable for this renderer's lifetime
         uint32_t              inflightFrames        = 2;
         uint32_t              prepareWorkers        = 1;
         uint32_t              encodeWorkers         = 1;

@@ -1,8 +1,9 @@
 #include <aurora/adaptor/assets/ImageAsset.h>
 #include <aurora/adaptor/assets/MeshAsset.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/adaptor/renderer/RenderSceneBridge.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
 #include <aurora/renderer/RenderCommands.h>
+#include <aurora/renderer/RenderResourceHost.h>
 #include <aurora/renderer/RenderResourceTypes.h>
 #include <aurora/renderer/RendererTypes.h>
 #include <aurora/rhi/Core.h>
@@ -210,16 +211,16 @@ namespace {
         return data;
     }
 
-    std::shared_ptr<const RenderResourcePayload> ResolveImageBlocking(ISceneResourceSource &source,
-                                                                      const Uuid           &id,
-                                                                      const RendererInfo   &info,
-                                                                      SceneImageUsage       usage)
+    std::shared_ptr<const SceneImageResources> ResolveImageBlocking(ISceneResourceSource &source,
+                                                                    const Uuid           &id,
+                                                                    const RendererInfo   &info,
+                                                                    SceneImageUsage       usage)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (std::chrono::steady_clock::now() < deadline) {
             const auto result = source.ResolveImage(id, info, usage);
-            if (const auto *payload = std::get_if<std::shared_ptr<const RenderResourcePayload>>(&result)) {
-                return *payload;
+            if (const auto *resolved = std::get_if<std::shared_ptr<const SceneImageResources>>(&result)) {
+                return *resolved;
             }
             if (std::holds_alternative<RendererError>(result)) {
                 return nullptr;
@@ -228,6 +229,18 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return nullptr;
+    }
+
+    std::vector<uint8_t> ExtractLatestTextureMip0Bytes(RenderResourceHost &host, const Uuid &texId)
+    {
+        std::vector<uint8_t> latest;
+        for (const auto &op : host.DrainPendingOps()) {
+            if ((op.kind == ResourceOpKind::CREATE_TEXTURE || op.kind == ResourceOpKind::HOT_RELOAD_TEXTURE) && op.assetKey == texId &&
+                op.textureData && !op.textureData->mips.empty()) {
+                latest = op.textureData->mips.front().bytes;
+            }
+        }
+        return latest;
     }
 
     ShaderResources MakeEmptyShaderResources()
@@ -754,26 +767,30 @@ TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkF
             return id == texId ? sharedTex : nullptr;
         };
 
-        const auto sourcePrimary = CreateSceneAssetSource(MakeEmptyShaderResources(), loader, {}, SceneMaterialCompilation::Synchronous);
-        const auto sourcePreview = CreateSceneAssetSource(MakeEmptyShaderResources(), loader, {}, SceneMaterialCompilation::Synchronous);
+        const auto hostPrimary   = RenderResourceHost::Create();
+        const auto hostPreview   = RenderResourceHost::Create();
+        const auto sourcePrimary = std::make_shared<AssetResourceFeeder>(
+            hostPrimary, MakeEmptyShaderResources(), loader, nullptr, SceneMaterialCompilation::Synchronous);
+        const auto sourcePreview = std::make_shared<AssetResourceFeeder>(
+            hostPreview, MakeEmptyShaderResources(), loader, nullptr, SceneMaterialCompilation::Synchronous);
         ASSERT_NE(sourcePrimary, nullptr);
         ASSERT_NE(sourcePreview, nullptr);
 
-        RendererInfo infoEpoch1;
-        infoEpoch1.backend     = API::VULKAN;
-        infoEpoch1.deviceEpoch = 1;
+        RendererInfo infoPrimary;
+        infoPrimary.backend = API::VULKAN;
 
-        const auto primaryPayload = ResolveImageBlocking(*sourcePrimary, texId, infoEpoch1, SceneImageUsage::MATERIAL);
-        ASSERT_NE(primaryPayload, nullptr);
-        EXPECT_EQ(primaryPayload->bytes, pixels);
+        const auto primaryRes = ResolveImageBlocking(*sourcePrimary, texId, infoPrimary, SceneImageUsage::MATERIAL);
+        ASSERT_NE(primaryRes, nullptr);
+        EXPECT_TRUE(primaryRes->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostPrimary, texId), pixels);
 
-        RenderSceneBridge    bridge(infoEpoch1, sourcePrimary);
+        RenderSceneBridge    bridge(infoPrimary, sourcePrimary);
         ResourceStateChanged residentEvent;
-        residentEvent.resource         = primaryPayload->resource;
-        residentEvent.state            = RenderResourceState::RESIDENT;
+        residentEvent.resource         = primaryRes->resource;
+        residentEvent.state            = ResidencyState::RESIDENT;
         residentEvent.submissionSerial = 1;
         bridge.OnEvent(RendererEvent{residentEvent});
-        sourcePrimary->OnResourceResident(primaryPayload->resource);
+        sourcePrimary->OnResourceResident(primaryRes->resource);
 
         // Process-shared Asset<Texture> bulk must remain readable after GPU residency receipts.
         EXPECT_TRUE(sharedTex->HasBulk());
@@ -781,22 +798,25 @@ TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkF
         EXPECT_EQ(sharedTex->ReadBulk(0, pixels.size()), pixels);
 
         // Sibling viewport sharing the same Asset<Texture> must resolve cleanly.
-        const auto previewPayload = ResolveImageBlocking(*sourcePreview, texId, infoEpoch1, SceneImageUsage::MATERIAL);
-        ASSERT_NE(previewPayload, nullptr);
-        EXPECT_EQ(previewPayload->bytes, pixels);
+        const auto previewRes = ResolveImageBlocking(*sourcePreview, texId, infoPrimary, SceneImageUsage::MATERIAL);
+        ASSERT_NE(previewRes, nullptr);
+        EXPECT_TRUE(previewRes->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostPreview, texId), pixels);
 
         // Explicit Invalidate + re-resolve on the original source must still read intact bulk bytes.
         sourcePrimary->Invalidate(texId);
-        const auto reloadedPayload = ResolveImageBlocking(*sourcePrimary, texId, infoEpoch1, SceneImageUsage::MATERIAL);
-        ASSERT_NE(reloadedPayload, nullptr);
-        EXPECT_EQ(reloadedPayload->bytes, pixels);
+        const auto reloadedRes = ResolveImageBlocking(*sourcePrimary, texId, infoPrimary, SceneImageUsage::MATERIAL);
+        ASSERT_NE(reloadedRes, nullptr);
+        EXPECT_TRUE(reloadedRes->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostPrimary, texId), pixels);
 
-        // New deviceEpoch reset must also re-read the shared Asset<Texture> bulk without error.
-        RendererInfo infoEpoch2  = infoEpoch1;
-        infoEpoch2.deviceEpoch   = 2;
-        const auto epoch2Payload = ResolveImageBlocking(*sourcePrimary, texId, infoEpoch2, SceneImageUsage::MATERIAL);
-        ASSERT_NE(epoch2Payload, nullptr);
-        EXPECT_EQ(epoch2Payload->bytes, pixels);
+        // Resolving for a second backend must also re-read the shared Asset<Texture> bulk without error.
+        RendererInfo infoSecond;
+        infoSecond.backend    = API::DX12;
+        const auto secondRes  = ResolveImageBlocking(*sourcePrimary, texId, infoSecond, SceneImageUsage::MATERIAL);
+        ASSERT_NE(secondRes, nullptr);
+        EXPECT_TRUE(secondRes->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostPrimary, texId), pixels);
     }
 }
 
@@ -819,43 +839,50 @@ TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkI
             return id == texId ? sharedTex : nullptr;
         };
 
-        const auto sourceA = CreateSceneAssetSource(MakeEmptyShaderResources(), loader, {}, SceneMaterialCompilation::Asynchronous);
-        const auto sourceB = CreateSceneAssetSource(MakeEmptyShaderResources(), loader, {}, SceneMaterialCompilation::Asynchronous);
+        const auto hostA   = RenderResourceHost::Create();
+        const auto hostB   = RenderResourceHost::Create();
+        const auto sourceA = std::make_shared<AssetResourceFeeder>(
+            hostA, MakeEmptyShaderResources(), loader, nullptr, SceneMaterialCompilation::Asynchronous);
+        const auto sourceB = std::make_shared<AssetResourceFeeder>(
+            hostB, MakeEmptyShaderResources(), loader, nullptr, SceneMaterialCompilation::Asynchronous);
         ASSERT_NE(sourceA, nullptr);
         ASSERT_NE(sourceB, nullptr);
 
         RendererInfo info;
-        info.backend     = API::VULKAN;
-        info.deviceEpoch = 5;
+        info.backend = API::VULKAN;
 
-        const bool envUsageSupported = std::holds_alternative<RenderResourcePayload>(
-            ConvertSceneImage(*sharedTex, info, SceneImageUsage::ENVIRONMENT));
+        const bool envUsageSupported = std::holds_alternative<DecodedTextureData>(
+            ConvertSceneTextureData(*sharedTex, info, SceneImageUsage::ENVIRONMENT));
 
-        const auto payloadA = ResolveImageBlocking(*sourceA, texId, info, SceneImageUsage::MATERIAL);
-        ASSERT_NE(payloadA, nullptr);
-        EXPECT_EQ(payloadA->bytes, pixels);
+        const auto resA = ResolveImageBlocking(*sourceA, texId, info, SceneImageUsage::MATERIAL);
+        ASSERT_NE(resA, nullptr);
+        EXPECT_TRUE(resA->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostA, texId), pixels);
 
         RenderSceneBridge bridge(info, sourceA);
-        bridge.OnEvent(RendererEvent{ResourceStateChanged{payloadA->resource, RenderResourceState::RESIDENT, 1, {}}});
+        bridge.OnEvent(RendererEvent{ResourceStateChanged{resA->resource, ResidencyState::RESIDENT, 1, {}}});
 
         EXPECT_TRUE(sharedTex->HasBulk());
         EXPECT_EQ(sharedTex->GetBulkSize(), pixels.size());
         EXPECT_EQ(sharedTex->ReadBulk(0, pixels.size()), pixels);
 
-        const auto payloadB = ResolveImageBlocking(*sourceB, texId, info, SceneImageUsage::MATERIAL);
-        ASSERT_NE(payloadB, nullptr);
-        EXPECT_EQ(payloadB->bytes, pixels);
+        const auto resB = ResolveImageBlocking(*sourceB, texId, info, SceneImageUsage::MATERIAL);
+        ASSERT_NE(resB, nullptr);
+        EXPECT_TRUE(resB->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostB, texId), pixels);
 
         if (envUsageSupported) {
-            const auto envPayload = ResolveImageBlocking(*sourceA, texId, info, SceneImageUsage::ENVIRONMENT);
-            ASSERT_NE(envPayload, nullptr);
-            EXPECT_EQ(envPayload->bytes, pixels);
+            const auto envRes = ResolveImageBlocking(*sourceA, texId, info, SceneImageUsage::ENVIRONMENT);
+            ASSERT_NE(envRes, nullptr);
+            EXPECT_TRUE(envRes->texture.IsValid());
+            EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostA, texId), pixels);
         }
 
         sourceA->Invalidate(texId);
         const auto reResolved = ResolveImageBlocking(*sourceA, texId, info, SceneImageUsage::MATERIAL);
         ASSERT_NE(reResolved, nullptr);
-        EXPECT_EQ(reResolved->bytes, pixels);
+        EXPECT_TRUE(reResolved->texture.IsValid());
+        EXPECT_EQ(ExtractLatestTextureMip0Bytes(*hostA, texId), pixels);
 
         AssetExecutor::Get()->WaitForAll();
     }

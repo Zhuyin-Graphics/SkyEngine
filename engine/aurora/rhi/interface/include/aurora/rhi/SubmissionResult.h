@@ -17,7 +17,7 @@ namespace sky::aurora {
         }
     };
 
-    enum class QueueSubmitStatus : uint8_t { ACCEPTED, REJECTED, INDETERMINATE };
+    enum class QueueSubmitStatus : uint8_t { ACCEPTED, REJECTED };
     struct QueueSubmitResult {
         QueueSubmitStatus status = QueueSubmitStatus::REJECTED;
         GpuError          error;

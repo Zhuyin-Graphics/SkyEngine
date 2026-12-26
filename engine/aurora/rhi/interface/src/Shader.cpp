@@ -155,4 +155,38 @@ namespace sky::aurora {
         reflection = std::move(merged);
         return true;
     }
+
+    ShaderScalarType InferPixelFormatScalarType(PixelFormat format) noexcept
+    {
+        if (format == PixelFormat::UNDEFINED) {
+            return ShaderScalarType::UNKNOWN;
+        }
+        const bool unsignedFormat = format == PixelFormat::R8_UINT || (format >= PixelFormat::R32_UINT && format <= PixelFormat::RGBA32_UINT);
+        return unsignedFormat ? ShaderScalarType::UINT : ShaderScalarType::FLOAT;
+    }
+
+    ShaderTextureType InferImageTextureShape(const Image::Descriptor &desc) noexcept
+    {
+        ShaderTextureType shape;
+        const bool        cube = desc.imageType == ImageType::IMAGE_2D && desc.viewUsage.TestBit(ImageViewUsageFlagBit::CUBE_MAP_COMPATIBLE);
+        shape.dimension        = cube                                    ? ShaderTextureDimension::CUBE
+                                 : desc.imageType == ImageType::IMAGE_1D ? ShaderTextureDimension::D1
+                                 : desc.imageType == ImageType::IMAGE_2D ? ShaderTextureDimension::D2
+                                                                         : ShaderTextureDimension::D3;
+        shape.arrayed          = cube ? desc.arrayLayers > 6 : (desc.imageType != ImageType::IMAGE_3D && desc.arrayLayers > 1);
+        shape.multisampled     = desc.samples != SampleCount::X1;
+        shape.scalarType       = InferPixelFormatScalarType(desc.format);
+        return shape;
+    }
+
+    bool MatchesShaderTextureShape(const ShaderTextureType &actual, const ShaderTextureType &expected) noexcept
+    {
+        return actual.dimension == expected.dimension && actual.arrayed == expected.arrayed &&
+               actual.multisampled == expected.multisampled && actual.scalarType == expected.scalarType;
+    }
+
+    bool MatchesShaderTextureShape(const Image::Descriptor &desc, const ShaderTextureType &expected) noexcept
+    {
+        return desc.format != PixelFormat::UNDEFINED && MatchesShaderTextureShape(InferImageTextureShape(desc), expected);
+    }
 } // namespace sky::aurora

@@ -26,7 +26,7 @@ namespace sky::aurora {
     private:
         FrameOperationResult EnsureSampler(FrameGraphBuildContext &context);
         FrameOperationResult RunFullscreen(FrameGraphBuildContext    &context,
-                                           const ShaderPtr           &shader,
+                                           ShaderHandle               shader,
                                            const shared::BloomParams &params,
                                            GraphImageHandle           source,
                                            GraphImageHandle           secondary,
@@ -35,15 +35,15 @@ namespace sky::aurora {
                                            Extent2D                   destinationExtent,
                                            const char                *profileLabel);
 
-        ShaderPtr                   prefilter;
-        ShaderPtr                   prefilter32f;
-        ShaderPtr                   downsample;
-        ShaderPtr                   anamorphicBlur;
-        ShaderPtr                   anamorphicCombine;
-        ShaderPtr                   upsample;
-        ShaderPtr                   composite;
-        ShaderPtr                   composite32f;
-        SamplerPtr                  linearSampler;
+        ShaderHandle                prefilter;
+        ShaderHandle                prefilter32f;
+        ShaderHandle                downsample;
+        ShaderHandle                anamorphicBlur;
+        ShaderHandle                anamorphicCombine;
+        ShaderHandle                upsample;
+        ShaderHandle                composite;
+        ShaderHandle                composite32f;
+        SamplerHandle               linearSampler;
         std::optional<RendererInfo> preparedInfo;
     };
 } // namespace sky::aurora

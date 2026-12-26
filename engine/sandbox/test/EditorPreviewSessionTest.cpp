@@ -2,9 +2,12 @@
 #include "SceneAssetFixtures.h"
 
 #include <algorithm>
+#include <array>
 #include <aurora/adaptor/components/DirectLightComponent.h>
 #include <aurora/adaptor/components/StaticMeshComponent.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/resource/MeshBuilder.h>
 #include <framework/application/ModuleManager.h>
 #include <framework/world/TransformComponent.h>
 #include <gtest/gtest.h>
@@ -47,20 +50,37 @@ namespace {
         }
     };
     struct StageSource final : ISceneResourceSource {
-        Uuid                subject = Uuid::Create();
-        AABB                local{{-1.f, 2.f, -2.f}, {3.f, 6.f, 2.f}};
+        std::shared_ptr<RenderResourceHost> host    = RenderResourceHost::Create();
+        Uuid                                subject = Uuid::Create();
+        AABB                                local{{-1.f, 2.f, -2.f}, {3.f, 6.f, 2.f}};
+        std::shared_ptr<RenderResourceHost> GetResourceHost() const noexcept override
+        {
+            return host;
+        }
         std::optional<AABB> MeshBounds(const Uuid &id) const override
         {
             return id == subject ? std::optional{local} : std::nullopt;
         }
-        SceneResourceResult ResolveMesh(const Uuid &id, const Uuid &material, RendererInfo info) override
+        SceneResourceResult ResolveMesh(const Uuid &id, const Uuid &material, RendererInfo) override
         {
             auto                    result = std::make_shared<SceneMeshResources>();
-            const RenderResourceKey meshKey{id, 1, 0, info.deviceEpoch},
-                materialKey{material ? material : SceneLitMaterialId(), 1, 0, info.deviceEpoch};
-            result->parts.push_back({.mesh = {.resource = meshKey}, .material = {.resource = materialKey}});
-            result->payloads.push_back(std::make_shared<const RenderResourcePayload>(RenderResourcePayload{.resource = meshKey}));
-            result->payloads.push_back(std::make_shared<const RenderResourcePayload>(RenderResourcePayload{.resource = materialKey}));
+            const Uuid              matId  = material ? material : SceneLitMaterialId();
+            const RenderResourceKey meshKey{id, 1, 0}, materialKey{matId, 1, 0};
+            const std::array<Vector3, 3>  pos{{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}}};
+            const std::array<uint32_t, 3> idx{0u, 1u, 2u};
+            auto                          built     = MeshBuilder().SetPositions(pos).SetIndices(idx).Build();
+            auto                          meshProxy = host->CreateMeshWithMetadata(std::get<MeshGeometryData>(std::move(built)), id, 1u, 0u);
+            auto                          matProxy  = host->CreateMaterialWithData({}, matId, 1u, 0u);
+            auto                          instProxy = matProxy.GetDefaultInstance();
+            result->parts.push_back({.part           = 0,
+                                     .mesh           = {.resource = meshKey, .bindingRevision = 1u},
+                                     .material       = {.resource = materialKey, .bindingRevision = 1u},
+                                     .meshHandle     = meshProxy.GetHandle(),
+                                     .materialHandle = instProxy.GetHandle()});
+            result->meshes.push_back(std::move(meshProxy));
+            result->materials.push_back(std::move(matProxy));
+            result->materialInstances.push_back(std::move(instProxy));
+            result->lod0SubMeshCount = 1u;
             return result;
         }
     };
@@ -94,8 +114,9 @@ namespace {
     }
     struct PreviewSessions : testing::Test {
         uint32_t              next = 10;
-        UiSnapshotProducer    textures{1};
-        EditorPreviewSessions host{{API::VULKAN, 1}, std::make_shared<EmptySource>(), textures, [this] { return ViewportId{next++, 1}; }};
+        UiSnapshotProducer    textures;
+        EditorPreviewSessions host{RendererInfo{.backend = API::VULKAN}, std::make_shared<EmptySource>(), textures,
+                                   [this] { return ViewportId{next++, 1}; }};
         void                  SetUp() override
         {
             ASSERT_TRUE(host.SetGroundAssets(ScenePrimitiveId(ScenePrimitive::PLANE), SceneLitMaterialId()));
@@ -308,6 +329,10 @@ TEST_F(PreviewSessions, GroundFitsFirstSubjectBoundsOnceAndKeepsAuthoredLighting
         EXPECT_NE(update.id, created.front().id);
     EXPECT_EQ(world->GetActors().size(), 2u);
     EXPECT_EQ(std::get<AssetPreviewStatus>(host.Status(handle)).bounds.size(), 1u);
+    FramePacket steady;
+    steady.sequence = 4;
+    ASSERT_FALSE(host.Append(steady));
+    EXPECT_TRUE(Commands<CreateRenderEntity>(steady).empty());
 }
 
 TEST_F(PreviewSessions, GroundDefaultsCanArriveAfterSessionsExist)

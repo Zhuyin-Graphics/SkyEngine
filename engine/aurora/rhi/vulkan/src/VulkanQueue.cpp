@@ -4,6 +4,7 @@
 
 #include <VulkanQueue.h>
 
+#include "VulkanSync.h"
 #include <VulkanCommandPool.h>
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
@@ -23,10 +24,7 @@ namespace sky::aurora {
     {
     }
 
-    VulkanQueue::~VulkanQueue()
-    {
-        ReleasePendingUploads();
-    }
+    VulkanQueue::~VulkanQueue() = default;
 
     void VulkanQueue::Submit(const SubmitInfo &info)
     {
@@ -52,7 +50,6 @@ namespace sky::aurora {
         }
         if (info.fence && info.fence->GetDevice() != &device)
             return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
-        const auto &fn = device.GetDeviceFn();
 
         std::vector<VkCommandBufferSubmitInfo> cmdInfos;
         cmdInfos.reserve(info.commandBuffers.size());
@@ -63,7 +60,9 @@ namespace sky::aurora {
             cmdInfos.push_back(ci);
         }
 
-        auto buildSemaInfos = [](const std::vector<SemaphoreSubmitInfo> &src) {
+        bool hasTimelineWait   = false;
+        bool hasTimelineSignal = false;
+        auto buildSemaInfos    = [](const std::vector<SemaphoreSubmitInfo> &src, bool &hasTimeline) {
             std::vector<VkSemaphoreSubmitInfo> out;
             out.reserve(src.size());
             for (const auto &s : src) {
@@ -71,16 +70,19 @@ namespace sky::aurora {
                 VkSemaphoreSubmitInfo si   = {};
                 si.sType                   = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
                 si.semaphore               = sema != nullptr ? sema->GetNativeHandle() : VK_NULL_HANDLE;
-                si.value                   = s.value;
-                si.stageMask               = FromPipelineStageFlags2(s.stageMask);
-                si.deviceIndex             = 0;
+                const bool isTimeline      = sema != nullptr && sema->GetType() == SemaphoreType::TIMELINE;
+                if (isTimeline)
+                    hasTimeline = true;
+                si.value       = isTimeline ? s.value : 0u;
+                si.stageMask   = FromPipelineStageFlags2(s.stageMask);
+                si.deviceIndex = 0;
                 out.push_back(si);
             }
             return out;
         };
 
-        auto waitInfos   = buildSemaInfos(info.waitSemaphores);
-        auto signalInfos = buildSemaInfos(info.signalSemaphores);
+        auto waitInfos   = buildSemaInfos(info.waitSemaphores, hasTimelineWait);
+        auto signalInfos = buildSemaInfos(info.signalSemaphores, hasTimelineSignal);
 
         VkSubmitInfo2 submit            = {};
         submit.sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
@@ -96,12 +98,12 @@ namespace sky::aurora {
             fence = static_cast<VulkanFence *>(info.fence)->GetNativeHandle();
         }
 
-        const VkResult result = fn.vkQueueSubmit2(queue, 1, &submit, fence);
+        const VkResult result = VulkanSync::QueueSubmit(device, queue, submit, fence, hasTimelineWait, hasTimelineSignal);
         if (result == VK_SUCCESS)
             return {QueueSubmitStatus::ACCEPTED};
         if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
             return {QueueSubmitStatus::REJECTED, {GpuErrorCode::OUT_OF_MEMORY, result}};
-        return {QueueSubmitStatus::INDETERMINATE, {result == VK_ERROR_DEVICE_LOST ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::NATIVE_ERROR, result}};
+        return {QueueSubmitStatus::REJECTED, {result == VK_ERROR_DEVICE_LOST ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::NATIVE_ERROR, result}};
     }
 
     void VulkanQueue::WaitIdle()

@@ -5,13 +5,12 @@
 #pragma once
 
 #include <aurora/rhi/Core.h>
-#include <aurora/rhi/Resource.h>
 #include <core/template/ReferenceObject.h>
 
 namespace sky::aurora {
     class Device;
 
-    class Sampler : public RefObject, public IDelayReleaseResource {
+    class Sampler : public RefObject {
     public:
         virtual const Device *GetDevice() const noexcept
         {

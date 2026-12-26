@@ -56,6 +56,11 @@ namespace sky::vegetation {
                                          const VegetationRenderConfig  &config,
                                          VegetationCellCullResult      &out) const;
 
+        // Gather near-tier shadow casters by distance only (no camera-frustum cull so off-screen foliage casts shadows).
+        void GatherShadowCandidates(const Vector3                &cameraPos,
+                                    const VegetationRenderConfig &config,
+                                    std::vector<GpuVegetationInstance> &out) const;
+
         // CPU fallback mirror of VegetationCull.slang: per-instance frustum cull, density LOD thinning, and near/far tier split.
         static void CullInstancesCpu(const std::vector<GpuVegetationInstance> &candidates,
                                      const VegetationFrustumPlanes            &frustum,

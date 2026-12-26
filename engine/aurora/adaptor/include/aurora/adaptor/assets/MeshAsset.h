@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include <aurora/resource/Mesh.h>
+#include <aurora/resource/AssetTags.h>
 #include <aurora/resource/Skin.h>
 #include <core/logger/Logger.h>
 #include <core/math/Matrix4.h>

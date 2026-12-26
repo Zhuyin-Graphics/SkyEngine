@@ -1,12 +1,18 @@
 #pragma once
 
-#include <aurora/rdg/DeviceFrameContext.h>
-#include <aurora/rdg/DirectFrameContext.h>
+#include <aurora/backend/BackendTypes.h>
+#include <aurora/rdg/FrameExecutionTypes.h>
+#include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/rhi/Device.h>
+#include <core/environment/Singleton.h>
+
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace sky::aurora {
@@ -21,6 +27,59 @@ namespace sky::aurora {
         virtual FrameGpuProfileResult Read() const = 0;
     };
 
+    // Safely wraps either an owned RefObject ImagePtr or a non-owning SwapChain Image* pinned to its owner.
+    struct FrameImageBacking {
+        ImagePtr                    owned;
+        Image                      *borrowed = nullptr;
+        std::shared_ptr<const void> pin;
+
+        FrameImageBacking() = default;
+        FrameImageBacking(ImagePtr image) noexcept : owned(std::move(image))
+        {
+        }
+        FrameImageBacking(Image *image, std::shared_ptr<const void> owner) noexcept : borrowed(image), pin(std::move(owner))
+        {
+        }
+
+        Image *Get() const noexcept
+        {
+            return owned ? owned.Get() : borrowed;
+        }
+        bool IsBorrowed() const noexcept
+        {
+            return !owned && borrowed != nullptr;
+        }
+        explicit operator bool() const noexcept
+        {
+            return Get() != nullptr;
+        }
+        Image *operator->() const noexcept
+        {
+            return Get();
+        }
+    };
+
+    // Resolved native RHI objects for one compiled FrozenFrameGraph.
+    struct ResolvedFrameGraphHandles {
+        std::vector<BufferPtr>                                                             buffers;
+        std::vector<FrameImageBacking>                                                     images;
+        std::unordered_map<ShaderHandle, ShaderPtr, BackendHandleHash<ShaderHandleTag>>    shaders;
+        std::unordered_map<SamplerHandle, SamplerPtr, BackendHandleHash<SamplerHandleTag>> samplers;
+        std::vector<std::shared_ptr<const void>>                                           pins;
+
+        Shader *FindShader(ShaderHandle handle) const noexcept
+        {
+            const auto it = shaders.find(handle);
+            return it == shaders.end() ? nullptr : it->second.Get();
+        }
+
+        Sampler *FindSampler(SamplerHandle handle) const noexcept
+        {
+            const auto it = samplers.find(handle);
+            return it == samplers.end() ? nullptr : it->second.Get();
+        }
+    };
+
     struct FrameRecordingInputs {
         FrameGraphReceipt                            receipt;
         std::vector<CommandBuffer *>                 commands;
@@ -31,17 +90,11 @@ namespace sky::aurora {
         std::shared_ptr<const FrameGpuProfileReader> profile;
         FrameGraphTelemetry                          telemetry;
         std::function<void()>                        onAccepted;
-        std::function<void()>                        onIndeterminate;
     };
     using CommandAllocationResult = std::variant<FrameError, CommandBuffer *>;
     using FrameRecordResult       = std::variant<FrameError, std::unique_ptr<RecordedFrame>>;
 
-    struct FrameBufferStorage {
-        BufferPtr buffer;
-        uint8_t  *mapped = nullptr;
-    };
-    using FrameBufferStorageResult = std::variant<FrameError, FrameBufferStorage>;
-    // Checked linear ranges have no frame counter; the owner resets them only after lease retirement.
+    // Checked linear ranges have no frame counter; the owner resets them only after slot retirement.
     std::optional<uint64_t> FrameRangeOffset(uint64_t cursor, uint64_t capacity, uint64_t size, uint64_t alignment) noexcept;
 
     struct FrameResourceBindings;
@@ -52,11 +105,41 @@ namespace sky::aurora {
                                            const FrameResourceBindings   &bindings,
                                            const FrameTransientPoolStats &poolStats,
                                            FrameGraphTelemetry           &out) noexcept;
+
+    // Cross-DLL process-wide nonzero 16-bit tag allocator for IFrameContext slot ownership checks.
+    class FrameContextTagCounter final : public sky::Singleton<FrameContextTagCounter> {
+    public:
+        uint16_t Next() noexcept
+        {
+            for (;;) {
+                const uint16_t tag = static_cast<uint16_t>(counter.fetch_add(1u, std::memory_order_relaxed) & 0xFFFFu);
+                if (tag != 0u) {
+                    return tag;
+                }
+            }
+        }
+
+    private:
+        std::atomic_uint32_t counter{1u};
+    };
+
+    inline uint16_t AllocateFrameContextTag() noexcept
+    {
+        return FrameContextTagCounter::Get()->Next();
+    }
+
+    constexpr uint16_t UnpackSlotContextTag(uint64_t packedGeneration) noexcept
+    {
+        return static_cast<uint16_t>(packedGeneration >> 48u);
+    }
+
     struct FramePlanLease {
         CompiledFrameIdentity                    identity;
         std::shared_ptr<const uint8_t>           borrower;
         std::shared_ptr<const FrameStateChanges> states;
+        const void                              *ownerState = nullptr;
     };
+
     struct BackendCompilePlan {
         std::unique_ptr<BackendCompiledFrame> plan;
         const FrozenFrameGraph               *graph     = nullptr;
@@ -65,103 +148,5 @@ namespace sky::aurora {
         FramePlanLease                       *reservation = nullptr;
     };
     using BackendCompileResult = std::variant<FrameError, FrameNoWork, BackendCompilePlan>;
-
-    // Standalone fence-ring context for direct (non-RDG) submission; waits for GPU idle on teardown.
-    DirectFrameContext *CreateRingDirectFrameContext(Device                           *device,
-                                                     const DeviceFrameContextInitInfo &info,
-                                                     std::function<void(uint32_t)>     onBeginSlot = {}) noexcept;
-
-    // Backend-internal slot storage; compilation and native encoding policy remain in each backend.
-    class BackendFrameContext : public DeviceFrameContext {
-    public:
-        BackendFrameContext();
-        ~BackendFrameContext() override;
-        BackendFrameContext(const BackendFrameContext &)            = delete;
-        BackendFrameContext &operator=(const BackendFrameContext &) = delete;
-
-        template <typename T, typename D>
-        static DeviceFrameContext *Create(D *device, const DeviceFrameContextInitInfo &info) noexcept
-        {
-            auto context = std::make_unique<T>(device);
-            return context->Init(device, info) ? context.release() : nullptr;
-        }
-
-        FrameContextIdentity GetIdentity() const noexcept override;
-        BeginSlotResult      TryBeginSlot() noexcept override;
-        std::variant<FrameError, uint64_t>
-        AvailableFrameBufferBytes(const DeviceFrameLease &, FrameBufferKind, uint64_t alignment = 1) const override;
-        FrameBufferAllocation
-                             WriteFrameBuffer(const DeviceFrameLease &, FrameBufferKind, std::span<const std::byte>, uint64_t alignment = 1) override;
-        FrameCompileResult   Compile(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>) override;
-        FrameDispatchResult  Dispatch(std::unique_ptr<BackendCompiledFrame> &) override;
-        FrameCollectResult   TryCollect(const EncodingTicket &) override;
-        FrameOperationResult Cancel(const EncodingTicket &) override;
-        FrameSubmitResult    Submit(std::unique_ptr<RecordedFrame> &) noexcept override;
-        FrameSubmitResult    Submit(std::unique_ptr<RecordedFrame> &, const FrameSubmissionSync &) noexcept override;
-        FrameOperationResult DiscardUnsubmitted(const DeviceFrameLease &) noexcept override;
-        size_t               PollCompleted(std::span<FrameCompletion>) noexcept override;
-
-        FrameOperationResult        TrackResource(FrameResource, FrameResourceBoundaryState) override;
-        FrameResourceTrackingResult TrackOwnedResource(FrameResource, FrameResourceBoundaryState) override;
-        FrameResourceStateResult    GetResourceState(const FrameResource &) const override;
-        FrameOperationResult        UntrackResource(const FrameResource &) override;
-        void                        SetEncodingWakeup(std::function<void()>) override;
-
-        // Internal hand-off from the backend encoder; ordinals are unique within the active lease.
-        virtual CommandAllocationResult AllocateCommand(const DeviceFrameLease &, uint32_t ordinal) noexcept;
-        virtual FrameRecordResult       FinishRecording(const DeviceFrameLease &, FrameRecordingInputs inputs) noexcept;
-
-    protected:
-        virtual bool InitBackend(const DeviceFrameContextInitInfo &)
-        {
-            return true;
-        }
-        virtual FrameOperationResult ResetLeaseResources(uint32_t) noexcept
-        {
-            return FrameOperationComplete{};
-        }
-        virtual FrameBufferStorageResult CreateFrameBuffer(const Buffer::Descriptor &)
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        virtual void BeginCompileTransaction(const DeviceFrameLease &) noexcept
-        {
-        }
-        virtual std::optional<FrameError> RollbackCompileTransaction(const DeviceFrameLease &) noexcept
-        {
-            return {};
-        }
-        virtual BackendCompileResult CompileGraph(const DeviceFrameLease &, std::shared_ptr<const FrozenFrameGraph>)
-        {
-            return FrameError{FrameErrorCode::UNSUPPORTED};
-        }
-        FrameBufferAllocation AllocateScratch(const DeviceFrameLease &, uint64_t size, uint64_t alignment);
-        uint64_t              GetScratchCursor(const DeviceFrameLease &) const noexcept;
-        void                  RestoreScratchCursor(const DeviceFrameLease &, uint64_t) noexcept;
-        FrameOperationResult  ValidateCompileLease(const DeviceFrameLease &) const noexcept;
-        bool                                     MatchesIssuedPlan(const std::unique_ptr<BackendCompiledFrame> &) const noexcept;
-        void                                     ClearIssuedPlan() noexcept;
-        FrameOperationResult                     ValidateCancelTicket(const EncodingTicket &) const noexcept;
-        std::variant<FrameError, FramePlanLease> ReservePlan(const DeviceFrameLease &,
-                                                             const FrozenFrameGraph &,
-                                                             const FrameResourceBindings &,
-                                                             std::span<const ImageContentSnapshot>) noexcept;
-        FrameOperationResult                     ValidatePlan(const FramePlanLease &) const noexcept;
-        FrameDispatchResult                      BeginEncoding(const FramePlanLease &) noexcept;
-        CommandAllocationResult                  AllocatePlanCommand(const FramePlanLease &, uint32_t ordinal) noexcept;
-        FrameRecordResult                        FinishPlanRecording(const FramePlanLease &, FrameRecordingInputs) noexcept;
-        void                                     PublishEncoding(const EncodingTicket &, FrameRecordResult) noexcept;
-        void                                     PublishCancelledEncoding(const EncodingTicket &) noexcept;
-        void                                     ObserveFailure(const FrameError &) noexcept;
-        std::function<void()>                    GetEncodingWakeup() const;
-
-    private:
-        FrameBufferAllocation   AllocateBuffer(const DeviceFrameLease &, uint32_t kind, uint64_t size, uint64_t alignment);
-        bool                    Init(Device *, const DeviceFrameContextInitInfo &);
-        CommandAllocationResult Allocate(const DeviceFrameLease &, uint32_t ordinal) noexcept;
-        FrameRecordResult       Record(const DeviceFrameLease &, FrameRecordingInputs, const FramePlanLease *) noexcept;
-        struct State;
-        std::unique_ptr<State> state;
-    };
 
 } // namespace sky::aurora

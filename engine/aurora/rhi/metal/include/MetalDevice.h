@@ -8,12 +8,13 @@
 #include <array>
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
+#include <core/async/ThreadPool.h>
 #include <memory>
 
 namespace sky::aurora {
 
     class MetalInstance;
-    class MetalBlitHelper;
+    class MetalBindlessTable;
     class FrameTransientPool;
 
     struct MetalThreadContext : ThreadContext {
@@ -35,14 +36,9 @@ namespace sky::aurora {
         Fence     *CreateFence(const Fence::Descriptor &desc) override;
         Semaphore *CreateSema(const Semaphore::Descriptor &desc) override;
 
-        Buffer          *CreateBuffer(const Buffer::Descriptor &desc) override;
-        Image           *CreateImage(const Image::Descriptor &desc) override;
-        Sampler         *CreateSampler(const Sampler::Descriptor &desc) override;
-        ResourceGroup   *CreateResourceGroup(const ResourceGroup::Descriptor &desc) override;
-        DescriptorHeap  *CreateDescriptorHeap(const DescriptorHeap::Descriptor &desc) override
-        {
-            return nullptr;
-        }
+        Buffer    *CreateBuffer(const Buffer::Descriptor &desc) override;
+        Image     *CreateImage(const Image::Descriptor &desc) override;
+        Sampler   *CreateSampler(const Sampler::Descriptor &desc) override;
         SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) override;
 
         ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
@@ -52,8 +48,8 @@ namespace sky::aurora {
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
-        DeviceFrameContext *CreateFrameContext(const DeviceFrameContextInitInfo &info) override;
-        DirectFrameContext *CreateDirectFrameContext(const DeviceFrameContextInitInfo &info) override;
+        std::variant<FrameError, std::unique_ptr<IRenderBackend>>
+        CreateRenderBackend(const RenderBackendInit &init = {}) override;
 
         TransientMemoryRequirements GetTransientBufferMemoryRequirements(const Buffer::Descriptor &desc) const override;
         TransientMemoryRequirements GetTransientImageMemoryRequirements(const Image::Descriptor &desc) const override;
@@ -62,6 +58,36 @@ namespace sky::aurora {
         Image                      *CreateAliasingImage(TransientMemoryHeap &heap, uint64_t offset, const Image::Descriptor &desc) override;
         bool                        SetTransientAliasingMode(TransientAliasingMode mode) override;
         TransientAliasingMode       GetTransientAliasingMode() const override;
+
+        std::variant<FrameError, BindlessHandle> RegisterBindlessImage(Image *image, BindlessResourceKind kind) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessBuffer(Buffer *buffer, BindlessResourceKind kind, uint64_t offset = 0, uint64_t range = 0) override;
+        std::variant<FrameError, BindlessHandle> RegisterBindlessSampler(Sampler *sampler) override;
+        FrameOperationResult                     UnregisterBindless(BindlessHandle handle) override;
+        MetalBindlessTable       *GetBindlessTable() noexcept
+        {
+            return bindlessTable.get();
+        }
+        const MetalBindlessTable *GetBindlessTable() const noexcept
+        {
+            return bindlessTable.get();
+        }
+
+        bool SupportsDepthStencilResolve() const noexcept
+        {
+            return supportsDepthStencilResolve;
+        }
+        uint8_t GetSupportedDepthResolveModeMask() const noexcept
+        {
+            return supportedDepthResolveModeMask;
+        }
+        bool SupportsResidencySet() const noexcept
+        {
+            return supportsResidencySet;
+        }
+        void *GetSharedEventListener() const noexcept
+        {
+            return sharedEventListener;
+        }
 
         Queue       *GetQueue(QueueType type) override;
         CommandPool *CreateCommandPool(QueueType type) override;
@@ -78,12 +104,6 @@ namespace sky::aurora {
             return instance;
         }
 
-        // render-based blit / resolve-pass helper (Metal has no native
-        // filtered blit or explicit resolve on the blit encoder)
-        MetalBlitHelper *GetBlitHelper() const
-        {
-            return blitHelper.get();
-        }
         FrameTransientPool &GetTransientPool() const
         {
             return *transientPool;
@@ -108,10 +128,14 @@ namespace sky::aurora {
         void WaitIdle() const override;
 
         MetalInstance &instance;
-        void          *metalDevice = nullptr;
+        void          *metalDevice         = nullptr;
+        void          *sharedEventListener = nullptr; // owned MTLSharedEventListener
+        bool           supportsDepthStencilResolve   = false;
+        uint8_t        supportedDepthResolveModeMask = 0u;
+        bool           supportsResidencySet          = false;
 
         std::array<std::unique_ptr<MetalQueue>, 3> queues; // by QueueType
-        std::unique_ptr<MetalBlitHelper>           blitHelper;
+        std::unique_ptr<MetalBindlessTable>        bindlessTable;
         std::unique_ptr<FrameTransientPool>        transientPool;
         FramePipelineCache                         pipelineCache;
         FrameComputePipelineCache                  computePipelineCache;

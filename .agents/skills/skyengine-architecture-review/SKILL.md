@@ -103,7 +103,7 @@ Current Aurora production integration uses `RenderSceneBridge` / owned `FramePac
 
 - render-side state lives in registered render features or scene bridges owned by the rendering subsystem, never directly on gameplay components
 - gameplay/world extraction produces immutable, value-only `FramePacket` snapshots (no live World/component/session pointers)
-- GPU resources and submitted frames follow explicit `DeviceFrameContext` lease and retirement boundaries
+- GPU resources and submitted frames follow explicit `IRenderBackend` (`BackendFrameSlot`) lease and retirement boundaries
 - renderer implementations sit behind interfaces and degrade/switch explicitly based on capability/configuration
 
 Do not reintroduce the retired `RenderScene` / `RenderGraph` API for new features. Review each consumer against its actual production lifecycle.

@@ -199,7 +199,8 @@ namespace sky::editor {
                     startup.screenshotFrame = frame;
                 }
             }
-            startup.play = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--play"; });
+            startup.play = std::any_of(args.args.begin(), args.args.end(),
+                                       [](const char *arg) { return arg != nullptr && std::string_view(arg) == "--play"; });
             startup.quitAfterScreenshot = result.count("quit-after-screenshot") != 0u;
             const auto readCount        = [&](const char *name, uint32_t minimum, uint32_t &output) {
                 if (result.count(name) == 0u)
@@ -421,8 +422,9 @@ namespace sky::editor {
         // The separate preview window is not created: the design makes the
         // preview a docked panel by default (floating/tear-out is reserved), and
         // docking is not implemented yet, so no standalone window is opened.
-        const bool renderPass =
-            std::any_of(args.args.begin(), args.args.end(), [](const char *arg) { return std::string_view(arg) == "--aurora-vulkan-render-pass"; });
+        const bool renderPass = std::any_of(args.args.begin(), args.args.end(), [](const char *arg) {
+            return arg != nullptr && std::string_view(arg) == "--aurora-vulkan-render-pass";
+        });
         sky::aurora::VulkanConfig vulkanConfig;
         vulkanConfig.dynamicRendering = !renderPass;
         FileSystemPtr shaderBundle;
@@ -530,7 +532,6 @@ namespace sky::editor {
             sample.rasterPasses            = t.rasterPasses;
             sample.computePasses           = t.computePasses;
             sample.copyPasses              = t.copyPasses;
-            sample.customPasses            = t.customPasses;
             sample.drawCalls               = t.drawCalls;
             sample.computeDispatches       = t.computeDispatches;
             sample.barriers                = t.barriers;

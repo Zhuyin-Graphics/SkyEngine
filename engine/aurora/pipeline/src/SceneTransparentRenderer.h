@@ -7,6 +7,7 @@
 
 namespace sky::aurora {
     struct ShaderResources;
+    struct PipelineSceneDraw;
 
     namespace shared {
         struct TransparentPassParams;
@@ -17,10 +18,10 @@ namespace sky::aurora {
         void PrepareSceneCopy(FrameFeaturePrepareContext &context, const ShaderResources &shaders);
         std::variant<FrameError, GraphImageHandle>
                                                CopySceneColor(FrameGraphBuildContext &context, GraphImageHandle source, Extent2D extent, PixelFormat sourceFormat);
-        std::variant<FrameError, SamplerPtr>   EnsureColorSampler(FrameGraphBuildContext &context);
+        std::variant<FrameError, SamplerHandle> EnsureColorSampler(FrameGraphBuildContext &context);
         void                                   Reset();
 
-        static void                 SortDrawsBackToFront(std::span<ResolvedRasterDraw> draws, const Vector3 &cameraPosition);
+        static void                 SortDrawsBackToFront(std::span<PipelineSceneDraw> draws, const Vector3 &cameraPosition);
         static FrameOperationResult BuildPassParams(const FrameRenderTarget       &target,
                                                     const PreparedViewData        &view,
                                                     API                            backend,
@@ -28,9 +29,9 @@ namespace sky::aurora {
                                                     shared::TransparentPassParams &out);
 
     private:
-        ShaderPtr                   sceneCopyShader;
+        ShaderHandle                sceneCopyShader;
         std::optional<FrameError>   sceneCopyError;
-        SamplerPtr                  colorSampler;
+        SamplerHandle               colorSampler;
         std::optional<RendererInfo> preparedInfo;
     };
 } // namespace sky::aurora

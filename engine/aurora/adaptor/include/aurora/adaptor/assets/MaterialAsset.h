@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <aurora/resource/Material.h>
+#include <aurora/resource/AssetTags.h>
 #include <aurora/resource/MaterialSchema.h>
 #include <aurora/shader/ShaderRef.h>
 #include <core/math/Matrix4.h>
@@ -15,8 +15,10 @@
 #include <framework/asset/Asset.h>
 #include <framework/serialization/BinaryArchive.h>
 
+#include <bit>
 #include <cstdint>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -98,7 +100,7 @@ namespace sky::aurora {
             s.alphaBlendOp = static_cast<BlendOp>(alphaBlendOp);
         }
 
-        inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialRenderState &rs)
+        inline void SaveRenderState(BinaryOutputArchive &ar, const MaterialAssetRenderState &rs)
         {
             // DepthStencil (field-wise: the structs carry padding / bools and
             // must not be raw-copied).
@@ -134,7 +136,7 @@ namespace sky::aurora {
             ar.SaveValue(rs.alphaToCoverage);
         }
 
-        inline void LoadRenderState(BinaryInputArchive &ar, MaterialRenderState &rs)
+        inline void LoadRenderState(BinaryInputArchive &ar, MaterialAssetRenderState &rs)
         {
             uint32_t compareOp = 0;
             ar.LoadValue(rs.depthStencil.depthTest);
@@ -313,7 +315,7 @@ namespace sky::aurora {
         std::string                       tag;
         ShaderTechnique                   program;
         std::vector<ShaderParameterAlias> aliases;
-        MaterialRenderState               renderState;
+        MaterialAssetRenderState          renderState;
 
         void Save(BinaryOutputArchive &ar) const
         {
@@ -530,10 +532,39 @@ namespace sky::aurora {
     };
     class ShaderFileSystem;
     struct ShaderResources;
-    bool AppendMaterialShaderOptions(const ShaderVariantSchema            &schema,
-                                     std::span<const MaterialPropertyData> properties,
-                                     ShaderVariant                        &values,
-                                     std::string                          &error);
+    inline bool AppendMaterialShaderOptions(const ShaderVariantSchema            &schema,
+                                            std::span<const MaterialPropertyData> properties,
+                                            ShaderVariant                        &values,
+                                            std::string                          &error)
+    {
+        auto candidate = values;
+        for (const auto &property : properties) {
+            const auto *option = schema.FindEntry(Name(property.name.c_str()));
+            if (!option || option->domain != ShaderVariantDomain::SHADER) {
+                continue;
+            }
+            ShaderVariantEntry value{option->key};
+            if (const auto *v = std::get_if<bool>(&property.value)) {
+                value.type  = ShaderVariantType::BOOL;
+                value.value = *v ? 1u : 0u;
+            } else if (const auto *v = std::get_if<int32_t>(&property.value)) {
+                value.type  = ShaderVariantType::INT32;
+                value.value = std::bit_cast<uint32_t>(*v);
+            } else if (const auto *v = std::get_if<uint32_t>(&property.value)) {
+                value.value = *v;
+            } else {
+                error = "Material option requires bool/int32/uint32: " + property.name;
+                return false;
+            }
+            if (!MaterialPropertyValueMatches(property.type, property.value) || !ValidateShaderVariantValue(*option, value)) {
+                error = "Material option type or value does not match its declaration: " + property.name;
+                return false;
+            }
+            candidate.entries.push_back(value);
+        }
+        values = std::move(candidate);
+        return true;
+    }
     bool ResolveMaterialDefinition(const MaterialAssetData &, const ShaderResources &, API, MaterialDefinitionData &, std::string &);
     bool ResolveMaterialDefinition(const MaterialAssetData &, ShaderFileSystem &, API, IFileSystem *, MaterialDefinitionData &, std::string &);
     std::optional<MaterialPropertyData> MaterialDefaultValue(const MaterialKey &);

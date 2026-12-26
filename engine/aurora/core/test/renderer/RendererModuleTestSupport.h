@@ -8,11 +8,11 @@
 #include <aurora/adaptor/assets/MaterialAsset.h>
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
 #include <aurora/adaptor/components/AuroraComponentData.h>
-#include <aurora/adaptor/renderer/RendererHost.h>
-#include <aurora/adaptor/renderer/SceneAssetSource.h>
+#include <aurora/renderer/RendererHost.h>
+#include <aurora/adaptor/renderer/AssetResourceFeeder.h>
 #include <aurora/pipeline/SceneHighlight.h>
 #include <aurora/pipeline/SceneRenderFeature.h>
-#include <aurora/rdg/DeviceFrameContext.h>
+#include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <aurora/renderer/IRenderFeature.h>

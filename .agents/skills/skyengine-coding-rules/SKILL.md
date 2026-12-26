@@ -516,7 +516,7 @@ registration, or serialization that another component already performs is a red 
     `Load()` focused on structural and memory safety (schema version, stream truncation, bounded container
     allocation counts against OOM, and variant/table discriminators). Do **not** layer redundant per-field
     business/enum validation (such as `BlendState` or `StencilState` fields) in cooked binary deserializers
-    or downstream runtime consumers (`SceneAssetSource`, render bridges); validate once at authoring/cook.
+    or downstream runtime consumers (`AssetResourceFeeder`, render bridges); validate once at authoring/cook.
 - Sparse enums and bit flags require an explicit membership check or valid-bit mask at untrusted boundaries.
   A supported subset uses explicit members; enum range validity does not establish backend capability support.
 - Do not replace the last member with a literal or `END - 1`. Use the exclusive boundary directly.

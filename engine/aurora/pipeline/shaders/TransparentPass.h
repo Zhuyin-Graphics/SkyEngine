@@ -12,13 +12,13 @@
     F(T, FLOAT4, screenParams)                                                                                                                       \
     F(T, FLOAT4, projParams)
 
-// Bindings (1, 29..31) avoid SceneLighting (1..3), SceneEnvironment (4..11), and SceneGi (12..28).
+// Independent Pass Set 1 bindings (0..3) for transparent and refractive materials.
 // Shaders sample D32 gSceneDepth with GlobalBlock's gPointClampSampler (NEAREST) for cross-backend compatibility.
 #define AURORA_TRANSPARENT_PASS_RESOURCES(R)                                                                                                         \
     R(UNIFORM, TransparentPassParams, gTransparentPass, 1, 0, AURORA_TRANSPARENT_PASS_FIELDS)                                                        \
-    R(TEXTURE, TEXTURE2D, FLOAT4, gSceneColor, 1, 29)                                                                                                \
-    R(TEXTURE, TEXTURE2D, FLOAT, gSceneDepth, 1, 30)                                                                                                 \
-    R(SAMPLER, REGULAR, gSceneColorSampler, 1, 31)
+    R(TEXTURE, TEXTURE2D, FLOAT4, gSceneColor, 1, 1)                                                                                                 \
+    R(TEXTURE, TEXTURE2D, FLOAT, gSceneDepth, 1, 2)                                                                                                  \
+    R(SAMPLER, REGULAR, gSceneColorSampler, 1, 3)
 
 AURORA_SHADER_PASS(sky::aurora::shared, TransparentPass, AURORA_TRANSPARENT_PASS_RESOURCES)
 

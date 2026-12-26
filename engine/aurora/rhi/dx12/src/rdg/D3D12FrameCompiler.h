@@ -9,14 +9,13 @@
 #include <D3D12PipelineState.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
 #include <common/FrameContext.h>
-#include <optional>
 #include <variant>
 
 namespace sky::aurora {
     class D3D12Device;
-    class D3D12DeviceFrameContext;
-    class D3D12CommandBuffer;
+    class D3D12FrameContext;
     struct D3D12Functions;
+
     struct D3D12GraphDraw {
         CounterPtr<D3D12GraphicsPipeline>     pipeline;
         CmdDrawLinear                         command;
@@ -38,7 +37,11 @@ namespace sky::aurora {
         };
         std::vector<DescriptorTable> tables;
         std::vector<UniformAddress>  uniforms;
+        FramePushConstants           pushConstants;
+        uint32_t                     pushConstantRootParam = INVALID_INDEX;
+        uint32_t                     pushConstantDwords    = 0;
     };
+
     struct D3D12RasterScope {
         uint32_t                                                       targetCount = 0;
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, MAX_COLOR_ATTACHMENTS> targets{};
@@ -51,20 +54,24 @@ namespace sky::aurora {
         float                                                          depthClear    = 1.f;
         bool                                                           depthReadOnly = false;
     };
+
     struct D3D12ClearSubresource {
         D3D12_CPU_DESCRIPTOR_HANDLE handle{};
         bool                        isDepth = false;
         ClearValue                  color{};
         float                       depth = 1.f;
     };
+
     struct D3D12ClearStep {
         std::vector<D3D12ClearSubresource> clears;
     };
+
     struct D3D12BufferCopyStep {
         ID3D12Resource *source       = nullptr;
         ID3D12Resource *destination  = nullptr;
         uint64_t        sourceOffset = 0, destinationOffset = 0, size = 0;
     };
+
     struct D3D12ImageCopyStep {
         ID3D12Resource                    *buffer = nullptr;
         ID3D12Resource                    *image  = nullptr;
@@ -79,40 +86,45 @@ namespace sky::aurora {
         bool                               upload      = false;
         bool                               direct      = false;
     };
+
     struct D3D12ColorResolveStep {
         ID3D12Resource *source = nullptr, *destination = nullptr;
         uint32_t        sourceSubresource = 0, destinationSubresource = 0;
         DXGI_FORMAT     format = DXGI_FORMAT_UNKNOWN;
     };
+
     struct D3D12RasterFragment {
         uint32_t scope = 0, firstDraw = 0, drawCount = 0;
     };
+
     struct D3D12DepthResolveStep : D3D12ColorResolveStep {
         D3D12_RESOLVE_MODE mode = D3D12_RESOLVE_MODE_MIN;
     };
+
     struct D3D12DescriptorTable {
         uint32_t                    root;
         D3D12_GPU_DESCRIPTOR_HANDLE descriptor;
     };
+
     struct D3D12UniformAddress {
         uint32_t                  root;
         D3D12_GPU_VIRTUAL_ADDRESS address;
         ShaderNativeCategory      category = ShaderNativeCategory::CBV;
     };
+
     struct D3D12ComputeStep {
         CounterPtr<D3D12ComputePipeline>  pipeline;
         std::vector<D3D12DescriptorTable> tables;
         std::vector<D3D12UniformAddress>  uniforms;
+        FramePushConstants                pushConstants;
+        uint32_t                          pushConstantRootParam = INVALID_INDEX;
+        uint32_t                          pushConstantDwords    = 0;
         uint32_t                          groupsX = 1, groupsY = 1, groupsZ = 1;
         ID3D12Resource                   *indirect = nullptr;
         ComPtr<ID3D12CommandSignature>    indirectSignature;
         uint64_t                          indirectOffset = 0;
     };
-    struct D3D12CustomStep {
-        std::shared_ptr<const FrameCustomPassEncoder> encoder;
-        std::vector<Image *>                          images;
-        std::vector<Buffer *>                         buffers;
-    };
+
     struct D3D12EncodeTask {
         uint32_t                            logicalPass = 0;
         bool                                profileCopy = false;
@@ -126,32 +138,39 @@ namespace sky::aurora {
                      D3D12RasterFragment,
                      D3D12ColorResolveStep,
                      D3D12DepthResolveStep,
-                     D3D12ComputeStep,
-                     D3D12CustomStep>
+                     D3D12ComputeStep>
                                             operation;
         std::vector<D3D12_RESOURCE_BARRIER> after;
         std::vector<D3D12_RESOURCE_BARRIER> initializeImages;
     };
+
     struct D3D12RecordBatch {
-        uint32_t firstTask       = 0;
-        uint32_t taskCount       = 0;
-        bool     coordinatorOnly = false;
+        uint32_t firstTask = 0;
+        uint32_t taskCount = 0;
     };
+
     class D3D12FrameEncoder final {
     public:
-        void EncodeParallelBatch(const D3D12Functions &,
-                                 ID3D12GraphicsCommandList *,
-                                 ID3D12GraphicsCommandList1 *,
-                                 const D3D12RecordBatch &) const noexcept;
-        std::optional<FrameError> EncodeCoordinatorBatch(const D3D12Functions &,
-                                                         D3D12CommandBuffer &,
-                                                         ID3D12GraphicsCommandList *,
-                                                         ID3D12GraphicsCommandList1 *,
-                                                         const D3D12RecordBatch &) const noexcept;
-        std::optional<FrameError> EncodeSerial(const D3D12Functions &,
-                                               D3D12CommandBuffer &,
-                                               ID3D12GraphicsCommandList *,
-                                               ID3D12GraphicsCommandList1 *) const noexcept;
+        void Reset() noexcept
+        {
+            requiresDepthResolve = false;
+            profileHeap          = nullptr;
+            profileReadback      = nullptr;
+            profilePasses.clear();
+            tasks.clear();
+            batches.clear();
+            scopes.clear();
+            renderTargets.Reset();
+            depthTargets.Reset();
+            resources.Reset();
+            samplers.Reset();
+        }
+
+        void EncodeBatch(const D3D12Functions &,
+                         ID3D12GraphicsCommandList *,
+                         ID3D12GraphicsCommandList1 *,
+                         const D3D12RecordBatch &) const noexcept;
+
         bool                          requiresDepthResolve = false;
         ID3D12QueryHeap              *profileHeap          = nullptr;
         ID3D12Resource               *profileReadback      = nullptr;
@@ -164,6 +183,7 @@ namespace sky::aurora {
         ComPtr<ID3D12DescriptorHeap>  resources;
         ComPtr<ID3D12DescriptorHeap>  samplers;
     };
+
     class D3D12CompiledFrame final : public BackendCompiledFrame {
     public:
         CompiledFrameIdentity GetIdentity() const noexcept override
@@ -176,21 +196,26 @@ namespace sky::aurora {
         std::vector<uint32_t>                   livePasses;
         std::vector<ImageContentSnapshot>       finalImageContents;
         std::unique_ptr<D3D12FrameEncoder>      encoder;
-        bool                                    coordinatorOnly = false;
-        uint32_t                                elidedStoreOps  = 0;
+        uint32_t                                elidedStoreOps          = 0;
+        uint32_t                                nativeObjectsCreated    = 0;
+        uint64_t                                bindingGroupCacheHits   = 0;
+        uint64_t                                bindingGroupCacheMisses = 0;
     };
+
     using D3D12CompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<D3D12CompiledFrame>>;
+
     class D3D12FrameCompiler final {
     public:
-        D3D12FrameCompiler(D3D12Device &device, D3D12DeviceFrameContext &context, DeviceFrameLease lease)
-            : device(device), context(context), lease(lease)
+        D3D12FrameCompiler(D3D12Device &device, D3D12FrameContext &context, BackendFrameSlot slot, const ResolvedFrameGraphHandles &resolved)
+            : device(device), context(context), slot(slot), resolved(resolved)
         {
         }
         D3D12CompileResult Compile(std::shared_ptr<const FrozenFrameGraph>);
 
     private:
-        D3D12Device             &device;
-        D3D12DeviceFrameContext &context;
-        DeviceFrameLease         lease;
+        D3D12Device                     &device;
+        D3D12FrameContext               &context;
+        BackendFrameSlot                 slot;
+        const ResolvedFrameGraphHandles &resolved;
     };
 } // namespace sky::aurora

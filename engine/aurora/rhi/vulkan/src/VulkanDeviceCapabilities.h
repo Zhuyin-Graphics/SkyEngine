@@ -38,6 +38,56 @@ namespace sky::aurora {
         return true;
     }
 
+    inline bool NegotiateVulkanDescriptorIndexing(PFN_vkGetPhysicalDeviceFeatures2           query,
+                                                  VkPhysicalDevice                           gpu,
+                                                  uint32_t                                   apiVersion,
+                                                  std::span<const VkExtensionProperties>     extensions,
+                                                  VkPhysicalDeviceDescriptorIndexingFeatures &feature,
+                                                  std::vector<const char *>                 &enabled)
+    {
+        feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+        if (!query || apiVersion < VK_API_VERSION_1_1)
+            return false;
+        const bool core12 = apiVersion >= VK_API_VERSION_1_2;
+        if (!core12 && (!HasVulkanDeviceExtension(extensions, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) ||
+                        !HasVulkanDeviceExtension(extensions, VK_KHR_MAINTENANCE_3_EXTENSION_NAME))) {
+            return false;
+        }
+        VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        queried.pNext = &feature;
+        query(gpu, &queried);
+        const bool supported = feature.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+                               feature.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+                               feature.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE &&
+                               feature.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+                               feature.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
+                               feature.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE &&
+                               feature.descriptorBindingUpdateUnusedWhilePending == VK_TRUE &&
+                               feature.descriptorBindingPartiallyBound == VK_TRUE &&
+                               feature.runtimeDescriptorArray == VK_TRUE;
+        if (!supported) {
+            feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+            return false;
+        }
+        // Keep only the required descriptor indexing bits enabled.
+        VkPhysicalDeviceDescriptorIndexingFeatures minimal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+        minimal.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
+        minimal.shaderStorageImageArrayNonUniformIndexing    = VK_TRUE;
+        minimal.shaderStorageBufferArrayNonUniformIndexing   = VK_TRUE;
+        minimal.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        minimal.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+        minimal.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+        minimal.descriptorBindingUpdateUnusedWhilePending    = VK_TRUE;
+        minimal.descriptorBindingPartiallyBound              = VK_TRUE;
+        minimal.runtimeDescriptorArray                       = VK_TRUE;
+        feature                                              = minimal;
+        if (!core12) {
+            enabled.push_back(VK_KHR_MAINTENANCE_3_EXTENSION_NAME);
+            enabled.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+        }
+        return true;
+    }
+
     struct VulkanDeviceNegotiation {
         VkPhysicalDeviceFeatures2                    core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         VkPhysicalDeviceFeatures                     enabledCore{};
@@ -49,12 +99,13 @@ namespace sky::aurora {
         VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR localRead{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 #endif
-        std::vector<const char *>                    extensions;
-        bool                                         renderPass2               = false;
-        bool                                         dynamicRendering          = false;
-        bool                                         dynamicRenderingSupported = false;
-        bool                                         dynamicRenderingLocalRead = false;
-        bool                                         storeOpNone               = false;
+        std::vector<const char *> extensions;
+        bool                      synchronization2          = false;
+        bool                      depthStencilResolve       = false;
+        bool                      dynamicRendering          = false;
+        bool                      dynamicRenderingSupported = false;
+        bool                      dynamicRenderingLocalRead = false;
+        bool                      storeOpNone               = false;
 
         VulkanDeviceNegotiation()                                           = default;
         VulkanDeviceNegotiation(const VulkanDeviceNegotiation &)            = delete;
@@ -69,7 +120,7 @@ namespace sky::aurora {
                                              const VulkanConfig                    &config = {})
     {
         if (apiVersion < VK_API_VERSION_1_1 || !query)
-            return "AuroraVulkan requires Vulkan 1.1 feature queries";
+            return "AuroraVulkan requires Vulkan 1.2 feature queries";
         const bool core12 = apiVersion >= VK_API_VERSION_1_2;
         const bool core13 = apiVersion >= VK_API_VERSION_1_3;
 #ifdef VK_API_VERSION_1_4
@@ -77,59 +128,74 @@ namespace sky::aurora {
 #else
         const bool core14 = false;
 #endif
-        const auto has    = [&](const char *name) { return HasVulkanDeviceExtension(extensions, name); };
+        const auto has = [&](const char *name) { return HasVulkanDeviceExtension(extensions, name); };
         if (!core12 && !has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
-            return "AuroraVulkan requires timeline semaphores (core 1.2 or VK_KHR_timeline_semaphore)";
-        if (!core13 && !has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))
-            return "AuroraVulkan requires synchronization2 (core 1.3 or VK_KHR_synchronization2)";
-        result.renderPass2        = core12 || has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
-        const bool depthResolve   = core12 || (result.renderPass2 && has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME));
-        const bool queryRendering = core13 || (depthResolve && has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
+            return "AuroraVulkan requires Vulkan 1.2 native timeline semaphores (VK_KHR_timeline_semaphore)";
+        if (!core12 && !has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
+            return "AuroraVulkan requires Vulkan 1.2 vkCreateRenderPass2 (VK_KHR_create_renderpass2)";
+
+        const bool querySync2     = config.allowSynchronization2 && (core13 || has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
+        const bool hwDepthResolve = core12 || has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        const bool queryRendering = core13 || (hwDepthResolve && has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
         const bool queryLocalRead = queryRendering && (core14 || has(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME));
 #else
         const bool queryLocalRead = false;
 #endif
-        if (!result.renderPass2 && !queryRendering)
-            return "AuroraVulkan requires render-pass2 or dynamic rendering";
 
-        result.core.pNext            = &result.draw;
-        result.draw.pNext            = &result.timeline;
-        result.timeline.pNext        = &result.synchronization;
-        result.synchronization.pNext = queryRendering ? &result.rendering : nullptr;
+        result.core.pNext = &result.draw;
+        result.draw.pNext = &result.timeline;
+        void **tailNext   = &result.timeline.pNext;
+        *tailNext         = nullptr;
+        if (querySync2) {
+            *tailNext = &result.synchronization;
+            tailNext  = &result.synchronization.pNext;
+            *tailNext = nullptr;
+        }
+        if (queryRendering) {
+            *tailNext = &result.rendering;
+            tailNext  = &result.rendering.pNext;
+            *tailNext = nullptr;
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-        result.rendering.pNext = queryLocalRead ? &result.localRead : nullptr;
+            if (queryLocalRead) {
+                *tailNext = &result.localRead;
+                tailNext  = &result.localRead.pNext;
+                *tailNext = nullptr;
+            }
 #endif
+        }
         query(gpu, &result.core);
+        if (result.timeline.timelineSemaphore != VK_TRUE)
+            return "AuroraVulkan requires physical device timelineSemaphore feature";
+
         result.enabledCore.samplerAnisotropy         = result.core.features.samplerAnisotropy;
         result.enabledCore.independentBlend          = result.core.features.independentBlend;
         result.enabledCore.multiDrawIndirect         = result.core.features.multiDrawIndirect;
         result.enabledCore.drawIndirectFirstInstance = result.core.features.drawIndirectFirstInstance;
-        if (!result.timeline.timelineSemaphore)
-            return "Selected GPU does not support timelineSemaphore";
-        if (!result.synchronization.synchronization2)
-            return "Selected GPU does not support synchronization2";
-        result.dynamicRenderingSupported  = queryRendering && result.rendering.dynamicRendering == VK_TRUE;
-        result.dynamicRendering           = config.dynamicRendering && result.dynamicRenderingSupported;
-        result.rendering.dynamicRendering = result.dynamicRendering ? VK_TRUE : VK_FALSE;
+        result.timeline.timelineSemaphore            = VK_TRUE;
+        result.synchronization2                      = querySync2 && result.synchronization.synchronization2 == VK_TRUE;
+        result.synchronization.synchronization2      = result.synchronization2 ? VK_TRUE : VK_FALSE;
+        result.dynamicRenderingSupported             = queryRendering && result.rendering.dynamicRendering == VK_TRUE;
+        result.dynamicRendering                      = config.dynamicRendering && result.dynamicRenderingSupported;
+        result.rendering.dynamicRendering            = result.dynamicRendering ? VK_TRUE : VK_FALSE;
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
         result.dynamicRenderingLocalRead =
             result.dynamicRendering && queryLocalRead && result.localRead.dynamicRenderingLocalRead == VK_TRUE;
         result.localRead.dynamicRenderingLocalRead = result.dynamicRenderingLocalRead ? VK_TRUE : VK_FALSE;
 #endif
-        if (!result.renderPass2 && !result.dynamicRendering)
-            return "Selected GPU cannot provide the requested rendering configuration";
+        result.depthStencilResolve = config.allowDepthStencilResolve && hwDepthResolve;
 
+        const bool needDynamicRenderingExt = !core13 && result.dynamicRendering;
         if (!core12) {
             result.extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-            if (result.renderPass2)
-                result.extensions.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
-            if (depthResolve)
+            result.extensions.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+            if (result.depthStencilResolve || needDynamicRenderingExt)
                 result.extensions.push_back(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
         }
         if (!core13) {
-            result.extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
-            if (result.dynamicRendering)
+            if (result.synchronization2)
+                result.extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+            if (needDynamicRenderingExt)
                 result.extensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
         }
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
@@ -150,31 +216,65 @@ namespace sky::aurora {
                 result.storeOpNone = true;
             }
         }
-        // Unsupported optional feature structures must not enter the device enable chain.
-        result.synchronization.pNext = result.dynamicRendering ? &result.rendering : nullptr;
+        // Only chain enabled feature structures into VkDeviceCreateInfo::pNext.
+        result.draw.pNext = &result.timeline;
+        tailNext          = &result.timeline.pNext;
+        *tailNext         = nullptr;
+        if (result.synchronization2) {
+            *tailNext = &result.synchronization;
+            tailNext  = &result.synchronization.pNext;
+            *tailNext = nullptr;
+        }
+        if (result.dynamicRendering) {
+            *tailNext = &result.rendering;
+            tailNext  = &result.rendering.pNext;
+            *tailNext = nullptr;
 #ifdef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
-        result.rendering.pNext = result.dynamicRenderingLocalRead ? &result.localRead : nullptr;
-        result.localRead.pNext = nullptr;
-#else
-        result.rendering.pNext = nullptr;
+            if (result.dynamicRenderingLocalRead) {
+                *tailNext = &result.localRead;
+                tailNext  = &result.localRead.pNext;
+                *tailNext = nullptr;
+            }
 #endif
+        }
         return nullptr;
+    }
+
+    inline void AppendVulkanDeviceFeature(VulkanDeviceNegotiation &negotiated, void *featureStruct) noexcept
+    {
+        if (!featureStruct)
+            return;
+        auto *node = reinterpret_cast<VkBaseOutStructure *>(&negotiated.draw);
+        while (node->pNext) {
+            node = node->pNext;
+        }
+        node->pNext = static_cast<VkBaseOutStructure *>(featureStruct);
     }
 
     inline void LoadVulkanPromotedFunctions(PFN_vkGetDeviceProcAddr query,
                                             VkDevice                device,
                                             uint32_t                apiVersion,
                                             bool                    dynamicRendering,
-                                            bool                    renderPass2,
                                             VulkanDeviceFunctions  &fn,
-                                            bool                    dynamicRenderingLocalRead = false)
+                                            bool                    dynamicRenderingLocalRead = false,
+                                            bool                    synchronization2          = true)
     {
 #define LOAD_PROMOTED(name, version) fn.name = reinterpret_cast<PFN_##name>(query(device, apiVersion >= version ? #name : #name "KHR"))
         LOAD_PROMOTED(vkGetSemaphoreCounterValue, VK_API_VERSION_1_2);
         LOAD_PROMOTED(vkWaitSemaphores, VK_API_VERSION_1_2);
         LOAD_PROMOTED(vkSignalSemaphore, VK_API_VERSION_1_2);
-        LOAD_PROMOTED(vkQueueSubmit2, VK_API_VERSION_1_3);
-        LOAD_PROMOTED(vkCmdPipelineBarrier2, VK_API_VERSION_1_3);
+        LOAD_PROMOTED(vkCreateRenderPass2, VK_API_VERSION_1_2);
+        LOAD_PROMOTED(vkCmdBeginRenderPass2, VK_API_VERSION_1_2);
+        LOAD_PROMOTED(vkCmdNextSubpass2, VK_API_VERSION_1_2);
+        LOAD_PROMOTED(vkCmdEndRenderPass2, VK_API_VERSION_1_2);
+
+        if (synchronization2) {
+            LOAD_PROMOTED(vkQueueSubmit2, VK_API_VERSION_1_3);
+            LOAD_PROMOTED(vkCmdPipelineBarrier2, VK_API_VERSION_1_3);
+        } else {
+            fn.vkQueueSubmit2        = nullptr;
+            fn.vkCmdPipelineBarrier2 = nullptr;
+        }
         if (dynamicRendering) {
             LOAD_PROMOTED(vkCmdBeginRendering, VK_API_VERSION_1_3);
             LOAD_PROMOTED(vkCmdEndRendering, VK_API_VERSION_1_3);
@@ -200,25 +300,16 @@ namespace sky::aurora {
 #else
         (void)dynamicRenderingLocalRead;
 #endif
-        if (renderPass2) {
-            LOAD_PROMOTED(vkCreateRenderPass2, VK_API_VERSION_1_2);
-            LOAD_PROMOTED(vkCmdBeginRenderPass2, VK_API_VERSION_1_2);
-            LOAD_PROMOTED(vkCmdNextSubpass2, VK_API_VERSION_1_2);
-            LOAD_PROMOTED(vkCmdEndRenderPass2, VK_API_VERSION_1_2);
-        } else {
-            fn.vkCreateRenderPass2   = nullptr;
-            fn.vkCmdBeginRenderPass2 = nullptr;
-            fn.vkCmdNextSubpass2     = nullptr;
-            fn.vkCmdEndRenderPass2   = nullptr;
-        }
 #undef LOAD_PROMOTED
     }
 
-    inline bool HasVulkanRequiredFunctions(const VulkanDeviceFunctions &fn, bool dynamicRendering, bool renderPass2)
+    inline bool HasVulkanRequiredFunctions(const VulkanDeviceFunctions &fn, bool dynamicRendering, bool synchronization2 = true)
     {
-        return fn.vkGetSemaphoreCounterValue && fn.vkWaitSemaphores && fn.vkSignalSemaphore && fn.vkQueueSubmit2 && fn.vkCmdPipelineBarrier2 &&
-               (!dynamicRendering || (fn.vkCmdBeginRendering && fn.vkCmdEndRendering)) &&
-               (!renderPass2 || (fn.vkCreateRenderPass2 && fn.vkCmdBeginRenderPass2 && fn.vkCmdNextSubpass2 && fn.vkCmdEndRenderPass2));
+        const bool hasCore12 = fn.vkQueueSubmit && fn.vkCmdPipelineBarrier && fn.vkGetSemaphoreCounterValue && fn.vkWaitSemaphores &&
+                               fn.vkSignalSemaphore && fn.vkCreateRenderPass2 && fn.vkDestroyRenderPass && fn.vkCmdBeginRenderPass2 &&
+                               fn.vkCmdNextSubpass2 && fn.vkCmdEndRenderPass2;
+        return hasCore12 && (!synchronization2 || (fn.vkQueueSubmit2 && fn.vkCmdPipelineBarrier2)) &&
+               (!dynamicRendering || (fn.vkCmdBeginRendering && fn.vkCmdEndRendering));
     }
 
 } // namespace sky::aurora

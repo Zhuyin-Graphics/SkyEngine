@@ -6,6 +6,7 @@
 
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/Device.h>
+#include <atomic>
 #include <vk_mem_alloc.h>
 
 namespace sky::aurora {
@@ -33,6 +34,14 @@ namespace sky::aurora {
         {
             return mId;
         }
+        uint64_t GetBindingVersion() const noexcept
+        {
+            return bindingVersion.load(std::memory_order_acquire);
+        }
+        void BumpBindingVersion() noexcept
+        {
+            bindingVersion.fetch_add(1u, std::memory_order_acq_rel);
+        }
         uint64_t GetSize() const override
         {
             return descriptor.size;
@@ -56,11 +65,12 @@ namespace sky::aurora {
         VkResult      mapResult    = VK_SUCCESS;
         VulkanDevice &device;
         Descriptor    descriptor;
-        VkBuffer               buffer     = VK_NULL_HANDLE;
-        VmaAllocation          allocation = VK_NULL_HANDLE;
+        VkBuffer               buffer        = VK_NULL_HANDLE;
+        VmaAllocation          allocation    = VK_NULL_HANDLE;
         TransientMemoryHeapPtr owningHeap;
         uint8_t               *mappedPtr  = nullptr;
         uint64_t               mId        = 0;
+        std::atomic_uint64_t   bindingVersion{1u};
     };
 
 } // namespace sky::aurora

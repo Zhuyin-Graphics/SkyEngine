@@ -61,6 +61,7 @@ namespace sky::aurora {
         void SetPoseTargetActor(const Uuid &value)
         {
             data.poseTargetActor = value;
+            OnDataChanged("poseTargetActor");
         }
         const Uuid &GetPoseTargetActor() const
         {

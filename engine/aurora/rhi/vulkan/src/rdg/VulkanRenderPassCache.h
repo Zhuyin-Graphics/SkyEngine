@@ -34,7 +34,7 @@ namespace sky::aurora {
         explicit VulkanRenderPassCache(VulkanDevice &device) : device(device)
         {
         }
-        std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> Acquire(const VkRenderPassCreateInfo2 &, uint64_t epoch);
+        std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> Acquire(const VkRenderPassCreateInfo2 &);
         void                                                              Clear()
         {
             cache.Clear();

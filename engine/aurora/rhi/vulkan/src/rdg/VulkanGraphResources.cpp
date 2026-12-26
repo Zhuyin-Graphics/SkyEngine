@@ -1,7 +1,11 @@
 #include "VulkanGraphResources.h"
+#include "VulkanBindlessTable.h"
+#include "VulkanFrameContext.h"
 #include "VulkanFramebufferCache.h"
+#include "VulkanSync.h"
 
 #include <aurora/rdg/FrameBindings.h>
+#include <common/BindingGroupCache.h>
 
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
@@ -9,8 +13,9 @@
 #include <VulkanSampler.h>
 #include <VulkanShader.h>
 #include <algorithm>
+#include <core/template/SmallVector.h>
 #include <map>
-#include <rdg/VulkanDeviceFrameContext.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace sky::aurora {
     static_assert(sizeof(CmdDrawLinear) == sizeof(VkDrawIndirectCommand));
@@ -32,7 +37,6 @@ namespace sky::aurora {
                 return {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
             case CopyBufferState::UNORDERED_ACCESS:
-                // Custom may use storage from graphics; the state must cover both sides of that pass.
                 return {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
             default: return {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
             }
@@ -81,6 +85,31 @@ namespace sky::aurora {
                    state == ImageLayout::COLOR_ATTACHMENT || state == ImageLayout::TRANSFER_SRC || state == ImageLayout::TRANSFER_DST ||
                    state == ImageLayout::DEPTH_STENCIL_ATTACHMENT || state == ImageLayout::DEPTH_STENCIL_READ_ONLY || state == ImageLayout::PRESENT;
         }
+        BackendSamplerDesc ToBackendSamplerDesc(const Sampler::Descriptor &d) noexcept
+        {
+            BackendSamplerDesc out{};
+            out.magFilter        = d.magFilter;
+            out.minFilter        = d.minFilter;
+            out.mipmapMode       = d.mipmapMode;
+            out.addressModeU     = d.addressModeU;
+            out.addressModeV     = d.addressModeV;
+            out.addressModeW     = d.addressModeW;
+            out.minLod           = d.minLod;
+            out.maxLod           = d.maxLod;
+            out.maxAnisotropy    = d.maxAnisotropy;
+            out.anisotropyEnable = d.anisotropyEnable;
+            return out;
+        }
+        struct VulkanGraphicsBindState {
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            struct BoundSet {
+                VkDescriptorSet descriptor = VK_NULL_HANDLE;
+                const uint32_t *offsets    = nullptr;
+                uint32_t        offsetCnt  = 0;
+            };
+            std::array<BoundSet, MAX_SHADER_SETS> sets{};
+            bool                                  boundBindlessSet = false;
+        };
     } // namespace
     FrameError VulkanFrameError(VkResult error, FrameErrorCode phase) noexcept
     {
@@ -89,23 +118,42 @@ namespace sky::aurora {
                                                                                                            : GpuErrorCode::NATIVE_ERROR;
         return {phase, {}, {code, error}};
     }
-    void VulkanBarriers::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command) const noexcept
+    void VulkanBarriers::FinalizeForDevice(const VulkanDevice &device, VkDependencyFlags depFlags)
     {
-        if (memory.empty() && buffers.empty() && images.empty())
+        if (device.IsSynchronization2Enabled() || (memory.empty() && buffers.empty() && images.empty())) {
+            sync1Cache.Clear();
+            sync1Cache.dependencyFlags = depFlags;
             return;
+        }
         VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.dependencyFlags          = depFlags;
         info.memoryBarrierCount       = static_cast<uint32_t>(memory.size());
         info.pMemoryBarriers          = memory.data();
         info.bufferMemoryBarrierCount = static_cast<uint32_t>(buffers.size());
         info.pBufferMemoryBarriers    = buffers.data();
         info.imageMemoryBarrierCount  = static_cast<uint32_t>(images.size());
         info.pImageMemoryBarriers     = images.data();
-        fn.vkCmdPipelineBarrier2(command, &info);
+        VulkanSync::TranslateDependencyInfo(info, sync1Cache, device.HasGeometryShader(), device.HasTessellationShader());
     }
-    void VulkanTransferStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
+    void VulkanBarriers::Encode(const VulkanDevice &device, VkCommandBuffer command) const noexcept
     {
-        before.Encode(fn, command);
-        const bool profiled = pool && querySlot != UINT32_MAX;
+        if (memory.empty() && buffers.empty() && images.empty())
+            return;
+        VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        info.dependencyFlags          = sync1Cache.dependencyFlags;
+        info.memoryBarrierCount       = static_cast<uint32_t>(memory.size());
+        info.pMemoryBarriers          = memory.data();
+        info.bufferMemoryBarrierCount = static_cast<uint32_t>(buffers.size());
+        info.pBufferMemoryBarriers    = buffers.data();
+        info.imageMemoryBarrierCount  = static_cast<uint32_t>(images.size());
+        info.pImageMemoryBarriers     = images.data();
+        VulkanSync::CmdPipelineBarrierCached(device, command, info, sync1Cache);
+    }
+    void VulkanTransferStep::Encode(const VulkanDevice &device, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
+    {
+        before.Encode(device, command);
+        const auto &fn       = device.GetDeviceFn();
+        const bool  profiled = pool && querySlot != UINT32_MAX;
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         if (!image)
@@ -117,21 +165,51 @@ namespace sky::aurora {
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
     }
-    std::optional<FrameError> VulkanGraphResources::Resolve(const FrameGraphAnalysis &analysis, const FrameTransientAcquireHints *hints)
+    void VulkanGraphResources::ClearFrameState() noexcept
     {
-        if (auto error = ValidateFrameFormatFeatures(data, analysis, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
+        bindingGroups.clear();
+        buffers.clear();
+        images.clear();
+        bufferStates.clear();
+        for (auto &states : imageStates) {
+            states.clear();
+        }
+        aliasBufferPreds.clear();
+        aliasImagePreds.clear();
+        aliasBufferActivated.clear();
+        aliasImageActivated.clear();
+        bindings        = {};
+        data            = nullptr;
+        resolvedHandles = nullptr;
+    }
+    void VulkanGraphResources::Reset(const FrameGraphData &dataIn, const ResolvedFrameGraphHandles &resolvedIn) noexcept
+    {
+        ClearFrameState();
+        data                    = &dataIn;
+        resolvedHandles         = &resolvedIn;
+        bindingGroupCacheHits   = 0;
+        bindingGroupCacheMisses = 0;
+        nativeObjectsCreated    = 0;
+    }
+    std::optional<FrameError>
+    VulkanGraphResources::Resolve(const FrameGraphAnalysis &analysis, bool allowDepthStencilResolve, const FrameTransientAcquireHints *hints)
+    {
+        const auto &graphData = *data;
+        if (auto error = ValidateFrameFormatFeatures(graphData, analysis, [&](PixelFormat format) { return device.GetFormatFeatureFlags(format); }))
             return error;
         for (auto index : analysis.livePasses) {
-            const auto *raster = std::get_if<FrameRasterPass>(&data.passes[index]);
+            const auto *raster = std::get_if<FrameRasterPass>(&graphData.passes[index]);
             if (!raster || !raster->depth || !raster->depth->resolve)
                 continue;
+            if (!allowDepthStencilResolve)
+                return FrameError{FrameErrorCode::UNSUPPORTED, "Depth/stencil resolve is unavailable on active Vulkan configuration"};
             const auto supportedModes = device.GetSupportedDepthResolveModes();
             const auto mode           = raster->depth->resolve->mode == DepthResolveMode::MINIMUM ? VK_RESOLVE_MODE_MIN_BIT : VK_RESOLVE_MODE_MAX_BIT;
             if (!(supportedModes & mode))
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Depth resolve mode is unavailable"};
         }
         for (auto index : analysis.usedImages) {
-            auto desc = data.images[index].descriptor;
+            auto desc = graphData.images[index].descriptor;
             if (hints && index < hints->transientInputAttachmentImages.size() && hints->transientInputAttachmentImages[index])
                 desc.usage |= ImageUsageFlagBit::INPUT_ATTACHMENT;
             if (desc.samples == SampleCount::X1 && desc.format != PixelFormat::R8_UNORM && desc.format != PixelFormat::R16_SFLOAT &&
@@ -150,18 +228,27 @@ namespace sky::aurora {
                 desc.mipLevels > properties.maxMipLevels)
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Image exceeds device format limits"};
         }
-        auto allocated = device.GetTransientPool().Acquire(data, analysis, epoch, hints);
+        const auto     beforeStats = device.GetTransientPool().GetStats();
+        const uint64_t beforeAlloc = beforeStats.allocations + beforeStats.heapAllocations;
+        auto           allocated   = device.GetTransientPool().Acquire(graphData, analysis, hints, resolvedHandles);
         if (auto *error = std::get_if<FrameError>(&allocated))
             return std::move(*error);
+        const auto     afterStats = device.GetTransientPool().GetStats();
+        const uint64_t afterAlloc = afterStats.allocations + afterStats.heapAllocations;
+        if (afterAlloc > beforeAlloc) {
+            nativeObjectsCreated += static_cast<uint32_t>(afterAlloc - beforeAlloc);
+        }
         bindings = std::move(std::get<FrameResourceBindings>(allocated));
-        buffers.resize(data.buffers.size());
-        bufferStates.resize(data.buffers.size());
-        images.resize(data.images.size());
-        imageStates.resize(data.images.size());
-        aliasBufferPreds.assign(data.buffers.size(), {});
-        aliasImagePreds.assign(data.images.size(), {});
-        aliasBufferActivated.assign(data.buffers.size(), 0);
-        aliasImageActivated.assign(data.images.size(), 0);
+        buffers.resize(graphData.buffers.size());
+        bufferStates.resize(graphData.buffers.size());
+        images.resize(graphData.images.size());
+        if (imageStates.size() < graphData.images.size()) {
+            imageStates.resize(graphData.images.size());
+        }
+        aliasBufferPreds.assign(graphData.buffers.size(), {});
+        aliasImagePreds.assign(graphData.images.size(), {});
+        aliasBufferActivated.assign(graphData.buffers.size(), 0);
+        aliasImageActivated.assign(graphData.images.size(), 0);
         for (const auto &dep : bindings.heapAliasDependencies) {
             const uint32_t prevPhys = dep.prevIsImage ? bindings.imageBacking[dep.prevResource] : bindings.bufferBacking[dep.prevResource];
             const uint32_t nextPhys = dep.nextIsImage ? bindings.imageBacking[dep.nextResource] : bindings.bufferBacking[dep.nextResource];
@@ -171,7 +258,7 @@ namespace sky::aurora {
                 aliasBufferPreds[nextPhys].push_back({dep.prevIsImage, prevPhys});
         }
         for (auto i : analysis.usedBuffers) {
-            const auto &input = data.buffers[i];
+            const auto &input = graphData.buffers[i];
             if (!bindings.buffers[i] || bindings.buffers[i]->GetDevice() != &device || bindings.buffers[i]->GetSize() != input.size)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             auto      *buffer = static_cast<VulkanBuffer *>(bindings.buffers[i].Get());
@@ -183,11 +270,11 @@ namespace sky::aurora {
             bufferStates[i] = BufferAccess(input.initial);
         }
         for (auto i : analysis.usedImages) {
-            const auto &input = data.images[i];
+            const auto &input = graphData.images[i];
             if (!bindings.images[i] || bindings.images[i]->GetDevice() != &device)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             auto *image = static_cast<VulkanImage *>(bindings.images[i].Get());
-            if (!image->IsOwned() && !input.image.IsBorrowed())
+            if (!image->IsOwned() && !bindings.images[i].IsBorrowed())
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             const auto &actual = image->GetDescriptor();
             const auto &desc   = i < bindings.effectiveImageDescriptors.size() ? bindings.effectiveImageDescriptors[i] : input.descriptor;
@@ -213,6 +300,7 @@ namespace sky::aurora {
             }
             images[i] = image;
             if (bindings.imageBacking[i] == i) {
+                imageStates[i].clear();
                 imageStates[i].reserve(count);
                 for (uint32_t subresource = 0; subresource < count; ++subresource)
                     imageStates[i].push_back(FromImageLayout(input.initial.At(subresource)));
@@ -371,17 +459,18 @@ namespace sky::aurora {
     }
     void VulkanGraphResources::Finish(const FrameGraphAnalysis &analysis, VulkanBarriers &out)
     {
+        const auto &graphData = *data;
         for (auto index : analysis.usedBuffers)
-            if (bindings.bufferBacking[index] == index && !data.buffers[index].transient)
-                BufferBarrier(index, data.buffers[index].final, out);
+            if (bindings.bufferBacking[index] == index && !graphData.buffers[index].transient)
+                BufferBarrier(index, graphData.buffers[index].final, out);
         for (auto index : analysis.usedImages)
-            if (bindings.imageBacking[index] == index && !data.images[index].transient) {
-                const auto &desc = data.images[index].descriptor;
+            if (bindings.imageBacking[index] == index && !graphData.images[index].transient) {
+                const auto &desc = graphData.images[index].descriptor;
                 for (uint32_t layer = 0; layer < desc.arrayLayers; ++layer)
                     for (uint32_t mip = 0; mip < desc.mipLevels;) {
-                        const auto target = data.images[index].final.At(layer * desc.mipLevels + mip);
+                        const auto target = graphData.images[index].final.At(layer * desc.mipLevels + mip);
                         const auto first  = mip++;
-                        while (mip < desc.mipLevels && data.images[index].final.At(layer * desc.mipLevels + mip) == target)
+                        while (mip < desc.mipLevels && graphData.images[index].final.At(layer * desc.mipLevels + mip) == target)
                             ++mip;
                         ImageBarrier(index, target, out, {first, mip - first, layer, 1});
                     }
@@ -491,14 +580,25 @@ namespace sky::aurora {
         bufferInfos.clear();
         imageInfos.clear();
     }
-    std::variant<FrameError, VulkanFrameBindings> VulkanGraphResources::ResolveBindings(VulkanDeviceFrameContext           &context,
-                                                                                        const DeviceFrameLease             &lease,
+    std::variant<FrameError, VulkanFrameBindings> VulkanGraphResources::ResolveBindings(VulkanFrameContext                 &ctx,
+                                                                                        BackendFrameSlot                    slot,
                                                                                         VulkanShader                       &shader,
                                                                                         const FrameBindingGroups           &groups,
                                                                                         std::optional<uint32_t>             readOnlyDepthPhysical,
                                                                                         const VulkanInputAttachmentContext *inputCtx,
                                                                                         DescriptorWriteBatch               *writeBatch)
     {
+        struct StagedWrite {
+            VkWriteDescriptorSet   write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            VkDescriptorBufferInfo bufInfo{};
+            VkDescriptorImageInfo  imgInfo{};
+            bool                   isBuffer = false;
+        };
+
+        const auto          &graphData = *data;
+        auto                &vkBackend = ctx.GetVulkanBackend();
+        const bool           canCache  = vkBackend.GetInitInfo().persistentBindingGroupDescriptors > 0u;
+        const SyncPoint      usePoint{ctx.GetTimelineId(), ctx.ExpectedValue(slot)};
         DescriptorWriteBatch localBatch;
         auto                &batch = writeBatch ? *writeBatch : localBatch;
         VulkanFrameBindings  result;
@@ -521,106 +621,122 @@ namespace sky::aurora {
                 const auto  physical = bindings.imageBacking[img.image.index];
                 if (readOnlyDepthPhysical && physical == *readOnlyDepthPhysical)
                     depthOverride = *readOnlyDepthPhysical;
-                if (img.kind == FrameImageBindingKind::INPUT_ATTACHMENT && inputCtx) {
+                if (img.kind == FrameImageBindingKind::INPUT_ATTACHMENT && inputCtx && imgIdx < 32u) {
                     const bool     isDepthImg = images[img.image.index]->GetDescriptor().format == PixelFormat::D32;
                     const uint64_t mode       = inputCtx->dynamicLocalRead
                                                     ? ((isDepthImg && !inputCtx->depthUsesLocalRead) ? 3ull : 1ull)
                                                     : (inputCtx->HasGeneral(physical) ? 2ull : 0ull);
-                    inputLayoutKey |= (mode << ((imgIdx & 15u) * 2u));
+                    inputLayoutKey |= (mode << (imgIdx * 2u));
                 }
             }
-            const auto [entry, inserted] = bindingGroups.try_emplace(BindingGroupKey{use.group.get(), depthOverride, inputLayoutKey});
+            const auto [entry, inserted] =
+                bindingGroups.try_emplace(BindingGroupKey{use.group.get(), use.group->GetHash(), &shader, depthOverride, inputLayoutKey});
             auto &snapshot               = entry->second;
             for (const auto &[physicalSet, setPlan] : shader.GetBindingPlan().sets) {
                 if (setPlan.logicalSet != logicalSet)
                     continue;
                 if (inserted) {
-                    auto allocation = context.AllocateDescriptorSet(lease, shader, physicalSet);
-                    if (const auto *error = std::get_if<FrameError>(&allocation))
-                        return *error;
-                    VulkanDescriptorSet native{physicalSet, std::get<VkDescriptorSet>(allocation)};
-                    const size_t        batchEntryRollback = batch.entries.size();
-                    const size_t        batchBufRollback   = batch.bufferInfos.size();
-                    const size_t        batchImgRollback   = batch.imageInfos.size();
-                    const auto          rollbackBatch      = [&]() {
-                        batch.entries.resize(batchEntryRollback);
-                        batch.bufferInfos.resize(batchBufRollback);
-                        batch.imageInfos.resize(batchImgRollback);
+                    std::vector<StagedWrite> staged;
+                    staged.reserve(setPlan.bindings.size());
+                    BindingGroupCacheKey bgKey{};
+                    bgKey.layoutFingerprint = shader.GetSetLayoutFingerprint(physicalSet);
+                    bgKey.set               = physicalSet;
+                    bgKey.descriptorCount   = static_cast<uint32_t>(setPlan.bindings.size());
+                    bool persistentEligible = canCache && bgKey.layoutFingerprint != 0u;
+                    const auto failSet      = [&](FrameError err) -> std::variant<FrameError, VulkanFrameBindings> {
+                        bindingGroups.erase(entry);
+                        return err;
                     };
                     for (const auto &planned : setPlan.bindings) {
-                        if (planned.count != 1) {
-                            rollbackBatch();
-                            return FrameError{FrameErrorCode::UNSUPPORTED, "Graph descriptor arrays are not supported"};
-                        }
-                        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                        write.dstSet          = native.descriptor;
-                        write.dstBinding      = planned.physicalBinding;
-                        write.descriptorCount = 1;
-                        write.descriptorType  = FromShaderResourceType(planned.type);
+                        if (planned.count != 1)
+                            return failSet(FrameError{FrameErrorCode::UNSUPPORTED, "Graph descriptor arrays are not supported"});
+                        StagedWrite item{};
+                        item.write.dstBinding      = planned.physicalBinding;
+                        item.write.descriptorCount = 1;
+                        item.write.descriptorType  = FromShaderResourceType(planned.type);
                         const bool uniform =
                             planned.type == ShaderResourceType::UNIFORM_BUFFER || planned.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC;
                         const bool storage =
                             planned.type == ShaderResourceType::STORAGE_BUFFER || planned.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC;
                         if (uniform || storage) {
                             const auto binding = findBuffer(planned.logicalBinding);
-                            if (binding == group.buffers.end()) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical buffer binding"};
-                            }
-                            const auto *resource  = buffers[binding->range.buffer.index];
-                            const auto  alignment = std::max<VkDeviceSize>(1, uniform ? device.GetLimits().minUniformBufferOffsetAlignment
-                                                                                      : device.GetLimits().minStorageBufferOffsetAlignment);
-                            const auto  maximum   = uniform ? device.GetLimits().maxUniformBufferRange : device.GetLimits().maxStorageBufferRange;
+                            if (binding == group.buffers.end())
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical buffer binding"});
+                            const uint32_t bufIdx    = binding->range.buffer.index;
+                            const auto    *resource  = buffers[bufIdx];
+                            const auto     alignment = std::max<VkDeviceSize>(1, uniform ? device.GetLimits().minUniformBufferOffsetAlignment
+                                                                                         : device.GetLimits().minStorageBufferOffsetAlignment);
+                            const auto     maximum   = uniform ? device.GetLimits().maxUniformBufferRange : device.GetLimits().maxStorageBufferRange;
                             if (!resource->GetDescriptor().usage.TestBit(uniform ? BufferUsageFlagBit::UNIFORM : BufferUsageFlagBit::STORAGE) ||
-                                binding->range.offset % alignment || binding->range.size > maximum) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan buffer usage/alignment/range"};
+                                binding->range.offset % alignment || binding->range.size > maximum)
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan buffer usage/alignment/range"});
+                            item.isBuffer = true;
+                            item.bufInfo  = {resource->GetNativeHandle(), binding->range.offset, binding->range.size};
+                            if (persistentEligible) {
+                                const auto &bufDecl = graphData.buffers[bufIdx];
+                                if (bufDecl.transient || !bufDecl.buffer.IsValid() || vkBackend.IsInternalUploadPage(bufDecl.buffer)) {
+                                    persistentEligible = false;
+                                } else {
+                                    BindingGroupResourceEntry resEntry{};
+                                    resEntry.binding        = planned.physicalBinding;
+                                    resEntry.kind           = BindingGroupResourceKind::BUFFER;
+                                    resEntry.handleIndex    = bufDecl.buffer.index;
+                                    resEntry.handleGen      = bufDecl.buffer.generation;
+                                    resEntry.bindingVersion = (resource->GetId() * 1099511628211ull) ^ resource->GetBindingVersion();
+                                    resEntry.offset         = binding->range.offset;
+                                    resEntry.range          = binding->range.size;
+                                    resEntry.extraFlags     = static_cast<uint32_t>(planned.type);
+                                    bgKey.resources.push_back(resEntry);
+                                }
                             }
-                            const uint32_t infoIdx = static_cast<uint32_t>(batch.bufferInfos.size());
-                            batch.bufferInfos.push_back({resource->GetNativeHandle(), binding->range.offset, binding->range.size});
-                            batch.entries.push_back({write, infoIdx, true});
                         } else if (planned.type == ShaderResourceType::SAMPLED_IMAGE || planned.type == ShaderResourceType::STORAGE_IMAGE) {
                             const auto binding =
                                 std::ranges::find_if(group.images, [&](const auto &value) { return value.binding == planned.logicalBinding; });
-                            if (binding == group.images.end()) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical image binding"};
-                            }
+                            if (binding == group.images.end())
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical image binding"});
                             const bool storageImage = planned.type == ShaderResourceType::STORAGE_IMAGE;
                             auto       normalized   = ResolveDeclaredView({logicalSet, binding->binding, binding->image, binding->view}, storageImage);
-                            if (const auto *error = std::get_if<FrameError>(&normalized)) {
-                                rollbackBatch();
-                                return *error;
-                            }
-                            auto view = ImageView(binding->image.index, std::get<RasterImageView>(normalized));
-                            if (const auto *error = std::get_if<FrameError>(&view)) {
-                                rollbackBatch();
-                                return *error;
-                            }
+                            if (const auto *error = std::get_if<FrameError>(&normalized))
+                                return failSet(*error);
+                            const auto &resolvedView = std::get<RasterImageView>(normalized);
+                            auto        view         = ImageView(binding->image.index, resolvedView);
+                            if (const auto *error = std::get_if<FrameError>(&view))
+                                return failSet(*error);
                             const bool          coSampledDepth = depthOverride != UINT32_MAX && bindings.imageBacking[binding->image.index] == depthOverride;
                             const VkImageLayout layout         = storageImage   ? VK_IMAGE_LAYOUT_GENERAL
                                                                  : coSampledDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                                                                   : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                            const uint32_t      infoIdx        = static_cast<uint32_t>(batch.imageInfos.size());
-                            batch.imageInfos.push_back({VK_NULL_HANDLE, std::get<VkImageView>(view), layout});
-                            batch.entries.push_back({write, infoIdx, false});
+                            item.isBuffer = false;
+                            item.imgInfo  = {VK_NULL_HANDLE, std::get<VkImageView>(view), layout};
+                            if (persistentEligible) {
+                                const auto &imgDecl = graphData.images[binding->image.index];
+                                if (imgDecl.transient || !imgDecl.image.IsValid() || imgDecl.surface.IsValid()) {
+                                    persistentEligible = false;
+                                } else {
+                                    const auto               *vkImg = images[binding->image.index];
+                                    BindingGroupResourceEntry resEntry{};
+                                    resEntry.binding        = planned.physicalBinding;
+                                    resEntry.kind           = BindingGroupResourceKind::IMAGE;
+                                    resEntry.handleIndex    = imgDecl.image.index;
+                                    resEntry.handleGen      = imgDecl.image.generation;
+                                    resEntry.bindingVersion = (vkImg->GetId() * 1099511628211ull) ^ vkImg->GetBindingVersion();
+                                    resEntry.imageView      = resolvedView;
+                                    resEntry.extraFlags     = (static_cast<uint32_t>(planned.type) << 8u) | (static_cast<uint32_t>(layout) & 0xFFu);
+                                    bgKey.resources.push_back(resEntry);
+                                }
+                            }
                         } else if (planned.type == ShaderResourceType::INPUT_ATTACHMENT) {
+                            persistentEligible = false;
                             const auto binding =
                                 std::ranges::find_if(group.images, [&](const auto &value) { return value.binding == planned.logicalBinding; });
-                            if (binding == group.images.end() || binding->kind != FrameImageBindingKind::INPUT_ATTACHMENT) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical input attachment binding"};
-                            }
+                            if (binding == group.images.end() || binding->kind != FrameImageBindingKind::INPUT_ATTACHMENT)
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing logical input attachment binding"});
                             const auto &imgDesc = images[binding->image.index]->GetDescriptor();
-                            if (!imgDesc.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT)) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment image lacks INPUT_ATTACHMENT usage"};
-                            }
+                            if (!imgDesc.usage.TestBit(ImageUsageFlagBit::INPUT_ATTACHMENT))
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Input attachment image lacks INPUT_ATTACHMENT usage"});
                             auto view = AttachmentView(binding->image, {binding->view.baseMip, binding->view.baseLayer});
-                            if (const auto *error = std::get_if<FrameError>(&view)) {
-                                rollbackBatch();
-                                return *error;
-                            }
+                            if (const auto *error = std::get_if<FrameError>(&view))
+                                return failSet(*error);
                             const uint32_t physical = bindings.imageBacking[binding->image.index];
                             VkImageLayout  layout   = imgDesc.format == PixelFormat::D32 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                                                                          : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -637,30 +753,92 @@ namespace sky::aurora {
                             } else if (inputCtx && inputCtx->HasGeneral(physical)) {
                                 layout = VK_IMAGE_LAYOUT_GENERAL;
                             }
-                            const uint32_t infoIdx = static_cast<uint32_t>(batch.imageInfos.size());
-                            batch.imageInfos.push_back({VK_NULL_HANDLE, std::get<VkImageView>(view), layout});
-                            batch.entries.push_back({write, infoIdx, false});
+                            item.isBuffer = false;
+                            item.imgInfo  = {VK_NULL_HANDLE, std::get<VkImageView>(view), layout};
                         } else if (planned.type == ShaderResourceType::SAMPLER) {
                             const auto binding =
                                 std::ranges::find_if(group.samplers, [&](const auto &value) { return value.binding == planned.logicalBinding; });
-                            if (binding == group.samplers.end() || !binding->sampler || binding->sampler->GetDevice() != &device) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing or foreign logical sampler"};
+                            Sampler *rawSmp = binding == group.samplers.end() ? nullptr : FindSampler(binding->sampler);
+                            if (!rawSmp || rawSmp->GetDevice() != &device)
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Missing or foreign logical sampler"});
+                            const auto *vkSmp  = static_cast<const VulkanSampler *>(rawSmp);
+                            const auto  handle = vkSmp->GetNativeHandle();
+                            if (!handle)
+                                return failSet(FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan sampler"});
+                            item.isBuffer = false;
+                            item.imgInfo  = {handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+                            if (persistentEligible) {
+                                const auto *smpDesc = vkSmp->GetDescriptor();
+                                if (!smpDesc) {
+                                    persistentEligible = false;
+                                } else {
+                                    bgKey.samplers.push_back({planned.physicalBinding, ToBackendSamplerDesc(*smpDesc)});
+                                }
                             }
-                            const auto handle = static_cast<const VulkanSampler *>(binding->sampler.Get())->GetNativeHandle();
-                            if (!handle) {
-                                rollbackBatch();
-                                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan sampler"};
-                            }
-                            const uint32_t infoIdx = static_cast<uint32_t>(batch.imageInfos.size());
-                            batch.imageInfos.push_back({handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
-                            batch.entries.push_back({write, infoIdx, false});
                         } else {
-                            rollbackBatch();
-                            return FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported Vulkan descriptor kind"};
+                            return failSet(FrameError{FrameErrorCode::UNSUPPORTED, "Unsupported Vulkan descriptor kind"});
+                        }
+                        staged.push_back(item);
+                    }
+
+                    VkDescriptorSet descSet = VK_NULL_HANDLE;
+                    if (persistentEligible) {
+                        bgKey.ComputeHash();
+                        const VkDescriptorSetLayout layout = shader.GetDescriptorSetLayout(physicalSet);
+                        constexpr uint32_t          weight = 1u;
+                        auto cached = vkBackend.AcquirePersistentDescriptorSet(
+                            std::move(bgKey), weight, usePoint, layout,
+                            [&](VkDescriptorSet targetSet) -> std::optional<FrameError> {
+                                if (staged.empty())
+                                    return std::nullopt;
+                                SmallVector<VkWriteDescriptorSet, 16> writes;
+                                writes.reserve(staged.size());
+                                for (const auto &item : staged) {
+                                    VkWriteDescriptorSet w = item.write;
+                                    w.dstSet               = targetSet;
+                                    if (item.isBuffer)
+                                        w.pBufferInfo = &item.bufInfo;
+                                    else
+                                        w.pImageInfo = &item.imgInfo;
+                                    writes.push_back(w);
+                                }
+                                device.GetDeviceFn().vkUpdateDescriptorSets(device.GetNativeHandle(), static_cast<uint32_t>(writes.size()),
+                                                                            writes.data(), 0, nullptr);
+                                return std::nullopt;
+                            });
+                        if (const auto *ok = std::get_if<std::pair<VkDescriptorSet, bool>>(&cached)) {
+                            descSet = ok->first;
+                            if (ok->second) {
+                                ++bindingGroupCacheHits;
+                            } else {
+                                ++bindingGroupCacheMisses;
+                                ++nativeObjectsCreated;
+                            }
+                        } else if (const auto *err = std::get_if<FrameError>(&cached); err && err->code != FrameErrorCode::OUT_OF_MEMORY) {
+                            return failSet(*err);
                         }
                     }
-                    snapshot.sets.push_back(std::move(native));
+
+                    if (descSet == VK_NULL_HANDLE) {
+                        auto allocation = ctx.AllocateTransientDescriptorSet(slot, shader, physicalSet, nativeObjectsCreated);
+                        if (const auto *error = std::get_if<FrameError>(&allocation))
+                            return failSet(*error);
+                        descSet = std::get<VkDescriptorSet>(allocation);
+                        for (const auto &item : staged) {
+                            VkWriteDescriptorSet w = item.write;
+                            w.dstSet               = descSet;
+                            if (item.isBuffer) {
+                                const uint32_t infoIdx = static_cast<uint32_t>(batch.bufferInfos.size());
+                                batch.bufferInfos.push_back(item.bufInfo);
+                                batch.entries.push_back({w, infoIdx, true});
+                            } else {
+                                const uint32_t infoIdx = static_cast<uint32_t>(batch.imageInfos.size());
+                                batch.imageInfos.push_back(item.imgInfo);
+                                batch.entries.push_back({w, infoIdx, false});
+                            }
+                        }
+                    }
+                    snapshot.sets.push_back(VulkanDescriptorSet{physicalSet, descSet, {}});
                 }
             }
             for (const auto &materialized : snapshot.sets) {
@@ -709,15 +887,18 @@ namespace sky::aurora {
                                      range.baseMip, range.mipCount, range.baseLayer, range.layerCount};
         if (outKey)
             *outKey = key;
-        VkImageView nativeView = VK_NULL_HANDLE;
-        const auto  status     = image->GetOrCreateView(key, nativeView);
+        const size_t beforeViews = image->GetCachedViewCount();
+        VkImageView  nativeView  = VK_NULL_HANDLE;
+        const auto   status      = image->GetOrCreateView(key, nativeView);
         if (status != VK_SUCCESS)
             return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
+        if (image->GetCachedViewCount() > beforeViews)
+            ++nativeObjectsCreated;
         return nativeView;
     }
     std::variant<FrameError, std::vector<VulkanDraw>> ResolveVulkanDraws(VulkanDevice                       &device,
-                                                                         VulkanDeviceFrameContext           &context,
-                                                                         const DeviceFrameLease             &lease,
+                                                                         VulkanFrameContext                 &ctx,
+                                                                         BackendFrameSlot                    slot,
                                                                          VulkanGraphResources               &resources,
                                                                          const FrameRasterPass              &pass,
                                                                          const ResolvedRasterColors         &colors,
@@ -741,7 +922,7 @@ namespace sky::aurora {
                    std::tie(b.blendEn, b.writeMask, b.srcColor, b.dstColor, b.srcAlpha, b.dstAlpha, b.colorBlendOp, b.alphaBlendOp);
         };
         const auto samePipelineKey = [&](const RasterDraw &a, const RasterDraw &b) {
-            if (a.shader.Get() != b.shader.Get() || !blendEq(a.blend, b.blend) || a.depth != b.depth || a.cullMode.value != b.cullMode.value ||
+            if (a.shader != b.shader || !blendEq(a.blend, b.blend) || a.depth != b.depth || a.cullMode.value != b.cullMode.value ||
                 a.blendStates.size() != b.blendStates.size() || a.vertices.size() != b.vertices.size() ||
                 a.attributes.size() != b.attributes.size())
                 return false;
@@ -754,9 +935,10 @@ namespace sky::aurora {
             return a.attributes == b.attributes;
         };
         for (const auto &draw : pass.draws) {
-            if (!draw.shader || draw.shader->GetDevice() != &device)
+            Shader *rawShader = resources.FindShader(draw.shader);
+            if (!rawShader || rawShader->GetDevice() != &device)
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
-            auto *shader = static_cast<VulkanShader *>(draw.shader.Get());
+            auto *shader = static_cast<VulkanShader *>(rawShader);
             if (!shader->GetVertexFunction() || !shader->GetFragmentFunction() || shader->GetComputeFunction())
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT};
             if (shader->GetVertexFunction()->GetStage() != ShaderStageFlagBit::VS ||
@@ -836,7 +1018,7 @@ namespace sky::aurora {
                         subpass ? subpass->cacheIdentity : (dynamicScope && dynamicScope->localRead.enabled ? dynamicScope->scopeIdentity : 0);
                     const uint32_t subpassKey = subpass ? subpass->subpass : 0;
                     auto           cached     = device.GetFramePipelineCache().Acquire(
-                        FramePipelineKey{draw, descriptor.format, lease.context.deviceEpoch, scopeKey, subpassKey},
+                        FramePipelineKey{draw, descriptor.format, scopeKey, subpassKey, state.blendStates, descriptor.shader->GetUniqueId()},
                         [&]() -> std::variant<FrameError, CounterPtr<GraphicsPipeline>> {
                             CounterPtr<VulkanGraphicsPipeline> created(new VulkanGraphicsPipeline(device));
                             const bool                         ok =
@@ -847,6 +1029,7 @@ namespace sky::aurora {
                                     return VulkanFrameError(created->GetCreateResult(), FrameErrorCode::COMPILE_FAILED);
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Graphics pipeline creation failed"};
                             }
+                            ++resources.nativeObjectsCreated;
                             return CounterPtr<GraphicsPipeline>(created.Get());
                         });
                     if (auto *error = std::get_if<FrameError>(&cached))
@@ -861,8 +1044,9 @@ namespace sky::aurora {
             if (!scissor.extent.width || !scissor.extent.height)
                 scissor = {{0, 0}, extent};
             result.push_back({pipeline, draw.command, scissor});
-            auto &native  = result.back();
-            native.layout = shader->GetPipelineLayout();
+            auto &native           = result.back();
+            native.layout          = shader->GetPipelineLayout();
+            native.bindBindlessSet = shader->HasBindlessIndexingSet();
             for (const auto &stream : draw.vertices) {
                 native.vertices.push_back(resources.buffers[stream.range.buffer.index]->GetNativeHandle());
                 native.vertexOffsets.push_back(stream.range.offset);
@@ -889,25 +1073,29 @@ namespace sky::aurora {
                 native.indirectDrawCount = draw.indirect->drawCount;
                 native.indirectStride    = std::get<IndirectArgumentLayout>(layout).stride;
             }
-            auto bindings = resources.ResolveBindings(context, lease, *shader, draw.groups, readOnlyDepthPhysical, inputCtx, &writeBatch);
+            auto bindings = resources.ResolveBindings(ctx, slot, *shader, draw.groups, readOnlyDepthPhysical, inputCtx, &writeBatch);
             if (const auto *error = std::get_if<FrameError>(&bindings))
                 return *error;
-            auto resolved = std::get<VulkanFrameBindings>(std::move(bindings));
-            native.sets   = std::move(resolved.sets);
+            auto resolved             = std::get<VulkanFrameBindings>(std::move(bindings));
+            native.sets               = std::move(resolved.sets);
+            native.pushConstants      = draw.pushConstants;
+            native.pushConstantStages = shader->GetPushConstantStages();
+            native.pushConstantSize   = shader->GetPushConstantSize();
         }
         writeBatch.Flush(device);
         return result;
     }
     std::variant<FrameError, VulkanComputeStep> ResolveVulkanCompute(VulkanDevice                &device,
-                                                                     VulkanDeviceFrameContext    &context,
-                                                                     const DeviceFrameLease      &lease,
+                                                                     VulkanFrameContext          &ctx,
+                                                                     BackendFrameSlot             slot,
                                                                      VulkanGraphResources        &resources,
                                                                      const FrameComputePass      &pass,
                                                                      const FramePassResourceUses &uses)
     {
-        if (!pass.shader || pass.shader->GetDevice() != &device)
+        Shader *rawShader = resources.FindShader(pass.shader);
+        if (!rawShader || rawShader->GetDevice() != &device)
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Compute shader belongs to another device"};
-        auto *shader = static_cast<VulkanShader *>(pass.shader.Get());
+        auto *shader = static_cast<VulkanShader *>(rawShader);
         if (!shader->GetComputeFunction() || shader->GetVertexFunction() || shader->GetFragmentFunction())
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Compute pass requires a compute-only shader"};
         const auto &limits = device.GetLimits();
@@ -925,52 +1113,58 @@ namespace sky::aurora {
             step.indirect         = resources.buffers[arguments.buffer.index]->GetNativeHandle();
             step.indirectOffset   = arguments.offset;
         }
-        step.layout   = shader->GetPipelineLayout();
-        auto pipeline = device.GetFrameComputePipelineCache().Acquire(
-            FrameComputePipelineKey{pass.shader, lease.context.deviceEpoch}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
+        step.layout          = shader->GetPipelineLayout();
+        step.bindBindlessSet = shader->HasBindlessIndexingSet();
+        auto pipeline        = device.GetFrameComputePipelineCache().Acquire(
+            FrameComputePipelineKey{pass.shader, shader->GetUniqueId()}, [&]() -> std::variant<FrameError, CounterPtr<ComputePipeline>> {
                 CounterPtr<VulkanComputePipeline> created(new VulkanComputePipeline(device));
                 if (!created->Init(ComputePipeline::Descriptor{shader})) {
                     if (created->GetCreateResult() != VK_SUCCESS)
                         return VulkanFrameError(created->GetCreateResult(), FrameErrorCode::COMPILE_FAILED);
                     return FrameError{FrameErrorCode::COMPILE_FAILED, "Compute pipeline creation failed"};
                 }
+                ++resources.nativeObjectsCreated;
                 return CounterPtr<ComputePipeline>(created.Get());
             });
         if (const auto *error = std::get_if<FrameError>(&pipeline))
             return *error;
         step.pipeline.Reset(static_cast<VulkanComputePipeline *>(std::get<CounterPtr<ComputePipeline>>(pipeline).Get()));
 
-        auto bindings = resources.ResolveBindings(context, lease, *shader, pass.groups);
+        auto bindings = resources.ResolveBindings(ctx, slot, *shader, pass.groups);
         if (const auto *error = std::get_if<FrameError>(&bindings))
             return *error;
-        auto resolved = std::get<VulkanFrameBindings>(std::move(bindings));
-        step.sets     = std::move(resolved.sets);
+        auto resolved           = std::get<VulkanFrameBindings>(std::move(bindings));
+        step.sets               = std::move(resolved.sets);
+        step.pushConstants      = pass.pushConstants;
+        step.pushConstantStages = shader->GetPushConstantStages();
+        step.pushConstantSize   = shader->GetPushConstantSize();
         if (const auto error = resources.ShaderInputs(uses, step.before))
             return *error;
         return step;
     }
-    std::variant<FrameError, VulkanCustomStep> VulkanGraphResources::Custom(const FrameCustomPass &pass, const FramePassResourceUses &uses)
+    void VulkanComputeStep::Encode(
+        const VulkanDevice &device, VkCommandBuffer command, bool bindlessEnabled, VkQueryPool pool, uint32_t querySlot) const noexcept
     {
-        VulkanCustomStep step;
-        step.encoder = pass.encoder;
-        if (const auto error = ShaderInputs(uses, step.before))
-            return *error;
-        for (const auto &use : uses.buffers)
-            step.buffers.push_back(buffers[use.range.buffer.index]);
-        for (const auto &use : uses.images)
-            step.images.push_back(images[use.image.index]);
-        return step;
-    }
-    void VulkanComputeStep::Encode(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkQueryPool pool, uint32_t querySlot) const noexcept
-    {
-        before.Encode(fn, command);
-        const bool profiled = pool && querySlot != UINT32_MAX;
+        before.Encode(device, command);
+        const auto &fn       = device.GetDeviceFn();
+        const bool  profiled = pool && querySlot != UINT32_MAX;
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
         fn.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->GetNativeHandle());
-        for (const auto &set : sets)
+        for (const auto &set : sets) {
             fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, set.set, 1, &set.descriptor,
                                        static_cast<uint32_t>(set.offsets.size()), set.offsets.data());
+        }
+        if (bindlessEnabled && bindBindlessSet) {
+            const auto *bindless = device.GetBindlessTable();
+            if (bindless && bindless->GetIndexingDescriptorSet() != VK_NULL_HANDLE) {
+                const VkDescriptorSet set4 = bindless->GetIndexingDescriptorSet();
+                fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, MAX_SHADER_SETS, 1, &set4, 0, nullptr);
+            }
+        }
+        if (pushConstantSize > 0 && pushConstantStages != 0) {
+            fn.vkCmdPushConstants(command, layout, pushConstantStages, 0u, pushConstantSize, pushConstants.data.data());
+        }
         if (indirect != VK_NULL_HANDLE)
             fn.vkCmdDispatchIndirect(command, indirect, indirectOffset);
         else
@@ -978,42 +1172,26 @@ namespace sky::aurora {
         if (profiled)
             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
     }
-    FrameOperationResult VulkanCustomStep::Encode(const VulkanDeviceFunctions &fn,
-                                                  VkCommandBuffer              command,
-                                                  CommandBuffer               &rhi,
-                                                  VkQueryPool                  pool,
-                                                  uint32_t                     querySlot) const noexcept
+    void EncodeVulkanDraws(const VulkanDevice        &device,
+                           VkCommandBuffer            command,
+                           bool                       bindlessEnabled,
+                           VkExtent2D                 extent,
+                           std::span<const VulkanDraw> draws) noexcept
     {
-        before.Encode(fn, command);
-        const bool profiled = pool && querySlot != UINT32_MAX;
-        if (profiled)
-            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot);
-        FrameCustomPassContext context{rhi, std::span<Image *const>(images), std::span<Buffer *const>(buffers)};
-        auto                   result = encoder->Encode(context);
-        if (profiled)
-            fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
-        return result;
-    }
-    void EncodeVulkanDraws(const VulkanDeviceFunctions &fn, VkCommandBuffer command, VkExtent2D extent, std::span<const VulkanDraw> draws) noexcept
-    {
-        VkViewport viewport{0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.f, 1.f};
+        const auto &fn = device.GetDeviceFn();
+        // Negative viewport height unifies clip space to +Y up while preserving CCW winding.
+        VkViewport viewport{0.f, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), 0.f, 1.f};
         fn.vkCmdSetViewport(command, 0, 1, &viewport);
-        VkPipeline       boundPipeline = VK_NULL_HANDLE;
-        VkPipelineLayout boundLayout   = VK_NULL_HANDLE;
-        bool             hasScissor    = false;
-        VkRect2D         boundScissor{};
-        struct BoundSet {
-            VkDescriptorSet descriptor = VK_NULL_HANDLE;
-            const uint32_t *offsets    = nullptr;
-            uint32_t        offsetCnt  = 0;
-        };
-        std::array<BoundSet, MAX_SHADER_SETS> boundSets{};
-        const VkBuffer                       *boundVertices      = nullptr;
-        const VkDeviceSize                   *boundVertexOffsets = nullptr;
-        size_t                                boundVertexCount   = 0;
-        VkBuffer                              boundIndex         = VK_NULL_HANDLE;
-        VkDeviceSize                          boundIndexOffset   = 0;
-        VkIndexType                           boundIndexType     = VK_INDEX_TYPE_UINT32;
+        VkPipeline              boundPipeline = VK_NULL_HANDLE;
+        bool                    hasScissor    = false;
+        VkRect2D                boundScissor{};
+        VulkanGraphicsBindState bindState{};
+        const VkBuffer         *boundVertices      = nullptr;
+        const VkDeviceSize     *boundVertexOffsets = nullptr;
+        size_t                  boundVertexCount   = 0;
+        VkBuffer                boundIndex         = VK_NULL_HANDLE;
+        VkDeviceSize            boundIndexOffset   = 0;
+        VkIndexType             boundIndexType     = VK_INDEX_TYPE_UINT32;
 
         for (const auto &draw : draws) {
             const auto pipeline = draw.pipeline->GetNativeHandle();
@@ -1027,17 +1205,18 @@ namespace sky::aurora {
                 boundScissor = draw.scissor;
                 hasScissor   = true;
             }
-            if (draw.layout != boundLayout) {
-                boundSets   = {};
-                boundLayout = draw.layout;
+            if (draw.layout != bindState.layout) {
+                bindState.sets             = {};
+                bindState.boundBindlessSet = false;
+                bindState.layout           = draw.layout;
             }
             for (const auto &set : draw.sets) {
                 const uint32_t offsetCnt = static_cast<uint32_t>(set.offsets.size());
-                bool           sameSet   = set.set < MAX_SHADER_SETS && boundSets[set.set].descriptor == set.descriptor &&
-                                           boundSets[set.set].offsetCnt == offsetCnt;
+                bool           sameSet   = set.set < MAX_SHADER_SETS && bindState.sets[set.set].descriptor == set.descriptor &&
+                                           bindState.sets[set.set].offsetCnt == offsetCnt;
                 if (sameSet && offsetCnt > 0) {
                     for (uint32_t oi = 0; oi < offsetCnt; ++oi) {
-                        if (boundSets[set.set].offsets[oi] != set.offsets[oi]) {
+                        if (bindState.sets[set.set].offsets[oi] != set.offsets[oi]) {
                             sameSet = false;
                             break;
                         }
@@ -1047,9 +1226,20 @@ namespace sky::aurora {
                     fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, set.set, 1, &set.descriptor, offsetCnt,
                                                set.offsets.data());
                     if (set.set < MAX_SHADER_SETS) {
-                        boundSets[set.set] = {set.descriptor, set.offsets.data(), offsetCnt};
+                        bindState.sets[set.set] = {set.descriptor, set.offsets.data(), offsetCnt};
                     }
                 }
+            }
+            if (bindlessEnabled && draw.bindBindlessSet && !bindState.boundBindlessSet) {
+                const auto *bindless = device.GetBindlessTable();
+                if (bindless && bindless->GetIndexingDescriptorSet() != VK_NULL_HANDLE) {
+                    const VkDescriptorSet set4 = bindless->GetIndexingDescriptorSet();
+                    fn.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, MAX_SHADER_SETS, 1, &set4, 0, nullptr);
+                    bindState.boundBindlessSet = true;
+                }
+            }
+            if (draw.pushConstantSize > 0 && draw.pushConstantStages != 0) {
+                fn.vkCmdPushConstants(command, draw.layout, draw.pushConstantStages, 0u, draw.pushConstantSize, draw.pushConstants.data.data());
             }
             if (!draw.vertices.empty()) {
                 bool sameVertices = draw.vertices.size() == boundVertexCount && boundVertices != nullptr;
@@ -1084,8 +1274,12 @@ namespace sky::aurora {
             }
         }
     }
-    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile>
-    PrepareVulkanCompile(VulkanDevice &device, const FrozenFrameGraph &graph, const DeviceFrameLease &lease, bool dynamicRendering) noexcept
+    std::variant<FrameError, FrameNoWork, VulkanPreparedCompile> PrepareVulkanCompile(VulkanDevice                    &device,
+                                                                                      VulkanFrameContext              &ctx,
+                                                                                      const FrozenFrameGraph          &graph,
+                                                                                      const ResolvedFrameGraphHandles &resolved,
+                                                                                      bool                             dynamicRendering,
+                                                                                      VulkanGraphResources            *reusableResources) noexcept
     {
         auto analysis = AnalyzeFrameGraph(graph);
         if (auto *error = std::get_if<FrameError>(&analysis))
@@ -1095,15 +1289,15 @@ namespace sky::aurora {
             return FrameNoWork{};
         const auto &data = graph.GetData();
 
-        const auto           &caps         = device.GetCapability();
-        const bool            hasLocalRead = caps.supportsTileLocalRead;
+        const auto           &caps                = device.GetCapability();
+        const bool            hasDynamicLocalRead = caps.supportsDynamicRenderingLocalRead;
         RenderPassMergePolicy policy{};
-        policy.allowPassClustering             = dynamicRendering ? hasLocalRead : true;
-        policy.allowSubpassMerge               = dynamicRendering ? hasLocalRead : true;
-        policy.allowInputAttachments           = hasLocalRead;
+        policy.allowPassClustering             = dynamicRendering ? hasDynamicLocalRead : true;
+        policy.allowSubpassMerge               = dynamicRendering ? hasDynamicLocalRead : true;
+        policy.allowInputAttachments           = caps.supportsTileLocalRead;
         policy.allowDepthInputAttachment       = caps.supportsDepthTileLocalRead;
-        policy.allowIndependentOutputRemapping = !caps.tileLocalReadRequiresAlignedSlots;
-        policy.allowSparseColorSlots           = dynamicRendering ? hasLocalRead : true;
+        policy.allowIndependentOutputRemapping = dynamicRendering ? hasDynamicLocalRead : !caps.tileLocalReadRequiresAlignedSlots;
+        policy.allowSparseColorSlots           = dynamicRendering ? hasDynamicLocalRead : true;
         policy.allowTailResolveMerge           = !dynamicRendering;
         policy.supportsMemoryless              = caps.supportsMemoryless;
         policy.elideDeadTransientStores        = true;
@@ -1117,9 +1311,19 @@ namespace sky::aurora {
 
         FrameTransientAcquireHints hints{rpPlan.scheduledBufferLifetimes, rpPlan.scheduledImageLifetimes, rpPlan.memorylessImages,
                                          rpPlan.transientInputAttachmentImages};
-        auto                       resources = std::make_unique<VulkanGraphResources>(device, data, lease.context.deviceEpoch);
-        if (auto error = resources->Resolve(semantic, &hints))
+        std::unique_ptr<VulkanGraphResources> ownedResources;
+        VulkanGraphResources                 *resources = reusableResources;
+        if (resources) {
+            resources->Reset(data, resolved);
+        } else {
+            ownedResources = std::make_unique<VulkanGraphResources>(device, data, resolved);
+            resources      = ownedResources.get();
+        }
+        const bool allowDepthResolve = device.IsDepthStencilResolveEnabled() && ctx.GetVulkanBackend().GetCapabilities().supportsDepthStencilResolve;
+        if (auto error = resources->Resolve(semantic, allowDepthResolve, &hints)) {
+            resources->ClearFrameState();
             return std::move(*error);
+        }
 
         auto plan                  = std::make_unique<VulkanCompiledFrame>();
         plan->livePasses           = rpPlan.scheduledPasses;
@@ -1129,6 +1333,6 @@ namespace sky::aurora {
         plan->memorylessImages     = rpPlan.memorylessImageCount;
         plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
         plan->elidedStoreOps       = rpPlan.elidedStoreOps;
-        return VulkanPreparedCompile{std::move(semantic), std::move(rpPlan), std::move(resources), std::move(plan)};
+        return VulkanPreparedCompile{std::move(semantic), std::move(rpPlan), std::move(ownedResources), resources, std::move(plan)};
     }
 } // namespace sky::aurora

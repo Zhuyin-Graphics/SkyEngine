@@ -10,7 +10,6 @@
 #include <particle/ParticleTypes.h>
 
 #include <cstdint>
-#include <utility>
 #include <variant>
 
 namespace sky::particle {
@@ -46,68 +45,73 @@ namespace sky::particle {
         return blend;
     }
 
-    // Compiles main/reactive particle shaders on device change and commits only after onBeforeCommit succeeds.
-    template <typename OnBeforeCommit>
+    // Compiles main/reactive particle shaders once per backend lifetime with partial-init cleanup on failure.
     inline aurora::FrameOperationResult PrepareParticleShaders(aurora::FrameFeaturePrepareContext &context,
                                                                const aurora::ShaderResources      &files,
                                                                const char                         *shaderPath,
                                                                const char                         *missingSourcesMsg,
                                                                bool                                needReactive,
-                                                               aurora::ShaderPtr                  &mainShader,
-                                                               aurora::ShaderPtr                  &reactiveShader,
-                                                               aurora::API                        &shaderBackend,
-                                                               uint64_t                           &shaderEpoch,
-                                                               OnBeforeCommit                    &&onBeforeCommit)
+                                                               aurora::ShaderHandle               &mainShader,
+                                                               aurora::ShaderHandle               &reactiveShader)
     {
-        const auto info       = context.GetRendererInfo();
-        const bool sameDevice = shaderBackend == info.backend && shaderEpoch == info.deviceEpoch;
-        if (sameDevice && mainShader && (!needReactive || reactiveShader)) {
+        if (mainShader.IsValid() && (!needReactive || reactiveShader.IsValid())) {
             return aurora::FrameOperationComplete{};
         }
         if (files.mode == aurora::ShaderResourceMode::DEVELOPMENT && !files.sources) {
             return aurora::FrameError{aurora::FrameErrorCode::INVALID_STATE, missingSourcesMsg};
         }
 
+        const auto              info = context.GetRendererInfo();
         aurora::ShaderTechnique technique;
         technique.vertex   = {.relativePath = shaderPath, .entry = "VSMain"};
         technique.fragment = {.relativePath = shaderPath, .entry = "FSMain"};
 
-        auto preparedShader = sameDevice ? mainShader : aurora::ShaderPtr{};
-        if (!preparedShader) {
+        aurora::ShaderHandle newMain;
+        aurora::ShaderHandle newReactive;
+        const auto           cleanupNew = [&]() {
+            if (newMain.IsValid()) {
+                (void)context.DestroyShader(newMain);
+            }
+            if (newReactive.IsValid()) {
+                (void)context.DestroyShader(newReactive);
+            }
+        };
+
+        if (!mainShader.IsValid()) {
             const auto compiled = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&compiled)) {
+                cleanupNew();
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
             }
             const auto shader = context.CreateShader(std::get<aurora::RenderTechniqueData>(compiled));
             if (const auto *error = std::get_if<aurora::FrameError>(&shader)) {
+                cleanupNew();
                 return *error;
             }
-            preparedShader = std::get<aurora::ShaderPtr>(shader);
+            newMain = std::get<aurora::ShaderHandle>(shader);
         }
 
-        auto nextReactive = sameDevice ? reactiveShader : aurora::ShaderPtr{};
-        if (needReactive && !nextReactive) {
+        if (needReactive && !reactiveShader.IsValid()) {
             technique.fragment.entry   = "FSReactive";
             const auto reactiveProgram = aurora::CompileShaderTechnique(files, info.backend, technique);
             if (const auto *error = std::get_if<aurora::RendererError>(&reactiveProgram)) {
+                cleanupNew();
                 return aurora::FrameError{aurora::FrameErrorCode::COMPILE_FAILED, error->message};
             }
             const auto reactive = context.CreateShader(std::get<aurora::RenderTechniqueData>(reactiveProgram));
             if (const auto *error = std::get_if<aurora::FrameError>(&reactive)) {
+                cleanupNew();
                 return *error;
             }
-            nextReactive = std::get<aurora::ShaderPtr>(reactive);
+            newReactive = std::get<aurora::ShaderHandle>(reactive);
         }
 
-        const auto extra = onBeforeCommit(sameDevice);
-        if (const auto *error = std::get_if<aurora::FrameError>(&extra)) {
-            return *error;
+        if (newMain.IsValid()) {
+            mainShader = newMain;
         }
-
-        mainShader     = std::move(preparedShader);
-        reactiveShader = std::move(nextReactive);
-        shaderBackend  = info.backend;
-        shaderEpoch    = info.deviceEpoch;
+        if (newReactive.IsValid()) {
+            reactiveShader = newReactive;
+        }
         return aurora::FrameOperationComplete{};
     }
 

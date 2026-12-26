@@ -3,7 +3,7 @@
 #pragma once
 
 #include <aurora/adaptor/assets/MaterialInstanceAsset.h>
-#include <aurora/resource/Material.h>
+#include <aurora/resource/AssetTags.h>
 #include <core/util/Uuid.h>
 #include <editor/widgets/UiSkin.h>
 #include <ui/UIElement.h>

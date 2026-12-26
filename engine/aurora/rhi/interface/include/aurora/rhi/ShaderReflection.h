@@ -147,7 +147,7 @@ namespace sky::aurora {
         // non-compute. Targets that embed it in the binary (SPIRV/DXIL) may
         // ignore this; MSL does not carry it, so Metal needs it here.
         uint32_t                       threadGroupSize[3] = {0, 0, 0};
-        static constexpr uint32_t      kProtocolVersion   = 2;
+        static constexpr uint32_t      kProtocolVersion   = 3;
         uint32_t                       protocolVersion    = kProtocolVersion;
         ShaderReflectionKind           kind               = ShaderReflectionKind::DECLARATION;
         ShaderBindingModel             bindingModel       = ShaderBindingModel::UNKNOWN;

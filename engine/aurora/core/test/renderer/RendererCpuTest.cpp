@@ -1,9 +1,14 @@
 #include "FrameFeatureTestSupport.h"
 
+#include "RenderThreadSystem.h"
 #include "frame/ViewportMapping.h"
 #include "graph/FrameFeatureRegistry.h"
-#include "graph/PreparedRaster.h"
+#include "resource/RenderResourceManager.h"
 
+#include <aurora/renderer/RenderResourceHost.h>
+#include <aurora/rhi/ShaderArtifact.h>
+#include <common/MockRenderBackend.h>
+#include <core/hash/Fnv1a.h>
 #include <core/math/MathUtil.h>
 #include <gtest/gtest.h>
 
@@ -88,63 +93,202 @@ TEST(ViewportMappingTest, AllTransformsUseTheSameCornersForClipAndUiCoordinates)
 
 TEST(VertexInputResolution, ReordersBySemanticAndRejectsMissingDuplicateOrWrongNumericType)
 {
+    MockRenderBackend backend;
+    auto              threadsVar = RenderThreadSystem::Create({.frameWorkers = 1});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadsVar));
+    auto &threads = *std::get<std::unique_ptr<RenderThreadSystem>>(threadsVar);
+    auto  mgrVar  = RenderResourceManager::Create(backend, threads);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrVar));
+    auto &mgr  = *std::get<std::unique_ptr<RenderResourceManager>>(mgrVar);
+    auto  host = RenderResourceHost::Create();
+    mgr.SetResourceHost(host);
+
+    BackendShaderDesc shaderDesc{};
+    shaderDesc.stages.push_back(std::make_shared<ShaderStageArtifact>());
+    shaderDesc.reflection.kind         = ShaderReflectionKind::PROGRAM;
+    shaderDesc.reflection.complete     = true;
+    shaderDesc.reflection.stages       = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
+    shaderDesc.reflection.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+    shaderDesc.reflection.vertexInputs = {
+        {"POSITION", 0, 0, ShaderScalarType::FLOAT, 3}, {"JOINTS", 0, 1, ShaderScalarType::UINT, 4}, {"WEIGHTS", 0, 2, ShaderScalarType::FLOAT, 4}};
+    auto shRes = backend.CreateShader(shaderDesc);
+    ASSERT_TRUE(std::holds_alternative<ShaderHandle>(shRes));
+    const ShaderHandle shader = std::get<ShaderHandle>(shRes);
+
+    uint32_t   seed     = 9800u;
+    const auto makeMesh = [&](std::vector<RasterVertexAttribute> attrs) -> RenderMesh {
+        MeshGeometryData geom;
+        geom.vertexStride = 44u;
+        geom.vertexCount  = 3u;
+        geom.semanticMask.Set(VertexSemantic::POSITION);
+        geom.bounds = AABB{Vector3{-1.f, -1.f, -1.f}, Vector3{1.f, 1.f, 1.f}};
+        geom.vertexBytes.resize(geom.vertexStride * geom.vertexCount, 0u);
+        geom.attributes = std::move(attrs);
+        geom.indexType  = IndexType::U16;
+        geom.indexBytes.resize(6u, 0u);
+        MeshLodDesc lod;
+        lod.indexType  = IndexType::U16;
+        lod.indexCount = 3u;
+        lod.subMeshes.push_back(MeshSubMeshRange{.firstIndex = 0u, .indexCount = 3u, .vertexOffset = 0, .materialSlot = 0u});
+        geom.lods.push_back(std::move(lod));
+        auto proxy = host->CreateMesh(std::move(geom), Uuid::CreateWithSeed(seed++), 1u);
+        EXPECT_TRUE(proxy.IsValid());
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.ApplyResourceOps(host->DrainPendingOps())));
+        return proxy;
+    };
+
     std::vector<RasterVertexAttribute> attributes{{0, 0, 0, Format::F_RGB32, "POSITION", 0},
                                                   {1, 0, 12, Format::F_RGB32, "NORMAL", 0},
                                                   {2, 0, 24, Format::U_RGBA8, "JOINTS", 0},
                                                   {3, 0, 28, Format::F_RGBA32, "WEIGHTS", 0}};
-    ShaderReflection                   reflection;
-    reflection.vertexInputs = {
-        {"POSITION", 0, 0, ShaderScalarType::FLOAT, 3}, {"JOINTS", 0, 1, ShaderScalarType::UINT, 4}, {"WEIGHTS", 0, 2, ShaderScalarType::FLOAT, 4}};
-    const auto resolved = ResolveVertexInputs(attributes, reflection);
-    ASSERT_TRUE(std::holds_alternative<std::vector<RasterVertexAttribute>>(resolved));
-    const auto &inputs = std::get<std::vector<RasterVertexAttribute>>(resolved);
+    auto                               validMesh = makeMesh(attributes);
+    const auto                         resolved  = mgr.ResolveCachedVertexInputs(validMesh.GetHandle(), shader);
+    ASSERT_TRUE(std::holds_alternative<std::span<const RasterVertexAttribute>>(resolved));
+    const auto inputs = std::get<std::span<const RasterVertexAttribute>>(resolved);
     ASSERT_EQ(inputs.size(), 3u);
     EXPECT_EQ(inputs[1].location, 1u);
     EXPECT_EQ(inputs[1].offset, 24u);
     EXPECT_EQ(inputs[1].format, Format::U_RGBA8);
+
     attributes[2].format = Format::F_RGBA32;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveVertexInputs(attributes, reflection)));
+    auto badTypeMesh     = makeMesh(attributes);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(mgr.ResolveCachedVertexInputs(badTypeMesh.GetHandle(), shader)));
+
     attributes[2].format = Format::U_RGBA8;
     attributes.push_back(attributes[2]);
-    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveVertexInputs(attributes, reflection)));
+    auto dupMesh = makeMesh(attributes);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(mgr.ResolveCachedVertexInputs(dupMesh.GetHandle(), shader)));
+
     attributes.pop_back();
     attributes.pop_back();
-    EXPECT_TRUE(std::holds_alternative<FrameError>(ResolveVertexInputs(attributes, reflection)));
+    auto missingMesh = makeMesh(attributes);
+    EXPECT_TRUE(std::holds_alternative<FrameError>(mgr.ResolveCachedVertexInputs(missingMesh.GetHandle(), shader)));
+
+    host->Close();
+    mgr.Shutdown();
+    (void)backend.DestroyShader(shader);
 }
 
 TEST(MaterialVariantSelection, SelectsExactPipelineAndVertexVariant)
 {
-    const RenderResourceKey               key{Uuid::CreateWithSeed(9901), 1, 1, 1};
-    std::array<PreparedMaterialLayout, 3> layouts;
-    layouts[0].resource = key;
-    layouts[1].resource = key;
-    layouts[1].pipeline.entries.push_back({Name("SHADOWS"), 1});
-    layouts[2].resource = key;
-    layouts[2].skinned  = true;
+    MockRenderBackend backend;
+    auto              threadsVar = RenderThreadSystem::Create({.frameWorkers = 1});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderThreadSystem>>(threadsVar));
+    auto &threads = *std::get<std::unique_ptr<RenderThreadSystem>>(threadsVar);
+    auto  mgrVar  = RenderResourceManager::Create(backend, threads);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<RenderResourceManager>>(mgrVar));
+    auto &mgr  = *std::get<std::unique_ptr<RenderResourceManager>>(mgrVar);
+    auto  host = RenderResourceHost::Create();
+    mgr.SetResourceHost(host);
+
+    const auto makeSealedStage = [](ShaderStageFlagBit stage, const std::string &entry, const std::string &tag) -> ShaderStageArtifactPtr {
+        static constexpr std::array<uint8_t, 20> kDummySpirv = {
+            0x03u, 0x02u, 0x23u, 0x07u, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        };
+        ShaderStageArtifact artifact;
+        artifact.data.assign(kDummySpirv.begin(), kDummySpirv.end());
+        artifact.identity.sourcePath     = "test/variant-selection.slang";
+        artifact.identity.sourceEntry    = entry;
+        artifact.identity.nativeEntry    = entry;
+        artifact.identity.stage          = stage;
+        artifact.identity.sourceHash     = Fnv1a64("test/variant-selection.slang");
+        artifact.identity.variantHash    = Fnv1a64(tag.c_str());
+        artifact.identity.environment    = DefaultShaderEnvironment(ShaderTarget::SPIRV, CurrentShaderPlatform());
+        artifact.identity.producer       = {"variant-test", "1", 1u, ShaderReflection::kProtocolVersion, 0u};
+        artifact.reflection.kind         = ShaderReflectionKind::STAGE;
+        artifact.reflection.stages       = stage;
+        artifact.reflection.complete     = true;
+        artifact.reflection.bindingModel = ShaderBindingModel::VULKAN_DESCRIPTORS;
+        std::string err;
+        EXPECT_TRUE(SealShaderArtifact(artifact, err)) << err;
+        return std::make_shared<const ShaderStageArtifact>(std::move(artifact));
+    };
+
+    const auto makeProgram = [&](const std::string &tag) -> RenderTechniqueData {
+        RenderTechniqueData program;
+        program.backend  = backend.GetAPI();
+        program.vertex   = makeSealedStage(ShaderStageFlagBit::VS, "VSMain", tag);
+        program.fragment = makeSealedStage(ShaderStageFlagBit::FS, "FSMain", tag);
+        std::string err;
+        EXPECT_TRUE(MergeShaderReflections(program.vertex->reflection, program.reflection, err)) << err;
+        EXPECT_TRUE(MergeShaderReflections(program.fragment->reflection, program.reflection, err)) << err;
+        return program;
+    };
 
     ShaderVariant shadow;
     shadow.entries.push_back({Name("SHADOWS"), 1});
     ShaderVariant environment;
     environment.entries.push_back({Name("IBL"), 1});
 
-    EXPECT_EQ(FindMaterialVariant(layouts, key, false, {}), &layouts[0]);
-    EXPECT_EQ(FindMaterialVariant(layouts, key, false, shadow), &layouts[1]);
-    EXPECT_EQ(FindMaterialVariant(layouts, key, true, {}), &layouts[2]);
-    EXPECT_EQ(FindMaterialVariant(layouts, key, false, environment), nullptr);
-    EXPECT_EQ(FindMaterialVariant(layouts, key, true, shadow), nullptr);
+    auto matData = std::make_shared<RenderMaterialData>();
+    {
+        RenderMaterialTechnique tech;
+        tech.tag = Name("opaque");
+        tech.variants.push_back(RenderTechniqueVariantData{.program = makeProgram("v0"), .pipeline = {}, .skinned = false, .vertexMask = 1u});
+        tech.variants.push_back(RenderTechniqueVariantData{.program = makeProgram("v1"), .pipeline = shadow, .skinned = false, .vertexMask = 1u});
+        tech.variants.push_back(RenderTechniqueVariantData{.program = makeProgram("v2"), .pipeline = {}, .skinned = true, .vertexMask = 1u});
+        matData->techniques.push_back(std::move(tech));
+    }
 
-    PreparedMaterialLayout legacy;
-    legacy.resource         = {Uuid::CreateWithSeed(9902), 1, 1, 1};
-    legacy.pipelineAgnostic = true;
-    const std::array<PreparedMaterialLayout, 1> legacyLayouts{legacy};
-    EXPECT_EQ(FindMaterialVariant(legacyLayouts, legacy.resource, false, environment), &legacyLayouts[0]);
+    auto mat  = host->CreateMaterialWithData(matData, Uuid::CreateWithSeed(9901), 1u, 1u);
+    auto inst = mat.CreateInstance(Uuid::CreateWithSeed(9911), 1u);
+    ASSERT_TRUE(mat.IsValid() && inst.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.ApplyResourceOps(host->DrainPendingOps())));
 
-    // Old and new material revisions coexist by exact resource identity; a
-    // frozen draw never picks the other generation's program.
-    std::array<PreparedMaterialLayout, 2> generations;
-    generations[0].resource = {Uuid::CreateWithSeed(9903), 1, 1, 1};
-    generations[1].resource = {Uuid::CreateWithSeed(9903), 2, 1, 1};
-    EXPECT_EQ(FindMaterialVariant(generations, generations[0].resource, false, {}), &generations[0]);
-    EXPECT_EQ(FindMaterialVariant(generations, generations[1].resource, false, {}), &generations[1]);
-    EXPECT_EQ(FindMaterialVariant(generations, {Uuid::CreateWithSeed(9903), 3, 1, 1}, false, {}), nullptr);
+    const auto *tplSlot = mgr.FindMaterialTemplateReadOnly(mat.GetHandle());
+    ASSERT_NE(tplSlot, nullptr);
+    ASSERT_EQ(tplSlot->variants.size(), 3u);
+    const ShaderHandle sh0 = tplSlot->variants[0].shader;
+    const ShaderHandle sh1 = tplSlot->variants[1].shader;
+    const ShaderHandle sh2 = tplSlot->variants[2].shader;
+    ASSERT_TRUE(sh0.IsValid() && sh1.IsValid() && sh2.IsValid());
+    EXPECT_NE(sh0, sh1);
+    EXPECT_NE(sh1, sh2);
+    EXPECT_NE(sh0, sh2);
+
+    const auto *v0 = mgr.ResolveMaterialVariant(inst.GetHandle(), Name("opaque"), 1u, false, {});
+    const auto *v1 = mgr.ResolveMaterialVariant(inst.GetHandle(), Name("opaque"), 1u, false, shadow);
+    const auto *v2 = mgr.ResolveMaterialVariant(inst.GetHandle(), Name("opaque"), 1u, true, {});
+    ASSERT_NE(v0, nullptr);
+    ASSERT_NE(v1, nullptr);
+    ASSERT_NE(v2, nullptr);
+    EXPECT_EQ(v0->shader, sh0);
+    EXPECT_EQ(v1->shader, sh1);
+    EXPECT_EQ(v2->shader, sh2);
+    EXPECT_EQ(mgr.ResolveMaterialVariant(inst.GetHandle(), Name("opaque"), 1u, false, environment), nullptr);
+    EXPECT_EQ(mgr.ResolveMaterialVariant(inst.GetHandle(), Name("opaque"), 1u, true, shadow), nullptr);
+
+    auto agnosticData = std::make_shared<RenderMaterialData>();
+    {
+        RenderMaterialTechnique tech;
+        tech.tag     = Name("opaque");
+        tech.program = makeProgram("agnostic");
+        agnosticData->techniques.push_back(std::move(tech));
+    }
+    auto agnosticMat  = host->CreateMaterialWithData(agnosticData, Uuid::CreateWithSeed(9902), 1u, 1u);
+    auto agnosticInst = agnosticMat.CreateInstance(Uuid::CreateWithSeed(9912), 1u);
+    ASSERT_TRUE(agnosticMat.IsValid() && agnosticInst.IsValid());
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(mgr.ApplyResourceOps(host->DrainPendingOps())));
+
+    const auto *agnosticSlot = mgr.FindMaterialTemplateReadOnly(agnosticMat.GetHandle());
+    ASSERT_NE(agnosticSlot, nullptr);
+    ASSERT_EQ(agnosticSlot->variants.size(), 1u);
+    const ShaderHandle sh3 = agnosticSlot->variants[0].shader;
+    ASSERT_TRUE(sh3.IsValid());
+
+    const auto *vAgnostic = mgr.ResolveMaterialVariant(agnosticInst.GetHandle(), Name("opaque"), 1u, false, environment);
+    ASSERT_NE(vAgnostic, nullptr);
+    EXPECT_EQ(vAgnostic->shader, sh3);
+    EXPECT_EQ(mgr.ResolveMaterialVariant(MaterialInstanceResHandle{}, Name("opaque"), 1u, false, {}), nullptr);
+
+    agnosticInst = RenderMaterialInstance{};
+    agnosticMat  = RenderMaterial{};
+    inst         = RenderMaterialInstance{};
+    mat          = RenderMaterial{};
+    host->Close();
+    mgr.Shutdown();
+    threads.Shutdown();
+    EXPECT_EQ(backend.GetLiveResourceCounts().shaders, 0u);
+    EXPECT_EQ(backend.GetLiveResourceCounts().buffers, 0u);
 }

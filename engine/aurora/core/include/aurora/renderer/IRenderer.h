@@ -6,6 +6,8 @@
 
 namespace sky::aurora {
 
+    class RenderResourceHost;
+
     // TrySubmit, PollEvents and RequestShutdown share one host producer thread.
     class IRenderer {
     public:
@@ -17,7 +19,7 @@ namespace sky::aurora {
         // Drain events once up to capacity; zero capacity consumes nothing.
         virtual size_t        PollEvents(std::span<RendererEvent> destination) = 0;
         virtual RendererState GetState() const                                 = 0;
-        // Device loss is terminal; replacement renderers receive a new epoch.
+        // Device loss is terminal; fatal GPU errors transition directly to FAILED.
         virtual RendererInfo GetInfo() const = 0;
 
         // Nonblocking/idempotent, including FAILED; accepted packets must drain or report failure.
@@ -40,6 +42,11 @@ namespace sky::aurora {
         virtual TransientAliasingMode GetTransientAliasingMode() const
         {
             return GetInfo().transientAliasingMode;
+        }
+
+        virtual std::shared_ptr<RenderResourceHost> GetResourceHost()
+        {
+            return {};
         }
     };
 
