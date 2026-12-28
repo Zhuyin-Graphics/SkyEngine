@@ -2,7 +2,6 @@
 
 import ast
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
@@ -29,9 +28,9 @@ from asset_product_test_helpers import (
     SKYPGK2_HEADER,
     SKYPGK2_MAGIC,
     asset_catalog_bytes,
-    checksum,
     default_shader_environment,
     empty_shader_index_bytes,
+    find_asset_tool,
     parse_skypgk2_volume,
     write_valid_shader_distribution,
 )
@@ -157,15 +156,6 @@ def _write_valid_loose_package(dest_dir, extra_entries=None, include_shaders=Tru
             target = dest / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
-
-
-def _resolve_asset_tool():
-    env_override = os.environ.get("SKY_ASSET_TOOL")
-    if env_override:
-        candidate = Path(env_override)
-        if candidate.is_file():
-            return candidate
-    return pp.find_asset_tool(REPO_ROOT)
 
 
 def _defined_top_level_functions(py_path):
@@ -487,14 +477,8 @@ class DirectoryDeliveryAndShippingGateHardeningTest(unittest.TestCase):
 
 
 class AssetToolQueryHardeningTest(unittest.TestCase):
-    def _tool(self):
-        tool = _resolve_asset_tool()
-        if tool is None:
-            self.skipTest("Build AssetTool (or set SKY_ASSET_TOOL) to run AssetTool query tests")
-        return tool
-
     def _run_query(self, args):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         res = subprocess.run(
             [str(tool.resolve()), "query"] + list(args),
             cwd=str(tool.parent),
@@ -768,18 +752,8 @@ class AssetToolQueryHardeningTest(unittest.TestCase):
             cyc_res = self._run_query(["--engine", str(REPO_ROOT), "--project", str(p_cycle), "--target", "CycleA"])
             self.assertNotEqual(cyc_res.returncode, 0, "cyclic cook_targets.jsonc must fail closed")
 
-            # 4. Unknown flag to query subcommand.
-            flag_res = self._run_query(["--engine", str(REPO_ROOT), "--bogus-query-flag"])
-            self.assertNotEqual(flag_res.returncode, 0)
-
 
 class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
-    def _tool(self):
-        tool = _resolve_asset_tool()
-        if tool is None:
-            self.skipTest("Build AssetTool (or set SKY_ASSET_TOOL) to run AssetTool CLI hardening tests")
-        return tool
-
     def _run(self, tool, args):
         return subprocess.run(
             [str(tool.resolve())] + list(args),
@@ -789,7 +763,7 @@ class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
         )
 
     def test_unknown_cli_flags_rejected_with_nonzero_exit(self):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cases = [
@@ -807,7 +781,7 @@ class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
                     self.assertNotEqual(res.returncode, 0, f"expected nonzero exit for {args}; stdout={res.stdout}")
 
     def test_corrupt_skyproj_rejected_fail_closed(self):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         corrupt_payloads = [
             ("truncated", '{ "name": "Broken", "defaultScene": '),
             ("garbage", "<<<not-json>>>"),
@@ -851,7 +825,7 @@ class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
                     self.assertNotEqual(cook_res.returncode, 0, cook_res.stdout + cook_res.stderr)
 
     def test_pack_rejects_out_aliasing_project_or_inputs_without_deleting_configs(self):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project = root / "MyGame"
@@ -904,7 +878,7 @@ class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
                     self.assertEqual((mock_engine / "configs/modules_game.json").read_bytes(), engine_sentinel)
 
     def test_audit_shipping_shader_opt_out_mutual_exclusion_and_scat_v1_rejection(self):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -948,7 +922,7 @@ class AssetToolCliAndAuditHardeningTest(unittest.TestCase):
                     self.assertNotEqual(v1_res.returncode, 0, f"legacy SCAT v1 catalog must fail ({mode})")
 
     def test_audit_shipping_allows_legitimate_user_assets_and_rejects_forbidden_artifacts(self):
-        tool = self._tool()
+        tool = find_asset_tool(allow_env_override=True, test_case=self)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 

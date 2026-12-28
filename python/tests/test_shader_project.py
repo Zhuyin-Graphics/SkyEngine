@@ -14,18 +14,12 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from module_resources import collect, stage as stage_module_sources
 import package_project as pp
-from asset_product_test_helpers import asset_catalog_bytes, write_valid_shader_distribution
+from asset_product_test_helpers import asset_catalog_bytes, find_asset_tool, write_valid_shader_distribution
 
 
 class ShaderProjectTest(unittest.TestCase):
-    def _asset_tool(self):
-        tool = pp.find_asset_tool(REPO_ROOT)
-        if tool is None:
-            self.skipTest("Build AssetTool to test C++ shader usage emission")
-        return tool
-
     def _emit(self, project, engine, sources, platform, targets, preset_name=None, dist_out=None):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         usage_out = project / "usage.json"
         cmd = [
             str(tool.resolve()),
@@ -63,7 +57,7 @@ class ShaderProjectTest(unittest.TestCase):
         (sources_dir / "shader-sources.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     def test_selected_plugin_collects_resource_dependencies(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             engine, project = Path(temporary) / "engine", Path(temporary) / "project"
             config = engine / "engine/aurora/resources.json"
@@ -83,7 +77,7 @@ class ShaderProjectTest(unittest.TestCase):
             self.assertEqual(configs[-1].parent.name, "shared")
 
     def test_engine_resource_declarations_are_discovered_without_a_parallel_owner_list(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             engine = Path(temporary)
             expected = []
@@ -102,7 +96,7 @@ class ShaderProjectTest(unittest.TestCase):
             self.assertNotIn(nested.resolve(), configs)
 
     def test_weather_and_particle_inventories_emit_entries_for_each_target(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             project = root / "project"
@@ -294,7 +288,7 @@ class ShaderProjectTest(unittest.TestCase):
             self.assertEqual(env["matrixLayout"], 1)
 
     def test_pack_rejects_previous_or_other_platform_shader_products(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cooked = root / "cooked"

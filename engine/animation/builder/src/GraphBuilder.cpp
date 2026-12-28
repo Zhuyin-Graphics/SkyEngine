@@ -5,7 +5,6 @@
 #include <animation/assets/SkeletonAsset.h>
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
-#include <framework/asset/AssetManager.h>
 
 namespace sky::animation {
 
@@ -122,13 +121,10 @@ namespace sky::animation {
             }
         }
 
-        auto      *manager = AssetManager::Get();
-        const auto product = manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<GraphAsset>::ASSET_TYPE.data()));
-        if (!product) {
-            result.error = "AnimationGraph asset handler unavailable";
+        const auto asset = CreateProduct<GraphAsset>(request, result);
+        if (!asset) {
             return;
         }
-        const auto asset = std::static_pointer_cast<Asset<GraphAsset>>(product);
         asset->Data().graph      = std::move(cooked);
         asset->Data().validation = {};
 
@@ -139,12 +135,7 @@ namespace sky::animation {
             request.assetInfo->dependencies.push_back(dep);
         }
 
-        const auto &bundle = request.target;
-        if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
-            result.error = status.Describe();
-            return;
-        }
-        result.retCode = AssetBuildRetCode::SUCCESS;
+        FinishProduct(asset, request, result);
     }
 
 } // namespace sky::animation

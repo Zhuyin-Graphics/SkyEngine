@@ -46,15 +46,10 @@ namespace sky::ai {
     {
         context->Register<NavObstacleComponent>("NavObstacleComponent")
             .Member<&NavObstacleComponent::SetObstacleData, &NavObstacleComponent::GetObstacleData>("obstacle");
-        auto validate = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing NavObstacleData value";
-                return false;
-            }
-            return ValidateNavObstacleData(*static_cast<const NavObstacleData *>(value), error);
-        };
         ComponentFactory::Get()->RegisterComponent<NavObstacleComponent>(
-            "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
+            "Navigation",
+            {Name(INavigationSystem::NAME.data())},
+            &ComponentFactory::ValidatePersistentData<NavObstacleData, &ValidateNavObstacleData>);
     }
 
     void NavObstacleComponent::OnDataChanged(std::string_view)
@@ -193,15 +188,10 @@ namespace sky::ai {
     {
         context->Register<NavModifierVolumeComponent>("NavModifierVolumeComponent")
             .Member<&NavModifierVolumeComponent::SetModifierData, &NavModifierVolumeComponent::GetModifierData>("modifier");
-        auto validate = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing NavModifierVolumeData value";
-                return false;
-            }
-            return ValidateNavModifierVolumeData(*static_cast<const NavModifierVolumeData *>(value), error);
-        };
         ComponentFactory::Get()->RegisterComponent<NavModifierVolumeComponent>(
-            "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
+            "Navigation",
+            {Name(INavigationSystem::NAME.data())},
+            &ComponentFactory::ValidatePersistentData<NavModifierVolumeData, &ValidateNavModifierVolumeData>);
     }
 
     void NavModifierVolumeComponent::OnDataChanged(std::string_view)
@@ -316,15 +306,10 @@ namespace sky::ai {
     {
         context->Register<NavOffMeshLinkComponent>("NavOffMeshLinkComponent")
             .Member<&NavOffMeshLinkComponent::SetOffMeshLinkData, &NavOffMeshLinkComponent::GetOffMeshLinkData>("offMeshLink");
-        auto validate = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing NavOffMeshLinkData value";
-                return false;
-            }
-            return ValidateNavOffMeshLinkData(*static_cast<const NavOffMeshLinkData *>(value), error);
-        };
         ComponentFactory::Get()->RegisterComponent<NavOffMeshLinkComponent>(
-            "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
+            "Navigation",
+            {Name(INavigationSystem::NAME.data())},
+            &ComponentFactory::ValidatePersistentData<NavOffMeshLinkData, &ValidateNavOffMeshLinkData>);
     }
 
     void NavOffMeshLinkComponent::OnDataChanged(std::string_view)
@@ -445,15 +430,10 @@ namespace sky::ai {
     {
         context->Register<NavAgentComponent>("NavAgentComponent")
             .Member<&NavAgentComponent::SetAgentData, &NavAgentComponent::GetAgentData>("agent");
-        auto validate = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing NavAgentData value";
-                return false;
-            }
-            return ValidateNavAgentData(*static_cast<const NavAgentData *>(value), error);
-        };
         ComponentFactory::Get()->RegisterComponent<NavAgentComponent>(
-            "Navigation", {Name(INavigationSystem::NAME.data())}, validate);
+            "Navigation",
+            {Name(INavigationSystem::NAME.data())},
+            &ComponentFactory::ValidatePersistentData<NavAgentData, &ValidateNavAgentData>);
     }
 
     void NavAgentComponent::OnDataChanged(std::string_view)

@@ -118,6 +118,20 @@ namespace sky {
     {
         return (lhs.word[0] == rhs.word[0]) && (lhs.word[1] == rhs.word[1]);
     }
+
+    inline std::string MakeShortHexToken(size_t byteCount = 6)
+    {
+        static constexpr char HEX[] = "0123456789abcdef";
+        const Uuid            id    = Uuid::Create();
+        const size_t          n     = byteCount < 16 ? byteCount : 16;
+        std::string           out;
+        out.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            out.push_back(HEX[(id.data[i] >> 4) & 0x0F]);
+            out.push_back(HEX[id.data[i] & 0x0F]);
+        }
+        return out;
+    }
 } // namespace sky
 
 namespace std {

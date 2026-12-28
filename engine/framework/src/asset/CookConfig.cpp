@@ -44,14 +44,6 @@ namespace sky {
                 out = value.GetBool() ? "true" : "false";
                 return true;
             }
-            if (value.IsInt()) {
-                out = std::to_string(value.GetInt());
-                return true;
-            }
-            if (value.IsUint()) {
-                out = std::to_string(value.GetUint());
-                return true;
-            }
             if (value.IsInt64()) {
                 out = std::to_string(value.GetInt64());
                 return true;
@@ -291,40 +283,37 @@ namespace sky {
             return ValidateTargetInheritance(targets, lookup, error);
         }
 
+        bool ApplyConfigText(std::string_view                              text,
+                             bool                                          overlay,
+                             std::map<std::string, CookTarget>            &targets,
+                             std::unordered_map<std::string, std::string> &targetLookup,
+                             std::string                                  *error)
+        {
+            std::map<std::string, CookTarget>            nextTargets = overlay ? targets : std::map<std::string, CookTarget>{};
+            std::unordered_map<std::string, std::string> nextLookup  = overlay ? targetLookup : std::unordered_map<std::string, std::string>{};
+            std::string                                  localError;
+            if (!ParseIntoTargets(text, nextTargets, nextLookup, localError)) {
+                if (error != nullptr) {
+                    *error = localError;
+                }
+                LOG_W(TAG, "%s", localError.c_str());
+                return false;
+            }
+            targets      = std::move(nextTargets);
+            targetLookup = std::move(nextLookup);
+            return true;
+        }
+
     } // namespace
 
     bool CookConfig::Parse(std::string_view text, std::string *error)
     {
-        std::map<std::string, CookTarget>            parsedTargets;
-        std::unordered_map<std::string, std::string> parsedLookup;
-        std::string                                  localError;
-        if (!ParseIntoTargets(text, parsedTargets, parsedLookup, localError)) {
-            if (error != nullptr) {
-                *error = localError;
-            }
-            LOG_W(TAG, "%s", localError.c_str());
-            return false;
-        }
-        targets      = std::move(parsedTargets);
-        targetLookup = std::move(parsedLookup);
-        return true;
+        return ApplyConfigText(text, false, targets, targetLookup, error);
     }
 
     bool CookConfig::MergeOverlay(std::string_view text, std::string *error)
     {
-        auto        mergedTargets = targets;
-        auto        mergedLookup  = targetLookup;
-        std::string localError;
-        if (!ParseIntoTargets(text, mergedTargets, mergedLookup, localError)) {
-            if (error != nullptr) {
-                *error = localError;
-            }
-            LOG_W(TAG, "%s", localError.c_str());
-            return false;
-        }
-        targets      = std::move(mergedTargets);
-        targetLookup = std::move(mergedLookup);
-        return true;
+        return ApplyConfigText(text, true, targets, targetLookup, error);
     }
 
     bool CookConfig::LoadLayered(const FileSystemPtr &engineConfigs, const FileSystemPtr &projectConfigs, std::string *error)
@@ -334,44 +323,35 @@ namespace sky {
         std::string localError;
         bool        loadedAny = false;
 
-        if (engineConfigs != nullptr) {
-            if (const auto file = engineConfigs->OpenFile(FilePath(CONFIG_FILENAME)); file != nullptr) {
-                std::string text;
-                if (!file->ReadString(text)) {
-                    localError = "Failed to read engine configs/cook_targets.jsonc";
-                    if (error != nullptr) {
-                        *error = localError;
-                    }
-                    return false;
-                }
-                if (!candidate.Parse(text, &localError)) {
-                    if (error != nullptr) {
-                        *error = localError;
-                    }
-                    return false;
-                }
-                loadedAny = true;
+        const auto loadLayer = [&](const FileSystemPtr &fs, const char *label) -> bool {
+            if (fs == nullptr) {
+                return true;
             }
-        }
+            const auto file = fs->OpenFile(FilePath(CONFIG_FILENAME));
+            if (file == nullptr) {
+                return true;
+            }
+            std::string text;
+            if (!file->ReadString(text)) {
+                localError = std::string("Failed to read ") + label + " configs/cook_targets.jsonc";
+                if (error != nullptr) {
+                    *error = localError;
+                }
+                return false;
+            }
+            const bool ok = loadedAny ? candidate.MergeOverlay(text, &localError) : candidate.Parse(text, &localError);
+            if (!ok) {
+                if (error != nullptr) {
+                    *error = localError;
+                }
+                return false;
+            }
+            loadedAny = true;
+            return true;
+        };
 
-        if (projectConfigs != nullptr) {
-            if (const auto file = projectConfigs->OpenFile(FilePath(CONFIG_FILENAME)); file != nullptr) {
-                std::string text;
-                if (!file->ReadString(text)) {
-                    localError = "Failed to read project configs/cook_targets.jsonc";
-                    if (error != nullptr) {
-                        *error = localError;
-                    }
-                    return false;
-                }
-                const bool ok = loadedAny ? candidate.MergeOverlay(text, &localError) : candidate.Parse(text, &localError);
-                if (!ok) {
-                    if (error != nullptr) {
-                        *error = localError;
-                    }
-                    return false;
-                }
-            }
+        if (!loadLayer(engineConfigs, "engine") || !loadLayer(projectConfigs, "project")) {
+            return false;
         }
 
         *this = std::move(candidate);

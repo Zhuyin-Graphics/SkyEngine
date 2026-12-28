@@ -15,6 +15,17 @@
 #include <utility>
 
 namespace sky::weather {
+    namespace {
+        bool ValidateWeatherVolumeData(const WeatherVolumeSettings &settings, std::string &error)
+        {
+            if (const auto invalid = ValidateWeatherVolumeSettings(settings)) {
+                error = invalid->message;
+                return false;
+            }
+            return true;
+        }
+    } // namespace
+
     bool WeatherVolumeRegistry::Attach(const Uuid &world, const Uuid &actor, const WeatherVolumeComponent &component)
     {
         return world && actor && bindings[world].emplace(actor, &component).second;
@@ -59,18 +70,8 @@ namespace sky::weather {
     void WeatherVolumeComponent::Reflect(SerializationContext *context)
     {
         context->Register<WeatherVolumeComponent>(kWeatherVolumeComponentName);
-        const auto validate = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing WeatherVolumeSettings value";
-                return false;
-            }
-            if (const auto invalid = ValidateWeatherVolumeSettings(*static_cast<const WeatherVolumeSettings *>(value))) {
-                error = invalid->message;
-                return false;
-            }
-            return true;
-        };
-        ComponentFactory::Get()->RegisterComponent<WeatherVolumeComponent>("Weather", {Name("Weather")}, validate);
+        ComponentFactory::Get()->RegisterComponent<WeatherVolumeComponent>(
+            "Weather", {Name("Weather")}, &ComponentFactory::ValidatePersistentData<WeatherVolumeSettings, &ValidateWeatherVolumeData>);
     }
 
     void WeatherVolumeComponent::LoadJson(JsonInputArchive &archive)

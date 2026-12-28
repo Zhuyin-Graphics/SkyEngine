@@ -3,23 +3,22 @@
 import importlib.util
 import json
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import uuid
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
 from asset_product_test_helpers import (
     asset_catalog_bytes,
-    checksum,
     empty_shader_index_bytes,
-    product_bytes,
+    find_asset_tool,
+    parse_asset_catalog,
     write_valid_shader_distribution,
+    write_world_product,
 )
 
 SPEC = importlib.util.spec_from_file_location('resource_package', Path(__file__).parents[1] / 'package_project.py')
@@ -27,26 +26,9 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
-def _write_world_product(cooked_dir, logical_path):
-    uid = str(uuid.uuid4()).upper()
-    kind = b'World'
-    payload = struct.pack('<IIIIIII', 0x444C5257, 3, 16, 0, 0, 0, 0)
-    body = struct.pack('<I', len(kind)) + kind + struct.pack('<I', 0) + struct.pack('<I', len(payload)) + payload
-    path = cooked_dir / uid[:2] / f'{uid}.bin'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(product_bytes(uid, body))
-    return {'uuid': uid, 'type': 'World', 'path': logical_path, 'headerSize': len(body), 'contentChecksum': checksum(body)}
-
-
 class RuntimeResourceStagingTest(unittest.TestCase):
-    def _asset_tool(self):
-        tool = PACKAGE.find_asset_tool(PACKAGE.REPO_ROOT)
-        if tool is None:
-            self.skipTest('Build AssetTool to test runtime resource deployment')
-        return tool
-
     def test_explicit_descriptor_controls_startup_and_world_selection(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             project, engine, destination = root / 'project', root / 'engine', root / 'stage'
@@ -58,7 +40,7 @@ class RuntimeResourceStagingTest(unittest.TestCase):
             for name in ('first', 'selected'):
                 (project / 'assets' / (name + '.world')).write_text('{"assetRoots": []}', encoding='utf-8')
                 (project / (name + '.skyproj')).write_text(json.dumps({'defaultScene': name + '.world'}), encoding='utf-8')
-                entries.append(_write_world_product(cooked, name + '.world'))
+                entries.append(write_world_product(cooked, name + '.world'))
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes(entries))
             selected = {'defaultScene': 'selected.world'}
             preset = {'platform': 'windows', 'worlds': ['selected.world']}
@@ -69,12 +51,11 @@ class RuntimeResourceStagingTest(unittest.TestCase):
                     engine, project, preset, destination, 'Selected', development=True, descriptor=selected))
             startup = json.loads((destination / 'configs/modules_game.json').read_text(encoding='utf-8'))
             self.assertEqual(startup['game']['defaultScene'], 'selected.world')
-            from asset_product_test_helpers import parse_asset_catalog
             staged_paths = [e['path'] for e in parse_asset_catalog((destination / 'products/catalog.bin').read_bytes())]
             self.assertEqual(staged_paths, ['selected.world'])
 
     def test_created_project_stages_weather_modules_for_development_and_shipping(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             created = subprocess.run([sys.executable, str(PACKAGE.REPO_ROOT / 'python/package_project.py'),
                                       'create', '--dir', temp, '--name', 'WeatherSmoke'],
@@ -108,7 +89,7 @@ class RuntimeResourceStagingTest(unittest.TestCase):
                         self.assertEqual(set(modules[name]['dependencies']), dependencies)
 
     def test_default_world_matches_packaged_asset_paths(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp) / 'project'
             world = project / 'assets/worlds/default.world'
@@ -117,7 +98,7 @@ class RuntimeResourceStagingTest(unittest.TestCase):
             descriptor = {'name': 'World staging test', 'defaultScene': 'worlds/default.world'}
             (project / 'Stage.skyproj').write_text(json.dumps(descriptor), encoding='utf-8')
             cooked = project / 'Intermediate/cooked/windows'
-            entry = _write_world_product(cooked, 'worlds/default.world')
+            entry = write_world_product(cooked, 'worlds/default.world')
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
             for development in (True, False):
                 with self.subTest(development=development):
@@ -134,7 +115,7 @@ class RuntimeResourceStagingTest(unittest.TestCase):
                     self.assertEqual(startup['game']['defaultScene'], descriptor['defaultScene'])
 
     def test_weather_cook_products_survive_development_and_shipping_staging(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
             project = Path(temp) / 'project'
             project.mkdir()
@@ -229,7 +210,7 @@ class RuntimeResourceStagingTest(unittest.TestCase):
                     self.assertEqual((output / 'keep.bin').read_bytes(), b'unchanged')
 
     def test_mobile_generation_stages_identical_runtime_content_before_native_build(self):
-        self._asset_tool()
+        find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp, mock.patch('builtins.print'):
             PACKAGE.cmd_create(SimpleNamespace(engine=None, dir=temp, name='Smoke', force=False))
             project = Path(temp) / 'Smoke'

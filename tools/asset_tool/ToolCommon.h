@@ -5,18 +5,16 @@
 #pragma once
 
 #include <aurora/rhi/ShaderArtifact.h>
-#include <core/file/PackageWriter.h>
 #include <framework/asset/AssetCatalog.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/project/ExportPreset.h>
 #include <framework/project/ProjectDescriptor.h>
 
-#include <cstdint>
+#include <rapidjson/document.h>
+
 #include <filesystem>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <vector>
 
 namespace sky::asset_tool {
 
@@ -31,14 +29,22 @@ namespace sky::asset_tool {
     }
 
     bool IsForbiddenShippingModule(std::string_view name);
+    bool IsShippingDevOnlyConfig(std::string_view relLogical);
 
     aurora::ShaderPlatform ParseShaderPlatformName(std::string_view name);
+
+    bool ParseJsonFile(const std::filesystem::path &path, rapidjson::Document &out, std::string &error);
 
     bool IsPathWithinRoot(const std::filesystem::path &candidate,
                           const std::filesystem::path &canonicalRoot,
                           bool                         requireRegularFile = false);
 
     bool FindPrimarySkyproj(const std::filesystem::path &projectDir, std::filesystem::path &outPath);
+
+    bool LoadExportPreset(const std::filesystem::path &projectDir,
+                          const std::string           &presetName,
+                          ExportPreset                &outPreset,
+                          std::string                 &error);
 
     bool LoadProjectAndPreset(const std::filesystem::path &projectDir,
                               const std::string           &presetName,
@@ -49,14 +55,5 @@ namespace sky::asset_tool {
                               std::string                 &error);
 
     ProductStatus VerifyCatalogEntryAgainstProduct(const AssetCatalogEntry &entry, const std::string &bundleKey, bool verifyPayload);
-
-    ProductStatus WriteGroupedPackage(const std::filesystem::path                    &outputDir,
-                                      const std::string                              &packageId,
-                                      uint64_t                                        volumeLimitBytes,
-                                      const std::string                              &shaderCachePackaging,
-                                      const std::vector<ExportPresetChunkRule>       &chunkRules,
-                                      const std::unordered_map<std::string, uint32_t> &productPathToChunk,
-                                      std::vector<PackageWriteEntry>                  entries,
-                                      PackageWriteResult                             &outWritten);
 
 } // namespace sky::asset_tool

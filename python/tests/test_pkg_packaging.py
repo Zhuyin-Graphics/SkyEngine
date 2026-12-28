@@ -8,7 +8,6 @@ Run with::
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -25,9 +24,9 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 import package_project as pp
 from asset_product_test_helpers import (
     asset_catalog_bytes,
-    checksum,
+    find_asset_tool,
     parse_skypgk2_volume,
-    product_bytes,
+    write_cooked_product,
     write_valid_shader_distribution,
 )
 
@@ -37,35 +36,6 @@ def _write_tree(root, files):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
-
-
-def _make_envelope(kind, deps=(), payload=None):
-    kind_bytes = kind.encode("utf-8")
-    body = bytearray(struct.pack("<I", len(kind_bytes)) + kind_bytes + struct.pack("<I", len(deps)))
-    for dep in deps:
-        dep_id, dep_flags = dep if isinstance(dep, tuple) else (dep, 0)
-        body.extend(uuid.UUID(dep_id).bytes)
-        body.append(dep_flags)
-    data = struct.pack("<I", 1) if payload is None else payload
-    body.extend(struct.pack("<I", len(data)) + data)
-    return bytes(body)
-
-
-def _write_cooked_product(cooked_dir, uid, kind, logical_path="", deps=(), payload=None, bulk=b""):
-    header_body = _make_envelope(kind, deps, payload)
-    raw = product_bytes(uid, header_body, bulk)
-    path = cooked_dir / uid[:2] / f"{uid}.bin"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
-    return path, {
-        "uuid": uid,
-        "type": kind,
-        "path": logical_path,
-        "headerSize": len(header_body),
-        "bulkSize": len(bulk),
-        "contentChecksum": checksum(header_body),
-        "dependencies": [d if isinstance(d, tuple) else (d, 0) for d in deps],
-    }
 
 
 def _group_entries(root, meta, group_name):
@@ -87,9 +57,7 @@ class PkgPackagingTest(unittest.TestCase):
     UID_BB = "BBBBBBBB-2222-4333-8444-555555555555"
 
     def setUp(self):
-        self.tool = pp.find_asset_tool(REPO_ROOT)
-        if self.tool is None:
-            self.skipTest("Build AssetTool to run SKYPGK2 packaging tests")
+        self.tool = find_asset_tool(test_case=self, skip_reason="Build AssetTool to run SKYPGK2 packaging tests")
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_root = Path(self._tmp.name)
         self.project = self.tmp_root / "project"
@@ -110,15 +78,14 @@ class PkgPackagingTest(unittest.TestCase):
         (self.project / "assets/main.world").write_text('{"actors":[],"assetRoots":[]}', encoding="utf-8")
 
         deps = [self.UID_AA, self.UID_BB] + [uid for uid, _ in extra_products]
-        world_payload = struct.pack("<IIIIIII", 0x444C5257, 3, 16, 0, 0, 0, 0)
-        self.aa_path, rec_aa = _write_cooked_product(self.cooked, self.UID_AA, "TestMesh", "meshes/a.bin", bulk=bytes(range(64)))
-        self.bb_path, rec_bb = _write_cooked_product(self.cooked, self.UID_BB, "TestMesh", "meshes/b.bin", bulk=bytes([7]) * 300)
-        self.world_path, rec_world = _write_cooked_product(
-            self.cooked, self.UID_WORLD, "World", "main.world", deps=deps, payload=world_payload
+        self.aa_path, rec_aa = write_cooked_product(self.cooked, self.UID_AA, "TestMesh", "meshes/a.bin", bulk=bytes(range(64)))
+        self.bb_path, rec_bb = write_cooked_product(self.cooked, self.UID_BB, "TestMesh", "meshes/b.bin", bulk=bytes([7]) * 300)
+        self.world_path, rec_world = write_cooked_product(
+            self.cooked, self.UID_WORLD, "World", "main.world", deps=deps
         )
         records = [rec_world, rec_aa, rec_bb]
         for uid, bulk in extra_products:
-            _, rec = _write_cooked_product(self.cooked, uid, "TestMesh", f"meshes/{uid}.bin", bulk=bulk)
+            _, rec = write_cooked_product(self.cooked, uid, "TestMesh", f"meshes/{uid}.bin", bulk=bulk)
             records.append(rec)
         (self.cooked / "catalog.bin").write_bytes(asset_catalog_bytes(records))
 

@@ -148,6 +148,7 @@ namespace sky::terrain {
     private:
         void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
+        void CancelPendingAndBumpGeneration();
         void EnsureNavigationBridge();
         void SubmitTask(const CounterPtr<Task> &task);
         bool DecodeTileLodData(const TerrainTileCoord &coord, uint32_t lod, const TerrainLodPayload &payload, TerrainRenderTileLodData &outData) const;

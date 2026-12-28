@@ -1,6 +1,7 @@
 """Unified 6-platform post-package delivery gates and SKYPGK2 manifest validation."""
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -51,6 +52,24 @@ HARMONYOS_SHIPPING_LIB_EXCLUDES = [
     '**/libSandbox*.so',
     '**/lib*.Editor*.so',
 ]
+
+
+def print_line(text, file=None):
+    stream = sys.stdout if file is None else file
+    try:
+        print(text, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, 'encoding', None) or 'ascii'
+        print(text.encode(encoding, errors='replace').decode(encoding), file=stream)
+
+
+def env_or(value, env_name):
+    return os.environ.get(env_name) or value or ''
+
+
+def is_macos_bundle_subdir(path, subdir):
+    path = Path(path)
+    return path.name == subdir and path.parent.name == 'Contents' and path.parent.parent.suffix == '.app'
 
 
 def validate_pkg_preset(preset):
@@ -176,9 +195,10 @@ def validate_package_meta_bytes(raw_bytes):
     return expected_volumes, ''
 
 
-def _validate_zip_pkg_entries(archive, prefix, platform_label):
+def _validate_zip_pkg_entries(archive, prefix, platform_label, names=None):
     meta_entry = prefix + PKG_META_NAME
-    names = set(archive.namelist())
+    if names is None:
+        names = set(archive.namelist())
     if meta_entry not in names:
         raise SystemExit('{} is missing SKYPGK2 manifest: {}'.format(platform_label, meta_entry))
     meta_info = archive.getinfo(meta_entry)
@@ -198,19 +218,23 @@ def _validate_zip_pkg_entries(archive, prefix, platform_label):
             raise SystemExit('{} volume size mismatch for {}'.format(platform_label, vol_entry))
 
 
+def _validate_zip_delivery(archive, names, prefix, label, pkg_mode, shipping):
+    if shipping:
+        for name in sorted(names):
+            if is_forbidden_shipping_path(name):
+                raise SystemExit('{} contains forbidden shipping artifact: {}'.format(label, name))
+    if pkg_mode:
+        _validate_zip_pkg_entries(archive, prefix, label, names=names)
+    else:
+        for resource in ('configs/modules_game.json', 'products/catalog.bin'):
+            entry = prefix + resource
+            if entry not in names:
+                raise SystemExit('{} is missing runtime resource: {}'.format(label, entry))
+
+
 def validate_android_apk(artifact, pkg_mode=False, shipping=True):
     with zipfile.ZipFile(artifact) as archive:
-        names = set(archive.namelist())
-        if shipping:
-            for name in sorted(names):
-                if is_forbidden_shipping_path(name):
-                    raise SystemExit('Android APK contains forbidden shipping artifact: ' + name)
-        if pkg_mode:
-            _validate_zip_pkg_entries(archive, 'assets/', 'Android APK')
-        else:
-            for resource in ('assets/configs/modules_game.json', 'assets/products/catalog.bin'):
-                if resource not in names:
-                    raise SystemExit('Android APK is missing runtime resource: ' + resource)
+        _validate_zip_delivery(archive, set(archive.namelist()), 'assets/', 'Android APK', pkg_mode, shipping)
 
 
 def validate_harmonyos_hap(artifact, launcher, abis, pkg_mode=False, shipping=True):
@@ -225,16 +249,7 @@ def validate_harmonyos_hap(artifact, launcher, abis, pkg_mode=False, shipping=Tr
                     header = stream.read(20)
                 if len(header) != 20 or header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 183:
                     raise SystemExit('HarmonyOS HAP requires ELF64 AArch64 libraries: ' + name)
-        if shipping:
-            for name in sorted(names):
-                if is_forbidden_shipping_path(name):
-                    raise SystemExit('HarmonyOS HAP contains forbidden shipping artifact: ' + name)
-        if pkg_mode:
-            _validate_zip_pkg_entries(archive, 'resources/rawfile/', 'HarmonyOS HAP')
-        else:
-            for resource in ('configs/modules_game.json', 'products/catalog.bin'):
-                if 'resources/rawfile/' + resource not in names:
-                    raise SystemExit('HarmonyOS HAP is missing runtime resource: ' + resource)
+        _validate_zip_delivery(archive, names, 'resources/rawfile/', 'HarmonyOS HAP', pkg_mode, shipping)
 
 
 def validate_directory_delivery(root_dir, resource_dir=None, pkg_mode=False, shipping=True, label='Package'):

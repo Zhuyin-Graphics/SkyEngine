@@ -42,6 +42,35 @@ namespace sky {
             }
             return result;
         }
+
+        void UpsertBuiltInMountLocked(std::vector<AssetMount>    &mountInfos,
+                                      std::vector<FileSystemPtr> &mountFsList,
+                                      std::string_view            mountId,
+                                      std::string_view            displayName,
+                                      bool                        writable,
+                                      const FileSystemPtr        &fs,
+                                      size_t                      insertIndex)
+        {
+            int idx = -1;
+            for (size_t i = 0; i < mountInfos.size(); ++i) {
+                if (mountInfos[i].id == mountId) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (fs == nullptr) {
+                if (idx >= 0) {
+                    mountInfos.erase(mountInfos.begin() + idx);
+                    mountFsList.erase(mountFsList.begin() + idx);
+                }
+            } else if (idx >= 0) {
+                mountFsList[static_cast<size_t>(idx)] = fs;
+            } else {
+                mountInfos.insert(mountInfos.begin() + static_cast<std::ptrdiff_t>(insertIndex),
+                                  AssetMount{std::string(mountId), std::string(displayName), writable});
+                mountFsList.insert(mountFsList.begin() + static_cast<std::ptrdiff_t>(insertIndex), fs);
+            }
+        }
     } // namespace
 
     void AssetDataBase::SetEngineFs(const NativeFileSystemPtr &fs)
@@ -51,21 +80,10 @@ namespace sky {
         std::lock_guard lock(assetMutex);
         for (const auto &[id, source] : idMap)
             source->revision->fetch_add(1, std::memory_order_acq_rel);
-        engineFs        = next;
-        const int idx   = FindMountIndexById("engine");
-        if (next == nullptr) {
-            if (idx >= 0) {
-                mountInfos.erase(mountInfos.begin() + idx);
-                mountFsList.erase(mountFsList.begin() + idx);
-            }
-        } else if (idx >= 0) {
-            mountFsList[static_cast<size_t>(idx)] = next;
-        } else {
-            const int    wsIdx  = FindMountIndexById("workspace");
-            const size_t insert = wsIdx >= 0 ? static_cast<size_t>(wsIdx + 1) : 0u;
-            mountInfos.insert(mountInfos.begin() + static_cast<std::ptrdiff_t>(insert), AssetMount{"engine", "Engine", false});
-            mountFsList.insert(mountFsList.begin() + static_cast<std::ptrdiff_t>(insert), next);
-        }
+        engineFs          = next;
+        const int    wsIdx = FindMountIndexById("workspace");
+        const size_t insert = wsIdx >= 0 ? static_cast<size_t>(wsIdx + 1) : 0u;
+        UpsertBuiltInMountLocked(mountInfos, mountFsList, "engine", "Engine", false, next, insert);
         RebuildMounts();
         manifests.Clear();
         hasScanned.store(false, std::memory_order_release);
@@ -77,19 +95,8 @@ namespace sky {
         std::lock_guard lock(assetMutex);
         for (const auto &[id, source] : idMap)
             source->revision->fetch_add(1, std::memory_order_acq_rel);
-        workSpaceFs   = fs;
-        const int idx = FindMountIndexById("workspace");
-        if (fs == nullptr) {
-            if (idx >= 0) {
-                mountInfos.erase(mountInfos.begin() + idx);
-                mountFsList.erase(mountFsList.begin() + idx);
-            }
-        } else if (idx >= 0) {
-            mountFsList[static_cast<size_t>(idx)] = fs;
-        } else {
-            mountInfos.insert(mountInfos.begin(), AssetMount{"workspace", "Project", true});
-            mountFsList.insert(mountFsList.begin(), fs);
-        }
+        workSpaceFs = fs;
+        UpsertBuiltInMountLocked(mountInfos, mountFsList, "workspace", "Project", true, fs, 0u);
         RebuildMounts();
         manifests.Clear();
         hasScanned.store(false, std::memory_order_release);
@@ -141,27 +148,8 @@ namespace sky {
         if (!workSpaceFs || workSpaceFs->GetPath().GetStr().empty()) {
             return {};
         }
-        std::error_code       ec;
-        const auto            raw = std::filesystem::path(workSpaceFs->GetPath().FullPath().GetStr());
-        std::filesystem::path ws  = std::filesystem::weakly_canonical(raw, ec);
-        if (ec) {
-            ws = raw.lexically_normal();
-        }
-        ws = StripTrailingSeparators(ws);
-
-        std::filesystem::path tempDir;
-        {
-            std::error_code tempEc;
-            const auto      rawTemp = std::filesystem::temp_directory_path(tempEc);
-            if (!tempEc && !rawTemp.empty()) {
-                std::error_code canonTempEc;
-                tempDir = std::filesystem::weakly_canonical(rawTemp, canonTempEc);
-                if (canonTempEc) {
-                    tempDir = rawTemp.lexically_normal();
-                }
-                tempDir = StripTrailingSeparators(tempDir);
-            }
-        }
+        const std::filesystem::path ws      = CanonicalizeDirPath(std::filesystem::path(workSpaceFs->GetPath().FullPath().GetStr()));
+        const std::filesystem::path tempDir = CanonicalTempDir();
         const std::string fsRootKey  = CanonicalLockIdentity(StripTrailingSeparators(ws.root_path()));
         const std::string tempDirKey = tempDir.empty() ? std::string{} : CanonicalLockIdentity(tempDir);
         const auto        isSafe     = [&](const std::filesystem::path &candidate) {
@@ -316,11 +304,11 @@ namespace sky {
             return {ProductError::Stale, "Cook source manifest identity changed"};
         const auto           file = snapshot.filesystem->OpenFile(source->path);
         std::vector<uint8_t> bytes;
-        if (!file || !file->ReadBin(bytes) || bytes.size() > std::numeric_limits<uint32_t>::max())
+        if (!file || !file->ReadBin(bytes))
             return {ProductError::IOError, "Cook source could not be captured completely"};
-        BinaryDataPtr data = new BinaryData(static_cast<uint32_t>(bytes.size()));
-        if (!bytes.empty())
-            std::memcpy(data->Data(), bytes.data(), bytes.size());
+        const FilePtr memFile = BuildInputFile::FromBytes(file->GetPath(), bytes);
+        if (!memFile)
+            return {ProductError::IOError, "Cook source could not be captured completely"};
         auto guard                 = std::make_shared<SourcePublicationGuard>();
         guard->serialization       = mutationMutex;
         guard->filesystem          = snapshot.filesystem;
@@ -335,7 +323,7 @@ namespace sky {
         guard->hadManifestIdentity = entry != nullptr;
         AssetBuildRequest request;
         request.assetInfo        = source;
-        request.file             = new BuildInputFile(file->GetPath(), data);
+        request.file             = memFile;
         request.publication      = guard;
         request.cookJson         = guard->cook;
         request.sourceRevision   = guard->expectedRevision;

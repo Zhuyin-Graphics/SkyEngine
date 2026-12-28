@@ -5,11 +5,8 @@
 #include "ProjectQuery.h"
 
 #include "ToolCommon.h"
-#include <core/file/FileIO.h>
 #include <core/file/FileSystem.h>
 #include <core/util/String.h>
-#include <framework/asset/JsonLines.h>
-#include <framework/project/ExportPreset.h>
 
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -28,21 +25,6 @@ namespace sky::asset_tool {
         {
             std::string normalized;
             return !path.empty() && NormalizeLogicalPath(path, normalized) && normalized == path;
-        }
-
-        bool ParseJsonFile(const std::filesystem::path &path, rapidjson::Document &out, std::string &error)
-        {
-            std::string text;
-            if (!ReadString(FilePath(path), text)) {
-                error = "failed to read JSON file: " + path.string();
-                return false;
-            }
-            out.Parse(text.data(), text.size());
-            if (out.HasParseError()) {
-                error = "invalid JSON in file: " + path.string();
-                return false;
-            }
-            return true;
         }
 
         std::string ReadResourceOwner(const rapidjson::Document &doc)
@@ -67,11 +49,13 @@ namespace sky::asset_tool {
 
         bool ResolveProjectInput(const std::filesystem::path &projectArg,
                                  std::filesystem::path       &outProjectDir,
-                                 std::filesystem::path       &outSkyprojPath,
+                                 std::filesystem::path       *outSkyprojPath,
                                  std::string                 &error)
         {
             outProjectDir.clear();
-            outSkyprojPath.clear();
+            if (outSkyprojPath != nullptr) {
+                outSkyprojPath->clear();
+            }
             if (projectArg.empty()) {
                 return true;
             }
@@ -81,10 +65,14 @@ namespace sky::asset_tool {
                     error = "project path must be a directory or .skyproj file: " + projectArg.string();
                     return false;
                 }
-                if (!CanonicalizePath(projectArg, outSkyprojPath, error)) {
+                std::filesystem::path canonicalSkyproj;
+                if (!CanonicalizePath(projectArg, canonicalSkyproj, error)) {
                     return false;
                 }
-                outProjectDir = outSkyprojPath.parent_path();
+                outProjectDir = canonicalSkyproj.parent_path();
+                if (outSkyprojPath != nullptr) {
+                    *outSkyprojPath = std::move(canonicalSkyproj);
+                }
                 return true;
             }
             if (!std::filesystem::is_directory(projectArg, ec)) {
@@ -94,9 +82,9 @@ namespace sky::asset_tool {
             if (!CanonicalizePath(projectArg, outProjectDir, error)) {
                 return false;
             }
-            std::filesystem::path found;
-            if (FindPrimarySkyproj(outProjectDir, found)) {
-                if (!CanonicalizePath(found, outSkyprojPath, error)) {
+            if (outSkyprojPath != nullptr) {
+                std::filesystem::path found;
+                if (FindPrimarySkyproj(outProjectDir, found) && !CanonicalizePath(found, *outSkyprojPath, error)) {
                     return false;
                 }
             }
@@ -435,6 +423,7 @@ namespace sky::asset_tool {
         }
 
         // (d) Transitive resources.roots[].dependencies[] BFS over already-parsed docs.
+        std::unordered_map<std::string, std::vector<std::string>> depGraph;
         for (size_t i = 0; i < outConfigs.size(); ++i) {
             const auto &doc = outConfigs[i].doc;
             if (!doc.HasMember("resources") || !doc["resources"].IsObject()) {
@@ -465,6 +454,7 @@ namespace sky::asset_tool {
                     deps.emplace_back(depVal.GetString(), depVal.GetStringLength());
                 }
             }
+            const std::string owner = ReadResourceOwner(doc);
             for (const auto &dep : deps) {
                 if (!IsSafeLogicalSubPath(dep) || dep.find('/') != std::string::npos) {
                     error = "Invalid resource dependency in " + outConfigs[i].path.string();
@@ -492,31 +482,10 @@ namespace sky::asset_tool {
                     return false;
                 }
             }
+            depGraph[owner] = std::move(deps);
         }
 
         // Reject cyclic module resource dependency graphs fail-closed.
-        std::unordered_map<std::string, std::vector<std::string>> depGraph;
-        for (const auto &cfg : outConfigs) {
-            const std::string owner = ReadResourceOwner(cfg.doc);
-            auto             &edges = depGraph[owner];
-            if (!cfg.doc.HasMember("resources") || !cfg.doc["resources"].IsObject()) {
-                continue;
-            }
-            const auto &resources = cfg.doc["resources"];
-            if (!resources.HasMember("roots") || !resources["roots"].IsArray()) {
-                continue;
-            }
-            for (const auto &root : resources["roots"].GetArray()) {
-                if (!root.IsObject() || !root.HasMember("dependencies") || !root["dependencies"].IsArray()) {
-                    continue;
-                }
-                for (const auto &depVal : root["dependencies"].GetArray()) {
-                    if (depVal.IsString()) {
-                        edges.emplace_back(depVal.GetString(), depVal.GetStringLength());
-                    }
-                }
-            }
-        }
         std::unordered_map<std::string, uint8_t> visitState; // 0=unvisited, 1=visiting, 2=done
         const auto hasCycle = [&](const auto &self, const std::string &node) -> bool {
             visitState[node] = 1u;
@@ -552,14 +521,14 @@ namespace sky::asset_tool {
                                           const std::string              &presetName,
                                           const std::vector<std::string> &explicitShaderTargets,
                                           ResolvedTargetAndShaders       &outResult,
-                                          std::string                    &error)
+                                          std::string                    &error,
+                                          const ExportPreset             *preloadedPreset)
     {
         outResult = {};
         error.clear();
 
         std::filesystem::path resolvedProjectDir;
-        std::filesystem::path skyprojPath;
-        if (!ResolveProjectInput(projectDir, resolvedProjectDir, skyprojPath, error)) {
+        if (!ResolveProjectInput(projectDir, resolvedProjectDir, nullptr, error)) {
             return false;
         }
         std::filesystem::path canonicalEngine;
@@ -578,33 +547,22 @@ namespace sky::asset_tool {
             return false;
         }
 
-        ExportPreset preset;
-        bool         hasPreset = false;
-        if (!presetName.empty()) {
-            if (resolvedProjectDir.empty()) {
-                error = "--preset requires --project";
+        ExportPreset        loadedPreset;
+        const ExportPreset *activePreset = preloadedPreset;
+        if (activePreset == nullptr && !presetName.empty()) {
+            if (!LoadExportPreset(resolvedProjectDir, presetName, loadedPreset, error)) {
                 return false;
             }
-            ExportPresets loaded;
-            if (!loaded.Load((resolvedProjectDir / "export_presets.json").string())) {
-                error = "failed to load or validate export_presets.json";
-                return false;
-            }
-            const auto *found = loaded.Find(presetName);
-            if (found == nullptr) {
-                error = "export preset not found: " + presetName;
-                return false;
-            }
-            preset    = *found;
-            hasPreset = true;
+            activePreset = &loadedPreset;
         }
+        const bool hasPreset = activePreset != nullptr;
 
         outResult.platform = !requestedPlatform.empty() ? ToLowerAscii(requestedPlatform)
-                                                        : (hasPreset ? ToLowerAscii(preset.platform) : std::string{});
+                                                        : (hasPreset ? ToLowerAscii(activePreset->platform) : std::string{});
 
         std::string effectiveRequested = requestedTarget;
         if (effectiveRequested.empty() && hasPreset) {
-            effectiveRequested = !preset.cookTarget.empty() ? preset.cookTarget : preset.platform;
+            effectiveRequested = !activePreset->cookTarget.empty() ? activePreset->cookTarget : activePreset->platform;
         }
         if (effectiveRequested.empty()) {
             effectiveRequested = outResult.platform;
@@ -637,8 +595,8 @@ namespace sky::asset_tool {
 
         if (!explicitShaderTargets.empty()) {
             outResult.shaderTargets = explicitShaderTargets;
-        } else if (hasPreset && !preset.shaderTargets.empty()) {
-            outResult.shaderTargets = preset.shaderTargets;
+        } else if (hasPreset && !activePreset->shaderTargets.empty()) {
+            outResult.shaderTargets = activePreset->shaderTargets;
         } else if (!shaderCfg.targets.empty()) {
             outResult.shaderTargets = shaderCfg.targets;
         } else {
@@ -662,7 +620,7 @@ namespace sky::asset_tool {
         std::filesystem::path resolvedProjectDir;
         std::filesystem::path skyprojPath;
         std::string           error;
-        if (!ResolveProjectInput(options.projectDir, resolvedProjectDir, skyprojPath, error)) {
+        if (!ResolveProjectInput(options.projectDir, resolvedProjectDir, &skyprojPath, error)) {
             std::fprintf(stderr, "AssetTool query failed: %s\n", error.c_str());
             return 1;
         }

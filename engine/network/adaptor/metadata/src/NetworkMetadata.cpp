@@ -49,19 +49,21 @@ namespace sky::net {
         return true;
     }
 
+    namespace {
+        bool ValidateNetIdentity(const NetIdentityData &data, std::string &error)
+        {
+            if (data.netRole >= static_cast<uint8_t>(NetAuthorityRole::Count)) {
+                error = "NetIdentityData::netRole out of range";
+                return false;
+            }
+            error.clear();
+            return true;
+        }
+    } // namespace
+
     bool ValidateNetIdentityData(const void *candidate, std::string &error)
     {
-        const auto *d = static_cast<const NetIdentityData *>(candidate);
-        if (d == nullptr) {
-            error = "NetIdentityData is null";
-            return false;
-        }
-        if (d->netRole >= static_cast<uint8_t>(NetAuthorityRole::Count)) {
-            error = "NetIdentityData::netRole out of range";
-            return false;
-        }
-        error.clear();
-        return true;
+        return ComponentFactory::ValidatePersistentData<NetIdentityData, &ValidateNetIdentity>(candidate, error);
     }
 
     void RegisterNetworkMetadata(SerializationContext *context)
@@ -125,8 +127,8 @@ namespace sky::net {
             // netRole is peer-local (Authority vs AutonomousProxy/SimulatedProxy) and never replicated verbatim.
             .Member<&NetIdentityData::netRole>("netRole");
 
-        const bool persistent =
-            ComponentFactory::Get()->RegisterPersistentDataType<NetIdentityData>(kNetIdentityComponentName, &ValidateNetIdentityData);
+        const bool persistent = ComponentFactory::Get()->RegisterPersistentDataType<NetIdentityData>(
+            kNetIdentityComponentName, &ComponentFactory::ValidatePersistentData<NetIdentityData, &ValidateNetIdentity>);
         SKY_ASSERT(persistent);
         (void)persistent;
 

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <framework/asset/CookConfig.h>
+#include <framework/project/ExportPreset.h>
 #include <framework/project/ProjectDescriptor.h>
 
 #include <rapidjson/document.h>
@@ -55,7 +56,8 @@ namespace sky::asset_tool {
                                           const std::string              &presetName,
                                           const std::vector<std::string> &explicitShaderTargets,
                                           ResolvedTargetAndShaders       &outResult,
-                                          std::string                    &error);
+                                          std::string                    &error,
+                                          const ExportPreset             *preloadedPreset = nullptr);
 
     int RunProjectQueryCommand(const ProjectQueryOptions &options);
 

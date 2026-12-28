@@ -82,10 +82,7 @@ namespace sky::phy {
                     }
                     auto                  *manager = AssetManager::Get();
                     AssetProductInspection inspection;
-                    ProductStatus          status = manager->InspectProduct(body->collisionAsset.GetId(), bundle, inspection);
-                    if (!status && !bundle.empty()) {
-                        status = manager->InspectProduct(body->collisionAsset.GetId(), {}, inspection);
-                    }
+                    const ProductStatus    status = manager->InspectProductOrDefault(body->collisionAsset.GetId(), bundle, inspection);
                     if (!status || inspection.type != COLLISION_ASSET_TYPE || !inspection.payload) {
                         error = "Failed to inspect cooked PhysicsCollision product for navmesh baking: " + status.Describe();
                         return false;

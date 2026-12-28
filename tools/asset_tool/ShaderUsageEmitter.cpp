@@ -23,7 +23,6 @@
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetCatalog.h>
 #include <framework/asset/AssetManager.h>
-#include <framework/asset/CookConfig.h>
 #include <framework/asset/JsonLines.h>
 #include <framework/project/ExportPreset.h>
 #include <framework/project/ProjectDescriptor.h>
@@ -36,7 +35,6 @@
 #include <cstdint>
 #include <limits>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 
 static const char *TAG = "ShaderUsageEmitter";
@@ -120,21 +118,6 @@ namespace sky {
                 if (!isAlpha(key[i]) && !isDigit(key[i])) {
                     return false;
                 }
-            }
-            return true;
-        }
-
-        bool ParseJsonFile(const std::filesystem::path &path, rapidjson::Document &out, std::string &error)
-        {
-            std::string text;
-            if (!ReadString(FilePath(path), text)) {
-                error = "failed to read JSON file: " + path.string();
-                return false;
-            }
-            out.Parse(text.c_str(), text.size());
-            if (out.HasParseError()) {
-                error = "invalid JSON in file: " + path.string();
-                return false;
             }
             return true;
         }
@@ -499,7 +482,7 @@ namespace sky {
             asset_tool::ResolvedTargetAndShaders resolved;
             std::string                          resolveErr;
             if (!asset_tool::ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, "", options.platform, options.presetName,
-                                                              options.shaderTargets, resolved, resolveErr)) {
+                                                              options.shaderTargets, resolved, resolveErr, hasPreset ? &preset : nullptr)) {
                 return asset_tool::Invalid(resolveErr);
             }
             const std::string &platformStr = resolved.platform;
@@ -714,7 +697,7 @@ namespace sky {
         const auto      reqPath = options.projectDir / "configs" / "shader_requirements.json";
         if (std::filesystem::is_regular_file(reqPath, ec)) {
             rapidjson::Document reqDoc;
-            if (!ParseJsonFile(reqPath, reqDoc, err)) {
+            if (!asset_tool::ParseJsonFile(reqPath, reqDoc, err)) {
                 return asset_tool::Invalid(err);
             }
             if (reqDoc.IsObject() && reqDoc.HasMember("programs") && reqDoc["programs"].IsArray()) {

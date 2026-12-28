@@ -17,13 +17,16 @@
 #include <builder/pvs/PVSBuilder.h>
 #endif
 
+#include "CoreTestHelpers.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -32,14 +35,14 @@ using namespace sky;
 namespace {
 
     struct TempPvsDir {
-        std::filesystem::path root;
-        std::filesystem::path srcDir;
-        std::filesystem::path prodDir;
+        sky_test::ScopedTempDir temp;
+        std::filesystem::path   srcDir;
+        std::filesystem::path   prodDir;
 
-        explicit TempPvsDir(const char *prefix)
-            : root(std::filesystem::temp_directory_path() / (std::string(prefix) + Uuid::Create().ToString()))
-            , srcDir(root / "src")
-            , prodDir(root / "products")
+        explicit TempPvsDir(std::string_view prefix)
+            : temp(prefix)
+            , srcDir(temp.root / "src")
+            , prodDir(temp.root / "products")
         {
             std::error_code ec;
             std::filesystem::create_directories(srcDir, ec);
@@ -48,21 +51,11 @@ namespace {
 
         ~TempPvsDir()
         {
-            std::error_code ec;
-            std::filesystem::remove_all(root, ec);
+            AssetExecutor::Get()->WaitForAll();
+            AssetManager::Get()->ResetRuntimeState();
+            BulkIoService::Get()->EvictAllHandles();
         }
-
-        TempPvsDir(const TempPvsDir &)            = delete;
-        TempPvsDir &operator=(const TempPvsDir &) = delete;
     };
-
-    void WriteText(const std::filesystem::path &path, const std::string &text)
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(out.is_open()) << path.string();
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        ASSERT_TRUE(out.good());
-    }
 
     PVSConfig MakeSentinelConfig()
     {
@@ -137,7 +130,7 @@ namespace {
                                    const std::string &jsonText,
                                    Uuid              &outId)
     {
-        WriteText(dir.srcDir / filename, jsonText);
+        EXPECT_TRUE(sky_test::WriteTextFile(dir.srcDir / filename, jsonText));
         const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.srcDir));
         const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.prodDir));
         auto                     *mgr    = AssetManager::Get();
@@ -330,9 +323,10 @@ TEST_F(PVSHardeningFixture, PVSSectorLoadRejectsMalformedStreamsWithoutClobberin
     ASSERT_TRUE(validOut.IsValid());
     const auto *rawValid = reinterpret_cast<const uint8_t *>(validMem.Data());
     const std::vector<uint8_t> validBytes(rawValid, rawValid + validMem.Size());
+    ASSERT_GT(validBytes.size(), 12u);
 
     // 1. Empty and truncated streams preserve caller sector.
-    for (const size_t cut : {size_t{0u}, size_t{1u}, size_t{4u}, validBytes.size() / 2u, validBytes.size() - 1u}) {
+    for (const size_t cut : {size_t{0u}, size_t{1u}, size_t{4u}, size_t{12u}, validBytes.size() / 2u, validBytes.size() - 1u}) {
         PVSSector          target = MakeSentinelSector();
         IMemoryArchive     mem(validBytes.data(), cut);
         BinaryInputArchive in(mem);
@@ -360,10 +354,12 @@ TEST_F(PVSHardeningFixture, PVSSectorLoadRejectsMalformedStreamsWithoutClobberin
 
     checkRawHeader(0u, 8u, 4u, 1u, "version_0");
     checkRawHeader(PVSSector::CURRENT_VERSION + 1u, 8u, 4u, 1u, "version_future");
+    checkRawHeader(99u, 8u, 4u, 1u, "version_99");
     checkRawHeader(PVSSector::CURRENT_VERSION, PVSSector::MAX_CHUNK_SIZE + 1u, 4u, 1u, "oversized_chunkSize");
     checkRawHeader(PVSSector::CURRENT_VERSION, 8u, PVSSector::MAX_CELLS + 1u, 1u, "oversized_cells");
     checkRawHeader(PVSSector::CURRENT_VERSION, 8u, 4u, PVSSector::MAX_CHUNKS + 1u, "oversized_chunks");
     checkRawHeader(PVSSector::CURRENT_VERSION, 8u, 0x7FFFFFFFu, 0x7FFFFFFFu, "oom_counts");
+    checkRawHeader(PVSSector::CURRENT_VERSION, 8u, std::numeric_limits<uint32_t>::max(), 1u, "u32max_cells");
 }
 
 TEST_F(PVSHardeningFixture, AssetPVSSectorProviderSafelyRejectsNullInitialAndFailedAssets)

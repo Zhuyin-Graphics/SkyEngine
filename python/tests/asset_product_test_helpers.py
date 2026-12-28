@@ -1,7 +1,14 @@
 """Encode and check the flat SPRD v3 asset envelope and SCAT v2 binary asset catalog."""
 
+import json
+import os
+from pathlib import Path
 import struct
 import uuid
+import zlib
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 PRODUCT_MAGIC = 0x44525053
@@ -343,8 +350,6 @@ def default_shader_environment(platform, target):
 
 def write_valid_shader_distribution(dest_dir, platform, targets, distribution='default'):
     """Write a valid v2 distribution.json and valid empty index.bin for each target."""
-    import json
-    from pathlib import Path
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     envs = {t: default_shader_environment(platform, t) for t in targets}
@@ -365,7 +370,6 @@ def write_valid_shader_distribution(dest_dir, platform, targets, distribution='d
 
 def parse_skypgk2_volume(path):
     """Parse and CRC-verify a SKYPGK2 .pkg volume."""
-    import zlib
     data = path.read_bytes()
     magic, version, package_id, index, count, entry_count, toc_offset, toc_size, toc_crc = SKYPGK2_HEADER.unpack_from(data, 0)
     assert magic == SKYPGK2_MAGIC, f'bad magic: {magic!r}'
@@ -397,3 +401,96 @@ def parse_skypgk2_volume(path):
         'count': count,
         'entries': entries,
     }
+
+
+def find_asset_tool(repo_root=None, *, allow_env_override=False, test_case=None, skip_reason=None):
+    """Locate built AssetTool via optional SKY_ASSET_TOOL, SKY_HOST_TOOLS_DIR, or output/bin/<config>."""
+    name = 'AssetTool.exe' if os.name == 'nt' else 'AssetTool'
+    tool = None
+    if allow_env_override:
+        env_override = os.environ.get('SKY_ASSET_TOOL')
+        if env_override:
+            candidate = Path(env_override)
+            if candidate.is_file():
+                tool = candidate
+    if tool is None:
+        host_tools_dir = os.environ.get('SKY_HOST_TOOLS_DIR')
+        if host_tools_dir:
+            candidate = Path(host_tools_dir).expanduser().resolve() / name
+            tool = candidate if candidate.is_file() else None
+        else:
+            root = Path(repo_root) if repo_root is not None else REPO_ROOT
+            for sub in ('Develop', 'Debug', 'Release', 'RelWithDebInfo', ''):
+                candidate = root / 'output' / 'bin' / sub / name if sub else root / 'output' / 'bin' / name
+                if candidate.is_file():
+                    tool = candidate
+                    break
+    if tool is None and test_case is not None:
+        test_case.skipTest(skip_reason or 'Build AssetTool (or set SKY_ASSET_TOOL) to run C++ AssetTool tests')
+    return tool
+
+
+def world_v3_payload(roots=()):
+    """Encode a binary WRLD v3 payload with optional (uuid, type) asset roots."""
+    body = bytearray(struct.pack('<I', len(roots)))
+    for root_id, root_type in roots:
+        encoded = root_type.encode('utf-8')
+        body.extend(uuid.UUID(root_id).bytes)
+        body.extend(struct.pack('<I', len(encoded)) + encoded)
+        body.append(0)
+    body.extend(struct.pack('<III', 0, 0, 0))
+    return struct.pack('<III', 0x444C5257, 3, len(body)) + bytes(body)
+
+
+def product_envelope(kind, deps=(), payload=None):
+    """Encode the SPRD v3 header body (type, dependency list, payload)."""
+    kind_bytes = kind.encode('utf-8')
+    body = bytearray(struct.pack('<I', len(kind_bytes)) + kind_bytes + struct.pack('<I', len(deps)))
+    for dep in deps:
+        dep_id, dep_flags = dep if isinstance(dep, tuple) else (dep, 0)
+        body.extend(uuid.UUID(dep_id).bytes)
+        body.append(dep_flags)
+    if payload is None:
+        data = world_v3_payload() if kind == 'World' else struct.pack('<I', 1)
+    else:
+        data = payload
+    body.extend(struct.pack('<I', len(data)) + data)
+    return bytes(body)
+
+
+def write_cooked_product(cooked_dir, uid, kind, logical_path='', deps=(), payload=None, bulk=b''):
+    """Write a SPRD v3 cooked product .bin and return (path, catalog_record)."""
+    header_body = product_envelope(kind, deps, payload)
+    path = Path(cooked_dir) / uid[:2] / f'{uid}.bin'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(product_bytes(uid, header_body, bulk))
+    return path, {
+        'uuid': uid,
+        'type': kind,
+        'path': logical_path,
+        'headerSize': len(header_body),
+        'bulkSize': len(bulk),
+        'contentChecksum': checksum(header_body),
+        'dependencies': [d if isinstance(d, tuple) else (d, 0) for d in deps],
+    }
+
+
+def write_world_product(cooked_dir, logical_path, uid=None, deps=(), roots=()):
+    """Write a SPRD v3 World product .bin and return its SCAT v2 catalog record."""
+    uid = (uid or str(uuid.uuid4())).upper()
+    _, record = write_cooked_product(
+        cooked_dir, uid, 'World', logical_path=logical_path, deps=deps, payload=world_v3_payload(roots))
+    return record
+
+
+def png_1x1_rgba(rgba=(255, 128, 64, 255)):
+    """Return a valid 1x1 8-bit RGBA PNG byte string."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(b'\x00' + bytes(rgba)))
+        + chunk(b'IEND', b'')
+    )

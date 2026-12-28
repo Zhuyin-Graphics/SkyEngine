@@ -102,14 +102,14 @@ namespace sky::vegetation {
         interactorsDirty = true;
     }
 
-    void VegetationSystem::EnsureRenderAdaptor()
+    bool VegetationSystem::EnsureRenderAdaptor()
     {
         if (renderAdaptor) {
-            return;
+            return false;
         }
         renderAdaptor = VegetationRenderFactory::Get()->CreateAdaptor();
         if (!renderAdaptor) {
-            return;
+            return false;
         }
         if (attachedWorld != nullptr) {
             renderAdaptor->OnWorldAttached(attachedWorld->GetRuntimeId());
@@ -121,6 +121,7 @@ namespace sky::vegetation {
         for (const auto &[key, cell] : loadedCells) {
             renderAdaptor->OnCellLoaded(VegetationRenderCell{cell.cellX, cell.cellY, cell.instances, cell.bounds, cell.densityScale});
         }
+        return true;
     }
 
     void VegetationSystem::SyncRenderState()
@@ -139,6 +140,14 @@ namespace sky::vegetation {
         }
     }
 
+    void VegetationSystem::ResetCells()
+    {
+        CancelPending();
+        UnloadAllCells();
+        failedCells.clear();
+        ++surfaceGeneration;
+    }
+
     void VegetationSystem::SetSurfaceProvider(IVegetationSurfaceProvider *provider)
     {
         if (surfaceProvider != provider) {
@@ -150,10 +159,7 @@ namespace sky::vegetation {
                 surfaceProvider->AddSurfaceListener(this);
             }
         }
-        CancelPending();
-        UnloadAllCells();
-        failedCells.clear();
-        ++surfaceGeneration;
+        ResetCells();
         RebuildInstancesByCell();
     }
 
@@ -161,28 +167,19 @@ namespace sky::vegetation {
     {
         palette    = inPalette;
         hasPalette = true;
-        CancelPending();
-        UnloadAllCells();
-        failedCells.clear();
-        ++surfaceGeneration;
+        ResetCells();
     }
 
     void VegetationSystem::SetPlacementConfig(const VegetationPlacementConfig &inConfig)
     {
         config = inConfig;
-        CancelPending();
-        UnloadAllCells();
-        failedCells.clear();
-        ++surfaceGeneration;
+        ResetCells();
     }
 
     void VegetationSystem::SetInstances(const std::vector<VegetationInstance> &inInstances)
     {
         instances = inInstances;
-        CancelPending();
-        UnloadAllCells();
-        failedCells.clear();
-        ++surfaceGeneration;
+        ResetCells();
         RebuildInstancesByCell();
     }
 
@@ -232,8 +229,7 @@ namespace sky::vegetation {
     void VegetationSystem::OnAttachToWorld(World &world)
     {
         attachedWorld = &world;
-        EnsureRenderAdaptor();
-        if (renderAdaptor) {
+        if (!EnsureRenderAdaptor() && renderAdaptor) {
             renderAdaptor->OnWorldAttached(world.GetRuntimeId());
             renderAdaptor->OnRenderConfigChanged(windConfig, renderConfig);
             renderAdaptor->OnInteractorsUpdated(interactors);

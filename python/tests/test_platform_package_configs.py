@@ -3,19 +3,22 @@
 import importlib.util
 import json
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import uuid
 import xml.etree.ElementTree as ET
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
-from asset_product_test_helpers import asset_catalog_bytes, checksum, product_bytes, write_valid_shader_distribution
+from asset_product_test_helpers import (
+    asset_catalog_bytes,
+    find_asset_tool,
+    write_valid_shader_distribution,
+    write_world_product,
+)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "package_project.py"
 SPEC = importlib.util.spec_from_file_location("package_project", SCRIPT)
@@ -23,24 +26,7 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
-def _write_world_product(cooked_dir, logical_path):
-    uid = str(uuid.uuid4()).upper()
-    kind = b"World"
-    payload = struct.pack("<IIIIIII", 0x444C5257, 3, 16, 0, 0, 0, 0)
-    body = struct.pack("<I", len(kind)) + kind + struct.pack("<I", 0) + struct.pack("<I", len(payload)) + payload
-    path = cooked_dir / uid[:2] / f"{uid}.bin"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(product_bytes(uid, body))
-    return {"uuid": uid, "type": "World", "path": logical_path, "headerSize": len(body), "contentChecksum": checksum(body)}
-
-
 class PlatformPackageConfigTest(unittest.TestCase):
-    def _asset_tool(self):
-        tool = PACKAGE.find_asset_tool(PACKAGE.REPO_ROOT)
-        if tool is None:
-            self.skipTest("Build AssetTool to run C++ pack config staging tests")
-        return tool
-
     def test_install_identity_obeys_each_platform_character_rules(self):
         cases = {
             'android': (['com.example.app', 'com.example.my_app'], ['com.example.my-app', 'com.123.app', 'single']),
@@ -189,7 +175,7 @@ class PlatformPackageConfigTest(unittest.TestCase):
                              "android.intent.category.LAUNCHER")
 
     def test_jolt_notice_is_staged_with_runtime_configs(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             engine, project, destination = root / "engine", root / "project", root / "package"
@@ -208,7 +194,7 @@ class PlatformPackageConfigTest(unittest.TestCase):
             self.assertEqual((destination / "configs/licenses/Jolt.txt").read_text(encoding="utf-8"), "Jolt MIT notice")
 
     def test_default_world_is_published_in_shipping_and_development_startup_config(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             engine, project = root / 'engine', root / 'project'
@@ -222,7 +208,7 @@ class PlatformPackageConfigTest(unittest.TestCase):
                 'game': {'width': 640, 'height': 480},
             }), encoding='utf-8')
             cooked = project / 'Intermediate/cooked/windows'
-            entry = _write_world_product(cooked, 'scenes/main.world')
+            entry = write_world_product(cooked, 'scenes/main.world')
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
             for development in (False, True):
                 destination = root / str(development)
@@ -236,7 +222,7 @@ class PlatformPackageConfigTest(unittest.TestCase):
                 self.assertEqual(any(m['name'] == 'Aurora.ShaderCompiler' for m in data['modules']), development)
 
     def test_builtin_config_and_project_override_are_staged(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             engine, project, destination = root / "engine", root / "project", root / "assets"
@@ -259,7 +245,7 @@ class PlatformPackageConfigTest(unittest.TestCase):
             self.assertFalse((project / "configs/default_console.cfg").exists())
 
     def test_android_prepare_includes_configs_in_apk_assets(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             engine, project = root / "engine", root / "project"

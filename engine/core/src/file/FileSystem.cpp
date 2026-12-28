@@ -16,8 +16,7 @@
 namespace sky {
 
     namespace {
-        // Applies Windows \\?\ or \\?\UNC\ prefix unconditionally so recursive traversal can descend past MAX_PATH.
-        std::filesystem::path ToRecursiveScanRootPath(const std::filesystem::path &path)
+        std::filesystem::path ApplyWindowsExtendedPrefix(const std::filesystem::path &path, bool alwaysPrefix)
         {
 #ifdef _WIN32
             if (path.empty()) {
@@ -31,84 +30,43 @@ namespace sky {
             const auto      abs  = std::filesystem::absolute(path, ec);
             const auto      norm = (ec ? path : abs).lexically_normal();
             const auto     &w    = norm.native();
-            if (w.starts_with(L"\\\\?\\") || w.starts_with(L"\\\\.\\")) {
-                return norm;
-            }
-            if (w.starts_with(L"\\\\")) {
-                return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
-            }
-            if (w.size() >= 2 && w[1] == L':') {
-                return std::filesystem::path(L"\\\\?\\" + w);
+            if ((alwaysPrefix || w.size() >= 240) && !w.starts_with(L"\\\\?\\") && !w.starts_with(L"\\\\.\\")) {
+                if (w.starts_with(L"\\\\")) {
+                    return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
+                }
+                if (w.size() >= 2 && w[1] == L':') {
+                    return std::filesystem::path(L"\\\\?\\" + w);
+                }
             }
             return norm;
 #else
+            (void)alwaysPrefix;
             return path;
 #endif
+        }
+
+        // Applies Windows \\?\ or \\?\UNC\ prefix unconditionally so recursive traversal can descend past MAX_PATH.
+        std::filesystem::path ToRecursiveScanRootPath(const std::filesystem::path &path)
+        {
+            return ApplyWindowsExtendedPrefix(path, true);
         }
     } // namespace
 
     bool NormalizeLogicalPath(std::string_view raw, std::string &out, bool allowEmpty)
     {
         out.clear();
-        if (raw.find('\0') != std::string_view::npos || raw.find(':') != std::string_view::npos) {
-            return false;
-        }
         if (!raw.empty() && (raw.front() == '/' || raw.front() == '\\')) {
             return false;
         }
-        std::string normalized;
-        normalized.reserve(raw.size());
-        size_t offset = 0;
-        while (offset < raw.size()) {
-            const size_t           end     = raw.find_first_of("/\\", offset);
-            const std::string_view segment = raw.substr(offset, (end == std::string_view::npos ? raw.size() : end) - offset);
-            if (segment == "..") {
-                return false;
-            }
-            if (!segment.empty() && segment != ".") {
-                if (!normalized.empty()) {
-                    normalized.push_back('/');
-                }
-                normalized.append(segment);
-            }
-            if (end == std::string_view::npos) {
-                break;
-            }
-            offset = end + 1;
-        }
-        if (normalized.empty() && !allowEmpty) {
+        if (!NormalizePackageLookupPath(raw, out)) {
             return false;
         }
-        out = std::move(normalized);
-        return true;
+        return allowEmpty || !out.empty();
     }
 
     std::filesystem::path ToNativeFsPath(const std::filesystem::path &path)
     {
-#ifdef _WIN32
-        if (path.empty()) {
-            return path;
-        }
-        const auto &raw = path.native();
-        if (raw.starts_with(L"\\\\?\\") || raw.starts_with(L"\\\\.\\")) {
-            return path;
-        }
-        std::error_code ec;
-        const auto      abs  = std::filesystem::absolute(path, ec);
-        const auto      norm = (ec ? path : abs).lexically_normal();
-        const auto     &w    = norm.native();
-        if (w.size() >= 240 && !w.starts_with(L"\\\\?\\") && !w.starts_with(L"\\\\.\\")) {
-            if (w.starts_with(L"\\\\")) {
-                return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
-            }
-            if (w.size() >= 2 && w[1] == L':') {
-                return std::filesystem::path(L"\\\\?\\" + w);
-            }
-        }
-        return norm;
-#else
-        return path;
-#endif
+        return ApplyWindowsExtendedPrefix(path, false);
     }
 
     FilePath::FilePath() : FilePath("")

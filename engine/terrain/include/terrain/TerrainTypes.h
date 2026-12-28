@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <core/math/Vector3.h>
 #include <core/shapes/AABB.h>
@@ -97,6 +98,18 @@ namespace sky::terrain {
         // Converts a stored height sample to world height.
         float DecodeHeight(float sample) const { return sample * heightScale + heightOffset; }
     };
+
+    inline float DecodeHeightSample(const TerrainMeta &meta, const uint8_t *bytes, uint32_t index) noexcept
+    {
+        if (meta.heightFormat == TerrainHeightFormat::R16_UNORM) {
+            uint16_t raw = 0u;
+            std::memcpy(&raw, bytes + static_cast<size_t>(index) * sizeof(uint16_t), sizeof(uint16_t));
+            return (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
+        }
+        float raw = 0.f;
+        std::memcpy(&raw, bytes + static_cast<size_t>(index) * sizeof(float), sizeof(float));
+        return raw * meta.heightScale + meta.heightOffset;
+    }
 
     struct TerrainTileInfo {
         TerrainTileCoord coord;

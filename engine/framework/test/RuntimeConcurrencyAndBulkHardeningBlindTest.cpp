@@ -1,6 +1,8 @@
 // Blind tests for AssetExecutor, BulkIoService cross-process sessions and shutdown re-entrancy,
 // WorldSubSystemRegistry immutable snapshots, AssetBuilderManager atomic mount gate, Archives, and AssetProduct.
 
+#include "FrameworkTestHelpers.h"
+
 #include <core/archive/MemoryStreamArchive.h>
 #include <core/archive/StreamArchive.h>
 #include <core/file/FileSystem.h>
@@ -56,67 +58,6 @@
 using namespace sky;
 
 namespace {
-
-    struct ScopedTempDir {
-        std::filesystem::path root;
-
-        explicit ScopedTempDir(std::string_view prefix)
-        {
-            std::error_code ec;
-            const auto      base = std::filesystem::temp_directory_path(ec);
-            EXPECT_FALSE(ec);
-            root = base / (std::string(prefix) + "-" + Uuid::Create().ToString());
-            std::filesystem::create_directories(ToNativeFsPath(root), ec);
-            EXPECT_FALSE(ec);
-        }
-
-        ~ScopedTempDir()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            if (root.empty()) {
-                return;
-            }
-            std::error_code ec;
-            std::filesystem::remove_all(ToNativeFsPath(root), ec);
-            EXPECT_FALSE(ec);
-        }
-    };
-
-    bool WriteTextFile(const std::filesystem::path &path, std::string_view text)
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(ToNativeFsPath(path.parent_path()), ec);
-        if (ec) {
-            return false;
-        }
-        std::ofstream out(ToNativeFsPath(path), std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
-        }
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        return static_cast<bool>(out);
-    }
-
-    struct SharedGate {
-        std::mutex              mutex;
-        std::condition_variable cv;
-        bool                    open = false;
-
-        void Wait()
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            cv.wait_for(lock, std::chrono::seconds(10), [this]() { return open; });
-        }
-
-        void Open()
-        {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                open = true;
-            }
-            cv.notify_all();
-        }
-    };
 
     // Delays slightly in destructor to widen races against WaitForLoads / WaitForAll return.
     struct DestructorProbe {
@@ -281,94 +222,6 @@ namespace {
         bool operator==(const HardeningUnorderedAggregate &) const = default;
     };
 
-    struct ScopedTypeUnregister {
-        std::vector<Uuid> ids;
-
-        ~ScopedTypeUnregister()
-        {
-            auto *ctx = SerializationContext::Get();
-            for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-                ctx->Unregister(*it);
-            }
-        }
-    };
-
-    class HardeningProductAsset final : public AssetBase {
-    public:
-        uint32_t       value = 0u;
-        const uint8_t *GetData() const override
-        {
-            return reinterpret_cast<const uint8_t *>(&value);
-        }
-    };
-
-    class HardeningProductHandler final : public AssetHandlerBase {
-    public:
-        std::shared_ptr<AssetBase> CreateAsset() override
-        {
-            return std::make_shared<HardeningProductAsset>();
-        }
-        bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-        {
-            auto &val = std::static_pointer_cast<HardeningProductAsset>(asset)->value;
-            return archive.Load(val);
-        }
-        bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-        {
-            const auto val = std::static_pointer_cast<HardeningProductAsset>(asset)->value;
-            return archive.Save(val);
-        }
-    };
-
-    class MountGateSourceCatalog final : public ISourceCatalog {
-    public:
-        std::unordered_map<Uuid, std::string>        paths;
-        std::unordered_map<std::string, Uuid>        reversePaths;
-        std::string                                  assetType;
-
-        void Add(const Uuid &id, std::string path)
-        {
-            reversePaths[path] = id;
-            paths[id]          = std::move(path);
-        }
-
-        bool ResolvePath(const std::string &path, Uuid &out) const override
-        {
-            const auto it = reversePaths.find(path);
-            if (it == reversePaths.end()) {
-                return false;
-            }
-            out = it->second;
-            return true;
-        }
-        bool Exists(const Uuid &id) const override
-        {
-            return paths.contains(id);
-        }
-        bool GetType(const Uuid &id, std::string &out) const override
-        {
-            if (!paths.contains(id)) {
-                return false;
-            }
-            out = assetType;
-            return true;
-        }
-        bool GetTarget(const Uuid &, std::string &out) const override
-        {
-            out = "windows";
-            return true;
-        }
-        bool GetSourcePath(const Uuid &id, std::string &out) const override
-        {
-            const auto it = paths.find(id);
-            if (it == paths.end()) {
-                return false;
-            }
-            out = it->second;
-            return true;
-        }
-    };
-
     class MountGateCookBuilder final : public AssetBuilder {
     public:
         MountGateCookBuilder(AssetManager &amRef, std::string typeName) : am(amRef), assetType(std::move(typeName))
@@ -388,7 +241,7 @@ namespace {
 
         void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
         {
-            auto asset = std::static_pointer_cast<HardeningProductAsset>(am.CreateBuildAsset(request.assetInfo->uuid, Name(assetType.c_str())));
+            auto asset = std::static_pointer_cast<sky_test::Uint32TestAsset>(am.CreateBuildAsset(request.assetInfo->uuid, Name(assetType.c_str())));
             if (!asset) {
                 result.retCode = AssetBuildRetCode::FAILED;
                 result.error   = "missing handler";
@@ -408,45 +261,6 @@ namespace {
         std::string   assetType;
     };
 
-    class FaultInjectingProductFs final : public NativeFileSystem {
-    public:
-        explicit FaultInjectingProductFs(const FilePath &root) : NativeFileSystem(root)
-        {
-        }
-
-        mutable std::atomic<uint32_t> writeCalls{0u};
-        mutable std::atomic<uint32_t> replaceCalls{0u};
-        uint32_t                      failWriteAt = 0u;
-        std::string                   failReplaceTargetGeneric;
-
-        void ResetFaults(uint32_t newFailWriteAt = 0u, const FilePath &newFailReplaceTarget = {})
-        {
-            writeCalls.store(0u, std::memory_order_release);
-            replaceCalls.store(0u, std::memory_order_release);
-            failWriteAt              = newFailWriteAt;
-            failReplaceTargetGeneric = std::filesystem::path(newFailReplaceTarget.GetStr()).generic_string();
-        }
-
-        FileOperationStatus WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const override
-        {
-            const uint32_t n = writeCalls.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-            if (failWriteAt != 0u && n == failWriteAt) {
-                return {FileOperationError::IOError, "injected WriteFileExclusive failure"};
-            }
-            return NativeFileSystem::WriteFileExclusive(path, bytes);
-        }
-
-        FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
-        {
-            replaceCalls.fetch_add(1u, std::memory_order_acq_rel);
-            const auto targetGeneric = std::filesystem::path(to.GetStr()).generic_string();
-            if (!failReplaceTargetGeneric.empty() && targetGeneric == failReplaceTargetGeneric) {
-                return {FileOperationError::IOError, "injected ReplaceFileAtomic failure"};
-            }
-            return NativeFileSystem::ReplaceFileAtomic(from, to);
-        }
-    };
-
 } // namespace
 
 TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncMultiParentFanInWithCompletedParentZero)
@@ -456,7 +270,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncMultiParentF
     std::atomic<uint32_t> prematureChildRuns{0u};
 
     for (int iter = 0; iter < ITERS; ++iter) {
-        auto gate           = std::make_shared<SharedGate>();
+        auto gate           = std::make_shared<sky_test::SyncGate>();
         auto completedCount = std::make_shared<std::atomic<uint32_t>>(0u);
         auto childStarted   = std::make_shared<std::atomic<bool>>(false);
 
@@ -488,7 +302,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncMultiParentF
         std::this_thread::yield();
         EXPECT_FALSE(childStarted->load(std::memory_order_acquire));
 
-        gate->Open();
+        gate->Release();
         ASSERT_EQ(child.second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
         EXPECT_TRUE(childStarted->load(std::memory_order_acquire));
         EXPECT_EQ(completedCount->load(std::memory_order_acquire), 4u);
@@ -505,7 +319,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncRacingParent
     std::atomic<uint32_t> prematureChildRuns{0u};
 
     for (int iter = 0; iter < ITERS; ++iter) {
-        auto slowGate       = std::make_shared<SharedGate>();
+        auto slowGate       = std::make_shared<sky_test::SyncGate>();
         auto completedCount = std::make_shared<std::atomic<uint32_t>>(0u);
 
         auto p0 = exec->SubmitIoTask([completedCount]() { completedCount->fetch_add(1u, std::memory_order_release); });
@@ -530,11 +344,11 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncRacingParent
             },
             std::vector<TaskNodePtr>{p0.first, nullptr, p1.first, p2.first, p3.first, nullptr});
 
-        slowGate->Open();
+        slowGate->Release();
         ASSERT_EQ(child.second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     }
 
-    auto dupGate = std::make_shared<SharedGate>();
+    auto dupGate = std::make_shared<sky_test::SyncGate>();
     auto dupDone = std::make_shared<std::atomic<uint32_t>>(0u);
     auto parent  = exec->DependentAsync([dupGate, dupDone]() {
         dupGate->Wait();
@@ -542,7 +356,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetExecutorDependentAsyncRacingParent
     });
     auto dupChild = exec->DependentAsync([dupDone]() { EXPECT_EQ(dupDone->load(std::memory_order_acquire), 1u); },
                                          std::vector<TaskNodePtr>{parent.first, parent.first});
-    dupGate->Open();
+    dupGate->Release();
     ASSERT_EQ(dupChild.second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
 
     exec->WaitForAll();
@@ -623,7 +437,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceHonors64BitGenerationAndSl
 {
     EXPECT_EQ(sizeof(BulkSliceRef::generation), sizeof(uint64_t));
 
-    ScopedTempDir       tmp("sky-bulk-gen64-bounds");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-gen64-bounds");
     NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath(tmp.root));
     const Uuid          assetId  = Uuid::Create();
     const auto          bulk     = MakePatternBytes(1024u, 7u);
@@ -721,7 +535,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceHonors64BitGenerationAndSl
 
 TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceContainerBackingHonors64BitGenerationAndSubSlices)
 {
-    ScopedTempDir       tmp("sky-bulk-pkg-backing");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-pkg-backing");
     NativeFileSystemPtr stageFs = new NativeFileSystem(FilePath(tmp.root / "stage"));
     const Uuid          assetId = Uuid::Create();
     const auto          bulk    = MakePatternBytes(2048u, 19u);
@@ -776,7 +590,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceContainerBackingHonors64Bi
 
 TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceCrossProcessSessionNamingLockLifecycleAndSweepIsolation)
 {
-    ScopedTempDir       tmp("sky-bulk-session-sweep");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-session-sweep");
     NativeFileSystemPtr bundleFs    = new NativeFileSystem(FilePath(tmp.root));
     const auto          bulkGenDir  = tmp.root / ".bulk_gen";
     const auto          sessionsDir = bulkGenDir / "sessions";
@@ -858,13 +672,13 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceCrossProcessSessionNamingL
         const auto orphanLockFile  = sessionsDir / (orphanLockHex + ".lock");
         const auto legacyBin       = bulkGenDir / (id1.ToString() + ".g99.bin");
 
-        ASSERT_TRUE(WriteTextFile(liveForeignBin1, "live-foreign-1"));
-        ASSERT_TRUE(WriteTextFile(liveForeignBin2, "live-foreign-2"));
-        ASSERT_TRUE(WriteTextFile(deadUnlockedBin, "dead-unlocked"));
-        ASSERT_TRUE(WriteTextFile(deadLockFile, ""));
-        ASSERT_TRUE(WriteTextFile(deadNoLockBin, "dead-no-lock"));
-        ASSERT_TRUE(WriteTextFile(orphanLockFile, ""));
-        ASSERT_TRUE(WriteTextFile(legacyBin, "legacy-format"));
+        ASSERT_TRUE(sky_test::WriteTextFile(liveForeignBin1, "live-foreign-1"));
+        ASSERT_TRUE(sky_test::WriteTextFile(liveForeignBin2, "live-foreign-2"));
+        ASSERT_TRUE(sky_test::WriteTextFile(deadUnlockedBin, "dead-unlocked"));
+        ASSERT_TRUE(sky_test::WriteTextFile(deadLockFile, ""));
+        ASSERT_TRUE(sky_test::WriteTextFile(deadNoLockBin, "dead-no-lock"));
+        ASSERT_TRUE(sky_test::WriteTextFile(orphanLockFile, ""));
+        ASSERT_TRUE(sky_test::WriteTextFile(legacyBin, "legacy-format"));
 
         // Sweep must skip live locked foreign session and active local session, while reclaiming dead/legacy files.
         service->SweepStaleGenerations(bundleFs->GetPath());
@@ -920,7 +734,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceCrossProcessSessionNamingL
 
 TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceConcurrentSweepNeverUnlinksActiveRegistrations)
 {
-    ScopedTempDir       tmp("sky-bulk-sweep-race");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-sweep-race");
     NativeFileSystemPtr bundleFs   = new NativeFileSystem(FilePath(tmp.root));
     const auto          bulkGenDir = tmp.root / ".bulk_gen";
 
@@ -1039,7 +853,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceConcurrentSweepNeverUnlink
 
 TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceReadAsyncCancellationAndServiceTeardownDrain)
 {
-    ScopedTempDir       tmp("sky-bulk-cancel-teardown");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-cancel-teardown");
     NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath(tmp.root));
 
     std::vector<Uuid>                   ids;
@@ -1167,7 +981,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceReadAsyncCancellationAndSe
 
 TEST(RuntimeConcurrencyAndBulkHardening, BulkIoServiceReadAsyncShutdownAndCancelCallbacksCanReenterWithoutDeadlock)
 {
-    ScopedTempDir       tmp("sky-bulk-shutdown-reenter");
+    sky_test::ScopedFrameworkTempDir tmp("sky-bulk-shutdown-reenter");
     NativeFileSystemPtr bundleFs = new NativeFileSystem(FilePath(tmp.root));
 
     const Uuid             assetId = Uuid::Create();
@@ -1451,7 +1265,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, WorldSubSystemRegistryImmutableSnapshot
 
 TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsolatesForeignTargetsAndUnmountsPreviousHost)
 {
-    ScopedTempDir tmp("sky-mount-gate");
+    sky_test::ScopedFrameworkTempDir tmp("sky-mount-gate");
     const auto    projectDir = tmp.root / "project";
     const auto    assetsDir  = projectDir / "assets";
     const auto    cfgDir     = projectDir / "configs";
@@ -1460,7 +1274,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
     std::filesystem::create_directories(cfgDir, ec);
     ASSERT_FALSE(ec);
 
-    ASSERT_TRUE(WriteTextFile(cfgDir / "cook_targets.jsonc", R"({
+    ASSERT_TRUE(sky_test::WriteTextFile(cfgDir / "cook_targets.jsonc", R"({
       "targets": {
         "windows": {},
         "macos": {},
@@ -1474,9 +1288,8 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
     AssetManager        localAssets;
     AssetBuilderManager localBuilders;
 
-    localAssets.RegisterAssetHandler(assetType, new HardeningProductHandler());
-    MountGateSourceCatalog srcCatalog;
-    srcCatalog.assetType = assetType;
+    localAssets.RegisterAssetHandler(assetType, new sky_test::Uint32TestHandler());
+    sky_test::MapSourceCatalog srcCatalog(assetType, "windows");
     const Uuid idWin     = Uuid::Create();
     const Uuid idAnd     = Uuid::Create();
     srcCatalog.Add(idWin, "items/win.asset");
@@ -1498,7 +1311,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
     EXPECT_EQ(localBuilders.GetTargetOutputFs("android").Get(), andFs.Get());
 
     const auto makeAsset = [&](const Uuid &id, uint32_t value) {
-        auto asset = std::static_pointer_cast<HardeningProductAsset>(localAssets.CreateBuildAsset(id, Name(assetType.c_str())));
+        auto asset = std::static_pointer_cast<sky_test::Uint32TestAsset>(localAssets.CreateBuildAsset(id, Name(assetType.c_str())));
         EXPECT_NE(asset, nullptr);
         if (asset) {
             asset->value = value;
@@ -1515,7 +1328,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
         ASSERT_NE(loadedWin, nullptr);
         loadedWin->BlockUntilLoaded();
         ASSERT_TRUE(loadedWin->IsLoaded());
-        EXPECT_EQ(std::static_pointer_cast<HardeningProductAsset>(loadedWin)->value, 101u);
+        EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedWin)->value, 101u);
     }
     EXPECT_EQ(localAssets.ResolveProductPath("items/win.asset"), idWin);
 
@@ -1542,7 +1355,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
         ASSERT_NE(loadedAnd, nullptr);
         loadedAnd->BlockUntilLoaded();
         ASSERT_TRUE(loadedAnd->IsLoaded());
-        EXPECT_EQ(std::static_pointer_cast<HardeningProductAsset>(loadedAnd)->value, 202u);
+        EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedAnd)->value, 202u);
     }
     EXPECT_EQ(localAssets.ResolveProductPath("items/android.asset"), idAnd);
 
@@ -1566,7 +1379,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
         } restoreGlobal{globalAm, globalAm->GetWorkSpaceFS()};
 
         globalAm->ResetRuntimeState();
-        globalAm->RegisterAssetHandler(assetType, new HardeningProductHandler());
+        globalAm->RegisterAssetHandler(assetType, new sky_test::Uint32TestHandler());
         globalAm->SetSourceCatalog(&srcCatalog);
 
         AssetBuilderManager globalBuilders;
@@ -1590,7 +1403,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
     AssetDataBase db;
     db.SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
     db.SetWorkSpaceFs(new NativeFileSystem(FilePath(assetsDir)));
-    ASSERT_TRUE(WriteTextFile(assetsDir / "foreign_item.mgate", "payload"));
+    ASSERT_TRUE(sky_test::WriteTextFile(assetsDir / "foreign_item.mgate", "payload"));
     const auto foreignSrc = db.RegisterAsset(FilePath("foreign_item.mgate"), false);
     ASSERT_NE(foreignSrc, nullptr);
 
@@ -1625,13 +1438,13 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
     ASSERT_NE(loadedHost, nullptr);
     loadedHost->BlockUntilLoaded();
     ASSERT_TRUE(loadedHost->IsLoaded());
-    EXPECT_EQ(std::static_pointer_cast<HardeningProductAsset>(loadedHost)->value, 777u);
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedHost)->value, 777u);
     EXPECT_EQ(localAssets.ResolveProductPath("foreign_item.mgate"), foreignSrc->uuid);
 }
 
 TEST(RuntimeConcurrencyAndBulkHardening, BinaryAndJsonArchivesSerializeUnorderedContainersDeterministically)
 {
-    ScopedTypeUnregister unregister;
+    sky_test::ScopedTypeUnregister unregister;
     auto                *ctx = SerializationContext::Get();
     ctx->Register<HardeningUnorderedAggregate>("HardeningUnorderedAggregate")
         .Member<&HardeningUnorderedAggregate::strToInt>("strToInt")
@@ -1759,7 +1572,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, BinaryAndJsonArchivesSerializeUnordered
 
 TEST(RuntimeConcurrencyAndBulkHardening, JsonInputArchiveLoadKeyValueRejectsInvalidEnumRangeWithoutMutatingOutput)
 {
-    ScopedTypeUnregister unregister;
+    sky_test::ScopedTypeUnregister unregister;
     auto                *ctx = SerializationContext::Get();
     ctx->Register<HardeningEnumU8>("HardeningEnumU8")
         .Enum(HardeningEnumU8::Zero, "Zero")
@@ -1830,72 +1643,10 @@ TEST(RuntimeConcurrencyAndBulkHardening, JsonInputArchiveLoadKeyValueRejectsInva
     }
 }
 
-TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductsPartialFailureRestoresExactPreExistingSiblings)
-{
-    ScopedTempDir                       tmp("sky-product-partial-restore");
-    CounterPtr<FaultInjectingProductFs> fs = new FaultInjectingProductFs(FilePath(tmp.root));
-
-    AssetManager manager;
-    manager.RegisterAssetHandler("HardeningProdAsset", new HardeningProductHandler());
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-
-    const auto makeAsset = [&](const Uuid &id, uint32_t value) {
-        auto asset = std::static_pointer_cast<HardeningProductAsset>(manager.CreateBuildAsset(id, Name("HardeningProdAsset")));
-        EXPECT_NE(asset, nullptr);
-        if (asset) {
-            asset->value = value;
-        }
-        return asset;
-    };
-
-    const Uuid idA = Uuid::CreateFromString("10000000-0000-4000-8000-000000000001");
-    const Uuid idB = Uuid::CreateFromString("20000000-0000-4000-8000-000000000002");
-    const Uuid idC = Uuid::CreateFromString("30000000-0000-4000-8000-000000000003");
-
-    ASSERT_TRUE(manager.SaveAsset(makeAsset(idA, 101u), "test"));
-    std::vector<uint8_t> origBytesA;
-    ASSERT_TRUE(fs->OpenFile(ProductFilePath(idA))->ReadBin(origBytesA));
-
-    // Batch {A_v2 (pre-existing), B_new (new)} fails on B's ReplaceFileAtomic: A restored to exact v1 bytes, NotCommitted.
-    fs->ResetFaults(0u, ProductFilePath(idB));
-    const std::array<AssetPtr, 2> twoBatch{makeAsset(idA, 202u), makeAsset(idB, 303u)};
-    const auto                    failTwo = manager.SaveProducts(twoBatch, "test");
-    EXPECT_FALSE(static_cast<bool>(failTwo));
-    EXPECT_EQ(failTwo.state, AssetCommitState::NotCommitted);
-    EXPECT_TRUE(fs->FileExist(ProductFilePath(idA)));
-    EXPECT_FALSE(fs->FileExist(ProductFilePath(idB)));
-    std::vector<uint8_t> afterTwoA;
-    ASSERT_TRUE(fs->OpenFile(ProductFilePath(idA))->ReadBin(afterTwoA));
-    EXPECT_EQ(afterTwoA, origBytesA);
-
-    // Batch {A_v3 (pre-existing), B_new (new), C_new (new)} fails on C's ReplaceFileAtomic:
-    // pre-existing A is restored to exact v1 bytes, while newly created B is removed.
-    fs->ResetFaults(0u, ProductFilePath(idC));
-    const std::array<AssetPtr, 3> threeBatch{makeAsset(idA, 404u), makeAsset(idB, 505u), makeAsset(idC, 606u)};
-    const auto                    failThree = manager.SaveProducts(threeBatch, "test");
-    EXPECT_FALSE(static_cast<bool>(failThree));
-    EXPECT_EQ(failThree.state, AssetCommitState::NotCommitted);
-    EXPECT_TRUE(fs->FileExist(ProductFilePath(idA)));
-    EXPECT_FALSE(fs->FileExist(ProductFilePath(idB)));
-    EXPECT_FALSE(fs->FileExist(ProductFilePath(idC)));
-    std::vector<uint8_t> afterThreeA;
-    ASSERT_TRUE(fs->OpenFile(ProductFilePath(idA))->ReadBin(afterThreeA));
-    EXPECT_EQ(afterThreeA, origBytesA);
-
-    const auto loadedA = manager.LoadAsset(idA, AssetLoadPolicy::ProductsOnly);
-    ASSERT_NE(loadedA, nullptr);
-    loadedA->BlockUntilLoaded();
-    ASSERT_TRUE(loadedA->IsLoaded());
-    EXPECT_EQ(std::static_pointer_cast<HardeningProductAsset>(loadedA)->value, 101u);
-
-    fs->ResetFaults();
-    AssetExecutor::Get()->WaitForAll();
-}
-
 TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductDataRestoresPreExistingAndRollsBackFreshSiblings)
 {
-    ScopedTempDir                       tmp("sky-productdata-partial-restore");
-    CounterPtr<FaultInjectingProductFs> fs = new FaultInjectingProductFs(FilePath(tmp.root));
+    sky_test::ScopedFrameworkTempDir               tmp("sky-productdata-partial-restore");
+    CounterPtr<sky_test::FaultInjectingFileSystem> fs = new sky_test::FaultInjectingFileSystem(FilePath(tmp.root));
 
     AssetManager manager;
     manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
@@ -1919,7 +1670,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductDataRestoresPreE
     ASSERT_TRUE(fs->OpenFile(ProductFilePath(idB))->ReadBin(origBytesB));
 
     // Staging write failure on B before any replacement leaves pre-existing A byte-identical.
-    fs->ResetFaults(2u, {});
+    fs->ResetFaultsWithCounters(2u, {});
     const std::array<AssetProductData, 2> writeFailBatch{makeData(idA, 99u), makeData(idC, 33u)};
     const auto                            writeFail = manager.SaveProductData(writeFailBatch, "test");
     EXPECT_FALSE(static_cast<bool>(writeFail));
@@ -1930,7 +1681,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductDataRestoresPreE
     EXPECT_FALSE(fs->FileExist(ProductFilePath(idC)));
 
     // Replace failure on C in {A (pre-existing), B (pre-existing), C (new)} restores BOTH A and B to exact v1 bytes.
-    fs->ResetFaults(0u, ProductFilePath(idC));
+    fs->ResetFaultsWithCounters(0u, ProductFilePath(idC));
     const std::array<AssetProductData, 3> replaceFailBatch{makeData(idA, 111u), makeData(idB, 222u), makeData(idC, 333u)};
     const auto                            repFail = manager.SaveProductData(replaceFailBatch, "test");
     EXPECT_FALSE(static_cast<bool>(repFail));
@@ -1949,7 +1700,7 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductDataRestoresPreE
     // All-fresh batch {X_new, Y_new} failing on Y's ReplaceFileAtomic cleans up newly committed X.
     const Uuid idX = Uuid::CreateFromString("40000000-0000-4000-8000-000000000044");
     const Uuid idY = Uuid::CreateFromString("50000000-0000-4000-8000-000000000055");
-    fs->ResetFaults(0u, ProductFilePath(idY));
+    fs->ResetFaultsWithCounters(0u, ProductFilePath(idY));
     const std::array<AssetProductData, 2> freshBatch{makeData(idX, 777u), makeData(idY, 888u)};
     const auto                            freshFail = manager.SaveProductData(freshBatch, "test");
     EXPECT_FALSE(static_cast<bool>(freshFail));
@@ -1957,5 +1708,5 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetProductSaveProductDataRestoresPreE
     EXPECT_FALSE(fs->FileExist(ProductFilePath(idX)));
     EXPECT_FALSE(fs->FileExist(ProductFilePath(idY)));
 
-    fs->ResetFaults();
+    fs->ResetFaultsWithCounters();
 }

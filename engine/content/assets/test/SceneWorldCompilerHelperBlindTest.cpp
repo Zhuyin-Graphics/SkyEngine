@@ -4,6 +4,8 @@
 
 #include <content/scene/SceneWorldCompiler.h>
 
+#include "CoreTestHelpers.h"
+
 #include <content/assets/WorldAsset.h>
 #include <content/assets/WorldSource.h>
 #include <content/scene/SceneLayer.h>
@@ -18,9 +20,7 @@
 #include <framework/world/World.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -33,51 +33,11 @@ namespace {
 
     namespace scene = sky::scene;
 
-    class ScopedTempDir {
-    public:
-        explicit ScopedTempDir(std::string_view prefix)
-        {
-            const std::string suffix = sky::Uuid::Create().ToString();
-            dirPath                  = std::filesystem::temp_directory_path() / (std::string(prefix) + "_" + suffix);
-            std::error_code ec;
-            std::filesystem::create_directories(dirPath, ec);
-            const auto canonical = std::filesystem::weakly_canonical(dirPath, ec);
-            if (!ec && !canonical.empty()) {
-                dirPath = canonical;
-            }
-        }
-
-        ~ScopedTempDir()
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(dirPath, ec);
-        }
-
-        ScopedTempDir(const ScopedTempDir &)            = delete;
-        ScopedTempDir &operator=(const ScopedTempDir &) = delete;
-
-        const std::filesystem::path &Path() const
-        {
-            return dirPath;
-        }
-
-    private:
-        std::filesystem::path dirPath;
-    };
-
-    bool WriteTextFile(const std::filesystem::path &fullPath, std::string_view text)
+    std::filesystem::path CanonicalRoot(const sky_test::ScopedTempDir &dir)
     {
         std::error_code ec;
-        std::filesystem::create_directories(fullPath.parent_path(), ec);
-        if (ec) {
-            return false;
-        }
-        std::ofstream stream(fullPath, std::ios::binary | std::ios::trunc);
-        if (!stream.is_open()) {
-            return false;
-        }
-        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
-        return stream.good();
+        const auto      canonical = std::filesystem::weakly_canonical(dir.root, ec);
+        return (!ec && !canonical.empty()) ? canonical : dir.root;
     }
 
     std::string MakeFlatWorldJson(std::string_view actorAName, std::string_view actorBName)
@@ -132,8 +92,9 @@ namespace {
 
 TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEdgeCases)
 {
-    ScopedTempDir tempDir("sky_scene_peek_blind");
-    const auto    fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.Path()));
+    const sky_test::ScopedTempDir tempDir("sky_scene_peek_blind");
+    const auto                    root = CanonicalRoot(tempDir);
+    const auto                    fs   = sky::NativeFileSystem::Create(sky::FilePath(root));
     ASSERT_NE(fs, nullptr);
 
     // Null filesystem and missing files resolve to UNKNOWN safely.
@@ -142,11 +103,11 @@ TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEd
 
     // Flat JSON .world resolves to UNKNOWN (non-layered primary world).
     const std::string flatJson = MakeFlatWorldJson("FlatOne", "FlatTwo");
-    ASSERT_TRUE(WriteTextFile(tempDir.Path() / "scenes/flat.world", flatJson));
+    ASSERT_TRUE(sky_test::WriteTextFile(root / "scenes/flat.world", flatJson));
     EXPECT_EQ(scene::PeekWorldFileKind(fs, sky::FilePath("scenes/flat.world")), scene::WorldFileKind::UNKNOWN);
 
     // Layered assembly root + generated base.layer.world.
-    const auto                       assemblyAbs = (tempDir.Path() / "scenes/layered.world").string();
+    const auto                         assemblyAbs = (root / "scenes/layered.world").string();
     std::unique_ptr<scene::SceneStage> stage;
     const auto                         createStatus = scene::SceneStage::Create(assemblyAbs, stage, true);
     ASSERT_TRUE(static_cast<bool>(createStatus)) << createStatus.message;
@@ -156,7 +117,7 @@ TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEd
               scene::WorldFileKind::LAYERED_SUBLAYER);
 
     // Prefab layer file.
-    const auto                       prefabAbs = (tempDir.Path() / "scenes/prefabs/crate.prefab.world").string();
+    const auto                         prefabAbs = (root / "scenes/prefabs/crate.prefab.world").string();
     std::unique_ptr<scene::SceneStage> prefabStage;
     ASSERT_TRUE(static_cast<bool>(scene::SceneStage::CreatePrefab(prefabAbs, "Crate", prefabStage)));
     ASSERT_TRUE(static_cast<bool>(prefabStage->Save()));
@@ -166,13 +127,13 @@ TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEd
     // Auxiliary sublayers: .layer.world, .payload.world, payloads/*, and cells/*.
     const auto sublayerData = scene::MakeEmptySubLayer();
     ASSERT_TRUE(static_cast<bool>(
-        scene::SaveSceneLayerFileAtomic((tempDir.Path() / "scenes/extra.layer.world").string(), sublayerData)));
+        scene::SaveSceneLayerFileAtomic((root / "scenes/extra.layer.world").string(), sublayerData)));
     ASSERT_TRUE(static_cast<bool>(
-        scene::SaveSceneLayerFileAtomic((tempDir.Path() / "scenes/region.payload.world").string(), sublayerData)));
+        scene::SaveSceneLayerFileAtomic((root / "scenes/region.payload.world").string(), sublayerData)));
     ASSERT_TRUE(static_cast<bool>(
-        scene::SaveSceneLayerFileAtomic((tempDir.Path() / "scenes/payloads/props.world").string(), sublayerData)));
+        scene::SaveSceneLayerFileAtomic((root / "scenes/payloads/props.world").string(), sublayerData)));
     ASSERT_TRUE(static_cast<bool>(
-        scene::SaveSceneLayerFileAtomic((tempDir.Path() / "scenes/cells/cell_0_0.world").string(), sublayerData)));
+        scene::SaveSceneLayerFileAtomic((root / "scenes/cells/cell_0_0.world").string(), sublayerData)));
 
     EXPECT_EQ(scene::PeekWorldFileKind(fs, sky::FilePath("scenes/extra.layer.world")), scene::WorldFileKind::LAYERED_SUBLAYER);
     EXPECT_EQ(scene::PeekWorldFileKind(fs, sky::FilePath("scenes/region.payload.world")), scene::WorldFileKind::LAYERED_PREFAB);
@@ -180,9 +141,9 @@ TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEd
     EXPECT_EQ(scene::PeekWorldFileKind(fs, sky::FilePath("scenes/cells/cell_0_0.world")), scene::WorldFileKind::LAYERED_SUBLAYER);
 
     // Auxiliary path conventions still classify as auxiliary even with flat JSON contents.
-    ASSERT_TRUE(WriteTextFile(tempDir.Path() / "scenes/cells/flat_cell.world", flatJson));
-    ASSERT_TRUE(WriteTextFile(tempDir.Path() / "scenes/payloads/flat_payload.world", flatJson));
-    ASSERT_TRUE(WriteTextFile(tempDir.Path() / "scenes/flat_inline.payload.world", flatJson));
+    ASSERT_TRUE(sky_test::WriteTextFile(root / "scenes/cells/flat_cell.world", flatJson));
+    ASSERT_TRUE(sky_test::WriteTextFile(root / "scenes/payloads/flat_payload.world", flatJson));
+    ASSERT_TRUE(sky_test::WriteTextFile(root / "scenes/flat_inline.payload.world", flatJson));
 
     EXPECT_EQ(scene::PeekWorldFileKind(fs, sky::FilePath("scenes/cells/flat_cell.world")),
               scene::WorldFileKind::LAYERED_SUBLAYER);
@@ -194,14 +155,15 @@ TEST(SceneWorldCompilerHelperBlindTest, PeekWorldFileKindClassifiesAllKindsAndEd
 
 TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceFlatAndLayeredSuccess)
 {
-    ScopedTempDir tempDir("sky_scene_compile_ok_blind");
-    const auto    fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.Path()));
+    const sky_test::ScopedTempDir tempDir("sky_scene_compile_ok_blind");
+    const auto                    root = CanonicalRoot(tempDir);
+    const auto                    fs   = sky::NativeFileSystem::Create(sky::FilePath(root));
     ASSERT_NE(fs, nullptr);
 
     // Flat JSON world compiles with explicit hint and with empty hint.
     const std::string flatJson = MakeFlatWorldJson("FlatAlpha", "FlatBeta");
-    const auto        flatAbs  = tempDir.Path() / "scenes/flat_demo.world";
-    ASSERT_TRUE(WriteTextFile(flatAbs, flatJson));
+    const auto        flatAbs  = root / "scenes/flat_demo.world";
+    ASSERT_TRUE(sky_test::WriteTextFile(flatAbs, flatJson));
 
     {
         sky::WorldAssetData cooked = MakeSentinelWorldAssetData();
@@ -223,7 +185,7 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceFlatAndLayeredSuccess)
     }
 
     // Layered assembly with an additional sublayer compiles all composed actors.
-    const auto                       layeredAbs = tempDir.Path() / "scenes/layered_demo.world";
+    const auto                         layeredAbs = root / "scenes/layered_demo.world";
     std::unique_ptr<scene::SceneStage> stage;
     const auto                         createStatus = scene::SceneStage::Create(layeredAbs.string(), stage, true);
     ASSERT_TRUE(static_cast<bool>(createStatus)) << createStatus.message;
@@ -272,8 +234,9 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceFlatAndLayeredSuccess)
 
 TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceRejectsAuxiliaryInvalidAndMissingFailClosed)
 {
-    ScopedTempDir tempDir("sky_scene_compile_err_blind");
-    const auto    fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.Path()));
+    const sky_test::ScopedTempDir tempDir("sky_scene_compile_err_blind");
+    const auto                    root = CanonicalRoot(tempDir);
+    const auto                    fs   = sky::NativeFileSystem::Create(sky::FilePath(root));
     ASSERT_NE(fs, nullptr);
 
     // Null filesystem and missing file preserve caller output.
@@ -301,7 +264,7 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceRejectsAuxiliaryInvali
         {"scenes/cells/cell_0_0.world", sublayerData},
     };
     for (const auto &[relPath, layerData] : kAuxFiles) {
-        const auto absPath = tempDir.Path() / relPath;
+        const auto absPath = root / relPath;
         ASSERT_TRUE(static_cast<bool>(scene::SaveSceneLayerFileAtomic(absPath.string(), layerData)));
 
         sky::WorldAssetData cooked = MakeSentinelWorldAssetData();
@@ -312,8 +275,8 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceRejectsAuxiliaryInvali
     }
 
     // Corrupt JSON fails closed without clobbering outCooked.
-    const auto brokenAbs = tempDir.Path() / "scenes/broken.world";
-    ASSERT_TRUE(WriteTextFile(brokenAbs, "{ broken json"));
+    const auto brokenAbs = root / "scenes/broken.world";
+    ASSERT_TRUE(sky_test::WriteTextFile(brokenAbs, "{ broken json"));
     {
         sky::WorldAssetData cooked = MakeSentinelWorldAssetData();
         std::string         err;
@@ -323,7 +286,7 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceRejectsAuxiliaryInvali
     }
 
     // Layered assembly referencing a missing sublayer fails closed without clobbering outCooked.
-    const auto missingSubAssemblyAbs = tempDir.Path() / "scenes/missing_sub.world";
+    const auto missingSubAssemblyAbs = root / "scenes/missing_sub.world";
     const auto brokenAssembly        = scene::MakeAssemblyRootLayer("layers/missing_sub/does_not_exist.layer.world");
     ASSERT_TRUE(static_cast<bool>(scene::SaveSceneLayerFileAtomic(missingSubAssemblyAbs.string(), brokenAssembly)));
     {
@@ -338,13 +301,14 @@ TEST(SceneWorldCompilerHelperBlindTest, CompileWorldSourceRejectsAuxiliaryInvali
 
 TEST(SceneWorldCompilerHelperBlindTest, CollectLayeredWorldAuxiliaryPathsNormalizedMountRelative)
 {
-    ScopedTempDir tempDir("sky_scene_aux_ok_blind");
-    const auto    fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.Path()));
+    const sky_test::ScopedTempDir tempDir("sky_scene_aux_ok_blind");
+    const auto                    root = CanonicalRoot(tempDir);
+    const auto                    fs   = sky::NativeFileSystem::Create(sky::FilePath(root));
     ASSERT_NE(fs, nullptr);
 
-    const auto assemblyAbs = tempDir.Path() / "scenes/demo.world";
-    const auto prefabAbs   = tempDir.Path() / "scenes/prefabs/bench.prefab.world";
-    const auto payloadAbs  = tempDir.Path() / "scenes/payloads/decor.payload.world";
+    const auto assemblyAbs = root / "scenes/demo.world";
+    const auto prefabAbs   = root / "scenes/prefabs/bench.prefab.world";
+    const auto payloadAbs  = root / "scenes/payloads/decor.payload.world";
 
     std::unique_ptr<scene::SceneStage> prefabStage;
     ASSERT_TRUE(static_cast<bool>(scene::SceneStage::CreatePrefab(prefabAbs.string(), "Bench", prefabStage)));
@@ -400,10 +364,11 @@ TEST(SceneWorldCompilerHelperBlindTest, CollectLayeredWorldAuxiliaryPathsNormali
 
 TEST(SceneWorldCompilerHelperBlindTest, CollectLayeredWorldAuxiliaryPathsRejectsEscapesAndInvalidInputs)
 {
-    ScopedTempDir outerDir("sky_scene_aux_escape_blind");
-    const auto    mountRoot    = outerDir.Path() / "proj";
-    const auto    siblingTrap  = outerDir.Path() / "proj_other";
-    const auto    outsideRoot  = outerDir.Path() / "outside";
+    const sky_test::ScopedTempDir outerDir("sky_scene_aux_escape_blind");
+    const auto                    outerRoot   = CanonicalRoot(outerDir);
+    const auto                    mountRoot   = outerRoot / "proj";
+    const auto                    siblingTrap = outerRoot / "proj_other";
+    const auto                    outsideRoot = outerRoot / "outside";
 
     const auto mountFs = sky::NativeFileSystem::Create(sky::FilePath(mountRoot));
     ASSERT_NE(mountFs, nullptr);

@@ -12,12 +12,10 @@ Exercises the complete V3 shipping chain without mocks:
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-import zlib
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parents[1]
@@ -25,26 +23,17 @@ sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(REPO_ROOT / 'python'))
 
 import package_project as pp
-from asset_product_test_helpers import parse_skypgk2_volume, write_valid_shader_distribution
-
-
-def _png_1x1_rgba():
-    def chunk(kind, data):
-        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xFFFFFFFF)
-
-    return (
-        b'\x89PNG\r\n\x1a\n'
-        + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0))
-        + chunk(b'IDAT', zlib.compress(b'\x00\xff\x80\x40\xff'))
-        + chunk(b'IEND', b'')
-    )
+from asset_product_test_helpers import (
+    find_asset_tool,
+    parse_skypgk2_volume,
+    png_1x1_rgba,
+    write_valid_shader_distribution,
+)
 
 
 class V3EndToEndPipelineTest(unittest.TestCase):
     def test_cook_emit_shaders_pack_skypgk2_audit_and_cpp_mount(self):
-        asset_tool = pp.find_asset_tool(REPO_ROOT)
-        if asset_tool is None:
-            self.skipTest('Build AssetTool to run V3 end-to-end pipeline test')
+        asset_tool = find_asset_tool(test_case=self, skip_reason='Build AssetTool to run V3 end-to-end pipeline test')
 
         platform = 'macos' if sys.platform == 'darwin' else 'windows' if os.name == 'nt' else 'linux'
         shader_target = 'metal' if platform == 'macos' else 'vulkan'
@@ -76,7 +65,7 @@ class V3EndToEndPipelineTest(unittest.TestCase):
                 'subSystems': [],
                 'assetRoots': [],
             }), encoding='utf-8')
-            (project / 'assets/textures/pixel.png').write_bytes(_png_1x1_rgba())
+            (project / 'assets/textures/pixel.png').write_bytes(png_1x1_rgba())
 
             preset = {
                 'name': 'v3demo-shipping',

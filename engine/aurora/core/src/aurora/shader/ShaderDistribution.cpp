@@ -228,6 +228,33 @@ namespace sky::aurora {
         return ParseShaderDistributionJson(text, out, error);
     }
 
+    bool ValidateShaderTargetIndex(IFileSystem                   &products,
+                                   std::string_view               targetName,
+                                   const ShaderTargetEnvironment &expectedEnv,
+                                   bool                           allowEmptyPaths,
+                                   std::string                   &error)
+    {
+        error.clear();
+        const std::string targetDir(targetName);
+        ShaderCacheIndex  index;
+        if (!LoadIndex(products, targetDir, index) || index.formatVersion != ShaderCacheIndex::kFormatVersion ||
+            (!allowEmptyPaths && index.paths.empty())) {
+            error = "Shader product index is missing or incompatible for " + targetDir;
+            return false;
+        }
+        if (!index.paths.empty()) {
+            const bool usable = std::ranges::any_of(index.paths, [&](const auto &path) {
+                return std::ranges::any_of(path.second.artifacts,
+                                           [&](const auto &record) { return record.second.identity.environment == expectedEnv; });
+            });
+            if (!usable) {
+                error = "Shader product index has no artifact for its declared environment; recook products";
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool ValidateShaderDistribution(IFileSystem                &products,
                                     ShaderDistributionManifest &out,
                                     std::string                &error,
@@ -245,21 +272,8 @@ namespace sky::aurora {
         }
         if (requireIndices) {
             for (const auto &targetName : manifest.targets) {
-                ShaderCacheIndex index;
-                if (!LoadIndex(products, targetName, index) || index.formatVersion != ShaderCacheIndex::kFormatVersion) {
-                    error = "Shader product index is missing or incompatible for " + targetName;
+                if (!ValidateShaderTargetIndex(products, targetName, manifest.environments.at(targetName), true, error)) {
                     return false;
-                }
-                if (!index.paths.empty()) {
-                    const auto &expectedEnv = manifest.environments.at(targetName);
-                    const bool  usable      = std::ranges::any_of(index.paths, [&](const auto &path) {
-                        return std::ranges::any_of(path.second.artifacts,
-                                                   [&](const auto &record) { return record.second.identity.environment == expectedEnv; });
-                    });
-                    if (!usable) {
-                        error = "Shader product index has no artifact for its declared environment; recook products";
-                        return false;
-                    }
                 }
             }
         }

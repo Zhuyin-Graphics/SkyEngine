@@ -4,10 +4,11 @@
 
 #include <aurora/shader/ShaderDistribution.h>
 
+#include "CoreTestHelpers.h"
+
 #include <aurora/rhi/ShaderArtifact.h>
 #include <aurora/shader/ShaderCacheStore.h>
 #include <core/file/FileSystem.h>
-#include <core/util/Uuid.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -15,46 +16,16 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <set>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace {
 
     namespace aurora = sky::aurora;
-
-    class ScopedTempDir {
-    public:
-        explicit ScopedTempDir(std::string_view prefix)
-        {
-            const std::string suffix = sky::Uuid::Create().ToString();
-            dirPath                  = std::filesystem::temp_directory_path() / (std::string(prefix) + "_" + suffix);
-            std::error_code ec;
-            std::filesystem::create_directories(dirPath, ec);
-        }
-
-        ~ScopedTempDir()
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(dirPath, ec);
-        }
-
-        ScopedTempDir(const ScopedTempDir &)            = delete;
-        ScopedTempDir &operator=(const ScopedTempDir &) = delete;
-
-        const std::filesystem::path &Path() const
-        {
-            return dirPath;
-        }
-
-    private:
-        std::filesystem::path dirPath;
-    };
 
     bool ManifestEquals(const aurora::ShaderDistributionManifest &lhs, const aurora::ShaderDistributionManifest &rhs)
     {
@@ -517,8 +488,8 @@ TEST(ShaderDistributionCodecBlindTest, ParseShaderDistributionJsonRejectsMalform
 
 TEST(ShaderDistributionCodecBlindTest, LoadAndValidateShaderDistributionIndicesAndExpectedPlatform)
 {
-    ScopedTempDir tempDir("sky_shader_dist_blind");
-    auto          fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.Path()));
+    const sky_test::ScopedTempDir tempDir("sky_shader_dist_blind");
+    auto                          fs = sky::NativeFileSystem::Create(sky::FilePath(tempDir.root));
     ASSERT_NE(fs, nullptr);
 
     const auto sentinel = MakeSentinelManifest();

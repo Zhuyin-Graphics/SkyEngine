@@ -53,7 +53,7 @@
 - [x] 6.2 `plugins/recast/src/RecastTileGenerator.cpp` 补 `<cstring>`
 - [x] 6.2b `engine/framework/src/world/WorldStreaming.cpp` 泛型 lambda 中的依赖模板调用补 `template` 关键字（GCC 要求 `actor->template GetComponent<T>()`）
 - [x] 6.3 `Flags.h`/`TypeId.h` 的 GCC 修复（rebase 前落地，保留）
-- [x] 6.4 使用现行 `configs/cook_targets.jsonc` 验证 Linux 真实 cook/产品闭环（已在 Linux headless CI 落地：`AssetTool --cook-all` 与 `SPRD v3`/`SCAT v1` 产物管道通过，`linux` target 就绪）。
+- [x] 6.4 使用现行 `configs/cook_targets.jsonc` 验证 Linux 真实 cook/产品闭环（已在 Linux headless CI 落地：`AssetTool --cook-all` 与 `SPRD v3`/`SCAT v2` 产物管道通过，`linux` target 就绪）。
 
 ## 7. 验证
 

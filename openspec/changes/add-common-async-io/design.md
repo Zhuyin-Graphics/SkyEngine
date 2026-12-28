@@ -1,8 +1,8 @@
 ## Context
 
-状态：2026-12-26 已按 **Asset System V3**（`2026-12-23-refactor-asset-vfs-identity-and-metadata-roles` 等 5 份归档变更）重新收敛；生产实现尚未开始。继续沿用现有 Core/Framework/Aurora/plugin 归属与 `SPRD v3` + `SCAT v1` + `BulkIoService` + `SKYPGK2` 体系，不改变 target 或模块入口。
+状态：2026-12-26 已按 **Asset System V3**（`2026-12-23-refactor-asset-vfs-identity-and-metadata-roles` 等 5 份归档变更）重新收敛；生产实现尚未开始。继续沿用现有 Core/Framework/Aurora/plugin 归属与 `SPRD v3` + `SCAT v2` + `BulkIoService` + `SKYPGK2` 体系，不改变 target 或模块入口。
 
-> **V3 收敛基线**：Asset V3 已交付并发 `IFile::ReadRange`/`GetSize`、`SPRD v3` Header/Bulk 分离与 `ValidateProductBulk`、`SCAT v1` `catalog.bin`、无句柄 `BulkIoService`（有界 LRU FD 池、`.bulk_gen/` 不可变快照与可取消 `ReadBulkAsync`）、三池 `AssetExecutor`（`ioPool`/`loaderPool`/`cookPool`）与非阻塞 `LoadAssetClosureAsync`。下文历史附录中对 `SPRD v2`/`SPDI v1`/`cpuPool` 的称谓以当前 V3 契约为准；本 change 聚焦尚未落地的 **Core WDRR 有界调度器、子 Bulk 物理块压缩与闭包内存 escrow、以及 Recast/Aurora 事务性候选发布与 Shader 字节调度接入**。
+> **V3 收敛基线**：Asset V3 已交付并发 `IFile::ReadRange`/`GetSize`、`SPRD v3` Header/Bulk 分离与 `ValidateProductBulk`、`SCAT v2` `catalog.bin`、无句柄 `BulkIoService`（有界 LRU FD 池、`.bulk_gen/` 不可变快照与可取消 `ReadBulkAsync`）、三池 `AssetExecutor`（`ioPool`/`loaderPool`/`cookPool`）与非阻塞 `LoadAssetClosureAsync`。下文历史附录中对 `SPRD v2`/`SPDI v1`/`cpuPool` 的称谓以当前 V3 契约为准；本 change 聚焦尚未落地的 **Core WDRR 有界调度器、子 Bulk 物理块压缩与闭包内存 escrow、以及 Recast/Aurora 事务性候选发布与 Shader 字节调度接入**。
 
 评审顺序、已执行的设计校验与待权衡项见 [verification.md](verification.md)。本轮在用户 review 后再进入实施。
 

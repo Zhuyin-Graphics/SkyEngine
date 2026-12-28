@@ -8,44 +8,33 @@ by default). Engine assets are isolated from the project fixtures.
 
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
 import uuid
-import zlib
 
 if __package__:
     from .asset_product_test_helpers import (
         asset_catalog_bytes,
+        find_asset_tool,
         parse_asset_catalog,
+        png_1x1_rgba,
         product_body,
         write_valid_shader_distribution,
     )
 else:
     from asset_product_test_helpers import (
         asset_catalog_bytes,
+        find_asset_tool,
         parse_asset_catalog,
+        png_1x1_rgba,
         product_body,
         write_valid_shader_distribution,
     )
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-
-
-def png_chunk(kind, data):
-    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
-
-
-def find_asset_tool():
-    name = 'AssetTool.exe' if os.name == 'nt' else 'AssetTool'
-    for configuration in ('Develop', 'Debug', 'Release', ''):
-        candidate = REPOSITORY / 'output/bin' / configuration / name
-        if candidate.is_file():
-            return candidate
-    return None
 
 
 def write_world(path, actors=None):
@@ -92,10 +81,7 @@ def run_case(tool, root, engine, logs, valid):
             },
         },
     }), encoding='utf-8')
-    image = (b'\x89PNG\r\n\x1a\n'
-             + png_chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0))
-             + png_chunk(b'IDAT', zlib.compress(b'\x00\xff\x00\x00\xff'))
-             + png_chunk(b'IEND', b''))
+    image = png_1x1_rgba((255, 0, 0, 255))
     (project / 'assets/pixel.png').write_bytes(image if valid else b'not a PNG image')
     write_world(project / 'assets/lighting.world')
     command = [str(tool), '--project', str(project), '--engine', str(engine),
@@ -365,7 +351,7 @@ def main():
     parser.add_argument('--work-dir', type=Path, help='Keep generated fixtures and process logs here')
     parser.add_argument('--with-jolt', action='store_true', help='Also require real physics World cooking through deployed Jolt modules')
     args = parser.parse_args()
-    tool = args.asset_tool or find_asset_tool()
+    tool = args.asset_tool or find_asset_tool(allow_env_override=True)
     if tool is None or not tool.is_file():
         parser.error('Build AssetTool with its builder modules first, or pass --asset-tool')
     tool = tool.resolve()

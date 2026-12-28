@@ -2,6 +2,8 @@
 // Stage 3 AssetDdc, single-read SourceSnapshot, unified CookEngine, and dependency graph tests.
 //
 
+#include "FrameworkTestHelpers.h"
+
 #include <gtest/gtest.h>
 
 #include <core/file/FileSystem.h>
@@ -34,14 +36,6 @@
 using namespace sky;
 
 namespace {
-
-    std::filesystem::path MakeTempDir(const char *prefix)
-    {
-        std::error_code ec;
-        const auto      dir = std::filesystem::temp_directory_path(ec) / (std::string(prefix) + "-" + Uuid::Create().ToString());
-        std::filesystem::create_directories(dir, ec);
-        return dir;
-    }
 
     bool WriteValidSprdProduct(const FileSystemPtr &bundleFs, const Uuid &uuid, std::string_view payloadText, std::vector<uint8_t> *outBytes = nullptr)
     {
@@ -93,131 +87,6 @@ namespace {
         mutable std::unordered_map<std::string, uint32_t> openCounts;
     };
 
-    struct DdcEngineTestAsset : public AssetBase {
-        std::string text;
-        const uint8_t *GetData() const override
-        {
-            return reinterpret_cast<const uint8_t *>(text.data());
-        }
-    };
-
-    class DdcEngineTestHandler final : public AssetHandlerBase {
-    public:
-        AssetPtr CreateAsset() override
-        {
-            return std::make_shared<DdcEngineTestAsset>();
-        }
-        bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-        {
-            const auto &s = std::static_pointer_cast<DdcEngineTestAsset>(asset)->text;
-            const auto  n = static_cast<uint32_t>(s.size());
-            return archive.Save(n) && (n == 0 || archive.SaveRaw(s.data(), n));
-        }
-        bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-        {
-            uint32_t n = 0;
-            if (!archive.Load(n) || n > 1024 * 1024) {
-                return false;
-            }
-            std::string s(n, '\0');
-            if (n > 0 && !archive.LoadRaw(s.data(), n)) {
-                return false;
-            }
-            std::static_pointer_cast<DdcEngineTestAsset>(asset)->text = std::move(s);
-            return true;
-        }
-    };
-
-    // Portable builder for `.port` sources (reads primary file + optional auxiliary `.aux` and upstream `.port` ref).
-    class PortableDagBuilder final : public AssetBuilder {
-    public:
-        explicit PortableDagBuilder(AssetDataBase &dbRef, AssetManager &amRef) : db(dbRef), am(amRef)
-        {
-        }
-
-        std::atomic<uint32_t> buildCalls{0};
-        std::vector<Uuid>     buildOrder;
-        std::mutex            orderMutex;
-
-        const std::vector<std::string> &GetExtensions() const override
-        {
-            static const std::vector<std::string> exts{".port"};
-            return exts;
-        }
-        std::string_view QueryType(const std::string &) const override
-        {
-            return "DdcTestAsset";
-        }
-        bool IsPlatformDependent() const override
-        {
-            return false;
-        }
-
-        ProductStatus GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const override
-        {
-            std::string text;
-            if (view.primaryFile) {
-                if (!view.primaryFile->ReadString(text)) {
-                    return {ProductError::IOError, "failed to read primary file"};
-                }
-            }
-            // Syntax: "dep:<relpath>" or "aux:<relpath>"
-            size_t pos = 0;
-            while (pos < text.size()) {
-                const size_t end  = text.find('\n', pos);
-                auto         line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                if (line.starts_with("dep:")) {
-                    const auto depSrc = db.FindAsset(FilePath(line.substr(4)));
-                    if (depSrc) {
-                        out.upstreamProducts.push_back(depSrc->uuid);
-                    }
-                } else if (line.starts_with("aux:")) {
-                    out.auxiliaryFiles.emplace_back(line.substr(4));
-                }
-                if (end == std::string::npos) {
-                    break;
-                }
-                pos = end + 1;
-            }
-            return {};
-        }
-
-        void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
-        {
-            buildCalls.fetch_add(1, std::memory_order_acq_rel);
-            {
-                std::lock_guard lock(orderMutex);
-                buildOrder.push_back(request.assetInfo->uuid);
-            }
-            std::string content;
-            if (!request.file || !request.file->ReadString(content)) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "Failed to read primary source";
-                return;
-            }
-            auto asset = std::static_pointer_cast<DdcEngineTestAsset>(am.CreateBuildAsset(request.assetInfo->uuid, Name("DdcTestAsset")));
-            if (!asset) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "Handler missing";
-                return;
-            }
-            asset->text = "cooked:" + content;
-            if (const auto status = am.SaveAsset(asset, request.target, request.publication); !status) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = status.Describe();
-                return;
-            }
-            result.retCode = AssetBuildRetCode::SUCCESS;
-        }
-
-    private:
-        AssetDataBase &db;
-        AssetManager  &am;
-    };
-
     // Platform-dependent builder for `.plat` sources (produces target-specific content + generated child).
     class PlatformMultiProductBuilder final : public AssetBuilder {
     public:
@@ -258,10 +127,10 @@ namespace {
                 return;
             }
             const Uuid childId = manifest.records.front().uuid;
-            auto       ownerA  = std::static_pointer_cast<DdcEngineTestAsset>(am.CreateBuildAsset(request.assetInfo->uuid, Name("DdcTestAsset")));
-            auto       childA  = std::static_pointer_cast<DdcEngineTestAsset>(am.CreateBuildAsset(childId, Name("DdcTestAsset")));
-            ownerA->text       = request.target + ":" + content;
-            childA->text       = request.target + ":child:" + content;
+            auto       ownerA  = std::static_pointer_cast<sky_test::StringTestAsset>(am.CreateBuildAsset(request.assetInfo->uuid, Name("DdcTestAsset")));
+            auto       childA  = std::static_pointer_cast<sky_test::StringTestAsset>(am.CreateBuildAsset(childId, Name("DdcTestAsset")));
+            ownerA->payload    = request.target + ":" + content;
+            childA->payload    = request.target + ":child:" + content;
             ownerA->AddDependencies(childId);
 
             if (const auto st = am.SaveProducts(std::array<AssetPtr, 2>{ownerA, childA}, request.target, request.publication); !st) {
@@ -337,8 +206,9 @@ TEST(AssetDdcTest, CookKeyV3SensitivityAndPortableInvariance)
 
 TEST(AssetDdcTest, StoreLookupMirrorSelfHealMaterializeAndBoundedLruGc)
 {
-    const auto root      = MakeTempDir("sky-asset-ddc");
-    const auto localDir  = root / "local_ddc";
+    sky_test::ScopedTempDir tmp("sky-asset-ddc");
+    const auto             &root      = tmp.root;
+    const auto              localDir  = root / "local_ddc";
     const auto mirrorDir = root / "mirror_ddc";
     const auto outDir    = root / "cooked_out";
     const auto stageDir  = root / "stage";
@@ -431,14 +301,13 @@ TEST(AssetDdcTest, StoreLookupMirrorSelfHealMaterializeAndBoundedLruGc)
     const auto evicted = tinyDdc.PruneIfNeeded();
     EXPECT_GE(evicted, 1u);
     EXPECT_FALSE(std::filesystem::exists(entryDir));
-
-    std::filesystem::remove_all(root, ec);
 }
 
 TEST(AssetDdcTest, MaterializeOverwritesWhenOnlyBulkPayloadChangesWithIdenticalHeader)
 {
-    const auto root     = MakeTempDir("sky-asset-ddc-bulk-revert");
-    const auto ddcDir   = root / "ddc";
+    sky_test::ScopedTempDir tmp("sky-asset-ddc-bulk-revert");
+    const auto             &root     = tmp.root;
+    const auto              ddcDir   = root / "ddc";
     const auto outDir   = root / "cooked_out";
     const auto stageDir = root / "stage";
     std::filesystem::create_directories(stageDir);
@@ -505,15 +374,13 @@ TEST(AssetDdcTest, MaterializeOverwritesWhenOnlyBulkPayloadChangesWithIdenticalH
     readBack.clear();
     ASSERT_TRUE(outFs->OpenFile(rel)->ReadBin(readBack));
     EXPECT_EQ(readBack, blobA);
-
-    std::error_code ec;
-    std::filesystem::remove_all(root, ec);
 }
 
 TEST(AssetDdcTest, LongNestedRootPathStoreLookupAndMaterialize)
 {
-    const auto root    = MakeTempDir("sky-ddc-long");
-    const auto deepDdc = root / "segment_alpha_0123456789_0123456789" / "segment_beta_0123456789_0123456789" /
+    sky_test::ScopedTempDir tmp("sky-ddc-long");
+    const auto             &root    = tmp.root;
+    const auto              deepDdc = root / "segment_alpha_0123456789_0123456789" / "segment_beta_0123456789_0123456789" /
                          "segment_gamma_0123456789_0123456789" / "Intermediate" / "ddc";
     const auto stageDir = root / "stage";
     const auto outDir   = root / "out";
@@ -548,15 +415,13 @@ TEST(AssetDdcTest, LongNestedRootPathStoreLookupAndMaterialize)
     std::vector<uint8_t> readBack;
     ASSERT_TRUE(outFs->OpenFile(rel)->ReadBin(readBack));
     EXPECT_EQ(readBack, blob);
-
-    std::error_code ec;
-    std::filesystem::remove_all(root, ec);
 }
 
 TEST(CookEngineTest, SingleReadSnapshotDagWavesDdcHitsCrossTargetReuseOrphansAndRunAsync)
 {
-    const auto root      = MakeTempDir("sky-cook-engine");
-    const auto project   = root / "project";
+    sky_test::ScopedTempDir tmp("sky-cook-engine");
+    const auto             &root      = tmp.root;
+    const auto              project   = root / "project";
     const auto assetsDir = project / "assets";
     const auto cfgDir    = project / "configs";
     std::filesystem::create_directories(assetsDir);
@@ -581,11 +446,12 @@ TEST(CookEngineTest, SingleReadSnapshotDagWavesDdcHitsCrossTargetReuseOrphansAnd
     db.SetWorkSpaceFs(sourceFs);
 
     AssetManager assets;
-    assets.RegisterAssetHandler("DdcTestAsset", new DdcEngineTestHandler());
+    assets.RegisterAssetHandler("DdcTestAsset", new sky_test::StringTestHandler());
     assets.SetSourceCatalog(&db);
 
     AssetBuilderManager builders;
-    auto               *portBuilder = new PortableDagBuilder(db, assets);
+    auto               *portBuilder =
+        new sky_test::DagTestBuilder(db, assets, {.extension = ".port", .assetType = "DdcTestAsset", .embedUpstreamProducts = false});
     auto               *platBuilder = new PlatformMultiProductBuilder(db, assets);
     builders.RegisterBuilder(portBuilder);
     builders.RegisterBuilder(platBuilder);
@@ -694,8 +560,6 @@ TEST(CookEngineTest, SingleReadSnapshotDagWavesDdcHitsCrossTargetReuseOrphansAnd
     assets.SetSourceCatalog(nullptr);
     AssetExecutor::Get()->WaitForAll();
     db.Reset();
-    std::error_code ec;
-    std::filesystem::remove_all(root, ec);
 }
 
 TEST(AssetDependencyGraphTest, TopologicalWavesCycleDetectionAndConcurrentDependents)
@@ -749,8 +613,9 @@ TEST(AssetDependencyGraphTest, TopologicalWavesCycleDetectionAndConcurrentDepend
 
 TEST(AssetDataBaseStage2Test, CowMoveGhostPruningCookJsonValidationAndProductCleanup)
 {
-    const auto          root      = MakeTempDir("sky-db-stage2");
-    NativeFileSystemPtr workspace = NativeFileSystem::Create(FilePath(root / "assets"));
+    sky_test::ScopedTempDir tmp("sky-db-stage2");
+    const auto             &root      = tmp.root;
+    NativeFileSystemPtr     workspace = NativeFileSystem::Create(FilePath(root / "assets"));
     NativeFileSystemPtr products  = NativeFileSystem::Create(FilePath(root / "products"));
 
     std::ofstream(root / "assets" / "one.world") << "{}";
@@ -812,7 +677,6 @@ TEST(AssetDataBaseStage2Test, CowMoveGhostPruningCookJsonValidationAndProductCle
 
     am->ResetRuntimeState();
     db.Reset();
-    std::filesystem::remove_all(root, ec);
 }
 
 TEST(FrameChannelTest, CleanEofClearsRunningFlag)

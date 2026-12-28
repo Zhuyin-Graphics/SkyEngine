@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace sky::terrain {
@@ -23,17 +24,19 @@ namespace sky::terrain {
 
             const uint32_t count = meta.GetTileVertexCount();
             if (meta.heightFormat == TerrainHeightFormat::R32_SFLOAT) {
-                const auto *samples = reinterpret_cast<const float *>(lod.height.data());
                 for (uint32_t i = 0; i < count; ++i) {
-                    minHeight = std::min(minHeight, samples[i]);
-                    maxHeight = std::max(maxHeight, samples[i]);
+                    float sample = 0.f;
+                    std::memcpy(&sample, lod.height.data() + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+                    minHeight = std::min(minHeight, sample);
+                    maxHeight = std::max(maxHeight, sample);
                 }
             } else {
-                const auto *samples = reinterpret_cast<const uint16_t *>(lod.height.data());
                 for (uint32_t i = 0; i < count; ++i) {
-                    const float h = (static_cast<float>(samples[i]) / 65535.f) * meta.heightScale + meta.heightOffset;
-                    minHeight = std::min(minHeight, h);
-                    maxHeight = std::max(maxHeight, h);
+                    uint16_t raw = 0u;
+                    std::memcpy(&raw, lod.height.data() + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
+                    const float h = (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
+                    minHeight     = std::min(minHeight, h);
+                    maxHeight     = std::max(maxHeight, h);
                 }
             }
         }

@@ -211,19 +211,6 @@ namespace sky {
             }
         }
 
-        std::string MakeTempToken()
-        {
-            static constexpr char HEX[] = "0123456789abcdef";
-            const Uuid            id    = Uuid::Create();
-            std::string           token;
-            token.reserve(12u);
-            for (size_t i = 0; i < 6u; ++i) {
-                token.push_back(HEX[(id.data[i] >> 4u) & 0x0Fu]);
-                token.push_back(HEX[id.data[i] & 0x0Fu]);
-            }
-            return token;
-        }
-
         std::string JoinErrors(const std::vector<std::string> &errors)
         {
             std::string combined;
@@ -574,6 +561,12 @@ namespace sky {
 
             // Step 2: validate target types and back up overwritten regular files.
             std::vector<std::filesystem::path> createdBackups;
+            const auto                         failBackup = [&](std::string error) {
+                CleanupFiles(createdBackups);
+                CleanupFiles(tempFiles);
+                outError = std::move(error);
+                return false;
+            };
             for (auto &target : targets) {
                 std::error_code ec;
                 const auto      nativeFinal = ToNativeFsPath(target.finalPath);
@@ -582,16 +575,10 @@ namespace sky {
                     continue;
                 }
                 if (ec) {
-                    CleanupFiles(createdBackups);
-                    CleanupFiles(tempFiles);
-                    outError = "failed to inspect package target '" + target.finalPath.string() + "': " + ec.message();
-                    return false;
+                    return failBackup("failed to inspect package target '" + target.finalPath.string() + "': " + ec.message());
                 }
                 if (!std::filesystem::is_regular_file(st)) {
-                    CleanupFiles(createdBackups);
-                    CleanupFiles(tempFiles);
-                    outError = "cannot overwrite non-regular package target '" + target.finalPath.string() + "'";
-                    return false;
+                    return failBackup("cannot overwrite non-regular package target '" + target.finalPath.string() + "'");
                 }
 
                 target.existedBefore = true;
@@ -601,10 +588,7 @@ namespace sky {
                 if (ec) {
                     const auto copySt = CopyFileExclusive(target.finalPath, target.backupPath);
                     if (!copySt) {
-                        CleanupFiles(createdBackups);
-                        CleanupFiles(tempFiles);
-                        outError = "failed to back up package target '" + target.finalPath.string() + "': " + copySt.message;
-                        return false;
+                        return failBackup("failed to back up package target '" + target.finalPath.string() + "': " + copySt.message);
                     }
                 }
                 createdBackups.push_back(target.backupPath);
@@ -811,7 +795,7 @@ namespace sky {
             return result;
         }
 
-        const std::string         token = MakeTempToken();
+        const std::string         token = MakeShortHexToken(6);
         std::vector<PlannedGroup> plannedGroups;
         if (!PlanVolumes(options, token, preparedGroups, plannedGroups, result.error)) {
             return result;

@@ -9,7 +9,7 @@
 #include <vector>
 #include <windows.h>
 
-namespace sky::impl {
+namespace sky {
     namespace {
         FileOperationStatus WinError(const char *operation, DWORD code = GetLastError())
         {
@@ -82,6 +82,8 @@ namespace sky::impl {
             HANDLE handle;
         };
     } // namespace
+
+    namespace impl {
 
     FileOperationStatus WriteFileExclusive(const std::filesystem::path &resolved, std::span<const uint8_t> bytes)
     {
@@ -165,19 +167,10 @@ namespace sky::impl {
         return {};
     }
 
-} // namespace sky::impl
-
-namespace sky {
+    } // namespace impl
 
     FileOperationStatus CopyFileExclusive(const std::filesystem::path &src, const std::filesystem::path &dst)
     {
-        const auto winError = [](const char *operation, DWORD code) -> FileOperationStatus {
-            const auto kind = code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS         ? FileOperationError::AlreadyExists
-                              : code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION ? FileOperationError::Busy
-                                                                                                : FileOperationError::IOError;
-            return {kind, std::string(operation) + ": " + std::system_category().message(static_cast<int>(code))};
-        };
-
         const auto   longSrc   = ToNativeFsPath(src);
         const HANDLE srcHandle = CreateFileW(longSrc.c_str(),
                                              GENERIC_READ,
@@ -187,7 +180,7 @@ namespace sky {
                                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
                                              nullptr);
         if (srcHandle == INVALID_HANDLE_VALUE) {
-            return winError("open copy source", GetLastError());
+            return WinError("open copy source");
         }
 
         const auto   longDst   = ToNativeFsPath(dst);
@@ -195,7 +188,7 @@ namespace sky {
         if (dstHandle == INVALID_HANDLE_VALUE) {
             const DWORD err = GetLastError();
             CloseHandle(srcHandle);
-            return winError("create exclusive copy destination", err);
+            return WinError("create exclusive copy destination", err);
         }
 
         FileOperationStatus  status;
@@ -203,7 +196,7 @@ namespace sky {
         for (;;) {
             DWORD bytesRead = 0;
             if (!ReadFile(srcHandle, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr)) {
-                status = winError("read copy source", GetLastError());
+                status = WinError("read copy source");
                 break;
             }
             if (bytesRead == 0) {
@@ -213,7 +206,7 @@ namespace sky {
             while (writtenTotal < bytesRead) {
                 DWORD written = 0;
                 if (!WriteFile(dstHandle, buffer.data() + writtenTotal, bytesRead - writtenTotal, &written, nullptr) || written == 0) {
-                    status = winError("write exclusive copy", GetLastError());
+                    status = WinError("write exclusive copy");
                     break;
                 }
                 writtenTotal += written;
@@ -224,10 +217,10 @@ namespace sky {
         }
 
         if (status && !FlushFileBuffers(dstHandle)) {
-            status = winError("flush exclusive copy", GetLastError());
+            status = WinError("flush exclusive copy");
         }
         if (!CloseHandle(dstHandle) && status) {
-            status = winError("close exclusive copy", GetLastError());
+            status = WinError("close exclusive copy");
         }
         CloseHandle(srcHandle);
         if (!status) {

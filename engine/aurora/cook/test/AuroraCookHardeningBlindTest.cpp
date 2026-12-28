@@ -24,13 +24,15 @@
 #include <framework/asset/BulkIoService.h>
 #include <framework/serialization/Any.h>
 
+#include "CoreTestHelpers.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,16 +44,16 @@ using namespace sky::aurora::cook;
 namespace {
 
     struct TempCookDir {
-        std::filesystem::path root;
-        std::filesystem::path sourceDir;
-        std::filesystem::path productDir;
-        std::filesystem::path engineDir;
+        sky_test::ScopedTempDir temp;
+        std::filesystem::path   sourceDir;
+        std::filesystem::path   productDir;
+        std::filesystem::path   engineDir;
 
-        explicit TempCookDir(const char *prefix)
-            : root(std::filesystem::temp_directory_path() / (std::string(prefix) + Uuid::Create().ToString()))
-            , sourceDir(root / "source")
-            , productDir(root / "products")
-            , engineDir(root / "engine")
+        explicit TempCookDir(std::string_view prefix)
+            : temp(prefix)
+            , sourceDir(temp.root / "source")
+            , productDir(temp.root / "products")
+            , engineDir(temp.root / "engine")
         {
             std::error_code ec;
             std::filesystem::create_directories(sourceDir, ec);
@@ -61,21 +63,13 @@ namespace {
 
         ~TempCookDir()
         {
-            std::error_code ec;
-            std::filesystem::remove_all(root, ec);
+            AssetExecutor::Get()->WaitForAll();
+            AssetDataBase::Get()->Reset();
+            AssetManager::Get()->SetSourceCatalog(nullptr);
+            AssetManager::Get()->ResetRuntimeState();
+            BulkIoService::Get()->EvictAllHandles();
         }
-
-        TempCookDir(const TempCookDir &)            = delete;
-        TempCookDir &operator=(const TempCookDir &) = delete;
     };
-
-    void WriteTextFile(const std::filesystem::path &path, const std::string &text)
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(out.is_open()) << path.string();
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        ASSERT_TRUE(out.good());
-    }
 
     class AuroraCookHardeningFixture : public ::testing::Test {
     protected:
@@ -103,7 +97,7 @@ namespace {
                                          const std::string &jsonText,
                                          Uuid              &outId)
         {
-            WriteTextFile(dir.sourceDir / filename, jsonText);
+            EXPECT_TRUE(sky_test::WriteTextFile(dir.sourceDir / filename, jsonText));
             const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
             const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
             auto                     *mgr    = AssetManager::Get();
@@ -122,6 +116,111 @@ namespace {
             AssetBuildResult      res{};
             builder.Request(req, res);
             return res;
+        }
+
+        struct SkinRigWorkspace {
+            NativeFileSystemPtr srcFs;
+            Uuid                skeletonUuid;
+        };
+
+        static MeshBuildConfig MakeMultiLodConfig(const Uuid &defaultMaterial = Uuid{})
+        {
+            MeshBuildConfig cfg;
+            cfg.defaultMaterial  = defaultMaterial;
+            cfg.lodLevels        = 3;
+            cfg.lodTargetRatio   = 0.5f;
+            cfg.lodTargetError   = 0.05f;
+            cfg.lodDistanceScale = 4.0f;
+            cfg.optimize         = true;
+            return cfg;
+        }
+
+        void SetupSkinRigWorkspace(const TempCookDir &dir,
+                                   const std::string &bundleKey,
+                                   bool               mountEngineFs,
+                                   SkinRigWorkspace  &out)
+        {
+            const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
+            std::string        skelJson;
+            ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
+            ASSERT_TRUE(sky_test::WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson));
+
+            out.srcFs                        = new NativeFileSystem(FilePath(dir.sourceDir));
+            const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
+
+            auto *catalog = AssetDataBase::Get();
+            if (mountEngineFs) {
+                catalog->SetEngineFs(new NativeFileSystem(FilePath(dir.engineDir)));
+            }
+            catalog->SetWorkSpaceFs(out.srcFs);
+            auto *manager = AssetManager::Get();
+            manager->SetSourceCatalog(catalog);
+            manager->MountOrReplaceProductBundle(prodFs, bundleKey);
+
+            const auto skelInfo = catalog->RegisterAsset("hero.skeleton", false);
+            ASSERT_NE(skelInfo, nullptr);
+            out.skeletonUuid = skelInfo->uuid;
+        }
+
+        void SaveMaterialProduct(const Uuid &matId, const std::string &bundleKey)
+        {
+            auto      *manager = AssetManager::Get();
+            const auto mat     = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(matId, Name("AuroraMaterial")));
+            ASSERT_NE(mat, nullptr);
+            ASSERT_TRUE(manager->SaveAsset(mat, bundleKey));
+        }
+
+        AssetBuildResult CookSkinRig(const TempCookDir         &dir,
+                                     const NativeFileSystemPtr &srcFs,
+                                     const std::string         &bundleKey,
+                                     const std::string         &rigFile,
+                                     const SkinRigRecipeData   &recipe,
+                                     const MeshBuildConfig     &cfg,
+                                     Uuid                      &outRigId)
+        {
+            std::string rigJson;
+            EXPECT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
+            EXPECT_TRUE(sky_test::WriteTextFile(dir.sourceDir / rigFile, rigJson));
+
+            const auto rigInfo = AssetDataBase::Get()->RegisterAsset(rigFile, false);
+            EXPECT_NE(rigInfo, nullptr);
+            if (rigInfo == nullptr) {
+                AssetBuildResult failed{};
+                failed.retCode = AssetBuildRetCode::FAILED;
+                failed.error   = "failed to register skinrig";
+                return failed;
+            }
+            outRigId = rigInfo->uuid;
+
+            AssetBuildRequest req;
+            req.file             = srcFs->OpenFile(rigFile);
+            req.assetInfo        = rigInfo;
+            req.target           = bundleKey;
+            req.resolvedSettings = Any(cfg);
+
+            AuroraSkinRigBuilder builder;
+            AssetBuildResult     res{};
+            builder.Request(req, res);
+            return res;
+        }
+
+        std::shared_ptr<Asset<Mesh>> LoadAndVerifySkinRigMesh(const Uuid        &rigId,
+                                                              const Uuid        &expectedMatId,
+                                                              const std::string &label)
+        {
+            const auto loaded = AssetManager::Get()->LoadAsset<Mesh>(rigId, AssetLoadPolicy::ProductsOnly);
+            EXPECT_NE(loaded, nullptr) << label;
+            if (loaded == nullptr) {
+                return nullptr;
+            }
+            loaded->BlockUntilLoaded();
+            EXPECT_TRUE(loaded->IsLoaded()) << label;
+            EXPECT_FALSE(loaded->Data().materials.empty()) << label;
+            for (const auto &slot : loaded->Data().materials) {
+                EXPECT_TRUE(static_cast<bool>(slot)) << label;
+                EXPECT_EQ(slot, expectedMatId) << label;
+            }
+            return loaded;
         }
     };
 
@@ -311,7 +410,7 @@ TEST_F(AuroraCookHardeningFixture, LodGroupBuilderRejectsNonCanonicalUuidStrings
 
 TEST_F(AuroraCookHardeningFixture, SkinRigBuilderPreservesExtraLodIndexDataInBulkAndMatchesValidateBulk)
 {
-    const TempCookDir dir("sky_skinrig_lods_");
+    const TempCookDir dir("sky_skinrig_lods");
     const std::string bundle = "skinrig_lods_bundle";
 
     {
@@ -323,114 +422,54 @@ TEST_F(AuroraCookHardeningFixture, SkinRigBuilderPreservesExtraLodIndexDataInBul
         ASSERT_TRUE(EvaluateProceduralMeshRecipe(skymeshJson, previewMesh)) << previewMesh.triangleCount;
         ASSERT_GE(previewMesh.triangleCount, 200u);
 
-        WriteTextFile(dir.sourceDir / "hero.skymesh", skymeshJson);
+        ASSERT_TRUE(sky_test::WriteTextFile(dir.sourceDir / "hero.skymesh", skymeshJson));
+        SkinRigWorkspace ws;
+        ASSERT_NO_FATAL_FAILURE(SetupSkinRigWorkspace(dir, bundle, false, ws));
+        ASSERT_NO_FATAL_FAILURE(SaveMaterialProduct(matId, bundle));
 
-        const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
-        std::string        skelJson;
-        ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
-        WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson);
-
-        const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
-        const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
-
-        auto *catalog = AssetDataBase::Get();
-        catalog->SetWorkSpaceFs(srcFs);
-        auto *manager = AssetManager::Get();
-        manager->SetSourceCatalog(catalog);
-        manager->MountOrReplaceProductBundle(prodFs, bundle);
-
-        const auto mat = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(matId, Name("AuroraMaterial")));
-        ASSERT_NE(mat, nullptr);
-        ASSERT_TRUE(manager->SaveAsset(mat, bundle));
-
-        const auto meshInfo = catalog->RegisterAsset("hero.skymesh", false);
-        const auto skelInfo = catalog->RegisterAsset("hero.skeleton", false);
+        const auto meshInfo = AssetDataBase::Get()->RegisterAsset("hero.skymesh", false);
         ASSERT_NE(meshInfo, nullptr);
-        ASSERT_NE(skelInfo, nullptr);
 
         SkinRigRecipeData recipe;
         recipe.sourceMesh          = meshInfo->uuid;
-        recipe.skeleton            = skelInfo->uuid;
+        recipe.skeleton            = ws.skeletonUuid;
         recipe.solverMode          = "geodesic_voxel";
         recipe.defaultRadius       = 0.16f;
         recipe.smoothingIterations = 2;
         recipe.mirrorX             = true;
-        std::string rigJson;
-        ASSERT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
-        WriteTextFile(dir.sourceDir / "hero.skinrig", rigJson);
 
-        const auto rigInfo = catalog->RegisterAsset("hero.skinrig", false);
-        ASSERT_NE(rigInfo, nullptr);
-
-        MeshBuildConfig cfg;
-        cfg.lodLevels        = 3;
-        cfg.lodTargetRatio   = 0.5f;
-        cfg.lodTargetError   = 0.05f;
-        cfg.lodDistanceScale = 4.0f;
-        cfg.optimize         = true;
-
-        AssetBuildRequest req;
-        req.file             = srcFs->OpenFile("hero.skinrig");
-        req.assetInfo        = rigInfo;
-        req.target           = bundle;
-        req.resolvedSettings = Any(cfg);
-
-        AuroraSkinRigBuilder builder;
-        AssetBuildResult     res{};
-        builder.Request(req, res);
+        Uuid       rigId;
+        const auto res = CookSkinRig(dir, ws.srcFs, bundle, "hero.skinrig", recipe, MakeMultiLodConfig(), rigId);
         ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
 
         AssetProductInspection insp;
-        ASSERT_TRUE(manager->InspectProduct(rigInfo->uuid, bundle, insp));
+        ASSERT_TRUE(AssetManager::Get()->InspectProduct(rigId, bundle, insp));
         EXPECT_GT(insp.bulkSize, 0u);
 
-        const auto meshAsset = manager->LoadAsset<Mesh>(rigInfo->uuid, AssetLoadPolicy::ProductsOnly);
+        const auto meshAsset = LoadAndVerifySkinRigMesh(rigId, matId, "hero.skinrig");
         ASSERT_NE(meshAsset, nullptr);
-        meshAsset->BlockUntilLoaded();
-        ASSERT_TRUE(meshAsset->IsLoaded());
         EXPECT_EQ(meshAsset->GetBulkSize(), insp.bulkSize);
-
-        ASSERT_FALSE(meshAsset->Data().materials.empty());
-        for (const auto &matSlot : meshAsset->Data().materials) {
-            EXPECT_TRUE(static_cast<bool>(matSlot));
-            EXPECT_EQ(matSlot, matId);
-        }
         VerifyExtraLodIndexBulk(meshAsset);
     }
 }
 
 TEST_F(AuroraCookHardeningFixture, SkinRigBuilderFailsClosedOnUnassignedMaterialSlotsWithoutDefaultOrEngineFallback)
 {
-    const TempCookDir dir("sky_skinrig_unassigned_fail_");
+    const TempCookDir dir("sky_skinrig_unassigned_fail");
     const std::string bundle = "skinrig_unassigned_fail_bundle";
 
     {
-        const std::string skymeshEmptyUuid   = MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])");
-        const std::string skymeshNoMaterials = MakeDenseProceduralCharacterJson("");
+        ASSERT_TRUE(sky_test::WriteTextFile(
+            dir.sourceDir / "empty_uuid.skymesh", MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])")));
+        ASSERT_TRUE(sky_test::WriteTextFile(dir.sourceDir / "no_mats.skymesh", MakeDenseProceduralCharacterJson("")));
 
-        WriteTextFile(dir.sourceDir / "empty_uuid.skymesh", skymeshEmptyUuid);
-        WriteTextFile(dir.sourceDir / "no_mats.skymesh", skymeshNoMaterials);
+        SkinRigWorkspace ws;
+        ASSERT_NO_FATAL_FAILURE(SetupSkinRigWorkspace(dir, bundle, false, ws));
 
-        const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
-        std::string        skelJson;
-        ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
-        WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson);
-
-        const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
-        const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
-
-        auto *catalog = AssetDataBase::Get();
-        catalog->SetWorkSpaceFs(srcFs);
-        auto *manager = AssetManager::Get();
-        manager->SetSourceCatalog(catalog);
-        manager->MountOrReplaceProductBundle(prodFs, bundle);
-
-        const auto meshEmptyInfo = catalog->RegisterAsset("empty_uuid.skymesh", false);
-        const auto meshNoMatInfo = catalog->RegisterAsset("no_mats.skymesh", false);
-        const auto skelInfo      = catalog->RegisterAsset("hero.skeleton", false);
+        const auto meshEmptyInfo = AssetDataBase::Get()->RegisterAsset("empty_uuid.skymesh", false);
+        const auto meshNoMatInfo = AssetDataBase::Get()->RegisterAsset("no_mats.skymesh", false);
         ASSERT_NE(meshEmptyInfo, nullptr);
         ASSERT_NE(meshNoMatInfo, nullptr);
-        ASSERT_NE(skelInfo, nullptr);
 
         // Both empty assetUuid and omitted materials must fail closed without emitting Uuid{} slots.
         const std::vector<std::pair<std::string, Uuid>> cases = {
@@ -438,122 +477,63 @@ TEST_F(AuroraCookHardeningFixture, SkinRigBuilderFailsClosedOnUnassignedMaterial
             {"rig_no_mats.skinrig",    meshNoMatInfo->uuid},
         };
 
+        MeshBuildConfig cfg;
+        cfg.defaultMaterial = Uuid{};
+        cfg.lodLevels       = 2;
         for (const auto &[rigFile, sourceMeshUuid] : cases) {
             SkinRigRecipeData recipe;
             recipe.sourceMesh = sourceMeshUuid;
-            recipe.skeleton   = skelInfo->uuid;
+            recipe.skeleton   = ws.skeletonUuid;
             recipe.solverMode = "bone_capsule";
-            std::string rigJson;
-            ASSERT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
-            WriteTextFile(dir.sourceDir / rigFile, rigJson);
 
-            const auto rigInfo = catalog->RegisterAsset(rigFile, false);
-            ASSERT_NE(rigInfo, nullptr);
-
-            MeshBuildConfig cfg;
-            cfg.defaultMaterial = Uuid{};
-            cfg.lodLevels       = 2;
-
-            AssetBuildRequest req;
-            req.file             = srcFs->OpenFile(rigFile);
-            req.assetInfo        = rigInfo;
-            req.target           = bundle;
-            req.resolvedSettings = Any(cfg);
-
-            AuroraSkinRigBuilder builder;
-            AssetBuildResult     res{};
-            builder.Request(req, res);
-
+            Uuid       rigId;
+            const auto res = CookSkinRig(dir, ws.srcFs, bundle, rigFile, recipe, cfg, rigId);
             EXPECT_EQ(res.retCode, AssetBuildRetCode::FAILED) << rigFile;
             EXPECT_FALSE(res.error.empty()) << rigFile;
-            EXPECT_FALSE(manager->HasProduct(rigInfo->uuid, bundle)) << rigFile;
+            EXPECT_FALSE(AssetManager::Get()->HasProduct(rigId, bundle)) << rigFile;
         }
     }
 }
 
 TEST_F(AuroraCookHardeningFixture, SkinRigBuilderResolvesExplicitDefaultMaterialAndPreservesLods)
 {
-    const TempCookDir dir("sky_skinrig_default_mat_");
+    const TempCookDir dir("sky_skinrig_default_mat");
     const std::string bundle = "skinrig_default_mat_bundle";
 
     {
-        const std::string skymeshEmptyUuid   = MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])");
-        const std::string skymeshNoMaterials = MakeDenseProceduralCharacterJson("");
+        ASSERT_TRUE(sky_test::WriteTextFile(
+            dir.sourceDir / "empty_uuid.skymesh", MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])")));
+        ASSERT_TRUE(sky_test::WriteTextFile(dir.sourceDir / "no_mats.skymesh", MakeDenseProceduralCharacterJson("")));
 
-        WriteTextFile(dir.sourceDir / "empty_uuid.skymesh", skymeshEmptyUuid);
-        WriteTextFile(dir.sourceDir / "no_mats.skymesh", skymeshNoMaterials);
-
-        const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
-        std::string        skelJson;
-        ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
-        WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson);
-
-        const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
-        const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
-
-        auto *catalog = AssetDataBase::Get();
-        catalog->SetWorkSpaceFs(srcFs);
-        auto *manager = AssetManager::Get();
-        manager->SetSourceCatalog(catalog);
-        manager->MountOrReplaceProductBundle(prodFs, bundle);
+        SkinRigWorkspace ws;
+        ASSERT_NO_FATAL_FAILURE(SetupSkinRigWorkspace(dir, bundle, false, ws));
 
         const Uuid defaultMatId = Uuid::Create();
-        const auto defaultMat   = std::static_pointer_cast<Asset<Material>>(manager->CreateBuildAsset(defaultMatId, Name("AuroraMaterial")));
-        ASSERT_NE(defaultMat, nullptr);
-        ASSERT_TRUE(manager->SaveAsset(defaultMat, bundle));
+        ASSERT_NO_FATAL_FAILURE(SaveMaterialProduct(defaultMatId, bundle));
 
-        const auto meshEmptyInfo = catalog->RegisterAsset("empty_uuid.skymesh", false);
-        const auto meshNoMatInfo = catalog->RegisterAsset("no_mats.skymesh", false);
-        const auto skelInfo      = catalog->RegisterAsset("hero.skeleton", false);
+        const auto meshEmptyInfo = AssetDataBase::Get()->RegisterAsset("empty_uuid.skymesh", false);
+        const auto meshNoMatInfo = AssetDataBase::Get()->RegisterAsset("no_mats.skymesh", false);
         ASSERT_NE(meshEmptyInfo, nullptr);
         ASSERT_NE(meshNoMatInfo, nullptr);
-        ASSERT_NE(skelInfo, nullptr);
 
         const std::vector<std::pair<std::string, Uuid>> cases = {
             {"rig_empty_default.skinrig", meshEmptyInfo->uuid},
             {"rig_nomat_default.skinrig", meshNoMatInfo->uuid},
         };
 
+        const MeshBuildConfig cfg = MakeMultiLodConfig(defaultMatId);
         for (const auto &[rigFile, sourceMeshUuid] : cases) {
             SkinRigRecipeData recipe;
             recipe.sourceMesh = sourceMeshUuid;
-            recipe.skeleton   = skelInfo->uuid;
+            recipe.skeleton   = ws.skeletonUuid;
             recipe.solverMode = "bone_capsule";
-            std::string rigJson;
-            ASSERT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
-            WriteTextFile(dir.sourceDir / rigFile, rigJson);
 
-            const auto rigInfo = catalog->RegisterAsset(rigFile, false);
-            ASSERT_NE(rigInfo, nullptr);
-
-            MeshBuildConfig cfg;
-            cfg.defaultMaterial  = defaultMatId;
-            cfg.lodLevels        = 3;
-            cfg.lodTargetRatio   = 0.5f;
-            cfg.lodTargetError   = 0.05f;
-            cfg.lodDistanceScale = 4.0f;
-            cfg.optimize         = true;
-
-            AssetBuildRequest req;
-            req.file             = srcFs->OpenFile(rigFile);
-            req.assetInfo        = rigInfo;
-            req.target           = bundle;
-            req.resolvedSettings = Any(cfg);
-
-            AuroraSkinRigBuilder builder;
-            AssetBuildResult     res{};
-            builder.Request(req, res);
+            Uuid       rigId;
+            const auto res = CookSkinRig(dir, ws.srcFs, bundle, rigFile, recipe, cfg, rigId);
             ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << rigFile << ": " << res.error;
 
-            const auto loaded = manager->LoadAsset<Mesh>(rigInfo->uuid, AssetLoadPolicy::ProductsOnly);
+            const auto loaded = LoadAndVerifySkinRigMesh(rigId, defaultMatId, rigFile);
             ASSERT_NE(loaded, nullptr) << rigFile;
-            loaded->BlockUntilLoaded();
-            ASSERT_TRUE(loaded->IsLoaded()) << rigFile;
-            ASSERT_FALSE(loaded->Data().materials.empty()) << rigFile;
-            for (const auto &slot : loaded->Data().materials) {
-                EXPECT_TRUE(static_cast<bool>(slot)) << rigFile;
-                EXPECT_EQ(slot, defaultMatId) << rigFile;
-            }
             VerifyExtraLodIndexBulk(loaded);
         }
     }
@@ -561,90 +541,43 @@ TEST_F(AuroraCookHardeningFixture, SkinRigBuilderResolvesExplicitDefaultMaterial
 
 TEST_F(AuroraCookHardeningFixture, SkinRigBuilderResolvesMountedEngineDefaultMaterialAndPreservesLods)
 {
-    const TempCookDir dir("sky_skinrig_engine_mat_");
+    const TempCookDir dir("sky_skinrig_engine_mat");
     const std::string bundle = "skinrig_engine_mat_bundle";
 
     {
-        WriteTextFile(dir.engineDir / "assets" / scene_assets::UNLIT, R"({"techniques":[]})");
-        const std::string skymeshEmptyUuid = MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])");
-        WriteTextFile(dir.sourceDir / "empty_uuid.skymesh", skymeshEmptyUuid);
+        ASSERT_TRUE(sky_test::WriteTextFile(dir.engineDir / "assets" / scene_assets::UNLIT, R"({"techniques":[]})"));
+        ASSERT_TRUE(sky_test::WriteTextFile(
+            dir.sourceDir / "empty_uuid.skymesh", MakeDenseProceduralCharacterJson(R"([{ "name": "default", "assetUuid": "" }])")));
 
-        const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
-        std::string        skelJson;
-        ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
-        WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson);
+        SkinRigWorkspace ws;
+        ASSERT_NO_FATAL_FAILURE(SetupSkinRigWorkspace(dir, bundle, true, ws));
 
-        const NativeFileSystemPtr engFs  = new NativeFileSystem(FilePath(dir.engineDir));
-        const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
-        const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
-
-        auto *catalog = AssetDataBase::Get();
-        catalog->SetEngineFs(engFs);
-        catalog->SetWorkSpaceFs(srcFs);
-        auto *manager = AssetManager::Get();
-        manager->SetSourceCatalog(catalog);
-        manager->MountOrReplaceProductBundle(prodFs, bundle);
-
-        const auto unlitInfo = catalog->RegisterAsset("engine", scene_assets::UNLIT, false);
+        const auto unlitInfo = AssetDataBase::Get()->RegisterAsset("engine", scene_assets::UNLIT, false);
         ASSERT_NE(unlitInfo, nullptr);
         ASSERT_TRUE(static_cast<bool>(unlitInfo->uuid));
+        ASSERT_NO_FATAL_FAILURE(SaveMaterialProduct(unlitInfo->uuid, bundle));
 
-        const auto unlitMat = std::static_pointer_cast<Asset<Material>>(
-            manager->CreateBuildAsset(unlitInfo->uuid, Name("AuroraMaterial")));
-        ASSERT_NE(unlitMat, nullptr);
-        ASSERT_TRUE(manager->SaveAsset(unlitMat, bundle));
-
-        const auto meshInfo = catalog->RegisterAsset("empty_uuid.skymesh", false);
-        const auto skelInfo = catalog->RegisterAsset("hero.skeleton", false);
+        const auto meshInfo = AssetDataBase::Get()->RegisterAsset("empty_uuid.skymesh", false);
         ASSERT_NE(meshInfo, nullptr);
-        ASSERT_NE(skelInfo, nullptr);
 
         SkinRigRecipeData recipe;
         recipe.sourceMesh = meshInfo->uuid;
-        recipe.skeleton   = skelInfo->uuid;
+        recipe.skeleton   = ws.skeletonUuid;
         recipe.solverMode = "bone_capsule";
-        std::string rigJson;
-        ASSERT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
-        WriteTextFile(dir.sourceDir / "rig_engine_fallback.skinrig", rigJson);
 
-        const auto rigInfo = catalog->RegisterAsset("rig_engine_fallback.skinrig", false);
-        ASSERT_NE(rigInfo, nullptr);
-
-        MeshBuildConfig cfg;
-        cfg.defaultMaterial  = Uuid{};
-        cfg.lodLevels        = 3;
-        cfg.lodTargetRatio   = 0.5f;
-        cfg.lodTargetError   = 0.05f;
-        cfg.lodDistanceScale = 4.0f;
-        cfg.optimize         = true;
-
-        AssetBuildRequest req;
-        req.file             = srcFs->OpenFile("rig_engine_fallback.skinrig");
-        req.assetInfo        = rigInfo;
-        req.target           = bundle;
-        req.resolvedSettings = Any(cfg);
-
-        AuroraSkinRigBuilder builder;
-        AssetBuildResult     res{};
-        builder.Request(req, res);
+        Uuid       rigId;
+        const auto res = CookSkinRig(dir, ws.srcFs, bundle, "rig_engine_fallback.skinrig", recipe, MakeMultiLodConfig(), rigId);
         ASSERT_EQ(res.retCode, AssetBuildRetCode::SUCCESS) << res.error;
 
-        const auto loaded = manager->LoadAsset<Mesh>(rigInfo->uuid, AssetLoadPolicy::ProductsOnly);
+        const auto loaded = LoadAndVerifySkinRigMesh(rigId, unlitInfo->uuid, "rig_engine_fallback.skinrig");
         ASSERT_NE(loaded, nullptr);
-        loaded->BlockUntilLoaded();
-        ASSERT_TRUE(loaded->IsLoaded());
-        ASSERT_FALSE(loaded->Data().materials.empty());
-        for (const auto &slot : loaded->Data().materials) {
-            EXPECT_TRUE(static_cast<bool>(slot));
-            EXPECT_EQ(slot, unlitInfo->uuid);
-        }
         VerifyExtraLodIndexBulk(loaded);
     }
 }
 
 TEST_F(AuroraCookHardeningFixture, SkinRigBuilderAndMaterialSlotBindingRejectOver8192MaterialSlots)
 {
-    const TempCookDir dir("sky_skinrig_slot_limit_");
+    const TempCookDir dir("sky_skinrig_slot_limit");
     const std::string bundle = "skinrig_slot_limit_bundle";
 
     // Direct BindMeshMaterials boundary: 8193 slots must fail closed without mutating existing materials.
@@ -660,7 +593,7 @@ TEST_F(AuroraCookHardeningFixture, SkinRigBuilderAndMaterialSlotBindingRejectOve
 
     // End-to-end SkinRig cook with 8193 declared material slots must fail closed.
     {
-        const Uuid  defaultMatId = Uuid::Create();
+        const Uuid  defaultMatId  = Uuid::Create();
         std::string materialsJson = "[";
         for (uint32_t i = 0; i < 8193u; ++i) {
             if (i > 0u) {
@@ -671,55 +604,26 @@ TEST_F(AuroraCookHardeningFixture, SkinRigBuilderAndMaterialSlotBindingRejectOve
         }
         materialsJson += "]";
 
-        const std::string skymeshJson = MakeDenseProceduralCharacterJson(materialsJson);
-        WriteTextFile(dir.sourceDir / "too_many_mats.skymesh", skymeshJson);
+        ASSERT_TRUE(sky_test::WriteTextFile(dir.sourceDir / "too_many_mats.skymesh", MakeDenseProceduralCharacterJson(materialsJson)));
+        SkinRigWorkspace ws;
+        ASSERT_NO_FATAL_FAILURE(SetupSkinRigWorkspace(dir, bundle, false, ws));
 
-        const SkeletonData skelData = BuildHumanoidSkeletonPreset(1.75f, true);
-        std::string        skelJson;
-        ASSERT_TRUE(WriteSkeletonSource(skelData, skelJson));
-        WriteTextFile(dir.sourceDir / "hero.skeleton", skelJson);
-
-        const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.sourceDir));
-        const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.productDir));
-
-        auto *catalog = AssetDataBase::Get();
-        catalog->SetWorkSpaceFs(srcFs);
-        auto *manager = AssetManager::Get();
-        manager->SetSourceCatalog(catalog);
-        manager->MountOrReplaceProductBundle(prodFs, bundle);
-
-        const auto meshInfo = catalog->RegisterAsset("too_many_mats.skymesh", false);
-        const auto skelInfo = catalog->RegisterAsset("hero.skeleton", false);
+        const auto meshInfo = AssetDataBase::Get()->RegisterAsset("too_many_mats.skymesh", false);
         ASSERT_NE(meshInfo, nullptr);
-        ASSERT_NE(skelInfo, nullptr);
 
         SkinRigRecipeData recipe;
         recipe.sourceMesh = meshInfo->uuid;
-        recipe.skeleton   = skelInfo->uuid;
+        recipe.skeleton   = ws.skeletonUuid;
         recipe.solverMode = "bone_capsule";
-        std::string rigJson;
-        ASSERT_TRUE(WriteSkinRigRecipe(recipe, rigJson));
-        WriteTextFile(dir.sourceDir / "rig_too_many.skinrig", rigJson);
-
-        const auto rigInfo = catalog->RegisterAsset("rig_too_many.skinrig", false);
-        ASSERT_NE(rigInfo, nullptr);
 
         MeshBuildConfig cfg;
         cfg.defaultMaterial = defaultMatId;
         cfg.lodLevels       = 1;
 
-        AssetBuildRequest req;
-        req.file             = srcFs->OpenFile("rig_too_many.skinrig");
-        req.assetInfo        = rigInfo;
-        req.target           = bundle;
-        req.resolvedSettings = Any(cfg);
-
-        AuroraSkinRigBuilder builder;
-        AssetBuildResult     res{};
-        builder.Request(req, res);
-
+        Uuid       rigId;
+        const auto res = CookSkinRig(dir, ws.srcFs, bundle, "rig_too_many.skinrig", recipe, cfg, rigId);
         EXPECT_EQ(res.retCode, AssetBuildRetCode::FAILED);
         EXPECT_FALSE(res.error.empty());
-        EXPECT_FALSE(manager->HasProduct(rigInfo->uuid, bundle));
+        EXPECT_FALSE(AssetManager::Get()->HasProduct(rigId, bundle));
     }
 }

@@ -8,8 +8,8 @@
 #include <core/file/FileTransaction.h>
 #include <core/file/PackageFormat.h>
 #include <core/file/PackageWriter.h>
-#include <core/util/Uuid.h>
 
+#include "CoreTestHelpers.h"
 #include "PackageTestWriter.h"
 
 #include <gtest/gtest.h>
@@ -38,85 +38,9 @@ using namespace sky;
 
 namespace {
 
-    struct ScopedTempDir {
-        std::filesystem::path root;
-
-        explicit ScopedTempDir(std::string_view prefix)
-        {
-            std::error_code ec;
-            const auto      base = std::filesystem::temp_directory_path(ec);
-            EXPECT_FALSE(ec);
-            root = base / (std::string(prefix) + "-" + Uuid::Create().ToString());
-            std::filesystem::create_directories(ToNativeFsPath(root), ec);
-            EXPECT_FALSE(ec);
-        }
-
-        ~ScopedTempDir()
-        {
-            if (root.empty()) {
-                return;
-            }
-            std::error_code       ec;
-            std::filesystem::path target = root;
-#if defined(_WIN32)
-            // Always prefix with \\?\ so recursive remove_all handles >260-char descendants.
-            const auto absRoot = std::filesystem::absolute(root, ec);
-            if (!ec) {
-                auto normalized = absRoot.lexically_normal();
-                normalized.make_preferred();
-                auto native = normalized.native();
-                if (!native.starts_with(L"\\\\?\\")) {
-                    if (native.starts_with(L"\\\\")) {
-                        native = std::wstring(L"\\\\?\\UNC\\") + native.substr(2u);
-                    } else {
-                        native = std::wstring(L"\\\\?\\") + native;
-                    }
-                }
-                target = std::filesystem::path(std::move(native));
-            }
-            ec.clear();
-#else
-            target = ToNativeFsPath(root);
-#endif
-            std::filesystem::remove_all(target, ec);
-            EXPECT_FALSE(ec);
-        }
-    };
-
-    bool WriteRawBytes(const std::filesystem::path &path, std::span<const uint8_t> bytes)
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(ToNativeFsPath(path.parent_path()), ec);
-        if (ec) {
-            return false;
-        }
-        std::ofstream out(ToNativeFsPath(path), std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
-        }
-        if (!bytes.empty()) {
-            out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        return static_cast<bool>(out);
-    }
-
-    bool ReadRawBytes(const std::filesystem::path &path, std::vector<uint8_t> &out)
-    {
-        std::ifstream in(ToNativeFsPath(path), std::ios::binary | std::ios::ate);
-        if (!in.is_open()) {
-            return false;
-        }
-        const auto pos = in.tellg();
-        if (pos < 0) {
-            return false;
-        }
-        out.resize(static_cast<size_t>(pos));
-        in.seekg(0, std::ios::beg);
-        if (!out.empty()) {
-            in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(out.size()));
-        }
-        return static_cast<bool>(in);
-    }
+    using sky_test::ReadRawBytes;
+    using sky_test::ScopedTempDir;
+    using sky_test::WriteRawBytes;
 
     // Builds a self-verifying versioned payload so torn or mixed reads are detected deterministically.
     std::vector<uint8_t> MakeVersionedPayload(uint32_t version, size_t bodySize)
@@ -750,6 +674,7 @@ TEST(CoreFileAndPackageHardening, PackageWriterMultiGroupMultiVolumeAtomicRoundT
     ASSERT_TRUE(resB.ok) << resB.error;
     ASSERT_EQ(resA.groups.size(), 2u);
     ASSERT_GE(resA.groups[0].volumes.size(), 2u);
+    EXPECT_EQ(resA.groups[1].volumes.size(), 1u);
 
     std::vector<uint8_t> metaA, metaB;
     ASSERT_TRUE(ReadRawBytes(resA.manifestPath, metaA));
@@ -1451,7 +1376,7 @@ TEST(CoreFileAndPackageHardening, DeepNestedPathsOver260CharsPackageWriterAndMou
     ASSERT_TRUE(pkg->OpenFile("assets/mem_item.bin")->ReadBin(got));
     EXPECT_EQ(got, (std::vector<uint8_t>{9u, 8u, 7u, 6u}));
 
-    EXPECT_TRUE(RemoveStalePackages(outDir, nullptr));
+    EXPECT_TRUE(RemoveStalePackages(outDir));
     EXPECT_FALSE(std::filesystem::exists(ToNativeFsPath(outDir / PKG_META_FILENAME)));
 }
 
@@ -1724,6 +1649,12 @@ TEST(CoreFileAndPackageHardening, NativeFileOpenHandleAllowsConcurrentReplaceFil
     const auto           preRead = heldHandle->ReadRange(0u, probe.size(), probe.data());
     ASSERT_TRUE(static_cast<bool>(preRead));
     EXPECT_EQ(preRead.bytesRead, probe.size());
+    EXPECT_EQ(std::memcmp(probe.data(), v1.data(), probe.size()), 0);
+
+    // Out-of-range offset/size must fail cleanly without reading past EOF.
+    EXPECT_EQ(heldHandle->ReadRange(v1.size() + 1u, 1u, probe.data()).error, FileReadError::OutOfRange);
+    EXPECT_EQ(heldHandle->ReadRange(v1.size() - 2u, 4u, probe.data()).error, FileReadError::OutOfRange);
+    EXPECT_EQ(heldHandle->ReadRange(std::numeric_limits<uint64_t>::max(), 1u, probe.data()).error, FileReadError::OutOfRange);
 
     ASSERT_TRUE(fs->WriteFileExclusive("v2.tmp", v2));
     const auto replaceStatus = fs->ReplaceFileAtomic("v2.tmp", target);
@@ -1733,14 +1664,22 @@ TEST(CoreFileAndPackageHardening, NativeFileOpenHandleAllowsConcurrentReplaceFil
     const auto           freshHandle = fs->OpenFile(target);
     ASSERT_NE(freshHandle, nullptr);
     ASSERT_TRUE(freshHandle->ReadBin(newBytes));
+    EXPECT_EQ(newBytes, v2);
     uint32_t freshVer = 0u;
     ASSERT_TRUE(VerifyVersionedPayload(newBytes, freshVer));
     EXPECT_EQ(freshVer, 2u);
+
+    std::vector<uint8_t> newRangeBytes(v2.size(), 0u);
+    const auto           newRead = freshHandle->ReadRange(0u, v2.size(), newRangeBytes.data());
+    ASSERT_TRUE(static_cast<bool>(newRead));
+    EXPECT_EQ(newRead.bytesRead, v2.size());
+    EXPECT_EQ(newRangeBytes, v2);
 
     std::vector<uint8_t> oldBytes(v1.size(), 0u);
     const auto           oldRead = heldHandle->ReadRange(0u, v1.size(), oldBytes.data());
     ASSERT_TRUE(static_cast<bool>(oldRead));
     EXPECT_EQ(oldRead.bytesRead, v1.size());
+    EXPECT_EQ(oldBytes, v1);
     uint32_t oldVer = 0u;
     ASSERT_TRUE(VerifyVersionedPayload(oldBytes, oldVer));
     EXPECT_EQ(oldVer, 1u);

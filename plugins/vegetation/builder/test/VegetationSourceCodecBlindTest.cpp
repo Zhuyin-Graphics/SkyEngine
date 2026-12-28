@@ -5,6 +5,7 @@
 #include <builder/vegetation/VegetationSource.h>
 
 #include <core/math/Vector3.h>
+#include <core/util/String.h>
 #include <core/util/Uuid.h>
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -31,14 +32,14 @@ namespace {
         return std::fabs(lhs - rhs) <= 1e-5f * scale;
     }
 
-    bool Vec3Near(const sky::Vector3 &lhs, const sky::Vector3 &rhs)
+    bool FloatMatch(float lhs, float rhs, bool exact)
     {
-        return FloatNear(lhs.x, rhs.x) && FloatNear(lhs.y, rhs.y) && FloatNear(lhs.z, rhs.z);
+        return exact ? (lhs == rhs) : FloatNear(lhs, rhs);
     }
 
-    bool Vec3Exact(const sky::Vector3 &lhs, const sky::Vector3 &rhs)
+    bool Vec3Match(const sky::Vector3 &lhs, const sky::Vector3 &rhs, bool exact)
     {
-        return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z;
+        return FloatMatch(lhs.x, rhs.x, exact) && FloatMatch(lhs.y, rhs.y, exact) && FloatMatch(lhs.z, rhs.z, exact);
     }
 
     veg::VegetationSourceData MakeRichSourceData()
@@ -170,25 +171,25 @@ namespace {
         return sentinel;
     }
 
-    void ExpectSourceDataNearEqual(const veg::VegetationSourceData &actual, const veg::VegetationSourceData &expected)
+    void ExpectSourceDataEqual(const veg::VegetationSourceData &actual, const veg::VegetationSourceData &expected, bool exact)
     {
         EXPECT_EQ(actual.config.seed, expected.config.seed);
-        EXPECT_TRUE(FloatNear(actual.config.pointsPerSquareMeter, expected.config.pointsPerSquareMeter));
+        EXPECT_TRUE(FloatMatch(actual.config.pointsPerSquareMeter, expected.config.pointsPerSquareMeter, exact));
 
         ASSERT_EQ(actual.config.exclusion.boxes.size(), expected.config.exclusion.boxes.size());
         for (size_t i = 0; i < expected.config.exclusion.boxes.size(); ++i) {
-            EXPECT_TRUE(Vec3Near(actual.config.exclusion.boxes[i].min, expected.config.exclusion.boxes[i].min));
-            EXPECT_TRUE(Vec3Near(actual.config.exclusion.boxes[i].max, expected.config.exclusion.boxes[i].max));
+            EXPECT_TRUE(Vec3Match(actual.config.exclusion.boxes[i].min, expected.config.exclusion.boxes[i].min, exact));
+            EXPECT_TRUE(Vec3Match(actual.config.exclusion.boxes[i].max, expected.config.exclusion.boxes[i].max, exact));
         }
 
         ASSERT_EQ(actual.config.exclusion.corridors.size(), expected.config.exclusion.corridors.size());
         for (size_t i = 0; i < expected.config.exclusion.corridors.size(); ++i) {
             const auto &ac = actual.config.exclusion.corridors[i];
             const auto &ec = expected.config.exclusion.corridors[i];
-            EXPECT_TRUE(FloatNear(ac.halfWidth, ec.halfWidth));
+            EXPECT_TRUE(FloatMatch(ac.halfWidth, ec.halfWidth, exact));
             ASSERT_EQ(ac.points.size(), ec.points.size());
             for (size_t p = 0; p < ec.points.size(); ++p) {
-                EXPECT_TRUE(Vec3Near(ac.points[p], ec.points[p]));
+                EXPECT_TRUE(Vec3Match(ac.points[p], ec.points[p], exact));
             }
         }
 
@@ -197,23 +198,23 @@ namespace {
             const auto &ab = actual.palette.biomes[i];
             const auto &eb = expected.palette.biomes[i];
             EXPECT_EQ(ab.id, eb.id);
-            EXPECT_TRUE(FloatNear(ab.minSlopeDeg, eb.minSlopeDeg));
-            EXPECT_TRUE(FloatNear(ab.maxSlopeDeg, eb.maxSlopeDeg));
-            EXPECT_TRUE(FloatNear(ab.minHeight, eb.minHeight));
-            EXPECT_TRUE(FloatNear(ab.maxHeight, eb.maxHeight));
+            EXPECT_TRUE(FloatMatch(ab.minSlopeDeg, eb.minSlopeDeg, exact));
+            EXPECT_TRUE(FloatMatch(ab.maxSlopeDeg, eb.maxSlopeDeg, exact));
+            EXPECT_TRUE(FloatMatch(ab.minHeight, eb.minHeight, exact));
+            EXPECT_TRUE(FloatMatch(ab.maxHeight, eb.maxHeight, exact));
             EXPECT_EQ(ab.layerIndex, eb.layerIndex);
-            EXPECT_TRUE(FloatNear(ab.minLayerWeight, eb.minLayerWeight));
-            EXPECT_TRUE(FloatNear(ab.density, eb.density));
+            EXPECT_TRUE(FloatMatch(ab.minLayerWeight, eb.minLayerWeight, exact));
+            EXPECT_TRUE(FloatMatch(ab.density, eb.density, exact));
             ASSERT_EQ(ab.species.size(), eb.species.size());
             for (size_t s = 0; s < eb.species.size(); ++s) {
                 const auto &as = ab.species[s];
                 const auto &es = eb.species[s];
                 EXPECT_EQ(as.mesh, es.mesh);
-                EXPECT_TRUE(FloatNear(as.density, es.density));
-                EXPECT_TRUE(FloatNear(as.scaleMin, es.scaleMin));
-                EXPECT_TRUE(FloatNear(as.scaleMax, es.scaleMax));
-                EXPECT_TRUE(FloatNear(as.rotationJitter, es.rotationJitter));
-                EXPECT_TRUE(FloatNear(as.windResponse, es.windResponse));
+                EXPECT_TRUE(FloatMatch(as.density, es.density, exact));
+                EXPECT_TRUE(FloatMatch(as.scaleMin, es.scaleMin, exact));
+                EXPECT_TRUE(FloatMatch(as.scaleMax, es.scaleMax, exact));
+                EXPECT_TRUE(FloatMatch(as.rotationJitter, es.rotationJitter, exact));
+                EXPECT_TRUE(FloatMatch(as.windResponse, es.windResponse, exact));
             }
         }
 
@@ -221,8 +222,8 @@ namespace {
         for (size_t i = 0; i < expected.densityMaps.size(); ++i) {
             const auto &am = actual.densityMaps[i];
             const auto &em = expected.densityMaps[i];
-            EXPECT_TRUE(Vec3Near(am.origin, em.origin));
-            EXPECT_TRUE(FloatNear(am.resolution, em.resolution));
+            EXPECT_TRUE(Vec3Match(am.origin, em.origin, exact));
+            EXPECT_TRUE(FloatMatch(am.resolution, em.resolution, exact));
             EXPECT_EQ(am.sizeX, em.sizeX);
             EXPECT_EQ(am.sizeY, em.sizeY);
             EXPECT_EQ(am.data, em.data);
@@ -232,58 +233,12 @@ namespace {
         for (size_t i = 0; i < expected.instances.size(); ++i) {
             const auto &ai = actual.instances[i];
             const auto &ei = expected.instances[i];
-            EXPECT_TRUE(Vec3Near(ai.position, ei.position));
-            EXPECT_TRUE(FloatNear(ai.rotation, ei.rotation));
-            EXPECT_TRUE(FloatNear(ai.scale, ei.scale));
+            EXPECT_TRUE(Vec3Match(ai.position, ei.position, exact));
+            EXPECT_TRUE(FloatMatch(ai.rotation, ei.rotation, exact));
+            EXPECT_TRUE(FloatMatch(ai.scale, ei.scale, exact));
             EXPECT_EQ(ai.biomeId, ei.biomeId);
             EXPECT_EQ(ai.speciesIndex, ei.speciesIndex);
         }
-    }
-
-    void ExpectSourceDataExactEqual(const veg::VegetationSourceData &actual, const veg::VegetationSourceData &expected)
-    {
-        EXPECT_EQ(actual.config.seed, expected.config.seed);
-        EXPECT_EQ(actual.config.pointsPerSquareMeter, expected.config.pointsPerSquareMeter);
-        ASSERT_EQ(actual.config.exclusion.boxes.size(), expected.config.exclusion.boxes.size());
-        for (size_t i = 0; i < expected.config.exclusion.boxes.size(); ++i) {
-            EXPECT_TRUE(Vec3Exact(actual.config.exclusion.boxes[i].min, expected.config.exclusion.boxes[i].min));
-            EXPECT_TRUE(Vec3Exact(actual.config.exclusion.boxes[i].max, expected.config.exclusion.boxes[i].max));
-        }
-        ASSERT_EQ(actual.palette.biomes.size(), expected.palette.biomes.size());
-        for (size_t i = 0; i < expected.palette.biomes.size(); ++i) {
-            EXPECT_EQ(actual.palette.biomes[i].id, expected.palette.biomes[i].id);
-            ASSERT_EQ(actual.palette.biomes[i].species.size(), expected.palette.biomes[i].species.size());
-            for (size_t s = 0; s < expected.palette.biomes[i].species.size(); ++s) {
-                EXPECT_EQ(actual.palette.biomes[i].species[s].mesh, expected.palette.biomes[i].species[s].mesh);
-            }
-        }
-        ASSERT_EQ(actual.densityMaps.size(), expected.densityMaps.size());
-        for (size_t i = 0; i < expected.densityMaps.size(); ++i) {
-            EXPECT_EQ(actual.densityMaps[i].sizeX, expected.densityMaps[i].sizeX);
-            EXPECT_EQ(actual.densityMaps[i].sizeY, expected.densityMaps[i].sizeY);
-            EXPECT_EQ(actual.densityMaps[i].data, expected.densityMaps[i].data);
-        }
-        ASSERT_EQ(actual.instances.size(), expected.instances.size());
-        for (size_t i = 0; i < expected.instances.size(); ++i) {
-            EXPECT_TRUE(Vec3Exact(actual.instances[i].position, expected.instances[i].position));
-            EXPECT_EQ(actual.instances[i].biomeId, expected.instances[i].biomeId);
-        }
-    }
-
-    bool AsciiEqualsIgnoreCase(std::string_view lhs, std::string_view rhs)
-    {
-        if (lhs.size() != rhs.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < lhs.size(); ++i) {
-            const auto toLow = [](unsigned char c) {
-                return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
-            };
-            if (toLow(static_cast<unsigned char>(lhs[i])) != toLow(static_cast<unsigned char>(rhs[i]))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     rapidjson::Value *FindMemberInsensitive(rapidjson::Value &obj, std::string_view key)
@@ -291,17 +246,18 @@ namespace {
         if (!obj.IsObject()) {
             return nullptr;
         }
+        const std::string lowerKey = sky::ToLowerAscii(key);
         for (auto it = obj.MemberBegin(); it != obj.MemberEnd(); ++it) {
             const std::string_view memberName(it->name.GetString(), it->name.GetStringLength());
-            if (AsciiEqualsIgnoreCase(memberName, key)) {
+            if (sky::ToLowerAscii(memberName) == lowerKey) {
                 return &it->value;
             }
         }
         // Unwrap nested reflected {"classId": ..., "elements": {...}} objects when looking up member fields.
-        if (!AsciiEqualsIgnoreCase(key, "classId") && !AsciiEqualsIgnoreCase(key, "elements")) {
+        if (lowerKey != "classid" && lowerKey != "elements") {
             for (auto it = obj.MemberBegin(); it != obj.MemberEnd(); ++it) {
                 const std::string_view memberName(it->name.GetString(), it->name.GetStringLength());
-                if (AsciiEqualsIgnoreCase(memberName, "elements") && it->value.IsObject()) {
+                if (sky::ToLowerAscii(memberName) == "elements" && it->value.IsObject()) {
                     return FindMemberInsensitive(it->value, key);
                 }
             }
@@ -341,7 +297,7 @@ namespace {
         std::string err;
         EXPECT_FALSE(target.ParseJson(jsonText, err));
         EXPECT_FALSE(err.empty());
-        ExpectSourceDataExactEqual(target, sentinel);
+        ExpectSourceDataEqual(target, sentinel, true);
     }
 
     std::string MakeRepeatedEmptyObjectArray(size_t count)
@@ -376,14 +332,14 @@ TEST(VegetationSourceCodecBlindTest, FullRoundTripAndDefaultEmptyRoundTrip)
     auto        decoded = MakeSentinelSourceData();
     std::string err     = "prior_error";
     ASSERT_TRUE(decoded.ParseJson(jsonText, err)) << err;
-    ExpectSourceDataNearEqual(decoded, src);
+    ExpectSourceDataEqual(decoded, src, false);
 
     // Re-serialization and second parse stay stable.
     const std::string         jsonText2 = decoded.ToJson();
     veg::VegetationSourceData decoded2;
     err.clear();
     ASSERT_TRUE(decoded2.ParseJson(jsonText2, err)) << err;
-    ExpectSourceDataNearEqual(decoded2, src);
+    ExpectSourceDataEqual(decoded2, src, false);
 
     // Empty default VegetationSourceData round-trips cleanly and clears prior fields.
     const veg::VegetationSourceData emptySrc;

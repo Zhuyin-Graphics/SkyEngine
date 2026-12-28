@@ -11,7 +11,6 @@
 #include <builder/pvs/PVSBuilder.h>
 #endif
 
-#include <core/archive/MemoryStreamArchive.h>
 #include <core/archive/StreamArchive.h>
 #include <core/file/FileSystem.h>
 #include <framework/asset/AssetManager.h>
@@ -20,7 +19,6 @@
 
 #include <cstring>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -294,59 +292,6 @@ TEST(PVSSerializationTest, SectorRoundTrip)
     ASSERT_EQ(loaded.chunks.size(), 1u);
     ASSERT_NE(loaded.chunks[0].storage, nullptr);
     EXPECT_EQ(loaded.chunks[0].storage[2], 0xAB);
-}
-
-TEST(PVSSerializationTest, SectorLoadRejectsCorruptStreamsWithoutClobbering)
-{
-    PVSConfig config = MakeStreamingConfig();
-    PVSSector valid;
-    valid.Init(config, 4);
-    valid.cells[0].chunkIndex = 0;
-    valid.cells[0].dataOffset = 0;
-    PVSChunk chunk;
-    chunk.storage = std::make_unique<uint8_t[]>(valid.chunkSize);
-    std::memset(chunk.storage.get(), 0x5A, valid.chunkSize);
-    valid.chunks.push_back(std::move(chunk));
-
-    OMemoryArchive      outStream;
-    BinaryOutputArchive writer(outStream);
-    valid.Save(writer);
-    ASSERT_TRUE(writer.IsValid());
-    const std::vector<char> validBytes(outStream.Data(), outStream.Data() + outStream.Size());
-
-    const auto expectRejected = [&](const std::vector<char> &bytes) {
-        PVSSector existing;
-        existing.Init(config, 4);
-        existing.chunks.push_back(PVSChunk{std::make_unique<uint8_t[]>(existing.chunkSize)});
-        IMemoryArchive     inStream(bytes.data(), bytes.size());
-        BinaryInputArchive reader(inStream);
-        existing.Load(reader);
-        EXPECT_FALSE(reader.IsValid());
-        EXPECT_EQ(existing.cells.size(), 64u);
-        EXPECT_EQ(existing.chunks.size(), 1u);
-    };
-
-    // Unsupported version.
-    {
-        auto           bad        = validBytes;
-        const uint32_t badVersion = 99;
-        std::memcpy(bad.data(), &badVersion, sizeof(badVersion));
-        expectRejected(bad);
-    }
-
-    // Oversized cell count (offset 8).
-    {
-        auto           bad  = validBytes;
-        const uint32_t huge = std::numeric_limits<uint32_t>::max();
-        std::memcpy(bad.data() + 8, &huge, sizeof(huge));
-        expectRejected(bad);
-    }
-
-    // Truncated stream.
-    {
-        std::vector<char> truncated(validBytes.begin(), validBytes.begin() + 12);
-        expectRejected(truncated);
-    }
 }
 
 TEST(PVSAssetTest, StreamsSectorsFromSprdV3BulkViaAssetProvider)

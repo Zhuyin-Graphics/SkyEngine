@@ -229,40 +229,16 @@ namespace sky::ai {
 
         auto      *factory     = ComponentFactory::Get();
         const bool obstacleReg = factory->RegisterPersistentDataType<NavObstacleData>(
-            kNavObstacleComponentName, [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Missing NavObstacleData value";
-                    return false;
-                }
-                return ValidateNavObstacleData(*static_cast<const NavObstacleData *>(value), error);
-            });
+            kNavObstacleComponentName, &ComponentFactory::ValidatePersistentData<NavObstacleData, &ValidateNavObstacleData>);
         SKY_ASSERT(obstacleReg);
         const bool modifierReg = factory->RegisterPersistentDataType<NavModifierVolumeData>(
-            kNavModifierVolumeComponentName, [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Missing NavModifierVolumeData value";
-                    return false;
-                }
-                return ValidateNavModifierVolumeData(*static_cast<const NavModifierVolumeData *>(value), error);
-            });
+            kNavModifierVolumeComponentName, &ComponentFactory::ValidatePersistentData<NavModifierVolumeData, &ValidateNavModifierVolumeData>);
         SKY_ASSERT(modifierReg);
         const bool linkReg = factory->RegisterPersistentDataType<NavOffMeshLinkData>(
-            kNavOffMeshLinkComponentName, [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Missing NavOffMeshLinkData value";
-                    return false;
-                }
-                return ValidateNavOffMeshLinkData(*static_cast<const NavOffMeshLinkData *>(value), error);
-            });
+            kNavOffMeshLinkComponentName, &ComponentFactory::ValidatePersistentData<NavOffMeshLinkData, &ValidateNavOffMeshLinkData>);
         SKY_ASSERT(linkReg);
         const bool agentReg = factory->RegisterPersistentDataType<NavAgentData>(
-            kNavAgentComponentName, [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Missing NavAgentData value";
-                    return false;
-                }
-                return ValidateNavAgentData(*static_cast<const NavAgentData *>(value), error);
-            });
+            kNavAgentComponentName, &ComponentFactory::ValidatePersistentData<NavAgentData, &ValidateNavAgentData>);
         SKY_ASSERT(agentReg);
         (void)obstacleReg;
         (void)modifierReg;

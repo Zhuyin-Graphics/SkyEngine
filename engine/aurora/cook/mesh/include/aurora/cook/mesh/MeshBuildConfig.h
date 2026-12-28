@@ -17,10 +17,15 @@ namespace sky {
     class CookConfig;
 }
 
+namespace sky::aurora {
+    struct MeshSubMeshData;
+}
+
 namespace sky::aurora::cook {
 
     struct MeshCookStatus;
     struct CookMeshSource;
+    struct ProceduralMeshResult;
 
     struct MeshBuildConfig {
         Uuid        defaultMaterial;
@@ -45,6 +50,15 @@ namespace sky::aurora::cook {
     bool ResolveMeshCookSettingsFromRequest(const AssetBuildRequest &request, MeshBuildConfig &out, std::string &error);
 
     bool ResolveMeshCookSettingsFromCookConfig(const CookConfig &config, const std::string &target, MeshBuildConfig &out, std::string &error);
+
+    MeshCookStatus PopulateProceduralMeshSource(ProceduralMeshResult &evaluated,
+                                                std::string_view      sourceKey,
+                                                CookMeshSource       &outSource,
+                                                std::vector<Uuid>    &outExplicitMaterials);
+
+    MeshCookStatus ComputeMaterialSlotCount(size_t                           declaredSlotCount,
+                                            std::span<const MeshSubMeshData> subMeshes,
+                                            uint32_t                        &outSlotCount);
 
     MeshCookStatus ResolveMeshMaterials(const MeshBuildConfig &config, uint32_t slotCount, std::span<const Uuid> supplied, std::vector<Uuid> &out);
 

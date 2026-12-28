@@ -7,21 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace sky::terrain {
 
     float TerrainField::DecodeSample(const uint8_t *data, uint32_t index) const
     {
-        if (meta.heightFormat == TerrainHeightFormat::R16_UNORM) {
-            uint16_t raw = 0;
-            std::memcpy(&raw, data + static_cast<size_t>(index) * sizeof(uint16_t), sizeof(uint16_t));
-            return (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
-        }
-
-        float raw = 0.f;
-        std::memcpy(&raw, data + static_cast<size_t>(index) * sizeof(float), sizeof(float));
-        return raw * meta.heightScale + meta.heightOffset;
+        return DecodeHeightSample(meta, data, index);
     }
 
     bool TerrainField::AddTile(const TerrainTileCoord &coord, const TerrainLodPayload &lodPayload)

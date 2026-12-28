@@ -113,6 +113,18 @@ namespace {
         return out;
     }
 
+    void CollectCsvOption(const CmdParseResult &parsed, const std::string &name, std::vector<std::string> &dest)
+    {
+        std::vector<std::string> values;
+        if (parsed.TryGetValue(name, values)) {
+            for (const auto &raw : values) {
+                for (auto &item : SplitCsv(raw)) {
+                    dest.push_back(std::move(item));
+                }
+            }
+        }
+    }
+
     int DumpAssetCatalogFile(const std::string &pathStr)
     {
         std::vector<uint8_t> bytes;
@@ -253,19 +265,9 @@ namespace {
                 parseError = result.GetError();
                 return;
             }
-            const auto collectMulti = [&](const std::string &name, std::vector<std::string> &dest) {
-                std::vector<std::string> values;
-                if (result.TryGetValue(name, values)) {
-                    for (const auto &raw : values) {
-                        for (auto &item : SplitCsv(raw)) {
-                            dest.push_back(std::move(item));
-                        }
-                    }
-                }
-            };
-            collectMulti("shader-target", shaderUsageOptions.shaderTargets);
-            collectMulti("world", packOptions.worlds);
-            collectMulti("extra-root", packOptions.extraRoots);
+            CollectCsvOption(result, "shader-target", shaderUsageOptions.shaderTargets);
+            CollectCsvOption(result, "world", packOptions.worlds);
+            CollectCsvOption(result, "extra-root", packOptions.extraRoots);
 
             if (result.count("project") != 0u) {
                 projectPath = result["project"].as<std::string>();
@@ -322,9 +324,6 @@ namespace {
             }
             if (result.count("shader-sources") != 0u) {
                 shaderUsageOptions.shaderSourcesDir = result["shader-sources"].as<std::string>();
-            }
-            if (result.count("distribution") != 0u) {
-                shaderUsageOptions.distributionName = result["distribution"].as<std::string>();
             }
             if (result.count("distribution-out") != 0u) {
                 shaderUsageOptions.outputDistributionPath = result["distribution-out"].as<std::string>();
@@ -766,14 +765,7 @@ int main(int argc, char **argv)
         if (parsed.count("modules-manifest") != 0u) {
             qOpts.modulesManifestOverride = parsed["modules-manifest"].as<std::string>();
         }
-        std::vector<std::string> rawShaderTargets;
-        if (parsed.TryGetValue("shader-target", rawShaderTargets)) {
-            for (const auto &raw : rawShaderTargets) {
-                for (auto &item : SplitCsv(raw)) {
-                    qOpts.explicitShaderTargets.push_back(std::move(item));
-                }
-            }
-        }
+        CollectCsvOption(parsed, "shader-target", qOpts.explicitShaderTargets);
         return asset_tool::RunProjectQueryCommand(qOpts);
     }
 

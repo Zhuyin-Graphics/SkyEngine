@@ -64,10 +64,7 @@ namespace sky::builder {
 
             const ProductBundleKey bundleKey = request.target;
             AssetProductInspection inspection;
-            ProductStatus          inspectStatus = manager->InspectProduct(sceneUuid, bundleKey, inspection);
-            if (!inspectStatus && !bundleKey.empty()) {
-                inspectStatus = manager->InspectProduct(sceneUuid, {}, inspection);
-            }
+            const ProductStatus    inspectStatus = manager->InspectProductOrDefault(sceneUuid, bundleKey, inspection);
             if (!inspectStatus) {
                 error = "Referenced World scene product is unavailable: " + inspectStatus.Describe();
                 return false;

@@ -18,7 +18,6 @@
 #include <framework/world/ComponentFactory.h>
 #include <navigation/NaviGeometryProvider.h>
 
-#include <cstring>
 #include <unordered_set>
 #include <vector>
 
@@ -41,10 +40,7 @@ namespace sky::builder {
 
                 auto                  *manager = AssetManager::Get();
                 AssetProductInspection inspection;
-                ProductStatus          status = manager->InspectProduct(comp->terrainAsset.GetId(), bundle, inspection);
-                if (!status && !bundle.empty()) {
-                    status = manager->InspectProduct(comp->terrainAsset.GetId(), {}, inspection);
-                }
+                const ProductStatus    status = manager->InspectProductOrDefault(comp->terrainAsset.GetId(), bundle, inspection);
                 if (!status || inspection.type != AssetTraits<terrain::TerrainAsset>::ASSET_TYPE || !inspection.payload || !inspection.bulkFile) {
                     error = "Failed to inspect cooked Terrain product for navmesh baking: " + status.Describe();
                     return false;
@@ -105,15 +101,7 @@ namespace sky::builder {
 
                     heights.resize(expectedVerts);
                     for (uint32_t i = 0; i < expectedVerts; ++i) {
-                        if (meta.heightFormat == terrain::TerrainHeightFormat::R16_UNORM) {
-                            uint16_t raw = 0;
-                            std::memcpy(&raw, rawHeight.data() + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
-                            heights[i] = (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
-                        } else {
-                            float raw = 0.f;
-                            std::memcpy(&raw, rawHeight.data() + static_cast<size_t>(i) * sizeof(float), sizeof(float));
-                            heights[i] = raw * meta.heightScale + meta.heightOffset;
-                        }
+                        heights[i] = terrain::DecodeHeightSample(meta, rawHeight.data(), i);
                     }
 
                     const Vector3  origin = terrain::TileToWorld(meta, coord);

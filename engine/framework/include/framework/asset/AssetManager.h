@@ -140,6 +140,14 @@ namespace sky {
         bool HasProduct(const Uuid &uuid, const ProductBundleKey &bundle) const;
         // Offline inspection validates prefix, header, and full bulk checksum without mutating cache.
         ProductStatus InspectProduct(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const;
+        ProductStatus InspectProductOrDefault(const Uuid &uuid, const ProductBundleKey &bundle, AssetProductInspection &out) const
+        {
+            auto status = InspectProduct(uuid, bundle, out);
+            if (!status && !bundle.empty()) {
+                status = InspectProduct(uuid, {}, out);
+            }
+            return status;
+        }
 
         AssetPtr FindAsset(const Uuid &uuid) const;
         AssetPtr FindOrCreateAsset(const Uuid &uuid, const Name &type);

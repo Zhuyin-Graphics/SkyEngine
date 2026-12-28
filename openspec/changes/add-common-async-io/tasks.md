@@ -1,7 +1,7 @@
 # Common asynchronous IO implementation tasks (Reconciled onto Asset System V3)
 
 > Status (2026-12-26): **reconciled onto Asset System V3** (archived `2026-12-23-refactor-asset-vfs-identity-and-metadata-roles` through `2026-12-23-redesign-cpp-packager-and-platform-parity`).
-> Already shipped by Asset V3 and removed from this change's TODOs: concurrent positional `IFile::GetSize`/`ReadRange` (Native/Android/HarmonyOS/`PackageFile`), `SPRD v3` Header/Bulk split & `ValidateProductBulk`, `SCAT v1` `catalog.bin`, handle-free `BulkIoService` (LRU FD pool + `.bulk_gen/` immutable snapshots + priority & cancellable `ReadBulkAsync`), three-pool `AssetExecutor` (`ioPool`/`loaderPool`/`cookPool`), non-blocking `LoadAssetClosureAsync`, and domain Bulk-split codecs (`NaviMesh` v3, `Terrain` v2, `Vegetation` v2, `PVS` v1, `AudioClip` v1, `Aurora` Mesh/Image/Animation).
+> Already shipped by Asset V3 and removed from this change's TODOs: concurrent positional `IFile::GetSize`/`ReadRange` (Native/Android/HarmonyOS/`PackageFile`), `SPRD v3` Header/Bulk split & `ValidateProductBulk`, `SCAT v2` `catalog.bin`, handle-free `BulkIoService` (LRU FD pool + `.bulk_gen/` immutable snapshots + priority & cancellable `ReadBulkAsync`), three-pool `AssetExecutor` (`ioPool`/`loaderPool`/`cookPool`), non-blocking `LoadAssetClosureAsync`, and domain Bulk-split codecs (`NaviMesh` v3, `Terrain` v2, `Vegetation` v2, `PVS` v1, `AudioClip` v1, `Aurora` Mesh/Image/Animation).
 > Remaining tasks below track strictly the **Core WDRR bounded IO scheduler**, **sub-Bulk physical block streaming & required-closure escrow**, and **consumer transactional candidate publication / shader routing**.
 
 ## 1. Baseline Codec Hardening (Done / Remaining)

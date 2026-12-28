@@ -2,7 +2,6 @@
 // Created on 2026/11/10.
 //
 
-#include <core/hash/Fnv1a.h>
 #include <framework/serialization/PropertyCommon.h>
 #include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
@@ -21,6 +20,24 @@ namespace sky::weather {
         bool InRange(double value, double min, double max)
         {
             return std::isfinite(value) && value >= min && value <= max;
+        }
+
+        bool ValidateEnvironmentData(const EnvironmentSettings &settings, std::string &error)
+        {
+            if (const auto invalid = ValidateEnvironment(settings)) {
+                error = *invalid;
+                return false;
+            }
+            return true;
+        }
+
+        bool ValidateWeatherVolumeData(const WeatherVolumeSettings &settings, std::string &error)
+        {
+            if (const auto invalid = ValidateWeatherVolumeSettings(settings)) {
+                error = invalid->message;
+                return false;
+            }
+            return true;
         }
     } // namespace
 
@@ -491,36 +508,14 @@ namespace sky::weather {
             .Property(order, Any(8));
 
         // Publish Weather component and subsystem persistence schemas without loading Weather.World or Weather.Render into headless tools.
-        const bool envRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
-            Uuid::CreateWithSeed(Fnv1a32("WeatherEnvironmentComponent")), TypeInfoObj<EnvironmentSettings>::Get()->RtInfo(),
-            [](const void *value, std::string &error) {
-                if (!value) {
-                    error = "Weather environment persistent data is missing";
-                    return false;
-                }
-                if (const auto invalid = ValidateEnvironment(*static_cast<const EnvironmentSettings *>(value))) {
-                    error = *invalid;
-                    return false;
-                }
-                return true;
-            });
+        auto      *factory       = ComponentFactory::Get();
+        const bool envRegistered = factory->RegisterPersistentDataType<EnvironmentSettings>(
+            "WeatherEnvironmentComponent", &ComponentFactory::ValidatePersistentData<EnvironmentSettings, &ValidateEnvironmentData>);
         SKY_ASSERT(envRegistered);
-        const bool celestialRegistered = ComponentFactory::Get()->RegisterPersistentDataType(
-            Uuid::CreateWithSeed(Fnv1a32("WeatherCelestialLightComponent")), TypeInfoObj<CelestialLightSettings>::Get()->RtInfo());
+        const bool celestialRegistered = factory->RegisterPersistentDataType<CelestialLightSettings>("WeatherCelestialLightComponent");
         SKY_ASSERT(celestialRegistered);
-        const auto validateVolume = [](const void *value, std::string &error) {
-            if (!value) {
-                error = "Missing WeatherVolumeSettings value";
-                return false;
-            }
-            if (const auto invalid = ValidateWeatherVolumeSettings(*static_cast<const WeatherVolumeSettings *>(value))) {
-                error = invalid->message;
-                return false;
-            }
-            return true;
-        };
-        const bool volumeRegistered =
-            ComponentFactory::Get()->RegisterPersistentDataType<WeatherVolumeSettings>(kWeatherVolumeComponentName, validateVolume);
+        const bool volumeRegistered = factory->RegisterPersistentDataType<WeatherVolumeSettings>(
+            kWeatherVolumeComponentName, &ComponentFactory::ValidatePersistentData<WeatherVolumeSettings, &ValidateWeatherVolumeData>);
         SKY_ASSERT(volumeRegistered);
         (void)envRegistered;
         (void)celestialRegistered;
