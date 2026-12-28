@@ -57,22 +57,10 @@ namespace sky::aurora {
         }
 
         cook::CookMeshSource source;
-        source.key = "procedural";
-        source.materialNames.reserve(evaluated.materials.size());
-        for (const auto &slot : evaluated.materials) {
-            source.materialNames.push_back(slot.name);
-        }
-        source.primitives.reserve(evaluated.parts.size());
-        for (auto &part : evaluated.parts) {
-            cook::MeshSourcePrimitive prim;
-            prim.positions     = std::move(part.streams.positions);
-            prim.normals       = std::move(part.streams.normals);
-            prim.tangents      = std::move(part.streams.tangents);
-            prim.uvs           = std::move(part.streams.uvs);
-            prim.indices       = std::move(part.streams.indices);
-            prim.materialIndex = part.materialIndex;
-            prim.transform     = part.transform;
-            source.primitives.push_back(std::move(prim));
+        std::vector<Uuid>    explicitMaterials;
+        if (const auto status = cook::PopulateProceduralMeshSource(evaluated, "procedural", source, explicitMaterials); !status) {
+            result.error = status.message;
+            return;
         }
 
         cook::CookedMesh cooked;
@@ -87,50 +75,16 @@ namespace sky::aurora {
             }
         }
 
-        uint32_t slotCount = static_cast<uint32_t>(evaluated.materials.size());
-        for (const auto &part : cooked.subMeshes) {
-            if (part.materialIndex >= 8192) {
-                result.error = "Mesh material slot exceeds the product limit";
-                return;
-            }
-            slotCount = std::max(slotCount, part.materialIndex + 1);
-        }
-        if (slotCount > 8192) {
-            result.error = "Mesh material slot exceeds the product limit";
+        uint32_t slotCount = 0;
+        if (const auto status = cook::ComputeMaterialSlotCount(source.materialNames.size(), cooked.subMeshes, slotCount); !status) {
+            result.error = status.message;
             return;
         }
 
-        std::vector<Uuid> explicitMaterials(slotCount);
-        bool              allExplicit = (slotCount > 0);
-        for (uint32_t i = 0; i < slotCount; ++i) {
-            if (i < evaluated.materials.size() && !evaluated.materials[i].assetUuid.empty()) {
-                Uuid parsed;
-                if (!Uuid::TryParseCanonical(evaluated.materials[i].assetUuid, parsed) || !parsed) {
-                    result.error = "Procedural mesh material slot '" + evaluated.materials[i].name + "' has invalid assetUuid";
-                    return;
-                }
-                explicitMaterials[i] = parsed;
-            } else {
-                allExplicit = false;
-            }
-        }
-
         std::vector<Uuid> materials;
-        if (allExplicit) {
-            if (const auto status = cook::ResolveMeshMaterials(config, slotCount, explicitMaterials, materials); !status) {
-                result.error = status.message;
-                return;
-            }
-        } else {
-            if (const auto status = cook::ResolveMeshMaterials(config, slotCount, {}, materials); !status) {
-                result.error = status.message;
-                return;
-            }
-            for (uint32_t i = 0; i < slotCount; ++i) {
-                if (explicitMaterials[i]) {
-                    materials[i] = explicitMaterials[i];
-                }
-            }
+        if (const auto status = cook::ResolveSparseMeshMaterials(config, slotCount, explicitMaterials, materials); !status) {
+            result.error = status.message;
+            return;
         }
 
         auto      *manager = AssetManager::Get();

@@ -15,7 +15,6 @@
 #include <core/logger/Logger.h>
 
 #include <algorithm>
-#include <filesystem>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -94,21 +93,21 @@ namespace sky::editor {
             return true;
         }
 
-        class MoveAssetCommand final : public UndoCommand {
+        class FallibleAssetCommand : public UndoCommand {
+        public:
+            using UndoCommand::UndoCommand;
+
+            void Do() override { (void)TryDo(); }
+            void Undo() override { (void)TryUndo(); }
+        };
+
+        class MoveAssetCommand final : public FallibleAssetCommand {
         public:
             MoveAssetCommand(std::string fromPath, std::string toPath)
-                : UndoCommand("Move Asset"), from(std::move(fromPath)), to(std::move(toPath))
+                : FallibleAssetCommand("Move Asset"), from(std::move(fromPath)), to(std::move(toPath))
             {
             }
 
-            void Do() override
-            {
-                (void)TryDo();
-            }
-            void Undo() override
-            {
-                (void)TryUndo();
-            }
             bool TryDo() override
             {
                 return AssetMutationService::Get()->Move(from, to);
@@ -123,21 +122,13 @@ namespace sky::editor {
             std::string to;
         };
 
-        class DuplicateAssetCommand final : public UndoCommand {
+        class DuplicateAssetCommand final : public FallibleAssetCommand {
         public:
             DuplicateAssetCommand(std::string fromPath, std::string toPath)
-                : UndoCommand("Duplicate Asset"), from(std::move(fromPath)), to(std::move(toPath))
+                : FallibleAssetCommand("Duplicate Asset"), from(std::move(fromPath)), to(std::move(toPath))
             {
             }
 
-            void Do() override
-            {
-                (void)TryDo();
-            }
-            void Undo() override
-            {
-                (void)TryUndo();
-            }
             bool TryDo() override
             {
                 if (!snapshot.valid) {
@@ -167,20 +158,12 @@ namespace sky::editor {
             DeletedAssetSnapshot snapshot;
         };
 
-        class DeleteAssetCommand final : public UndoCommand {
+        class DeleteAssetCommand final : public FallibleAssetCommand {
         public:
-            explicit DeleteAssetCommand(Uuid targetUuid) : UndoCommand("Delete Asset"), uuid(targetUuid)
+            explicit DeleteAssetCommand(Uuid targetUuid) : FallibleAssetCommand("Delete Asset"), uuid(targetUuid)
             {
             }
 
-            void Do() override
-            {
-                (void)TryDo();
-            }
-            void Undo() override
-            {
-                (void)TryUndo();
-            }
             bool TryDo() override
             {
                 DeletedAssetSnapshot latest;
@@ -206,7 +189,7 @@ namespace sky::editor {
 
     } // namespace
 
-    bool AssetMutationService::WritableRelative(const std::string &display, std::string &out)
+    bool AssetMutationService::WritableRelative(const std::string &display, std::string &out, std::string *outMountId)
     {
         auto *db = sky::AssetDataBase::Get();
         if (db == nullptr) {
@@ -218,6 +201,9 @@ namespace sky::editor {
         for (const auto &mount : db->GetMounts()) {
             if (mount.writable && mount.displayName == mountName && !relative.empty()) {
                 out = relative;
+                if (outMountId != nullptr) {
+                    *outMountId = mount.id;
+                }
                 return true;
             }
         }
@@ -294,20 +280,14 @@ namespace sky::editor {
     AssetMutationService::SaveGeneratedSource(const std::string &displayPath, const Uuid &expectedOwner, std::string_view contents, Uuid &out)
     {
         std::string relative;
-        if (!WritableRelative(displayPath, relative) || contents.empty()) {
+        std::string mountId;
+        if (!WritableRelative(displayPath, relative, &mountId) || contents.empty()) {
             return {FileOperationError::InvalidPath, "Generated source requires a writable mount and nonempty contents"};
         }
-        auto       *database = AssetDataBase::Get();
-        std::string displayMount;
-        std::string ignored;
-        SplitDisplayPath(displayPath, displayMount, ignored);
+        auto            *database = AssetDataBase::Get();
         AssetDestination resolved;
-        for (const auto &mount : database->GetMounts()) {
-            if (mount.displayName == displayMount) {
-                if (const auto status = database->ResolveWritableDestination(FilePath(relative), resolved, mount.id); !status)
-                    return status;
-                break;
-            }
+        if (const auto status = database->ResolveWritableDestination(FilePath(relative), resolved, mountId); !status) {
+            return status;
         }
         const auto filesystem = resolved.filesystem;
         if (!filesystem)
@@ -376,19 +356,13 @@ namespace sky::editor {
         }
 
         std::unordered_set<Uuid> seen;
-        graph.ForEach([&](const Uuid &node, const std::vector<Uuid> &deps) {
-            if (targets.contains(node)) {
-                return;
-            }
-            for (const auto &dep : deps) {
-                if (targets.contains(dep)) {
-                    if (seen.insert(node).second) {
-                        out.push_back(node);
-                    }
-                    break;
+        for (const auto &target : targets) {
+            for (const auto &dependent : graph.Dependents(target)) {
+                if (!targets.contains(dependent) && seen.insert(dependent).second) {
+                    out.push_back(dependent);
                 }
             }
-        });
+        }
         std::sort(out.begin(), out.end());
         return out;
     }

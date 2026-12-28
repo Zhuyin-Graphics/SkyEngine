@@ -14,15 +14,37 @@
 #include <unistd.h>
 #include <vector>
 
-namespace sky::impl {
+namespace sky {
     namespace {
-        FileOperationStatus PosixError(const char *operation)
+        FileOperationStatus PosixError(const char *operation, int code = errno)
         {
-            const int  code = errno;
             const auto kind = code == EEXIST                          ? FileOperationError::AlreadyExists
                               : code == EWOULDBLOCK || code == EAGAIN ? FileOperationError::Busy
                                                                       : FileOperationError::IOError;
             return {kind, std::string(operation) + ": " + std::generic_category().message(code)};
+        }
+
+        FileOperationStatus SyncFd(int fd, const char *operation)
+        {
+            int flushed = 0;
+            do {
+                flushed = fsync(fd);
+            } while (flushed != 0 && errno == EINTR);
+            return flushed == 0 ? FileOperationStatus{} : PosixError(operation);
+        }
+
+        FileOperationStatus FlushFd(const std::filesystem::path &resolved, int openFlags, const char *openOp, const char *flushOp,
+                                    const char *closeOp)
+        {
+            const int fd = open(resolved.c_str(), openFlags);
+            if (fd < 0) {
+                return PosixError(openOp);
+            }
+            auto status = SyncFd(fd, flushOp);
+            if (close(fd) != 0 && status) {
+                status = PosixError(closeOp);
+            }
+            return status;
         }
 
         class NativeLock final : public IFileLock {
@@ -40,125 +62,90 @@ namespace sky::impl {
         };
     } // namespace
 
-    FileOperationStatus WriteFileExclusive(const std::filesystem::path &resolved, std::span<const uint8_t> bytes)
-    {
-        const int file = open(resolved.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-        if (file < 0) {
-            return PosixError("create exclusive file");
-        }
-        FileOperationStatus status;
-        size_t              offset = 0;
-        while (offset < bytes.size()) {
-            const auto written = write(file, bytes.data() + offset, std::min<size_t>(bytes.size() - offset, std::numeric_limits<ssize_t>::max()));
-            if (written < 0 && errno == EINTR) {
-                continue;
+    namespace impl {
+
+        FileOperationStatus WriteFileExclusive(const std::filesystem::path &resolved, std::span<const uint8_t> bytes)
+        {
+            const int file = open(resolved.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            if (file < 0) {
+                return PosixError("create exclusive file");
             }
-            if (written <= 0) {
-                status = PosixError("write file");
-                break;
+            FileOperationStatus status;
+            size_t              offset = 0;
+            while (offset < bytes.size()) {
+                const auto written = write(file, bytes.data() + offset, std::min<size_t>(bytes.size() - offset, std::numeric_limits<ssize_t>::max()));
+                if (written < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (written <= 0) {
+                    status = PosixError("write file");
+                    break;
+                }
+                offset += static_cast<size_t>(written);
             }
-            offset += static_cast<size_t>(written);
-        }
-        if (status) {
-            int flushed = 0;
-            do {
-                flushed = fsync(file);
-            } while (flushed != 0 && errno == EINTR);
-            if (flushed != 0) {
-                status = PosixError("flush file");
+            if (status) {
+                status = SyncFd(file, "flush file");
             }
-        }
-        if (close(file) != 0 && status) {
-            status = PosixError("close file");
-        }
-        return status;
-    }
-
-    FileOperationStatus ReplaceFileAtomic(const std::filesystem::path &source, const std::filesystem::path &destination,
-                                          const NativeFileSystem &fs, const FilePath &to)
-    {
-        // Rename is the commit point; flush destination directory so the entry survives power loss.
-        if (rename(source.c_str(), destination.c_str()) != 0) {
-            return PosixError("atomic replace");
-        }
-        const auto parent = to.Parent();
-        return fs.FlushDirectory(parent.GetStr().empty() ? FilePath(".") : parent);
-    }
-
-    FileOperationStatus InstallFileNoReplace(const std::filesystem::path &source, const std::filesystem::path &destination)
-    {
-        if (link(source.c_str(), destination.c_str()) != 0) {
-            return PosixError("exclusive file installation");
-        }
-        // Publication precedes staging cleanup; never remove the final name when cleanup fails.
-        return unlink(source.c_str()) == 0 ? FileOperationStatus{} : PosixError("remove installed staging file");
-    }
-
-    FileOperationStatus FlushFile(const std::filesystem::path &resolved)
-    {
-        const int file = open(resolved.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (file < 0) {
-            return PosixError("open existing file for flush");
-        }
-        int flushed = 0;
-        do {
-            flushed = fsync(file);
-        } while (flushed != 0 && errno == EINTR);
-        auto status = flushed == 0 ? FileOperationStatus{} : PosixError("flush existing file");
-        if (close(file) != 0 && status) {
-            status = PosixError("close flushed file");
-        }
-        return status;
-    }
-
-    FileOperationStatus FlushDirectory(const std::filesystem::path &resolved)
-    {
-        const int directory = open(resolved.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (directory < 0) {
-            return PosixError("open directory for flush");
-        }
-        int flushed = 0;
-        do {
-            flushed = fsync(directory);
-        } while (flushed != 0 && errno == EINTR);
-        auto status = flushed == 0 ? FileOperationStatus{} : PosixError("flush directory");
-        if (close(directory) != 0 && status) {
-            status = PosixError("close flushed directory");
-        }
-        return status;
-    }
-
-    FileOperationStatus AcquireFileLock(const std::filesystem::path &resolved, FileLockPtr &out)
-    {
-        const int file = open(resolved.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
-        if (file < 0) {
-            return PosixError("open lock file");
-        }
-        if (flock(file, LOCK_EX | LOCK_NB) != 0) {
-            const auto status = PosixError("acquire file lock");
-            close(file);
+            if (close(file) != 0 && status) {
+                status = PosixError("close file");
+            }
             return status;
         }
-        out = std::make_unique<NativeLock>(file);
-        return {};
-    }
 
-} // namespace sky::impl
+        FileOperationStatus ReplaceFileAtomic(const std::filesystem::path &source, const std::filesystem::path &destination,
+                                              const NativeFileSystem &fs, const FilePath &to)
+        {
+            // Rename is the commit point; flush destination directory so the entry survives power loss.
+            if (rename(source.c_str(), destination.c_str()) != 0) {
+                return PosixError("atomic replace");
+            }
+            const auto parent = to.Parent();
+            return fs.FlushDirectory(parent.GetStr().empty() ? FilePath(".") : parent);
+        }
 
-namespace sky {
+        FileOperationStatus InstallFileNoReplace(const std::filesystem::path &source, const std::filesystem::path &destination)
+        {
+            if (link(source.c_str(), destination.c_str()) != 0) {
+                return PosixError("exclusive file installation");
+            }
+            // Publication precedes staging cleanup; never remove the final name when cleanup fails.
+            return unlink(source.c_str()) == 0 ? FileOperationStatus{} : PosixError("remove installed staging file");
+        }
+
+        FileOperationStatus FlushFile(const std::filesystem::path &resolved)
+        {
+            return FlushFd(resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, "open existing file for flush", "flush existing file",
+                           "close flushed file");
+        }
+
+        FileOperationStatus FlushDirectory(const std::filesystem::path &resolved)
+        {
+            return FlushFd(resolved, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, "open directory for flush", "flush directory",
+                           "close flushed directory");
+        }
+
+        FileOperationStatus AcquireFileLock(const std::filesystem::path &resolved, FileLockPtr &out)
+        {
+            const int file = open(resolved.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+            if (file < 0) {
+                return PosixError("open lock file");
+            }
+            if (flock(file, LOCK_EX | LOCK_NB) != 0) {
+                const auto status = PosixError("acquire file lock");
+                close(file);
+                return status;
+            }
+            out = std::make_unique<NativeLock>(file);
+            return {};
+        }
+
+    } // namespace impl
 
     FileOperationStatus CopyFileExclusive(const std::filesystem::path &src, const std::filesystem::path &dst)
     {
-        const auto posixError = [](const char *operation, int code) -> FileOperationStatus {
-            const auto kind = code == EEXIST                          ? FileOperationError::AlreadyExists
-                              : code == EWOULDBLOCK || code == EAGAIN ? FileOperationError::Busy
-                                                                      : FileOperationError::IOError;
-            return {kind, std::string(operation) + ": " + std::generic_category().message(code)};
-        };
-
         const int srcFd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
         if (srcFd < 0) {
-            return posixError("open copy source", errno);
+            return PosixError("open copy source");
         }
 #if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
         struct stat64 st {};
@@ -169,7 +156,7 @@ namespace sky {
 #endif
             const int err = errno;
             close(srcFd);
-            return posixError("stat copy source", err);
+            return PosixError("stat copy source", err);
         }
         if (!S_ISREG(st.st_mode)) {
             close(srcFd);
@@ -180,7 +167,7 @@ namespace sky {
         if (dstFd < 0) {
             const int err = errno;
             close(srcFd);
-            return posixError("create exclusive copy destination", err);
+            return PosixError("create exclusive copy destination", err);
         }
 
         FileOperationStatus  status;
@@ -191,7 +178,7 @@ namespace sky {
                 if (errno == EINTR) {
                     continue;
                 }
-                status = posixError("read copy source", errno);
+                status = PosixError("read copy source");
                 break;
             }
             if (readBytes == 0) {
@@ -204,7 +191,7 @@ namespace sky {
                     if (errno == EINTR) {
                         continue;
                     }
-                    status = posixError("write exclusive copy", errno);
+                    status = PosixError("write exclusive copy");
                     break;
                 }
                 if (written == 0) {
@@ -219,17 +206,11 @@ namespace sky {
         }
 
         if (status) {
-            int flushed = 0;
-            do {
-                flushed = fsync(dstFd);
-            } while (flushed != 0 && errno == EINTR);
-            if (flushed != 0) {
-                status = posixError("flush exclusive copy", errno);
-            }
+            status = SyncFd(dstFd, "flush exclusive copy");
         }
 
         if (close(dstFd) != 0 && status) {
-            status = posixError("close exclusive copy", errno);
+            status = PosixError("close exclusive copy");
         }
         close(srcFd);
         if (!status) {

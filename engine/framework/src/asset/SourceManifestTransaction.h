@@ -31,6 +31,26 @@ namespace sky {
         return norm;
     }
 
+    inline std::filesystem::path CanonicalizeDirPath(const std::filesystem::path &raw)
+    {
+        if (raw.empty()) {
+            return {};
+        }
+        std::error_code       ec;
+        std::filesystem::path resolved = std::filesystem::weakly_canonical(raw, ec);
+        if (ec) {
+            resolved = raw.lexically_normal();
+        }
+        return StripTrailingSeparators(resolved);
+    }
+
+    inline std::filesystem::path CanonicalTempDir()
+    {
+        std::error_code ec;
+        const auto      rawTemp = std::filesystem::temp_directory_path(ec);
+        return (!ec && !rawTemp.empty()) ? CanonicalizeDirPath(rawTemp) : std::filesystem::path{};
+    }
+
     inline std::string CanonicalLockIdentity(const std::filesystem::path &path)
     {
         std::error_code       ec;
@@ -124,39 +144,16 @@ namespace sky {
             return {};
         }
 
-        std::error_code       ec;
-        const auto            rawRoot = std::filesystem::path(filesystem->GetPath().FullPath().GetStr());
-        std::filesystem::path root    = std::filesystem::weakly_canonical(rawRoot, ec);
-        if (ec) {
-            root = rawRoot.lexically_normal();
-        }
-        root = StripTrailingSeparators(root);
+        const std::filesystem::path root = CanonicalizeDirPath(std::filesystem::path(filesystem->GetPath().FullPath().GetStr()));
 
         if (!workspaceRoot.empty()) {
-            std::error_code       wsEc;
-            std::filesystem::path canonWorkspace = std::filesystem::weakly_canonical(workspaceRoot, wsEc);
-            if (wsEc) {
-                canonWorkspace = workspaceRoot.lexically_normal();
-            }
-            canonWorkspace = StripTrailingSeparators(canonWorkspace);
+            const std::filesystem::path canonWorkspace = CanonicalizeDirPath(workspaceRoot);
             if (!canonWorkspace.empty() && IsPathWithin(root, canonWorkspace)) {
                 return NativeFileSystem::Create(FilePath(canonWorkspace / ".sky" / "locks"));
             }
         }
 
-        std::filesystem::path tempDir;
-        {
-            std::error_code tempEc;
-            const auto      rawTemp = std::filesystem::temp_directory_path(tempEc);
-            if (!tempEc && !rawTemp.empty()) {
-                std::error_code canonTempEc;
-                tempDir = std::filesystem::weakly_canonical(rawTemp, canonTempEc);
-                if (canonTempEc) {
-                    tempDir = rawTemp.lexically_normal();
-                }
-                tempDir = StripTrailingSeparators(tempDir);
-            }
-        }
+        const std::filesystem::path tempDir = CanonicalTempDir();
 
         const std::string fsRootKey  = CanonicalLockIdentity(StripTrailingSeparators(root.root_path()));
         const std::string tempDirKey = tempDir.empty() ? std::string{} : CanonicalLockIdentity(tempDir);

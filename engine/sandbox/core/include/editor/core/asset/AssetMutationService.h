@@ -48,7 +48,7 @@ namespace sky::editor {
     private:
         // Resolves a display path ("Project/textures/a.png") to a mount-relative path when its mount is
         // writable; false otherwise. Gates every mutating operation.
-        static bool WritableRelative(const std::string &display, std::string &out);
+        static bool WritableRelative(const std::string &display, std::string &out, std::string *outMountId = nullptr);
     };
 
 } // namespace sky::editor

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <core/hash/Fnv1a.h>
+#include <core/util/String.h>
 #include <cstring>
 #include <framework/asset/ProductCodec.h>
 #include <limits>
@@ -33,18 +34,7 @@ namespace sky {
 
         bool ValidCookKey(std::string_view cookKey)
         {
-            if (cookKey.empty()) {
-                return true;
-            }
-            if (cookKey.size() != 64) {
-                return false;
-            }
-            for (const char ch : cookKey) {
-                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-                    return false;
-                }
-            }
-            return true;
+            return cookKey.empty() || IsLowerHex(cookKey, 64);
         }
 
         std::string_view StringSlice(const uint8_t *buf, uint64_t stringBase, uint32_t offset, uint32_t length)
@@ -59,6 +49,32 @@ namespace sky {
             }
             out = a + b;
             return true;
+        }
+
+        template <typename LayoutT>
+        AssetCatalogEntryView DecodeViewAt(const std::vector<uint8_t> &buffer, const LayoutT &layout, uint32_t index)
+        {
+            const uint8_t *ptr        = buffer.data() + layout.assetOffset + static_cast<uint64_t>(index) * ASSET_CATALOG_ASSET_ENTRY_BYTES;
+            const uint32_t typeIndex  = ReadU32LE(ptr + 16);
+            const uint8_t *typePtr    = buffer.data() + layout.typeOffset + static_cast<uint64_t>(typeIndex) * ASSET_CATALOG_TYPE_ENTRY_BYTES;
+            const uint32_t pathOff    = ReadU32LE(ptr + 36);
+            const uint32_t pathLen    = ReadU32LE(ptr + 40);
+            const uint32_t cookKeyOff = ReadU32LE(ptr + 72);
+            const uint32_t cookKeyLen = ReadU32LE(ptr + 76);
+
+            AssetCatalogEntryView view;
+            std::memcpy(view.uuid.data, ptr + 0, sizeof(Uuid));
+            view.type            = StringSlice(buffer.data(), layout.stringOffset, ReadU32LE(typePtr + 0), ReadU32LE(typePtr + 4));
+            view.path            = pathLen != 0 ? StringSlice(buffer.data(), layout.stringOffset, pathOff, pathLen) : std::string_view{};
+            view.cookKey         = cookKeyLen != 0 ? StringSlice(buffer.data(), layout.stringOffset, cookKeyOff, cookKeyLen) : std::string_view{};
+            view.chunkId         = ReadU32LE(ptr + 20);
+            view.flags           = ReadU32LE(ptr + 24);
+            view.depOffset       = ReadU32LE(ptr + 28);
+            view.depCount        = ReadU32LE(ptr + 32);
+            view.headerSize      = ReadU64LE(ptr + 48);
+            view.bulkSize        = ReadU64LE(ptr + 56);
+            view.contentChecksum = ReadU64LE(ptr + 64);
+            return view;
         }
     } // namespace
 
@@ -449,30 +465,18 @@ namespace sky {
 
     AssetCatalogEntry AssetCatalog::DecodeEntryAt(const Layout &layout, uint32_t index) const
     {
-        const uint8_t    *ptr       = buffer.data() + layout.assetOffset + static_cast<uint64_t>(index) * ASSET_CATALOG_ASSET_ENTRY_BYTES;
-        const uint32_t    typeIndex = ReadU32LE(ptr + 16);
-        const uint8_t    *typePtr   = buffer.data() + layout.typeOffset + static_cast<uint64_t>(typeIndex) * ASSET_CATALOG_TYPE_ENTRY_BYTES;
-        const uint32_t    depOff    = ReadU32LE(ptr + 28);
-        const uint32_t    depCnt    = ReadU32LE(ptr + 32);
-        const uint32_t    pathOff    = ReadU32LE(ptr + 36);
-        const uint32_t    pathLen    = ReadU32LE(ptr + 40);
-        const uint32_t    cookKeyOff = ReadU32LE(ptr + 72);
-        const uint32_t    cookKeyLen = ReadU32LE(ptr + 76);
-        AssetCatalogEntry entry;
-        std::memcpy(entry.uuid.data, ptr + 0, sizeof(Uuid));
-        entry.type            = std::string(StringSlice(buffer.data(), layout.stringOffset, ReadU32LE(typePtr + 0), ReadU32LE(typePtr + 4)));
-        entry.chunkId         = ReadU32LE(ptr + 20);
-        entry.flags           = ReadU32LE(ptr + 24);
-        entry.headerSize      = ReadU64LE(ptr + 48);
-        entry.bulkSize        = ReadU64LE(ptr + 56);
-        entry.contentChecksum = ReadU64LE(ptr + 64);
-        if (pathLen != 0) {
-            entry.path = std::string(StringSlice(buffer.data(), layout.stringOffset, pathOff, pathLen));
-        }
-        if (cookKeyLen != 0) {
-            entry.cookKey = std::string(StringSlice(buffer.data(), layout.stringOffset, cookKeyOff, cookKeyLen));
-        }
-        ReadDependenciesAt(layout, depOff, depCnt, entry.dependencies);
+        const AssetCatalogEntryView view = DecodeViewAt(buffer, layout, index);
+        AssetCatalogEntry           entry;
+        entry.uuid            = view.uuid;
+        entry.type            = std::string(view.type);
+        entry.path            = std::string(view.path);
+        entry.cookKey         = std::string(view.cookKey);
+        entry.chunkId         = view.chunkId;
+        entry.flags           = view.flags;
+        entry.headerSize      = view.headerSize;
+        entry.bulkSize        = view.bulkSize;
+        entry.contentChecksum = view.contentChecksum;
+        ReadDependenciesAt(layout, view.depOffset, view.depCount, entry.dependencies);
         return entry;
     }
 
@@ -661,23 +665,7 @@ namespace sky {
             } else if (cmp > 0) {
                 hi = mid;
             } else {
-                const uint32_t typeIndex = ReadU32LE(ptr + 16);
-                const uint8_t *typePtr   = buffer.data() + layout.typeOffset + static_cast<uint64_t>(typeIndex) * ASSET_CATALOG_TYPE_ENTRY_BYTES;
-                const uint32_t pathOff    = ReadU32LE(ptr + 36);
-                const uint32_t pathLen    = ReadU32LE(ptr + 40);
-                const uint32_t cookKeyOff = ReadU32LE(ptr + 72);
-                const uint32_t cookKeyLen = ReadU32LE(ptr + 76);
-                out.uuid                  = midId;
-                out.type                  = StringSlice(buffer.data(), layout.stringOffset, ReadU32LE(typePtr + 0), ReadU32LE(typePtr + 4));
-                out.path                  = pathLen != 0 ? StringSlice(buffer.data(), layout.stringOffset, pathOff, pathLen) : std::string_view{};
-                out.cookKey = cookKeyLen != 0 ? StringSlice(buffer.data(), layout.stringOffset, cookKeyOff, cookKeyLen) : std::string_view{};
-                out.chunkId = ReadU32LE(ptr + 20);
-                out.flags                = ReadU32LE(ptr + 24);
-                out.depOffset            = ReadU32LE(ptr + 28);
-                out.depCount             = ReadU32LE(ptr + 32);
-                out.headerSize           = ReadU64LE(ptr + 48);
-                out.bulkSize             = ReadU64LE(ptr + 56);
-                out.contentChecksum      = ReadU64LE(ptr + 64);
+                out = DecodeViewAt(buffer, layout, mid);
                 return true;
             }
         }

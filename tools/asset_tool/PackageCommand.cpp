@@ -11,7 +11,6 @@
 #include <content/scene/SceneWorldCompiler.h>
 #include <core/file/FileIO.h>
 #include <core/file/FileSystem.h>
-#include <core/file/PackageFormat.h>
 #include <core/file/PackageWriter.h>
 #include <core/logger/Logger.h>
 #include <framework/asset/AssetCatalog.h>
@@ -58,14 +57,6 @@ namespace sky {
             }
             const auto kind = scene::PeekWorldFileKind(assetsFs, FilePath(canonicalRelPath));
             return kind == scene::WorldFileKind::LAYERED_SUBLAYER || kind == scene::WorldFileKind::LAYERED_PREFAB;
-        }
-
-        bool IsShippingDevOnlyConfig(std::string_view relLogical)
-        {
-            return relLogical == "configs/modules_editor.json" || relLogical == "configs/modules_asset_tool.json" ||
-                   relLogical == "configs/modules_asset_audit.json" || relLogical == "configs/modules.json" ||
-                   relLogical == "configs/cook_targets.jsonc" || relLogical == "configs/export_preset.schema.json" ||
-                   relLogical == "configs/shader_requirements.json";
         }
 
         bool SanitizeModulesGameJson(const std::string &inputJson,
@@ -227,7 +218,7 @@ namespace sky {
             }
             if (!development) {
                 for (auto it = outEntries.begin(); it != outEntries.end();) {
-                    if (IsShippingDevOnlyConfig(it->first)) {
+                    if (asset_tool::IsShippingDevOnlyConfig(it->first)) {
                         it = outEntries.erase(it);
                     } else {
                         ++it;
@@ -250,6 +241,22 @@ namespace sky {
                 gameIt->second.useMemory = true;
             }
             return true;
+        }
+
+        size_t MatchCatalogPrefix(const std::vector<AssetCatalogEntry> &allEntries,
+                                  const std::string                    &normalizedPrefix,
+                                  bool                                  includeExact,
+                                  std::vector<Uuid>                    &outUuids)
+        {
+            const std::string prefix  = normalizedPrefix + "/";
+            size_t            matched = 0;
+            for (const auto &entry : allEntries) {
+                if ((includeExact && entry.path == normalizedPrefix) || entry.path.starts_with(prefix)) {
+                    outUuids.push_back(entry.uuid);
+                    ++matched;
+                }
+            }
+            return matched;
         }
 
         bool ResolveRootSpecInCatalog(const AssetCatalog                   &catalog,
@@ -279,15 +286,7 @@ namespace sky {
                 return false;
             }
             if (isPrefix) {
-                const std::string prefix  = normalized + "/";
-                size_t            matched = 0;
-                for (const auto &entry : allEntries) {
-                    if (entry.path.starts_with(prefix)) {
-                        outUuids.push_back(entry.uuid);
-                        ++matched;
-                    }
-                }
-                if (matched == 0) {
+                if (MatchCatalogPrefix(allEntries, normalized, false, outUuids) == 0u) {
                     error = "asset root prefix matched zero entries in catalog.bin: " + rawSpec;
                     return false;
                 }
@@ -345,7 +344,7 @@ namespace sky {
             }
             asset_tool::ResolvedTargetAndShaders resolved;
             if (!asset_tool::ResolveEffectiveTargetAndShaders(options.engineDir, options.projectDir, options.cookTarget, options.platform,
-                                                              options.presetName, {}, resolved, err)) {
+                                                              options.presetName, {}, resolved, err, out.hasPreset ? &out.preset : nullptr)) {
                 return asset_tool::Invalid(err);
             }
             out.platform   = !resolved.platform.empty() ? resolved.platform
@@ -533,15 +532,7 @@ namespace sky {
                     if (!NormalizeLogicalPath(prefixRaw, norm)) {
                         return asset_tool::Invalid("chunk '" + chunkRules[i].name + "' invalid pathPrefix: " + prefixRaw);
                     }
-                    const std::string prefix  = norm + "/";
-                    size_t            matched = 0;
-                    for (const auto &entry : allCatalogEntries) {
-                        if (entry.path == norm || entry.path.starts_with(prefix)) {
-                            chunkRoots.push_back(entry.uuid);
-                            ++matched;
-                        }
-                    }
-                    if (matched == 0) {
+                    if (MatchCatalogPrefix(allCatalogEntries, norm, true, chunkRoots) == 0u) {
                         return asset_tool::Invalid("chunk '" + chunkRules[i].name + "' pathPrefix matched zero entries: " + prefixRaw);
                     }
                 }
@@ -647,6 +638,58 @@ namespace sky {
                         return asset_tool::IoFail("failed to write runtime file: " + entry.logicalPath);
                     }
                 }
+            }
+            return {};
+        }
+
+        ProductStatus WriteGroupedPackage(const std::filesystem::path                     &outputDir,
+                                          const std::string                               &packageId,
+                                          uint64_t                                         volumeLimitBytes,
+                                          const std::string                               &shaderCachePackaging,
+                                          const std::vector<ExportPresetChunkRule>        &chunkRules,
+                                          const std::unordered_map<std::string, uint32_t> &productPathToChunk,
+                                          std::vector<PackageWriteEntry>                   entries,
+                                          PackageWriteResult                              &outWritten)
+        {
+            PackageWriteGroup              baseGroup{"base", {}};
+            PackageWriteGroup              shaderGroup{"shaders", {}};
+            std::vector<PackageWriteGroup> customGroups(chunkRules.size());
+            for (size_t i = 0; i < chunkRules.size(); ++i) {
+                customGroups[i].name = chunkRules[i].name;
+            }
+
+            for (auto &entry : entries) {
+                if (shaderCachePackaging == "separate" && entry.logicalPath.starts_with("products/shaders/")) {
+                    shaderGroup.entries.push_back(std::move(entry));
+                    continue;
+                }
+                const auto it = productPathToChunk.find(entry.logicalPath);
+                if (it != productPathToChunk.end() && it->second > 0u && it->second <= customGroups.size()) {
+                    customGroups[it->second - 1u].entries.push_back(std::move(entry));
+                } else {
+                    baseGroup.entries.push_back(std::move(entry));
+                }
+            }
+
+            PackageWriteOptions writeOpts;
+            writeOpts.outputDir        = outputDir;
+            writeOpts.packageId        = packageId;
+            writeOpts.volumeLimitBytes = volumeLimitBytes;
+            if (!baseGroup.entries.empty()) {
+                writeOpts.groups.push_back(std::move(baseGroup));
+            }
+            if (!shaderGroup.entries.empty()) {
+                writeOpts.groups.push_back(std::move(shaderGroup));
+            }
+            for (auto &cg : customGroups) {
+                if (!cg.entries.empty()) {
+                    writeOpts.groups.push_back(std::move(cg));
+                }
+            }
+
+            outWritten = WritePackage(writeOpts);
+            if (!outWritten.ok) {
+                return asset_tool::Invalid(outWritten.error);
             }
             return {};
         }
@@ -794,8 +837,8 @@ namespace sky {
 
         const std::vector<ExportPresetChunkRule> &chunkRules = cfg.hasPreset ? cfg.preset.chunks : std::vector<ExportPresetChunkRule>{};
         PackageWriteResult                        written;
-        if (const auto status = asset_tool::WriteGroupedPackage(options.outDir, cfg.packageId, cfg.volumeLimitBytes, cfg.shaderCachePackaging,
-                                                                chunkRules, productPathToChunk, std::move(entries), written);
+        if (const auto status = WriteGroupedPackage(options.outDir, cfg.packageId, cfg.volumeLimitBytes, cfg.shaderCachePackaging, chunkRules,
+                                                    productPathToChunk, std::move(entries), written);
             !status) {
             return status;
         }

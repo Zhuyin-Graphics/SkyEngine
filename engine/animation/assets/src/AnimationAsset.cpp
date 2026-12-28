@@ -1,7 +1,10 @@
 #include <animation/assets/AnimationAsset.h>
 
+#include <animation/assets/SkeletonAsset.h>
 #include <animation/core/AnimationMath.h>
 #include <framework/asset/AssetBulkCodec.h>
+#include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetManager.h>
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
@@ -1141,8 +1144,8 @@ namespace sky::animation {
                     buildStatus = AnimationStatus::Error(AnimationError::InvalidAsset, "ACL clip product has invalid metadata or empty blob");
                     return {};
                 }
-                const auto blob = asset->ReadBulk(d.aclBlob.offset, d.aclBlob.size);
-                if (blob.size() != d.aclBlob.size) {
+                std::vector<uint8_t> blob;
+                if (!ReadBulkExact(*asset, d.aclBlob.offset, d.aclBlob.size, blob)) {
                     buildStatus = AnimationStatus::Error(AnimationError::InvalidAsset, "failed to read ACL bulk payload");
                     return {};
                 }
@@ -1228,6 +1231,95 @@ namespace sky::animation {
             *status = clip ? AnimationStatus::Ok() : (buildStatus ? AnimationStatus::Error(AnimationError::InvalidAsset, "failed to materialize clip") : buildStatus);
         }
         return clip;
+    }
+
+    AnimationStatus ResolveSkeletonDataSync(const Uuid             &skeletonUuid,
+                                            const ProductBundleKey &bundle,
+                                            bool                    preferSourceFirst,
+                                            SkeletonData           &outData)
+    {
+        if (!skeletonUuid) {
+            return AnimationStatus::Error(AnimationError::InvalidSkeleton, "skeleton UUID is empty");
+        }
+        auto *manager = AssetManager::Get();
+        auto *db      = AssetDataBase::Get();
+
+        const auto trySource = [&](AnimationStatus &parseError) -> bool {
+            if (db == nullptr) {
+                return false;
+            }
+            const auto skelSrc = db->FindAsset(skeletonUuid);
+            if (!skelSrc || skelSrc->ext != ".skeleton") {
+                return false;
+            }
+            auto skelFile = db->OpenFile(skelSrc);
+            if (!skelFile) {
+                skelFile = db->OpenFile(skelSrc->path);
+            }
+            if (!skelFile) {
+                return false;
+            }
+            std::string skelText;
+            if (!skelFile->ReadString(skelText)) {
+                return false;
+            }
+            SkeletonData parsed;
+            if (const auto s = ParseSkeletonSource(skelText, parsed); !s) {
+                parseError = AnimationStatus::Error(s.error, "failed to parse skeleton source: " + s.message);
+                return false;
+            }
+            outData = std::move(parsed);
+            return true;
+        };
+
+        const auto tryCooked = [&]() -> bool {
+            if (manager == nullptr) {
+                return false;
+            }
+            if (const auto cached = manager->FindAsset<Skeleton>(skeletonUuid); cached && cached->IsLoaded()) {
+                const auto &data = cached->Data();
+                if ((data.version == SkeletonAssetData::CURRENT_VERSION || data.version == SkeletonAssetData::LEGACY_VERSION) &&
+                    data.IsLoadValid()) {
+                    outData = data;
+                    return true;
+                }
+            }
+            AssetProductInspection insp;
+            if (manager->InspectProduct(skeletonUuid, bundle, insp) && insp.type == AssetTraits<Skeleton>::ASSET_TYPE && insp.payload) {
+                BinaryInputArchive skelBin(*insp.payload);
+                SkeletonAssetData  skelData;
+                skelData.Load(skelBin);
+                if (skelData.IsLoadValid()) {
+                    outData = std::move(skelData);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        AnimationStatus sourceError;
+        if (preferSourceFirst) {
+            if (trySource(sourceError)) {
+                return AnimationStatus::Ok();
+            }
+            if (!sourceError) {
+                return sourceError;
+            }
+            if (tryCooked()) {
+                return AnimationStatus::Ok();
+            }
+        } else {
+            if (tryCooked()) {
+                return AnimationStatus::Ok();
+            }
+            if (trySource(sourceError)) {
+                return AnimationStatus::Ok();
+            }
+            if (!sourceError) {
+                return sourceError;
+            }
+        }
+        return AnimationStatus::Error(AnimationError::InvalidSkeleton, "failed to resolve skeleton: " + skeletonUuid.ToString());
     }
 
 } // namespace sky::animation

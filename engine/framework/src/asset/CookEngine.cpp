@@ -264,7 +264,7 @@ namespace sky {
                     continue;
                 }
                 const auto filename = entry.path().filename().string();
-                if (filename == "catalog.bin" || entry.path().extension() != ".bin") {
+                if (filename == ASSET_CATALOG_FILENAME || entry.path().extension() != ".bin") {
                     continue;
                 }
                 const Uuid id = Uuid::CreateFromString(entry.path().stem().string());
@@ -402,9 +402,7 @@ namespace sky {
                     return false;
                 }
                 // Validate the already-read bytes in memory (zero second disk read / no TOCTOU).
-                BinaryDataPtr memData = new BinaryData(static_cast<uint32_t>(raw.size()));
-                std::memcpy(memData->Data(), raw.data(), raw.size());
-                const FilePtr          memFile = new BuildInputFile(rel.GetStr(), memData);
+                const FilePtr          memFile = BuildInputFile::FromBytes(rel.GetStr(), raw);
                 AssetProductInspection insp;
                 if (const auto status = ProductCodec::VerifyFullProduct(memFile, pid, insp); !status) {
                     error = "Cooked product failed SPRD v3 validation for " + pid.ToString() + ": " + status.message;
@@ -518,27 +516,10 @@ namespace sky {
             }
 
             const bool hasChanges = !catalogEntries.empty() || !deactivatedChildren.empty();
-            if (targetFs->IsReadOnly()) {
-                if (hasChanges || report.totalSources > 0 || shouldReconcile) {
-                    return failCatalog("Target output filesystem is read-only for target '" + target + "'");
-                }
-                AssetCatalog existing;
-                bool         existed = false;
-                if (!AssetCatalog::Load(targetFs, existing, &existed) && existed) {
-                    return failCatalog("Existing catalog.bin is unreadable or corrupt for target '" + target + "'");
-                }
-                if (report.failedCount > 0 || report.hasCycle || !report.errors.empty()) {
-                    report.catalogCommitted = false;
-                    report.catalogError     = !report.errors.empty()
-                                                  ? report.errors.back()
-                                                  : std::string("Catalog was not committed because build or publication failed");
-                    return false;
-                }
-                report.catalogCommitted = true;
-                report.catalogError.clear();
-                return true;
+            if (targetFs->IsReadOnly() && (hasChanges || report.totalSources > 0 || shouldReconcile)) {
+                return failCatalog("Target output filesystem is read-only for target '" + target + "'");
             }
-            if (!hasChanges && !shouldReconcile) {
+            if (targetFs->IsReadOnly() || (!hasChanges && !shouldReconcile)) {
                 // Subset or non-reconciling cooks with 0 changes still fail closed if an existing catalog.bin is corrupt.
                 AssetCatalog existing;
                 bool         existed = false;
@@ -612,27 +593,26 @@ namespace sky {
     CookSessionReport CookEngine::Run(const CookSessionOptions &options)
     {
         CookSessionReport report;
-        const CookConfig  cookCfg   = builders.GetCookConfig();
-        const uint64_t    configRev = builders.GetConfigRevision();
+        const auto        failSession = [&](std::string err) {
+            report.catalogError = err;
+            report.errors.push_back(std::move(err));
+            report.failedCount = 1;
+            return report;
+        };
+
+        const CookConfig cookCfg   = builders.GetCookConfig();
+        const uint64_t   configRev = builders.GetConfigRevision();
 
         std::string target = options.target.empty() ? cookCfg.ResolveTarget({}) : cookCfg.ResolveCanonicalTarget(options.target);
         if (target.empty()) {
             if (cookCfg.Empty() && !options.target.empty()) {
                 target = options.target;
             } else {
-                const std::string err = "Cook target '" + options.target + "' is unknown or abstract";
-                report.catalogError   = err;
-                report.errors.push_back(err);
-                report.failedCount = 1;
-                return report;
+                return failSession("Cook target '" + options.target + "' is unknown or abstract");
             }
         }
         if (!cookCfg.Empty() && !cookCfg.IsConcreteTarget(target)) {
-            const std::string err = "Cook target '" + target + "' is abstract and cannot be cooked directly";
-            report.catalogError   = err;
-            report.errors.push_back(err);
-            report.failedCount = 1;
-            return report;
+            return failSession("Cook target '" + target + "' is abstract and cannot be cooked directly");
         }
         report.target = target;
 
@@ -642,11 +622,7 @@ namespace sky {
             targetFs = assets.GetBundleFileSystem(target);
         }
         if (!targetFs) {
-            const std::string err = "Unable to create or mount output directory for target '" + target + "'";
-            report.catalogError   = err;
-            report.errors.push_back(err);
-            report.failedCount = 1;
-            return report;
+            return failSession("Unable to create or mount output directory for target '" + target + "'");
         }
 
         // Phase A: Select requested primary sources, validate existing SCAT v2 catalog, and expand upstreamProducts closure.
@@ -694,6 +670,25 @@ namespace sky {
         std::vector<DeferredBuildEvent>                           deferredEvents;
         AssetDependencyGraph                                      buildGraph;
 
+        const auto failSource = [&](const Uuid        &uuid,
+                                    bool               isRequested,
+                                    const std::string &reason,
+                                    const std::string &reportMsg,
+                                    bool               emitCallback = true) {
+            failedSources.insert(uuid);
+            failureReasons[uuid] = reason;
+            if (isRequested) {
+                report.failedCount++;
+                if (!reportMsg.empty()) {
+                    report.errors.push_back(reportMsg);
+                }
+                if (emitCallback && options.onSourceFinished) {
+                    options.onSourceFinished(uuid, target, false, false, reason);
+                }
+                deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, reason});
+            }
+        };
+
         // BFS closure expansion over upstreamProducts only (upstreamSources are raw source bytes hashed in extraInputSha256).
         std::unordered_set<Uuid> closureSet = requestedSet;
         std::deque<Uuid>         bfsQueue(selected.begin(), selected.end());
@@ -708,32 +703,14 @@ namespace sky {
             if (!src || !builder) {
                 const std::string err = !src ? ("Upstream build dependency source is not registered: " + uuid.ToString())
                                              : ("No registered AssetBuilder for build dependency: " + src->path.GetStr());
-                failedSources.insert(uuid);
-                failureReasons[uuid] = err;
-                if (isRequested) {
-                    report.failedCount++;
-                    report.errors.push_back(err);
-                    if (options.onSourceFinished) {
-                        options.onSourceFinished(uuid, target, false, false, err);
-                    }
-                    deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, err});
-                }
+                failSource(uuid, isRequested, err, err);
                 continue;
             }
 
             std::shared_ptr<SourceSnapshot> snap;
             std::string                     snapErr;
             if (const auto status = CaptureSourceSnapshot(db, builder, uuid, fileCache, snap, snapErr); !status) {
-                failedSources.insert(uuid);
-                failureReasons[uuid] = snapErr;
-                if (isRequested) {
-                    report.failedCount++;
-                    report.errors.push_back(src->path.GetStr() + ": " + snapErr);
-                    if (options.onSourceFinished) {
-                        options.onSourceFinished(uuid, target, false, false, snapErr);
-                    }
-                    deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, snapErr});
-                }
+                failSource(uuid, isRequested, snapErr, src->path.GetStr() + ": " + snapErr);
                 continue;
             }
             sourceBuilders[uuid] = builder;
@@ -770,15 +747,7 @@ namespace sky {
             report.cycleNodes          = cycleNodes;
             report.errors.push_back(cycleErr);
             for (const auto &node : cycleNodes) {
-                failedSources.insert(node);
-                failureReasons[node] = cycleErr;
-                if (requestedSet.contains(node)) {
-                    report.failedCount++;
-                    if (options.onSourceFinished) {
-                        options.onSourceFinished(node, target, false, false, cycleErr);
-                    }
-                    deferredEvents.push_back({node, AssetBuildRetCode::FAILED, cycleErr});
-                }
+                failSource(node, requestedSet.contains(node), cycleErr, {});
             }
         }
 
@@ -793,6 +762,19 @@ namespace sky {
         std::vector<Uuid>                           deactivatedChildren;
         std::unordered_map<Uuid, std::string>       computedCookKeys;
         const auto                                  configRevCounter = builders.GetConfigRevisionCounter();
+
+        const auto recordProducts = [&](const Uuid                                 &ownerUuid,
+                                        const FilePath                             &sourcePath,
+                                        const std::string                          &cookKey,
+                                        const std::vector<AssetDdcProductRecord>   &products) {
+            computedCookKeys[ownerUuid] = cookKey;
+            for (const auto &prod : products) {
+                std::string livePath      = ResolveLiveCatalogPath(db, ownerUuid, prod.uuid, sourcePath);
+                catalogEntries[prod.uuid] = ToCatalogEntry(prod, std::move(livePath), cookKey);
+                activeProducts.insert(prod.uuid);
+                materializedUuids.push_back(prod.uuid);
+            }
+        };
 
         struct WaveJob {
             Uuid                               uuid;
@@ -831,32 +813,14 @@ namespace sky {
                     if (const auto rIt = failureReasons.find(failedUpstream); rIt != failureReasons.end() && !rIt->second.empty()) {
                         depErr += " (" + rIt->second + ")";
                     }
-                    failedSources.insert(uuid);
-                    failureReasons[uuid] = depErr;
-                    if (isRequested) {
-                        report.failedCount++;
-                        report.errors.push_back(snap->source->path.GetStr() + ": " + depErr);
-                        if (options.onSourceFinished) {
-                            options.onSourceFinished(uuid, target, false, false, depErr);
-                        }
-                        deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, depErr});
-                    }
+                    failSource(uuid, isRequested, depErr, snap->source->path.GetStr() + ": " + depErr);
                     continue;
                 }
 
                 Any         resolvedSettings;
                 std::string settingsErr;
                 if (!builder->ResolveSettings(cookCfg, target, snap->cookJson, resolvedSettings, settingsErr)) {
-                    failedSources.insert(uuid);
-                    failureReasons[uuid] = settingsErr;
-                    if (isRequested) {
-                        report.failedCount++;
-                        report.errors.push_back(snap->source->path.GetStr() + ": " + settingsErr);
-                        if (options.onSourceFinished) {
-                            options.onSourceFinished(uuid, target, false, false, settingsErr);
-                        }
-                        deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, settingsErr});
-                    }
+                    failSource(uuid, isRequested, settingsErr, snap->source->path.GetStr() + ": " + settingsErr);
                     continue;
                 }
 
@@ -887,16 +851,7 @@ namespace sky {
                         const auto dk = computedCookKeys.find(depOwner);
                         if (dk == computedCookKeys.end()) {
                             const std::string depErr = "Upstream build dependency cookKey unavailable: " + depOwner.ToString();
-                            failedSources.insert(uuid);
-                            failureReasons[uuid] = depErr;
-                            if (isRequested) {
-                                report.failedCount++;
-                                report.errors.push_back(snap->source->path.GetStr() + ": " + depErr);
-                                if (options.onSourceFinished) {
-                                    options.onSourceFinished(uuid, target, false, false, depErr);
-                                }
-                                deferredEvents.push_back({uuid, AssetBuildRetCode::FAILED, depErr});
-                            }
+                            failSource(uuid, isRequested, depErr, snap->source->path.GetStr() + ": " + depErr);
                             missingDepKey = true;
                             break;
                         }
@@ -941,13 +896,7 @@ namespace sky {
                         }
                     }
                     if (ok) {
-                        computedCookKeys[uuid] = cookKey;
-                        for (const auto &prod : hitEntry.products) {
-                            std::string livePath      = ResolveLiveCatalogPath(db, uuid, prod.uuid, snap->source->path);
-                            catalogEntries[prod.uuid] = ToCatalogEntry(prod, std::move(livePath), cookKey);
-                            activeProducts.insert(prod.uuid);
-                            materializedUuids.push_back(prod.uuid);
-                        }
+                        recordProducts(uuid, snap->source->path, cookKey, hitEntry.products);
                         if (hitEntry.hasGeneratedManifest) {
                             for (const auto &rec : hitEntry.generatedRecords) {
                                 if (!rec.active && rec.uuid != uuid) {
@@ -1010,13 +959,7 @@ namespace sky {
                         (void)ddc.Store(ddcEntry, blobs);
                         {
                             std::lock_guard lock(stateMutex);
-                            computedCookKeys[job.uuid] = job.cookKey;
-                            for (const auto &prod : ddcEntry.products) {
-                                std::string livePath      = ResolveLiveCatalogPath(db, job.uuid, prod.uuid, job.snapshot->source->path);
-                                catalogEntries[prod.uuid] = ToCatalogEntry(prod, std::move(livePath), job.cookKey);
-                                activeProducts.insert(prod.uuid);
-                                materializedUuids.push_back(prod.uuid);
-                            }
+                            recordProducts(job.uuid, job.snapshot->source->path, job.cookKey, ddcEntry.products);
                             for (const auto &dead : deactivated) {
                                 deactivatedChildren.push_back(dead);
                             }
@@ -1040,13 +983,7 @@ namespace sky {
 
                 {
                     std::lock_guard lock(stateMutex);
-                    failedSources.insert(job.uuid);
-                    failureReasons[job.uuid] = res.error;
-                    if (job.isRequested) {
-                        report.failedCount++;
-                        report.errors.push_back(job.snapshot->source->path.GetStr() + ": " + res.error);
-                        deferredEvents.push_back({job.uuid, AssetBuildRetCode::FAILED, res.error});
-                    }
+                    failSource(job.uuid, job.isRequested, res.error, job.snapshot->source->path.GetStr() + ": " + res.error, false);
                 }
                 if (job.isRequested && options.onSourceFinished) {
                     options.onSourceFinished(job.uuid, target, false, false, res.error);
@@ -1058,16 +995,20 @@ namespace sky {
             std::condition_variable doneCv;
             std::atomic<size_t>     remainingHelpers{helperCount};
 
+            const auto drainQueue = [&nextIndex, &misses, &runJob]() {
+                while (true) {
+                    const size_t idx = nextIndex.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx >= misses.size()) {
+                        break;
+                    }
+                    runJob(idx);
+                }
+            };
+
             for (size_t h = 0; h < helperCount; ++h) {
                 const std::string taskKey = "cook-wave#" + target + "#" + Uuid::Create().ToString();
-                AssetExecutor::Get()->PushCookTask(taskKey, [&nextIndex, &misses, &runJob, &doneMutex, &doneCv, &remainingHelpers]() {
-                    while (true) {
-                        const size_t idx = nextIndex.fetch_add(1, std::memory_order_acq_rel);
-                        if (idx >= misses.size()) {
-                            break;
-                        }
-                        runJob(idx);
-                    }
+                AssetExecutor::Get()->PushCookTask(taskKey, [&drainQueue, &doneMutex, &doneCv, &remainingHelpers]() {
+                    drainQueue();
                     if (remainingHelpers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         std::lock_guard lock(doneMutex);
                         doneCv.notify_all();
@@ -1075,13 +1016,7 @@ namespace sky {
                 });
             }
 
-            while (true) {
-                const size_t idx = nextIndex.fetch_add(1, std::memory_order_acq_rel);
-                if (idx >= misses.size()) {
-                    break;
-                }
-                runJob(idx);
-            }
+            drainQueue();
 
             if (helperCount > 0) {
                 std::unique_lock lock(doneMutex);

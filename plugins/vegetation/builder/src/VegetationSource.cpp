@@ -14,14 +14,6 @@
 namespace sky::vegetation {
 
     namespace {
-        constexpr uint32_t MAX_VEGETATION_EXCLUSION_BOXES     = 65536;
-        constexpr uint32_t MAX_VEGETATION_EXCLUSION_CORRIDORS = 16384;
-        constexpr uint32_t MAX_VEGETATION_CORRIDOR_POINTS     = 65536;
-        constexpr uint32_t MAX_VEGETATION_BIOMES              = 1024;
-        constexpr uint32_t MAX_VEGETATION_SPECIES             = 1024;
-        constexpr uint32_t MAX_VEGETATION_DENSITY_MAPS        = 4096;
-        constexpr uint32_t MAX_VEGETATION_INSTANCES           = 4U * 1024U * 1024U;
-
         bool ValidateSourceBounds(const VegetationSourceData &data, std::string &error)
         {
             if (data.config.exclusion.boxes.size() > MAX_VEGETATION_EXCLUSION_BOXES) {

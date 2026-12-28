@@ -22,6 +22,14 @@ namespace sky {
 
 namespace sky::vegetation {
 
+    inline constexpr uint32_t MAX_VEGETATION_EXCLUSION_BOXES     = 65536;
+    inline constexpr uint32_t MAX_VEGETATION_EXCLUSION_CORRIDORS = 16384;
+    inline constexpr uint32_t MAX_VEGETATION_CORRIDOR_POINTS     = 65536;
+    inline constexpr uint32_t MAX_VEGETATION_BIOMES              = 1024;
+    inline constexpr uint32_t MAX_VEGETATION_SPECIES             = 1024;
+    inline constexpr uint32_t MAX_VEGETATION_DENSITY_MAPS        = 4096;
+    inline constexpr uint32_t MAX_VEGETATION_INSTANCES           = 4U * 1024U * 1024U;
+
     // World-space density (distribution) map payload (transient authoring/in-memory form).
     struct VegetationDensityMap {
         Vector3              origin;

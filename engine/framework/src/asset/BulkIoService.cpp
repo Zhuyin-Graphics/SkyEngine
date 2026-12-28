@@ -7,6 +7,7 @@
 #include <core/file/FileTransaction.h>
 #include <core/logger/Logger.h>
 #include <core/util/String.h>
+#include <core/util/Uuid.h>
 #include <framework/asset/AssetExecutor.h>
 
 #include <algorithm>
@@ -32,34 +33,6 @@ namespace sky {
             case BulkIoPriority::END: break;
             }
             return 1;
-        }
-
-        std::string MakeSessionId()
-        {
-            static constexpr char HEX[] = "0123456789abcdef";
-            const Uuid            id    = Uuid::Create();
-            std::string           out;
-            out.reserve(16u);
-            for (size_t i = 0; i < 8u; ++i) {
-                out.push_back(HEX[(id.data[i] >> 4u) & 0x0Fu]);
-                out.push_back(HEX[id.data[i] & 0x0Fu]);
-            }
-            return out;
-        }
-
-        bool IsLowerHex16(std::string_view value) noexcept
-        {
-            if (value.size() != 16u) {
-                return false;
-            }
-            for (const char ch : value) {
-                const bool digit = ch >= '0' && ch <= '9';
-                const bool hex   = ch >= 'a' && ch <= 'f';
-                if (!digit && !hex) {
-                    return false;
-                }
-            }
-            return true;
         }
 
         bool ParseUint64Digits(std::string_view digits, uint64_t &outId) noexcept
@@ -96,7 +69,7 @@ namespace sky {
             const std::string_view uuidPart    = stem.substr(0, 36u);
             const std::string_view sessionPart = stem.substr(37u, 16u);
             const std::string_view idPart      = stem.substr(marker + 2u);
-            if (stem[36u] != '.' || !Uuid::IsCanonicalString(uuidPart) || !IsLowerHex16(sessionPart)) {
+            if (stem[36u] != '.' || !Uuid::IsCanonicalString(uuidPart) || !IsLowerHex(sessionPart, 16u)) {
                 return false;
             }
             if (!ParseUint64Digits(idPart, outId)) {
@@ -125,7 +98,7 @@ namespace sky {
                 return false;
             }
             const std::string_view sessionPart = fileName.substr(0, 16u);
-            if (!IsLowerHex16(sessionPart)) {
+            if (!IsLowerHex(sessionPart, 16u)) {
                 return false;
             }
             outSessionId.assign(sessionPart);
@@ -283,7 +256,7 @@ namespace sky {
             return false;
         }
 
-        const std::string           candidateId  = MakeSessionId();
+        const std::string           candidateId  = MakeShortHexToken(8);
         const std::string           lockRelPath  = std::string(BULK_SESSIONS_DIRNAME) + "/" + candidateId + ".lock";
         const FilePath              lockFullPath(genDirPath / BULK_SESSIONS_DIRNAME / (candidateId + ".lock"));
         FileLockPtr                 candidateLock;

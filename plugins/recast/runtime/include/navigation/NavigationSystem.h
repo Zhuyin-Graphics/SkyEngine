@@ -85,10 +85,28 @@ namespace sky::ai {
         void   OnWorldReset(World &world) override;
         void   Tick(float time) override;
         void   CancelQueries();
+        void   ClearStreamingState();
+        bool   PrepareStreamingSession(const NaviMeshData &data);
+        bool   IsStreamingActive() const;
         void   UpdateStreaming();
         void   SyncOffMeshLinksToMesh();
         void   EnsureCrowd();
         double TileDistanceSquared(uint64_t key) const;
+        template <typename Fn>
+        void ForEachAvailableTileKey(bool useBulk, Fn &&fn) const
+        {
+            if (useBulk) {
+                for (const auto &[key, layers] : availableBulkTiles) {
+                    (void)layers;
+                    fn(key);
+                }
+            } else {
+                for (const auto &[key, layers] : availableTiles) {
+                    (void)layers;
+                    fn(key);
+                }
+            }
+        }
         struct TileRetry {
             uint32_t failures       = 0;
             uint32_t ticksRemaining = 0;

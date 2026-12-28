@@ -21,6 +21,8 @@
 #include <framework/asset/BulkIoService.h>
 #include <framework/serialization/BinaryArchive.h>
 
+#include "CoreTestHelpers.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -30,7 +32,9 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -39,26 +43,6 @@ using namespace sky;
 using namespace sky::aurora;
 
 namespace {
-
-    struct TempDirGuard {
-        std::filesystem::path root;
-
-        explicit TempDirGuard(const char *prefix)
-            : root(std::filesystem::temp_directory_path() / (std::string(prefix) + Uuid::Create().ToString()))
-        {
-            std::error_code ec;
-            std::filesystem::create_directories(root, ec);
-        }
-
-        ~TempDirGuard()
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(root, ec);
-        }
-
-        TempDirGuard(const TempDirGuard &)            = delete;
-        TempDirGuard &operator=(const TempDirGuard &) = delete;
-    };
 
     MeshAssetData MakeValidMeshAssetData(uint64_t &outTotalBulk)
     {
@@ -115,18 +99,6 @@ namespace {
         EXPECT_TRUE(out.IsValid());
         const auto *raw = reinterpret_cast<const uint8_t *>(mem.Data());
         return std::vector<uint8_t>(raw, raw + mem.Size());
-    }
-
-    bool FindFirstDiffOffset(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, size_t &outOffset)
-    {
-        const size_t minLen = std::min(a.size(), b.size());
-        for (size_t i = 0; i < minLen; ++i) {
-            if (a[i] != b[i]) {
-                outOffset = i;
-                return true;
-            }
-        }
-        return false;
     }
 
     void ExpectMeshStateUnchanged(const MeshAssetData &actual, const MeshAssetData &expected)
@@ -265,10 +237,19 @@ namespace {
             AssetExecutor::Get()->WaitForAll();
             AssetManager::Get()->ResetRuntimeState();
             BulkIoService::Get()->EvictAllHandles();
+            tempDir_.reset();
         }
 
-        std::shared_ptr<Asset<Texture>> PublishAndLoadTexture(const TempDirGuard         &dir,
-                                                              const std::string          &bundleKey,
+        const sky_test::ScopedTempDir &CreateTempDir(std::string_view prefix)
+        {
+            tempDir_.emplace(prefix);
+            return *tempDir_;
+        }
+
+        std::optional<sky_test::ScopedTempDir> tempDir_;
+
+        std::shared_ptr<Asset<Texture>> PublishAndLoadTexture(const sky_test::ScopedTempDir &dir,
+                                                              const std::string             &bundleKey,
                                                               const Uuid                 &texId,
                                                               PixelFormat                 format,
                                                               uint32_t                    width,
@@ -550,7 +531,7 @@ TEST(AuroraMeshLoadStagingBlindTest, OversizedCountsAndInvalidPayloadsPreservePr
     const auto patchArrayCountAndVerify = [&](MeshAssetData clearedCopy, const char *label) {
         const auto altBytes = SerializeMeshData(clearedCopy);
         size_t     diffOff  = 0;
-        ASSERT_TRUE(FindFirstDiffOffset(validBytes, altBytes, diffOff)) << label;
+        ASSERT_TRUE(sky_test::FindFirstDiffOffset(validBytes, altBytes, diffOff)) << label;
         ASSERT_LE(diffOff + sizeof(uint32_t), altBytes.size()) << label;
 
         auto patched = altBytes;
@@ -749,7 +730,7 @@ TEST(AuroraImageValidateBulkBlindTest, AssetHandlerValidateProductBulkDelegatesT
 
 TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkForSiblingAndInvalidateSync)
 {
-    const TempDirGuard         dir("sky_aurora_resident_sync_");
+    const auto                &dir    = CreateTempDir("sky_aurora_resident_sync");
     const Uuid                 texId  = Uuid::Create();
     const std::vector<uint8_t> pixels = {
         0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF,
@@ -822,7 +803,7 @@ TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkF
 
 TEST_F(AuroraTextureBulkSessionFixture, ResidentEventPreservesSharedTextureBulkInAsyncModeAndMultiUsage)
 {
-    const TempDirGuard dir("sky_aurora_resident_async_");
+    const auto &dir   = CreateTempDir("sky_aurora_resident_async");
     const Uuid         texId = Uuid::Create();
     // 2x2 RGBA16_SFLOAT (32 bytes) supports both MATERIAL and ENVIRONMENT 2D LUT usages.
     std::vector<uint8_t> pixels(32);

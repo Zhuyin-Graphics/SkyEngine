@@ -175,6 +175,18 @@ namespace sky {
             writer.EndArray();
             return true;
         }
+
+        std::vector<std::string> FilterEntries(const std::vector<ProjectEntryRef> &entries, bool wantEnabled)
+        {
+            std::vector<std::string> result;
+            result.reserve(entries.size());
+            for (const auto &entry : entries) {
+                if (entry.enabled == wantEnabled) {
+                    result.push_back(entry.id);
+                }
+            }
+            return result;
+        }
     } // namespace
 
     std::string ProjectDescriptor::Dir() const
@@ -199,37 +211,17 @@ namespace sky {
 
     std::vector<std::string> ProjectDescriptor::EnabledModules() const
     {
-        std::vector<std::string> result;
-        result.reserve(modules.size());
-        for (const auto &entry : modules) {
-            if (entry.enabled) {
-                result.push_back(entry.id);
-            }
-        }
-        return result;
+        return FilterEntries(modules, true);
     }
 
     std::vector<std::string> ProjectDescriptor::EnabledPlugins() const
     {
-        std::vector<std::string> result;
-        result.reserve(plugins.size());
-        for (const auto &entry : plugins) {
-            if (entry.enabled) {
-                result.push_back(entry.id);
-            }
-        }
-        return result;
+        return FilterEntries(plugins, true);
     }
 
     std::vector<std::string> ProjectDescriptor::DisabledPlugins() const
     {
-        std::vector<std::string> result;
-        for (const auto &entry : plugins) {
-            if (!entry.enabled) {
-                result.push_back(entry.id);
-            }
-        }
-        return result;
+        return FilterEntries(plugins, false);
     }
 
     bool ProjectDescriptor::Read(const std::string &skyprojPath)

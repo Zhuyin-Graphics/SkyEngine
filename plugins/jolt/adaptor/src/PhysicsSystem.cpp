@@ -14,9 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <core/logger/Logger.h>
-#include <core/math/MathUtil.h>
 #include <core/profile/Profiler.h>
-#include <cstring>
 
 namespace sky::phy {
 

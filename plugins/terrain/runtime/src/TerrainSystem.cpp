@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 
 namespace sky::terrain {
@@ -46,7 +45,7 @@ namespace sky::terrain {
         }
     }
 
-    bool TerrainSystem::Setup(const TerrainAssetData &data)
+    void TerrainSystem::CancelPendingAndBumpGeneration()
     {
         for (auto &entry : pendingLoads) {
             entry.second->ResetTask();
@@ -54,17 +53,22 @@ namespace sky::terrain {
         for (auto &entry : pendingGenerates) {
             entry.second->ResetTask();
         }
+        pendingLoads.clear();
+        pendingGenerates.clear();
+        failedLoads.clear();
+        ++assetGeneration;
+    }
+
+    bool TerrainSystem::Setup(const TerrainAssetData &data)
+    {
+        CancelPendingAndBumpGeneration();
         field.Clear();
         loadedTiles.clear();
         loadedLodData.clear();
-        pendingLoads.clear();
-        failedLoads.clear();
-        ++assetGeneration;
         sourceAsset.reset();
         availableTiles.clear();
         availableBulkTiles.clear();
         generatedTiles.clear();
-        pendingGenerates.clear();
         renderPendingAdded.clear();
         renderPendingRemoved.clear();
         renderResetPending = true;
@@ -108,16 +112,7 @@ namespace sky::terrain {
 
     void TerrainSystem::OnTerrainChanged()
     {
-        for (auto &entry : pendingLoads) {
-            entry.second->ResetTask();
-        }
-        for (auto &entry : pendingGenerates) {
-            entry.second->ResetTask();
-        }
-        pendingLoads.clear();
-        pendingGenerates.clear();
-        failedLoads.clear();
-        ++assetGeneration;
+        CancelPendingAndBumpGeneration();
         for (const auto &key : loadedTiles) {
             pendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
             renderPendingRemoved.push_back(TerrainTileLodRef{key.coord, key.lod});
@@ -381,16 +376,7 @@ namespace sky::terrain {
         float minH = std::numeric_limits<float>::max();
         float maxH = std::numeric_limits<float>::lowest();
         for (uint32_t i = 0; i < vertCount; ++i) {
-            float h = 0.f;
-            if (meta.heightFormat == TerrainHeightFormat::R16_UNORM) {
-                uint16_t raw = 0u;
-                std::memcpy(&raw, payload.height.data() + static_cast<size_t>(i) * sizeof(uint16_t), sizeof(uint16_t));
-                h = (static_cast<float>(raw) / 65535.f) * meta.heightScale + meta.heightOffset;
-            } else {
-                float raw = 0.f;
-                std::memcpy(&raw, payload.height.data() + static_cast<size_t>(i) * sizeof(float), sizeof(float));
-                h = raw * meta.heightScale + meta.heightOffset;
-            }
+            const float h      = DecodeHeightSample(meta, payload.height.data(), i);
             outData.heights[i] = h;
             minH               = std::min(minH, h);
             maxH               = std::max(maxH, h);
@@ -617,16 +603,7 @@ namespace sky::terrain {
         }
         lastSubmittedSink = nullptr;
         attachedWorld     = nullptr;
-        for (auto &entry : pendingLoads) {
-            entry.second->ResetTask();
-        }
-        for (auto &entry : pendingGenerates) {
-            entry.second->ResetTask();
-        }
-        pendingLoads.clear();
-        pendingGenerates.clear();
-        failedLoads.clear();
-        ++assetGeneration;
+        CancelPendingAndBumpGeneration();
         loadedTiles.clear();
         loadedLodData.clear();
         renderPendingAdded.clear();

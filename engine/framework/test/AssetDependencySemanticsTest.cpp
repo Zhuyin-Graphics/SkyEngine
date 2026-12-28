@@ -3,6 +3,8 @@
 // terminal publication ordering, reverse-dependency pruning, and AsyncAssetSlot contracts.
 //
 
+#include "FrameworkTestHelpers.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -27,34 +29,6 @@
 using namespace sky;
 
 namespace {
-
-    struct SyncGate {
-        std::mutex              mutex;
-        std::condition_variable cv;
-        bool                    entered  = false;
-        bool                    released = false;
-
-        void NotifyEnteredAndWait()
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            entered = true;
-            cv.notify_all();
-            cv.wait_for(lock, std::chrono::seconds(5), [this] { return released; });
-        }
-
-        bool WaitUntilEntered()
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            return cv.wait_for(lock, std::chrono::seconds(5), [this] { return entered; });
-        }
-
-        void Release()
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            released = true;
-            cv.notify_all();
-        }
-    };
 
     struct SemanticsPayloadData {
         uint32_t value = 0;
@@ -93,7 +67,7 @@ namespace {
         std::mutex                                  mutex;
         std::unordered_map<Uuid, uint32_t>          decodeCounts;
         std::unordered_set<Uuid>                    failUuids;
-        std::unordered_map<Uuid, std::shared_ptr<SyncGate>> decodeGates;
+        std::unordered_map<Uuid, std::shared_ptr<sky_test::SyncGate>> decodeGates;
         std::atomic<bool>                           failAll{false};
 
         AssetPtr CreateAsset() override
@@ -116,7 +90,7 @@ namespace {
                 return false;
             }
             const Uuid id = asset->GetUuid();
-            std::shared_ptr<SyncGate> gate;
+            std::shared_ptr<sky_test::SyncGate> gate;
             bool                      shouldFail = failAll.load(std::memory_order_acquire);
             if (id) {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -167,89 +141,6 @@ namespace {
             }
             std::static_pointer_cast<Asset<OtherPayload>>(asset)->Data().tag = val;
             return true;
-        }
-    };
-
-    class SemanticsTestBuilder final : public AssetBuilder {
-    public:
-        std::atomic<uint32_t>                                              requests{0};
-        std::mutex                                                         mutex;
-        std::function<void(const AssetBuildRequest &, AssetBuildResult &)> onRequest;
-
-        const std::vector<std::string> &GetExtensions() const override
-        {
-            static const std::vector<std::string> exts{".stest"};
-            return exts;
-        }
-        std::string_view QueryType(const std::string &) const override
-        {
-            return AssetTraits<SemanticsPayload>::ASSET_TYPE;
-        }
-        void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
-        {
-            requests.fetch_add(1, std::memory_order_acq_rel);
-            std::function<void(const AssetBuildRequest &, AssetBuildResult &)> fn;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                fn = onRequest;
-            }
-            if (fn) {
-                fn(request, result);
-            } else {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "semantics test cook rejected";
-            }
-        }
-    };
-
-    struct ScopedSemanticsCookEnv {
-        AssetDataBase        *db = AssetDataBase::Get();
-        AssetBuilderManager  *bm = AssetBuilderManager::Get();
-        FileSystemPtr         prevWorkFs;
-        NativeFileSystemPtr   prevEngineFs;
-        FileSystemPtr         prevLockFs;
-        CookConfig            prevCookCfg;
-        SemanticsTestBuilder *builder = nullptr;
-
-        explicit ScopedSemanticsCookEnv(const std::filesystem::path &root)
-        {
-            prevWorkFs   = db->GetWorkSpaceFs();
-            prevEngineFs = db->GetEngineFs();
-            prevLockFs   = db->GetLockFileSystem();
-            prevCookCfg  = bm->GetCookConfig();
-
-            std::error_code ec;
-            std::filesystem::create_directories(root / "src", ec);
-            std::filesystem::create_directories(root / "locks", ec);
-            db->Reset();
-            db->SetEngineFs({});
-            db->SetLockFileSystem(new NativeFileSystem(FilePath(root / "locks")));
-            db->SetWorkSpaceFs(new NativeFileSystem(FilePath(root / "src")));
-
-            CookConfig cfg;
-            (void)cfg.Parse(R"({"targets":{"test":{}}})");
-            cfg.SetActivePlatform("test");
-            bm->SetCookConfig(std::move(cfg));
-
-            builder = new SemanticsTestBuilder();
-            bm->RegisterBuilder(builder);
-        }
-
-        ~ScopedSemanticsCookEnv()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            bm->UnRegisterBuilder(builder);
-            bm->SetCookConfig(std::move(prevCookCfg));
-            db->Reset();
-            db->SetLockFileSystem(prevLockFs);
-            db->SetEngineFs(prevEngineFs);
-            db->SetWorkSpaceFs(prevWorkFs);
-        }
-
-        bool AddSource(const Uuid &id, const std::string &name, const GeneratedAssetManifest &gen = {})
-        {
-            const std::array<uint8_t, 2> bytes{'o', 'k'};
-            return static_cast<bool>(db->RestoreAsset("workspace", FilePath(name), id, bytes, {}, gen));
         }
     };
 
@@ -325,7 +216,7 @@ TEST_F(AssetDependencySemanticsTest, SingleAssetFastFailAndSlowFailProduceIdenti
         const Uuid id = Uuid::Create();
         ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, id, 42), "test"));
 
-        auto gate = std::make_shared<SyncGate>();
+        auto gate = std::make_shared<sky_test::SyncGate>();
         {
             std::lock_guard<std::mutex> lock(handler->mutex);
             handler->failUuids.insert(id);
@@ -402,7 +293,7 @@ TEST_F(AssetDependencySemanticsTest, ClosureMultiDepFirstFailsWhileSecondBlocked
     ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, dep2Id, 2), "test"));
     ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, rootId, 10, {dep1Id, dep2Id}), "test"));
 
-    auto dep2Gate = std::make_shared<SyncGate>();
+    auto dep2Gate = std::make_shared<sky_test::SyncGate>();
     {
         std::lock_guard<std::mutex> lock(handler->mutex);
         handler->failUuids.insert(dep1Id);
@@ -439,7 +330,7 @@ TEST_F(AssetDependencySemanticsTest, CallerDropsAssetMidDecodeCompletesBarrierWi
 
     const Uuid id = Uuid::Create();
     ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, id, 77), "test"));
-    auto gate = std::make_shared<SyncGate>();
+    auto gate = std::make_shared<sky_test::SyncGate>();
     {
         std::lock_guard<std::mutex> lock(handler->mutex);
         handler->decodeGates[id] = gate;
@@ -579,7 +470,7 @@ TEST_F(AssetDependencySemanticsTest, ConcurrentLoadSameUuidCoalescesIntoSingleDe
 
     const Uuid id = Uuid::Create();
     ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, id, 314), "test"));
-    auto gate = std::make_shared<SyncGate>();
+    auto gate = std::make_shared<sky_test::SyncGate>();
     {
         std::lock_guard<std::mutex> lock(handler->mutex);
         handler->decodeGates[id] = gate;
@@ -633,7 +524,7 @@ TEST_F(AssetDependencySemanticsTest, ConcurrentRetryAfterFailureCoalescesCleanly
     failed->BlockUntilLoaded();
     ASSERT_EQ(failed->GetStatus(), AssetBase::Status::FAILED);
 
-    auto gate = std::make_shared<SyncGate>();
+    auto gate = std::make_shared<sky_test::SyncGate>();
     {
         std::lock_guard<std::mutex> lock(handler->mutex);
         handler->failUuids.erase(id);
@@ -763,7 +654,7 @@ TEST_F(AssetDependencySemanticsTest, StructuredErrorTaxonomyDistinguishesAllFail
 {
     AssetManager manager;
     SetupManager(manager);
-    ScopedSemanticsCookEnv env(root / "taxonomy-env");
+    sky_test::ScopedTestCookEnv env(root / "taxonomy-env", ".stest", std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE));
     manager.SetSourceCatalog(env.db);
 
     // 1. InvalidUuid
@@ -849,7 +740,7 @@ TEST_F(AssetDependencySemanticsTest, OnDemandCookAndConcurrentProductSaveRaceRes
 {
     AssetManager manager;
     SetupManager(manager);
-    ScopedSemanticsCookEnv env(root / "race-env");
+    sky_test::ScopedTestCookEnv env(root / "race-env", ".stest", std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE));
     const Uuid             id = Uuid::Create();
     ASSERT_TRUE(env.AddSource(id, "race.stest"));
     manager.SetSourceCatalog(env.db);
@@ -927,7 +818,7 @@ TEST_F(AssetDependencySemanticsTest, HotReloadWhileOldDecodeInFlightPreservesGen
     const Uuid id = Uuid::Create();
     ASSERT_TRUE(manager.SaveAsset(MakeProduct(manager, id, 101), "test"));
 
-    auto gateV1 = std::make_shared<SyncGate>();
+    auto gateV1 = std::make_shared<sky_test::SyncGate>();
     {
         std::lock_guard<std::mutex> lock(handler->mutex);
         handler->decodeGates[id] = gateV1;
@@ -967,7 +858,7 @@ TEST_F(AssetDependencySemanticsTest, AsyncAssetSlotDefaultsToProductsOnlyChecksT
     manager->RegisterAssetHandler(AssetTraits<OtherPayload>::ASSET_TYPE, new OtherSemanticsHandler());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "test"));
 
-    ScopedSemanticsCookEnv env(root / "slot-env");
+    sky_test::ScopedTestCookEnv env(root / "slot-env", ".stest", std::string(AssetTraits<SemanticsPayload>::ASSET_TYPE));
     const Uuid             missingId = Uuid::Create();
     ASSERT_TRUE(env.AddSource(missingId, "missing.stest"));
     manager->SetSourceCatalog(env.db);

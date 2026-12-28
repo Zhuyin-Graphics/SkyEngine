@@ -23,38 +23,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apple_distribution as _apple
 from apple_distribution import (
-    ENV_APPLE,
-    IOS_ORIENTATIONS,
-    apple_archive_application,
     apple_build_configuration,
-    apple_credentials,
-    apple_distribution_command,
-    apple_distribution_failed,
-    apple_executable_directory,
-    apple_export_options,
     apple_export_versions,
-    apple_resource_directory,
     apple_resource_inventory,
     find_apple_app,
     prepare_macos_metadata,
-    retire_apple_archive_products,
-    retire_apple_distribution,
     retire_legacy_macos_resources,
     zip_bundle,
 )
 from module_resources import stage as stage_module_sources
 from package_gates import (
     HARMONYOS_SHIPPING_LIB_EXCLUDES,
-    PKG_FORMAT_VERSION,
     PKG_META_NAME,
+    env_or,
     is_forbidden_shipping_path,
+    is_macos_bundle_subdir,
     is_pkg_mode,
-    iter_pkg_files,
+    print_line,
     strip_development_resources,
     validate_android_apk,
     validate_directory_delivery,
     validate_harmonyos_hap,
-    validate_package_meta_bytes,
     validate_pkg_preset,
 )
 
@@ -132,15 +121,6 @@ def substitute_text(text, tokens):
     return text
 
 
-def _print_line(text, file=None):
-    stream = sys.stdout if file is None else file
-    try:
-        print(text, file=stream)
-    except UnicodeEncodeError:
-        encoding = getattr(stream, 'encoding', None) or 'ascii'
-        print(text.encode(encoding, errors='replace').decode(encoding), file=stream)
-
-
 def instantiate_template(template_dir, out_dir, tokens):
     if not template_dir.is_dir():
         raise SystemExit('模板目录不存在: {}'.format(template_dir))
@@ -157,7 +137,7 @@ def instantiate_template(template_dir, out_dir, tokens):
         dst.write_bytes(data)
         if dst.name == 'gradlew':
             dst.chmod(dst.stat().st_mode | 0o111)
-    _print_line('生成: {}'.format(out_dir))
+    print_line('生成: {}'.format(out_dir))
 
 
 def load_json(path, default=None):
@@ -198,10 +178,6 @@ def find_preset(project_dir, name):
                 merged['cacheVariables'] = {**defaults['cacheVariables'], **preset['cacheVariables']}
             return merged
     raise SystemExit('未找到导出预设: {} (于 {})'.format(name, Path(project_dir) / 'export_presets.json'))
-
-
-def env_or(value, env_name):
-    return os.environ.get(env_name) or value or ''
 
 
 def android_credentials(credentials, keystore_name):
@@ -326,10 +302,6 @@ def prepare_ios_orientation(project_dir, preset, tokens=None):
     return _apple.prepare_ios_orientation(project_dir, preset, preset_orientation, tokens=tokens)
 
 
-def verify_apple_distribution_app(app, preset, tokens, receipt, output, phase, team):
-    return _apple.verify_apple_distribution_app(app, preset, tokens, receipt, output, phase, team, development_preset, load_json)
-
-
 def cmd_apple_distribute(args):
     return _apple.run_apple_distribute(
         args,
@@ -452,7 +424,7 @@ def package_android(out_dir, tokens, variant, preset=None):
         env['SKY_ANDROID_STORE_PASSWORD'] = tokens['{{ANDROID_STORE_PASSWORD}}']
     if tokens.get('{{ANDROID_KEY_PASSWORD}}'):
         env['SKY_ANDROID_KEY_PASSWORD'] = tokens['{{ANDROID_KEY_PASSWORD}}']
-    _print_line('构建: {}'.format(' '.join(cmd)))
+    print_line('构建: {}'.format(' '.join(cmd)))
     result = subprocess.run(cmd, env=env)
     if result.returncode != 0:
         raise SystemExit('gradle 构建失败 (exit {})'.format(result.returncode))
@@ -465,7 +437,7 @@ def package_android(out_dir, tokens, variant, preset=None):
         validate_android_apk(apk, pkg_mode=is_pkg_mode(preset, dev), shipping=not dev)
     dest = out_dir / '{}-{}.apk'.format(tokens['{{PROJECT_NAME}}'], variant)
     shutil.copy2(apk, dest)
-    _print_line('产物: {}'.format(dest))
+    print_line('产物: {}'.format(dest))
     return dest
 
 
@@ -493,7 +465,7 @@ def package_harmonyos(out_dir, preset, tokens):
                            pkg_mode=is_pkg_mode(preset, dev), shipping=not dev)
     destination = out_dir / '{}-{}-{}.hap'.format(tokens['{{PROJECT_NAME}}'], mode, 'signed' if signed else 'unsigned')
     shutil.copy2(artifacts[0], destination)
-    _print_line('产物: {}'.format(destination))
+    print_line('产物: {}'.format(destination))
     return destination
 
 
@@ -709,8 +681,7 @@ def deploy_runtime_resources(engine, project_dir, preset, destination, package_i
         return False
 
     runtime_directory = None
-    if (preset.get('platform') == 'macos' and destination.name == 'Resources' and destination.parent.name == 'Contents'
-            and destination.parent.parent.suffix == '.app'):
+    if preset.get('platform') == 'macos' and is_macos_bundle_subdir(destination, 'Resources'):
         if not retire_legacy_macos_resources(destination):
             return False
         runtime_directory = destination.parent / 'MacOS'
@@ -813,7 +784,7 @@ def run_cmake_preset(engine, project_dir, platform, build, extra, extra_build, c
     if configuration is not None:
         args.append('-DCMAKE_BUILD_TYPE=' + configuration)
     configure = ['cmake', '--preset', platform] + args
-    _print_line('配置: {} (cwd={})'.format(' '.join(configure), native_dir))
+    print_line('配置: {} (cwd={})'.format(' '.join(configure), native_dir))
     result = subprocess.run(configure, cwd=str(native_dir), env=env)
     if result.returncode != 0:
         raise SystemExit('cmake 配置失败 (exit {})'.format(result.returncode))
@@ -822,7 +793,7 @@ def run_cmake_preset(engine, project_dir, platform, build, extra, extra_build, c
         if configuration is not None:
             build_cmd += ['--config', configuration]
         build_cmd += list(extra_build)
-        _print_line('构建: {} (cwd={})'.format(' '.join(build_cmd), native_dir))
+        print_line('构建: {} (cwd={})'.format(' '.join(build_cmd), native_dir))
         result = subprocess.run(build_cmd, cwd=str(native_dir), env=env)
         if result.returncode != 0:
             raise SystemExit('cmake 构建失败 (exit {})'.format(result.returncode))
@@ -872,7 +843,7 @@ def cmd_create(args):
     progress('descriptor')
     with (project_dir / (args.name + '.skyproj')).open('w', encoding='utf-8') as handle:
         json.dump(skyproj, handle, indent=2)
-    _print_line('工程: {}'.format(project_dir))
+    print_line('工程: {}'.format(project_dir))
     return 0
 
 
@@ -1037,22 +1008,21 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
         raise SystemExit('不支持的平台: {}'.format(platform))
 
 
-def cmd_generate(args):
+def _run_preset_command(args, build):
     engine = Path(args.engine).resolve() if args.engine else REPO_ROOT
     resolved = _resolve(args.project, args.preset)
     if resolved is None:
         return 1
     project_dir, preset, tokens, credentials = resolved
-    return _prepare(engine, project_dir, preset, tokens, credentials, build=False) or 0
+    return _prepare(engine, project_dir, preset, tokens, credentials, build=build) or 0
+
+
+def cmd_generate(args):
+    return _run_preset_command(args, build=False)
 
 
 def cmd_package(args):
-    engine = Path(args.engine).resolve() if args.engine else REPO_ROOT
-    resolved = _resolve(args.project, args.preset)
-    if resolved is None:
-        return 1
-    project_dir, preset, tokens, credentials = resolved
-    return _prepare(engine, project_dir, preset, tokens, credentials, build=True) or 0
+    return _run_preset_command(args, build=True)
 
 
 def cmd_cook_shaders(args):
@@ -1102,14 +1072,12 @@ def cmd_stage_runtime(args):
                 if path.is_relative_to(Path(target))):
             print('Xcode runtime resource destination must belong to its application bundle', file=sys.stderr)
             return 1
-        if preset['platform'] == 'macos' and (destination.name != 'Resources' or destination.parent.name != 'Contents'
-                                              or destination.parent.parent.suffix != '.app'):
+        if preset['platform'] == 'macos' and not is_macos_bundle_subdir(destination, 'Resources'):
             print('macOS Xcode resources must use Contents/Resources', file=sys.stderr)
             return 1
     else:
         destination = Path(args.destination)
-        if (preset.get('platform') == 'macos' and destination.name == 'MacOS' and destination.parent.name == 'Contents'
-                and destination.parent.parent.suffix == '.app'):
+        if preset.get('platform') == 'macos' and is_macos_bundle_subdir(destination, 'MacOS'):
             destination = destination.parent / 'Resources'
     receipt = Path(args.receipt).resolve() if getattr(args, 'receipt', None) else None
     if receipt is not None:

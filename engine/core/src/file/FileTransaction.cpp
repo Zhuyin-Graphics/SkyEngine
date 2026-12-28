@@ -55,6 +55,14 @@ namespace sky {
             }
             return {};
         }
+
+        FileOperationStatus ResolveOwnedPath(const FilePath &root, const FilePath &path, std::filesystem::path &out, bool allowRoot = false)
+        {
+            if (const auto status = ResolvePath(root, path, out, allowRoot); !status) {
+                return status;
+            }
+            return CheckOwnedParents(root, out);
+        }
     } // namespace
 
     FileOperationStatus NativeFileSystem::WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const
@@ -63,10 +71,9 @@ namespace sky {
             return {FileOperationError::Unsupported, "filesystem is read-only"};
         }
         std::filesystem::path resolved;
-        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+        if (const auto status = ResolveOwnedPath(fsRoot, path, resolved); !status) {
             return status;
-        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
-            return status;
+        }
         if (const auto status = EnsureParentDirectory(resolved); !status) {
             return status;
         }
@@ -79,16 +86,10 @@ namespace sky {
             return {FileOperationError::Unsupported, "filesystem is read-only"};
         }
         std::filesystem::path source, destination;
-        if (const auto status = ResolvePath(fsRoot, from, source); !status) {
+        if (const auto status = ResolveOwnedPath(fsRoot, from, source); !status) {
             return status;
         }
-        if (const auto status = CheckOwnedParents(fsRoot, source); !status) {
-            return status;
-        }
-        if (const auto status = ResolvePath(fsRoot, to, destination); !status) {
-            return status;
-        }
-        if (const auto status = CheckOwnedParents(fsRoot, destination); !status) {
+        if (const auto status = ResolveOwnedPath(fsRoot, to, destination); !status) {
             return status;
         }
         if (const auto status = EnsureParentDirectory(destination); !status) {
@@ -106,16 +107,15 @@ namespace sky {
             return {FileOperationError::Unsupported, "filesystem is read-only"};
         }
         std::filesystem::path source, destination;
-        if (const auto status = ResolvePath(fsRoot, from, source); !status)
+        if (const auto status = ResolveOwnedPath(fsRoot, from, source); !status) {
             return status;
-        if (const auto status = ResolvePath(fsRoot, to, destination); !status)
+        }
+        if (const auto status = ResolveOwnedPath(fsRoot, to, destination); !status) {
             return status;
-        if (source == destination)
+        }
+        if (source == destination) {
             return {FileOperationError::InvalidPath, "exclusive installation requires distinct files"};
-        if (const auto status = CheckOwnedParents(fsRoot, source); !status)
-            return status;
-        if (const auto status = CheckOwnedParents(fsRoot, destination); !status)
-            return status;
+        }
         std::error_code error;
         const auto      sourceStatus = std::filesystem::symlink_status(ToNativeFsPath(source), error);
         if (error)
@@ -130,10 +130,9 @@ namespace sky {
     FileOperationStatus NativeFileSystem::FlushFile(const FilePath &path) const
     {
         std::filesystem::path resolved;
-        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+        if (const auto status = ResolveOwnedPath(fsRoot, path, resolved); !status) {
             return status;
-        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
-            return status;
+        }
         std::error_code error;
         const auto      fileStatus = std::filesystem::symlink_status(ToNativeFsPath(resolved), error);
         if (error)
@@ -146,10 +145,9 @@ namespace sky {
     FileOperationStatus NativeFileSystem::FlushDirectory(const FilePath &path) const
     {
         std::filesystem::path resolved;
-        if (const auto status = ResolvePath(fsRoot, path, resolved, true); !status)
+        if (const auto status = ResolveOwnedPath(fsRoot, path, resolved, true); !status) {
             return status;
-        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
-            return status;
+        }
         std::error_code error;
         const auto      directoryStatus = std::filesystem::symlink_status(ToNativeFsPath(resolved), error);
         if (error)
@@ -184,10 +182,9 @@ namespace sky {
             return {FileOperationError::Unsupported, "filesystem is read-only"};
         }
         std::filesystem::path resolved;
-        if (const auto status = ResolvePath(fsRoot, path, resolved); !status)
+        if (const auto status = ResolveOwnedPath(fsRoot, path, resolved); !status) {
             return status;
-        if (const auto status = CheckOwnedParents(fsRoot, resolved); !status)
-            return status;
+        }
         if (const auto status = EnsureParentDirectory(resolved); !status) {
             return status;
         }

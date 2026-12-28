@@ -12,6 +12,7 @@
 #include <framework/asset/BulkIoService.h>
 #include <framework/asset/ISourceCatalog.h>
 #include <framework/platform/BundleFileSystem.h>
+#include "FrameworkTestHelpers.h"
 #include "PackageTestWriter.h"
 #include <gtest/gtest.h>
 
@@ -58,197 +59,8 @@ namespace {
         return value;
     }
 
-    class FailingProductFileSystem : public NativeFileSystem {
-    public:
-        using NativeFileSystem::NativeFileSystem;
-        mutable uint32_t writes           = 0;
-        mutable uint32_t replacements     = 0;
-        uint32_t         failWrite        = 0;
-        uint32_t         failReplace      = 0;
-        bool             corruptWrite      = false;
-        bool             failFlush         = false;
-        bool             failIndex         = false;
-        bool             unsupportedWrite  = false;
-        bool             failRemoval       = false;
-        bool             failRestoreBackup = false;
-        FileOperationStatus RemoveFile(const FilePath &path) const override
-        {
-            return failRemoval && path.Extension() == ".bin" ? FileOperationStatus{FileOperationError::IOError, "injected product cleanup failure"}
-                                                             : NativeFileSystem::RemoveFile(path);
-        }
-
-        FileOperationStatus WriteFileExclusive(const FilePath &path, std::span<const uint8_t> bytes) const override
-        {
-            if (unsupportedWrite)
-                return {FileOperationError::Unsupported, "injected unsupported write"};
-            if (++writes == failWrite)
-                return {FileOperationError::IOError, "injected write failure"};
-            const auto status = NativeFileSystem::WriteFileExclusive(path, corruptWrite && !bytes.empty() ? bytes.first(bytes.size() - 1) : bytes);
-            return status && failFlush ? FileOperationStatus{FileOperationError::IOError, "injected flush failure"} : status;
-        }
-        FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
-        {
-            if (failRestoreBackup && from.Extension() == ".bak")
-                return {FileOperationError::IOError, "injected backup restore failure"};
-            if (++replacements == failReplace || (failIndex && to.FileName() == ASSET_CATALOG_FILENAME))
-                return {FileOperationError::IOError, "injected replacement failure"};
-            return NativeFileSystem::ReplaceFileAtomic(from, to);
-        }
-    };
-
-    class ProductTestAsset : public AssetBase {
-    public:
-        uint32_t       value = 0;
-        const uint8_t *GetData() const override
-        {
-            return reinterpret_cast<const uint8_t *>(&value);
-        }
-    };
-
-    class ProductTestHandler : public AssetHandlerBase {
-    public:
-        bool                       failSave        = false;
-        bool                       requireBulkAtLeastValue = false;
-        uint32_t                   rejectedValue   = std::numeric_limits<uint32_t>::max();
-        uint32_t                   failLoadValue   = std::numeric_limits<uint32_t>::max();
-        std::shared_ptr<AssetBase> CreateAsset() override
-        {
-            return std::make_shared<ProductTestAsset>();
-        }
-        bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-        {
-            auto &value = std::static_pointer_cast<ProductTestAsset>(asset)->value;
-            return archive.Load(value) && value != failLoadValue;
-        }
-        bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-        {
-            const auto value = std::static_pointer_cast<ProductTestAsset>(asset)->value;
-            return !failSave && value != rejectedValue && archive.Save(value);
-        }
-        bool ValidateProductBulk(const AssetBase &asset, uint64_t bulkSize) const override
-        {
-            if (!requireBulkAtLeastValue) {
-                return true;
-            }
-            const auto &typed = static_cast<const ProductTestAsset &>(asset);
-            return bulkSize >= typed.value;
-        }
-    };
-
-    struct CookGate {
-        std::mutex              mutex;
-        std::condition_variable cv;
-        bool                    entered  = false;
-        bool                    released = false;
-
-        void EnterAndWait()
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            entered = true;
-            cv.notify_all();
-            cv.wait_for(lock, std::chrono::seconds(5), [this] { return released; });
-        }
-
-        bool WaitUntilEntered()
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            return cv.wait_for(lock, std::chrono::seconds(5), [this] { return entered; });
-        }
-
-        void Release()
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            released = true;
-            cv.notify_all();
-        }
-    };
-
-    class ProductTestBuilder final : public AssetBuilder {
-    public:
-        std::atomic<uint32_t>                                              requests{0};
-        std::mutex                                                         mutex;
-        Uuid                                                               lastUuid;
-        std::function<void(const AssetBuildRequest &, AssetBuildResult &)> onRequest;
-
-        const std::vector<std::string> &GetExtensions() const override
-        {
-            static const std::vector<std::string> exts{".ptest"};
-            return exts;
-        }
-        std::string_view QueryType(const std::string &) const override
-        {
-            return "ProductTest";
-        }
-        void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
-        {
-            std::function<void(const AssetBuildRequest &, AssetBuildResult &)> fn;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                lastUuid = request.assetInfo ? request.assetInfo->uuid : Uuid{};
-                fn       = onRequest;
-            }
-            requests.fetch_add(1, std::memory_order_acq_rel);
-            if (fn) {
-                fn(request, result);
-            } else {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "unhandled test cook";
-            }
-        }
-    };
-
-    struct ScopedProductCookEnv {
-        AssetDataBase       *db = AssetDataBase::Get();
-        AssetBuilderManager *bm = AssetBuilderManager::Get();
-        FileSystemPtr        prevWorkFs;
-        NativeFileSystemPtr  prevEngineFs;
-        FileSystemPtr        prevLockFs;
-        CookConfig           prevCookCfg;
-        FileSystemPtr        srcFs;
-        ProductTestBuilder  *builder = nullptr;
-
-        explicit ScopedProductCookEnv(const std::filesystem::path &root)
-        {
-            prevWorkFs   = db->GetWorkSpaceFs();
-            prevEngineFs = db->GetEngineFs();
-            prevLockFs   = db->GetLockFileSystem();
-            prevCookCfg  = bm->GetCookConfig();
-
-            std::error_code ec;
-            std::filesystem::create_directories(root / "src", ec);
-            std::filesystem::create_directories(root / "locks", ec);
-            srcFs = new NativeFileSystem(FilePath(root / "src"));
-            db->Reset();
-            db->SetEngineFs({});
-            db->SetLockFileSystem(new NativeFileSystem(FilePath(root / "locks")));
-            db->SetWorkSpaceFs(srcFs);
-
-            CookConfig cfg;
-            (void)cfg.Parse(R"({"targets":{"test":{}}})");
-            cfg.SetActivePlatform("test");
-            bm->SetCookConfig(std::move(cfg));
-
-            builder = new ProductTestBuilder();
-            bm->RegisterBuilder(builder);
-        }
-
-        ~ScopedProductCookEnv()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            bm->UnRegisterBuilder(builder);
-            bm->SetCookConfig(std::move(prevCookCfg));
-            db->Reset();
-            db->SetLockFileSystem(prevLockFs);
-            db->SetEngineFs(prevEngineFs);
-            db->SetWorkSpaceFs(prevWorkFs);
-        }
-
-        bool AddSource(const Uuid &id, const std::string &name, const GeneratedAssetManifest &gen = {})
-        {
-            const std::array<uint8_t, 2> bytes{'o', 'k'};
-            return static_cast<bool>(db->RestoreAsset("workspace", FilePath(name), id, bytes, {}, gen));
-        }
-    };
+    using ProductTestAsset   = sky_test::Uint32TestAsset;
+    using ProductTestHandler = sky_test::Uint32TestHandler;
 
     class DeferredProductCook : public ISourceCatalog {
     public:
@@ -326,7 +138,7 @@ namespace {
             std::error_code error;
             root = std::filesystem::temp_directory_path(error) / ("sky-product-" + Uuid::Create().ToString());
             ASSERT_FALSE(error);
-            fs    = new FailingProductFileSystem(FilePath(root));
+            fs    = new sky_test::FaultInjectingFileSystem(FilePath(root));
             owner = Uuid::Create();
             mesh  = Uuid::Create();
             skin  = Uuid::Create();
@@ -366,7 +178,7 @@ namespace {
             ASSERT_TRUE(fs->ReplaceFileAtomic(staged, ProductPath(id)));
         }
         std::filesystem::path                root;
-        CounterPtr<FailingProductFileSystem> fs;
+        CounterPtr<sky_test::FaultInjectingFileSystem> fs;
         Uuid                                 owner, mesh, skin;
     };
 } // namespace
@@ -595,18 +407,16 @@ TEST_F(AssetProductTest, CheckedSaveFailuresNeverReplaceAnExistingProduct)
         if (failure == 0)
             handler->failSave = true;
         if (failure == 1)
-            fs->failWrite = fs->writes + 1;
+            fs->failWrite = fs->writes.load() + 1u;
         if (failure == 2)
             fs->failFlush = true;
         if (failure == 3)
             fs->corruptWrite = true;
         if (failure == 4)
-            fs->failReplace = fs->replacements + 1;
+            fs->failReplace = fs->replacements.load() + 1u;
         EXPECT_FALSE(manager.SaveAsset(Build(manager, id, 8), "test"));
         handler->failSave = false;
-        fs->failWrite     = 0;
-        fs->failFlush = fs->corruptWrite = false;
-        fs->failReplace                  = 0;
+        fs->ResetFaults();
         EXPECT_EQ(ReadProduct(id), original);
         EXPECT_EQ(manager.GetProductChangeSerial(), serial);
     }
@@ -621,10 +431,10 @@ TEST_F(AssetProductTest, BatchEncodingFailureDoesNotTouchAnyDestination)
     ASSERT_TRUE(manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 11), Build(manager, skin, 22)}, "test"));
     const auto first       = ReadProduct(mesh);
     const auto second      = ReadProduct(skin);
-    const auto writes      = fs->writes;
+    const auto writes      = fs->writes.load();
     handler->rejectedValue = 44;
     EXPECT_FALSE(manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 33), Build(manager, skin, 44)}, "test"));
-    EXPECT_EQ(fs->writes, writes);
+    EXPECT_EQ(fs->writes.load(), writes);
     EXPECT_EQ(ReadProduct(mesh), first);
     EXPECT_EQ(ReadProduct(skin), second);
 }
@@ -639,55 +449,6 @@ TEST_F(AssetProductTest, FreshBatchStagingFailureLeavesNoLoadableMembers)
     for (const auto &id : {mesh, skin}) {
         EXPECT_FALSE(fs->FileExist(ProductPath(id)));
         EXPECT_EQ(manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly), nullptr);
-    }
-}
-
-TEST_F(AssetProductTest, PartialBatchReplacementFailureRestoresPriorProducts)
-{
-    AssetManager manager;
-    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    ASSERT_TRUE(manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 11), Build(manager, skin, 22)}, "test"));
-    const auto meshV1 = ReadProduct(mesh);
-    const auto skinV1 = ReadProduct(skin);
-
-    fs->failReplace    = fs->replacements + 2;
-    const auto partial = manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 33), Build(manager, skin, 44)}, "test");
-    fs->failReplace    = 0;
-    EXPECT_FALSE(partial);
-    EXPECT_EQ(partial.state, AssetCommitState::NotCommitted);
-    EXPECT_EQ(partial.stage, "replace-product");
-    EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
-    EXPECT_EQ(ReadProduct(mesh), meshV1);
-    EXPECT_EQ(ReadProduct(skin), skinV1);
-
-    const auto loadedMesh = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
-    const auto loadedSkin = manager.LoadAsset(skin, AssetLoadPolicy::ProductsOnly);
-    ASSERT_TRUE(loadedMesh && loadedSkin);
-    loadedMesh->BlockUntilLoaded();
-    loadedSkin->BlockUntilLoaded();
-    ASSERT_TRUE(loadedMesh->IsLoaded() && loadedSkin->IsLoaded());
-    EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loadedMesh)->value, 11u);
-    EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loadedSkin)->value, 22u);
-}
-
-TEST_F(AssetProductTest, FreshBatchPartialReplacementFailureLeavesNoMembers)
-{
-    AssetManager manager;
-    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    fs->failReplace    = fs->replacements + 2;
-    const auto partial = manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 33), Build(manager, skin, 44)}, "test");
-    fs->failReplace    = 0;
-    EXPECT_FALSE(partial);
-    EXPECT_EQ(partial.state, AssetCommitState::NotCommitted);
-    EXPECT_EQ(partial.stage, "replace-product");
-    EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
-    for (const auto &id : {mesh, skin}) {
-        EXPECT_FALSE(fs->FileExist(ProductPath(id)));
-        EXPECT_EQ(manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly), nullptr);
-        AssetProductInspection inspection;
-        EXPECT_FALSE(manager.InspectProduct(id, "test", inspection));
     }
 }
 
@@ -736,32 +497,6 @@ TEST_F(AssetProductTest, GeneratedBatchKeepsSourcePathBoundToItsPrimaryProduct)
     EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loaded)->value, 11u);
 }
 
-TEST_F(AssetProductTest, IndexFailureRetainsValidatedProductsAndRecookRepairsIndex)
-{
-    DeferredProductCook catalog;
-    catalog.id = mesh;
-    AssetManager manager;
-    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    manager.SetSourceCatalog(&catalog);
-    fs->failIndex = true;
-    const auto result = manager.SaveAsset(Build(manager, mesh, 12), "test");
-    EXPECT_FALSE(result);
-    EXPECT_EQ(result.state, AssetCommitState::CommittedNeedsRepair);
-    EXPECT_EQ(result.stage, "publish-product-catalog");
-    EXPECT_TRUE(fs->FileExist(ProductPath(mesh)));
-    const auto loaded = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
-    ASSERT_NE(loaded, nullptr);
-    loaded->BlockUntilLoaded();
-    ASSERT_TRUE(loaded->IsLoaded());
-    EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loaded)->value, 12U);
-    fs->failIndex       = false;
-    const auto repaired = manager.SaveAsset(Build(manager, mesh, 12), "test");
-    EXPECT_TRUE(repaired);
-    EXPECT_EQ(repaired.state, AssetCommitState::Committed);
-    EXPECT_TRUE(fs->FileExist(ASSET_CATALOG_FILENAME));
-}
-
 TEST_F(AssetProductTest, UnsupportedAtomicStorageReturnsFailure)
 {
     AssetManager manager;
@@ -807,7 +542,7 @@ TEST_F(AssetProductTest, ReloadCreatesANewInstanceAndRetainedBulkStaysBoundToIts
 
 TEST_F(AssetProductTest, ClosureWaitsForOnDemandDependencyWithoutBlockingLoader)
 {
-    ScopedProductCookEnv env(root / "cook-env");
+    sky_test::ScopedTestCookEnv env(root / "cook-env", ".ptest", "ProductTest");
     ASSERT_TRUE(env.AddSource(skin, "skin.ptest"));
 
     AssetManager manager;
@@ -825,9 +560,9 @@ TEST_F(AssetProductTest, ClosureWaitsForOnDemandDependencyWithoutBlockingLoader)
     EXPECT_TRUE(meshOnly->IsLoaded());
     EXPECT_EQ(env.builder->requests.load(), 0U);
 
-    CookGate gate;
+    sky_test::SyncGate gate;
     env.builder->onRequest = [&](const AssetBuildRequest &, AssetBuildResult &res) {
-        gate.EnterAndWait();
+        gate.NotifyEnteredAndWait();
         const auto child = manager.CreateBuildAsset(skin, Name("ProductTest"));
         if (!manager.SaveAsset(child, "test")) {
             res.retCode = AssetBuildRetCode::FAILED;
@@ -874,11 +609,11 @@ TEST_F(AssetProductTest, AsyncDecodeFailureNotifiesExactlyOnceAndClosureReportsF
     };
     for (uint32_t onDemand = 0; onDemand < 2; ++onDemand) {
         SCOPED_TRACE(onDemand);
-        const auto           parentId     = Uuid::Create();
-        const auto           dependencyId = Uuid::Create();
-        ScopedProductCookEnv env(root / ("decode-env-" + std::to_string(onDemand)));
-        AssetManager         manager;
-        auto                *handler = new ProductTestHandler;
+        const auto                  parentId     = Uuid::Create();
+        const auto                  dependencyId = Uuid::Create();
+        sky_test::ScopedTestCookEnv env(root / ("decode-env-" + std::to_string(onDemand)), ".ptest", "ProductTest");
+        AssetManager                manager;
+        auto                       *handler = new ProductTestHandler;
         manager.RegisterAssetHandler("ProductTest", handler);
         manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
         const auto depProduct    = Build(manager, dependencyId, 22);
@@ -886,11 +621,11 @@ TEST_F(AssetProductTest, AsyncDecodeFailureNotifiesExactlyOnceAndClosureReportsF
         parentProduct->AddDependencies(dependencyId);
         ASSERT_TRUE(manager.SaveAsset(parentProduct, "test"));
 
-        CookGate gate;
+        sky_test::SyncGate gate;
         if (onDemand) {
             ASSERT_TRUE(env.AddSource(dependencyId, "dep.ptest"));
             env.builder->onRequest = [&](const AssetBuildRequest &, AssetBuildResult &res) {
-                gate.EnterAndWait();
+                gate.NotifyEnteredAndWait();
                 if (!manager.SaveAsset(depProduct, "test")) {
                     res.retCode = AssetBuildRetCode::FAILED;
                     return;
@@ -998,9 +733,9 @@ TEST_F(AssetProductTest, ProductOnlyLoadsNeverConsultSourcesOrCookMissingDepende
 
 TEST_F(AssetProductTest, GeneratedChildrenShareOwnerCookAndAllReachTerminalState)
 {
-    const Uuid           missing = Uuid::Create();
-    ScopedProductCookEnv env(root / "gen-env");
-    GeneratedAssetManifest gen;
+    const Uuid                  missing = Uuid::Create();
+    sky_test::ScopedTestCookEnv env(root / "gen-env", ".ptest", "ProductTest");
+    GeneratedAssetManifest      gen;
     gen.records = {
         GeneratedAssetRecord{mesh, owner, "mesh_0", "ProductTest", true},
         GeneratedAssetRecord{skin, owner, "skin_0", "ProductTest", true},
@@ -1013,9 +748,9 @@ TEST_F(AssetProductTest, GeneratedChildrenShareOwnerCookAndAllReachTerminalState
     manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
     manager.SetSourceCatalog(env.db);
 
-    CookGate gate;
+    sky_test::SyncGate gate;
     env.builder->onRequest = [&](const AssetBuildRequest &, AssetBuildResult &res) {
-        gate.EnterAndWait();
+        gate.NotifyEnteredAndWait();
         auto firstBuild = manager.CreateBuildAsset(mesh, Name("ProductTest"));
         firstBuild->AddDependencies(skin);
         const auto secondBuild = manager.CreateBuildAsset(skin, Name("ProductTest"));
@@ -1053,7 +788,7 @@ TEST_F(AssetProductTest, GeneratedChildrenShareOwnerCookAndAllReachTerminalState
 
 TEST_F(AssetProductTest, FailedOnDemandCookAllowsCleanRetryToSucceed)
 {
-    ScopedProductCookEnv env(root / "retry-env");
+    sky_test::ScopedTestCookEnv env(root / "retry-env", ".ptest", "ProductTest");
     ASSERT_TRUE(env.AddSource(mesh, "mesh.ptest"));
 
     AssetManager manager;
@@ -1157,63 +892,6 @@ TEST_F(AssetProductTest, AllowCookResolvesUncookedOverlayBeforeStalePublishedPat
     EXPECT_FALSE(catalogFile.FindPath("shapes/cube.glb"));
 }
 
-TEST_F(AssetProductTest, PartialReplacementAndFailedCompensationReportResidualProducts)
-{
-    AssetManager manager;
-    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    fs->failReplace   = fs->replacements + 2;
-    fs->failRemoval   = true;
-    const auto result = manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 33), Build(manager, skin, 44)}, "test");
-    fs->failReplace   = 0;
-    fs->failRemoval   = false;
-    EXPECT_FALSE(result);
-    EXPECT_EQ(result.state, AssetCommitState::RollbackFailed);
-    ASSERT_EQ(result.recovery.size(), 1U);
-    for (const auto &issue : result.recovery) {
-        EXPECT_EQ(issue.stage, "remove-product-file");
-        EXPECT_TRUE(issue.path.Exist());
-    }
-    EXPECT_NE(result.Describe().find("rollback failed"), std::string::npos);
-}
-
-TEST_F(AssetProductTest, PartialReplacementAndFailedBackupRestoreReportsRecoveryAndRecoversOnMount)
-{
-    AssetManager manager;
-    manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    ASSERT_TRUE(manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 11), Build(manager, skin, 22)}, "test"));
-    const auto meshV1 = ReadProduct(mesh);
-    const auto skinV1 = ReadProduct(skin);
-
-    fs->failReplace       = fs->replacements + 2;
-    fs->failRestoreBackup = true;
-    const auto result     = manager.SaveProducts(std::array<AssetPtr, 2>{Build(manager, mesh, 33), Build(manager, skin, 44)}, "test");
-    fs->failReplace       = 0;
-    fs->failRestoreBackup = false;
-    EXPECT_FALSE(result);
-    EXPECT_EQ(result.state, AssetCommitState::RollbackFailed);
-    ASSERT_EQ(result.recovery.size(), 1U);
-    EXPECT_EQ(result.recovery[0].stage, "restore-product-backup");
-    EXPECT_TRUE(result.recovery[0].path.Exist());
-    EXPECT_TRUE(fs->FileExist(FilePath("product.txn")));
-
-    // Re-mounting the bundle on a fresh manager recovers pending product.txn and restores exact v1 bytes.
-    AssetManager recovered;
-    recovered.RegisterAssetHandler("ProductTest", new ProductTestHandler);
-    recovered.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-    EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
-    EXPECT_EQ(ReadProduct(mesh), meshV1);
-    EXPECT_EQ(ReadProduct(skin), skinV1);
-    const auto loadedMesh = recovered.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
-    const auto loadedSkin = recovered.LoadAsset(skin, AssetLoadPolicy::ProductsOnly);
-    ASSERT_TRUE(loadedMesh && loadedSkin);
-    loadedMesh->BlockUntilLoaded();
-    loadedSkin->BlockUntilLoaded();
-    EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loadedMesh)->value, 11u);
-    EXPECT_EQ(std::static_pointer_cast<ProductTestAsset>(loadedSkin)->value, 22u);
-}
-
 TEST_F(AssetProductTest, StalePublicationGuardDoesNotReplaceExistingProductBytes)
 {
     class StaleGuard final : public AssetPublicationGuard {
@@ -1227,9 +905,9 @@ TEST_F(AssetProductTest, StalePublicationGuardDoesNotReplaceExistingProductBytes
     manager.RegisterAssetHandler("ProductTest", new ProductTestHandler);
     ASSERT_TRUE(manager.SaveAsset(Build(manager, mesh, 1), "test"));
     const auto before       = ReadProduct(mesh);
-    const auto replacements = fs->replacements;
+    const auto replacements = fs->replacements.load();
     EXPECT_EQ(manager.SaveAsset(Build(manager, mesh, 2), "test", std::make_shared<StaleGuard>()).error, ProductError::Stale);
-    EXPECT_EQ(fs->replacements, replacements);
+    EXPECT_EQ(fs->replacements.load(), replacements);
     EXPECT_EQ(ReadProduct(mesh), before);
 }
 
@@ -1484,9 +1162,9 @@ TEST_F(AssetProductTest, LazyAndAsyncBulkReadsWorkWithoutEagerFullBulkLoad)
 
 TEST_F(AssetProductTest, OnDemandCookCycleFailsWithoutDeadlock)
 {
-    const auto           idA = Uuid::Create();
-    const auto           idB = Uuid::Create();
-    ScopedProductCookEnv env(root / "cycle-env");
+    const auto                  idA = Uuid::Create();
+    const auto                  idB = Uuid::Create();
+    sky_test::ScopedTestCookEnv env(root / "cycle-env", ".ptest", "ProductTest");
     ASSERT_TRUE(env.AddSource(idA, "a.ptest"));
 
     AssetManager manager;

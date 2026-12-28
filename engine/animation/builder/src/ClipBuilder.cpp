@@ -62,19 +62,15 @@ namespace sky::animation {
             clip.SetSourceFrameCount(clip.GetFrameCount());
         }
 
-        const auto &bundle  = request.target;
-        auto       *manager = AssetManager::Get();
-        if (manager == nullptr) {
+        if (AssetManager::Get() == nullptr) {
             result.error = "AssetManager is unavailable";
             return;
         }
 
         // Validate referenced skeleton and resolve synchronously without touching cook/load worker pools.
         if (skeletonUuid) {
-            AssetSourcePtr skelSrc;
             if (auto *db = AssetDataBase::Get()) {
-                skelSrc = db->FindAsset(skeletonUuid);
-                if (skelSrc) {
+                if (const auto skelSrc = db->FindAsset(skeletonUuid)) {
                     std::string resolvedType;
                     if (auto *b = AssetBuilderManager::Get()->QueryBuilder(skelSrc->ext)) {
                         resolvedType = std::string(b->QueryType(skelSrc->ext));
@@ -95,32 +91,10 @@ namespace sky::animation {
                 }
             }
 
-            SkeletonPtr skeleton;
-            if (const auto cached = manager->FindAsset<Skeleton>(skeletonUuid); cached && cached->IsLoaded()) {
-                AnimationStatus skelStatus;
-                skeleton = FetchOrCreateSkeletonByAsset(cached, &skelStatus);
-            }
-            if (!skeleton) {
-                AssetProductInspection insp;
-                if (manager->InspectProduct(skeletonUuid, bundle, insp) && insp.type == AssetTraits<Skeleton>::ASSET_TYPE && insp.payload) {
-                    BinaryInputArchive skelBin(*insp.payload);
-                    SkeletonAssetData  skelData;
-                    skelData.Load(skelBin);
-                    if (skelData.IsLoadValid()) {
-                        skeleton = Skeleton::BuildSkeleton(skelData);
-                    }
-                }
-            }
-            if (!skeleton && skelSrc && skelSrc->ext == ".skeleton") {
-                if (auto *db = AssetDataBase::Get()) {
-                    if (const auto srcFile = db->OpenFile(skelSrc)) {
-                        std::string skelJson;
-                        SkeletonData skelData;
-                        if (srcFile->ReadString(skelJson) && ParseSkeletonSource(skelJson, skelData)) {
-                            skeleton = Skeleton::BuildSkeleton(skelData);
-                        }
-                    }
-                }
+            SkeletonPtr  skeleton;
+            SkeletonData skeletonData;
+            if (ResolveSkeletonDataSync(skeletonUuid, request.target, false, skeletonData)) {
+                skeleton = Skeleton::BuildSkeleton(skeletonData);
             }
 
             if (!skeleton) {
@@ -147,12 +121,10 @@ namespace sky::animation {
 
         clip.CompressAllPlateaus();
 
-        const auto product = manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<AnimationClip>::ASSET_TYPE.data()));
-        if (!product) {
-            result.error = "AnimationClip asset handler unavailable";
+        const auto asset = CreateProduct<AnimationClip>(request, result);
+        if (!asset) {
             return;
         }
-        const auto asset = std::static_pointer_cast<Asset<AnimationClip>>(product);
         if (const auto s = asset->Data().PopulateFromClip(clip, skeletonUuid, aclHint); !s) {
             result.error = s.message;
             return;
@@ -174,11 +146,7 @@ namespace sky::animation {
             request.assetInfo->dependencies.push_back(skeletonUuid);
         }
 
-        if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
-            result.error = status.Describe();
-            return;
-        }
-        result.retCode = AssetBuildRetCode::SUCCESS;
+        FinishProduct(asset, request, result);
     }
 
 } // namespace sky::animation

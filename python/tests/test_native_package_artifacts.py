@@ -7,33 +7,33 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import uuid
 import zipfile
 
 if __package__:
     from .asset_product_test_helpers import (
         asset_catalog_bytes,
-        checksum,
         empty_shader_index_bytes,
+        find_asset_tool,
         parse_asset_catalog,
         product_bytes,
         write_valid_shader_distribution,
+        write_world_product,
     )
 else:
     from asset_product_test_helpers import (
         asset_catalog_bytes,
-        checksum,
         empty_shader_index_bytes,
+        find_asset_tool,
         parse_asset_catalog,
         product_bytes,
         write_valid_shader_distribution,
+        write_world_product,
     )
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'package_project.py'
@@ -42,24 +42,7 @@ PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 
 
-def _write_world_product(cooked_dir, logical_path, uid=None):
-    uid = (uid or str(uuid.uuid4())).upper()
-    kind = b'World'
-    payload = struct.pack('<IIIIIII', 0x444C5257, 3, 16, 0, 0, 0, 0)
-    body = struct.pack('<I', len(kind)) + kind + struct.pack('<I', 0) + struct.pack('<I', len(payload)) + payload
-    path = cooked_dir / uid[:2] / f'{uid}.bin'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(product_bytes(uid, body))
-    return {'uuid': uid, 'type': 'World', 'path': logical_path, 'headerSize': len(body), 'contentChecksum': checksum(body)}
-
-
 class NativePackageArtifactTest(unittest.TestCase):
-    def _asset_tool(self):
-        tool = PACKAGE.find_asset_tool(PACKAGE.REPO_ROOT)
-        if tool is None:
-            self.skipTest('Build AssetTool to run V3 C++ packaging boundary regressions')
-        return tool
-
     def test_framework_globs_regenerate_after_source_and_header_changes_without_reconfigure(self):
         if shutil.which('cmake') is None or shutil.which('ninja') is None:
             self.skipTest('CMake and Ninja are required for the incremental source inventory regression')
@@ -149,7 +132,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertFalse(PACKAGE.run_cook(Path('/engine'), project, 'macos', {'platform': 'macos'}))
 
     def test_layered_world_scenes_are_selected_and_cooked_through_unified_asset_tool(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary).resolve()
             source = project / 'assets/scenes/main.world'
@@ -190,7 +173,7 @@ class NativePackageArtifactTest(unittest.TestCase):
             }), encoding='utf-8')
 
             cooked = project / 'Intermediate/cooked/macos'
-            main_entry = _write_world_product(cooked, 'scenes/main.world')
+            main_entry = write_world_product(cooked, 'scenes/main.world')
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([main_entry]))
 
             # Auto-discovery picks only primary scenes/main.world and skips all auxiliary layers/prefabs/payloads.
@@ -262,7 +245,7 @@ class NativePackageArtifactTest(unittest.TestCase):
             self.assertEqual(marker.read_bytes(), b'external product')
 
     def test_repackage_removes_deleted_configs_and_unselected_products(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
             (project / 'configs/removed.json').write_text('{}', encoding='utf-8')
@@ -276,7 +259,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertFalse(any('/old_bundle' in name for name in output.namelist()))
 
     def test_shipping_retires_development_sources_and_compiler_files_from_a_reused_app(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             (resources / 'assets/shaders').mkdir(parents=True)
@@ -396,14 +379,14 @@ class NativePackageArtifactTest(unittest.TestCase):
         return engine, project, app, resources
 
     def test_ios_archive_contains_payload_resources_and_executable_mode(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
             world = project / 'assets/scenes/lighting.world'
             world.parent.mkdir(parents=True)
             world.write_text('{"actors": [], "assetRoots": []}\n', encoding='utf-8')
             cooked = project / 'Intermediate/cooked/ios'
-            entry = _write_world_product(cooked, 'scenes/lighting.world')
+            entry = write_world_product(cooked, 'scenes/lighting.world')
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
             with mock.patch.object(PACKAGE, 'find_asset_tool', return_value=tool):
                 archive = PACKAGE.collect_apple_package(engine, project, {'platform': 'ios'}, 'Smoke')
@@ -422,14 +405,14 @@ class NativePackageArtifactTest(unittest.TestCase):
             self.assertFalse((project / 'build/ios/bin/products').exists())
 
     def test_package_keeps_flat_products_and_catalog_without_publication_scratch_files(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temporary:
             engine, project, _, _ = self.make_app(Path(temporary), 'ios')
             (project / 'assets').mkdir(parents=True)
             (project / 'assets/main.world').write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
             cooked = project / 'Intermediate/cooked/ios'
             uid = '11111111-2222-4333-8444-555555555555'
-            entry = _write_world_product(cooked, 'main.world', uid=uid)
+            entry = write_world_product(cooked, 'main.world', uid=uid)
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([entry]))
             scratch = {
                 'product.lock': b'lock',
@@ -452,7 +435,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertEqual((cooked / relative).read_bytes(), data)
 
     def test_worlds_selection_symlinks_default_world_and_rejection_in_cpp_pack(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             project = root / 'project'
@@ -463,8 +446,8 @@ class NativePackageArtifactTest(unittest.TestCase):
             (assets / 'scenes/lighting.world').write_text('{"actors": [], "assetRoots": []}\n', encoding='utf-8')
             (assets / 'notes.json').write_text('not a World', encoding='utf-8')
             cooked = project / 'Intermediate/cooked/ios'
-            e_main = _write_world_product(cooked, 'main.world')
-            e_light = _write_world_product(cooked, 'scenes/lighting.world')
+            e_main = write_world_product(cooked, 'main.world')
+            e_light = write_world_product(cooked, 'scenes/lighting.world')
             (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([e_main, e_light]))
 
             # Auto-discovers both primary worlds; ships zero authoring .world JSON.
@@ -513,7 +496,7 @@ class NativePackageArtifactTest(unittest.TestCase):
             if os.name != 'nt':
                 (assets / 'shared/target.world').write_text('{"actors": [], "assetRoots": []}', encoding='utf-8')
                 (assets / 'scenes/start.world').symlink_to(assets / 'shared/target.world')
-                e_start = _write_world_product(cooked, 'scenes/start.world')
+                e_start = write_world_product(cooked, 'scenes/start.world')
                 (cooked / 'catalog.bin').write_bytes(asset_catalog_bytes([e_main, e_light, e_start]))
                 (project / 'Game.skyproj').unlink()
                 out_link = root / 'out_link'
@@ -535,7 +518,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertNotEqual(bad_link.returncode, 0)
 
     def test_missing_cooked_world_rejects_package_instead_of_shipping_authoring_json(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, _ = self.make_app(Path(temp), 'ios')
             (project / 'assets').mkdir()
@@ -548,7 +531,7 @@ class NativePackageArtifactTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'requires unprivileged symlink creation')
     def test_macos_archive_preserves_framework_links_and_bundle_layout(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             executable_directory = app / 'Contents/MacOS'
@@ -568,7 +551,7 @@ class NativePackageArtifactTest(unittest.TestCase):
                 self.assertEqual(output.read(link), b'library.1.dylib')
 
     def test_macos_collection_retires_legacy_generated_data_without_touching_code_or_sources(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'macos')
             executable_directory = app / 'Contents/MacOS'
@@ -623,7 +606,7 @@ class NativePackageArtifactTest(unittest.TestCase):
             self.assertIn(expected_unicode, (destination / 'build.gradle').read_text(encoding='utf-8'))
 
     def test_native_ide_deploy_stages_shader_products_without_loading_the_compiler(self):
-        tool = self._asset_tool()
+        tool = find_asset_tool(test_case=self)
         with tempfile.TemporaryDirectory() as temp:
             engine, project, app, resources = self.make_app(Path(temp), 'ios')
             (project / 'Smoke.skyproj').write_text('{"name":"Smoke"}', encoding='utf-8')
@@ -700,7 +683,7 @@ class NativePackageArtifactTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires native Apple bundle generation')
     def test_building_only_the_launcher_deploys_products_inside_the_new_bundle(self):
-        self._asset_tool()
+        find_asset_tool(test_case=self)
         template = (PACKAGE.REPO_ROOT / 'engine/templates/game/native/CMakeLists.txt').read_text()
         defaults = template[template.index('set(_sky_deploy_resources_default ON)'):
                             template.index('set(_sky_project_native_directory')]

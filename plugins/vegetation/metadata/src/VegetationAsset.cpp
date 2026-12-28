@@ -4,23 +4,15 @@
 
 #include <vegetation/VegetationAsset.h>
 
+#include <core/file/BinaryCodec.h>
 #include <framework/asset/AssetBulkCodec.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/serialization/SerializationContext.h>
 
-#include <cstring>
-
 namespace sky::vegetation {
 
     namespace {
-        constexpr uint32_t MAX_VEGETATION_EXCLUSION_BOXES     = 65536;
-        constexpr uint32_t MAX_VEGETATION_EXCLUSION_CORRIDORS = 16384;
-        constexpr uint32_t MAX_VEGETATION_CORRIDOR_POINTS     = 65536;
-        constexpr uint32_t MAX_VEGETATION_BIOMES              = 1024;
-        constexpr uint32_t MAX_VEGETATION_SPECIES             = 1024;
-        constexpr uint32_t MAX_VEGETATION_DENSITY_MAPS        = 4096;
-        constexpr uint32_t MAX_VEGETATION_INSTANCES           = 4U * 1024U * 1024U;
         constexpr uint64_t EXCLUSION_BOX_BYTES                = sizeof(float) * 6;
         constexpr uint64_t MIN_CORRIDOR_BYTES                 = sizeof(float) + sizeof(uint32_t);
         constexpr uint64_t CORRIDOR_POINT_BYTES               = sizeof(float) * 3;
@@ -123,23 +115,18 @@ namespace sky::vegetation {
             return false;
         }
         outInstances.resize(data.instanceCount);
-        const uint8_t *cursor = bytes.data();
-        for (uint32_t i = 0; i < data.instanceCount; ++i) {
-            auto &inst = outInstances[i];
-            std::memcpy(&inst.position.x, cursor, sizeof(float));
-            cursor += sizeof(float);
-            std::memcpy(&inst.position.y, cursor, sizeof(float));
-            cursor += sizeof(float);
-            std::memcpy(&inst.position.z, cursor, sizeof(float));
-            cursor += sizeof(float);
-            std::memcpy(&inst.rotation, cursor, sizeof(float));
-            cursor += sizeof(float);
-            std::memcpy(&inst.scale, cursor, sizeof(float));
-            cursor += sizeof(float);
-            std::memcpy(&inst.biomeId, cursor, sizeof(uint32_t));
-            cursor += sizeof(uint32_t);
-            std::memcpy(&inst.speciesIndex, cursor, sizeof(uint32_t));
-            cursor += sizeof(uint32_t);
+        ByteSpanReader reader(bytes);
+        for (auto &inst : outInstances) {
+            if (!reader.ReadBytes(&inst.position.x, sizeof(float)) ||
+                !reader.ReadBytes(&inst.position.y, sizeof(float)) ||
+                !reader.ReadBytes(&inst.position.z, sizeof(float)) ||
+                !reader.ReadBytes(&inst.rotation, sizeof(float)) ||
+                !reader.ReadBytes(&inst.scale, sizeof(float)) ||
+                !reader.ReadBytes(&inst.biomeId, sizeof(uint32_t)) ||
+                !reader.ReadBytes(&inst.speciesIndex, sizeof(uint32_t))) {
+                outInstances.clear();
+                return false;
+            }
         }
         return true;
     }

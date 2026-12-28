@@ -35,6 +35,19 @@ namespace sky::builder {
             out.z = static_cast<float>(z);
             return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
         }
+        bool ParsePositiveFloat(const rapidjson::Value &val, float &out)
+        {
+            if (!val.IsNumber()) {
+                return false;
+            }
+            const double d = val.GetDouble();
+            const float  f = val.GetFloat();
+            if (!std::isfinite(d) || d <= 0.0 || !std::isfinite(f) || f <= 0.f) {
+                return false;
+            }
+            out = f;
+            return true;
+        }
     } // namespace
 
     std::string_view PVSBuilder::QueryType(const std::string &) const
@@ -71,21 +84,13 @@ namespace sky::builder {
             result.error = "Invalid PVS worldOffset";
             return;
         }
-        if (doc.HasMember("cellSize")) {
-            if (!doc["cellSize"].IsNumber() || !std::isfinite(doc["cellSize"].GetDouble()) || doc["cellSize"].GetDouble() <= 0.0 ||
-                !std::isfinite(doc["cellSize"].GetFloat()) || doc["cellSize"].GetFloat() <= 0.f) {
-                result.error = "PVS cellSize must be finite and positive";
-                return;
-            }
-            data.config.cellSize = doc["cellSize"].GetFloat();
+        if (doc.HasMember("cellSize") && !ParsePositiveFloat(doc["cellSize"], data.config.cellSize)) {
+            result.error = "PVS cellSize must be finite and positive";
+            return;
         }
-        if (doc.HasMember("cellSizeY")) {
-            if (!doc["cellSizeY"].IsNumber() || !std::isfinite(doc["cellSizeY"].GetDouble()) || doc["cellSizeY"].GetDouble() <= 0.0 ||
-                !std::isfinite(doc["cellSizeY"].GetFloat()) || doc["cellSizeY"].GetFloat() <= 0.f) {
-                result.error = "PVS cellSizeY must be finite and positive";
-                return;
-            }
-            data.config.cellSizeY = doc["cellSizeY"].GetFloat();
+        if (doc.HasMember("cellSizeY") && !ParsePositiveFloat(doc["cellSizeY"], data.config.cellSizeY)) {
+            result.error = "PVS cellSizeY must be finite and positive";
+            return;
         }
         if (doc.HasMember("cellsInSectorXZ")) {
             if (!doc["cellsInSectorXZ"].IsInt() || doc["cellsInSectorXZ"].GetInt() <= 0 || doc["cellsInSectorXZ"].GetInt() > 1024) {

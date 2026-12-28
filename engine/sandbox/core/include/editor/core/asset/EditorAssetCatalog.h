@@ -23,6 +23,7 @@
 namespace sky {
     struct AssetSourceInfo;
     struct AssetBuildResult;
+    struct GeneratedAssetRecord;
     class IAssetEvent;
     struct TypeNode;
 } // namespace sky
@@ -261,11 +262,12 @@ namespace sky::editor {
         std::vector<EditorAssetItem> CollectItems() const;
         std::vector<EditorAssetItem> BuildItems() const;
         EditorAssetItem              MakeItem(const sky::AssetSourceInfo &source) const;
+        EditorAssetItem              MakeGeneratedItem(const sky::AssetSourceInfo &owner, const sky::GeneratedAssetRecord &child) const;
+        BuildState                  *AcceptCookSessionLocked(const Uuid &uuid, const std::string &bundle, uint64_t sessionId);
 
         // Resolved cook targets for a source: asset override, else project targets, else the active
         // platform's preset bundles.
         std::vector<std::string> ResolveTargets(const sky::AssetSourceInfo &source) const;
-        std::string              ActivePlatform() const;
         void                     TrackCook(const Uuid &uuid);
         void                     RebuildGraph() const;
         void                     BumpRevision();

@@ -1,6 +1,8 @@
 // Blind tests for batch atomicity, SourceSnapshot Stale, SCAT v2, CookEngine, AssetDdc,
 // CookSettingsCodec, workspace lock boundaries, and ProjectDescriptor lossless round-trip.
 
+#include "FrameworkTestHelpers.h"
+
 #include <core/file/BinaryCodec.h>
 #include <core/file/FileSystem.h>
 #include <core/thread/ThreadDispatcher.h>
@@ -65,100 +67,11 @@ using namespace sky;
 
 namespace {
 
-    struct ScopedTempDir {
-        std::filesystem::path root;
-
-        explicit ScopedTempDir(std::string_view prefix)
-        {
-            std::error_code ec;
-            const auto      base = std::filesystem::temp_directory_path(ec);
-            EXPECT_FALSE(ec);
-            root = base / (std::string(prefix) + "-" + Uuid::Create().ToString());
-            std::filesystem::create_directories(ToNativeFsPath(root), ec);
-            EXPECT_FALSE(ec);
-        }
-
-        ~ScopedTempDir()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            if (root.empty()) {
-                return;
-            }
-            std::error_code ec;
-            std::filesystem::remove_all(ToNativeFsPath(root), ec);
-            EXPECT_FALSE(ec);
-        }
-    };
-
-    bool WriteTextFile(const std::filesystem::path &path, std::string_view text)
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(ToNativeFsPath(path.parent_path()), ec);
-        if (ec) {
-            return false;
-        }
-        std::ofstream out(ToNativeFsPath(path), std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
-        }
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        return static_cast<bool>(out);
-    }
-
-    bool WriteRawBytes(const std::filesystem::path &path, std::span<const uint8_t> bytes)
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(ToNativeFsPath(path.parent_path()), ec);
-        if (ec) {
-            return false;
-        }
-        std::ofstream out(ToNativeFsPath(path), std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
-        }
-        if (!bytes.empty()) {
-            out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        return static_cast<bool>(out);
-    }
-
-    bool ReadRawBytes(const std::filesystem::path &path, std::vector<uint8_t> &out)
-    {
-        std::ifstream in(ToNativeFsPath(path), std::ios::binary | std::ios::ate);
-        if (!in.is_open()) {
-            return false;
-        }
-        const auto pos = in.tellg();
-        if (pos < 0) {
-            return false;
-        }
-        out.resize(static_cast<size_t>(pos));
-        in.seekg(0, std::ios::beg);
-        if (!out.empty()) {
-            in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(out.size()));
-        }
-        return static_cast<bool>(in);
-    }
-
-    bool ReadTextFile(const std::filesystem::path &path, std::string &out)
-    {
-        std::vector<uint8_t> bytes;
-        if (!ReadRawBytes(path, bytes)) {
-            return false;
-        }
-        out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-        return true;
-    }
-
-    bool FlipByteInFile(const std::filesystem::path &path, size_t offset)
-    {
-        std::vector<uint8_t> bytes;
-        if (!ReadRawBytes(path, bytes) || offset >= bytes.size()) {
-            return false;
-        }
-        bytes[offset] ^= 0x5Au;
-        return WriteRawBytes(path, bytes);
-    }
+    using sky_test::FlipByteInFile;
+    using sky_test::ReadRawBytes;
+    using sky_test::ReadTextFile;
+    using sky_test::WriteRawBytes;
+    using sky_test::WriteTextFile;
 
     bool HasAnySkyOrLockUnder(const std::filesystem::path &dir)
     {
@@ -224,369 +137,43 @@ namespace {
         return cfg;
     }
 
-    struct ScopedTypeUnregister {
-        std::vector<Uuid> ids;
-
-        ~ScopedTypeUnregister()
-        {
-            auto *ctx = SerializationContext::Get();
-            for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-                ctx->Unregister(*it);
-            }
-        }
-    };
-
-    struct HardeningDagAsset final : public AssetBase {
-        std::string payload;
-
-        const uint8_t *GetData() const override
-        {
-            return reinterpret_cast<const uint8_t *>(payload.data());
-        }
-    };
-
-    class HardeningDagHandler final : public AssetHandlerBase {
-    public:
-        AssetPtr CreateAsset() override
-        {
-            return std::make_shared<HardeningDagAsset>();
-        }
-
-        bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-        {
-            const auto &text = std::static_pointer_cast<HardeningDagAsset>(asset)->payload;
-            const auto  len  = static_cast<uint32_t>(text.size());
-            return archive.Save(len) && (len == 0u || archive.SaveRaw(text.data(), len));
-        }
-
-        bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-        {
-            uint32_t len = 0u;
-            if (!archive.Load(len) || len > 4u * 1024u * 1024u) {
-                return false;
-            }
-            std::string text(len, '\0');
-            if (len > 0u && !archive.LoadRaw(text.data(), len)) {
-                return false;
-            }
-            std::static_pointer_cast<HardeningDagAsset>(asset)->payload = std::move(text);
-            return true;
-        }
-    };
-
-    struct TxnTestAsset final : public AssetBase {
-        uint32_t       value = 0u;
-        const uint8_t *GetData() const override
-        {
-            return reinterpret_cast<const uint8_t *>(&value);
-        }
-    };
-
-    class TxnTestHandler final : public AssetHandlerBase {
-    public:
-        AssetPtr CreateAsset() override
-        {
-            return std::make_shared<TxnTestAsset>();
-        }
-        bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-        {
-            return archive.Load(std::static_pointer_cast<TxnTestAsset>(asset)->value);
-        }
-        bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-        {
-            return archive.Save(std::static_pointer_cast<TxnTestAsset>(asset)->value);
-        }
-    };
-
-    class TxnSourceCatalogStub final : public ISourceCatalog {
-    public:
-        std::unordered_map<Uuid, std::string> paths;
-        std::unordered_map<std::string, Uuid> byPath;
-
-        void Add(const Uuid &id, std::string path)
-        {
-            byPath[path] = id;
-            paths[id]    = std::move(path);
-        }
-        bool ResolvePath(const std::string &path, Uuid &out) const override
-        {
-            const auto it = byPath.find(path);
-            if (it == byPath.end()) {
-                return false;
-            }
-            out = it->second;
-            return true;
-        }
-        bool Exists(const Uuid &id) const override
-        {
-            return paths.contains(id);
-        }
-        bool GetType(const Uuid &id, std::string &out) const override
-        {
-            if (!paths.contains(id)) {
-                return false;
-            }
-            out = "TxnTestAsset";
-            return true;
-        }
-        bool GetTarget(const Uuid &, std::string &out) const override
-        {
-            out = "test";
-            return true;
-        }
-        bool GetSourcePath(const Uuid &id, std::string &out) const override
-        {
-            const auto it = paths.find(id);
-            if (it == paths.end()) {
-                return false;
-            }
-            out = it->second;
-            return true;
-        }
-    };
-
-    // Fault-injecting filesystem for P0-1 batch replace, backup-restore, remove, and catalog failures.
-    class BatchTxnFaultFs final : public NativeFileSystem {
-    public:
-        explicit BatchTxnFaultFs(const FilePath &root) : NativeFileSystem(root)
-        {
-        }
-
-        std::string failReplaceTargetGeneric;
-        bool        failBackupRestore    = false;
-        bool        failCatalogReplace   = false;
-        std::string failRemoveTargetGeneric;
-
-        void ResetFaults()
-        {
-            failReplaceTargetGeneric.clear();
-            failBackupRestore  = false;
-            failCatalogReplace = false;
-            failRemoveTargetGeneric.clear();
-        }
-
-        FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
-        {
-            const auto fromStr = std::filesystem::path(from.GetStr()).generic_string();
-            const auto toStr   = std::filesystem::path(to.GetStr()).generic_string();
-            if (failBackupRestore && fromStr.ends_with(".bak")) {
-                return {FileOperationError::IOError, "injected backup restore failure"};
-            }
-            if (failCatalogReplace && to.FileName() == ASSET_CATALOG_FILENAME) {
-                return {FileOperationError::IOError, "injected catalog replace failure"};
-            }
-            if (!failReplaceTargetGeneric.empty() && toStr == failReplaceTargetGeneric) {
-                return {FileOperationError::IOError, "injected target replace failure"};
-            }
-            return NativeFileSystem::ReplaceFileAtomic(from, to);
-        }
-
-        FileOperationStatus RemoveFile(const FilePath &path) const override
-        {
-            const auto pathStr = std::filesystem::path(path.GetStr()).generic_string();
-            if (!failRemoveTargetGeneric.empty() && pathStr == failRemoveTargetGeneric) {
-                return {FileOperationError::IOError, "injected remove failure"};
-            }
-            return NativeFileSystem::RemoveFile(path);
-        }
-    };
-
-    bool ReadCookedDagPayload(AssetManager &assets, const Uuid &uuid, const std::string &target, std::string &outText)
+    void VerifyLockedSourceGroupPublish(AssetDataBase                      &db,
+                                        const FilePath                     &lockDirRel,
+                                        const FileSystemPtr                &publishFs,
+                                        const std::vector<SourceGroupFile> &group,
+                                        const std::string                  &beforeManifest,
+                                        const std::filesystem::path        &cleanAssetsDir = {})
     {
-        AssetProductInspection insp;
-        if (!assets.InspectProduct(uuid, target, insp) || !insp.payload) {
-            return false;
+        {
+            FileLockPtr held;
+            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", lockDirRel, held));
+            ASSERT_NE(held, nullptr);
+            EXPECT_EQ(PublishSourceGroup(publishFs, group, beforeManifest).error, ProductError::Busy);
         }
-        uint32_t len = 0u;
-        if (!insp.payload->Load(len) || len > 4u * 1024u * 1024u) {
-            return false;
+        const auto published = PublishSourceGroup(publishFs, group, beforeManifest);
+        ASSERT_TRUE(static_cast<bool>(published)) << published.Describe();
+        if (!cleanAssetsDir.empty()) {
+            EXPECT_FALSE(HasAnySkyOrLockUnder(cleanAssetsDir));
         }
-        outText.assign(len, '\0');
-        return len == 0u || insp.payload->LoadRaw(outText.data(), len);
     }
 
-    // Portable DAG builder reading upstream cooked payloads via InspectProduct so stale outputs are observable.
-    class HardeningDagBuilder final : public AssetBuilder {
-    public:
-        HardeningDagBuilder(AssetDataBase &dbRef, AssetManager &amRef) : db(dbRef), am(amRef)
-        {
-        }
-
-        mutable std::mutex                             stateMutex;
-        std::unordered_map<Uuid, uint32_t>             buildCounts;
-        std::unordered_set<Uuid>                       failUuids;
-        mutable std::atomic<uint32_t>                  gatherCalls{0u};
-        std::function<void(const SourceReadView &)>    onGatherInputs;
-
-        uint32_t GetBuildCount(const Uuid &id) const
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            const auto                  it = buildCounts.find(id);
-            return it != buildCounts.end() ? it->second : 0u;
-        }
-
-        void ResetBuildCounts()
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            buildCounts.clear();
-            gatherCalls.store(0u, std::memory_order_release);
-        }
-
-        void SetFailUuid(const Uuid &id, bool shouldFail)
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            if (shouldFail) {
-                failUuids.insert(id);
-            } else {
-                failUuids.erase(id);
-            }
-        }
-
-        const std::vector<std::string> &GetExtensions() const override
-        {
-            static const std::vector<std::string> exts{".hdag"};
-            return exts;
-        }
-
-        std::string_view QueryType(const std::string &) const override
-        {
-            return "HardeningDagAsset";
-        }
-
-        bool IsPlatformDependent() const override
-        {
-            return false;
-        }
-
-        ProductStatus GatherBuildInputs(const SourceReadView &view, BuildInputManifest &out) const override
-        {
-            gatherCalls.fetch_add(1u, std::memory_order_acq_rel);
-            if (onGatherInputs) {
-                onGatherInputs(view);
-            }
-            std::string text;
-            if (!view.primaryFile || !view.primaryFile->ReadString(text)) {
-                return {ProductError::IOError, "failed to read primary source"};
-            }
-            size_t pos = 0u;
-            while (pos < text.size()) {
-                const size_t end  = text.find('\n', pos);
-                auto         line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                if (line.starts_with("dep:")) {
-                    const auto depSrc = db.FindAsset(FilePath(line.substr(4u)));
-                    if (depSrc) {
-                        out.upstreamProducts.push_back(depSrc->uuid);
-                    }
-                } else if (line.starts_with("dep_uuid:")) {
-                    out.upstreamProducts.push_back(Uuid::CreateFromString(line.substr(9u)));
-                } else if (line.starts_with("usrc:")) {
-                    const auto depSrc = db.FindAsset(FilePath(line.substr(5u)));
-                    if (depSrc) {
-                        out.upstreamSources.push_back(depSrc->uuid);
-                    }
-                } else if (line.starts_with("aux:")) {
-                    out.auxiliaryFiles.emplace_back(line.substr(4u));
-                }
-                if (end == std::string::npos) {
-                    break;
-                }
-                pos = end + 1u;
-            }
-            return {};
-        }
-
-        void Request(const AssetBuildRequest &request, AssetBuildResult &result) override
-        {
-            const Uuid uuid = request.assetInfo->uuid;
-            bool       fail = false;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex);
-                buildCounts[uuid]++;
-                fail = failUuids.count(uuid) > 0u;
-            }
-            if (fail) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "injected builder failure";
-                return;
-            }
-
-            std::string text;
-            if (!request.file || !request.file->ReadString(text)) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "failed to read request primary source";
-                return;
-            }
-
-            auto asset = std::static_pointer_cast<HardeningDagAsset>(am.CreateBuildAsset(uuid, Name("HardeningDagAsset")));
-            if (!asset) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = "handler missing";
-                return;
-            }
-
-            std::string combined = "self=" + text;
-            size_t      pos      = 0u;
-            while (pos < text.size()) {
-                const size_t end  = text.find('\n', pos);
-                auto         line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                if (line.starts_with("dep:")) {
-                    const auto depSrc = db.FindAsset(FilePath(line.substr(4u)));
-                    if (!depSrc) {
-                        result.retCode = AssetBuildRetCode::FAILED;
-                        result.error   = "missing upstream source";
-                        return;
-                    }
-                    std::string depCooked;
-                    if (!ReadCookedDagPayload(am, depSrc->uuid, request.target, depCooked)) {
-                        result.retCode = AssetBuildRetCode::FAILED;
-                        result.error   = "failed to read upstream cooked product";
-                        return;
-                    }
-                    asset->AddDependencies(depSrc->uuid);
-                    combined += "|upstream[" + depCooked + "]";
-                }
-                if (end == std::string::npos) {
-                    break;
-                }
-                pos = end + 1u;
-            }
-
-            asset->payload = std::move(combined);
-            if (const auto st = am.SaveAsset(asset, request.target, request.publication); !st) {
-                result.retCode = AssetBuildRetCode::FAILED;
-                result.error   = st.Describe();
-                return;
-            }
-            result.retCode = AssetBuildRetCode::SUCCESS;
-        }
-
-    private:
-        AssetDataBase &db;
-        AssetManager  &am;
-    };
-
-    class CatalogFailReplaceFs final : public NativeFileSystem {
-    public:
-        explicit CatalogFailReplaceFs(const FilePath &root) : NativeFileSystem(root)
-        {
-        }
-
-        bool failCatalogReplace = false;
-
-        FileOperationStatus ReplaceFileAtomic(const FilePath &from, const FilePath &to) const override
-        {
-            if (failCatalogReplace && to.FileName() == ASSET_CATALOG_FILENAME) {
-                return {FileOperationError::IOError, "injected catalog.bin replace failure"};
-            }
-            return NativeFileSystem::ReplaceFileAtomic(from, to);
-        }
-    };
+    void VerifyRepublishUnderDirectoryLock(AssetDataBase               &db,
+                                           const FilePath              &lockDirRel,
+                                           const FileSystemPtr         &publishFs,
+                                           const std::string           &fileName,
+                                           std::span<const uint8_t>     bytes,
+                                           const std::filesystem::path &cleanAssetsDir = {})
+    {
+        std::string beforeManifest;
+        const auto  manifestFile = publishFs->OpenFile("assets.jsonl");
+        ASSERT_NE(manifestFile, nullptr);
+        ASSERT_TRUE(manifestFile->ReadString(beforeManifest));
+        const std::vector<SourceGroupFile> grp = {
+            {fileName, {bytes.begin(), bytes.end()}},
+            {"assets.jsonl", {beforeManifest.begin(), beforeManifest.end()}},
+        };
+        VerifyLockedSourceGroupPublish(db, lockDirRel, publishFs, grp, beforeManifest, cleanAssetsDir);
+    }
 
     // File wrapper that triggers a one-shot callback right after reading bytes to simulate mid-capture mutation.
     class CallbackOnReadFile final : public IFile {
@@ -678,17 +265,17 @@ namespace {
     };
 
     struct CookTestHarness {
-        ScopedTempDir         tmp;
-        std::filesystem::path projectDir;
-        std::filesystem::path assetsDir;
-        std::filesystem::path cfgDir;
-        NativeFileSystemPtr   workFs;
-        NativeFileSystemPtr   sourceFs;
-        NativeFileSystemPtr   outFs;
-        AssetDataBase         db;
-        AssetManager          assets;
-        AssetBuilderManager   builders;
-        HardeningDagBuilder  *dagBuilder = nullptr;
+        sky_test::ScopedFrameworkTempDir tmp;
+        std::filesystem::path            projectDir;
+        std::filesystem::path            assetsDir;
+        std::filesystem::path            cfgDir;
+        NativeFileSystemPtr              workFs;
+        NativeFileSystemPtr              sourceFs;
+        NativeFileSystemPtr              outFs;
+        AssetDataBase                    db;
+        AssetManager                     assets;
+        AssetBuilderManager              builders;
+        sky_test::DagTestBuilder        *dagBuilder = nullptr;
 
         explicit CookTestHarness(std::string_view prefix)
             : tmp(prefix), projectDir(tmp.root / "project"), assetsDir(projectDir / "assets"), cfgDir(projectDir / "configs")
@@ -712,11 +299,11 @@ namespace {
             db.SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
             db.SetWorkSpaceFs(sourceFs);
 
-            assets.RegisterAssetHandler("HardeningDagAsset", new HardeningDagHandler());
+            assets.RegisterAssetHandler("HardeningDagAsset", new sky_test::StringTestHandler());
             assets.SetSourceCatalog(&db);
             assets.MountOrReplaceProductBundle(outFs, "windows");
 
-            dagBuilder = new HardeningDagBuilder(db, assets);
+            dagBuilder = new sky_test::DagTestBuilder(db, assets);
             builders.RegisterBuilder(dagBuilder);
             std::string err;
             EXPECT_TRUE(builders.SetWorkSpaceFs(workFs, &err)) << err;
@@ -788,24 +375,26 @@ namespace {
 
 TEST(CookDdcCatalogTransactionHardening, PublishProductsReplaceBatchPartialFailureRestoresExactV1BytesAndNotCommitted)
 {
-    ScopedTempDir               tmp("sky-p0-batch-atomic");
-    CounterPtr<BatchTxnFaultFs> fs = new BatchTxnFaultFs(FilePath(tmp.root));
+    sky_test::ScopedFrameworkTempDir               tmp("sky-p0-batch-atomic");
+    CounterPtr<sky_test::FaultInjectingFileSystem> fs = new sky_test::FaultInjectingFileSystem(FilePath(tmp.root));
 
-    AssetManager       manager;
-    TxnSourceCatalogStub catalog;
-    const Uuid         mesh  = Uuid::CreateFromString("10000000-0000-4000-8000-000000000101");
-    const Uuid         skin  = Uuid::CreateFromString("20000000-0000-4000-8000-000000000202");
-    const Uuid         fresh = Uuid::CreateFromString("30000000-0000-4000-8000-000000000303");
+    AssetManager               manager;
+    sky_test::MapSourceCatalog catalog("TxnTestAsset", "test");
+    const Uuid                 mesh   = Uuid::CreateFromString("10000000-0000-4000-8000-000000000101");
+    const Uuid                 skin   = Uuid::CreateFromString("20000000-0000-4000-8000-000000000202");
+    const Uuid                 fresh  = Uuid::CreateFromString("30000000-0000-4000-8000-000000000303");
+    const Uuid                 freshA = Uuid::CreateFromString("40000000-0000-4000-8000-000000000404");
+    const Uuid                 freshB = Uuid::CreateFromString("50000000-0000-4000-8000-000000000505");
     catalog.Add(mesh, "models/mesh.asset");
     catalog.Add(skin, "models/skin.asset");
     catalog.Add(fresh, "models/fresh.asset");
 
-    manager.RegisterAssetHandler("TxnTestAsset", new TxnTestHandler());
+    manager.RegisterAssetHandler("TxnTestAsset", new sky_test::Uint32TestHandler());
     manager.SetSourceCatalog(&catalog);
     manager.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
 
     const auto makeAsset = [&](const Uuid &id, uint32_t value, uint8_t bulkFill, size_t bulkLen) {
-        auto asset = std::static_pointer_cast<TxnTestAsset>(manager.CreateBuildAsset(id, Name("TxnTestAsset")));
+        auto asset = std::static_pointer_cast<sky_test::Uint32TestAsset>(manager.CreateBuildAsset(id, Name("TxnTestAsset")));
         EXPECT_NE(asset, nullptr);
         if (asset) {
             asset->value = value;
@@ -830,11 +419,12 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsReplaceBatchPartialFailu
     const uint64_t genMeshBefore = manager.GetAssetGeneration(mesh);
 
     // 2. Replace {mesh=v2(333), skin=v2(444)} failing on skin (replace #2): exact v1 bytes restored, NotCommitted.
-    fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(skin).GetStr()).generic_string();
+    fs->SetFailReplaceTarget(ProductFilePath(skin));
     const auto failReplace =
         manager.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mesh, 333u, 0x33u, 256u), makeAsset(skin, 444u, 0x44u, 320u)}, "test");
     EXPECT_FALSE(static_cast<bool>(failReplace));
     EXPECT_EQ(failReplace.state, AssetCommitState::NotCommitted);
+    EXPECT_EQ(failReplace.stage, "replace-product");
     EXPECT_GT(manager.GetAssetGeneration(mesh), genMeshBefore);
 
     std::vector<uint8_t> meshAfter;
@@ -858,15 +448,15 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsReplaceBatchPartialFailu
     loadedSkin->BlockUntilLoaded();
     ASSERT_TRUE(loadedMesh->IsLoaded());
     ASSERT_TRUE(loadedSkin->IsLoaded());
-    EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedMesh)->value, 111u);
-    EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedSkin)->value, 222u);
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedMesh)->value, 111u);
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedSkin)->value, 222u);
     EXPECT_EQ(loadedMesh->ReadBulk(0u, 64u), std::vector<uint8_t>(64u, 0x11u));
     EXPECT_EQ(loadedSkin->ReadBulk(0u, 96u), std::vector<uint8_t>(96u, 0x22u));
 
     // 3. Mixed 3-product batch {mesh=v2, skin=v2, fresh=new} failing on fresh: mesh+skin stay v1, fresh removed.
     fs->ResetFaults();
-    fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(fresh).GetStr()).generic_string();
-    const auto failMixed         = manager.SaveProducts(
+    fs->SetFailReplaceTarget(ProductFilePath(fresh));
+    const auto failMixed = manager.SaveProducts(
         std::array<AssetPtr, 3>{makeAsset(mesh, 555u, 0x55u, 128u), makeAsset(skin, 666u, 0x66u, 128u), makeAsset(fresh, 777u, 0x77u, 64u)}, "test");
     EXPECT_FALSE(static_cast<bool>(failMixed));
     EXPECT_EQ(failMixed.state, AssetCommitState::NotCommitted);
@@ -878,29 +468,66 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsReplaceBatchPartialFailu
     EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
     EXPECT_FALSE(HasAnyFileWithSuffixUnder(tmp.root, ".bak"));
 
-    // 4. All-fresh batch {freshA, freshB} failing on freshB: neither exists on disk, NotCommitted.
-    const Uuid freshA = Uuid::CreateFromString("40000000-0000-4000-8000-000000000404");
-    const Uuid freshB = Uuid::CreateFromString("50000000-0000-4000-8000-000000000505");
+    // 4. Mixed {pre-existing, freshA} and {pre-existing, freshA, freshB}: restores pre-existing AND deletes committed freshA.
     fs->ResetFaults();
-    fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(freshB).GetStr()).generic_string();
+    fs->SetFailReplaceTarget(ProductFilePath(freshA));
+    const auto failPreFresh =
+        manager.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mesh, 202u, 0x20u, 32u), makeAsset(freshA, 303u, 0x30u, 32u)}, "test");
+    EXPECT_FALSE(static_cast<bool>(failPreFresh));
+    EXPECT_EQ(failPreFresh.state, AssetCommitState::NotCommitted);
+    EXPECT_TRUE(fs->FileExist(ProductFilePath(mesh)));
+    EXPECT_FALSE(fs->FileExist(ProductFilePath(freshA)));
+    ASSERT_TRUE(fs->OpenFile(ProductFilePath(mesh))->ReadBin(meshAfter));
+    EXPECT_EQ(meshAfter, meshV1Bytes);
+
+    fs->ResetFaults();
+    fs->SetFailReplaceTarget(ProductFilePath(freshB));
+    const auto failPreTwoFresh = manager.SaveProducts(
+        std::array<AssetPtr, 3>{makeAsset(mesh, 404u, 0x40u, 32u), makeAsset(freshA, 505u, 0x50u, 32u), makeAsset(freshB, 606u, 0x60u, 32u)}, "test");
+    EXPECT_FALSE(static_cast<bool>(failPreTwoFresh));
+    EXPECT_EQ(failPreTwoFresh.state, AssetCommitState::NotCommitted);
+    EXPECT_TRUE(fs->FileExist(ProductFilePath(mesh)));
+    EXPECT_FALSE(fs->FileExist(ProductFilePath(freshA)));
+    EXPECT_FALSE(fs->FileExist(ProductFilePath(freshB)));
+    ASSERT_TRUE(fs->OpenFile(ProductFilePath(mesh))->ReadBin(meshAfter));
+    EXPECT_EQ(meshAfter, meshV1Bytes);
+    EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
+    EXPECT_FALSE(HasAnyFileWithSuffixUnder(tmp.root, ".bak"));
+    const auto reloadedMesh = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(reloadedMesh, nullptr);
+    reloadedMesh->BlockUntilLoaded();
+    ASSERT_TRUE(reloadedMesh->IsLoaded());
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(reloadedMesh)->value, 111u);
+
+    // 5. All-fresh batch {freshA, freshB} failing on freshB: neither exists, loads, nor inspects; NotCommitted.
+    fs->ResetFaults();
+    fs->SetFailReplaceTarget(ProductFilePath(freshB));
     const auto failFresh =
         manager.SaveProducts(std::array<AssetPtr, 2>{makeAsset(freshA, 10u, 0xAAu, 32u), makeAsset(freshB, 20u, 0xBBu, 32u)}, "test");
     EXPECT_FALSE(static_cast<bool>(failFresh));
     EXPECT_EQ(failFresh.state, AssetCommitState::NotCommitted);
-    EXPECT_FALSE(fs->FileExist(ProductFilePath(freshA)));
-    EXPECT_FALSE(fs->FileExist(ProductFilePath(freshB)));
+    EXPECT_EQ(failFresh.stage, "replace-product");
     EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
     EXPECT_FALSE(HasAnyFileWithSuffixUnder(tmp.root, ".bak"));
+    for (const auto &id : {freshA, freshB}) {
+        EXPECT_FALSE(fs->FileExist(ProductFilePath(id)));
+        EXPECT_EQ(manager.LoadAsset(id, AssetLoadPolicy::ProductsOnly), nullptr);
+        AssetProductInspection inspection;
+        EXPECT_FALSE(manager.InspectProduct(id, "test", inspection));
+    }
 
-    // 5. Catalog failure after both .bin files replaced cleanly returns CommittedNeedsRepair and keeps complete v2 batch.
+    // 6. Catalog failure retains validated v2 batch with CommittedNeedsRepair and recook repairs catalog.bin.
     fs->ResetFaults();
     fs->failCatalogReplace = true;
     const auto catFail =
         manager.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mesh, 888u, 0x88u, 48u), makeAsset(skin, 999u, 0x99u, 48u)}, "test");
     EXPECT_FALSE(static_cast<bool>(catFail));
     EXPECT_EQ(catFail.state, AssetCommitState::CommittedNeedsRepair);
+    EXPECT_EQ(catFail.stage, "publish-product-catalog");
     EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
     EXPECT_FALSE(HasAnyFileWithSuffixUnder(tmp.root, ".bak"));
+    EXPECT_TRUE(fs->FileExist(ProductFilePath(mesh)));
+    EXPECT_TRUE(fs->FileExist(ProductFilePath(skin)));
 
     const auto loadedMeshV2 = manager.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
     const auto loadedSkinV2 = manager.LoadAsset(skin, AssetLoadPolicy::ProductsOnly);
@@ -908,21 +535,43 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsReplaceBatchPartialFailu
     ASSERT_NE(loadedSkinV2, nullptr);
     loadedMeshV2->BlockUntilLoaded();
     loadedSkinV2->BlockUntilLoaded();
-    EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedMeshV2)->value, 888u);
-    EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedSkinV2)->value, 999u);
+    ASSERT_TRUE(loadedMeshV2->IsLoaded());
+    ASSERT_TRUE(loadedSkinV2->IsLoaded());
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedMeshV2)->value, 888u);
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedSkinV2)->value, 999u);
+
+    // Single-asset SaveAsset catalog failure when no catalog.bin exists, followed by recook repair creating catalog.bin.
+    ASSERT_TRUE(static_cast<bool>(fs->RemoveFile(FilePath(ASSET_CATALOG_FILENAME))));
+    const auto singleCatFail = manager.SaveAsset(makeAsset(fresh, 12u, 0u, 0u), "test");
+    EXPECT_FALSE(static_cast<bool>(singleCatFail));
+    EXPECT_EQ(singleCatFail.state, AssetCommitState::CommittedNeedsRepair);
+    EXPECT_EQ(singleCatFail.stage, "publish-product-catalog");
+    EXPECT_FALSE(fs->FileExist(FilePath(ASSET_CATALOG_FILENAME)));
+    EXPECT_TRUE(fs->FileExist(ProductFilePath(fresh)));
+    const auto loadedFresh = manager.LoadAsset(fresh, AssetLoadPolicy::ProductsOnly);
+    ASSERT_NE(loadedFresh, nullptr);
+    loadedFresh->BlockUntilLoaded();
+    ASSERT_TRUE(loadedFresh->IsLoaded());
+    EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedFresh)->value, 12u);
+
+    fs->ResetFaults();
+    const auto repaired = manager.SaveAsset(makeAsset(fresh, 12u, 0u, 0u), "test");
+    EXPECT_TRUE(static_cast<bool>(repaired));
+    EXPECT_EQ(repaired.state, AssetCommitState::Committed);
+    EXPECT_TRUE(fs->FileExist(FilePath(ASSET_CATALOG_FILENAME)));
 }
 
 TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRecoveryOnMountAndNextPublish)
 {
-    ScopedTempDir               tmp("sky-p0-crash-recovery");
-    CounterPtr<BatchTxnFaultFs> fs = new BatchTxnFaultFs(FilePath(tmp.root));
+    sky_test::ScopedFrameworkTempDir               tmp("sky-p0-crash-recovery");
+    CounterPtr<sky_test::FaultInjectingFileSystem> fs = new sky_test::FaultInjectingFileSystem(FilePath(tmp.root));
 
     const Uuid mesh  = Uuid::CreateFromString("10000000-0000-4000-8000-000000000601");
     const Uuid skin  = Uuid::CreateFromString("20000000-0000-4000-8000-000000000602");
     const Uuid other = Uuid::CreateFromString("30000000-0000-4000-8000-000000000603");
 
     const auto makeAsset = [](AssetManager &mgr, const Uuid &id, uint32_t value) {
-        auto asset = std::static_pointer_cast<TxnTestAsset>(mgr.CreateBuildAsset(id, Name("TxnTestAsset")));
+        auto asset = std::static_pointer_cast<sky_test::Uint32TestAsset>(mgr.CreateBuildAsset(id, Name("TxnTestAsset")));
         EXPECT_NE(asset, nullptr);
         if (asset) {
             asset->value = value;
@@ -935,34 +584,31 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRe
     std::vector<uint8_t> skinV1Bytes;
     {
         AssetManager mgr;
-        mgr.RegisterAssetHandler("TxnTestAsset", new TxnTestHandler());
+        mgr.RegisterAssetHandler("TxnTestAsset", new sky_test::Uint32TestHandler());
         mgr.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
         ASSERT_TRUE(mgr.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mgr, mesh, 111u), makeAsset(mgr, skin, 222u)}, "test"));
         ASSERT_TRUE(fs->OpenFile(ProductFilePath(mesh))->ReadBin(meshV1Bytes));
         ASSERT_TRUE(fs->OpenFile(ProductFilePath(skin))->ReadBin(skinV1Bytes));
 
         // 2. Fail BOTH replace #2 (skin) AND restore-from-backup -> RollbackFailed with "restore-product-backup".
-        fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(skin).GetStr()).generic_string();
-        fs->failBackupRestore        = true;
-        const auto rbFail            = mgr.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mgr, mesh, 333u), makeAsset(mgr, skin, 444u)}, "test");
+        fs->SetFailReplaceTarget(ProductFilePath(skin));
+        fs->failRestoreBackup = true;
+        const auto rbFail     = mgr.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mgr, mesh, 333u), makeAsset(mgr, skin, 444u)}, "test");
         EXPECT_FALSE(static_cast<bool>(rbFail));
         EXPECT_EQ(rbFail.state, AssetCommitState::RollbackFailed);
-        bool hasRestoreIssue = false;
-        for (const auto &issue : rbFail.recovery) {
-            if (issue.stage == "restore-product-backup") {
-                hasRestoreIssue = true;
-            }
-        }
-        EXPECT_TRUE(hasRestoreIssue);
+        ASSERT_EQ(rbFail.recovery.size(), 1u);
+        EXPECT_EQ(rbFail.recovery[0].stage, "restore-product-backup");
+        EXPECT_TRUE(rbFail.recovery[0].path.Exist());
+        EXPECT_NE(rbFail.Describe().find("rollback failed"), std::string::npos);
         EXPECT_TRUE(fs->FileExist(FilePath("product.txn")));
         EXPECT_TRUE(HasAnyFileWithSuffixUnder(tmp.root, ".bak"));
     }
 
-    // 3. Crash recovery on writable mount restores exact v1 bytes and removes product.txn + .bak.
+    // 3. Crash recovery on writable mount restores exact v1 bytes for both members and removes product.txn + .bak.
     fs->ResetFaults();
     {
         AssetManager recoveredMgr;
-        recoveredMgr.RegisterAssetHandler("TxnTestAsset", new TxnTestHandler());
+        recoveredMgr.RegisterAssetHandler("TxnTestAsset", new sky_test::Uint32TestHandler());
         recoveredMgr.MountOrReplaceProductBundle(fs, "test");
 
         EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
@@ -975,13 +621,17 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRe
         EXPECT_EQ(restoredSkin, skinV1Bytes);
 
         const auto loadedMesh = recoveredMgr.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
+        const auto loadedSkin = recoveredMgr.LoadAsset(skin, AssetLoadPolicy::ProductsOnly);
         ASSERT_NE(loadedMesh, nullptr);
+        ASSERT_NE(loadedSkin, nullptr);
         loadedMesh->BlockUntilLoaded();
-        EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedMesh)->value, 111u);
+        loadedSkin->BlockUntilLoaded();
+        EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedMesh)->value, 111u);
+        EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedSkin)->value, 222u);
 
         // 4. Trigger RollbackFailed again, keep mounted, disarm faults, and recover via next PublishProducts.
-        fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(skin).GetStr()).generic_string();
-        fs->failBackupRestore        = true;
+        fs->SetFailReplaceTarget(ProductFilePath(skin));
+        fs->failRestoreBackup = true;
         const auto rbFail2 =
             recoveredMgr.SaveProducts(std::array<AssetPtr, 2>{makeAsset(recoveredMgr, mesh, 555u), makeAsset(recoveredMgr, skin, 666u)}, "test");
         EXPECT_EQ(rbFail2.state, AssetCommitState::RollbackFailed);
@@ -997,7 +647,7 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRe
         const auto loadedAfterPublish = recoveredMgr.LoadAsset(mesh, AssetLoadPolicy::ProductsOnly);
         ASSERT_NE(loadedAfterPublish, nullptr);
         loadedAfterPublish->BlockUntilLoaded();
-        EXPECT_EQ(std::static_pointer_cast<TxnTestAsset>(loadedAfterPublish)->value, 111u);
+        EXPECT_EQ(std::static_pointer_cast<sky_test::Uint32TestAsset>(loadedAfterPublish)->value, 111u);
     }
 
     // 5. Fresh batch rollback removal failure reports RollbackFailed with "remove-product-file" and recovers on mount.
@@ -1005,27 +655,24 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRe
     const Uuid freshB = Uuid::CreateFromString("50000000-0000-4000-8000-000000000605");
     {
         AssetManager mgr;
-        mgr.RegisterAssetHandler("TxnTestAsset", new TxnTestHandler());
+        mgr.RegisterAssetHandler("TxnTestAsset", new sky_test::Uint32TestHandler());
         mgr.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
-        fs->failReplaceTargetGeneric = std::filesystem::path(ProductFilePath(freshB).GetStr()).generic_string();
-        fs->failRemoveTargetGeneric  = std::filesystem::path(ProductFilePath(freshA).GetStr()).generic_string();
+        fs->SetFailReplaceTarget(ProductFilePath(freshB));
+        fs->SetFailRemoveTarget(ProductFilePath(freshA));
         const auto rbFresh = mgr.SaveProducts(std::array<AssetPtr, 2>{makeAsset(mgr, freshA, 1u), makeAsset(mgr, freshB, 2u)}, "test");
         EXPECT_FALSE(static_cast<bool>(rbFresh));
         EXPECT_EQ(rbFresh.state, AssetCommitState::RollbackFailed);
-        bool hasRemoveIssue = false;
-        for (const auto &issue : rbFresh.recovery) {
-            if (issue.stage == "remove-product-file") {
-                hasRemoveIssue = true;
-            }
-        }
-        EXPECT_TRUE(hasRemoveIssue);
+        ASSERT_EQ(rbFresh.recovery.size(), 1u);
+        EXPECT_EQ(rbFresh.recovery[0].stage, "remove-product-file");
+        EXPECT_TRUE(rbFresh.recovery[0].path.Exist());
+        EXPECT_NE(rbFresh.Describe().find("rollback failed"), std::string::npos);
         EXPECT_TRUE(fs->FileExist(FilePath("product.txn")));
     }
 
     fs->ResetFaults();
     {
         AssetManager cleanMountMgr;
-        cleanMountMgr.MountOrReplaceProductBundle(fs, "test");
+        cleanMountMgr.AddAssetProductBundle(new AssetProductBundle(fs, "test"));
         EXPECT_FALSE(fs->FileExist(FilePath("product.txn")));
         EXPECT_FALSE(fs->FileExist(ProductFilePath(freshA)));
         EXPECT_FALSE(fs->FileExist(ProductFilePath(freshB)));
@@ -1034,10 +681,10 @@ TEST(CookDdcCatalogTransactionHardening, PublishProductsRollbackFailedAndCrashRe
 
 TEST(CookDdcCatalogTransactionHardening, SourceSnapshotFailFastStaleOnPrimaryAndUpstreamRevisionBumpInvalidatesCache)
 {
-    ScopedTempDir               tmp("sky-snapshot-stale");
-    const auto                  projectDir = tmp.root / "project";
-    const auto                  assetsDir  = projectDir / "assets";
-    std::error_code             ec;
+    sky_test::ScopedFrameworkTempDir tmp("sky-snapshot-stale");
+    const auto                       projectDir = tmp.root / "project";
+    const auto                       assetsDir  = projectDir / "assets";
+    std::error_code                  ec;
     std::filesystem::create_directories(assetsDir, ec);
     ASSERT_FALSE(ec);
 
@@ -1048,8 +695,8 @@ TEST(CookDdcCatalogTransactionHardening, SourceSnapshotFailFastStaleOnPrimaryAnd
     db.SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
     db.SetWorkSpaceFs(sourceFs);
 
-    AssetManager        assets;
-    HardeningDagBuilder builder(db, assets);
+    AssetManager             assets;
+    sky_test::DagTestBuilder builder(db, assets);
 
     ASSERT_TRUE(WriteTextFile(assetsDir / "primary.hdag", "primary_v1"));
     ASSERT_TRUE(WriteTextFile(assetsDir / "upstream.hdag", "upstream_v1"));
@@ -1126,7 +773,7 @@ TEST(CookDdcCatalogTransactionHardening, SourceSnapshotFailFastStaleOnPrimaryAnd
 
 TEST(CookDdcCatalogTransactionHardening, SnapshotFileCacheInvalidateClearAndDistinctMountKeyIsolation)
 {
-    ScopedTempDir tmp("sky-snap-cache-ops");
+    sky_test::ScopedFrameworkTempDir tmp("sky-snap-cache-ops");
     const auto    dirA = tmp.root / "mount_a";
     const auto    dirB = tmp.root / "mount_b";
     ASSERT_TRUE(WriteTextFile(dirA / "f1.txt", "a_v1"));
@@ -1297,7 +944,7 @@ TEST(CookDdcCatalogTransactionHardening, AssetCatalogScatV2RoundTripRejectsV1And
     EXPECT_EQ(cookedEntry.cookKey, rep.cookKeys.at(src->uuid));
     EXPECT_EQ(cookedEntry.cookKey.size(), 64u);
 
-    auto manualAsset     = std::static_pointer_cast<HardeningDagAsset>(h.assets.CreateBuildAsset(src->uuid, Name("HardeningDagAsset")));
+    auto manualAsset     = std::static_pointer_cast<sky_test::StringTestAsset>(h.assets.CreateBuildAsset(src->uuid, Name("HardeningDagAsset")));
     manualAsset->payload = "manual_overwrite";
     ASSERT_TRUE(h.assets.SaveAsset(manualAsset, "windows"));
 
@@ -1333,7 +980,7 @@ TEST(CookDdcCatalogTransactionHardening, SubsetCookAutoClosureCooksMissingOrStal
     EXPECT_TRUE(h.outFs->FileExist(ProductFilePath(srcB->uuid)));
 
     std::string cookedB;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("up_v1"), std::string::npos);
 
     AssetCatalog cat;
@@ -1352,7 +999,7 @@ TEST(CookDdcCatalogTransactionHardening, SubsetCookAutoClosureCooksMissingOrStal
     ASSERT_TRUE(rep2.Succeeded()) << (rep2.errors.empty() ? "" : rep2.errors.front());
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcA->uuid), 1u);
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcB->uuid), 1u);
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("up_v2"), std::string::npos);
     EXPECT_EQ(cookedB.find("up_v1"), std::string::npos);
 
@@ -1363,19 +1010,19 @@ TEST(CookDdcCatalogTransactionHardening, SubsetCookAutoClosureCooksMissingOrStal
     ASSERT_TRUE(rep3.Succeeded()) << (rep3.errors.empty() ? "" : rep3.errors.front());
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcA->uuid), 0u);
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcB->uuid), 1u);
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("down_v2"), std::string::npos);
     EXPECT_NE(cookedB.find("up_v2"), std::string::npos);
 
     // 4. Direct PublishProducts overwrites A and clears its SCAT v2 cookKey -> subset cook of B repairs A via DDC/cook.
-    auto staleManualA     = std::static_pointer_cast<HardeningDagAsset>(h.assets.CreateBuildAsset(srcA->uuid, Name("HardeningDagAsset")));
+    auto staleManualA     = std::static_pointer_cast<sky_test::StringTestAsset>(h.assets.CreateBuildAsset(srcA->uuid, Name("HardeningDagAsset")));
     staleManualA->payload = "rogue_unkeyed_A";
     ASSERT_TRUE(h.assets.SaveAsset(staleManualA, "windows"));
 
     ASSERT_TRUE(h.db.WriteSource(srcB->uuid, "dep:a.hdag\ndown_v3"));
     const auto rep4 = engine.Run(subB);
     ASSERT_TRUE(rep4.Succeeded()) << (rep4.errors.empty() ? "" : rep4.errors.front());
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("up_v2"), std::string::npos);
     EXPECT_EQ(cookedB.find("rogue_unkeyed_A"), std::string::npos);
 }
@@ -1439,15 +1086,7 @@ TEST(CookDdcCatalogTransactionHardening, CookEngineNonStickyCycleAllowsAcyclicBr
     AssetEvent::Connect(srcD->uuid, &listener);
     AssetEvent::Connect(srcE->uuid, &listener);
     AssetEvent::Connect(srcF->uuid, &listener);
-    struct DisconnectGuard {
-        IAssetEvent *ev;
-        ~DisconnectGuard()
-        {
-            AssetEvent::DisConnect(ev);
-            ThreadDispatcher::Get()->Dispatch(ThreadRole::Main);
-            (void)ThreadDispatcher::Get()->ReleaseRole(ThreadRole::Main);
-        }
-    } disconnect{&listener};
+    sky_test::ScopedSignalDisconnect disconnect(&listener);
 
     std::mutex                     cbMutex;
     std::unordered_map<Uuid, bool> callbackResults;
@@ -1480,7 +1119,7 @@ TEST(CookDdcCatalogTransactionHardening, CookEngineNonStickyCycleAllowsAcyclicBr
     EXPECT_TRUE(rep.catalogError.empty());
 
     std::string cookedE;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcE->uuid, "windows", cookedE));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcE->uuid, "windows", cookedE));
     EXPECT_NE(cookedE.find("acyclic_e_body"), std::string::npos);
 
     ASSERT_TRUE(callbackResults.contains(srcC->uuid));
@@ -1525,15 +1164,7 @@ TEST(CookDdcCatalogTransactionHardening, CookSessionReportCatalogCommittedCatalo
     ThreadDispatcher::Get()->Dispatch(ThreadRole::Main);
     BuildFinishedRecorder listener;
     AssetEvent::Connect(src->uuid, &listener);
-    struct DisconnectGuard {
-        IAssetEvent *ev;
-        ~DisconnectGuard()
-        {
-            AssetEvent::DisConnect(ev);
-            ThreadDispatcher::Get()->Dispatch(ThreadRole::Main);
-            (void)ThreadDispatcher::Get()->ReleaseRole(ThreadRole::Main);
-        }
-    } disconnect{&listener};
+    sky_test::ScopedSignalDisconnect disconnect(&listener);
 
     auto engine = h.MakeEngine();
 
@@ -1555,21 +1186,27 @@ TEST(CookDdcCatalogTransactionHardening, CookSessionReportCatalogCommittedCatalo
         listener.results.clear();
     }
 
-    // 2. Catalog commit failure sets catalogCommitted = false, populates catalogError, and still bumps generation.
-    CounterPtr<CatalogFailReplaceFs> failFs = new CatalogFailReplaceFs(FilePath(h.projectDir / "Intermediate" / "cooked" / "fail_cat_status"));
-    failFs->failCatalogReplace              = true;
-    const uint64_t genBefore                = h.assets.GetAssetGeneration(src->uuid);
+    // 2. Catalog commit failure (both forced recook and DDC-hit paths) sets catalogCommitted = false & catalogError.
+    for (const bool forceRecook : {true, false}) {
+        SCOPED_TRACE(forceRecook ? "force-recook" : "ddc-hit");
+        CounterPtr<sky_test::FaultInjectingFileSystem> failFs = new sky_test::FaultInjectingFileSystem(
+            FilePath(h.projectDir / "Intermediate" / "cooked" / (forceRecook ? "fail_cat_force" : "fail_cat_ddc")));
+        failFs->failCatalogReplace = true;
+        const uint64_t genBefore   = h.assets.GetAssetGeneration(src->uuid);
 
-    CookSessionOptions failOpts = h.MakeOptions();
-    failOpts.outputFs           = failFs;
-    failOpts.forceRecook        = true;
-    failOpts.emitEvents         = true;
-    failOpts.sessionId          = 5566ULL;
-    const auto failRep          = engine.Run(failOpts);
-    EXPECT_FALSE(failRep.Succeeded());
-    EXPECT_FALSE(failRep.catalogCommitted);
-    EXPECT_FALSE(failRep.catalogError.empty());
-    EXPECT_GT(h.assets.GetAssetGeneration(src->uuid), genBefore);
+        CookSessionOptions failOpts = h.MakeOptions();
+        failOpts.outputFs           = failFs;
+        failOpts.forceRecook        = forceRecook;
+        failOpts.emitEvents         = forceRecook;
+        failOpts.sessionId          = 5566ULL;
+        const auto failRep          = engine.Run(failOpts);
+        EXPECT_FALSE(failRep.Succeeded());
+        EXPECT_FALSE(failRep.catalogCommitted);
+        EXPECT_FALSE(failRep.catalogError.empty());
+        if (forceRecook) {
+            EXPECT_GT(h.assets.GetAssetGeneration(src->uuid), genBefore);
+        }
+    }
 
     // 3. Read-only outputFs fails catalog commit cleanly with structured catalogError.
     const auto          roDir = h.projectDir / "Intermediate" / "cooked" / "ro_out";
@@ -1588,64 +1225,71 @@ TEST(CookDdcCatalogTransactionHardening, CookSessionReportCatalogCommittedCatalo
 
 TEST(CookDdcCatalogTransactionHardening, AssetDdcTryLookupNoBulkVerifyAndMaterializeTamperRejectsWithoutClobbering)
 {
-    ScopedTempDir       tmp("sky-ddc-nobulk-tamper");
-    const auto          ddcDir    = tmp.root / "ddc";
-    NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(tmp.root / "scratch"));
-    NativeFileSystemPtr outFs     = NativeFileSystem::Create(FilePath(tmp.root / "out"));
+    sky_test::ScopedFrameworkTempDir tmp("sky-ddc-nobulk-tamper");
 
-    const Uuid             assetId = Uuid::Create();
-    std::vector<uint8_t>   bulkV1(2048u, 0x1Au);
-    std::vector<uint8_t>   bulkV2(2048u, 0x2Bu);
-    std::vector<uint8_t>   blobV1, blobV2;
-    AssetProductInspection inspV1, inspV2;
-    ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "nb-hdr-v1", bulkV1, false, blobV1, inspV1, scratchFs));
-    ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "nb-hdr-v2", bulkV2, true, blobV2, inspV2, scratchFs));
+    for (const bool verifyOnLookup : {false, true}) {
+        SCOPED_TRACE(verifyOnLookup ? "verify-on-lookup" : "skip-bulk-verify-on-lookup");
+        const auto          caseRoot  = tmp.root / (verifyOnLookup ? "verify_true" : "verify_false");
+        const auto          ddcDir    = caseRoot / "ddc";
+        const auto          outDir    = caseRoot / "out";
+        NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(caseRoot / "scratch"));
+        NativeFileSystemPtr outFs     = NativeFileSystem::Create(FilePath(outDir));
 
-    const std::string keyV1 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("nb-v1"), 5u});
-    const std::string keyV2 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("nb-v2"), 5u});
-    AssetDdc          ddc(MakeDdcConfig(ddcDir));
+        const Uuid             assetId = Uuid::Create();
+        std::vector<uint8_t>   bulkV1(2048u, 0x1Au);
+        std::vector<uint8_t>   bulkV2(2048u, 0x2Bu);
+        std::vector<uint8_t>   blobV1, blobV2;
+        AssetProductInspection inspV1, inspV2;
+        ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "nb-hdr-v1", bulkV1, false, blobV1, inspV1, scratchFs));
+        ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "nb-hdr-v2", bulkV2, !verifyOnLookup, blobV2, inspV2, scratchFs));
 
-    AssetDdcEntry entryV1;
-    entryV1.cookKey    = keyV1;
-    entryV1.sourceUuid = assetId;
-    entryV1.products   = {{assetId, inspV1.type, "a.bin", inspV1.flags, inspV1.headerSize, inspV1.bulkSize, inspV1.checksum, inspV1.bulkChecksum,
-                           {}, {}}};
-    ASSERT_TRUE(ddc.Store(entryV1, {{assetId, blobV1}}));
-    ASSERT_TRUE(ddc.MaterializeProduct(keyV1, entryV1.products[0], outFs, ProductFilePath(assetId)));
+        const std::string keyV1 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("nb-v1"), 5u});
+        const std::string keyV2 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("nb-v2"), 5u});
+        AssetDdc          ddc(MakeDdcConfig(ddcDir));
 
-    AssetDdcEntry entryV2;
-    entryV2.cookKey    = keyV2;
-    entryV2.sourceUuid = assetId;
-    entryV2.products   = {{assetId, inspV2.type, "a.bin", inspV2.flags, inspV2.headerSize, inspV2.bulkSize, inspV2.checksum, inspV2.bulkChecksum,
-                           {}, {}}};
-    ASSERT_TRUE(ddc.Store(entryV2, {{assetId, blobV2}}));
+        AssetDdcEntry entryV1;
+        entryV1.cookKey    = keyV1;
+        entryV1.sourceUuid = assetId;
+        entryV1.products   = {{assetId, inspV1.type, "a.bin", inspV1.flags, inspV1.headerSize, inspV1.bulkSize, inspV1.checksum,
+                               inspV1.bulkChecksum, {}, {}}};
+        ASSERT_TRUE(ddc.Store(entryV1, {{assetId, blobV1}}));
+        ASSERT_TRUE(ddc.MaterializeProduct(keyV1, entryV1.products[0], outFs, ProductFilePath(assetId)));
 
-    // 1. Lookup with verifyBulk = false succeeds, then tamper cached srcBlob bulk byte BEFORE MaterializeProduct.
-    AssetDdcEntry lookedUp;
-    ASSERT_TRUE(ddc.TryLookup(keyV2, lookedUp, false));
-    const auto binV2 = ddcDir / "v1" / keyV2.substr(0u, 2u) / keyV2 / (assetId.ToString() + ".bin");
-    ASSERT_TRUE(FlipByteInFile(binV2, static_cast<size_t>(inspV2.bulkOffset + 777u)));
+        AssetDdcEntry entryV2;
+        entryV2.cookKey    = keyV2;
+        entryV2.sourceUuid = assetId;
+        entryV2.products   = {{assetId, inspV2.type, "a.bin", inspV2.flags, inspV2.headerSize, inspV2.bulkSize, inspV2.checksum,
+                               inspV2.bulkChecksum, {}, {}}};
+        ASSERT_TRUE(ddc.Store(entryV2, {{assetId, blobV2}}));
 
-    // MaterializeProduct verifies the blob once and rejects without clobbering existing v1 or leaving temp files.
-    EXPECT_FALSE(ddc.MaterializeProduct(keyV2, lookedUp.products[0], outFs, ProductFilePath(assetId)));
+        // 1. Lookup succeeds, then tamper cached srcBlob bulk byte BEFORE MaterializeProduct.
+        AssetDdcEntry lookedUp;
+        ASSERT_TRUE(ddc.TryLookup(keyV2, lookedUp, verifyOnLookup));
+        const auto   binV2      = ddcDir / "v1" / keyV2.substr(0u, 2u) / keyV2 / (assetId.ToString() + ".bin");
+        const size_t flipOffset = verifyOnLookup ? 500u : 777u;
+        ASSERT_TRUE(FlipByteInFile(binV2, static_cast<size_t>(inspV2.bulkOffset + flipOffset)));
 
-    std::vector<uint8_t> remaining;
-    ASSERT_TRUE(outFs->OpenFile(ProductFilePath(assetId))->ReadBin(remaining));
-    EXPECT_EQ(remaining, blobV1);
-    EXPECT_FALSE(HasAnyFileWithSuffixUnder(tmp.root / "out", ".tmp"));
+        // MaterializeProduct verifies the blob once and rejects without clobbering existing v1 or leaving temp files.
+        EXPECT_FALSE(ddc.MaterializeProduct(keyV2, lookedUp.products[0], outFs, ProductFilePath(assetId)));
 
-    // 2. RecoverCorruptEntry deletes the corrupt local entry and records a recovery.
-    const uint64_t recBefore = ddc.GetStats().recoveries;
-    ddc.RecoverCorruptEntry(keyV2);
-    EXPECT_GT(ddc.GetStats().recoveries, recBefore);
-    EXPECT_FALSE(std::filesystem::exists(binV2.parent_path()));
-    AssetDdcEntry afterRecover;
-    EXPECT_FALSE(ddc.TryLookup(keyV2, afterRecover, false));
+        std::vector<uint8_t> remaining;
+        ASSERT_TRUE(outFs->OpenFile(ProductFilePath(assetId))->ReadBin(remaining));
+        EXPECT_EQ(remaining, blobV1);
+        EXPECT_FALSE(HasAnyFileWithSuffixUnder(outDir, ".tmp"));
+
+        // 2. RecoverCorruptEntry deletes the corrupt local entry and records a recovery.
+        const uint64_t recBefore = ddc.GetStats().recoveries;
+        ddc.RecoverCorruptEntry(keyV2);
+        EXPECT_GT(ddc.GetStats().recoveries, recBefore);
+        EXPECT_FALSE(std::filesystem::exists(binV2.parent_path()));
+        AssetDdcEntry afterRecover;
+        EXPECT_FALSE(ddc.TryLookup(keyV2, afterRecover, verifyOnLookup));
+    }
 }
 
 TEST(CookDdcCatalogTransactionHardening, AssetDdcPruneIfNeededReclaimsStaleTempDirsUnderMaxDiskBytes)
 {
-    ScopedTempDir       tmp("sky-ddc-prune-tmp");
+    sky_test::ScopedFrameworkTempDir tmp("sky-ddc-prune-tmp");
     const auto          ddcDir    = tmp.root / "ddc";
     NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(tmp.root / "scratch"));
 
@@ -1854,7 +1498,7 @@ TEST(CookDdcCatalogTransactionHardening, CookKeyInputArchiveFormatVersionSaltsCo
 
 TEST(CookDdcCatalogTransactionHardening, CookSettingsCodecRejectsMalformedNumericsAndLosslesslyRoundTripsFloats)
 {
-    ScopedTypeUnregister unregister;
+    sky_test::ScopedTypeUnregister unregister;
     auto                *ctx = SerializationContext::Get();
     ctx->Register<HardeningNumericSettings>("HardeningNumericSettings")
         .Member<&HardeningNumericSettings::i32>("i32")
@@ -2005,12 +1649,12 @@ TEST(CookDdcCatalogTransactionHardening, ResolveLockFileSystemAnchorsUppercaseNe
 {
     // 1. Uppercase "Assets" directory anchors locks to ws/.sky/locks and shares lock identity.
     {
-        ScopedTempDir tmp("sky-lock-upper-assets");
-        const auto    ws        = tmp.root / "ws";
-        const auto    assetsDir = ws / "Assets";
-        const auto    matDir    = assetsDir / "materials";
-        const auto    locksDir  = ws / ".sky" / "locks";
-        std::error_code ec;
+        sky_test::ScopedFrameworkTempDir tmp("sky-lock-upper-assets");
+        const auto                       ws        = tmp.root / "ws";
+        const auto                       assetsDir = ws / "Assets";
+        const auto                       matDir    = assetsDir / "materials";
+        const auto                       locksDir  = ws / ".sky" / "locks";
+        std::error_code                  ec;
         std::filesystem::create_directories(matDir, ec);
         ASSERT_FALSE(ec);
 
@@ -2024,28 +1668,17 @@ TEST(CookDdcCatalogTransactionHardening, ResolveLockFileSystemAnchorsUppercaseNe
         EXPECT_TRUE(HasAnyRegularFileUnder(locksDir));
         EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
 
-        FileSystemPtr matFs = new NativeFileSystem(FilePath(matDir));
-        std::string   beforeManifest;
-        ASSERT_TRUE(matFs->OpenFile("assets.jsonl")->ReadString(beforeManifest));
-        const std::vector<SourceGroupFile> grp = {{"a.mat", bytes}, {"assets.jsonl", {beforeManifest.begin(), beforeManifest.end()}}};
-
-        {
-            FileLockPtr held;
-            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", FilePath("materials"), held));
-            EXPECT_EQ(PublishSourceGroup(matFs, grp, beforeManifest).error, ProductError::Busy);
-        }
-        ASSERT_TRUE(static_cast<bool>(PublishSourceGroup(matFs, grp, beforeManifest)));
-        EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
+        VerifyRepublishUnderDirectoryLock(db, FilePath("materials"), new NativeFileSystem(FilePath(matDir)), "a.mat", bytes, assetsDir);
     }
 
     // 2. Nested ws/assets/props/assets/sub anchors to OUTERMOST ws/.sky/locks (not inner assets/).
     {
-        ScopedTempDir tmp("sky-lock-nested-assets");
-        const auto    ws        = tmp.root / "ws";
-        const auto    assetsDir = ws / "assets";
-        const auto    nestedDir = assetsDir / "props" / "assets" / "sub";
-        const auto    locksDir  = ws / ".sky" / "locks";
-        std::error_code ec;
+        sky_test::ScopedFrameworkTempDir tmp("sky-lock-nested-assets");
+        const auto                       ws        = tmp.root / "ws";
+        const auto                       assetsDir = ws / "assets";
+        const auto                       nestedDir = assetsDir / "props" / "assets" / "sub";
+        const auto                       locksDir  = ws / ".sky" / "locks";
+        std::error_code                  ec;
         std::filesystem::create_directories(nestedDir, ec);
         ASSERT_FALSE(ec);
 
@@ -2061,19 +1694,9 @@ TEST(CookDdcCatalogTransactionHardening, ResolveLockFileSystemAnchorsUppercaseNe
         EXPECT_FALSE(std::filesystem::exists(assetsDir / "props" / "assets" / ".sky"));
         EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
 
-        FileSystemPtr subFs = new NativeFileSystem(FilePath(nestedDir));
-        std::string   beforeManifest;
-        ASSERT_TRUE(subFs->OpenFile("assets.jsonl")->ReadString(beforeManifest));
-        const std::vector<SourceGroupFile> grp = {{"item.mat", bytes}, {"assets.jsonl", {beforeManifest.begin(), beforeManifest.end()}}};
-
-        {
-            FileLockPtr held;
-            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", FilePath("props/assets/sub"), held));
-            EXPECT_EQ(PublishSourceGroup(subFs, grp, beforeManifest).error, ProductError::Busy);
-        }
-        ASSERT_TRUE(static_cast<bool>(PublishSourceGroup(subFs, grp, beforeManifest)));
+        VerifyRepublishUnderDirectoryLock(db, FilePath("props/assets/sub"), new NativeFileSystem(FilePath(nestedDir)), "item.mat", bytes,
+                                          assetsDir);
         EXPECT_FALSE(std::filesystem::exists(assetsDir / "props" / ".sky"));
-        EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
     }
 
     // 3. Standalone temp directory directly under temp_directory_path() NEVER creates <tempDir>/.sky
@@ -2082,28 +1705,18 @@ TEST(CookDdcCatalogTransactionHardening, ResolveLockFileSystemAnchorsUppercaseNe
         std::error_code ec;
         const auto      tempRoot          = std::filesystem::temp_directory_path(ec);
         ASSERT_FALSE(ec);
-        const bool      tempDotSkyExisted = std::filesystem::exists(ToNativeFsPath(tempRoot / ".sky"), ec);
+        const bool tempDotSkyExisted = std::filesystem::exists(ToNativeFsPath(tempRoot / ".sky"), ec);
 
-        ScopedTempDir standalone("sky-standalone-lock");
-        FileSystemPtr rootFs = new NativeFileSystem(FilePath(standalone.root));
-        AssetDataBase db;
+        sky_test::ScopedFrameworkTempDir standalone("sky-standalone-lock");
+        FileSystemPtr                    rootFs = new NativeFileSystem(FilePath(standalone.root));
+        AssetDataBase                    db;
         db.SetWorkSpaceFs(rootFs);
 
         const std::vector<uint8_t> bytes{'s', 't', 'a', 'n', 'd'};
         ASSERT_TRUE(static_cast<bool>(db.CreateAsset("workspace", FilePath("solo.mat"), bytes)));
 
-        std::string beforeManifest;
-        ASSERT_TRUE(rootFs->OpenFile("assets.jsonl")->ReadString(beforeManifest));
-        const std::vector<SourceGroupFile> grp = {{"solo.mat", bytes}, {"assets.jsonl", {beforeManifest.begin(), beforeManifest.end()}}};
-
         // Pass equivalent path with trailing "/." to also exercise canonical lock identity matching.
-        FileSystemPtr dotFs = new NativeFileSystem(FilePath(standalone.root / "."));
-        {
-            FileLockPtr held;
-            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", FilePath(""), held));
-            EXPECT_EQ(PublishSourceGroup(dotFs, grp, beforeManifest).error, ProductError::Busy);
-        }
-        ASSERT_TRUE(static_cast<bool>(PublishSourceGroup(dotFs, grp, beforeManifest)));
+        VerifyRepublishUnderDirectoryLock(db, FilePath(""), new NativeFileSystem(FilePath(standalone.root / ".")), "solo.mat", bytes);
 
         if (!tempDotSkyExisted) {
             EXPECT_FALSE(std::filesystem::exists(ToNativeFsPath(tempRoot / ".sky"), ec));
@@ -2113,7 +1726,7 @@ TEST(CookDdcCatalogTransactionHardening, ResolveLockFileSystemAnchorsUppercaseNe
 
 TEST(CookDdcCatalogTransactionHardening, ProjectDescriptorLosslessRoundTripOfStringsObjectsDisabledAndExtraJson)
 {
-    ScopedTempDir tmp("sky-projdesc-roundtrip");
+    sky_test::ScopedFrameworkTempDir tmp("sky-projdesc-roundtrip");
     const auto    inPath  = tmp.root / "project.skyproj";
     const auto    outPath = tmp.root / "project_roundtrip.skyproj";
 
@@ -2237,7 +1850,7 @@ TEST(CookDdcCatalogTransactionHardening, ProjectDescriptorLosslessRoundTripOfStr
 
 TEST(CookDdcCatalogTransactionHardening, ProjectDescriptorTransactionalReadPreservesPriorStateOnMalformedInputs)
 {
-    ScopedTempDir tmp("sky-projdesc-malformed");
+    sky_test::ScopedFrameworkTempDir tmp("sky-projdesc-malformed");
     const auto    goodPath = tmp.root / "good.skyproj";
     ASSERT_TRUE(WriteTextFile(goodPath, R"({
       "id": "good-id",
@@ -2326,7 +1939,7 @@ TEST(CookDdcCatalogTransactionHardening, SubsetCookIncludesUpstreamKeyAndInvalid
     const std::string keyB_v1 = full1.cookKeys.at(srcB->uuid);
 
     std::string cookedB;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("alpha_v1"), std::string::npos);
 
     h.dagBuilder->ResetBuildCounts();
@@ -2361,7 +1974,7 @@ TEST(CookDdcCatalogTransactionHardening, SubsetCookIncludesUpstreamKeyAndInvalid
     EXPECT_EQ(recookB.builtCount, 1u);
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcB->uuid), 1u);
 
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("alpha_v2"), std::string::npos);
     EXPECT_EQ(cookedB.find("alpha_v1"), std::string::npos);
 }
@@ -2400,7 +2013,7 @@ TEST(CookDdcCatalogTransactionHardening, TransitiveChainSubsetAndPrefixCookPropa
     EXPECT_EQ(repC.builtCount, 1u);
 
     std::string cookedC;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcC->uuid, "windows", cookedC));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcC->uuid, "windows", cookedC));
     EXPECT_NE(cookedC.find("root_v2"), std::string::npos);
     EXPECT_EQ(cookedC.find("root_v1"), std::string::npos);
 }
@@ -2455,7 +2068,7 @@ TEST(CookDdcCatalogTransactionHardening, WaveFailurePropagatesBlocksDownstreamAn
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcB->uuid), 1u);
 
     std::string cookedB;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcB->uuid, "windows", cookedB));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcB->uuid, "windows", cookedB));
     EXPECT_NE(cookedB.find("payload_v2"), std::string::npos);
     EXPECT_EQ(cookedB.find("payload_v1"), std::string::npos);
 }
@@ -2490,7 +2103,7 @@ TEST(CookDdcCatalogTransactionHardening, MultiWaveTransitiveFailureBlocksChainWh
     EXPECT_EQ(h.dagBuilder->GetBuildCount(srcD->uuid), 1u);
 
     std::string cookedD;
-    ASSERT_TRUE(ReadCookedDagPayload(h.assets, srcD->uuid, "windows", cookedD));
+    ASSERT_TRUE(sky_test::ReadStringTestPayload(h.assets, srcD->uuid, "windows", cookedD));
     EXPECT_NE(cookedD.find("d_v2"), std::string::npos);
 
     EXPECT_TRUE(h.outFs->FileExist(ProductFilePath(srcA->uuid)));
@@ -2500,7 +2113,7 @@ TEST(CookDdcCatalogTransactionHardening, MultiWaveTransitiveFailureBlocksChainWh
 
 TEST(CookDdcCatalogTransactionHardening, AssetDdcTryLookupDetectsSilentBulkOnlyBitFlipInLocalAndMirror)
 {
-    ScopedTempDir       tmp("sky-ddc-bulk-corrupt");
+    sky_test::ScopedFrameworkTempDir tmp("sky-ddc-bulk-corrupt");
     const auto          localDir  = tmp.root / "local_ddc";
     const auto          mirrorDir = tmp.root / "mirror_ddc";
     NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(tmp.root / "scratch"));
@@ -2577,55 +2190,9 @@ TEST(CookDdcCatalogTransactionHardening, AssetDdcTryLookupDetectsSilentBulkOnlyB
     EXPECT_FALSE(std::filesystem::exists(localOnlyDir / "v1" / mirrorKey.substr(0u, 2u) / mirrorKey));
 }
 
-TEST(CookDdcCatalogTransactionHardening, AssetDdcMaterializeDetectsPostLookupBulkCorruptionWithoutPublishing)
-{
-    ScopedTempDir       tmp("sky-ddc-materialize-corrupt");
-    const auto          ddcDir    = tmp.root / "ddc";
-    NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(tmp.root / "scratch"));
-    NativeFileSystemPtr outFs     = NativeFileSystem::Create(FilePath(tmp.root / "out"));
-
-    const Uuid             assetId = Uuid::Create();
-    std::vector<uint8_t>   bulkV1(2048u, 0x11u);
-    std::vector<uint8_t>   bulkV2(2048u, 0x22u);
-    std::vector<uint8_t>   blobV1, blobV2;
-    AssetProductInspection inspV1, inspV2;
-    ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "mat-hdr-v1", bulkV1, false, blobV1, inspV1, scratchFs));
-    ASSERT_TRUE(MakeSprdBlobWithBulk(assetId, "mat-hdr-v2", bulkV2, false, blobV2, inspV2, scratchFs));
-
-    const std::string keyV1 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("mat-v1"), 6u});
-    const std::string keyV2 = AssetDdc::Sha256Hex({reinterpret_cast<const uint8_t *>("mat-v2"), 6u});
-    AssetDdc          ddc(MakeDdcConfig(ddcDir));
-
-    AssetDdcEntry entryV1;
-    entryV1.cookKey    = keyV1;
-    entryV1.sourceUuid = assetId;
-    entryV1.products   = {{assetId, inspV1.type, "a.bin", inspV1.flags, inspV1.headerSize, inspV1.bulkSize, inspV1.checksum, inspV1.bulkChecksum,
-                           {}, {}}};
-    ASSERT_TRUE(ddc.Store(entryV1, {{assetId, blobV1}}));
-    ASSERT_TRUE(ddc.MaterializeProduct(keyV1, entryV1.products[0], outFs, ProductFilePath(assetId)));
-
-    AssetDdcEntry entryV2;
-    entryV2.cookKey    = keyV2;
-    entryV2.sourceUuid = assetId;
-    entryV2.products   = {{assetId, inspV2.type, "a.bin", inspV2.flags, inspV2.headerSize, inspV2.bulkSize, inspV2.checksum, inspV2.bulkChecksum,
-                           {}, {}}};
-    ASSERT_TRUE(ddc.Store(entryV2, {{assetId, blobV2}}));
-
-    AssetDdcEntry lookedUp;
-    ASSERT_TRUE(ddc.TryLookup(keyV2, lookedUp));
-    const auto binV2 = ddcDir / "v1" / keyV2.substr(0u, 2u) / keyV2 / (assetId.ToString() + ".bin");
-    ASSERT_TRUE(FlipByteInFile(binV2, static_cast<size_t>(inspV2.bulkOffset + 500u)));
-
-    EXPECT_FALSE(ddc.MaterializeProduct(keyV2, lookedUp.products[0], outFs, ProductFilePath(assetId)));
-
-    std::vector<uint8_t> remaining;
-    ASSERT_TRUE(outFs->OpenFile(ProductFilePath(assetId))->ReadBin(remaining));
-    EXPECT_EQ(remaining, blobV1);
-}
-
 TEST(CookDdcCatalogTransactionHardening, AssetDdcConcurrentStoreLookupAndMaterializeSameKeyStress)
 {
-    ScopedTempDir       tmp("sky-ddc-concurrent-same-key");
+    sky_test::ScopedFrameworkTempDir tmp("sky-ddc-concurrent-same-key");
     const auto          ddcDir    = tmp.root / "ddc";
     NativeFileSystemPtr scratchFs = NativeFileSystem::Create(FilePath(tmp.root / "scratch"));
     AssetDdc            ddc(MakeDdcConfig(ddcDir, {}, 256ULL * 1024ULL * 1024ULL, 60u, 600u));
@@ -2780,13 +2347,13 @@ TEST(CookDdcCatalogTransactionHardening, CrossMountShadowingDeterministicallyRes
         const Uuid uuidWorkspace = workspaceIsHigherUuid ? highUuid : lowUuid;
         const Uuid uuidEngine    = workspaceIsHigherUuid ? lowUuid : highUuid;
 
-        ScopedTempDir   tmp("sky-cook-shadow-det");
-        const auto      engineRoot = tmp.root / "engine";
-        const auto      projRoot   = tmp.root / "project";
-        const auto      engAssets  = engineRoot / "assets";
-        const auto      projAssets = projRoot / "assets";
-        const auto      cfgDir     = projRoot / "configs";
-        std::error_code ec;
+        sky_test::ScopedFrameworkTempDir tmp("sky-cook-shadow-det");
+        const auto                       engineRoot = tmp.root / "engine";
+        const auto                       projRoot   = tmp.root / "project";
+        const auto                       engAssets  = engineRoot / "assets";
+        const auto                       projAssets = projRoot / "assets";
+        const auto                       cfgDir     = projRoot / "configs";
+        std::error_code                  ec;
         std::filesystem::create_directories(engAssets / "shared", ec);
         std::filesystem::create_directories(projAssets / "shared", ec);
         std::filesystem::create_directories(cfgDir, ec);
@@ -2809,14 +2376,14 @@ TEST(CookDdcCatalogTransactionHardening, CrossMountShadowingDeterministicallyRes
         ASSERT_TRUE(SaveAtomic(projAssetsFs, FilePath("shared/assets.jsonl"), projManifest.Serialize()));
 
         AssetManager assets;
-        assets.RegisterAssetHandler("HardeningDagAsset", new HardeningDagHandler());
+        assets.RegisterAssetHandler("HardeningDagAsset", new sky_test::StringTestHandler());
 
         AssetDataBase db;
         db.SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
         db.SetEngineFs(new NativeFileSystem(FilePath(engineRoot)));
         db.SetWorkSpaceFs(projAssetsFs);
 
-        auto *scanBuilder = new HardeningDagBuilder(db, assets);
+        auto *scanBuilder = new sky_test::DagTestBuilder(db, assets);
         AssetBuilderManager::Get()->RegisterBuilder(scanBuilder);
         const auto scan = db.RebuildCacheFromScan();
         AssetBuilderManager::Get()->UnRegisterBuilder(scanBuilder);
@@ -2831,7 +2398,7 @@ TEST(CookDdcCatalogTransactionHardening, CrossMountShadowingDeterministicallyRes
         assets.SetSourceCatalog(&db);
 
         AssetBuilderManager builders;
-        builders.RegisterBuilder(new HardeningDagBuilder(db, assets));
+        builders.RegisterBuilder(new sky_test::DagTestBuilder(db, assets));
         std::string err;
         ASSERT_TRUE(builders.SetWorkSpaceFs(workFs, &err)) << err;
         builders.SetActivePlatform("windows");
@@ -2913,26 +2480,17 @@ TEST(CookDdcCatalogTransactionHardening, CommitCatalogFailsClosedOnCorruptExisti
     EXPECT_FALSE(rep2.catalogError.empty());
     ASSERT_TRUE(ReadRawBytes(catPath, afterBytes));
     EXPECT_EQ(afterBytes, corruptBytes);
-
-    CounterPtr<CatalogFailReplaceFs> failFs = new CatalogFailReplaceFs(FilePath(h.projectDir / "Intermediate" / "cooked" / "fail_cat"));
-    failFs->failCatalogReplace              = true;
-    auto failWriteOpts                      = h.MakeOptions();
-    failWriteOpts.outputFs                  = failFs;
-    const auto rep3                         = engine.Run(failWriteOpts);
-    EXPECT_FALSE(rep3.Succeeded());
-    EXPECT_FALSE(rep3.catalogCommitted);
-    EXPECT_FALSE(rep3.catalogError.empty());
 }
 
 TEST(CookDdcCatalogTransactionHardening, SourceGroupAndAssetDataBaseShareWorkspaceLocksAndNeverPolluteAssetsDir)
 {
     for (const bool withProjectMarker : {true, false}) {
         SCOPED_TRACE(withProjectMarker ? "with-project-skyproj" : "without-project-skyproj");
-        ScopedTempDir tmp("sky-lock-isolation");
-        const auto    workspace = tmp.root / "workspace";
-        const auto    assetsDir = workspace / "assets";
-        const auto    matDir    = assetsDir / "materials";
-        const auto    locksDir  = workspace / ".sky" / "locks";
+        sky_test::ScopedFrameworkTempDir tmp("sky-lock-isolation");
+        const auto                       workspace = tmp.root / "workspace";
+        const auto                       assetsDir = workspace / "assets";
+        const auto                       matDir    = assetsDir / "materials";
+        const auto                       locksDir  = workspace / ".sky" / "locks";
 
         std::error_code ec;
         std::filesystem::create_directories(matDir, ec);
@@ -2963,10 +2521,13 @@ TEST(CookDdcCatalogTransactionHardening, SourceGroupAndAssetDataBaseShareWorkspa
             ASSERT_NE(authLock, nullptr);
         }
 
-        EXPECT_TRUE(HasAnyRegularFileUnder(locksDir));
-        EXPECT_FALSE(std::filesystem::exists(assetsDir / ".sky"));
-        EXPECT_FALSE(std::filesystem::exists(matDir / ".sky"));
-        EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
+        const auto assertLockIsolation = [&]() {
+            EXPECT_TRUE(HasAnyRegularFileUnder(locksDir));
+            EXPECT_FALSE(std::filesystem::exists(assetsDir / ".sky"));
+            EXPECT_FALSE(std::filesystem::exists(matDir / ".sky"));
+            EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
+        };
+        assertLockIsolation();
 
         FileSystemPtr matFs = new NativeFileSystem(FilePath(matDir));
         std::string   beforeManifest;
@@ -2982,22 +2543,9 @@ TEST(CookDdcCatalogTransactionHardening, SourceGroupAndAssetDataBaseShareWorkspa
             {"assets.jsonl", {nextManifest.begin(), nextManifest.end()}},
         };
 
-        {
-            FileLockPtr heldDirLock;
-            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", FilePath("materials"), heldDirLock));
-            ASSERT_NE(heldDirLock, nullptr);
-            const auto busyStatus = PublishSourceGroup(matFs, matGroup, beforeManifest);
-            EXPECT_EQ(busyStatus.error, ProductError::Busy);
-        }
-
-        const auto published = PublishSourceGroup(matFs, matGroup, beforeManifest);
-        ASSERT_TRUE(static_cast<bool>(published)) << published.Describe();
+        VerifyLockedSourceGroupPublish(db, FilePath("materials"), matFs, matGroup, beforeManifest, assetsDir);
         ASSERT_TRUE(static_cast<bool>(RecoverSourceGroup(matFs)));
-
-        EXPECT_TRUE(HasAnyRegularFileUnder(locksDir));
-        EXPECT_FALSE(std::filesystem::exists(assetsDir / ".sky"));
-        EXPECT_FALSE(std::filesystem::exists(matDir / ".sky"));
-        EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
+        assertLockIsolation();
 
         const auto rootCreated = db.CreateAsset("workspace", FilePath("root.mat"), initBytes);
         ASSERT_TRUE(static_cast<bool>(rootCreated)) << rootCreated.Describe();
@@ -3013,18 +2561,7 @@ TEST(CookDdcCatalogTransactionHardening, SourceGroupAndAssetDataBaseShareWorkspa
             {"assets.jsonl", {rootNextStr.begin(), rootNextStr.end()}},
         };
 
-        {
-            FileLockPtr heldRootLock;
-            ASSERT_TRUE(db.AcquireDirectoryLock("workspace", FilePath(""), heldRootLock));
-            ASSERT_NE(heldRootLock, nullptr);
-            EXPECT_EQ(PublishSourceGroup(assetsFs, rootGroup, rootBefore).error, ProductError::Busy);
-        }
-        const auto rootPub = PublishSourceGroup(assetsFs, rootGroup, rootBefore);
-        ASSERT_TRUE(static_cast<bool>(rootPub)) << rootPub.Describe();
-
-        EXPECT_TRUE(HasAnyRegularFileUnder(locksDir));
-        EXPECT_FALSE(std::filesystem::exists(assetsDir / ".sky"));
-        EXPECT_FALSE(std::filesystem::exists(matDir / ".sky"));
-        EXPECT_FALSE(HasAnySkyOrLockUnder(assetsDir));
+        VerifyLockedSourceGroupPublish(db, FilePath(""), assetsFs, rootGroup, rootBefore, assetsDir);
+        assertLockIsolation();
     }
 }

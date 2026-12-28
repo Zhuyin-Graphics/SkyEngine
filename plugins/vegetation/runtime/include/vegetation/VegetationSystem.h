@@ -156,9 +156,10 @@ namespace sky::vegetation {
         void OnAttachToWorld(World &world) override;
         void OnDetachFromWorld(World &world) override;
 
-        void  EnsureRenderAdaptor();
+        bool  EnsureRenderAdaptor();
         void  CancelPending();
         void  UnloadAllCells();
+        void  ResetCells();
         void  RebuildInstancesByCell();
         float DensityScaleAt(float distanceSq) const;
 

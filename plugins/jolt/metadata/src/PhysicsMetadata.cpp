@@ -19,17 +19,6 @@
 #include <cmath>
 
 namespace sky::phy {
-    namespace {
-        bool ValidatePhysicsBodyPersistentData(const void *candidate, std::string &error)
-        {
-            if (candidate == nullptr) {
-                error = "Physics body data is null";
-                return false;
-            }
-            return ValidatePhysicsBodyData(*static_cast<const PhysicsBodyData *>(candidate), error);
-        }
-    } // namespace
-
     bool ValidatePhysicsBodyData(const PhysicsBodyData &candidate, std::string &error)
     {
         if (!std::isfinite(candidate.mass) || candidate.mass <= 0 || candidate.kind >= BodyKind::Count ||
@@ -110,8 +99,8 @@ namespace sky::phy {
             .Member<&PhysicsBodyData::shape>("shape")
             .Member<&PhysicsBodyData::filter>("filter");
 
-        const bool bodySchemaRegistered =
-            ComponentFactory::Get()->RegisterPersistentDataType<PhysicsBodyData>(kPhysicsBodyComponentName, &ValidatePhysicsBodyPersistentData);
+        const bool bodySchemaRegistered = ComponentFactory::Get()->RegisterPersistentDataType<PhysicsBodyData>(
+            kPhysicsBodyComponentName, &ComponentFactory::ValidatePersistentData<PhysicsBodyData, &ValidatePhysicsBodyData>);
         SKY_ASSERT(bodySchemaRegistered);
         (void)bodySchemaRegistered;
 

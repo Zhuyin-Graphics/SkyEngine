@@ -53,6 +53,31 @@ namespace sky::phy {
             return BuildTriangleMesh(vertices, indices);
         }
 
+        std::vector<uint32_t> BuildRingGridIndices(uint32_t ringCount, uint32_t slices)
+        {
+            std::vector<uint32_t> indices;
+            const uint32_t        stride = slices + 1;
+            for (uint32_t r = 0; r + 1 < ringCount; ++r) {
+                for (uint32_t sl = 0; sl < slices; ++sl) {
+                    const uint32_t a = r * stride + sl;
+                    const uint32_t b = a + 1;
+                    const uint32_t c = (r + 1) * stride + sl;
+                    const uint32_t d = c + 1;
+                    if (r > 0) {
+                        indices.push_back(a);
+                        indices.push_back(b);
+                        indices.push_back(c);
+                    }
+                    if (r + 2 < ringCount) {
+                        indices.push_back(b);
+                        indices.push_back(d);
+                        indices.push_back(c);
+                    }
+                }
+            }
+            return indices;
+        }
+
         CounterPtr<TriangleMesh> BuildSphereMesh(float radius)
         {
             if (!std::isfinite(radius) || radius <= 0.f) {
@@ -72,27 +97,7 @@ namespace sky::phy {
                     vertices.emplace_back(radius * sinP * std::cos(theta), radius * cosP, radius * sinP * std::sin(theta));
                 }
             }
-            std::vector<uint32_t> indices;
-            const uint32_t        stride = slices + 1;
-            for (uint32_t st = 0; st < stacks; ++st) {
-                for (uint32_t sl = 0; sl < slices; ++sl) {
-                    const uint32_t a = st * stride + sl;
-                    const uint32_t b = a + 1;
-                    const uint32_t c = (st + 1) * stride + sl;
-                    const uint32_t d = c + 1;
-                    if (st > 0) {
-                        indices.push_back(a);
-                        indices.push_back(b);
-                        indices.push_back(c);
-                    }
-                    if (st + 1 < stacks) {
-                        indices.push_back(b);
-                        indices.push_back(d);
-                        indices.push_back(c);
-                    }
-                }
-            }
-            return BuildTriangleMesh(vertices, indices);
+            return BuildTriangleMesh(vertices, BuildRingGridIndices(stacks + 1, slices));
         }
 
         CounterPtr<TriangleMesh> BuildCapsuleMesh(float radius, float cylHeight)
@@ -119,28 +124,7 @@ namespace sky::phy {
                 const float phi = (pi * 0.5f) + (pi * 0.5f) * static_cast<float>(i) / static_cast<float>(hemiRings);
                 addRing(-halfCyl + radius * std::cos(phi), radius * std::sin(phi));
             }
-            const uint32_t        ringCount = (hemiRings + 1) * 2;
-            const uint32_t        stride    = slices + 1;
-            std::vector<uint32_t> indices;
-            for (uint32_t r = 0; r + 1 < ringCount; ++r) {
-                for (uint32_t sl = 0; sl < slices; ++sl) {
-                    const uint32_t a = r * stride + sl;
-                    const uint32_t b = a + 1;
-                    const uint32_t c = (r + 1) * stride + sl;
-                    const uint32_t d = c + 1;
-                    if (r > 0) {
-                        indices.push_back(a);
-                        indices.push_back(b);
-                        indices.push_back(c);
-                    }
-                    if (r + 2 < ringCount) {
-                        indices.push_back(b);
-                        indices.push_back(d);
-                        indices.push_back(c);
-                    }
-                }
-            }
-            return BuildTriangleMesh(vertices, indices);
+            return BuildTriangleMesh(vertices, BuildRingGridIndices((hemiRings + 1) * 2, slices));
         }
 
         CounterPtr<TriangleMesh> BuildHeightFieldMesh(const ShapeDesc &shape)

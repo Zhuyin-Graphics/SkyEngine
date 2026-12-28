@@ -29,18 +29,7 @@ namespace sky::asset_io {
 
     inline std::string ShortTempToken()
     {
-        const std::string raw = Uuid::Create().ToString();
-        std::string       hex;
-        hex.reserve(12);
-        for (const char ch : raw) {
-            if (ch != '-') {
-                hex.push_back(ch);
-                if (hex.size() == 12) {
-                    break;
-                }
-            }
-        }
-        return hex;
+        return MakeShortHexToken(6);
     }
 
     inline FileOperationStatus AcquireFileLockWithRetry(const FileSystemPtr         &fs,

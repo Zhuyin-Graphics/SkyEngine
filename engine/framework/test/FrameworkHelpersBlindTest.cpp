@@ -2,6 +2,8 @@
 // Created on 2026/12/24.
 //
 
+#include "FrameworkTestHelpers.h"
+
 #include <framework/asset/AssetBulkCodec.h>
 #include <framework/serialization/BinaryArchive.h>
 #include <framework/world/WorldSubSystemRegistry.h>
@@ -46,26 +48,6 @@ namespace {
 
     struct BlindSchemaConfigGamma {
         uint32_t limit = 8u;
-    };
-
-    template <typename T>
-    class ScopedTestTypeRegistration {
-    public:
-        ScopedTestTypeRegistration(std::string_view name, const sky::Uuid &id) : typeId(id)
-        {
-            sky::SerializationContext::Get()->Register<T>(name, id);
-        }
-
-        ~ScopedTestTypeRegistration()
-        {
-            sky::SerializationContext::Get()->Unregister(typeId);
-        }
-
-        ScopedTestTypeRegistration(const ScopedTestTypeRegistration &)            = delete;
-        ScopedTestTypeRegistration &operator=(const ScopedTestTypeRegistration &) = delete;
-
-    private:
-        sky::Uuid typeId;
     };
 
     static_assert(sky::BulkSliceFits(0u, 0u, 0u));
@@ -625,7 +607,7 @@ TEST(FrameworkWorldSubSystemSchemaBlindTest, RegisterConfiglessPersistentSchemaA
     // Duplicate registration (configless or typed) must be rejected without clobbering schema.
     EXPECT_FALSE(registry.RegisterConfiglessPersistentSchema(name));
 
-    ScopedTestTypeRegistration<BlindSchemaConfigAlpha> regAlpha(
+    sky_test::ScopedTestTypeRegistration<BlindSchemaConfigAlpha> regAlpha(
         "BlindTest.SubSystem.AlphaForDup", sky::Uuid::CreateFromString("A1000001-0000-4000-8000-000000000001"));
     EXPECT_FALSE(registry.RegisterPersistentSchema<BlindSchemaConfigAlpha>(name));
 
@@ -636,9 +618,9 @@ TEST(FrameworkWorldSubSystemSchemaBlindTest, RegisterConfiglessPersistentSchemaA
 
 TEST(FrameworkWorldSubSystemSchemaBlindTest, RegisterTypedPersistentSchemaDefaultAndTypeChecks)
 {
-    ScopedTestTypeRegistration<BlindSchemaConfigAlpha> regAlpha(
+    sky_test::ScopedTestTypeRegistration<BlindSchemaConfigAlpha> regAlpha(
         "BlindTest.SubSystem.TypedAlpha", sky::Uuid::CreateFromString("A1000002-0000-4000-8000-000000000002"));
-    ScopedTestTypeRegistration<BlindSchemaConfigBeta> regBeta(
+    sky_test::ScopedTestTypeRegistration<BlindSchemaConfigBeta> regBeta(
         "BlindTest.SubSystem.TypedBeta", sky::Uuid::CreateFromString("A1000003-0000-4000-8000-000000000003"));
 
     auto           &registry = sky::WorldSubSystemRegistry::Get();
@@ -687,9 +669,9 @@ TEST(FrameworkWorldSubSystemSchemaBlindTest, RegisterTypedPersistentSchemaDefaul
 
 TEST(FrameworkWorldSubSystemSchemaBlindTest, RegisterTypedPersistentSchemaCustomValidatorPropagation)
 {
-    ScopedTestTypeRegistration<BlindSchemaConfigGamma> regGamma(
+    sky_test::ScopedTestTypeRegistration<BlindSchemaConfigGamma> regGamma(
         "BlindTest.SubSystem.TypedGamma", sky::Uuid::CreateFromString("A1000004-0000-4000-8000-000000000004"));
-    ScopedTestTypeRegistration<BlindSchemaConfigBeta> regBeta(
+    sky_test::ScopedTestTypeRegistration<BlindSchemaConfigBeta> regBeta(
         "BlindTest.SubSystem.TypedBetaForGamma", sky::Uuid::CreateFromString("A1000005-0000-4000-8000-000000000005"));
 
     auto           &registry      = sky::WorldSubSystemRegistry::Get();

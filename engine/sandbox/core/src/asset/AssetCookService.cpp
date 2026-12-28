@@ -23,6 +23,17 @@
 namespace sky::editor {
 
     namespace {
+        void ReportMissingSceneBuilder(EditorAssetCatalog *catalog, const Uuid &uuid, const std::vector<std::string> &targets)
+        {
+            const uint64_t failSession = catalog->AllocateCookSessionId();
+            if (targets.empty()) {
+                catalog->OnBuildFinished(uuid, {}, false, "Scene source has no registered AssetBuilder", failSession);
+            }
+            for (const auto &target : targets) {
+                catalog->OnBuildFinished(uuid, target, false, "Scene source has no registered AssetBuilder", failSession);
+            }
+        }
+
         void NotifySourceAndChildren(EditorAssetCatalog                                *catalog,
                                      sky::AssetDataBase                                *db,
                                      const Uuid                                        &srcId,
@@ -184,13 +195,7 @@ namespace sky::editor {
             const auto targets = cookCfg.GetTargets(db->GetCookJson(owner), cookCfg.GetActivePlatform());
 
             if (SceneDocumentBackendRegistry::Get()->Has(source->ext) && !builders->HasBuilder(source->ext)) {
-                const uint64_t failSession = catalog->AllocateCookSessionId();
-                if (targets.empty()) {
-                    catalog->OnBuildFinished(uuid, {}, false, "Scene source has no registered AssetBuilder", failSession);
-                }
-                for (const auto &target : targets) {
-                    catalog->OnBuildFinished(uuid, target, false, "Scene source has no registered AssetBuilder", failSession);
-                }
+                ReportMissingSceneBuilder(catalog, uuid, targets);
                 continue;
             }
 
@@ -246,13 +251,7 @@ namespace sky::editor {
             if (!builders->HasBuilder(source->ext)) {
                 hasNonBuilderSources = true;
                 if (SceneDocumentBackendRegistry::Get()->Has(source->ext)) {
-                    const uint64_t failSession = catalog->AllocateCookSessionId();
-                    if (targets.empty()) {
-                        catalog->OnBuildFinished(source->uuid, {}, false, "Scene source has no registered AssetBuilder", failSession);
-                    }
-                    for (const auto &target : targets) {
-                        catalog->OnBuildFinished(source->uuid, target, false, "Scene source has no registered AssetBuilder", failSession);
-                    }
+                    ReportMissingSceneBuilder(catalog, source->uuid, targets);
                 }
                 return;
             }

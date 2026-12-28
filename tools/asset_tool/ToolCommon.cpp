@@ -4,10 +4,12 @@
 
 #include "ToolCommon.h"
 
+#include <core/file/FileIO.h>
 #include <framework/asset/AssetManager.h>
 
 #include <algorithm>
 #include <utility>
+#include <vector>
 
 namespace sky::asset_tool {
 
@@ -17,6 +19,14 @@ namespace sky::asset_tool {
                name.starts_with("SkyUsd") || name.starts_with("Sandbox") || name.ends_with(".Builder") ||
                name.ends_with(".Builder.Module") || name.ends_with(".Build") || name.ends_with(".Editor") ||
                name.find(".Editor.") != std::string_view::npos;
+    }
+
+    bool IsShippingDevOnlyConfig(std::string_view relLogical)
+    {
+        return relLogical == "configs/modules_editor.json" || relLogical == "configs/modules_asset_tool.json" ||
+               relLogical == "configs/modules_asset_audit.json" || relLogical == "configs/modules.json" ||
+               relLogical == "configs/cook_targets.jsonc" || relLogical == "configs/export_preset.schema.json" ||
+               relLogical == "configs/shader_requirements.json";
     }
 
     aurora::ShaderPlatform ParseShaderPlatformName(std::string_view name)
@@ -40,6 +50,21 @@ namespace sky::asset_tool {
             return aurora::ShaderPlatform::HARMONYOS;
         }
         return aurora::ShaderPlatform::UNKNOWN;
+    }
+
+    bool ParseJsonFile(const std::filesystem::path &path, rapidjson::Document &out, std::string &error)
+    {
+        std::string text;
+        if (!ReadString(FilePath(path), text)) {
+            error = "failed to read JSON file: " + path.string();
+            return false;
+        }
+        out.Parse(text.data(), text.size());
+        if (out.HasParseError()) {
+            error = "invalid JSON in file: " + path.string();
+            return false;
+        }
+        return true;
     }
 
     bool IsPathWithinRoot(const std::filesystem::path &candidate, const std::filesystem::path &canonicalRoot, bool requireRegularFile)
@@ -81,6 +106,31 @@ namespace sky::asset_tool {
         return true;
     }
 
+    bool LoadExportPreset(const std::filesystem::path &projectDir,
+                          const std::string           &presetName,
+                          ExportPreset                &outPreset,
+                          std::string                 &error)
+    {
+        error.clear();
+        outPreset = {};
+        if (projectDir.empty()) {
+            error = "--preset requires --project";
+            return false;
+        }
+        ExportPresets loaded;
+        if (!loaded.Load((projectDir / "export_presets.json").string())) {
+            error = "failed to load or validate export_presets.json";
+            return false;
+        }
+        const auto *found = loaded.Find(presetName);
+        if (found == nullptr) {
+            error = "export preset not found: " + presetName;
+            return false;
+        }
+        outPreset = *found;
+        return true;
+    }
+
     bool LoadProjectAndPreset(const std::filesystem::path &projectDir,
                               const std::string           &presetName,
                               ProjectDescriptor           &outProject,
@@ -105,21 +155,9 @@ namespace sky::asset_tool {
         }
 
         if (!presetName.empty()) {
-            if (projectDir.empty()) {
-                error = "--preset requires --project";
+            if (!LoadExportPreset(projectDir, presetName, outPreset, error)) {
                 return false;
             }
-            ExportPresets loaded;
-            if (!loaded.Load((projectDir / "export_presets.json").string())) {
-                error = "failed to load or validate export_presets.json";
-                return false;
-            }
-            const auto *found = loaded.Find(presetName);
-            if (found == nullptr) {
-                error = "export preset not found: " + presetName;
-                return false;
-            }
-            outPreset    = *found;
             outHasPreset = true;
         }
         return true;
@@ -152,58 +190,6 @@ namespace sky::asset_tool {
                 return Invalid("product decode failed for " + entry.uuid.ToString() + " (" +
                                AssetLoadErrorToString(asset->GetLoadError()) + ")");
             }
-        }
-        return {};
-    }
-
-    ProductStatus WriteGroupedPackage(const std::filesystem::path                     &outputDir,
-                                      const std::string                               &packageId,
-                                      uint64_t                                         volumeLimitBytes,
-                                      const std::string                               &shaderCachePackaging,
-                                      const std::vector<ExportPresetChunkRule>        &chunkRules,
-                                      const std::unordered_map<std::string, uint32_t> &productPathToChunk,
-                                      std::vector<PackageWriteEntry>                   entries,
-                                      PackageWriteResult                              &outWritten)
-    {
-        PackageWriteGroup              baseGroup{"base", {}};
-        PackageWriteGroup              shaderGroup{"shaders", {}};
-        std::vector<PackageWriteGroup> customGroups(chunkRules.size());
-        for (size_t i = 0; i < chunkRules.size(); ++i) {
-            customGroups[i].name = chunkRules[i].name;
-        }
-
-        for (auto &entry : entries) {
-            if (shaderCachePackaging == "separate" && entry.logicalPath.starts_with("products/shaders/")) {
-                shaderGroup.entries.push_back(std::move(entry));
-                continue;
-            }
-            const auto it = productPathToChunk.find(entry.logicalPath);
-            if (it != productPathToChunk.end() && it->second > 0u && it->second <= customGroups.size()) {
-                customGroups[it->second - 1u].entries.push_back(std::move(entry));
-            } else {
-                baseGroup.entries.push_back(std::move(entry));
-            }
-        }
-
-        PackageWriteOptions writeOpts;
-        writeOpts.outputDir        = outputDir;
-        writeOpts.packageId        = packageId;
-        writeOpts.volumeLimitBytes = volumeLimitBytes;
-        if (!baseGroup.entries.empty()) {
-            writeOpts.groups.push_back(std::move(baseGroup));
-        }
-        if (!shaderGroup.entries.empty()) {
-            writeOpts.groups.push_back(std::move(shaderGroup));
-        }
-        for (auto &cg : customGroups) {
-            if (!cg.entries.empty()) {
-                writeOpts.groups.push_back(std::move(cg));
-            }
-        }
-
-        outWritten = WritePackage(writeOpts);
-        if (!outWritten.ok) {
-            return Invalid(outWritten.error);
         }
         return {};
     }

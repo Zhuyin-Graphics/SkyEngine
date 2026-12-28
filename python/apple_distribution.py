@@ -14,8 +14,11 @@ from pathlib import Path
 
 from package_gates import (
     PKG_META_NAME,
+    env_or,
+    is_macos_bundle_subdir,
     is_pkg_mode,
     iter_pkg_files,
+    print_line,
     validate_directory_delivery,
     validate_package_meta_bytes,
 )
@@ -36,13 +39,9 @@ ENV_APPLE = {
 }
 
 
-def _env_or(value, env_name):
-    return os.environ.get(env_name) or value or ''
-
-
 def apple_credentials(credentials):
     apple = credentials.get('apple') or {}
-    return {field: _env_or(apple.get(field), env) for field, env in ENV_APPLE.items()}
+    return {field: env_or(apple.get(field), env) for field, env in ENV_APPLE.items()}
 
 
 def apple_cmake_args(preset, credentials, default_bundle_id, preset_cmake_args_fn):
@@ -98,52 +97,53 @@ def apple_export_versions(descriptor, preset):
     return name, str(code)
 
 
-def prepare_macos_metadata(project_dir, tokens):
-    source = project_dir / 'native/macos'
+def _stage_apple_info_plist(project_dir, platform, label, var_name, tokens, mutate_fn=None):
+    source = project_dir / 'native' / platform
     launcher = source / 'CMakeLists.txt'
-    if not launcher.is_file() or '${SKY_MACOS_INFO_PLIST}' not in launcher.read_text(encoding='utf-8'):
-        print('Update native/macos/CMakeLists.txt to use ${SKY_MACOS_INFO_PLIST} for MACOSX_BUNDLE_INFO_PLIST',
-              file=sys.stderr)
-        return None
+    placeholder = '${' + var_name + '}'
+    if not launcher.is_file() or placeholder not in launcher.read_text(encoding='utf-8'):
+        return None, 'Update native/{}/CMakeLists.txt to use {} for MACOSX_BUNDLE_INFO_PLIST'.format(
+            platform, placeholder)
     manifest_path = source / 'Info.plist'
     if not manifest_path.is_file():
-        print('Missing project-owned macOS Info.plist', file=sys.stderr)
-        return None
+        return None, 'Missing project-owned {} Info.plist'.format(label)
     with manifest_path.open('rb') as handle:
         manifest = plistlib.load(handle)
     if not isinstance(manifest, dict):
-        print('macOS Info.plist must contain a dictionary', file=sys.stderr)
-        return None
-    manifest['CFBundleShortVersionString'] = tokens.get('{{VERSION_NAME}}', '1.0')
-    manifest['CFBundleVersion'] = tokens.get('{{VERSION_CODE}}', '1')
-    output = project_dir / 'build/macos/export/Info.plist'
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(plistlib.dumps(manifest, sort_keys=False))
-    return '-DSKY_MACOS_INFO_PLIST=' + output.resolve().as_posix()
-
-
-def prepare_ios_orientation(project_dir, preset, preset_orientation_fn, tokens=None):
-    source = project_dir / 'native/ios'
-    launcher = source / 'CMakeLists.txt'
-    if not launcher.is_file() or '${SKY_IOS_INFO_PLIST}' not in launcher.read_text(encoding='utf-8'):
-        raise SystemExit('Update native/ios/CMakeLists.txt to use ${SKY_IOS_INFO_PLIST} for MACOSX_BUNDLE_INFO_PLIST')
-    with (source / 'Info.plist').open('rb') as handle:
-        manifest = plistlib.load(handle)
-    if not isinstance(manifest, dict):
-        raise SystemExit('iOS Info.plist must contain a dictionary')
-    orientations = IOS_ORIENTATIONS[preset_orientation_fn(preset)]
-    for key in list(manifest):
-        if key.startswith('UISupportedInterfaceOrientations~') or key.startswith('UISupportedInterfaceOrientations-'):
-            manifest[key] = list(orientations)
-    manifest['UISupportedInterfaceOrientations'] = list(orientations)
-    manifest['UISupportedInterfaceOrientations~ipad'] = list(orientations)
+        return None, '{} Info.plist must contain a dictionary'.format(label)
+    if mutate_fn is not None:
+        mutate_fn(manifest)
     if tokens is not None:
         manifest['CFBundleShortVersionString'] = tokens.get('{{VERSION_NAME}}', '1.0')
         manifest['CFBundleVersion'] = tokens.get('{{VERSION_CODE}}', '1')
-    output = project_dir / 'build/ios/export/Info.plist'
+    output = project_dir / 'build' / platform / 'export/Info.plist'
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(plistlib.dumps(manifest, sort_keys=False))
-    return '-DSKY_IOS_INFO_PLIST=' + output.resolve().as_posix()
+    return '-D{}={}'.format(var_name, output.resolve().as_posix()), ''
+
+
+def prepare_macos_metadata(project_dir, tokens):
+    arg, error = _stage_apple_info_plist(project_dir, 'macos', 'macOS', 'SKY_MACOS_INFO_PLIST', tokens)
+    if error:
+        print(error, file=sys.stderr)
+        return None
+    return arg
+
+
+def prepare_ios_orientation(project_dir, preset, preset_orientation_fn, tokens=None):
+    def apply_orientation(manifest):
+        orientations = IOS_ORIENTATIONS[preset_orientation_fn(preset)]
+        for key in list(manifest):
+            if key.startswith('UISupportedInterfaceOrientations~') or key.startswith('UISupportedInterfaceOrientations-'):
+                manifest[key] = list(orientations)
+        manifest['UISupportedInterfaceOrientations'] = list(orientations)
+        manifest['UISupportedInterfaceOrientations~ipad'] = list(orientations)
+
+    arg, error = _stage_apple_info_plist(
+        project_dir, 'ios', 'iOS', 'SKY_IOS_INFO_PLIST', tokens, mutate_fn=apply_orientation)
+    if error:
+        raise SystemExit(error)
+    return arg
 
 
 def find_apple_app(project_dir, platform, name, required=True, configuration=None):
@@ -215,9 +215,9 @@ def apple_executable_directory(app, platform):
 
 
 def retire_legacy_macos_resources(destination):
-    contents = destination.parent
-    if destination.name != 'Resources' or contents.name != 'Contents' or contents.parent.suffix != '.app':
+    if not is_macos_bundle_subdir(destination, 'Resources'):
         return True
+    contents = destination.parent
     bundle = contents.parent.resolve()
     executable_root = contents / 'MacOS'
     if (destination.is_symlink() or not destination.resolve().is_relative_to(bundle)
@@ -561,17 +561,8 @@ def collect_apple_package(engine, project_dir, preset, name, *, deploy_fn, devel
     suffix = '-unsigned.ipa' if platform == 'ios' else '-macos.zip'
     archive = project_dir / 'build' / platform / (name + suffix)
     zip_bundle(app, archive, 'Payload' if platform == 'ios' else '')
-    for line in ('应用: {}'.format(app), '产物: {}'.format(archive)):
-        try:
-            print(line)
-        except UnicodeEncodeError:
-            encoding = getattr(sys.stdout, 'encoding', None) or 'ascii'
-            print(line.encode(encoding, errors='replace').decode(encoding))
+    print_line('应用: {}'.format(app))
+    print_line('产物: {}'.format(archive))
     if platform == 'ios':
-        note = '  未签名 IPA，仅用于检查打包内容；真机安装需要有效签名及描述文件。'
-        try:
-            print(note)
-        except UnicodeEncodeError:
-            encoding = getattr(sys.stdout, 'encoding', None) or 'ascii'
-            print(note.encode(encoding, errors='replace').decode(encoding))
+        print_line('  未签名 IPA，仅用于检查打包内容；真机安装需要有效签名及描述文件。')
     return archive

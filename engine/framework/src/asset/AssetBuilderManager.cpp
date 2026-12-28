@@ -69,6 +69,110 @@ namespace sky {
             return {};
         }
 
+        std::string ResolveActiveHostTargetLocked(const CookConfig &config)
+        {
+            if (config.GetActivePlatform().empty()) {
+                return {};
+            }
+            std::string active = config.ResolveCanonicalTarget(config.GetActivePlatform());
+            if (active.empty() && config.Empty()) {
+                active = config.GetActivePlatform();
+            }
+            return active;
+        }
+
+        FileSystemPtr FindTargetOutputFsLocked(const std::unordered_map<std::string, FileSystemPtr> &targetOutputFsMap,
+                                               const std::string                                    &canonicalTarget,
+                                               bool                                                  caseInsensitive = true)
+        {
+            if (const auto it = targetOutputFsMap.find(canonicalTarget); it != targetOutputFsMap.end() && it->second) {
+                return it->second;
+            }
+            if (caseInsensitive) {
+                const std::string lower = ToLowerAscii(canonicalTarget);
+                for (const auto &[key, fs] : targetOutputFsMap) {
+                    if (fs && ToLowerAscii(key) == lower) {
+                        return fs;
+                    }
+                }
+            }
+            return {};
+        }
+
+        FileSystemPtr CreateTargetOutputFsLocked(const NativeFileSystemPtr &workspaceRoot, const std::string &targetName)
+        {
+            if (!workspaceRoot) {
+                return {};
+            }
+            const auto intermediate = workspaceRoot->CreateSubSystem("Intermediate", true);
+            const auto cookedRoot   = intermediate ? intermediate->CreateSubSystem("cooked", true) : FileSystemPtr{};
+            return cookedRoot ? cookedRoot->CreateSubSystem(targetName, true) : FileSystemPtr{};
+        }
+
+        template <typename TrackedMap>
+        std::vector<AssetManager *> CollectLiveManagersLocked(TrackedMap &mountedHostTargets, AssetManager *extraGlobal)
+        {
+            std::vector<AssetManager *> liveManagers;
+            liveManagers.reserve(mountedHostTargets.size() + 1);
+            for (auto it = mountedHostTargets.begin(); it != mountedHostTargets.end();) {
+                if (it->first == nullptr || it->second.lifetime.expired()) {
+                    it = mountedHostTargets.erase(it);
+                    continue;
+                }
+                liveManagers.push_back(it->first);
+                ++it;
+            }
+            if (extraGlobal != nullptr && std::find(liveManagers.begin(), liveManagers.end(), extraGlobal) == liveManagers.end()) {
+                liveManagers.push_back(extraGlobal);
+            }
+            return liveManagers;
+        }
+
+        template <typename TrackedMap>
+        void DemoteHostTargetLocked(TrackedMap                                           &mountedHostTargets,
+                                    const std::unordered_map<std::string, FileSystemPtr> &targetOutputFsMap,
+                                    AssetManager                                         &assetManager,
+                                    std::string_view                                      incomingTarget)
+        {
+            const auto prevIt = mountedHostTargets.find(&assetManager);
+            if (prevIt == mountedHostTargets.end() || prevIt->second.target.empty() ||
+                ToLowerAscii(prevIt->second.target) == ToLowerAscii(incomingTarget)) {
+                return;
+            }
+            const std::string prevHost = prevIt->second.target;
+            FileSystemPtr     prevFs   = assetManager.GetBundleFileSystem(prevHost);
+            if (!prevFs) {
+                prevFs = FindTargetOutputFsLocked(targetOutputFsMap, prevHost, false);
+            }
+            assetManager.UnmountProductBundle(prevHost);
+            if (prevFs) {
+                assetManager.RegisterCookOutputTarget(prevHost, prevFs);
+            }
+            prevIt->second.target.clear();
+        }
+
+        template <typename MutateFn, typename SyncFn>
+        void UpdateConfigAndSyncMounts(std::mutex                &mountMutex,
+                                       std::mutex                &configMutex,
+                                       std::atomic<uint64_t>     &configRevision,
+                                       const NativeFileSystemPtr &workSpaceFs,
+                                       CookConfig                &config,
+                                       MutateFn                 &&mutate,
+                                       SyncFn                   &&sync)
+        {
+            std::lock_guard<std::mutex> mountLock(mountMutex);
+            std::string                 activeTarget;
+            NativeFileSystemPtr         workspaceRoot;
+            {
+                std::lock_guard<std::mutex> lock(configMutex);
+                mutate(config);
+                configRevision.fetch_add(1, std::memory_order_acq_rel);
+                workspaceRoot = workSpaceFs;
+                activeTarget  = ResolveActiveHostTargetLocked(config);
+            }
+            sync(workspaceRoot, activeTarget);
+        }
+
     } // namespace
 
     AssetBuilderManager::~AssetBuilderManager() = default;
@@ -167,21 +271,7 @@ namespace sky {
     {
         const bool isHostTarget = activeHostTarget.empty() || ToLowerAscii(canonicalTarget) == ToLowerAscii(activeHostTarget);
         if (isHostTarget) {
-            if (const auto prevIt = mountedHostTargets.find(&assetManager);
-                prevIt != mountedHostTargets.end() && !prevIt->second.target.empty() &&
-                ToLowerAscii(prevIt->second.target) != ToLowerAscii(canonicalTarget)) {
-                const std::string prevHost = prevIt->second.target;
-                FileSystemPtr     prevFs   = assetManager.GetBundleFileSystem(prevHost);
-                if (!prevFs) {
-                    if (const auto fsIt = targetOutputFsMap.find(prevHost); fsIt != targetOutputFsMap.end()) {
-                        prevFs = fsIt->second;
-                    }
-                }
-                assetManager.UnmountProductBundle(prevHost);
-                if (prevFs) {
-                    assetManager.RegisterCookOutputTarget(prevHost, prevFs);
-                }
-            }
+            DemoteHostTargetLocked(mountedHostTargets, targetOutputFsMap, assetManager, canonicalTarget);
             assetManager.MountOrReplaceProductBundle(targetFs, canonicalTarget);
             mountedHostTargets[&assetManager] = {assetManager.lifetimeToken, canonicalTarget};
             return;
@@ -214,34 +304,17 @@ namespace sky {
             if (canonicalTarget.empty()) {
                 canonicalTarget = target;
             }
-            if (!config.GetActivePlatform().empty()) {
-                activeHostTarget = config.ResolveCanonicalTarget(config.GetActivePlatform());
-                if (activeHostTarget.empty() && config.Empty()) {
-                    activeHostTarget = config.GetActivePlatform();
-                }
-            }
+            activeHostTarget = ResolveActiveHostTargetLocked(config);
         }
 
         FileSystemPtr targetFs = overrideFs;
         if (!targetFs) {
-            if (const auto it = targetOutputFsMap.find(canonicalTarget); it != targetOutputFsMap.end() && it->second) {
-                targetFs = it->second;
-            } else {
-                if (!workspaceRoot) {
-                    return {};
-                }
-                const auto intermediate = workspaceRoot->CreateSubSystem("Intermediate", true);
-                if (!intermediate) {
-                    return {};
-                }
-                const auto cookedRoot = intermediate->CreateSubSystem("cooked", true);
-                if (!cookedRoot) {
-                    return {};
-                }
-                targetFs = cookedRoot->CreateSubSystem(canonicalTarget, true);
-                if (!targetFs) {
-                    return {};
-                }
+            targetFs = FindTargetOutputFsLocked(targetOutputFsMap, canonicalTarget, false);
+        }
+        if (!targetFs) {
+            targetFs = CreateTargetOutputFsLocked(workspaceRoot, canonicalTarget);
+            if (!targetFs) {
+                return {};
             }
         }
 
@@ -256,63 +329,17 @@ namespace sky {
             return;
         }
 
-        FileSystemPtr newTargetFs;
-        if (const auto it = targetOutputFsMap.find(activeTarget); it != targetOutputFsMap.end() && it->second) {
-            newTargetFs = it->second;
-        } else {
-            const std::string lowerActive = ToLowerAscii(activeTarget);
-            for (const auto &[key, fs] : targetOutputFsMap) {
-                if (fs && ToLowerAscii(key) == lowerActive) {
-                    newTargetFs = fs;
-                    break;
-                }
-            }
-        }
-        if (!newTargetFs && workspaceRoot) {
-            const auto intermediate = workspaceRoot->CreateSubSystem("Intermediate", true);
-            const auto cookedRoot   = intermediate ? intermediate->CreateSubSystem("cooked", true) : FileSystemPtr{};
-            newTargetFs             = cookedRoot ? cookedRoot->CreateSubSystem(activeTarget, true) : FileSystemPtr{};
+        FileSystemPtr newTargetFs = FindTargetOutputFsLocked(targetOutputFsMap, activeTarget, true);
+        if (!newTargetFs) {
+            newTargetFs = CreateTargetOutputFsLocked(workspaceRoot, activeTarget);
             if (newTargetFs) {
                 targetOutputFsMap[activeTarget] = newTargetFs;
             }
         }
 
-        std::vector<AssetManager *> liveManagers;
-        liveManagers.reserve(mountedHostTargets.size() + 1);
-        for (auto it = mountedHostTargets.begin(); it != mountedHostTargets.end();) {
-            if (it->first == nullptr || it->second.lifetime.expired()) {
-                it = mountedHostTargets.erase(it);
-                continue;
-            }
-            liveManagers.push_back(it->first);
-            ++it;
-        }
-
-        if (workspaceRoot) {
-            if (auto *globalAm = AssetManager::Get(); globalAm != nullptr) {
-                if (std::find(liveManagers.begin(), liveManagers.end(), globalAm) == liveManagers.end()) {
-                    liveManagers.push_back(globalAm);
-                }
-            }
-        }
-
+        const auto liveManagers = CollectLiveManagersLocked(mountedHostTargets, workspaceRoot ? AssetManager::Get() : nullptr);
         for (AssetManager *am : liveManagers) {
-            const auto prevIt = mountedHostTargets.find(am);
-            if (prevIt != mountedHostTargets.end() && !prevIt->second.target.empty() &&
-                ToLowerAscii(prevIt->second.target) != ToLowerAscii(activeTarget)) {
-                const std::string prevHost = prevIt->second.target;
-                FileSystemPtr     prevFs   = am->GetBundleFileSystem(prevHost);
-                if (!prevFs) {
-                    if (const auto fsIt = targetOutputFsMap.find(prevHost); fsIt != targetOutputFsMap.end()) {
-                        prevFs = fsIt->second;
-                    }
-                }
-                am->UnmountProductBundle(prevHost);
-                if (prevFs) {
-                    am->RegisterCookOutputTarget(prevHost, prevFs);
-                }
-                prevIt->second.target.clear();
-            }
+            DemoteHostTargetLocked(mountedHostTargets, targetOutputFsMap, *am, activeTarget);
             FileSystemPtr amTargetFs = am->GetBundleFileSystem(activeTarget);
             if (!amTargetFs) {
                 amTargetFs = newTargetFs;
@@ -355,16 +382,7 @@ namespace sky {
         if (canonicalTarget.empty()) {
             canonicalTarget = target;
         }
-        if (const auto it = targetOutputFsMap.find(canonicalTarget); it != targetOutputFsMap.end()) {
-            return it->second;
-        }
-        const std::string lower = ToLowerAscii(canonicalTarget);
-        for (const auto &[key, fs] : targetOutputFsMap) {
-            if (ToLowerAscii(key) == lower) {
-                return fs;
-            }
-        }
-        return {};
+        return FindTargetOutputFsLocked(targetOutputFsMap, canonicalTarget, true);
     }
 
     bool AssetBuilderManager::ReloadCookConfig(std::string *error)
@@ -418,42 +436,18 @@ namespace sky {
 
     void AssetBuilderManager::SetCookConfig(CookConfig c)
     {
-        std::lock_guard<std::mutex> mountLock(mountMutex);
-        std::string                 activeTarget;
-        NativeFileSystemPtr         workspaceRoot;
-        {
-            std::lock_guard<std::mutex> lock(*configMutex);
-            config = std::move(c);
-            configRevision->fetch_add(1, std::memory_order_acq_rel);
-            workspaceRoot = workSpaceFs;
-            if (!config.GetActivePlatform().empty()) {
-                activeTarget = config.ResolveCanonicalTarget(config.GetActivePlatform());
-                if (activeTarget.empty() && config.Empty()) {
-                    activeTarget = config.GetActivePlatform();
-                }
-            }
-        }
-        SyncHostTargetMountsLocked(workspaceRoot, activeTarget);
+        UpdateConfigAndSyncMounts(
+            mountMutex, *configMutex, *configRevision, workSpaceFs, config,
+            [&](CookConfig &cfg) { cfg = std::move(c); },
+            [this](const NativeFileSystemPtr &ws, const std::string &active) { SyncHostTargetMountsLocked(ws, active); });
     }
 
     void AssetBuilderManager::SetActivePlatform(std::string platform)
     {
-        std::lock_guard<std::mutex> mountLock(mountMutex);
-        std::string                 activeTarget;
-        NativeFileSystemPtr         workspaceRoot;
-        {
-            std::lock_guard<std::mutex> lock(*configMutex);
-            config.SetActivePlatform(std::move(platform));
-            configRevision->fetch_add(1, std::memory_order_acq_rel);
-            workspaceRoot = workSpaceFs;
-            if (!config.GetActivePlatform().empty()) {
-                activeTarget = config.ResolveCanonicalTarget(config.GetActivePlatform());
-                if (activeTarget.empty() && config.Empty()) {
-                    activeTarget = config.GetActivePlatform();
-                }
-            }
-        }
-        SyncHostTargetMountsLocked(workspaceRoot, activeTarget);
+        UpdateConfigAndSyncMounts(
+            mountMutex, *configMutex, *configRevision, workSpaceFs, config,
+            [&](CookConfig &cfg) { cfg.SetActivePlatform(std::move(platform)); },
+            [this](const NativeFileSystemPtr &ws, const std::string &active) { SyncHostTargetMountsLocked(ws, active); });
     }
 
     bool AssetBuilderManager::SetWorkSpaceFs(const NativeFileSystemPtr &fs, std::string *error)
@@ -472,21 +466,7 @@ namespace sky {
                 std::lock_guard<std::mutex> lock(*configMutex);
                 workSpaceFs = fs;
             }
-            std::vector<AssetManager *> liveManagers;
-            liveManagers.reserve(mountedHostTargets.size() + 1);
-            for (auto it = mountedHostTargets.begin(); it != mountedHostTargets.end();) {
-                if (it->first == nullptr || it->second.lifetime.expired()) {
-                    it = mountedHostTargets.erase(it);
-                    continue;
-                }
-                liveManagers.push_back(it->first);
-                ++it;
-            }
-            if (auto *globalAm = AssetManager::TryGet(); globalAm != nullptr) {
-                if (std::find(liveManagers.begin(), liveManagers.end(), globalAm) == liveManagers.end()) {
-                    liveManagers.push_back(globalAm);
-                }
-            }
+            const auto liveManagers = CollectLiveManagersLocked(mountedHostTargets, AssetManager::TryGet());
             for (AssetManager *am : liveManagers) {
                 if (const auto prevIt = mountedHostTargets.find(am); prevIt != mountedHostTargets.end() && !prevIt->second.target.empty()) {
                     am->UnmountProductBundle(prevIt->second.target);

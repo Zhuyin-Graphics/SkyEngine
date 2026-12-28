@@ -199,6 +199,19 @@ namespace sky::editor {
         return item;
     }
 
+    EditorAssetItem EditorAssetCatalog::MakeGeneratedItem(const sky::AssetSourceInfo &owner, const sky::GeneratedAssetRecord &child) const
+    {
+        EditorAssetItem item = MakeItem(owner);
+        item.uuid            = child.uuid;
+        item.sourceOwner     = child.owner;
+        item.generated       = true;
+        item.name            = child.key;
+        item.path += "#" + child.key;
+        item.type     = child.type;
+        item.writable = false;
+        return item;
+    }
+
     std::vector<EditorAssetItem> EditorAssetCatalog::CollectItems() const
     {
         std::lock_guard lock(itemsMutex);
@@ -237,15 +250,7 @@ namespace sky::editor {
             if (!child.active || !owner) {
                 return;
             }
-            auto item        = MakeItem(*owner);
-            item.uuid        = child.uuid;
-            item.sourceOwner = child.owner;
-            item.generated   = true;
-            item.name        = child.key;
-            item.path += "#" + child.key;
-            item.type     = child.type;
-            item.writable = false;
-            items.emplace_back(std::move(item));
+            items.emplace_back(MakeGeneratedItem(*owner, child));
         });
 
         std::sort(items.begin(), items.end(), [](const EditorAssetItem &a, const EditorAssetItem &b) {
@@ -458,14 +463,7 @@ namespace sky::editor {
             if (!child.active || !owner) {
                 return false;
             }
-            out             = MakeItem(*owner);
-            out.uuid        = child.uuid;
-            out.sourceOwner = child.owner;
-            out.generated   = true;
-            out.name        = child.key;
-            out.path += "#" + child.key;
-            out.type     = child.type;
-            out.writable = false;
+            out = MakeGeneratedItem(*owner, child);
             return true;
         }
         auto source = db->FindAsset(uuid);
@@ -550,11 +548,6 @@ namespace sky::editor {
     {
         auto *manager = sky::AssetManager::Get();
         return manager != nullptr && manager->HasProduct(uuid, bundle);
-    }
-
-    std::string EditorAssetCatalog::ActivePlatform() const
-    {
-        return sky::AssetBuilderManager::Get()->GetCookConfig().GetActivePlatform();
     }
 
     std::vector<std::string> EditorAssetCatalog::ResolveTargets(const sky::AssetSourceInfo &source) const
@@ -674,32 +667,37 @@ namespace sky::editor {
         return nextCookSessionId.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    EditorAssetCatalog::BuildState *
+    EditorAssetCatalog::AcceptCookSessionLocked(const Uuid &uuid, const std::string &bundle, uint64_t sessionId)
+    {
+        if (sessionId != 0) {
+            if (const auto floorIt = minValidSessionId.find(uuid); floorIt != minValidSessionId.end() && sessionId <= floorIt->second) {
+                return nullptr;
+            }
+        }
+        BuildState &state = cookStates[uuid][bundle];
+        if (sessionId != 0) {
+            if (state.sessionId > sessionId) {
+                return nullptr;
+            }
+            state.sessionId = sessionId;
+        } else if (state.sessionId != 0) {
+            return nullptr;
+        }
+        return &state;
+    }
+
     void EditorAssetCatalog::BeginCook(const Uuid &uuid, const std::vector<std::string> &targets, uint64_t sessionId)
     {
         bool changed = false;
         {
             std::lock_guard lock(stateMutex);
-            uint64_t        floorSession = 0;
-            if (const auto floorIt = minValidSessionId.find(uuid); floorIt != minValidSessionId.end()) {
-                floorSession = floorIt->second;
-            }
-            if (sessionId != 0 && sessionId <= floorSession) {
-                return;
-            }
-            auto &states = cookStates[uuid];
             for (const auto &target : targets) {
-                auto &entry = states[target];
-                if (sessionId != 0) {
-                    if (entry.sessionId > sessionId) {
-                        continue;
-                    }
-                    entry.sessionId = sessionId;
-                } else if (entry.sessionId != 0) {
-                    continue;
+                if (auto *state = AcceptCookSessionLocked(uuid, target, sessionId); state != nullptr) {
+                    state->state = AssetCookState::Cooking;
+                    state->error.clear();
+                    changed = true;
                 }
-                entry.state = AssetCookState::Cooking;
-                entry.error.clear();
-                changed = true;
             }
         }
         if (changed) {
@@ -1004,24 +1002,12 @@ namespace sky::editor {
     {
         {
             std::lock_guard lock(stateMutex);
-            uint64_t        floorSession = 0;
-            if (const auto floorIt = minValidSessionId.find(uuid); floorIt != minValidSessionId.end()) {
-                floorSession = floorIt->second;
-            }
-            if (sessionId != 0 && sessionId <= floorSession) {
+            auto           *state = AcceptCookSessionLocked(uuid, bundle, sessionId);
+            if (state == nullptr) {
                 return;
             }
-            BuildState &state = cookStates[uuid][bundle];
-            if (sessionId != 0) {
-                if (state.sessionId > sessionId) {
-                    return;
-                }
-                state.sessionId = sessionId;
-            } else if (state.sessionId != 0) {
-                return;
-            }
-            state.state = success ? AssetCookState::Ready : AssetCookState::Failed;
-            state.error = error;
+            state->state = success ? AssetCookState::Ready : AssetCookState::Failed;
+            state->error = error;
         }
         // Bumped here; views poll GetStateRevision() and re-read on the next paint. Observers are NOT
         // notified here (it would run per completion, and can run off the main thread). Instead mark a

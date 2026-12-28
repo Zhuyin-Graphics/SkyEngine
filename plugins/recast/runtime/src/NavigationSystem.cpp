@@ -31,6 +31,26 @@ namespace sky::ai {
             return IsFiniteVec3(bounds.min) && IsFiniteVec3(bounds.max) && bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y &&
                    bounds.min.z <= bounds.max.z;
         }
+        bool IsTiledStreamingDataValid(const NaviMeshData &data)
+        {
+            return data.mode == NaviMeshExportMode::Tiled && std::isfinite(data.params.resolution.tileSize) &&
+                   data.params.resolution.tileSize > 0.f;
+        }
+        template <typename Entry, typename IsEmptyFn>
+        bool GroupTileLayers(const std::vector<Entry>                         &entries,
+                             IsEmptyFn                                       &&isEmpty,
+                             std::unordered_map<uint64_t, std::vector<Entry>> &outTiles)
+        {
+            outTiles.clear();
+            for (const auto &entry : entries) {
+                auto &layers = outTiles[TileKey(entry.tx, entry.ty)];
+                if (isEmpty(entry) || std::ranges::any_of(layers, [&](const auto &value) { return value.layer == entry.layer; })) {
+                    return false;
+                }
+                layers.push_back(entry);
+            }
+            return true;
+        }
         class SnapshotFilter final : public NaviQueryFilter {
         public:
             explicit SnapshotFilter(const NaviQueryFilter &source) : include(source.GetIncludeFlags()), exclude(source.GetExcludeFlags())
@@ -209,12 +229,7 @@ namespace sky::ai {
         modifierVolumes.clear();
         assetOffMeshLinks.clear();
         offMeshLinks.clear();
-        availableTiles.clear();
-        availableBulkTiles.clear();
-        streamingAsset.reset();
-        loadedTiles.clear();
-        tileRetries.clear();
-        hasParams = false;
+        ClearStreamingState();
     }
 
     void NavigationSystem::OnWorldReset(World &)
@@ -223,12 +238,7 @@ namespace sky::ai {
         if (crowd) {
             crowd->Reset();
         }
-        availableTiles.clear();
-        availableBulkTiles.clear();
-        streamingAsset.reset();
-        loadedTiles.clear();
-        tileRetries.clear();
-        hasParams        = false;
+        ClearStreamingState();
         streamingEnabled = false;
         modifierVolumes.clear();
         assetOffMeshLinks.clear();
@@ -248,18 +258,18 @@ namespace sky::ai {
         return true;
     }
 
-    bool NavigationSystem::SetupStreaming(const NaviMeshData &data)
+    void NavigationSystem::ClearStreamingState()
     {
-        if (!naviMesh || data.mode != NaviMeshExportMode::Tiled || !std::isfinite(data.params.resolution.tileSize) ||
-            data.params.resolution.tileSize <= 0)
-            return false;
-        std::unordered_map<uint64_t, std::vector<NaviMeshTilePayload>> tiles;
-        for (const auto &tile : data.tiles) {
-            auto &layers = tiles[TileKey(tile.tx, tile.ty)];
-            if (tile.data.empty() || std::ranges::any_of(layers, [&](const auto &value) { return value.layer == tile.layer; }))
-                return false;
-            layers.push_back(tile);
-        }
+        availableTiles.clear();
+        availableBulkTiles.clear();
+        streamingAsset.reset();
+        loadedTiles.clear();
+        tileRetries.clear();
+        hasParams = false;
+    }
+
+    bool NavigationSystem::PrepareStreamingSession(const NaviMeshData &data)
+    {
         CancelQueries();
         const auto priorAssetLinks = assetOffMeshLinks;
         assetOffMeshLinks          = data.offMeshLinks;
@@ -267,19 +277,33 @@ namespace sky::ai {
         if (!naviMesh->PrepareStreaming(data.params)) {
             assetOffMeshLinks = priorAssetLinks;
             SyncOffMeshLinksToMesh();
-            hasParams = false;
-            availableTiles.clear();
-            loadedTiles.clear();
-            tileRetries.clear();
+            ClearStreamingState();
             return false;
         }
-        buildParams    = data.params;
+        ClearStreamingState();
+        buildParams = data.params;
+        hasParams   = true;
+        return true;
+    }
+
+    bool NavigationSystem::IsStreamingActive() const
+    {
+        return streamingEnabled && hasParams && naviMesh && std::isfinite(focus.x) && std::isfinite(focus.z);
+    }
+
+    bool NavigationSystem::SetupStreaming(const NaviMeshData &data)
+    {
+        if (!naviMesh || !IsTiledStreamingDataValid(data)) {
+            return false;
+        }
+        std::unordered_map<uint64_t, std::vector<NaviMeshTilePayload>> tiles;
+        if (!GroupTileLayers(data.tiles, [](const auto &tile) { return tile.data.empty(); }, tiles)) {
+            return false;
+        }
+        if (!PrepareStreamingSession(data)) {
+            return false;
+        }
         availableTiles = std::move(tiles);
-        availableBulkTiles.clear();
-        streamingAsset.reset();
-        loadedTiles.clear();
-        tileRetries.clear();
-        hasParams = true;
         EnsureCrowd();
         return true;
     }
@@ -293,40 +317,18 @@ namespace sky::ai {
         if (data.tileTable.empty() && !data.tiles.empty()) {
             return SetupStreaming(data);
         }
-        if (data.mode != NaviMeshExportMode::Tiled || !std::isfinite(data.params.resolution.tileSize) ||
-            data.params.resolution.tileSize <= 0) {
+        if (!IsTiledStreamingDataValid(data)) {
             return false;
         }
         std::unordered_map<uint64_t, std::vector<NaviMeshTileBulkEntry>> bulkTiles;
-        for (const auto &entry : data.tileTable) {
-            auto &layers = bulkTiles[TileKey(entry.tx, entry.ty)];
-            if (entry.bulkSize == 0 || std::ranges::any_of(layers, [&](const auto &value) { return value.layer == entry.layer; })) {
-                return false;
-            }
-            layers.push_back(entry);
-        }
-        CancelQueries();
-        const auto priorAssetLinks = assetOffMeshLinks;
-        assetOffMeshLinks          = data.offMeshLinks;
-        SyncOffMeshLinksToMesh();
-        if (!naviMesh->PrepareStreaming(data.params)) {
-            assetOffMeshLinks = priorAssetLinks;
-            SyncOffMeshLinksToMesh();
-            hasParams = false;
-            availableTiles.clear();
-            availableBulkTiles.clear();
-            streamingAsset.reset();
-            loadedTiles.clear();
-            tileRetries.clear();
+        if (!GroupTileLayers(data.tileTable, [](const auto &entry) { return entry.bulkSize == 0; }, bulkTiles)) {
             return false;
         }
-        buildParams        = data.params;
+        if (!PrepareStreamingSession(data)) {
+            return false;
+        }
         streamingAsset     = asset;
         availableBulkTiles = std::move(bulkTiles);
-        availableTiles.clear();
-        loadedTiles.clear();
-        tileRetries.clear();
-        hasParams = true;
         EnsureCrowd();
         return true;
     }
@@ -343,17 +345,16 @@ namespace sky::ai {
 
     uint32_t NavigationSystem::GetPendingLoadCount() const
     {
-        if (!streamingEnabled || !hasParams || !naviMesh || !std::isfinite(focus.x) || !std::isfinite(focus.z))
+        if (!IsStreamingActive())
             return 0;
         const double radiusSquared = static_cast<double>(loadRadius) * loadRadius;
-        if (!availableBulkTiles.empty()) {
-            return static_cast<uint32_t>(std::ranges::count_if(availableBulkTiles, [&](const auto &entry) {
-                return !loadedTiles.contains(entry.first) && TileDistanceSquared(entry.first) <= radiusSquared;
-            }));
-        }
-        return static_cast<uint32_t>(std::ranges::count_if(availableTiles, [&](const auto &entry) {
-            return !loadedTiles.contains(entry.first) && TileDistanceSquared(entry.first) <= radiusSquared;
-        }));
+        uint32_t     count         = 0;
+        ForEachAvailableTileKey(!availableBulkTiles.empty(), [&](uint64_t key) {
+            if (!loadedTiles.contains(key) && TileDistanceSquared(key) <= radiusSquared) {
+                ++count;
+            }
+        });
+        return count;
     }
 
     void NavigationSystem::RetryTile(uint64_t key, TileRetry &retry, bool needsRemoval)
@@ -368,7 +369,7 @@ namespace sky::ai {
 
     void NavigationSystem::UpdateStreaming()
     {
-        if (!streamingEnabled || !hasParams || !naviMesh || !std::isfinite(focus.x) || !std::isfinite(focus.z))
+        if (!IsStreamingActive())
             return;
         for (auto &[key, retry] : tileRetries)
             if (retry.ticksRemaining)
@@ -401,21 +402,13 @@ namespace sky::ai {
         }
         std::vector<uint64_t> pending;
         const bool            useBulk = !availableBulkTiles.empty() && streamingAsset != nullptr;
-        if (useBulk) {
-            for (const auto &[key, layers] : availableBulkTiles) {
-                const auto retry = tileRetries.find(key);
-                if (!loadedTiles.contains(key) && TileDistanceSquared(key) <= loadSquared &&
-                    (retry == tileRetries.end() || (!retry->second.ticksRemaining && !retry->second.needsRemoval)))
-                    pending.push_back(key);
+        ForEachAvailableTileKey(useBulk, [&](uint64_t key) {
+            const auto retry = tileRetries.find(key);
+            if (!loadedTiles.contains(key) && TileDistanceSquared(key) <= loadSquared &&
+                (retry == tileRetries.end() || (!retry->second.ticksRemaining && !retry->second.needsRemoval))) {
+                pending.push_back(key);
             }
-        } else {
-            for (const auto &[key, layers] : availableTiles) {
-                const auto retry = tileRetries.find(key);
-                if (!loadedTiles.contains(key) && TileDistanceSquared(key) <= loadSquared &&
-                    (retry == tileRetries.end() || (!retry->second.ticksRemaining && !retry->second.needsRemoval)))
-                    pending.push_back(key);
-            }
-        }
+        });
         std::ranges::sort(pending, [&](auto a, auto b) {
             if (tileRetries.contains(a) != tileRetries.contains(b))
                 return !tileRetries.contains(a);
@@ -654,12 +647,7 @@ namespace sky::ai {
     void NavigationSystem::OnNavMeshChanged()
     {
         streamingEnabled = false;
-        hasParams        = false;
-        availableTiles.clear();
-        availableBulkTiles.clear();
-        streamingAsset.reset();
-        loadedTiles.clear();
-        tileRetries.clear();
+        ClearStreamingState();
         CancelQueries();
         if (crowd) {
             crowd->Reset();

@@ -131,6 +131,16 @@ namespace sky {
         }
 
         // Metadata owners publish persistence without loading runtime component factories into cook tools.
+        template <typename Data, bool (*ValidateFn)(const Data &, std::string &)>
+        static bool ValidatePersistentData(const void *value, std::string &error)
+        {
+            if (!value) {
+                error = "Missing persistent component data";
+                return false;
+            }
+            return ValidateFn(*static_cast<const Data *>(value), error);
+        }
+
         bool RegisterPersistentDataType(const Uuid &component, const TypeInfoRT *data, PersistentDataValidator validateData = nullptr)
         {
             return RegisterPersistentSchema(component, data, validateData);

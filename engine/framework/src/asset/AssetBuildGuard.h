@@ -44,10 +44,27 @@ namespace sky {
         return {};
     }
 
+    inline BinaryDataPtr CopyToBinaryData(std::span<const uint8_t> bytes)
+    {
+        if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+            return {};
+        }
+        BinaryDataPtr data = new BinaryData(static_cast<uint32_t>(bytes.size()));
+        if (!bytes.empty()) {
+            std::memcpy(data->Data(), bytes.data(), bytes.size());
+        }
+        return data;
+    }
+
     class BuildInputFile final : public IFile {
     public:
         BuildInputFile(std::string path, BinaryDataPtr bytes) : path(std::move(path)), bytes(std::move(bytes))
         {
+        }
+        static FilePtr FromBytes(std::string path, std::span<const uint8_t> data)
+        {
+            const BinaryDataPtr binary = CopyToBinaryData(data);
+            return binary ? FilePtr(new BuildInputFile(std::move(path), binary)) : FilePtr{};
         }
         bool GetSize(uint64_t &outSize) const override
         {

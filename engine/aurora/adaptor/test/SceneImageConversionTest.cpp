@@ -1,3 +1,4 @@
+#include "CoreTestHelpers.h"
 #include "SceneAssetFixtures.h"
 #include "ShaderSourcesFixture.h"
 #include <algorithm>
@@ -522,6 +523,20 @@ VertexOutput VSMain(float3 position : POSITION)
 float4 FSMain(VertexOutput input) : SV_Target { return SurfaceColor(); }
 )"));
             ASSERT_TRUE(files->AddVirtualFile("fixture/Surface.slangh", "float4 SurfaceColor() { return float4(0.25, 0.5, 0.75, 1); }"));
+        }
+    };
+
+    struct ScopedTempBundleDir {
+        sky_test::ScopedTempDir dir;
+
+        explicit ScopedTempBundleDir(std::string_view prefix) : dir(prefix)
+        {
+        }
+
+        ~ScopedTempBundleDir()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
         }
     };
 } // namespace
@@ -1063,23 +1078,8 @@ TEST(SceneMaterialSource, MeshWithMissingDefaultMaterialProductStillResolvesWith
     } registration{ShaderCompilerFactory::Get().GetCompiler()};
     ShaderCompilerFactory::Get().Register(&compiler);
 
-    struct TempBundleGuard {
-        std::filesystem::path root;
-        ~TempBundleGuard()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
-            if (!root.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-            }
-        }
-    } guard;
-
-    std::error_code ec;
-    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-override-mat-" + Uuid::Create().ToString());
-    ASSERT_FALSE(ec);
-    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    const ScopedTempBundleDir guard("sky-scene-override-mat");
+    NativeFileSystemPtr       fs      = new NativeFileSystem(FilePath(guard.dir.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "scene-override-test"));
@@ -1146,23 +1146,8 @@ TEST(SceneMaterialSource, MaterialWithMissingInactiveTextureDependencyStillResol
     } registration{ShaderCompilerFactory::Get().GetCompiler()};
     ShaderCompilerFactory::Get().Register(&compiler);
 
-    struct TempBundleGuard {
-        std::filesystem::path root;
-        ~TempBundleGuard()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
-            if (!root.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-            }
-        }
-    } guard;
-
-    std::error_code ec;
-    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-inactive-tex-" + Uuid::Create().ToString());
-    ASSERT_FALSE(ec);
-    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    const ScopedTempBundleDir guard("sky-scene-inactive-tex");
+    NativeFileSystemPtr       fs      = new NativeFileSystem(FilePath(guard.dir.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "scene-inactive-test"));
@@ -1381,23 +1366,8 @@ TEST(SceneMaterialSource, SingleTextureEditPreservesMeshPayloadsAndUnrelatedReso
     } registration{ShaderCompilerFactory::Get().GetCompiler()};
     ShaderCompilerFactory::Get().Register(&compiler);
 
-    struct TempBundleGuard {
-        std::filesystem::path root;
-        ~TempBundleGuard()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
-            if (!root.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-            }
-        }
-    } guard;
-
-    std::error_code ec;
-    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-precision-inv-" + Uuid::Create().ToString());
-    ASSERT_FALSE(ec);
-    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    const ScopedTempBundleDir guard("sky-scene-precision-inv");
+    NativeFileSystemPtr       fs      = new NativeFileSystem(FilePath(guard.dir.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "precision"));
@@ -1528,23 +1498,8 @@ TEST(SceneMaterialSource, AsyncBulkResolutionAndOnResourceResidentRetainsSharedB
     } registration{compiler};
     ASSERT_TRUE(ShaderCompilerFactory::Get().RegisterOwned(compiler));
 
-    struct TempBundleGuard {
-        std::filesystem::path root;
-        ~TempBundleGuard()
-        {
-            AssetExecutor::Get()->WaitForAll();
-            EXPECT_TRUE(AssetManager::Get()->ResetRuntimeState());
-            if (!root.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-            }
-        }
-    } guard;
-
-    std::error_code ec;
-    guard.root = std::filesystem::temp_directory_path(ec) / ("sky-scene-async-bulk-" + Uuid::Create().ToString());
-    ASSERT_FALSE(ec);
-    NativeFileSystemPtr fs      = new NativeFileSystem(FilePath(guard.root));
+    const ScopedTempBundleDir guard("sky-scene-async-bulk");
+    NativeFileSystemPtr       fs      = new NativeFileSystem(FilePath(guard.dir.root));
     auto               *manager = AssetManager::Get();
     ASSERT_TRUE(manager->ResetRuntimeState());
     manager->AddAssetProductBundle(new AssetProductBundle(fs, "asyncbulk"));

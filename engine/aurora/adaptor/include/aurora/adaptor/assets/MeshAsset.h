@@ -35,6 +35,18 @@ namespace sky::aurora {
         uint32_t offset        = 0;
     };
 
+    inline constexpr uint32_t MeshVertexAttributeByteSize(uint32_t format) noexcept
+    {
+        switch (format) {
+        case static_cast<uint32_t>(Format::F_R32): return 4u;
+        case static_cast<uint32_t>(Format::F_RG32): return 8u;
+        case static_cast<uint32_t>(Format::F_RGB32): return 12u;
+        case static_cast<uint32_t>(Format::F_RGBA32): return 16u;
+        case static_cast<uint32_t>(Format::U_RGBA8): return 4u;
+        default: return 0u;
+        }
+    }
+
     struct MeshLodData {
         float                        distance    = 0.f; // switch to this LOD when camera distance >= distance
         uint64_t                     indexOffset = 0;   // byte offset in bulk

@@ -63,18 +63,9 @@ namespace sky::aurora {
                 ShaderTargetEnvironment environment;
                 std::string             seedError;
                 if (products && LoadShaderProductEnvironment(*products, static_cast<ShaderTarget>(target), environment, seedError) &&
-                    environment == DefaultShaderEnvironment(static_cast<ShaderTarget>(target))) {
-                    ShaderCacheIndex  index;
-                    const std::string targetName = ShaderTargetDirName(target);
-                    if (LoadIndex(*products, targetName, index) && index.formatVersion == ShaderCacheIndex::kFormatVersion && !index.paths.empty()) {
-                        const bool usable = std::ranges::any_of(index.paths, [&](const auto &path) {
-                            return std::ranges::any_of(path.second.artifacts,
-                                                       [&](const auto &record) { return record.second.identity.environment == environment; });
-                        });
-                        if (usable) {
-                            result.products = std::move(products);
-                        }
-                    }
+                    environment == DefaultShaderEnvironment(static_cast<ShaderTarget>(target)) &&
+                    ValidateShaderTargetIndex(*products, ShaderTargetDirName(target), environment, false, seedError)) {
+                    result.products = std::move(products);
                 }
             }
             result.localCache = localCache ? std::move(localCache) : ShaderCacheService::Get().GetDefaultLocalCache();
@@ -89,16 +80,8 @@ namespace sky::aurora {
         if (!products || !LoadShaderProductEnvironment(*products, static_cast<ShaderTarget>(target), environment, error)) {
             return error.empty() ? std::string("Shader product distribution is missing") : error;
         }
-        const std::string targetName = ShaderTargetDirName(target);
-        ShaderCacheIndex  index;
-        if (!LoadIndex(*products, targetName, index) || index.formatVersion != ShaderCacheIndex::kFormatVersion || index.paths.empty()) {
-            return "Shader product index is missing or incompatible for " + targetName;
-        }
-        const bool usable = std::ranges::any_of(index.paths, [&](const auto &path) {
-            return std::ranges::any_of(path.second.artifacts, [&](const auto &record) { return record.second.identity.environment == environment; });
-        });
-        if (!usable) {
-            return std::string("Shader product index has no artifact for its declared environment; recook products");
+        if (!ValidateShaderTargetIndex(*products, ShaderTargetDirName(target), environment, false, error)) {
+            return error;
         }
         result.products = std::move(products);
         return result;

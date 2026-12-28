@@ -17,6 +17,40 @@ namespace sky {
         std::vector<std::vector<size_t>> users;
         std::vector<size_t>              ordered;
         AssetAdmissionStats              measured;
+
+        static ProductStatus CreateAndDecodeFreshAsset(AssetHandlerBase     &handler,
+                                                       const AssetPtr       &source,
+                                                       const Uuid           &targetId,
+                                                       const OMemoryArchive &header,
+                                                       bool                  requireEmptyOwner,
+                                                       const char           *notFreshErr,
+                                                       const char           *loadFailedErr,
+                                                       const char           *stateModifiedErr,
+                                                       AssetPtr             &out)
+        {
+            const auto hasCleanState = [](const AssetPtr &asset) {
+                return asset->GetStatus() == AssetBase::Status::INITIAL && !asset->GetWaitHandle().valid() && !asset->immutableBulk &&
+                       asset->bulkToken == nullptr && !asset->bulkSlice.IsValid() && asset->bulk.empty() && asset->dependencies.empty() &&
+                       asset->depAssets.empty();
+            };
+            const auto ready = handler.CreateAsset();
+            if (!ready || ready == source || ready.use_count() != 1 || (requireEmptyOwner && ready->constructionOwner) || !hasCleanState(ready)) {
+                return {ProductError::OwnerConflict, notFreshErr};
+            }
+            ready->constructionOwner = handler.constructionOwner;
+            ready->SetUuid(targetId);
+            ready->SetType(source->type);
+            IMemoryArchive payload(header.Data(), header.Size());
+            if (!handler.Load(payload, ready) || payload.GetStream().tellg() != static_cast<std::streamoff>(header.Size())) {
+                return {ProductError::InvalidData, loadFailedErr};
+            }
+            if (ready->uuid != targetId || ready->type != source->type || ready->constructionOwner != handler.constructionOwner ||
+                !hasCleanState(ready)) {
+                return {ProductError::InvalidData, stateModifiedErr};
+            }
+            out = ready;
+            return {};
+        }
     };
 
     ProductStatus
@@ -113,24 +147,15 @@ namespace sky {
                 return {ProductError::InvalidData, "Transient asset failed checked serialization or exceeded its payload budget"};
             }
             retainedBytes += header.Size();
-            const auto ready = handler->CreateAsset();
-            if (!ready || ready == product || ready.use_count() != 1 || ready->GetStatus() != AssetBase::Status::INITIAL ||
-                ready->constructionOwner || ready->bulkToken != nullptr || ready->bulkSlice.IsValid() || ready->immutableBulk ||
-                !ready->bulk.empty() || !ready->dependencies.empty() || !ready->depAssets.empty() || ready->GetWaitHandle().valid()) {
-                return {ProductError::OwnerConflict, "Transient handler did not create a fresh independent destination"};
-            }
-            ready->constructionOwner = handler->constructionOwner;
-            ready->uuid              = product->uuid;
-            ready->type              = product->type;
-            IMemoryArchive payload(header.Data(), header.Size());
-            if (!handler->Load(payload, ready) || payload.GetStream().tellg() != static_cast<std::streamoff>(header.Size())) {
-                return {ProductError::InvalidData, "Transient encoded payload failed complete handler validation"};
-            }
-            if (ready->GetStatus() != AssetBase::Status::INITIAL || ready->GetWaitHandle().valid() || ready->uuid != product->uuid ||
-                ready->type != product->type || ready->constructionOwner != handler->constructionOwner || ready->immutableBulk ||
-                ready->bulkToken != nullptr || ready->bulkSlice.IsValid() || !ready->bulk.empty() || !ready->dependencies.empty() ||
-                !ready->depAssets.empty()) {
-                return {ProductError::InvalidData, "Transient handler load modified task, dependency or readiness state"};
+            AssetPtr ready;
+            if (const auto status = TransientAdmissionBatch::CreateAndDecodeFreshAsset(
+                    *handler, product, product->uuid, header, true,
+                    "Transient handler did not create a fresh independent destination",
+                    "Transient encoded payload failed complete handler validation",
+                    "Transient handler load modified task, dependency or readiness state",
+                    ready);
+                !status) {
+                return status;
             }
             std::vector<AssetProductReference> decodedReferences;
             if (const auto status = validate(ready, decodedReferences); !status) {
@@ -281,22 +306,15 @@ namespace sky {
         if (!handler->second->SaveChecked(header, product) || !header.Size() || header.Size() > ProductCodec::MAX_HEADER_BYTES) {
             return {ProductError::InvalidData, "Transient clone metadata cannot be encoded within budget"};
         }
-        const auto candidate = handler->second->CreateAsset();
-        if (!candidate || candidate == product || candidate.use_count() != 1 || candidate->GetStatus() != AssetBase::Status::INITIAL ||
-            candidate->immutableBulk || candidate->bulkToken != nullptr || candidate->bulkSlice.IsValid() || !candidate->bulk.empty() ||
-            !candidate->dependencies.empty() || !candidate->depAssets.empty() || candidate->GetWaitHandle().valid()) {
-            return {ProductError::OwnerConflict, "Transient clone handler returned a non-fresh destination"};
-        }
-        candidate->constructionOwner = handler->second->constructionOwner;
-        candidate->SetUuid(id);
-        candidate->SetType(product->type);
-        IMemoryArchive payload(header.Data(), header.Size());
-        if (!handler->second->Load(payload, candidate) || payload.GetStream().tellg() != static_cast<std::streamoff>(header.Size()) ||
-            candidate->GetStatus() != AssetBase::Status::INITIAL || candidate->GetWaitHandle().valid() || candidate->uuid != id ||
-            candidate->type != product->type || candidate->constructionOwner != handler->second->constructionOwner || candidate->immutableBulk ||
-            candidate->bulkToken != nullptr || candidate->bulkSlice.IsValid() || !candidate->bulk.empty() || !candidate->dependencies.empty() ||
-            !candidate->depAssets.empty()) {
-            return {ProductError::InvalidData, "Transient clone failed complete metadata decoding"};
+        AssetPtr candidate;
+        if (const auto status = TransientAdmissionBatch::CreateAndDecodeFreshAsset(
+                *handler->second, product, id, header, false,
+                "Transient clone handler returned a non-fresh destination",
+                "Transient clone failed complete metadata decoding",
+                "Transient clone failed complete metadata decoding",
+                candidate);
+            !status) {
+            return status;
         }
         candidate->dependencies    = product->dependencies;
         candidate->dependencyFlags = product->dependencyFlags;

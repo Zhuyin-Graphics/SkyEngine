@@ -58,18 +58,22 @@ def serialize_manifest(payload: dict) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def discover_cmake_modules(root: Path = ROOT) -> dict[str, Path]:
-    found: dict[str, Path] = {}
+def _iter_cmake_files(root: Path):
     for base in ("engine", "plugins"):
         for cmake_file in sorted((root / base).rglob("CMakeLists.txt")):
             if "templates/" in cmake_file.as_posix():
                 continue
-            text = cmake_file.read_text(encoding="utf-8", errors="ignore")
-            for match in SKY_ADD_MODULE_RE.finditer(text):
-                name = match.group(1)
-                if "{{" in name or "${" in name:
-                    continue
-                found[name] = cmake_file
+            yield cmake_file, cmake_file.read_text(encoding="utf-8", errors="ignore")
+
+
+def discover_cmake_modules(root: Path = ROOT) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for cmake_file, text in _iter_cmake_files(root):
+        for match in SKY_ADD_MODULE_RE.finditer(text):
+            name = match.group(1)
+            if "{{" in name or "${" in name:
+                continue
+            found[name] = cmake_file
     return found
 
 
@@ -85,15 +89,11 @@ def discover_plugin_json_targets(root: Path = ROOT) -> dict[str, set[str]]:
 
 def discover_cmake_target_dependencies(root: Path = ROOT) -> dict[str, set[str]]:
     consumers: dict[str, set[str]] = {}
-    for base in ("engine", "plugins"):
-        for cmake_file in sorted((root / base).rglob("CMakeLists.txt")):
-            if "templates/" in cmake_file.as_posix():
-                continue
-            text = cmake_file.read_text(encoding="utf-8", errors="ignore")
-            for match in SKY_ADD_DEP_RE.finditer(text):
-                name = match.group(1)
-                deps = match.group(2).split()
-                consumers.setdefault(name, set()).update(deps)
+    for _, text in _iter_cmake_files(root):
+        for match in SKY_ADD_DEP_RE.finditer(text):
+            name = match.group(1)
+            deps = match.group(2).split()
+            consumers.setdefault(name, set()).update(deps)
     return consumers
 
 

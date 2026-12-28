@@ -11,9 +11,10 @@
 #include <framework/asset/Asset.h>
 #include <framework/serialization/BinaryArchive.h>
 
+#include "CoreTestHelpers.h"
+
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -139,19 +140,6 @@ namespace {
         }
     }
 
-    // Locate the first differing byte between two serialized streams that vary in one field.
-    bool FindFirstDiffOffset(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, size_t &outOffset)
-    {
-        const size_t minLen = std::min(a.size(), b.size());
-        for (size_t i = 0; i < minLen; ++i) {
-            if (a[i] != b[i]) {
-                outOffset = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
 } // namespace
 
 TEST(AnimationClipValidateBulkBlindTest, AcceptsValidRawAndAclBulkSlices)
@@ -189,49 +177,26 @@ TEST(AnimationClipValidateBulkBlindTest, RejectsEachOutOfBoundsChannelAndCurveSl
     ASSERT_EQ(baseline.channels.size(), 1u);
     ASSERT_EQ(baseline.curves.size(), 1u);
 
-    const auto checkMutated = [total](AnimationClipAssetData mutated) {
-        EXPECT_FALSE(mutated.ValidateBulk(total));
+    constexpr AnimBulkSlice AnimChannelHeader::*kChannelSlices[] = {
+        &AnimChannelHeader::posTimes,   &AnimChannelHeader::posValues, &AnimChannelHeader::scaleTimes,
+        &AnimChannelHeader::scaleValues, &AnimChannelHeader::rotTimes,  &AnimChannelHeader::rotValues,
     };
+    for (const auto member : kChannelSlices) {
+        auto  mutated = baseline;
+        auto &slice   = mutated.channels[0].*member;
+        slice.size    = static_cast<uint32_t>(total - slice.offset + 1u);
+        EXPECT_FALSE(mutated.ValidateBulk(total));
+    }
 
-    {
-        auto d                     = baseline;
-        d.channels[0].posTimes.size = static_cast<uint32_t>(total - d.channels[0].posTimes.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                      = baseline;
-        d.channels[0].posValues.size = static_cast<uint32_t>(total - d.channels[0].posValues.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                       = baseline;
-        d.channels[0].scaleTimes.size = static_cast<uint32_t>(total - d.channels[0].scaleTimes.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                        = baseline;
-        d.channels[0].scaleValues.size = static_cast<uint32_t>(total - d.channels[0].scaleValues.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                     = baseline;
-        d.channels[0].rotTimes.size = static_cast<uint32_t>(total - d.channels[0].rotTimes.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                      = baseline;
-        d.channels[0].rotValues.size = static_cast<uint32_t>(total - d.channels[0].rotValues.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d               = baseline;
-        d.curves[0].times.size = static_cast<uint32_t>(total - d.curves[0].times.offset + 1u);
-        checkMutated(std::move(d));
-    }
-    {
-        auto d                = baseline;
-        d.curves[0].values.size = static_cast<uint32_t>(total - d.curves[0].values.offset + 1u);
-        checkMutated(std::move(d));
+    constexpr AnimBulkSlice AnimCurveHeader::*kCurveSlices[] = {
+        &AnimCurveHeader::times,
+        &AnimCurveHeader::values,
+    };
+    for (const auto member : kCurveSlices) {
+        auto  mutated = baseline;
+        auto &slice   = mutated.curves[0].*member;
+        slice.size    = static_cast<uint32_t>(total - slice.offset + 1u);
+        EXPECT_FALSE(mutated.ValidateBulk(total));
     }
 }
 
@@ -494,7 +459,7 @@ TEST(AnimationClipLoadStagingBlindTest, CorruptSemanticFieldsAndOversizedCountsP
         const auto rawBytes  = SerializeClipData(rawBase);
         const auto aclBytes  = SerializeClipData(aclBase);
         size_t     encOffset = 0;
-        ASSERT_TRUE(FindFirstDiffOffset(rawBytes, aclBytes, encOffset));
+        ASSERT_TRUE(sky_test::FindFirstDiffOffset(rawBytes, aclBytes, encOffset));
 
         for (const uint8_t badEnc : {static_cast<uint8_t>(ClipTrackEncoding::END), static_cast<uint8_t>(255u)}) {
             auto patched       = rawBytes;
@@ -516,7 +481,7 @@ TEST(AnimationClipLoadStagingBlindTest, CorruptSemanticFieldsAndOversizedCountsP
         emptyChannels.channels.clear();
         const auto withoutChannels = SerializeClipData(emptyChannels);
         size_t     countOffset     = 0;
-        ASSERT_TRUE(FindFirstDiffOffset(validBytes, withoutChannels, countOffset));
+        ASSERT_TRUE(sky_test::FindFirstDiffOffset(validBytes, withoutChannels, countOffset));
         ASSERT_LE(countOffset + sizeof(uint32_t), withoutChannels.size());
 
         auto           corruptCount = withoutChannels;
@@ -659,7 +624,7 @@ TEST(AnimationFrameRateUniformBlindTest, RejectsNonPositiveAndNonFiniteFrameRate
     altRate.frameRate                     = 24.f;
     const auto altBytes                   = SerializeClipData(altRate);
     size_t     rateOffset                 = 0;
-    ASSERT_TRUE(FindFirstDiffOffset(validBytes, altBytes, rateOffset));
+    ASSERT_TRUE(sky_test::FindFirstDiffOffset(validBytes, altBytes, rateOffset));
     const float expectedRate = baseline.frameRate;
     while (rateOffset > 0u && std::memcmp(validBytes.data() + rateOffset, &expectedRate, sizeof(float)) != 0) {
         --rateOffset;

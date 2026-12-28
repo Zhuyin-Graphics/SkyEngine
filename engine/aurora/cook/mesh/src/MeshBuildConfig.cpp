@@ -4,9 +4,11 @@
 
 #include <aurora/cook/mesh/MeshBuildConfig.h>
 
+#include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/assets/SceneAssets.h>
 #include <aurora/cook/mesh/MeshProcess.h>
 #include <aurora/cook/mesh/MeshSource.h>
+#include <aurora/cook/procedural/ProceduralMeshRecipe.h>
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/CookConfig.h>
 #include <framework/asset/CookSettingsCodec.h>
@@ -160,16 +162,9 @@ namespace sky::aurora::cook {
                 if (!entry.value.IsString() || !entry.name.GetStringLength())
                     return {MeshCookError::InvalidData, "materialBindings requires nonempty names and UUID strings"};
                 const std::string_view value(entry.value.GetString(), entry.value.GetStringLength());
-                bool                   valid = value.size() == 36;
-                for (size_t i = 0; valid && i < value.size(); ++i) {
-                    const char ch = value[i];
-                    valid         = (i == 8 || i == 13 || i == 18 || i == 23)
-                                        ? ch == '-'
-                                        : (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-                }
-                if (!valid)
+                Uuid                   id;
+                if (!Uuid::TryParseCanonical(value, id))
                     return {MeshCookError::InvalidData, "materialBindings contains an invalid UUID"};
-                const auto id = Uuid::CreateFromString(value);
                 if (!id || !named.emplace(std::string(entry.name.GetString(), entry.name.GetStringLength()), id).second)
                     return {MeshCookError::InvalidData, "materialBindings contains an empty UUID or duplicate name"};
             }
@@ -197,6 +192,64 @@ namespace sky::aurora::cook {
         if (used.size() != named.size())
             return {MeshCookError::InvalidData, "materialBindings contains an unused material name"};
         out = std::move(candidate);
+        return {};
+    }
+
+    MeshCookStatus PopulateProceduralMeshSource(ProceduralMeshResult &evaluated,
+                                                std::string_view      sourceKey,
+                                                CookMeshSource       &outSource,
+                                                std::vector<Uuid>    &outExplicitMaterials)
+    {
+        outSource     = {};
+        outSource.key = std::string(sourceKey);
+        outExplicitMaterials.clear();
+        outSource.materialNames.reserve(evaluated.materials.size());
+        outExplicitMaterials.reserve(evaluated.materials.size());
+        for (const auto &slot : evaluated.materials) {
+            outSource.materialNames.push_back(slot.name);
+            if (slot.assetUuid.empty()) {
+                outExplicitMaterials.push_back(Uuid{});
+            } else {
+                Uuid parsed;
+                if (!Uuid::TryParseCanonical(slot.assetUuid, parsed) || !parsed) {
+                    return {MeshCookError::InvalidData, "Procedural mesh material slot '" + slot.name + "' has invalid assetUuid"};
+                }
+                outExplicitMaterials.push_back(parsed);
+            }
+        }
+        outSource.primitives.reserve(evaluated.parts.size());
+        for (auto &part : evaluated.parts) {
+            MeshSourcePrimitive prim;
+            prim.positions     = std::move(part.streams.positions);
+            prim.normals       = std::move(part.streams.normals);
+            prim.tangents      = std::move(part.streams.tangents);
+            prim.uvs           = std::move(part.streams.uvs);
+            prim.indices       = std::move(part.streams.indices);
+            prim.materialIndex = part.materialIndex;
+            prim.transform     = part.transform;
+            outSource.primitives.push_back(std::move(prim));
+        }
+        return {};
+    }
+
+    MeshCookStatus ComputeMaterialSlotCount(size_t                           declaredSlotCount,
+                                            std::span<const MeshSubMeshData> subMeshes,
+                                            uint32_t                        &outSlotCount)
+    {
+        if (declaredSlotCount > 8192u) {
+            return {MeshCookError::InvalidData, "Mesh material slots exceed the product limit"};
+        }
+        uint32_t slotCount = static_cast<uint32_t>(declaredSlotCount);
+        for (const auto &sub : subMeshes) {
+            if (sub.materialIndex >= 8192u) {
+                return {MeshCookError::InvalidData, "Mesh material slots exceed the product limit"};
+            }
+            slotCount = std::max(slotCount, sub.materialIndex + 1u);
+        }
+        if (slotCount > 8192u) {
+            return {MeshCookError::InvalidData, "Mesh material slots exceed the product limit"};
+        }
+        outSlotCount = slotCount;
         return {};
     }
 

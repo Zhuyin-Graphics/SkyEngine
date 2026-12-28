@@ -192,10 +192,7 @@ namespace sky::aurora::cook {
                     if (std::find(candidate.effectiveDependencies.begin(), candidate.effectiveDependencies.end(), material) ==
                         candidate.effectiveDependencies.end())
                         candidate.effectiveDependencies.push_back(material);
-                meshAsset->AddBulk(cooked.vertexData.data(), cooked.vertexData.size());
-                meshAsset->AddBulk(cooked.indexData.data(), cooked.indexData.size());
-                meshAsset->Data().vertexData.clear();
-                meshAsset->Data().indexData.clear();
+                CommitMeshBulk(*meshAsset);
                 const auto skinAsset          = std::static_pointer_cast<Asset<Skin>>(skinProduct);
                 skinAsset->Data().sourceOwner = ids.sourceOwner;
                 skinAsset->Data().binding     = std::move(assembled.skin);

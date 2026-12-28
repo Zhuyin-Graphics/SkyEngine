@@ -16,6 +16,7 @@
 #include <limits>
 #include <rapidjson/document.h>
 #include <rapidjson/internal/dtoa.h>
+#include <type_traits>
 
 namespace sky::cook_settings {
 
@@ -48,27 +49,13 @@ namespace sky::cook_settings {
             return true;
         }
 
-        bool ParseStrictInt64(std::string_view text, int64_t &out)
+        template <typename IntT>
+        bool ParseStrictInt(std::string_view text, IntT &out)
         {
             if (text.empty()) {
                 return false;
             }
-            int64_t           val = 0;
-            const char *const end = text.data() + text.size();
-            const auto        res = std::from_chars(text.data(), end, val, 10);
-            if (res.ec != std::errc{} || res.ptr != end) {
-                return false;
-            }
-            out = val;
-            return true;
-        }
-
-        bool ParseStrictUint64(std::string_view text, uint64_t &out)
-        {
-            if (text.empty()) {
-                return false;
-            }
-            uint64_t          val = 0;
+            IntT              val = 0;
             const char *const end = text.data() + text.size();
             const auto        res = std::from_chars(text.data(), end, val, 10);
             if (res.ec != std::errc{} || res.ptr != end) {
@@ -193,33 +180,19 @@ namespace sky::cook_settings {
             return true;
         }
 
-        bool IsUuidType(const TypeInfoRT *info)
+        template <typename T, typename WideT>
+        bool AssignIntegral(const serialize::TypeMemberNode &member, void *obj, WideT val, std::string_view key, std::string &error)
         {
-            return MatchesType<Uuid>(info);
-        }
-
-        bool IsStringType(const TypeInfoRT *info)
-        {
-            return MatchesType<std::string>(info);
-        }
-
-        template <typename T>
-        bool AssignSigned(const serialize::TypeMemberNode &member, void *obj, int64_t val, std::string_view key, std::string &error)
-        {
-            if (val < static_cast<int64_t>(std::numeric_limits<T>::min()) || val > static_cast<int64_t>(std::numeric_limits<T>::max())) {
-                error = "Setting '" + std::string(key) + "' integer value is out of range";
-                return false;
-            }
-            const T typed = static_cast<T>(val);
-            return member.setterFn != nullptr && member.setterFn(obj, &typed);
-        }
-
-        template <typename T>
-        bool AssignUnsigned(const serialize::TypeMemberNode &member, void *obj, uint64_t val, std::string_view key, std::string &error)
-        {
-            if (val > static_cast<uint64_t>(std::numeric_limits<T>::max())) {
-                error = "Setting '" + std::string(key) + "' unsigned integer value is out of range";
-                return false;
+            if constexpr (std::is_signed_v<T>) {
+                if (val < static_cast<WideT>(std::numeric_limits<T>::min()) || val > static_cast<WideT>(std::numeric_limits<T>::max())) {
+                    error = "Setting '" + std::string(key) + "' integer value is out of range";
+                    return false;
+                }
+            } else {
+                if (val > static_cast<WideT>(std::numeric_limits<T>::max())) {
+                    error = "Setting '" + std::string(key) + "' unsigned integer value is out of range";
+                    return false;
+                }
             }
             const T typed = static_cast<T>(val);
             return member.setterFn != nullptr && member.setterFn(obj, &typed);
@@ -240,7 +213,7 @@ namespace sky::cook_settings {
                 return false;
             }
             if (allowStringCoercion && val.IsString()) {
-                return ParseStrictInt64(std::string_view(val.GetString(), val.GetStringLength()), out);
+                return ParseStrictInt(std::string_view(val.GetString(), val.GetStringLength()), out);
             }
             return false;
         }
@@ -260,7 +233,7 @@ namespace sky::cook_settings {
                 return false;
             }
             if (allowStringCoercion && val.IsString()) {
-                return ParseStrictUint64(std::string_view(val.GetString(), val.GetStringLength()), out);
+                return ParseStrictInt(std::string_view(val.GetString(), val.GetStringLength()), out);
             }
             return false;
         }
@@ -313,7 +286,7 @@ namespace sky::cook_settings {
                     }
                     if (!matched && allowStringCoercion) {
                         uint64_t parsed = 0;
-                        if (ParseStrictUint64(token, parsed) && enumNode->enums.contains(parsed)) {
+                        if (ParseStrictInt(token, parsed) && enumNode->enums.contains(parsed)) {
                             rawValue = parsed;
                             matched  = true;
                         }
@@ -355,7 +328,7 @@ namespace sky::cook_settings {
                 return true;
             }
 
-            if (IsUuidType(info)) {
+            if (MatchesType<Uuid>(info)) {
                 Uuid id;
                 if (!ParseStrictJsonUuid(val, "UUID", key, id, error)) {
                     return false;
@@ -367,7 +340,7 @@ namespace sky::cook_settings {
                 return true;
             }
 
-            if (IsStringType(info)) {
+            if (MatchesType<std::string>(info)) {
                 if (!val.IsString()) {
                     error = "String setting '" + std::string(key) + "' must be a string";
                     return false;
@@ -411,15 +384,15 @@ namespace sky::cook_settings {
                     return false;
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::INT8) {
-                    return AssignSigned<int8_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<int8_t>(member, obj, parsed, key, error);
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::INT16) {
-                    return AssignSigned<int16_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<int16_t>(member, obj, parsed, key, error);
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::INT32) {
-                    return AssignSigned<int32_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<int32_t>(member, obj, parsed, key, error);
                 }
-                return AssignSigned<int64_t>(member, obj, parsed, key, error);
+                return AssignIntegral<int64_t>(member, obj, parsed, key, error);
             }
             case PrimitiveKind::UINT8:
             case PrimitiveKind::UINT16:
@@ -431,15 +404,15 @@ namespace sky::cook_settings {
                     return false;
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::UINT8) {
-                    return AssignUnsigned<uint8_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<uint8_t>(member, obj, parsed, key, error);
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::UINT16) {
-                    return AssignUnsigned<uint16_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<uint16_t>(member, obj, parsed, key, error);
                 }
                 if (info->staticInfo->primitiveKind == PrimitiveKind::UINT32) {
-                    return AssignUnsigned<uint32_t>(member, obj, parsed, key, error);
+                    return AssignIntegral<uint32_t>(member, obj, parsed, key, error);
                 }
-                return AssignUnsigned<uint64_t>(member, obj, parsed, key, error);
+                return AssignIntegral<uint64_t>(member, obj, parsed, key, error);
             }
             case PrimitiveKind::FLOAT: {
                 double parsed = 0.0;
@@ -501,13 +474,13 @@ namespace sky::cook_settings {
                 return true;
             }
 
-            if (IsUuidType(info)) {
+            if (MatchesType<Uuid>(info)) {
                 const Uuid &id = *static_cast<const Uuid *>(value.Data());
                 out            = id ? id.ToString() : std::string{};
                 return true;
             }
 
-            if (IsStringType(info)) {
+            if (MatchesType<std::string>(info)) {
                 out = *static_cast<const std::string *>(value.Data());
                 return true;
             }
@@ -589,7 +562,7 @@ namespace sky::cook_settings {
                 return true;
             }
 
-            if (IsUuidType(info)) {
+            if (MatchesType<Uuid>(info)) {
                 const Uuid &id = *static_cast<const Uuid *>(value.Data());
                 out.push_back(0x03);
                 AppendU64LE(out, id.word[0]);
@@ -597,49 +570,30 @@ namespace sky::cook_settings {
                 return true;
             }
 
-            if (IsStringType(info)) {
+            if (MatchesType<std::string>(info)) {
                 out.push_back(0x04);
                 AppendString(out, *static_cast<const std::string *>(value.Data()));
                 return true;
             }
 
+            const auto appendInt = [&](uint8_t tag, uint64_t encoded) {
+                out.push_back(tag);
+                AppendU64LE(out, encoded);
+                return true;
+            };
             switch (info->staticInfo->primitiveKind) {
             case PrimitiveKind::BOOL:
                 out.push_back(0x10);
                 out.push_back(*static_cast<const bool *>(value.Data()) ? 1u : 0u);
                 return true;
-            case PrimitiveKind::INT8:
-                out.push_back(0x11);
-                AppendU64LE(out, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int8_t *>(value.Data()))));
-                return true;
-            case PrimitiveKind::INT16:
-                out.push_back(0x12);
-                AppendU64LE(out, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int16_t *>(value.Data()))));
-                return true;
-            case PrimitiveKind::INT32:
-                out.push_back(0x13);
-                AppendU64LE(out, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int32_t *>(value.Data()))));
-                return true;
-            case PrimitiveKind::INT64:
-                out.push_back(0x14);
-                AppendU64LE(out, static_cast<uint64_t>(*static_cast<const int64_t *>(value.Data())));
-                return true;
-            case PrimitiveKind::UINT8:
-                out.push_back(0x15);
-                AppendU64LE(out, *static_cast<const uint8_t *>(value.Data()));
-                return true;
-            case PrimitiveKind::UINT16:
-                out.push_back(0x16);
-                AppendU64LE(out, *static_cast<const uint16_t *>(value.Data()));
-                return true;
-            case PrimitiveKind::UINT32:
-                out.push_back(0x17);
-                AppendU64LE(out, *static_cast<const uint32_t *>(value.Data()));
-                return true;
-            case PrimitiveKind::UINT64:
-                out.push_back(0x18);
-                AppendU64LE(out, *static_cast<const uint64_t *>(value.Data()));
-                return true;
+            case PrimitiveKind::INT8:   return appendInt(0x11, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int8_t *>(value.Data()))));
+            case PrimitiveKind::INT16:  return appendInt(0x12, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int16_t *>(value.Data()))));
+            case PrimitiveKind::INT32:  return appendInt(0x13, static_cast<uint64_t>(static_cast<int64_t>(*static_cast<const int32_t *>(value.Data()))));
+            case PrimitiveKind::INT64:  return appendInt(0x14, static_cast<uint64_t>(*static_cast<const int64_t *>(value.Data())));
+            case PrimitiveKind::UINT8:  return appendInt(0x15, *static_cast<const uint8_t *>(value.Data()));
+            case PrimitiveKind::UINT16: return appendInt(0x16, *static_cast<const uint16_t *>(value.Data()));
+            case PrimitiveKind::UINT32: return appendInt(0x17, *static_cast<const uint32_t *>(value.Data()));
+            case PrimitiveKind::UINT64: return appendInt(0x18, *static_cast<const uint64_t *>(value.Data()));
             case PrimitiveKind::FLOAT: {
                 float f = *static_cast<const float *>(value.Data());
                 if (f == 0.0f) {
@@ -688,6 +642,12 @@ namespace sky::cook_settings {
             return false;
         }
 
+        bool IsMatchingInstance(const TypeNode *type, const Any &instance)
+        {
+            return type != nullptr && type->info != nullptr && static_cast<bool>(instance) && instance.Info() != nullptr &&
+                   instance.Info()->registeredId == type->info->registeredId;
+        }
+
     } // namespace
 
     bool ApplyJsonObject(const TypeNode *type,
@@ -697,8 +657,7 @@ namespace sky::cook_settings {
                          std::string     &error)
     {
         error.clear();
-        if (type == nullptr || type->info == nullptr || !inOutInstance || inOutInstance.Info() == nullptr ||
-            inOutInstance.Info()->registeredId != type->info->registeredId) {
+        if (!IsMatchingInstance(type, inOutInstance)) {
             error = "Cook settings instance does not match reflected settings type";
             return false;
         }
@@ -735,8 +694,7 @@ namespace sky::cook_settings {
                           std::string                              &error)
     {
         error.clear();
-        if (type == nullptr || type->info == nullptr || !inOutInstance || inOutInstance.Info() == nullptr ||
-            inOutInstance.Info()->registeredId != type->info->registeredId) {
+        if (!IsMatchingInstance(type, inOutInstance)) {
             error = "Cook settings instance does not match reflected settings type";
             return false;
         }
@@ -763,8 +721,7 @@ namespace sky::cook_settings {
     bool SerializeCanonicalBytes(const TypeNode *type, const Any &instance, std::vector<uint8_t> &outBytes)
     {
         outBytes.clear();
-        if (type == nullptr || type->info == nullptr || !instance || instance.Info() == nullptr ||
-            instance.Info()->registeredId != type->info->registeredId) {
+        if (!IsMatchingInstance(type, instance)) {
             return false;
         }
 
@@ -790,8 +747,7 @@ namespace sky::cook_settings {
     std::vector<std::pair<std::string, std::string>> Describe(const TypeNode *type, const Any &instance)
     {
         std::vector<std::pair<std::string, std::string>> out;
-        if (type == nullptr || type->info == nullptr || !instance || instance.Info() == nullptr ||
-            instance.Info()->registeredId != type->info->registeredId) {
+        if (!IsMatchingInstance(type, instance)) {
             return out;
         }
         out.reserve(type->members.size());
@@ -807,8 +763,7 @@ namespace sky::cook_settings {
     std::map<std::string, std::string> Diff(const TypeNode *type, const Any &baseline, const Any &edited)
     {
         std::map<std::string, std::string> out;
-        if (type == nullptr || type->info == nullptr || !baseline || !edited || baseline.Info() == nullptr || edited.Info() == nullptr ||
-            baseline.Info()->registeredId != type->info->registeredId || edited.Info()->registeredId != type->info->registeredId) {
+        if (!IsMatchingInstance(type, baseline) || !IsMatchingInstance(type, edited)) {
             return out;
         }
         for (const auto &[name, member] : type->members) {

@@ -7,7 +7,6 @@
 #include "ToolCommon.h"
 #include <aurora/shader/ShaderDistribution.h>
 #include <core/file/FileSystem.h>
-#include <core/file/PackageFormat.h>
 #include <core/logger/Logger.h>
 #include <core/util/String.h>
 #include <framework/application/ModuleManifest.h>
@@ -90,10 +89,7 @@ namespace sky {
 
         bool IsForbiddenScopedConfigOrManifest(std::string_view lowerRel)
         {
-            return lowerRel == "configs/cook_targets.jsonc" || lowerRel == "configs/modules.json" ||
-                   lowerRel == "configs/modules_editor.json" || lowerRel == "configs/modules_asset_tool.json" ||
-                   lowerRel == "configs/modules_asset_audit.json" || lowerRel == "configs/export_preset.schema.json" ||
-                   lowerRel == "configs/shader_requirements.json" || lowerRel == "products/bundles.json" ||
+            return asset_tool::IsShippingDevOnlyConfig(lowerRel) || lowerRel == "products/bundles.json" ||
                    lowerRel == "products/asset-roots.json" || lowerRel == "products/asset-closure.json" ||
                    lowerRel == "products/shaders/requirements.json" || lowerRel == "bundles.json" ||
                    lowerRel == "resource.meta" || lowerRel == "shader.meta";

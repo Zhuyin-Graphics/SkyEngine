@@ -40,6 +40,13 @@ namespace sky::aurora {
 
     bool LoadShaderDistribution(IFileSystem &products, ShaderDistributionManifest &out, std::string &error);
 
+    // Validates <targetName>/index.bin formatVersion and environment parity against expectedEnv.
+    bool ValidateShaderTargetIndex(IFileSystem                   &products,
+                                   std::string_view               targetName,
+                                   const ShaderTargetEnvironment &expectedEnv,
+                                   bool                           allowEmptyPaths,
+                                   std::string                   &error);
+
     // Validates distribution.json, optional platform match, and optional <target>/index.bin v10 presence & parity.
     bool ValidateShaderDistribution(IFileSystem                &products,
                                     ShaderDistributionManifest &out,

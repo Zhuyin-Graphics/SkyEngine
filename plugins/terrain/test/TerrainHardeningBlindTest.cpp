@@ -22,14 +22,16 @@
 #include <terrain/TerrainSystem.h>
 #include <terrain/TerrainTypes.h>
 
+#include "CoreTestHelpers.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -51,14 +53,14 @@ namespace {
         ::testing::AddGlobalTestEnvironment(new TerrainSourceReflectionEnv());
 
     struct TempTerrainDir {
-        std::filesystem::path root;
-        std::filesystem::path srcDir;
-        std::filesystem::path prodDir;
+        sky_test::ScopedTempDir temp;
+        std::filesystem::path   srcDir;
+        std::filesystem::path   prodDir;
 
-        explicit TempTerrainDir(const char *prefix)
-            : root(std::filesystem::temp_directory_path() / (std::string(prefix) + Uuid::Create().ToString()))
-            , srcDir(root / "src")
-            , prodDir(root / "products")
+        explicit TempTerrainDir(std::string_view prefix)
+            : temp(prefix)
+            , srcDir(temp.root / "src")
+            , prodDir(temp.root / "products")
         {
             std::error_code ec;
             std::filesystem::create_directories(srcDir, ec);
@@ -67,21 +69,12 @@ namespace {
 
         ~TempTerrainDir()
         {
-            std::error_code ec;
-            std::filesystem::remove_all(root, ec);
+            TaskExecutor::Get()->WaitForAll();
+            AssetExecutor::Get()->WaitForAll();
+            AssetManager::Get()->ResetRuntimeState();
+            BulkIoService::Get()->EvictAllHandles();
         }
-
-        TempTerrainDir(const TempTerrainDir &)            = delete;
-        TempTerrainDir &operator=(const TempTerrainDir &) = delete;
     };
-
-    void WriteText(const std::filesystem::path &path, const std::string &text)
-    {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(out.is_open()) << path.string();
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        ASSERT_TRUE(out.good());
-    }
 
     TerrainSourceData MakeValidSource()
     {
@@ -139,7 +132,7 @@ namespace {
                                            const std::string    &jsonText,
                                            Uuid                 &outId)
         {
-            WriteText(dir.srcDir / filename, jsonText);
+            EXPECT_TRUE(sky_test::WriteTextFile(dir.srcDir / filename, jsonText));
             const NativeFileSystemPtr srcFs  = new NativeFileSystem(FilePath(dir.srcDir));
             const NativeFileSystemPtr prodFs = NativeFileSystem::Create(FilePath(dir.prodDir));
             auto                     *mgr    = AssetManager::Get();

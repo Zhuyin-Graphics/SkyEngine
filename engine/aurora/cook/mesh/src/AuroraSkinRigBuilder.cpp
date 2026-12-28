@@ -1,5 +1,6 @@
 #include <aurora/cook/mesh/AuroraSkinRigBuilder.h>
 
+#include <animation/assets/AnimationAsset.h>
 #include <animation/assets/SkeletonAsset.h>
 #include <animation/assets/SkinRigRecipe.h>
 #include <animation/authoring/AutoSkinning.h>
@@ -17,7 +18,6 @@
 #include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/SourceSnapshot.h>
-#include <framework/serialization/BinaryArchive.h>
 
 #include <algorithm>
 #include <map>
@@ -102,11 +102,25 @@ namespace sky::aurora {
             return;
         }
 
-        cook::CookMeshSource     cookSrc;
+        cook::CookMeshSource         cookSrc;
         cookSrc.key = "skinrig";
         animation::AutoSkinningInput skinInput;
         std::vector<size_t>          primVertOffsets;
         std::vector<Uuid>            explicitMaterials;
+        const auto                   appendSkinPrimitive = [&](const cook::MeshSourcePrimitive &prim, std::string partName) {
+            const uint32_t partId = static_cast<uint32_t>(skinInput.partNames.size());
+            skinInput.partNames.push_back(std::move(partName));
+            const size_t baseV = skinInput.positions.size();
+            primVertOffsets.push_back(baseV);
+            for (const auto &pos : prim.positions) {
+                const Vector4 wp = prim.transform * Vector4(pos.x, pos.y, pos.z, 1.f);
+                skinInput.positions.emplace_back(wp.x, wp.y, wp.z);
+                skinInput.vertexPartIds.push_back(partId);
+            }
+            for (const uint32_t idx : prim.indices) {
+                skinInput.indices.push_back(static_cast<uint32_t>(baseV + idx));
+            }
+        };
 
         if (meshSrc->ext == ".skymesh") {
             std::string skymeshJson;
@@ -119,45 +133,14 @@ namespace sky::aurora {
                 result.error = "source .skymesh evaluation failed: " + s.message;
                 return;
             }
-            for (const auto &mat : proc.materials) {
-                cookSrc.materialNames.push_back(mat.name);
-                if (mat.assetUuid.empty()) {
-                    explicitMaterials.push_back(Uuid{});
-                } else {
-                    Uuid parsed;
-                    if (!Uuid::TryParseCanonical(mat.assetUuid, parsed) || !parsed) {
-                        result.error = "source .skymesh material slot '" + mat.name + "' has invalid assetUuid";
-                        return;
-                    }
-                    explicitMaterials.push_back(parsed);
-                }
+            if (const auto s = cook::PopulateProceduralMeshSource(proc, "skinrig", cookSrc, explicitMaterials); !s) {
+                result.error = s.message;
+                return;
             }
-            for (size_t pi = 0; pi < proc.parts.size(); ++pi) {
-                auto &p = proc.parts[pi];
-                const uint32_t partId = static_cast<uint32_t>(skinInput.partNames.size());
-                skinInput.partNames.push_back(!p.boneTag.empty() ? p.boneTag : (!p.name.empty() ? p.name : ("part_" + std::to_string(pi))));
-
-                const size_t baseV = skinInput.positions.size();
-                primVertOffsets.push_back(baseV);
-
-                cook::MeshSourcePrimitive prim;
-                prim.positions     = std::move(p.streams.positions);
-                prim.normals       = std::move(p.streams.normals);
-                prim.tangents      = std::move(p.streams.tangents);
-                prim.uvs           = std::move(p.streams.uvs);
-                prim.indices       = std::move(p.streams.indices);
-                prim.materialIndex = p.materialIndex;
-                prim.transform     = p.transform;
-
-                for (const auto &pos : prim.positions) {
-                    const Vector4 wp = prim.transform * Vector4(pos.x, pos.y, pos.z, 1.f);
-                    skinInput.positions.emplace_back(wp.x, wp.y, wp.z);
-                    skinInput.vertexPartIds.push_back(partId);
-                }
-                for (const uint32_t idx : prim.indices) {
-                    skinInput.indices.push_back(static_cast<uint32_t>(baseV + idx));
-                }
-                cookSrc.primitives.push_back(std::move(prim));
+            for (size_t pi = 0; pi < cookSrc.primitives.size(); ++pi) {
+                const auto &p = proc.parts[pi];
+                appendSkinPrimitive(cookSrc.primitives[pi],
+                                    !p.boneTag.empty() ? p.boneTag : (!p.name.empty() ? p.name : ("part_" + std::to_string(pi))));
             }
         } else {
             std::vector<uint8_t> bytes;
@@ -181,19 +164,7 @@ namespace sky::aurora {
                 }
             }
             for (size_t pi = 0; pi < cookSrc.primitives.size(); ++pi) {
-                auto          &prim   = cookSrc.primitives[pi];
-                const uint32_t partId = static_cast<uint32_t>(skinInput.partNames.size());
-                skinInput.partNames.push_back("primitive_" + std::to_string(pi));
-                const size_t baseV = skinInput.positions.size();
-                primVertOffsets.push_back(baseV);
-                for (const auto &pos : prim.positions) {
-                    const Vector4 wp = prim.transform * Vector4(pos.x, pos.y, pos.z, 1.f);
-                    skinInput.positions.emplace_back(wp.x, wp.y, wp.z);
-                    skinInput.vertexPartIds.push_back(partId);
-                }
-                for (const uint32_t idx : prim.indices) {
-                    skinInput.indices.push_back(static_cast<uint32_t>(baseV + idx));
-                }
+                appendSkinPrimitive(cookSrc.primitives[pi], "primitive_" + std::to_string(pi));
             }
         }
 
@@ -208,45 +179,9 @@ namespace sky::aurora {
         SkeletonData skeletonData;
         if (recipe.hasInlineSkeleton) {
             skeletonData = recipe.inlineSkeleton;
-        } else {
-            bool loadedSkel = false;
-            if (const auto skelSrc = db->FindAsset(recipe.skeleton); skelSrc && skelSrc->ext == ".skeleton") {
-                if (const auto skelFile = db->OpenFile(skelSrc->path)) {
-                    std::string skelText;
-                    if (skelFile->ReadString(skelText)) {
-                        if (const auto s = animation::ParseSkeletonSource(skelText, skeletonData); !s) {
-                            result.error = "failed to parse skeleton source: " + s.message;
-                            return;
-                        }
-                        loadedSkel = true;
-                    }
-                }
-            }
-            // Resolve cooked skeleton synchronously without blocking on the load worker pool.
-            if (!loadedSkel) {
-                if (const auto cached = manager->FindAsset<Skeleton>(recipe.skeleton);
-                    cached && cached->IsLoaded() && cached->Data().IsLoadValid()) {
-                    skeletonData = cached->Data();
-                    loadedSkel   = true;
-                }
-            }
-            if (!loadedSkel) {
-                AssetProductInspection insp;
-                if (manager->InspectProduct(recipe.skeleton, target, insp) &&
-                    insp.type == AssetTraits<Skeleton>::ASSET_TYPE && insp.payload) {
-                    BinaryInputArchive           skelBin(*insp.payload);
-                    animation::SkeletonAssetData skelData;
-                    skelData.Load(skelBin);
-                    if (skelData.IsLoadValid()) {
-                        skeletonData = skelData;
-                        loadedSkel   = true;
-                    }
-                }
-            }
-            if (!loadedSkel) {
-                result.error = "failed to resolve skeleton for .skinrig";
-                return;
-            }
+        } else if (const auto s = animation::ResolveSkeletonDataSync(recipe.skeleton, target, true, skeletonData); !s) {
+            result.error = s.message;
+            return;
         }
 
         AnimationStatus skelStatus;
@@ -336,20 +271,9 @@ namespace sky::aurora {
             }
         }
 
-        if (cookSrc.materialNames.size() > 8192u) {
-            result.error = "Mesh material slots exceed the product limit";
-            return;
-        }
-        uint32_t slotCount = static_cast<uint32_t>(cookSrc.materialNames.size());
-        for (const auto &sm : cooked.subMeshes) {
-            if (sm.materialIndex >= 8192u) {
-                result.error = "Mesh material slots exceed the product limit";
-                return;
-            }
-            slotCount = std::max(slotCount, sm.materialIndex + 1);
-        }
-        if (slotCount > 8192u) {
-            result.error = "Mesh material slots exceed the product limit";
+        uint32_t slotCount = 0;
+        if (const auto s = cook::ComputeMaterialSlotCount(cookSrc.materialNames.size(), cooked.subMeshes, slotCount); !s) {
+            result.error = s.message;
             return;
         }
         std::vector<Uuid> materials;

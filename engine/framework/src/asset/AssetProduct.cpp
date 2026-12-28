@@ -155,6 +155,35 @@ namespace sky {
                 output.bulkSize       = asset_io::ReadU64LE(output.bytes.data() + 48);
             }
         }
+
+        template <typename BeforeCatalogFn, typename MutateCatalogFn>
+        void ForEachWritableBundleCatalog(const std::vector<FileSystemPtr> &bundles,
+                                          AssetCatalogCache                &catalogs,
+                                          BeforeCatalogFn                 &&beforeCatalog,
+                                          MutateCatalogFn                 &&mutateCatalog)
+        {
+            for (const auto &fs : bundles) {
+                FileLockPtr lock;
+                if (!AcquireProductLockWithRetry(fs, FilePath("product.lock"), lock)) {
+                    continue;
+                }
+                beforeCatalog(fs);
+                catalogs.Invalidate(fs);
+                AssetCatalog catalog;
+                bool         existed = false;
+                if (AssetCatalog::Load(fs, catalog, &existed) && existed && mutateCatalog(catalog)) {
+                    catalogs.Save(fs, catalog);
+                }
+            }
+        }
+
+        template <typename MutateCatalogFn>
+        void ForEachWritableBundleCatalog(const std::vector<FileSystemPtr> &bundles,
+                                          AssetCatalogCache                &catalogs,
+                                          MutateCatalogFn                 &&mutateCatalog)
+        {
+            ForEachWritableBundleCatalog(bundles, catalogs, [](const FileSystemPtr &) {}, std::forward<MutateCatalogFn>(mutateCatalog));
+        }
     } // namespace
 
     std::string
@@ -364,24 +393,28 @@ namespace sky {
             return {};
         }
 
+        const auto makeTxnError = [&](std::string        message,
+                                      FileOperationError fileError,
+                                      std::string        detail,
+                                      const char        *stage = "recover-product-transaction",
+                                      const FilePath    *path  = nullptr) -> ProductStatus {
+            return {ProductError::IOError,
+                    std::move(message),
+                    AssetCommitState::RollbackFailed,
+                    stage,
+                    {{stage, fs->GetPath() / (path != nullptr ? *path : txnPath), {fileError, std::move(detail)}}}};
+        };
+
         const auto           txnFile = fs->OpenFile(txnPath);
         std::vector<uint8_t> txnBytes;
         if (!txnFile || !txnFile->ReadBin(txnBytes) || txnBytes.empty()) {
-            return {ProductError::IOError,
-                    "Unable to read pending product.txn journal",
-                    AssetCommitState::RollbackFailed,
-                    "recover-product-transaction",
-                    {{"recover-product-transaction", fs->GetPath() / txnPath, {FileOperationError::IOError, "failed to read product.txn"}}}};
+            return makeTxnError("Unable to read pending product.txn journal", FileOperationError::IOError, "failed to read product.txn");
         }
 
         rapidjson::Document doc;
         doc.Parse(reinterpret_cast<const char *>(txnBytes.data()), txnBytes.size());
         if (doc.HasParseError() || !doc.IsArray() || doc.Empty()) {
-            return {ProductError::IOError,
-                    "Malformed pending product.txn journal",
-                    AssetCommitState::RollbackFailed,
-                    "recover-product-transaction",
-                    {{"recover-product-transaction", fs->GetPath() / txnPath, {FileOperationError::IOError, "invalid product.txn JSON"}}}};
+            return makeTxnError("Malformed pending product.txn journal", FileOperationError::IOError, "invalid product.txn JSON");
         }
 
         struct TxnEntry {
@@ -398,51 +431,26 @@ namespace sky {
         for (const auto &v : doc.GetArray()) {
             if (!v.IsObject() || !v.HasMember("uuid") || !v["uuid"].IsString() || !v.HasMember("finalPath") || !v["finalPath"].IsString() ||
                 !v.HasMember("backupPath") || !v["backupPath"].IsString() || !v.HasMember("existedBefore") || !v["existedBefore"].IsBool()) {
-                return {ProductError::IOError,
-                        "Invalid entry in pending product.txn journal",
-                        AssetCommitState::RollbackFailed,
-                        "recover-product-transaction",
-                        {{"recover-product-transaction", fs->GetPath() / txnPath, {FileOperationError::IOError, "invalid product.txn entry"}}}};
+                return makeTxnError("Invalid entry in pending product.txn journal", FileOperationError::IOError, "invalid product.txn entry");
             }
             Uuid id;
             if (!Uuid::TryParseCanonical(std::string_view(v["uuid"].GetString(), v["uuid"].GetStringLength()), id) || !id) {
-                return {ProductError::IOError,
-                        "Invalid UUID in pending product.txn journal",
-                        AssetCommitState::RollbackFailed,
-                        "recover-product-transaction",
-                        {{"recover-product-transaction", fs->GetPath() / txnPath, {FileOperationError::IOError, "invalid UUID in product.txn"}}}};
+                return makeTxnError("Invalid UUID in pending product.txn journal", FileOperationError::IOError, "invalid UUID in product.txn");
             }
             const std::string_view rawFinal(v["finalPath"].GetString(), v["finalPath"].GetStringLength());
             std::string            normFinal;
             if (!NormalizeLogicalPath(rawFinal, normFinal)) {
-                return {ProductError::IOError,
-                        "Unsafe finalPath in pending product.txn journal",
-                        AssetCommitState::RollbackFailed,
-                        "recover-product-transaction",
-                        {{"recover-product-transaction", fs->GetPath() / txnPath,
-                          {FileOperationError::InvalidPath, "invalid finalPath in product.txn"}}}};
+                return makeTxnError("Unsafe finalPath in pending product.txn journal", FileOperationError::InvalidPath,
+                                    "invalid finalPath in product.txn");
             }
             const bool             existedBefore = v["existedBefore"].GetBool();
             const std::string_view rawBackup(v["backupPath"].GetString(), v["backupPath"].GetStringLength());
             std::string            normBackup;
-            if (existedBefore) {
-                if (rawBackup.empty() || !NormalizeLogicalPath(rawBackup, normBackup) || normBackup == normFinal) {
-                    return {ProductError::IOError,
-                            "Unsafe or missing backupPath in pending product.txn journal",
-                            AssetCommitState::RollbackFailed,
-                            "recover-product-transaction",
-                            {{"recover-product-transaction", fs->GetPath() / txnPath,
-                              {FileOperationError::InvalidPath, "invalid backupPath in product.txn"}}}};
-                }
-            } else if (!rawBackup.empty()) {
-                if (!NormalizeLogicalPath(rawBackup, normBackup) || normBackup == normFinal) {
-                    return {ProductError::IOError,
-                            "Unsafe backupPath in pending product.txn journal",
-                            AssetCommitState::RollbackFailed,
-                            "recover-product-transaction",
-                            {{"recover-product-transaction", fs->GetPath() / txnPath,
-                              {FileOperationError::InvalidPath, "invalid backupPath in product.txn"}}}};
-                }
+            if ((existedBefore && rawBackup.empty()) ||
+                (!rawBackup.empty() && (!NormalizeLogicalPath(rawBackup, normBackup) || normBackup == normFinal))) {
+                return makeTxnError(existedBefore ? "Unsafe or missing backupPath in pending product.txn journal"
+                                                  : "Unsafe backupPath in pending product.txn journal",
+                                    FileOperationError::InvalidPath, "invalid backupPath in product.txn");
             }
             entries.push_back({id, FilePath(normFinal), normBackup.empty() ? FilePath{} : FilePath(normBackup), existedBefore});
             recoveredUuids.push_back(id);
@@ -450,48 +458,41 @@ namespace sky {
 
         for (const auto &entry : entries) {
             if (entry.existedBefore && !fs->FileExist(entry.backupPath)) {
-                return {ProductError::IOError,
-                        "Missing product backup required for crash recovery",
-                        AssetCommitState::RollbackFailed,
-                        "restore-product-backup",
-                        {{"restore-product-backup", fs->GetPath() / entry.backupPath,
-                          {FileOperationError::IOError, "product backup file is missing"}}}};
+                return makeTxnError("Missing product backup required for crash recovery", FileOperationError::IOError,
+                                    "product backup file is missing", "restore-product-backup", &entry.backupPath);
             }
         }
 
         MarkProductsReplacing(recoveredUuids);
 
         ProductStatus recoveryStatus;
-        bool          allOk = true;
+        bool          allOk                 = true;
+        const auto    recordRecoveryFailure = [&](const char *stage, const char *message, const FilePath &relPath, const FileOperationStatus &st) {
+            allOk                  = false;
+            recoveryStatus.error   = ProductError::IOError;
+            recoveryStatus.state   = AssetCommitState::RollbackFailed;
+            recoveryStatus.stage   = stage;
+            recoveryStatus.message = message;
+            recoveryStatus.recovery.push_back({stage, fs->GetPath() / relPath, st});
+        };
+
         for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
             if (it->existedBefore) {
                 if (const auto restored = fs->ReplaceFileAtomic(it->backupPath, it->finalPath); !restored) {
-                    allOk                  = false;
-                    recoveryStatus.error   = ProductError::IOError;
-                    recoveryStatus.state   = AssetCommitState::RollbackFailed;
-                    recoveryStatus.stage   = "restore-product-backup";
-                    recoveryStatus.message = "Failed to restore product backup during crash recovery";
-                    recoveryStatus.recovery.push_back({"restore-product-backup", fs->GetPath() / it->backupPath, restored});
+                    recordRecoveryFailure("restore-product-backup", "Failed to restore product backup during crash recovery", it->backupPath,
+                                          restored);
                 }
             } else {
                 if (fs->FileExist(it->finalPath)) {
                     if (const auto removed = fs->RemoveFile(it->finalPath); !removed) {
-                        allOk                  = false;
-                        recoveryStatus.error   = ProductError::IOError;
-                        recoveryStatus.state   = AssetCommitState::RollbackFailed;
-                        recoveryStatus.stage   = "remove-product-file";
-                        recoveryStatus.message = "Failed to remove uncommitted product during crash recovery";
-                        recoveryStatus.recovery.push_back({"remove-product-file", fs->GetPath() / it->finalPath, removed});
+                        recordRecoveryFailure("remove-product-file", "Failed to remove uncommitted product during crash recovery", it->finalPath,
+                                              removed);
                     }
                 }
                 if (!it->backupPath.GetStr().empty() && fs->FileExist(it->backupPath)) {
                     if (const auto removed = fs->RemoveFile(it->backupPath); !removed) {
-                        allOk                  = false;
-                        recoveryStatus.error   = ProductError::IOError;
-                        recoveryStatus.state   = AssetCommitState::RollbackFailed;
-                        recoveryStatus.stage   = "remove-product-backup";
-                        recoveryStatus.message = "Failed to remove stale product backup during crash recovery";
-                        recoveryStatus.recovery.push_back({"remove-product-backup", fs->GetPath() / it->backupPath, removed});
+                        recordRecoveryFailure("remove-product-backup", "Failed to remove stale product backup during crash recovery", it->backupPath,
+                                              removed);
                     }
                 }
             }
@@ -499,12 +500,7 @@ namespace sky {
 
         if (allOk) {
             if (const auto removedTxn = fs->RemoveFile(txnPath); !removedTxn) {
-                allOk                  = false;
-                recoveryStatus.error   = ProductError::IOError;
-                recoveryStatus.state   = AssetCommitState::RollbackFailed;
-                recoveryStatus.stage   = "remove-product-txn";
-                recoveryStatus.message = "Failed to remove recovered product.txn journal";
-                recoveryStatus.recovery.push_back({"remove-product-txn", fs->GetPath() / txnPath, removedTxn});
+                recordRecoveryFailure("remove-product-txn", "Failed to remove recovered product.txn journal", txnPath, removedTxn);
             } else {
                 SweepOrphanBackups(fs);
             }
@@ -793,22 +789,26 @@ namespace sky {
             ++replaced;
         }
 
+        const auto finalizeCommitted = [&](std::vector<AssetRecoveryIssue> *outRecovery) {
+            (void)cleanupTxnAndBackups(outRecovery);
+            lock.reset();
+            sourceScope.reset();
+            {
+                std::lock_guard<std::mutex> depLock(slotMutex);
+                for (const auto &product : products) {
+                    UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
+                }
+            }
+            NotifyProductsChanged(published, filesystem);
+        };
+
         {
             productCatalogs.Invalidate(filesystem);
             AssetCatalog catalog;
             bool         catalogExisted = false;
             if (!AssetCatalog::Load(filesystem, catalog, &catalogExisted) && catalogExisted) {
                 std::vector<AssetRecoveryIssue> recovery;
-                (void)cleanupTxnAndBackups(&recovery);
-                lock.reset();
-                sourceScope.reset();
-                {
-                    std::lock_guard<std::mutex> depLock(slotMutex);
-                    for (const auto &product : products) {
-                        UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
-                    }
-                }
-                NotifyProductsChanged(published, filesystem);
+                finalizeCommitted(&recovery);
                 return {ProductError::IOError,
                         "Products committed; existing product catalog is unreadable or corrupt",
                         AssetCommitState::CommittedNeedsRepair,
@@ -850,16 +850,7 @@ namespace sky {
             }
             if (const auto saved = productCatalogs.Save(filesystem, catalog); !saved) {
                 auto recovery = saved.recovery;
-                (void)cleanupTxnAndBackups(&recovery);
-                lock.reset();
-                sourceScope.reset();
-                {
-                    std::lock_guard<std::mutex> depLock(slotMutex);
-                    for (const auto &product : products) {
-                        UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
-                    }
-                }
-                NotifyProductsChanged(published, filesystem);
+                finalizeCommitted(&recovery);
                 return {ProductError::IOError,
                         "Products committed; product catalog requires repair: " + saved.status.message,
                         AssetCommitState::CommittedNeedsRepair,
@@ -868,16 +859,7 @@ namespace sky {
             }
         }
 
-        (void)cleanupTxnAndBackups(nullptr);
-        lock.reset();
-        sourceScope.reset();
-        {
-            std::lock_guard<std::mutex> depLock(slotMutex);
-            for (const auto &product : products) {
-                UpdateRegisteredDepsLocked(product.uuid, product.dependencies);
-            }
-        }
-        NotifyProductsChanged(published, filesystem);
+        finalizeCommitted(nullptr);
         return {ProductError::None, {}, AssetCommitState::Committed};
     }
 
@@ -897,34 +879,27 @@ namespace sky {
         }
 
         MarkProductsReplacing(uuids);
-        for (const auto &fs : writableBundles) {
-            FileLockPtr lock;
-            if (!AcquireProductLockWithRetry(fs, FilePath("product.lock"), lock)) {
-                continue;
-            }
-            for (const auto &id : uuids) {
-                if (id) {
-                    const auto path = ProductFilePath(id);
-                    if (fs->FileExist(path)) {
-                        fs->RemoveFile(path);
+        ForEachWritableBundleCatalog(
+            writableBundles, productCatalogs,
+            [&](const FileSystemPtr &fs) {
+                for (const auto &id : uuids) {
+                    if (id) {
+                        const auto path = ProductFilePath(id);
+                        if (fs->FileExist(path)) {
+                            fs->RemoveFile(path);
+                        }
                     }
                 }
-            }
-            productCatalogs.Invalidate(fs);
-            AssetCatalog catalog;
-            bool         existed = false;
-            if (AssetCatalog::Load(fs, catalog, &existed) && existed) {
+            },
+            [&](AssetCatalog &catalog) {
                 bool changed = false;
                 for (const auto &id : uuids) {
                     if (id && catalog.RemoveUuid(id)) {
                         changed = true;
                     }
                 }
-                if (changed) {
-                    productCatalogs.Save(fs, catalog);
-                }
-            }
-        }
+                return changed;
+            });
         NotifyProductsChanged(uuids);
         {
             std::lock_guard<std::mutex> depLock(slotMutex);
@@ -942,20 +917,8 @@ namespace sky {
         if (!NormalizeLogicalPath(logicalPath, canonical)) {
             return;
         }
-        for (const auto &fs : SnapshotWritableBundleAndCookFileSystems()) {
-            FileLockPtr lock;
-            if (!AcquireProductLockWithRetry(fs, FilePath("product.lock"), lock)) {
-                continue;
-            }
-            productCatalogs.Invalidate(fs);
-            AssetCatalog catalog;
-            bool         existed = false;
-            if (AssetCatalog::Load(fs, catalog, &existed) && existed) {
-                if (catalog.RemovePath(canonical)) {
-                    productCatalogs.Save(fs, catalog);
-                }
-            }
-        }
+        ForEachWritableBundleCatalog(SnapshotWritableBundleAndCookFileSystems(), productCatalogs,
+                                     [&](AssetCatalog &catalog) { return catalog.RemovePath(canonical); });
     }
 
     void AssetManager::RenameProductPathInWritableBundles(const Uuid &uuid, std::string_view fromPath, std::string_view toPath)
@@ -967,29 +930,18 @@ namespace sky {
         if (!hasFrom && !hasTo) {
             return;
         }
-        for (const auto &fs : SnapshotWritableBundleAndCookFileSystems()) {
-            FileLockPtr lock;
-            if (!AcquireProductLockWithRetry(fs, FilePath("product.lock"), lock)) {
-                continue;
+        ForEachWritableBundleCatalog(SnapshotWritableBundleAndCookFileSystems(), productCatalogs, [&](AssetCatalog &catalog) {
+            bool changed = false;
+            if (hasFrom && catalog.RemovePath(canonicalFrom)) {
+                changed = true;
             }
-            productCatalogs.Invalidate(fs);
-            AssetCatalog catalog;
-            bool         existed = false;
-            if (AssetCatalog::Load(fs, catalog, &existed) && existed) {
-                bool changed = false;
-                if (hasFrom && catalog.RemovePath(canonicalFrom)) {
-                    changed = true;
-                }
-                AssetCatalogEntry entry;
-                if (hasTo && uuid && catalog.GetEntry(uuid, entry)) {
-                    catalog.SetPath(uuid, canonicalTo);
-                    changed = true;
-                }
-                if (changed) {
-                    productCatalogs.Save(fs, catalog);
-                }
+            AssetCatalogEntry entry;
+            if (hasTo && uuid && catalog.GetEntry(uuid, entry)) {
+                catalog.SetPath(uuid, canonicalTo);
+                changed = true;
             }
-        }
+            return changed;
+        });
     }
 
 } // namespace sky

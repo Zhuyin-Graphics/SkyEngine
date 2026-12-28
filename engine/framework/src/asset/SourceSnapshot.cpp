@@ -43,6 +43,24 @@ namespace sky {
             return key;
         }
 
+        bool IsSourceRevisionCurrent(const AssetDataBase                          &db,
+                                     const Uuid                                   &uuid,
+                                     const std::shared_ptr<std::atomic<uint64_t>> &expectedRevPtr,
+                                     uint64_t                                      expectedRev,
+                                     const FilePath                               &expectedPath,
+                                     const std::string                            *expectedMount = nullptr)
+        {
+            const auto     verify = db.CaptureSource(uuid);
+            const uint64_t rev    = verify.source && verify.source->revision
+                                        ? verify.source->revision->load(std::memory_order_acquire)
+                                        : 0;
+            if (!verify.source || verify.source->revision.get() != expectedRevPtr.get() || rev != expectedRev ||
+                verify.source->path != expectedPath) {
+                return false;
+            }
+            return expectedMount == nullptr || verify.source->mount == *expectedMount;
+        }
+
     } // namespace
 
     FilePtr SourceSnapshot::MakePrimaryFile() const
@@ -117,13 +135,10 @@ namespace sky {
         }
         diskReads.fetch_add(1, std::memory_order_relaxed);
 
-        if (raw.size() > std::numeric_limits<uint32_t>::max()) {
+        const BinaryDataPtr binary = CopyToBinaryData(raw);
+        if (!binary) {
             error = "Source file exceeds 4 GiB limit: " + relPath.GetStr();
             return false;
-        }
-        BinaryDataPtr binary = new BinaryData(static_cast<uint32_t>(raw.size()));
-        if (!raw.empty()) {
-            std::memcpy(binary->Data(), raw.data(), raw.size());
         }
 
         SnapshotFile captured;
@@ -200,12 +215,7 @@ namespace sky {
         touchedFiles.emplace_back(dbSnap.filesystem, dbSnap.source->path);
         if (!cache.ReadOnce(dbSnap.filesystem, dbSnap.source->path, dbSnap.source->mount, primaryKey, snapshot->primary, error)) {
             invalidateTouched();
-            const auto     verifyFail = db.CaptureSource(sourceUuid);
-            const uint64_t revFail    = verifyFail.source && verifyFail.source->revision
-                                            ? verifyFail.source->revision->load(std::memory_order_acquire)
-                                            : 0;
-            if (!verifyFail.source || verifyFail.source->revision.get() != dbSnap.source->revision.get() || revFail != revBefore ||
-                verifyFail.source->path != dbSnap.source->path) {
+            if (!IsSourceRevisionCurrent(db, sourceUuid, dbSnap.source->revision, revBefore, dbSnap.source->path)) {
                 error = "Source revision changed while capturing snapshot: " + sourceUuid.ToString();
                 return {ProductError::Stale, error};
             }
@@ -287,12 +297,7 @@ namespace sky {
             SnapshotFile fileSnap;
             if (!cache.ReadOnce(upSnap.filesystem, upSnap.source->path, upSnap.source->mount, upKey, fileSnap, error)) {
                 invalidateTouched();
-                const auto     verifyUp = db.CaptureSource(upId);
-                const uint64_t upRev    = verifyUp.source && verifyUp.source->revision
-                                              ? verifyUp.source->revision->load(std::memory_order_acquire)
-                                              : 0;
-                if (!verifyUp.source || verifyUp.source->revision.get() != upSnap.source->revision.get() || upRev != upRevBefore ||
-                    verifyUp.source->path != upSnap.source->path) {
+                if (!IsSourceRevisionCurrent(db, upId, upSnap.source->revision, upRevBefore, upSnap.source->path)) {
                     error = "Upstream source revision changed while capturing snapshot: " + upId.ToString();
                     return {ProductError::Stale, error};
                 }
@@ -301,24 +306,14 @@ namespace sky {
             snapshot->upstreamSources.emplace_back(upId, std::move(fileSnap));
         }
 
-        const auto     verifySnap = db.CaptureSource(sourceUuid);
-        const uint64_t revAfter   = verifySnap.source && verifySnap.source->revision
-                                        ? verifySnap.source->revision->load(std::memory_order_acquire)
-                                        : 0;
-        if (!verifySnap.source || verifySnap.source->revision.get() != dbSnap.source->revision.get() || revAfter != revBefore ||
-            verifySnap.source->path != dbSnap.source->path || verifySnap.source->mount != dbSnap.source->mount) {
+        if (!IsSourceRevisionCurrent(db, sourceUuid, dbSnap.source->revision, revBefore, dbSnap.source->path, &dbSnap.source->mount)) {
             invalidateTouched();
             error = "Source revision changed while capturing snapshot: " + sourceUuid.ToString();
             return {ProductError::Stale, error};
         }
 
         for (const auto &up : capturedUpstreams) {
-            const auto     verifyUp   = db.CaptureSource(up.uuid);
-            const uint64_t upRevAfter = verifyUp.source && verifyUp.source->revision
-                                            ? verifyUp.source->revision->load(std::memory_order_acquire)
-                                            : 0;
-            if (!verifyUp.source || verifyUp.source->revision.get() != up.revision.get() || upRevAfter != up.expectedRevision ||
-                verifyUp.source->path != up.path || verifyUp.source->mount != up.mount) {
+            if (!IsSourceRevisionCurrent(db, up.uuid, up.revision, up.expectedRevision, up.path, &up.mount)) {
                 invalidateTouched();
                 error = "Upstream source revision changed while capturing snapshot: " + up.uuid.ToString();
                 return {ProductError::Stale, error};

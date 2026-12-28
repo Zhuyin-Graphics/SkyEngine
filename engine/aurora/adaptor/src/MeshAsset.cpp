@@ -304,20 +304,6 @@ namespace sky::aurora {
 } // namespace sky::aurora
 
 namespace sky {
-    namespace {
-        uint32_t TransientAttributeSize(uint32_t format)
-        {
-            using aurora::Format;
-            switch (format) {
-            case uint32_t(Format::F_R32): return 4;
-            case uint32_t(Format::F_RG32): return 8;
-            case uint32_t(Format::F_RGB32): return 12;
-            case uint32_t(Format::F_RGBA32): return 16;
-            case uint32_t(Format::U_RGBA8): return 4;
-            default: return 0;
-            }
-        }
-    } // namespace
     ProductStatus
     AssetTraits<aurora::Mesh>::ValidateTransient(const DataType &data, std::span<const uint8_t> bulk, std::vector<AssetProductReference> &references)
     {
@@ -330,7 +316,7 @@ namespace sky {
             if (attribute.format == uint32_t(Format::U_RGBA8)) {
                 continue;
             }
-            const auto size = TransientAttributeSize(attribute.format);
+            const auto size = MeshVertexAttributeByteSize(attribute.format);
             for (uint32_t vertex = 0; vertex < data.vertexCount; ++vertex) {
                 const auto *bytes = bulk.data() + data.vertexOffset + uint64_t(vertex) * data.vertexStride + attribute.offset;
                 for (uint32_t offset = 0; offset < size; offset += sizeof(float)) {
@@ -385,7 +371,7 @@ namespace sky {
         }
         for (size_t i = 0; i < ranges.size(); ++i) {
             const auto [off, sz] = ranges[i];
-            if (off > bulkSize || sz > bulkSize - off) {
+            if (!BulkSliceFits(off, sz, bulkSize)) {
                 return {ProductError::InvalidData, "Transient Mesh vertex/index ranges exceed the owned bulk"};
             }
             for (size_t j = i + 1; j < ranges.size(); ++j) {
@@ -397,7 +383,7 @@ namespace sky {
         }
         bool position = false;
         for (const auto &attribute : data.attributes) {
-            const auto size = TransientAttributeSize(attribute.format);
+            const auto size = MeshVertexAttributeByteSize(attribute.format);
             if (!size) {
                 return {ProductError::Unsupported, "Transient Mesh vertex format is unsupported"};
             }

@@ -2,8 +2,10 @@
 
 #include <animation/core/AnimationClip.h>
 #include <animation/core/AnimationStatus.h>
+#include <animation/core/Skeleton.h>
 #include <core/util/Uuid.h>
 #include <framework/asset/Asset.h>
+#include <framework/asset/AssetCommon.h>
 #include <framework/serialization/BinaryArchive.h>
 
 #include <cstdint>
@@ -136,6 +138,12 @@ namespace sky::animation {
 
     // Build or reuse the cached immutable AnimationClip on Asset<AnimationClip>.
     AnimClipPtr FetchOrCreateAnimationClipByAsset(const std::shared_ptr<Asset<AnimationClip>> &asset, AnimationStatus *status = nullptr);
+
+    // Synchronously resolves SkeletonData from source `.skeleton`, cached Asset<Skeleton>, or cooked product without blocking load pools.
+    AnimationStatus ResolveSkeletonDataSync(const Uuid             &skeletonUuid,
+                                            const ProductBundleKey &bundle,
+                                            bool                    preferSourceFirst,
+                                            SkeletonData           &outData);
 
 } // namespace sky::animation
 

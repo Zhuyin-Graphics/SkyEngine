@@ -25,10 +25,6 @@ namespace sky {
                     return false;
             return true;
         }
-        std::string Lower(std::string_view value)
-        {
-            return ToLowerAscii(value);
-        }
         ProductStatus Failure(std::string message, AssetCommitState state = AssetCommitState::NotCommitted)
         {
             ProductStatus result{ProductError::IOError, std::move(message)};
@@ -102,8 +98,9 @@ namespace sky {
         std::set<std::string>  names;
         const SourceGroupFile *manifest = nullptr;
         for (const auto &file : files) {
-            if (!NameValid(file.name) || Lower(file.name) == "source-group.revision" || Lower(file.name) == "assets.jsonl.lock" ||
-                !names.insert(Lower(file.name)).second || file.bytes.size() > MAX_BYTES - total)
+            const std::string lowerName = ToLowerAscii(file.name);
+            if (!NameValid(file.name) || lowerName == "source-group.revision" || lowerName == "assets.jsonl.lock" ||
+                !names.insert(lowerName).second || file.bytes.size() > MAX_BYTES - total)
                 return {ProductError::InvalidData, "Invalid, duplicate or oversized source group member"};
             total += file.bytes.size();
             if (file.name == "assets.jsonl")
@@ -117,7 +114,7 @@ namespace sky {
         for (const auto &entry : before.Entries()) {
             const auto *next = after.Find(entry.key);
             if (!next || next->id != entry.id ||
-                (!names.contains(Lower(entry.key)) && (next->extra != entry.extra || next->generated != entry.generated)))
+                (!names.contains(ToLowerAscii(entry.key)) && (next->extra != entry.extra || next->generated != entry.generated)))
                 return {ProductError::OwnerConflict, "Source group must preserve existing identities and unrelated entries"};
         }
         FileLockPtr lock;
@@ -211,9 +208,9 @@ namespace sky {
                      v["existed"].GetBool(),
                      true};
             const auto validPrivate = [](const std::string &s) { return s.starts_with(".source-group-") && NameValid(s.substr(1)); };
-            if (!NameValid(m.name) || Lower(m.name) == "assets.jsonl.lock" || !validPrivate(m.backup) || !validPrivate(m.staged) ||
-                !names.insert(Lower(m.name)).second || !backups.insert(Lower(m.backup)).second || !backups.insert(Lower(m.staged)).second ||
-                (m.existed && !fs->FileExist(m.backup)))
+            if (!NameValid(m.name) || ToLowerAscii(m.name) == "assets.jsonl.lock" || !validPrivate(m.backup) || !validPrivate(m.staged) ||
+                !names.insert(ToLowerAscii(m.name)).second || !backups.insert(ToLowerAscii(m.backup)).second ||
+                !backups.insert(ToLowerAscii(m.staged)).second || (m.existed && !fs->FileExist(m.backup)))
                 return Failure("Unsafe or incomplete recovery journal");
             members.push_back(std::move(m));
         }

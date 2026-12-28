@@ -10,6 +10,7 @@
 #include <core/file/FileTransaction.h>
 #include <core/hash/Sha256.h>
 #include <core/logger/Logger.h>
+#include <core/util/String.h>
 #include <framework/asset/AssetProduct.h>
 #include <framework/asset/ProductCodec.h>
 
@@ -57,20 +58,8 @@ namespace sky {
                     return false;
                 }
             }
-            NativeFileSystem parentFs{FilePath(parent)};
-            const FilePath   tmpName(dest.filename().string() + "." + asset_io::ShortTempToken() + ".tmp");
-            const FilePath   destName(dest.filename());
-            if (const auto written = parentFs.WriteFileExclusive(tmpName, bytes); !written) {
-                if (written.error != FileOperationError::AlreadyExists && parentFs.FileExist(tmpName)) {
-                    (void)parentFs.RemoveFile(tmpName);
-                }
-                return false;
-            }
-            if (const auto replaced = parentFs.ReplaceFileAtomic(tmpName, destName); !replaced) {
-                (void)parentFs.RemoveFile(tmpName);
-                return false;
-            }
-            return true;
+            const FileSystemPtr parentFs = new NativeFileSystem(FilePath(parent));
+            return asset_io::SaveBytesAtomic(parentFs, FilePath(dest.filename()), bytes);
         }
 
         bool FileMatchesProductRecord(const FilePtr &file, const AssetDdcProductRecord &record, bool verifyBulk = true)
@@ -198,15 +187,7 @@ namespace sky {
 
     bool AssetDdc::IsValidCookKey(std::string_view key)
     {
-        if (key.size() != 64) {
-            return false;
-        }
-        for (const char ch : key) {
-            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-                return false;
-            }
-        }
-        return true;
+        return IsLowerHex(key, 64);
     }
 
     FilePath AssetDdc::EntryDirPath(const FilePath &root, std::string_view cookKey)
@@ -546,13 +527,17 @@ namespace sky {
             return false;
         }
 
+        const auto hasValidPublished = [&]() {
+            AssetDdcEntry existing;
+            return ReadManifest(localDir / FilePath("manifest.json"), existing) && existing.cookKey == entry.cookKey &&
+                   ValidateEntryBlobs(localDir, existing);
+        };
+
         // Publish staged directory atomically so concurrent TryLookup never sees a half-written entry.
         ec.clear();
         std::filesystem::rename(stageDirLong, localDirLong, ec);
         if (ec) {
-            AssetDdcEntry existing;
-            if (ReadManifest(localDir / FilePath("manifest.json"), existing) && existing.cookKey == entry.cookKey &&
-                ValidateEntryBlobs(localDir, existing)) {
+            if (hasValidPublished()) {
                 cleanupStage();
                 statStores.fetch_add(1, std::memory_order_relaxed);
                 return true;
@@ -563,9 +548,7 @@ namespace sky {
             std::filesystem::rename(stageDirLong, localDirLong, ec);
             if (ec) {
                 cleanupStage();
-                AssetDdcEntry raced;
-                if (ReadManifest(localDir / FilePath("manifest.json"), raced) && raced.cookKey == entry.cookKey &&
-                    ValidateEntryBlobs(localDir, raced)) {
+                if (hasValidPublished()) {
                     statStores.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 }
@@ -636,13 +619,11 @@ namespace sky {
 
         // Cross-device or virtual FS fallback: read once into memory, verify once, and commit atomically.
         std::vector<uint8_t> bytes;
-        if (!ReadFileBytes(srcBlobRaw, bytes) || bytes.empty() || bytes.size() > std::numeric_limits<uint32_t>::max()) {
+        if (!ReadFileBytes(srcBlobRaw, bytes) || bytes.empty()) {
             return false;
         }
-        BinaryDataPtr memData = new BinaryData(static_cast<uint32_t>(bytes.size()));
-        std::memcpy(memData->Data(), bytes.data(), bytes.size());
-        const FilePtr memFile = new BuildInputFile(srcBlobRaw.string(), memData);
-        if (!FileMatchesProductRecord(memFile, record, true)) {
+        const FilePtr memFile = BuildInputFile::FromBytes(srcBlobRaw.string(), bytes);
+        if (!memFile || !FileMatchesProductRecord(memFile, record, true)) {
             return false;
         }
         return asset_io::SaveBytesAtomic(destBundleFs, destRelPath, bytes);
@@ -682,6 +663,21 @@ namespace sky {
         uint64_t               totalBytes  = 0;
         uint32_t               prunedTemps = 0;
 
+        const auto tryPruneStaleTemp = [&](const std::filesystem::path &p, bool isDir) {
+            if (!isStaleTemp(p, isDir)) {
+                return;
+            }
+            std::error_code rmEc;
+            if (isDir) {
+                std::filesystem::remove_all(p, rmEc);
+            } else {
+                std::filesystem::remove(p, rmEc);
+            }
+            if (!rmEc) {
+                ++prunedTemps;
+            }
+        };
+
         std::error_code shardIterEc;
         for (std::filesystem::directory_iterator shardIt(v1Root, shardIterEc), shardEnd; !shardIterEc && shardIt != shardEnd;
              shardIt.increment(shardIterEc)) {
@@ -689,17 +685,7 @@ namespace sky {
             const bool      shardIsDir = shardIt->is_directory(innerEc) && !innerEc;
             const auto      shardName  = shardIt->path().filename().string();
             if (shardName.ends_with(".tmp")) {
-                if (isStaleTemp(shardIt->path(), shardIsDir)) {
-                    std::error_code rmEc;
-                    if (shardIsDir) {
-                        std::filesystem::remove_all(shardIt->path(), rmEc);
-                    } else {
-                        std::filesystem::remove(shardIt->path(), rmEc);
-                    }
-                    if (!rmEc) {
-                        ++prunedTemps;
-                    }
-                }
+                tryPruneStaleTemp(shardIt->path(), shardIsDir);
                 continue;
             }
             if (!shardIsDir) {
@@ -712,17 +698,7 @@ namespace sky {
                 const bool      keyIsDir = keyIt->is_directory(keyEc) && !keyEc;
                 const auto      keyName  = keyIt->path().filename().string();
                 if (keyName.ends_with(".tmp")) {
-                    if (isStaleTemp(keyIt->path(), keyIsDir)) {
-                        std::error_code rmEc;
-                        if (keyIsDir) {
-                            std::filesystem::remove_all(keyIt->path(), rmEc);
-                        } else {
-                            std::filesystem::remove(keyIt->path(), rmEc);
-                        }
-                        if (!rmEc) {
-                            ++prunedTemps;
-                        }
-                    }
+                    tryPruneStaleTemp(keyIt->path(), keyIsDir);
                     continue;
                 }
                 if (!keyIsDir) {
