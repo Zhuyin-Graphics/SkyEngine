@@ -61,6 +61,11 @@
       "dependencies": []
     },
     {
+      "name": "Water.Metadata",
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": []
+    },
+    {
       "name": "Network.Metadata",
       "buildOption": "SKY_BUILD_NETWORK",
       "dependencies": []

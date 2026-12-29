@@ -242,7 +242,8 @@ namespace sky {
                 return Kind::MATH;
             if (type->staticInfo->isArithmetic && id)
                 return Kind::SCALAR;
-            if (type->containerInfo && type->containerInfo->sequenceView && ResolveContainerValueTypeInfo(type->containerInfo) != nullptr)
+            if (type->containerInfo && (type->containerInfo->sequenceView || type->containerInfo->fixedArrayView) &&
+                ResolveContainerValueTypeInfo(type->containerInfo) != nullptr)
                 return Kind::SEQUENCE;
             const auto *node = id ? GetTypeNode(id) : nullptr;
             if (node && type->staticInfo->isEnum)
@@ -516,6 +517,14 @@ namespace sky {
                 if (!value.Count(count, WorldAssetData::MAX_ELEMENTS, VALUE_HEADER))
                     return false;
                 const auto     *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
+                if (auto *fixed = type->containerInfo->fixedArrayView) {
+                    if (count != fixed->Count())
+                        return Fail(reader.error, "World fixed array size disagrees with its schema");
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (!ReadValue(value, elementType, object ? fixed->GetByIndex(object, i) : nullptr, budget, depth + 1))
+                            return false;
+                    break;
+                }
                 SequenceVisitor visitor(type->containerInfo, object);
                 if (object) {
                     visitor.Clear();
@@ -637,11 +646,20 @@ namespace sky {
                 break;
             }
             case Kind::SEQUENCE: {
+                const auto *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
+                if (const auto *fixed = type->containerInfo->fixedArrayView) {
+                    const auto count = fixed->Count();
+                    if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
+                        return Fail(writer.error, "World sequence is too large");
+                    for (size_t i = 0; i < count; ++i)
+                        if (!CaptureValue(writer, elementType, fixed->GetConstByIndex(object, i), budget, depth + 1))
+                            return false;
+                    break;
+                }
                 SequenceVisitor visitor(type->containerInfo, const_cast<void *>(object));
                 const auto      count = visitor.Count();
                 if (count > WorldAssetData::MAX_ELEMENTS || !writer.Integer(count, 4))
                     return Fail(writer.error, "World sequence is too large");
-                const auto *elementType = ResolveContainerValueTypeInfo(type->containerInfo);
                 for (size_t i = 0; i < count; ++i)
                     if (!CaptureValue(writer, elementType, visitor.GetByIndex(i), budget, depth + 1))
                         return false;
@@ -730,7 +748,9 @@ namespace sky {
                 break;
             }
             case Kind::SEQUENCE:
-                if (!json.IsArray() || json.Size() > WorldAssetData::MAX_ELEMENTS || !writer.Integer(json.Size(), 4))
+                if (!json.IsArray() || json.Size() > WorldAssetData::MAX_ELEMENTS ||
+                    (type->containerInfo->fixedArrayView && json.Size() != type->containerInfo->fixedArrayView->Count()) ||
+                    !writer.Integer(json.Size(), 4))
                     return Fail(writer.error, "Invalid World sequence");
                 for (const auto &element : json.GetArray())
                     if (!JsonValue(writer, ResolveContainerValueTypeInfo(type->containerInfo), element, budget, depth + 1))

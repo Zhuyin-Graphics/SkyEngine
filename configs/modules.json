@@ -396,6 +396,40 @@
       ]
     },
     {
+      "name": "Water.Metadata",
+      "roles": ["metadata"],
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": []
+    },
+    {
+      "name": "Water.World",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": ["Water.Metadata"],
+      "optionalDependencies": ["Weather.World"]
+    },
+    {
+      "name": "Water.Render",
+      "roles": ["runtime"],
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata",
+        "Water.World",
+        "Aurora.Render"
+      ],
+      "optionalDependencies": ["Weather.World"]
+    },
+    {
+      "name": "Water.Editor",
+      "roles": ["editor"],
+      "buildOption": "SKY_BUILD_WATER",
+      "dependencies": [
+        "Water.Metadata",
+        "Water.World",
+        "Water.Render"
+      ]
+    },
+    {
       "name": "Network.Metadata",
       "roles": ["metadata"],
       "buildOption": "SKY_BUILD_NETWORK",
@@ -487,7 +521,8 @@
         "Weather.Editor",
         "Terrain.AuroraRender",
         "Vegetation.AuroraRender",
-        "SkyUsd.Editor"
+        "SkyUsd.Editor",
+        "Water.Editor"
       ]
     },
     {
