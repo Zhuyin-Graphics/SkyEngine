@@ -76,7 +76,7 @@ include("@ROOT@/cmake/plugin_switches.cmake")
         }
         for directory in ('audio', 'ui', 'physics', 'network', 'navigation', 'terrain',
                           'vegetation', 'script', 'mcp', 'particle', 'particle/editor',
-                          'weather', 'weather/editor',
+                          'weather', 'weather/editor', 'water', 'water/editor',
                           'content/editor', 'content/assets', 'content/adaptor', 'sandbox/test'):
             stubs[directory] = ''
         for directory, body in stubs.items():

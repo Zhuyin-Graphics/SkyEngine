@@ -214,6 +214,8 @@ class JoltBuilderConfigurationTest(unittest.TestCase):
                 )
             else:
                 (child / 'CMakeLists.txt').write_text(f'sky_add_module(TARGET {target} SOURCES stub.cpp)\n', encoding='utf-8')
+        (plugin / 'water').mkdir()
+        (plugin / 'water/CMakeLists.txt').write_text('', encoding='utf-8')
         (plugin / 'test').mkdir()
         (plugin / 'test/CMakeLists.txt').write_text('add_custom_target(JoltFixtureTests)\n', encoding='utf-8')
         (plugin / 'builder/src').mkdir(parents=True)

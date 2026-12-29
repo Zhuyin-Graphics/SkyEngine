@@ -294,6 +294,11 @@
       "requirements": 6,
       "mappedCapabilities": 39
     },
+    "water": {
+      "spec": "specs/water/spec.md",
+      "lines": 85,
+      "requirements": 8
+    },
     "mcp": {
       "spec": "specs/mcp/spec.md",
       "lines": 69,
