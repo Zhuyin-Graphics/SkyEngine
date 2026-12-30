@@ -8,7 +8,6 @@
 #include <array>
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
-#include <core/async/ThreadPool.h>
 #include <memory>
 
 namespace sky::aurora {
@@ -16,17 +15,6 @@ namespace sky::aurora {
     class MetalInstance;
     class MetalBindlessTable;
     class FrameTransientPool;
-
-    struct MetalThreadContext : ThreadContext {
-        MetalThreadContext() = default;
-        ~MetalThreadContext() override;
-
-        void OnAttach(uint32_t threadIndex) override;
-        void OnDetach() override;
-
-    private:
-        void *poolToken = nullptr; // objc_autoreleasePoolPush token, ARC-safe
-    };
 
     class MetalDevice : public Device {
     public:
@@ -96,9 +84,6 @@ namespace sky::aurora {
         {
             return metalDevice;
         }
-        // GetCommandQueue returns the GRAPHICS queue's native handle (legacy
-        // accessor; new code should go through GetQueue(QueueType::*)).
-        void          *GetCommandQueue() const;
         MetalInstance &GetInstance() const
         {
             return instance;

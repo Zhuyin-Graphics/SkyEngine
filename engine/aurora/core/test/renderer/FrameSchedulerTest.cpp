@@ -191,7 +191,7 @@ namespace {
             ASSERT_TRUE(pool);
             context = CreateTestBackend(*device, RenderBackendInit{});
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, RenderBackendInit{});
+            frameContext = CreateTestFrameContext(*context, FrameContextInit{});
             ASSERT_TRUE(frameContext);
         }
         void TearDown() override
@@ -662,20 +662,21 @@ TEST_P(VulkanFrameOutputs, VulkanSurfaceQueryPreservesErrorsAndRejectsUnsupporte
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(context->DestroySurface(surface)));
 }
 
-TEST_P(VulkanFrameOutputs, VulkanLegacyQueriesContinueToEnumerateOptions)
+TEST_P(VulkanFrameOutputs, VulkanTryResizeRequeriesAndCachesOptions)
 {
     if (GetParam() == 2)
-        GTEST_SKIP() << "Vulkan legacy surface query";
+        GTEST_SKIP() << "Vulkan surface query";
     VulkanSurfaceProbe probe(*static_cast<VulkanDevice *>(device));
     SwapChainPtr       native = CreateRawSwapChain();
     ASSERT_TRUE(native);
     EXPECT_EQ(probe.formatQueries, 2u);
-    native->Resize(96, 64);
+    EXPECT_EQ(native->TryResize(96, 64).status, PresentationStatus::READY);
     EXPECT_EQ(probe.formatQueries, 4u);
+    EXPECT_EQ(probe.modeQueries, 4u);
     for (uint32_t query = 0; query < 2; ++query) {
         EXPECT_EQ(native->QuerySurface().status, PresentationStatus::READY);
-        EXPECT_EQ(probe.formatQueries, 6u + 2u * query);
-        EXPECT_EQ(probe.modeQueries, 6u + 2u * query);
+        EXPECT_EQ(probe.formatQueries, 4u);
+        EXPECT_EQ(probe.modeQueries, 4u);
     }
 }
 

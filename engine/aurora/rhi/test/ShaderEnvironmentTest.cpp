@@ -28,12 +28,8 @@ namespace {
 
     ShaderFunction::Descriptor MakeSpirvVertexDesc(const BinaryDataPtr &binary)
     {
-        auto *provider       = new ShaderBinaryProvider();
-        provider->binaryData = binary;
-
         ShaderFunction::Descriptor desc = {};
         desc.stage                      = ShaderStageFlagBit::VS;
-        desc.data                       = CounterPtr<ShaderDataProvider>(provider);
         if (binary && binary->Size()) {
             const auto *bytes = static_cast<const uint8_t *>(binary->Data());
             desc.artifact     = MakeTestShaderArtifact(ShaderTarget::SPIRV, ShaderStageFlagBit::VS, {bytes, binary->Size()}, "main", {});
@@ -107,7 +103,6 @@ TEST(ShaderEnvironmentTest, AndroidVersionGatePreservesPlatformChecksAndRejectsO
     artifact.data[5]              = 3;
     std::string error;
     ASSERT_TRUE(SealShaderArtifact(artifact, error)) << error;
-    descriptor.data     = {};
     descriptor.artifact = std::make_shared<const ShaderStageArtifact>(artifact);
     ShaderArtifactProbe probe;
     if (CurrentShaderPlatform() == ShaderPlatform::ANDROID_OS) {

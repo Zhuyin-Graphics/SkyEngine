@@ -190,7 +190,6 @@ namespace sky::aurora {
         : RhiRenderBackendBase(device)
         , metalDevice(device)
         , uploadRelay(std::make_shared<UploadRelay>())
-        , bindlessRetireAlive(std::make_shared<uint8_t>(1u))
     {
         uploadRelay->backend = this;
     }
@@ -203,25 +202,16 @@ namespace sky::aurora {
             uploadRelay->Detach();
         }
         ShutdownBase();
-        bindlessRetireAlive.reset();
         uploadSemaphore.Reset(nullptr);
     }
 
     bool MetalRenderBackend::InitBackend(const RenderBackendInit &init)
     {
-        MutableAdapterInfo().name = GetDevice().GetDeviceInfo();
-
+        (void)init;
         auto &caps                         = MutableCapabilities();
-        caps.supportsDepthStencilResolve   = !init.forceDisableDepthStencilResolve && metalDevice.SupportsDepthStencilResolve();
+        caps.supportsDepthStencilResolve   = metalDevice.SupportsDepthStencilResolve();
         caps.supportedDepthResolveModeMask = caps.supportsDepthStencilResolve ? metalDevice.GetSupportedDepthResolveModeMask() : 0u;
-        caps.supportsResidencySet          = !init.forceDisableResidencySet && metalDevice.SupportsResidencySet();
-        if (init.forceDisableBindless) {
-            caps.bindless             = BindlessCapability::NONE;
-            caps.maxBindlessResources = 0u;
-            caps.maxBindlessSamplers  = 0u;
-        }
-        bindlessEnabled     = (caps.bindless != BindlessCapability::NONE);
-        residencySetEnabled = caps.supportsResidencySet;
+        caps.supportsResidencySet          = metalDevice.SupportsResidencySet();
 
         Semaphore::Descriptor semDesc{};
         semDesc.type         = SemaphoreType::TIMELINE;
@@ -240,32 +230,20 @@ namespace sky::aurora {
         return std::unique_ptr<IFrameContext>(std::move(ctx));
     }
 
-    FrameOperationResult MetalRenderBackend::UnregisterBindless(BindlessHandle handle) noexcept
+    FrameOperationResult MetalRenderBackend::OnBeginRetireBindless(BindlessHandle handle) noexcept
     {
-        if (GetCapabilities().bindless == BindlessCapability::NONE) {
-            return MakeError(FrameErrorCode::UNSUPPORTED, "Bindless is disabled or unsupported");
-        }
         auto *table = metalDevice.GetBindlessTable();
         if (table == nullptr) {
             return MakeError(FrameErrorCode::UNSUPPORTED, "Metal bindless table unavailable");
         }
-        auto begun = table->BeginUnregister(handle);
-        if (std::holds_alternative<FrameError>(begun)) {
-            return begun;
-        }
-        auto retire = CaptureRetireSet();
-        if (IsRetired(retire)) {
+        return table->BeginUnregister(handle);
+    }
+
+    void MetalRenderBackend::OnFinishRetireBindless(BindlessHandle handle) noexcept
+    {
+        if (auto *table = metalDevice.GetBindlessTable(); table != nullptr) {
             table->FinishUnregister(handle);
-        } else {
-            std::weak_ptr<const uint8_t> weakAlive = bindlessRetireAlive;
-            EnqueueRetire(std::move(retire), [table, handle, weakAlive]() {
-                if (weakAlive.expired()) {
-                    return;
-                }
-                table->FinishUnregister(handle);
-            });
         }
-        return FrameOperationComplete{};
     }
 
     uint64_t MetalRenderBackend::GetPendingCopyQueueUploadValue() const noexcept

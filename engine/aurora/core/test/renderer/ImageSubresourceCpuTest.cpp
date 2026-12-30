@@ -52,9 +52,7 @@ TEST(FrameGraphImports, ImagesUseOnePhysicalIdentityAndRejectConflictingDeclarat
         other.image = MakeTestImageHandle(i + 1);
         ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(builder.Import(other)));
     }
-#if SKY_ENABLE_RESOURCE_NAME
-    image.descriptor.name = "same storage";
-#endif
+    image.descriptor.debugName = "same storage";
     const auto duplicate = builder.Import(image);
     ASSERT_TRUE(std::holds_alternative<GraphImageHandle>(duplicate));
     EXPECT_EQ(std::get<GraphImageHandle>(duplicate), handle);

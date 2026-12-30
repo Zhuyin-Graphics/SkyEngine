@@ -1,7 +1,6 @@
 #include "VulkanRenderPassCache.h"
 #include "VulkanAllocationCallbacks.h"
 #include "VulkanGraphResources.h"
-#include "VulkanRenderPassApi.h"
 #include <VulkanDevice.h>
 
 namespace sky::aurora {
@@ -67,8 +66,11 @@ namespace sky::aurora {
         const uint64_t identity = contentHash ? contentHash : 1u;
         return cache.Acquire(VulkanRenderPassKey{std::move(key), contentHash},
                              [&]() -> std::variant<FrameError, std::shared_ptr<VulkanCachedRenderPass>> {
-                                 auto       pass   = std::make_shared<VulkanCachedRenderPass>(device);
-                                 const auto status = VulkanRenderPassApi::CreateRenderPass(device, info, &pass->handle);
+                                 auto        pass   = std::make_shared<VulkanCachedRenderPass>(device);
+                                 const auto &fn     = device.GetDeviceFn();
+                                 const auto  status = fn.vkCreateRenderPass2
+                                                          ? fn.vkCreateRenderPass2(device.GetNativeHandle(), &info, GetVulkanAllocationCallbacks(), &pass->handle)
+                                                          : VK_ERROR_FEATURE_NOT_PRESENT;
                                  if (status != VK_SUCCESS)
                                      return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
                                  pass->identity = identity;

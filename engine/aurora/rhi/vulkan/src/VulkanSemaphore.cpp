@@ -51,33 +51,6 @@ namespace sky::aurora {
         return true;
     }
 
-    uint64_t VulkanSemaphore::GetCurrentValue() const
-    {
-        SKY_ASSERT(type == SemaphoreType::TIMELINE);
-        if (!device.GetDeviceFn().vkGetSemaphoreCounterValue) {
-            return 0u;
-        }
-        uint64_t value = 0;
-        device.GetDeviceFn().vkGetSemaphoreCounterValue(device.GetNativeHandle(), semaphore, &value);
-        return value;
-    }
-
-    bool VulkanSemaphore::Wait(uint64_t value, uint64_t timeoutNs)
-    {
-        SKY_ASSERT(type == SemaphoreType::TIMELINE);
-        if (!device.GetDeviceFn().vkWaitSemaphores) {
-            return false;
-        }
-        VkSemaphoreWaitInfo waitInfo = {};
-        waitInfo.sType               = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        waitInfo.semaphoreCount      = 1;
-        waitInfo.pSemaphores         = &semaphore;
-        waitInfo.pValues             = &value;
-
-        const VkResult res = device.GetDeviceFn().vkWaitSemaphores(device.GetNativeHandle(), &waitInfo, timeoutNs);
-        return res == VK_SUCCESS;
-    }
-
     void VulkanSemaphore::Signal(uint64_t value)
     {
         SKY_ASSERT(type == SemaphoreType::TIMELINE);

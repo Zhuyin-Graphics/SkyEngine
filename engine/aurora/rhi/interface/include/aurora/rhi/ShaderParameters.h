@@ -21,7 +21,6 @@
 #include <utility>
 
 namespace sky::aurora {
-    class Shader;
     enum class ShaderParameterWriteStatus : uint8_t { SUCCESS, INACTIVE, FAILED };
     struct ShaderParameterWriteResult {
         ShaderParameterWriteStatus status = ShaderParameterWriteStatus::FAILED;
@@ -145,7 +144,6 @@ namespace sky::aurora {
         std::map<std::pair<uint32_t, uint32_t>, ShaderParameterResourceWrite> resources;
     };
     // Validates borrowed semantic values without retaining inputs or encoding target bytes.
-    bool ValidateShaderParameterState(const Shader &, uint32_t set, const ShaderParameterTransactionState &, std::string &error);
     bool ValidateShaderParameterState(const ShaderReflection &,
                                       const ShaderParameterTable &,
                                       uint32_t set,
@@ -160,7 +158,6 @@ namespace sky::aurora {
     // The shader reflection/table and adapter token registry outlive the transaction and its materialization.
     class ShaderParameterTransaction {
     public:
-        ShaderParameterTransaction(const Shader &shader, uint32_t set, const ShaderParameterTransactionState &initial = {});
         ShaderParameterTransaction(const ShaderReflection &reflection,
                                    const ShaderParameterTable &parameters,
                                    uint32_t set,
@@ -189,7 +186,6 @@ namespace sky::aurora {
         bool                                       Touch(uint32_t binding, const std::string &field, bool whole);
         const ShaderReflection                    &reflection;
         const ShaderParameterTable                &parameters;
-        const Shader                              *shader = nullptr;
         uint32_t                                   set    = 0;
         ShaderParameterTransactionState            staged;
         std::set<std::pair<uint32_t, std::string>> touched;

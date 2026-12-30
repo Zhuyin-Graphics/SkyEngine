@@ -844,7 +844,6 @@ float4 FSMain(float4 p : SV_Position) : SV_Target {
         void NativeClear(Extent2D extent, bool expectedSuccess)
         {
             RenderBackendInit backendInit{};
-            backendInit.inflightFrames = 1;
             auto backendResult = Instance::Get()->GetDevice()->CreateRenderBackend(backendInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
             auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));

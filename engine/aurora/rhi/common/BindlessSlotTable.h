@@ -27,41 +27,41 @@ namespace sky::aurora {
             samplers.Clear();
         }
 
-        std::variant<FrameError, BindlessHandle> Allocate(BindlessResourceKind kind, uint64_t ownerTag = 0)
+        std::variant<FrameError, BindlessHandle> Allocate(BindlessResourceKind kind)
         {
             if (!IsValidBindlessResourceKind(kind)) {
                 return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid bindless resource kind"};
             }
             std::lock_guard lock(mutex);
             if (kind == BindlessResourceKind::SAMPLER) {
-                return samplers.Allocate(samplerCap, kind, ownerTag, "Bindless sampler table exhausted");
+                return samplers.Allocate(samplerCap, kind, "Bindless sampler table exhausted");
             }
-            return resources.Allocate(resourceCap, kind, ownerTag, "Bindless resource table exhausted");
+            return resources.Allocate(resourceCap, kind, "Bindless resource table exhausted");
         }
 
-        FrameOperationResult Free(BindlessHandle handle, uint64_t *outOwnerTag = nullptr) noexcept
+        FrameOperationResult Free(BindlessHandle handle) noexcept
         {
             if (!handle.IsValid() || !IsValidBindlessResourceKind(handle.kind)) {
                 return FrameError{FrameErrorCode::STALE_LEASE, "Invalid bindless handle"};
             }
             std::lock_guard lock(mutex);
             if (handle.kind == BindlessResourceKind::SAMPLER) {
-                return samplers.Free(handle, outOwnerTag, true);
+                return samplers.Free(handle, true);
             }
-            return resources.Free(handle, outOwnerTag, true);
+            return resources.Free(handle, true);
         }
 
         // Invalidates handle immediately while deferring index reuse until FinishRetire runs.
-        FrameOperationResult BeginRetire(BindlessHandle handle, uint64_t *outOwnerTag = nullptr) noexcept
+        FrameOperationResult BeginRetire(BindlessHandle handle) noexcept
         {
             if (!handle.IsValid() || !IsValidBindlessResourceKind(handle.kind)) {
                 return FrameError{FrameErrorCode::STALE_LEASE, "Invalid bindless handle"};
             }
             std::lock_guard lock(mutex);
             if (handle.kind == BindlessResourceKind::SAMPLER) {
-                return samplers.Free(handle, outOwnerTag, false);
+                return samplers.Free(handle, false);
             }
-            return resources.Free(handle, outOwnerTag, false);
+            return resources.Free(handle, false);
         }
 
         void FinishRetire(BindlessResourceKind kind, uint32_t index) noexcept
@@ -118,7 +118,6 @@ namespace sky::aurora {
         struct Entry {
             BindlessResourceKind kind       = BindlessResourceKind::END;
             uint32_t             generation = 1;
-            uint64_t             ownerTag   = 0;
             bool                 alive      = false;
         };
 
@@ -128,7 +127,7 @@ namespace sky::aurora {
             uint32_t              alive = 0;
 
             std::variant<FrameError, BindlessHandle>
-            Allocate(uint32_t capacity, BindlessResourceKind kind, uint64_t ownerTag, const char *oomMsg)
+            Allocate(uint32_t capacity, BindlessResourceKind kind, const char *oomMsg)
             {
                 if (capacity == 0u) {
                     return FrameError{FrameErrorCode::UNSUPPORTED, oomMsg};
@@ -144,15 +143,14 @@ namespace sky::aurora {
                     idx = static_cast<uint32_t>(slots.size());
                     slots.emplace_back();
                 }
-                auto &entry    = slots[idx];
-                entry.kind     = kind;
-                entry.ownerTag = ownerTag;
-                entry.alive    = true;
+                auto &entry = slots[idx];
+                entry.kind  = kind;
+                entry.alive = true;
                 ++alive;
                 return BindlessHandle{idx, entry.generation, kind};
             }
 
-            FrameOperationResult Free(BindlessHandle handle, uint64_t *outOwnerTag, bool recycleNow) noexcept
+            FrameOperationResult Free(BindlessHandle handle, bool recycleNow) noexcept
             {
                 if (handle.index >= slots.size()) {
                     return FrameError{FrameErrorCode::STALE_LEASE, "Bindless handle index out of range"};
@@ -161,11 +159,7 @@ namespace sky::aurora {
                 if (!entry.alive || entry.generation != handle.generation || entry.kind != handle.kind) {
                     return FrameError{FrameErrorCode::STALE_LEASE, "Stale or mismatched bindless handle"};
                 }
-                if (outOwnerTag) {
-                    *outOwnerTag = entry.ownerTag;
-                }
                 entry.alive      = false;
-                entry.ownerTag   = 0;
                 entry.kind       = BindlessResourceKind::END;
                 entry.generation = entry.generation == UINT32_MAX ? 1u : entry.generation + 1u;
                 if (recycleNow) {

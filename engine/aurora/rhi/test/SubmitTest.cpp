@@ -5,7 +5,6 @@
 #include "AuroraTestHelper.h"
 
 #include <aurora/rhi/CommandBuffer.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Queue.h>
 #include <aurora/rhi/SubmitInfo.h>
 
@@ -39,7 +38,7 @@ TEST_F(SubmitTestVulkan, SubmitEmptyCmdBufWithFence)
 
     auto fence = MakeFence(device, /*createSignaled=*/false);
     ASSERT_NE(fence.Get(), nullptr);
-    EXPECT_FALSE(fence->IsSignaled());
+    EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
 
     auto pool = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
     ASSERT_NE(pool.get(), nullptr);
@@ -54,13 +53,13 @@ TEST_F(SubmitTestVulkan, SubmitEmptyCmdBufWithFence)
     submit.commandBuffers.push_back(cmdBuf);
     submit.fence = fence.Get();
 
-    queue->Submit(submit);
+    EXPECT_EQ(queue->TrySubmit(submit).status, QueueSubmitStatus::ACCEPTED);
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));        // 5 seconds
-    EXPECT_TRUE(fence->IsSignaled());
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
-TEST_F(SubmitTestVulkan, FenceWaitForZeroReturnsFalseBeforeCompletion)
+TEST_F(SubmitTestVulkan, FenceQueryNonBlockingAndWaitCompletes)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
@@ -79,14 +78,14 @@ TEST_F(SubmitTestVulkan, FenceWaitForZeroReturnsFalseBeforeCompletion)
     SubmitInfo submit{};
     submit.commandBuffers.push_back(cmdBuf);
     submit.fence = fence.Get();
-    queue->Submit(submit);
+    EXPECT_EQ(queue->TrySubmit(submit).status, QueueSubmitStatus::ACCEPTED);
 
-    // WaitFor(0) is a non-blocking poll; it MAY succeed if the GPU completed
-    // an empty cmdbuf instantly, or fail if not yet. Either way it must not block.
-    (void)fence->WaitFor(0);
+    // Query() is a non-blocking poll; it may be PENDING or SIGNALED but must not block or fail.
+    const auto polled = fence->Query();
+    EXPECT_NE(polled.status, FenceStatus::FAILED);
 
     fence->Wait();
-    EXPECT_TRUE(fence->IsSignaled());
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 TEST_F(SubmitTestVulkan, BinarySemaphoreChainBetweenSubmits)
@@ -118,7 +117,7 @@ TEST_F(SubmitTestVulkan, BinarySemaphoreChainBetweenSubmits)
         sig.semaphore = sema.Get();
         sig.stageMask = PipelineStageBit::BOTTOM;
         s.signalSemaphores.push_back(sig);
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
 
     {
@@ -129,10 +128,11 @@ TEST_F(SubmitTestVulkan, BinarySemaphoreChainBetweenSubmits)
         wait.stageMask = PipelineStageBit::TOP;
         s.waitSemaphores.push_back(wait);
         s.fence = fence.Get();
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 TEST_F(SubmitTestVulkan, TimelineSemaphoreCrossSubmit)
@@ -144,7 +144,6 @@ TEST_F(SubmitTestVulkan, TimelineSemaphoreCrossSubmit)
     auto timeline = MakeTimelineSema(device, 0);
     ASSERT_NE(timeline.Get(), nullptr);
     EXPECT_EQ(timeline->GetType(), SemaphoreType::TIMELINE);
-    EXPECT_EQ(timeline->GetCurrentValue(), 0u);
 
     auto fence = MakeFence(device);
 
@@ -162,7 +161,7 @@ TEST_F(SubmitTestVulkan, TimelineSemaphoreCrossSubmit)
         sig.value     = 7;
         sig.stageMask = PipelineStageBit::BOTTOM;
         s.signalSemaphores.push_back(sig);
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
 
     {
@@ -174,26 +173,42 @@ TEST_F(SubmitTestVulkan, TimelineSemaphoreCrossSubmit)
         wait.stageMask = PipelineStageBit::TOP;
         s.waitSemaphores.push_back(wait);
         s.fence = fence.Get();
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
-    EXPECT_GE(timeline->GetCurrentValue(), 7u);
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
-TEST_F(SubmitTestVulkan, TimelineHostSignalAndWait)
+TEST_F(SubmitTestVulkan, TimelineHostSignalUnblocksQueueWait)
 {
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
 
-    auto timeline = MakeTimelineSema(device, 0);
+    auto *queue    = device->GetQueue(QueueType::GRAPHICS);
+    auto  timeline = MakeTimelineSema(device, 0);
+    auto  fence    = MakeFence(device, false);
     ASSERT_NE(timeline.Get(), nullptr);
+    ASSERT_NE(fence.Get(), nullptr);
+
+    auto  pool = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
+    auto *cmd  = pool->Allocate();
+    cmd->Begin();
+    cmd->End();
+
+    SubmitInfo s{};
+    s.commandBuffers.push_back(cmd);
+    SemaphoreSubmitInfo wait{};
+    wait.semaphore = timeline.Get();
+    wait.value     = 10;
+    wait.stageMask = PipelineStageBit::TOP;
+    s.waitSemaphores.push_back(wait);
+    s.fence = fence.Get();
+    ASSERT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
 
     timeline->Signal(10);
-    EXPECT_GE(timeline->GetCurrentValue(), 10u);
-
-    EXPECT_TRUE(timeline->Wait(10, 1'000'000'000ULL));      // immediate
-    EXPECT_FALSE(timeline->Wait(100, 1'000'000ULL));         // 1ms timeout, never reached
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 TEST_F(SubmitTestVulkan, MultiThreadRecordSingleSubmit)
@@ -222,9 +237,10 @@ TEST_F(SubmitTestVulkan, MultiThreadRecordSingleSubmit)
     SubmitInfo s{};
     for (auto *cb : cmdBufs) { s.commandBuffers.push_back(cb); }
     s.fence = fence.Get();
-    queue->Submit(s);
+    EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 TEST_F(SubmitTestVulkan, QueueWaitIdle)
@@ -240,9 +256,9 @@ TEST_F(SubmitTestVulkan, QueueWaitIdle)
 
     SubmitInfo s{};
     s.commandBuffers.push_back(cmd);
-    queue->Submit(s);
+    EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
 
-    queue->WaitIdle();      // no fence, but WaitIdle should succeed
+    queue->WaitIdle();
     SUCCEED();
 }
 
@@ -279,41 +295,30 @@ TEST_F(SubmitTestMetal, SubmitEmptyCmdBufWithFence)
     SubmitInfo s{};
     s.commandBuffers.push_back(cmd);
     s.fence = fence.Get();
-    queue->Submit(s);
+    EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
-    EXPECT_TRUE(fence->IsSignaled());
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
-TEST_F(SubmitTestMetal, BinarySemaphoreChainBetweenSubmits)
+TEST_F(SubmitTestMetal, RejectsBinarySemaphoreSubmit)
 {
     auto *device = GetDevice();
     auto *queue  = device->GetQueue(QueueType::GRAPHICS);
-    auto sema  = MakeBinarySema(device);
-    auto fence = MakeFence(device);
+    auto  sema   = MakeBinarySema(device);
     ASSERT_NE(sema.Get(), nullptr);
 
     auto pool = std::unique_ptr<CommandPool>(device->CreateCommandPool(QueueType::GRAPHICS));
-    auto *cmd1 = pool->Allocate(); cmd1->Begin(); cmd1->End();
-    auto *cmd2 = pool->Allocate(); cmd2->Begin(); cmd2->End();
+    auto *cmd = pool->Allocate();
+    cmd->Begin();
+    cmd->End();
 
-    {
-        SubmitInfo s{};
-        s.commandBuffers.push_back(cmd1);
-        SemaphoreSubmitInfo sig{}; sig.semaphore = sema.Get();
-        s.signalSemaphores.push_back(sig);
-        queue->Submit(s);
-    }
-    {
-        SubmitInfo s{};
-        s.commandBuffers.push_back(cmd2);
-        SemaphoreSubmitInfo wait{}; wait.semaphore = sema.Get();
-        s.waitSemaphores.push_back(wait);
-        s.fence = fence.Get();
-        queue->Submit(s);
-    }
-
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
+    SubmitInfo s{};
+    s.commandBuffers.push_back(cmd);
+    SemaphoreSubmitInfo sig{};
+    sig.semaphore = sema.Get();
+    s.signalSemaphores.push_back(sig);
+    EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::REJECTED);
 }
 
 TEST_F(SubmitTestMetal, TimelineSemaphoreCrossSubmit)
@@ -334,7 +339,7 @@ TEST_F(SubmitTestMetal, TimelineSemaphoreCrossSubmit)
         s.commandBuffers.push_back(cmd1);
         SemaphoreSubmitInfo sig{}; sig.semaphore = timeline.Get(); sig.value = 7;
         s.signalSemaphores.push_back(sig);
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
     {
         SubmitInfo s{};
@@ -342,18 +347,12 @@ TEST_F(SubmitTestMetal, TimelineSemaphoreCrossSubmit)
         SemaphoreSubmitInfo wait{}; wait.semaphore = timeline.Get(); wait.value = 7;
         s.waitSemaphores.push_back(wait);
         s.fence = fence.Get();
-        queue->Submit(s);
+        EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
     }
 
-    EXPECT_TRUE(fence->WaitFor(5'000'000'000ULL));
-    EXPECT_GE(timeline->GetCurrentValue(), 7u);
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
-
-// SubmitTestMetal.MultiThreadRecordSingleSubmit is intentionally NOT defined:
-// raw std::thread workers on Metal lack an NSAutoreleasePool, which causes
-// MTLCommandQueue allocations to hang. Use Device::GetParallelContext()
-// (which sets up MetalThreadContext per worker) once that path is wired into
-// the test helpers.
 
 TEST_F(SubmitTestMetal, QueueWaitIdle)
 {
@@ -366,7 +365,7 @@ TEST_F(SubmitTestMetal, QueueWaitIdle)
 
     SubmitInfo s{};
     s.commandBuffers.push_back(cmd);
-    queue->Submit(s);
+    EXPECT_EQ(queue->TrySubmit(s).status, QueueSubmitStatus::ACCEPTED);
 
     queue->WaitIdle();
     SUCCEED();

@@ -8,22 +8,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <MetalDevice.h>
-#include <algorithm>
-#include <chrono>
 #include <condition_variable>
-#include <core/logger/Logger.h>
 #include <memory>
 
 namespace sky::aurora {
-
-    namespace {
-        constexpr uint64_t kMaxBoundedWaitNs = 365ull * 24ull * 3600ull * 1'000'000'000ull;
-
-        std::chrono::steady_clock::time_point ComputeWaitDeadline(uint64_t timeoutNs) noexcept
-        {
-            return std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min(timeoutNs, kMaxBoundedWaitNs));
-        }
-    } // namespace
 
     struct MetalFence::WaitCore {
         std::mutex              mutex;
@@ -100,37 +88,16 @@ namespace sky::aurora {
 
     void MetalFence::Wait()
     {
-        WaitFor(UINT64_MAX);
-    }
-
-    void MetalFence::Reset()
-    {
-        const auto result = TryReset();
-        if (!result.Succeeded()) {
-            LOG_E("AuroraMetal", "cannot reset a submitted fence");
-        }
-    }
-
-    bool MetalFence::IsSignaled()
-    {
-        return Query().status == FenceStatus::SIGNALED;
-    }
-
-    bool MetalFence::WaitFor(uint64_t timeoutNs)
-    {
         const auto initial = Query();
         if (initial.status != FenceStatus::PENDING) {
-            return initial.status == FenceStatus::SIGNALED;
-        }
-        if (timeoutNs == 0u) {
-            return false;
+            return;
         }
 
         if (@available(macOS 10.14, iOS 12.0, *)) {
             @autoreleasepool {
                 id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)sharedEvent;
                 if (event == nil || !waitCore) {
-                    return false;
+                    return;
                 }
                 MTLSharedEventListener *fallbackListener = nil;
                 MTLSharedEventListener *listener         = nil;
@@ -141,13 +108,10 @@ namespace sky::aurora {
                     listener         = fallbackListener;
                 }
                 if (listener == nil) {
-                    return false;
+                    return;
                 }
 
-                const bool infinite         = (timeoutNs == UINT64_MAX);
-                const auto deadline         = infinite ? std::chrono::steady_clock::time_point::max() : ComputeWaitDeadline(timeoutNs);
-                uint64_t   registeredTarget = 0u;
-
+                uint64_t registeredTarget = 0u;
                 for (;;) {
                     uint64_t observedEpoch = 0u;
                     {
@@ -170,21 +134,14 @@ namespace sky::aurora {
 
                     const auto state = Query();
                     if (state.status != FenceStatus::PENDING) {
-                        return state.status == FenceStatus::SIGNALED;
+                        return;
                     }
 
                     std::unique_lock wlock(waitCore->mutex);
-                    auto             pred = [&]() { return waitCore->wakeEpoch != observedEpoch; };
-                    if (infinite) {
-                        waitCore->cv.wait(wlock, pred);
-                    } else if (!waitCore->cv.wait_until(wlock, deadline, pred)) {
-                        wlock.unlock();
-                        return Query().status == FenceStatus::SIGNALED;
-                    }
+                    waitCore->cv.wait(wlock, [&]() { return waitCore->wakeEpoch != observedEpoch; });
                 }
             }
         }
-        return false;
     }
 
     GpuOperationResult MetalFence::TryReset() noexcept
@@ -308,83 +265,6 @@ namespace sky::aurora {
                 event.signaledValue = value;
             }
         }
-    }
-
-    bool MetalSemaphore::Wait(uint64_t value, uint64_t timeoutNs)
-    {
-        if (type != SemaphoreType::TIMELINE) {
-            return false;
-        }
-        if (@available(macOS 10.14, iOS 12.0, *)) {
-            @autoreleasepool {
-                id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)sharedEvent;
-                if (event == nil) {
-                    return false;
-                }
-                if (event.signaledValue >= value) {
-                    return true;
-                }
-                if (timeoutNs == 0u) {
-                    return false;
-                }
-                MTLSharedEventListener *fallbackListener = nil;
-                MTLSharedEventListener *listener         = nil;
-                if (void *shared = device.GetSharedEventListener(); shared != nullptr) {
-                    listener = (__bridge MTLSharedEventListener *)shared;
-                } else {
-                    fallbackListener = [[MTLSharedEventListener alloc] init];
-                    listener         = fallbackListener;
-                }
-                if (listener == nil) {
-                    return false;
-                }
-
-                struct SemWaitState {
-                    std::mutex              mutex;
-                    std::condition_variable cv;
-                    bool                    signaled = false;
-                };
-                auto waitState = std::make_shared<SemWaitState>();
-                [event notifyListener:listener
-                              atValue:value
-                                block:^(id<MTLSharedEvent>, uint64_t) {
-                                    {
-                                        std::lock_guard lock(waitState->mutex);
-                                        waitState->signaled = true;
-                                    }
-                                    waitState->cv.notify_all();
-                                }];
-
-                const bool       infinite = (timeoutNs == UINT64_MAX);
-                std::unique_lock lock(waitState->mutex);
-                auto             pred = [&]() { return waitState->signaled || event.signaledValue >= value; };
-                if (infinite) {
-                    waitState->cv.wait(lock, pred);
-                    return true;
-                }
-                return waitState->cv.wait_until(lock, ComputeWaitDeadline(timeoutNs), pred);
-            }
-        }
-        return false;
-    }
-
-    uint64_t MetalSemaphore::GetCurrentValue() const
-    {
-        if (@available(macOS 10.14, iOS 12.0, *)) {
-            id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)sharedEvent;
-            return event != nil ? event.signaledValue : 0u;
-        }
-        return 0u;
-    }
-
-    uint64_t MetalSemaphore::AdvanceBinarySignalValue()
-    {
-        return ++binaryValue;
-    }
-
-    uint64_t MetalSemaphore::GetBinaryWaitValue() const
-    {
-        return binaryValue.load();
     }
 
 } // namespace sky::aurora

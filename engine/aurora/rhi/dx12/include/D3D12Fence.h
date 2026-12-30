@@ -24,9 +24,6 @@ namespace sky::aurora {
         bool Init(const Descriptor &desc);
 
         void               Wait() override;
-        void               Reset() override;
-        bool               IsSignaled() override;
-        bool               WaitFor(uint64_t timeoutNs) override;
         FenceQueryResult   Query() noexcept override;
         GpuOperationResult TryReset() noexcept override;
 
@@ -39,8 +36,7 @@ namespace sky::aurora {
             return pendingValue;
         }
 
-        // Backend-only: D3D12Queue::Submit sets fence to the next pending value
-        // via the queue's Signal call.
+        // Backend-only: D3D12Queue::TrySubmit advances fence to the next pending value on queue Signal.
         UINT64 BumpPendingValue()
         {
             return ++pendingValue;

@@ -79,7 +79,7 @@ namespace {
             }
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
         }
         BufferHandle BufferOf(bool upload, uint64_t size = 1024)
@@ -219,6 +219,7 @@ namespace {
         }
         Device                                *device      = nullptr;
         RenderBackendInit                      info;
+        FrameContextInit                       fcInfo;
         uint32_t                              workerCount = 3;
         std::unique_ptr<TestRenderWorkerPool> pool;
         std::unique_ptr<IRenderBackend>        context;

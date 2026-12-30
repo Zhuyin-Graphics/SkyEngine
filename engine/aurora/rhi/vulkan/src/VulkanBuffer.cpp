@@ -19,7 +19,7 @@ namespace sky::aurora {
         return &device;
     }
 
-    VulkanBuffer::VulkanBuffer(VulkanDevice &dev) : device(dev), mId(dev.AllocResourceId())
+    VulkanBuffer::VulkanBuffer(VulkanDevice &dev) : device(dev), mId(dev.AllocateObjectUid())
     {
     }
 
@@ -39,10 +39,8 @@ namespace sky::aurora {
 
     bool VulkanBuffer::Init(const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
         if (desc.size == 0) {
             LOG_E(TAG, "buffer size must be non-zero");
             return false;
@@ -64,14 +62,14 @@ namespace sky::aurora {
         }
 
 #if SKY_ENABLE_RESOURCE_NAME
-        if (desc.name != nullptr) {
+        if (desc.debugName != nullptr) {
             const auto &instanceFn = device.GetVulkanInstance().GetInstanceFn();
             if (instanceFn.vkSetDebugUtilsObjectNameEXT != nullptr) {
                 VkDebugUtilsObjectNameInfoEXT nameInfo = {};
                 nameInfo.sType                         = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
                 nameInfo.objectType                    = VK_OBJECT_TYPE_BUFFER;
                 nameInfo.objectHandle                  = reinterpret_cast<uint64_t>(buffer);
-                nameInfo.pObjectName                   = desc.name;
+                nameInfo.pObjectName                   = desc.debugName;
                 instanceFn.vkSetDebugUtilsObjectNameEXT(device.GetNativeHandle(), &nameInfo);
             }
         }
@@ -82,10 +80,8 @@ namespace sky::aurora {
 
     bool VulkanBuffer::InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
         if (desc.size == 0 || heapAllocation == VK_NULL_HANDLE) {
             LOG_E(TAG, "invalid aliased buffer size or heap allocation");
             return false;
@@ -136,6 +132,13 @@ namespace sky::aurora {
         if (mappedPtr != nullptr) {
             vmaUnmapMemory(device.GetAllocator(), allocation);
             mappedPtr = nullptr;
+        }
+    }
+
+    void VulkanBuffer::InvalidateHostRange(uint64_t offset, uint64_t size) noexcept
+    {
+        if (allocation != VK_NULL_HANDLE && size > 0u && !IsHostCoherent()) {
+            vmaInvalidateAllocation(device.GetAllocator(), allocation, offset, size);
         }
     }
 

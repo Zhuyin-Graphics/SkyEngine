@@ -33,7 +33,7 @@ namespace sky::aurora {
         }
     }
 
-    VulkanImage::VulkanImage(VulkanDevice &dev) : device(dev), mId(dev.AllocResourceId())
+    VulkanImage::VulkanImage(VulkanDevice &dev) : device(dev), mId(dev.AllocateObjectUid())
     {
     }
 
@@ -107,11 +107,9 @@ namespace sky::aurora {
 
     bool VulkanImage::Init(const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
-        pixelFormat = desc.format;
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
+        pixelFormat          = desc.format;
         vkFormat    = FromPixelFormat(desc.format);
         if (vkFormat == VK_FORMAT_UNDEFINED) {
             LOG_E(TAG, "unsupported pixel format for image");
@@ -145,14 +143,14 @@ namespace sky::aurora {
         }
 
 #if SKY_ENABLE_RESOURCE_NAME
-        if (desc.name != nullptr) {
+        if (desc.debugName != nullptr) {
             const auto &instanceFn = device.GetVulkanInstance().GetInstanceFn();
             if (instanceFn.vkSetDebugUtilsObjectNameEXT != nullptr) {
                 VkDebugUtilsObjectNameInfoEXT nameInfo = {};
                 nameInfo.sType                         = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
                 nameInfo.objectType                    = VK_OBJECT_TYPE_IMAGE;
                 nameInfo.objectHandle                  = reinterpret_cast<uint64_t>(image);
-                nameInfo.pObjectName                   = desc.name;
+                nameInfo.pObjectName                   = desc.debugName;
                 instanceFn.vkSetDebugUtilsObjectNameEXT(device.GetNativeHandle(), &nameInfo);
             }
         }
@@ -168,11 +166,9 @@ namespace sky::aurora {
 
     bool VulkanImage::InitAliased(TransientMemoryHeap &heap, VmaAllocation heapAllocation, uint64_t offset, const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
-        pixelFormat = desc.format;
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
+        pixelFormat          = desc.format;
         vkFormat    = FromPixelFormat(desc.format);
         if (vkFormat == VK_FORMAT_UNDEFINED || heapAllocation == VK_NULL_HANDLE) {
             LOG_E(TAG, "invalid aliased image format or heap allocation");

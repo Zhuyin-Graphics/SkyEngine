@@ -28,9 +28,6 @@ namespace sky::aurora {
 
         void Begin() override;
         void End() override;
-        void PipelineBarrier(const BarrierInfo &info) override;
-
-        std::unique_ptr<BlitEncoder> CreateBlitEncoder() override;
 
         ID3D12GraphicsCommandList *GetNativeHandle() const
         {
@@ -42,7 +39,6 @@ namespace sky::aurora {
         }
 
         // Each command buffer owns its allocator; reset only this buffer's.
-        void               ResetAllocator();
         GpuOperationResult TryResetAllocator() noexcept;
         HRESULT            BeginAfterPoolReset(bool requireExtended = false) noexcept;
         HRESULT            EndChecked() noexcept;
@@ -70,7 +66,6 @@ namespace sky::aurora {
         ~D3D12CommandPool() override;
 
         bool                                         Init() override;
-        void                                         Reset() override;
         GpuOperationResult                           TryReset() noexcept override;
         CommandBuffer                               *Allocate() override;
         std::variant<GpuError, D3D12CommandBuffer *> AllocateChecked(bool requireExtended = false);

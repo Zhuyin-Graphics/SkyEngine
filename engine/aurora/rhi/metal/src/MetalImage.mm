@@ -137,12 +137,13 @@ namespace sky::aurora {
             return false;
         }
 
-        texture = (__bridge_retained void *)nativeTexture;
-        owned   = true;
+        texture              = (__bridge_retained void *)nativeTexture;
+        owned                = true;
+        descriptor.debugName = nullptr;
 
 #if SKY_ENABLE_RESOURCE_NAME
-        if (desc.name != nullptr) {
-            [nativeTexture setLabel:[NSString stringWithUTF8String:desc.name]];
+        if (desc.debugName != nullptr) {
+            [nativeTexture setLabel:[NSString stringWithUTF8String:desc.debugName]];
         }
 #endif
 
@@ -156,11 +157,9 @@ namespace sky::aurora {
             LOG_E(TAG, "invalid Metal device or heap for aliased image creation");
             return false;
         }
-        descriptor        = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
-        this->pixelFormat = desc.format;
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
+        this->pixelFormat    = desc.format;
         this->mipLevels   = desc.mipLevels;
         this->arrayLayers = desc.arrayLayers;
 

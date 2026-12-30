@@ -2,9 +2,11 @@
 
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <aurora/rdg/GraphIntervalSet.h>
+#include <core/environment/Singleton.h>
 #include <core/memory/Memory.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <tuple>
@@ -1355,10 +1357,29 @@ namespace sky::aurora {
         };
     } // namespace
 
+    namespace rdg_detail {
+        // Cross-DLL process-wide invocation counter stored in Environment so host tests observe DLL compiles.
+        class AnalyzeFrameGraphCounter final : public Singleton<AnalyzeFrameGraphCounter> {
+        public:
+            std::atomic<uint64_t> count{0};
+
+        private:
+            friend class Singleton<AnalyzeFrameGraphCounter>;
+            AnalyzeFrameGraphCounter() = default;
+        };
+    } // namespace rdg_detail
+
     FrameGraphAnalysisResult AnalyzeFrameGraph(const FrozenFrameGraph &graph) noexcept
     {
         SKY_MEM_TAG_SCOPE(MemoryTag::AuroraRDG);
+        rdg_detail::AnalyzeFrameGraphCounter::Get()->count.fetch_add(1u, std::memory_order_relaxed);
         return FrameGraphAnalyzer(graph).Analyze();
+    }
+
+    uint64_t GetAnalyzeFrameGraphInvocationCount() noexcept
+    {
+        const auto *counter = rdg_detail::AnalyzeFrameGraphCounter::TryGet();
+        return counter != nullptr ? counter->count.load(std::memory_order_relaxed) : 0u;
     }
 
 } // namespace sky::aurora

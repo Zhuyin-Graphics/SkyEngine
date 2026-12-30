@@ -10,19 +10,6 @@
 #include <set>
 
 namespace sky::aurora {
-    bool Shader::PackUniformData(uint32_t                                                 set,
-                                 uint32_t                                                 binding,
-                                 std::span<const std::pair<std::string, ShaderDataValue>> values,
-                                 std::vector<std::byte>                                  &bytes,
-                                 std::string                                             &error) const
-    {
-        ShaderCpuSchema        cpu;
-        std::vector<std::byte> source;
-        if (!BuildShaderDataSchema(values, cpu, source, error))
-            return false;
-        const auto plan = GetUniformPlan(set, binding, cpu, error);
-        return plan && EncodeShaderUniform(*plan, source, bytes, error);
-    }
     bool Shader::InitParameterTable(const Descriptor &desc, std::string &error)
     {
         const auto &first      = desc.ps ? desc.vs->GetArtifact() : desc.cs->GetArtifact();
@@ -31,34 +18,6 @@ namespace sky::aurora {
             generation ^= desc.ps->GetArtifact()->artifactId + 0x9e3779b97f4a7c15ull + (generation << 6) + (generation >> 2);
         generation ^= ShaderReflectionFingerprint(GetReflection());
         return BuildShaderParameterTable(GetReflection(), generation ? generation : 1, desc.parameterAliases, parameters, error);
-    }
-
-    std::shared_ptr<const UniformUploadPlan>
-    Shader::GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, std::string &error) const
-    {
-        return GetUniformPlan(set, binding, cpu, 0, error);
-    }
-
-    std::shared_ptr<const UniformUploadPlan>
-    Shader::GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, uint64_t cpuFingerprint, std::string &error) const
-    {
-        const uint64_t  fingerprint = cpuFingerprint ? cpuFingerprint : ShaderCpuSchemaFingerprint(cpu);
-        std::lock_guard lock(uniformPlanMutex);
-        for (const auto &entry : uniformPlans)
-            if (entry.set == set && entry.binding == binding && entry.fingerprint == fingerprint)
-                return entry.plan;
-        const auto &blocks = GetReflection().blocks;
-        const auto  block  = std::find_if(blocks.begin(), blocks.end(), [&](const auto &item) { return item.set == set && item.binding == binding; });
-        if (block == blocks.end()) {
-            error = "Uniform block is absent from this shader version";
-            return {};
-        }
-        UniformUploadPlan plan;
-        if (!BuildUniformUploadPlan(cpu, *block, parameters.generation, plan, error))
-            return {};
-        auto result = std::make_shared<const UniformUploadPlan>(std::move(plan));
-        uniformPlans.push_back({set, binding, fingerprint, result});
-        return result;
     }
 
     bool ShaderFunction::InitArtifact(const Descriptor &desc, API backend, std::string &error)
@@ -81,13 +40,6 @@ namespace sky::aurora {
             (!desc.entry.empty() && desc.entry != input.identity.nativeEntry)) {
             error = "Shader artifact target, platform, stage or native entry does not match the device request";
             return false;
-        }
-        if (desc.data) {
-            auto *binary = desc.data->GetBinaryData();
-            if (!binary || binary->Size() != input.data.size() || std::memcmp(binary->Data(), input.data.data(), input.data.size()) != 0) {
-                error = "Separate shader payload does not match its artifact";
-                return false;
-            }
         }
         artifact = std::make_shared<const ShaderStageArtifact>(input);
         return true;

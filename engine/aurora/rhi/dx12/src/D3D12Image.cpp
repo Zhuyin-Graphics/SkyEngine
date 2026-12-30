@@ -44,10 +44,8 @@ namespace sky::aurora {
 
     bool D3D12Image::Init(const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
         pixelFormat = desc.format;
         mipLevels   = desc.mipLevels;
         imageType   = desc.imageType;
@@ -110,9 +108,9 @@ namespace sky::aurora {
         }
 
 #if SKY_ENABLE_RESOURCE_NAME
-        if (desc.name != nullptr && resource) {
+        if (desc.debugName != nullptr && resource) {
             std::wstring wideName;
-            for (const char *c = desc.name; *c != '\0'; ++c) {
+            for (const char *c = desc.debugName; *c != '\0'; ++c) {
                 wideName.push_back(static_cast<wchar_t>(*c));
             }
             resource->SetName(wideName.c_str());
@@ -124,10 +122,8 @@ namespace sky::aurora {
 
     bool D3D12Image::InitAliased(TransientMemoryHeap &heap, D3D12MA::Allocation *heapAllocation, uint64_t offset, const Descriptor &desc)
     {
-        descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = nullptr;
-#endif
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
         pixelFormat = desc.format;
         mipLevels   = desc.mipLevels;
         imageType   = desc.imageType;

@@ -13,7 +13,6 @@
 
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
-#include <core/async/ThreadPool.h>
 
 #include <D3D12MemAlloc.h>
 #include <array>
@@ -35,15 +34,6 @@ namespace sky::aurora {
     class D3D12Device;
     class D3D12Instance;
 
-    struct D3D12Context : ThreadContext {
-        D3D12Context(D3D12Device &dev, QueueType queue);
-
-        void OnAttach(uint32_t threadIndex) override;
-        void OnDetach() override;
-
-        D3D12Device                      &device;
-        std::unique_ptr<D3D12CommandPool> pool;
-    };
     class D3D12Device : public Device {
     public:
         explicit D3D12Device(D3D12Instance &inst);
@@ -59,8 +49,6 @@ namespace sky::aurora {
 
         ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
         Shader           *CreateShader(const Shader::Descriptor &desc) override;
-        GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &desc) override;
-        ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &desc) override;
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 

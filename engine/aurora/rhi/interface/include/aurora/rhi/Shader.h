@@ -8,34 +8,14 @@
 #include <aurora/rhi/Image.h>
 #include <aurora/rhi/ShaderArtifact.h>
 #include <aurora/rhi/ShaderParameters.h>
-#include <core/archive/BinaryData.h>
 #include <core/template/ReferenceObject.h>
 
-#include <map>
-#include <mutex>
 #include <string>
-#include <tuple>
+#include <vector>
 
 namespace sky::aurora {
 
     class Device;
-
-    struct ShaderDataProvider : RefObject {
-        ShaderDataProvider()           = default;
-        ~ShaderDataProvider() override = default;
-        virtual BinaryData *GetBinaryData() const noexcept
-        {
-            return nullptr;
-        }
-    };
-
-    struct ShaderBinaryProvider : ShaderDataProvider {
-        BinaryDataPtr binaryData;
-        BinaryData   *GetBinaryData() const noexcept override
-        {
-            return binaryData.Get();
-        }
-    };
 
     class ShaderFunction : public RefObject {
     public:
@@ -44,10 +24,9 @@ namespace sky::aurora {
             return nullptr;
         }
         struct Descriptor {
-            ShaderStageFlagBit             stage;
-            CounterPtr<ShaderDataProvider> data;
-            std::string                    entry;
-            ShaderStageArtifactPtr         artifact;
+            ShaderStageFlagBit     stage;
+            std::string            entry;
+            ShaderStageArtifactPtr artifact;
         };
         ShaderFunction()           = default;
         ~ShaderFunction() override = default;
@@ -100,15 +79,6 @@ namespace sky::aurora {
         {
             return parameters;
         }
-        std::shared_ptr<const UniformUploadPlan> GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, std::string &error) const;
-        // cpuFingerprint must equal ShaderCpuSchemaFingerprint(cpu) when nonzero (immutable static schemas).
-        std::shared_ptr<const UniformUploadPlan>
-             GetUniformPlan(uint32_t set, uint32_t binding, const ShaderCpuSchema &cpu, uint64_t cpuFingerprint, std::string &error) const;
-        bool PackUniformData(uint32_t                                                 set,
-                             uint32_t                                                 binding,
-                             std::span<const std::pair<std::string, ShaderDataValue>> values,
-                             std::vector<std::byte>                                  &bytes,
-                             std::string                                             &error) const;
 
         struct Descriptor {
             union {
@@ -139,17 +109,10 @@ namespace sky::aurora {
         }
 
     protected:
-        struct CachedUniformPlan {
-            uint32_t                                 set = 0, binding = 0;
-            uint64_t                                 fingerprint = 0;
-            std::shared_ptr<const UniformUploadPlan> plan;
-        };
-        bool                           InitParameterTable(const Descriptor &desc, std::string &error);
-        ShaderSpecialization           specialization;
-        ShaderParameterTable           parameters;
-        mutable std::mutex             uniformPlanMutex;
-        mutable std::vector<CachedUniformPlan> uniformPlans;
-        uint64_t                       uniqueId = 0;
+        bool                 InitParameterTable(const Descriptor &desc, std::string &error);
+        ShaderSpecialization specialization;
+        ShaderParameterTable parameters;
+        uint64_t             uniqueId = 0;
     };
     using ShaderPtr = CounterPtr<Shader>;
 

@@ -1,7 +1,10 @@
 #include "VulkanSync.h"
 
+#include <VulkanBuffer.h>
 #include <VulkanDevice.h>
+#include <VulkanImage.h>
 #include <core/template/SmallVector.h>
+#include <rdg/VulkanRenderBackend.h>
 
 namespace sky::aurora {
     namespace {
@@ -386,6 +389,52 @@ namespace sky::aurora {
         }
 
         return fn.vkQueueSubmit(queue, 1u, &submit1, fence);
+    }
+
+    void RecordVulkanQfotAcquires(const VulkanDevice                         &device,
+                                  VkCommandBuffer                             cmd,
+                                  uint32_t                                    transferFamily,
+                                  uint32_t                                    gfxFamily,
+                                  std::span<const VulkanPendingBufferAcquire> bufAcquires,
+                                  std::span<const VulkanPendingImageAcquire>  imgAcquires) noexcept
+    {
+        SmallVector<VkBufferMemoryBarrier2, 8> bbs;
+        SmallVector<VkImageMemoryBarrier2, 8>  ibs;
+        bbs.reserve(bufAcquires.size());
+        ibs.reserve(imgAcquires.size());
+        for (const auto &ba : bufAcquires) {
+            VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            bb.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
+            bb.srcAccessMask       = VK_ACCESS_2_NONE;
+            bb.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            bb.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            bb.srcQueueFamilyIndex = transferFamily;
+            bb.dstQueueFamilyIndex = gfxFamily;
+            bb.buffer              = static_cast<VulkanBuffer *>(ba.buffer.Get())->GetNativeHandle();
+            bb.offset              = ba.offset;
+            bb.size                = ba.size;
+            bbs.push_back(bb);
+        }
+        for (const auto &ia : imgAcquires) {
+            VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
+            ib.srcAccessMask       = VK_ACCESS_2_NONE;
+            ib.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            ib.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            ib.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ib.newLayout           = ia.newLayout;
+            ib.srcQueueFamilyIndex = transferFamily;
+            ib.dstQueueFamilyIndex = gfxFamily;
+            ib.image               = static_cast<VulkanImage *>(ia.image.Get())->GetNativeHandle();
+            ib.subresourceRange    = {ia.aspect, ia.mipLevel, 1u, ia.arrayLayer, 1u};
+            ibs.push_back(ib);
+        }
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.bufferMemoryBarrierCount = static_cast<uint32_t>(bbs.size());
+        dep.pBufferMemoryBarriers    = bbs.empty() ? nullptr : bbs.data();
+        dep.imageMemoryBarrierCount  = static_cast<uint32_t>(ibs.size());
+        dep.pImageMemoryBarriers     = ibs.empty() ? nullptr : ibs.data();
+        VulkanSync::CmdPipelineBarrier(device, cmd, dep);
     }
 
 } // namespace sky::aurora

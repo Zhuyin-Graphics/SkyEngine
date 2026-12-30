@@ -125,12 +125,9 @@ namespace sky::aurora {
         PFN_vkCreateDescriptorPool            vkCreateDescriptorPool            = nullptr;
         PFN_vkDestroyDescriptorPool           vkDestroyDescriptorPool           = nullptr;
         PFN_vkResetDescriptorPool             vkResetDescriptorPool             = nullptr;
-        PFN_vkAllocateDescriptorSets          vkAllocateDescriptorSets          = nullptr;
-        PFN_vkFreeDescriptorSets              vkFreeDescriptorSets              = nullptr;
-        PFN_vkUpdateDescriptorSets            vkUpdateDescriptorSets            = nullptr;
-        PFN_vkCreateDescriptorUpdateTemplate  vkCreateDescriptorUpdateTemplate  = nullptr;
-        PFN_vkDestroyDescriptorUpdateTemplate vkDestroyDescriptorUpdateTemplate = nullptr;
-        PFN_vkUpdateDescriptorSetWithTemplate vkUpdateDescriptorSetWithTemplate = nullptr;
+        PFN_vkAllocateDescriptorSets     vkAllocateDescriptorSets     = nullptr;
+        PFN_vkFreeDescriptorSets         vkFreeDescriptorSets         = nullptr;
+        PFN_vkUpdateDescriptorSets       vkUpdateDescriptorSets       = nullptr;
 
         // push constants
         PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;

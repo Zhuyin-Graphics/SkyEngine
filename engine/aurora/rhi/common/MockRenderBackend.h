@@ -6,6 +6,7 @@
 #include <common/BindlessSlotTable.h>
 #include <common/PagedHandleTable.h>
 #include <common/TimelineRegistry.h>
+#include <common/TimelineRingAllocator.h>
 
 #include <atomic>
 #include <cstdint>
@@ -250,8 +251,6 @@ namespace sky::aurora {
 
         struct MockUploadRingSpan {
             uint64_t id            = 0;
-            uint64_t startOffset   = 0;
-            uint64_t endOffset     = 0;
             uint64_t timelineValue = 0;
             bool     released      = false;
         };
@@ -295,7 +294,6 @@ namespace sky::aurora {
         FrameError                MakeDeviceLostError() const;
         void                      ApplyCapabilityOverrides() noexcept;
         void                      ReclaimUploadRingLocked() noexcept;
-        std::optional<uint64_t>   TryPlaceUploadRingLocked(uint64_t size, uint64_t alignment) const noexcept;
         uint64_t                  GetMockStorageCapBytes() const noexcept;
         void                      InvokeUploadNotify() noexcept;
         std::optional<FrameError> ClaimSurfaceOwner(MockSurface &surf, TimelineId contextTimeline) const noexcept;
@@ -338,9 +336,7 @@ namespace sky::aurora {
         std::mutex                                           uploadStagingMutex;
         std::shared_ptr<std::vector<uint8_t>>                uploadRingStorage;
         uint64_t                                             uploadRingBaseOffset = 0u;
-        uint64_t                                             uploadRingCapacity   = 0u;
-        uint64_t                                             uploadRingHead       = 0u;
-        uint64_t                                             uploadRingTail       = 0u;
+        TimelineRingAllocator                                uploadRing;
         uint64_t                                             nextStagingToken     = 1u;
         uint64_t                                             nextRingSpanId       = 1u;
         std::deque<MockUploadRingSpan>                       uploadRingSpans;

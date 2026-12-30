@@ -22,8 +22,6 @@ namespace sky::aurora {
         MetalRenderBackend(const MetalRenderBackend &)            = delete;
         MetalRenderBackend &operator=(const MetalRenderBackend &) = delete;
 
-        FrameOperationResult UnregisterBindless(BindlessHandle handle) noexcept override;
-
         Semaphore *GetUploadSemaphore() const noexcept
         {
             return uploadSemaphore.Get();
@@ -31,11 +29,11 @@ namespace sky::aurora {
         uint64_t GetPendingCopyQueueUploadValue() const noexcept;
         bool     IsBindlessEnabled() const noexcept
         {
-            return bindlessEnabled;
+            return GetCapabilities().bindless != BindlessCapability::NONE;
         }
         bool IsResidencySetEnabled() const noexcept
         {
-            return residencySetEnabled;
+            return GetCapabilities().supportsResidencySet;
         }
 
     protected:
@@ -45,6 +43,8 @@ namespace sky::aurora {
         FrameOperationResult SubmitNativeUploads(std::span<const ResolvedUploadCommand> commands,
                                                  const UploadRoutingDecision           &routing,
                                                  uint64_t                               uploadValue) noexcept override;
+        FrameOperationResult OnBeginRetireBindless(BindlessHandle handle) noexcept override;
+        void                 OnFinishRetireBindless(BindlessHandle handle) noexcept override;
         void                 OnWaitIdle() noexcept override;
 
     private:
@@ -52,10 +52,7 @@ namespace sky::aurora {
 
         MetalDevice                 &metalDevice;
         std::shared_ptr<UploadRelay> uploadRelay;
-        std::shared_ptr<uint8_t>     bindlessRetireAlive;
         SemaphorePtr                 uploadSemaphore;
-        bool                         bindlessEnabled         = false;
-        bool                         residencySetEnabled     = false;
         bool                         lastUploadUsedCopyQueue = false;
         uint64_t                     lastUploadEventValue    = 0u;
         std::atomic_uint64_t         lastCopyQueueUploadValue{0u};

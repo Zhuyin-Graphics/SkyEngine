@@ -1,7 +1,6 @@
 #pragma once
 
 #include <common/RhiRenderBackendBase.h>
-#include <core/platform/Platform.h>
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -12,15 +11,8 @@
 #include <span>
 #include <variant>
 
-#ifdef Aurora_DX12_EXPORTS
-    #define AURORA_DX12_FRAME_API SKY_EXPORT
-#else
-    #define AURORA_DX12_FRAME_API SKY_IMPORT
-#endif
-
 namespace sky::aurora {
     class D3D12Device;
-    class D3D12FrameContext;
     class D3D12Queue;
     struct BindingGroupCacheKey;
 
@@ -55,11 +47,6 @@ namespace sky::aurora {
         explicit D3D12RenderBackend(D3D12Device &device);
         ~D3D12RenderBackend() override;
 
-        // Dispatches to the owning D3D12FrameContext encoded in slot.generation.
-        AURORA_DX12_FRAME_API D3D12DescriptorAllocation AllocateDescriptors(BackendFrameSlot slot, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count);
-
-        FrameOperationResult UnregisterBindless(BindlessHandle handle) noexcept override;
-
         // Internal device services consumed by D3D12FrameContext and compiler modules.
         bool                                            UsesUnifiedHeaps() const noexcept;
         uint32_t                                        GetRegion2Capacity() const noexcept;
@@ -74,10 +61,6 @@ namespace sky::aurora {
         void                        FreeUnifiedTransientSamplers(uint32_t base, uint32_t count) noexcept;
         void                        InsertGraphicsWaitForCopyUploads(D3D12Queue *graphicsQueue) noexcept;
         std::shared_ptr<std::mutex> GetTrackedStateMutex() const noexcept;
-        void                        RegisterFrameContext(uint16_t contextTag, D3D12FrameContext *context);
-        void                        UnregisterFrameContext(uint16_t contextTag) noexcept;
-        void                        RegisterInternalUploadPageHandle(BufferHandle handle) noexcept;
-        bool                        IsInternalUploadPage(BufferHandle handle) const noexcept;
 
     private:
         bool InitBackend(const RenderBackendInit &init) override;
@@ -86,6 +69,8 @@ namespace sky::aurora {
         FrameOperationResult SubmitNativeUploads(std::span<const ResolvedUploadCommand> commands,
                                                  const UploadRoutingDecision           &routing,
                                                  uint64_t                               uploadValue) noexcept override;
+        FrameOperationResult OnBeginRetireBindless(BindlessHandle handle) noexcept override;
+        void                 OnFinishRetireBindless(BindlessHandle handle) noexcept override;
         void                 OnWaitIdle() noexcept override;
 
         struct State;

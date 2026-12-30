@@ -21,9 +21,6 @@ namespace sky::aurora {
         void          Begin() override;
         void          End() override;
         const Device *GetDevice() const noexcept override;
-        void          PipelineBarrier(const BarrierInfo &info) override;
-
-        std::unique_ptr<BlitEncoder> CreateBlitEncoder() override;
 
         VkCommandBuffer GetNativeHandle() const
         {
@@ -45,7 +42,6 @@ namespace sky::aurora {
         ~VulkanCommandPool() override;
 
         bool               Init() override;
-        void               Reset() override;
         GpuOperationResult TryReset() noexcept override;
         CommandBuffer     *Allocate() override;
 

@@ -11,7 +11,6 @@
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/Device.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Image.h>
 #include <aurora/rhi/Queue.h>
 #include <aurora/rhi/SubmissionResult.h>
@@ -128,10 +127,10 @@ namespace sky::aurora {
         concept HasCreateDescriptorHeap = requires { &T::CreateDescriptorHeap; };
 
         template <typename T>
-        concept HasBlitImage = requires { &T::BlitImage; };
+        concept HasCreateBlitEncoder = requires { &T::CreateBlitEncoder; };
 
         template <typename T>
-        concept HasResolveImage = requires { &T::ResolveImage; };
+        concept HasPipelineBarrier = requires { &T::PipelineBarrier; };
 
         template <typename T>
         concept HasCreateGraphicsEncoder = requires { &T::CreateGraphicsEncoder; };
@@ -267,18 +266,6 @@ namespace sky::aurora {
         };
 
         template <typename T>
-        concept HasMinimalBlitEncoderApi = requires(
-            T                                  &enc,
-            Buffer                             *srcBuf,
-            Buffer                             *dstBuf,
-            Image                              *img,
-            const std::vector<BufferImageCopy> &regions) {
-            { enc.CopyBuffer(srcBuf, dstBuf, uint64_t{64}, uint64_t{0}, uint64_t{0}) } -> std::same_as<void>;
-            { enc.CopyBufferToImage(srcBuf, img, regions) } -> std::same_as<void>;
-            { enc.CopyImageToBuffer(img, dstBuf, regions) } -> std::same_as<void>;
-        };
-
-        template <typename T>
         concept HasSimplifiedDeviceApi = requires(T &dev, const T &cdev, const RenderBackendInit &init) {
             { dev.CreateRenderBackend(init) } -> std::same_as<std::variant<FrameError, std::unique_ptr<IRenderBackend>>>;
             { cdev.GetAPI() } -> std::same_as<API>;
@@ -380,14 +367,13 @@ namespace sky::aurora {
         static_assert(!HasCustomPassesField<FrameGraphTelemetry>);
         static_assert(HasTelemetryCoreFields<FrameGraphTelemetry>);
 
-        // 8. Legacy direct-mode RHI APIs are removed while minimal BlitEncoder copies remain.
+        // 8. Legacy direct-mode RHI APIs (including BlitEncoder and PipelineBarrier) are removed.
         static_assert(HasSimplifiedDeviceApi<Device>);
         static_assert(!HasCreateDirectFrameContext<Device>);
         static_assert(!HasCreateResourceGroup<Device>);
         static_assert(!HasCreateDescriptorHeap<Device>);
-        static_assert(HasMinimalBlitEncoderApi<BlitEncoder>);
-        static_assert(!HasBlitImage<BlitEncoder>);
-        static_assert(!HasResolveImage<BlitEncoder>);
+        static_assert(!HasCreateBlitEncoder<CommandBuffer>);
+        static_assert(!HasPipelineBarrier<CommandBuffer>);
         static_assert(!HasCreateGraphicsEncoder<CommandBuffer>);
         static_assert(!HasCreateComputeEncoder<CommandBuffer>);
         static_assert(!HasQueueUploadBuffer<Queue>);

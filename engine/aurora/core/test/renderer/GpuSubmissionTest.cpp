@@ -1,5 +1,9 @@
 #include "GpuTestSupport.h"
 #include "prepare/ScenePrepareScheduler.h"
+#include <D3D12Buffer.h>
+#include <D3D12CommandPool.h>
+#include <D3D12Device.h>
+#include <VulkanBuffer.h>
 #include <VulkanDevice.h>
 #include <aurora/rhi/Instance.h>
 #include <aurora/rhi/Shader.h>
@@ -34,13 +38,32 @@ namespace {
         Device *device = nullptr;
         Queue  *queue  = nullptr;
     };
+
+    void RecordNativeBufferCopy(Device *device, CommandBuffer *command, Buffer *src, Buffer *dst, uint64_t size)
+    {
+        if (device->GetAPI() == API::VULKAN) {
+            const VkBufferCopy region{0, 0, size};
+            static_cast<VulkanDevice *>(device)->GetDeviceFn().vkCmdCopyBuffer(
+                static_cast<VulkanCommandBuffer *>(command)->GetNativeHandle(),
+                static_cast<VulkanBuffer *>(src)->GetNativeHandle(),
+                static_cast<VulkanBuffer *>(dst)->GetNativeHandle(),
+                1u,
+                &region);
+            return;
+        }
+        static_cast<D3D12CommandBuffer *>(command)->GetNativeHandle()->CopyBufferRegion(
+            static_cast<D3D12Buffer *>(dst)->GetNativeHandle(),
+            0u,
+            static_cast<D3D12Buffer *>(src)->GetNativeHandle(),
+            0u,
+            size);
+    }
 } // namespace
 
-TEST_P(GpuSubmission, ShaderCreationRejectsUnownedFunctionsAndNonBinaryProviders)
+TEST_P(GpuSubmission, ShaderCreationRejectsUnownedFunctionsAndMissingArtifacts)
 {
-    CounterPtr<ShaderDataProvider> provider(new ShaderDataProvider());
-    ShaderFunctionPtr              unsupported(device->CreateShaderFunction({ShaderStageFlagBit::VS, provider, {}}));
-    EXPECT_FALSE(unsupported);
+    ShaderFunctionPtr missingArtifact(device->CreateShaderFunction({ShaderStageFlagBit::VS, "main", {}}));
+    EXPECT_FALSE(missingArtifact);
 
     ShaderFunctionPtr  function(new ShaderFunction());
     ShaderReflection   reflection;
@@ -88,8 +111,9 @@ TEST_P(GpuSubmission, PreparedOwnedPayloadsCopyInTwoOutstandingSubmissionsAndReu
         auto products = PreparePayload(round * 100);
         ASSERT_TRUE(products);
         ASSERT_EQ(products->records.size(), 2u);
+        bool    signaled = false;
         Finally drain{[&] {
-            if (gate->GetCurrentValue() < round)
+            if (!signaled)
                 gate->Signal(round);
             queue->WaitIdle();
         }};
@@ -102,13 +126,9 @@ TEST_P(GpuSubmission, PreparedOwnedPayloadsCopyInTwoOutstandingSubmissionsAndReu
             ASSERT_NE(mapped, nullptr);
             std::memcpy(mapped, bytes.data(), bytes.size());
             slot.upload->UnMap();
-            slot.pool->Reset();
+            ASSERT_TRUE(slot.pool->TryReset().Succeeded());
             slot.command->Begin();
-            {
-                auto blit = slot.command->CreateBlitEncoder();
-                ASSERT_TRUE(blit);
-                blit->CopyBuffer(slot.upload.Get(), slot.readback.Get(), 64, 0, 0);
-            }
+            RecordNativeBufferCopy(device, slot.command, slot.upload.Get(), slot.readback.Get(), 64u);
             HostReadBarrier(device, slot.command);
             slot.command->End();
             ASSERT_TRUE(slot.fence->TryReset().Succeeded());
@@ -122,6 +142,7 @@ TEST_P(GpuSubmission, PreparedOwnedPayloadsCopyInTwoOutstandingSubmissionsAndReu
         for (auto &slot : slots)
             EXPECT_EQ(slot.fence->Query().status, FenceStatus::PENDING);
         gate->Signal(round);
+        signaled = true;
         for (size_t i = 0; i < slots.size(); ++i) {
             auto &slot = slots[i];
             ASSERT_EQ(Await(*slot.fence).status, FenceStatus::SIGNALED);
@@ -178,7 +199,11 @@ TEST_P(GpuSubmission, BinarySemaphoreIgnoresSubmittedValue)
     sky::aurora::Semaphore::Descriptor desc;
     desc.type = SemaphoreType::BINARY;
     SemaphorePtr semaphore(device->CreateSema(desc));
-    FencePtr     fence(device->CreateFence({false}));
+    if (GetParam() == API::DX12) {
+        EXPECT_FALSE(semaphore);
+        return;
+    }
+    FencePtr fence(device->CreateFence({false}));
     ASSERT_TRUE(semaphore && fence);
     Finally    drain{[&] { queue->WaitIdle(); }};
     SubmitInfo signal;
@@ -273,7 +298,6 @@ TEST_F(VulkanSubmissionFault, FenceErrorsNeverBecomePendingOrSuccess)
     for (auto error : {VK_ERROR_DEVICE_LOST, VK_ERROR_UNKNOWN}) {
         injectedResult = error;
         EXPECT_EQ(fence->Query().status, FenceStatus::FAILED);
-        EXPECT_FALSE(fence->IsSignaled());
         EXPECT_FALSE(fence->TryReset().Succeeded());
         EXPECT_EQ(fence->TryReset().error.nativeCode, error);
     }

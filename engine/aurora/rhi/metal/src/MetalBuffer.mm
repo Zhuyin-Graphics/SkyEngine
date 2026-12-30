@@ -8,6 +8,8 @@
 #include <MetalDevice.h>
 #include <core/logger/Logger.h>
 
+#include <cstdint>
+
 static const char *TAG = "AuroraMetal";
 
 namespace sky::aurora {
@@ -42,18 +44,25 @@ namespace sky::aurora {
         if (@available(macOS 10.15, iOS 13.0, *)) {
             options |= MTLResourceHazardTrackingModeTracked;
         }
-        auto *nativeBuffer = [metalDevice newBufferWithLength:desc.size options:options];
+        if (desc.size > UINT64_MAX - 3u) {
+            LOG_E(TAG, "buffer size overflow on 4-byte Metal alignment, size = %llu", desc.size);
+            return false;
+        }
+        // Pad native MTLBuffer allocation to 4 bytes so macOS blit copies with 4-byte alignment never exceed backing length.
+        const uint64_t allocSize = (desc.size + 3u) & ~uint64_t(3u);
+        auto *nativeBuffer       = [metalDevice newBufferWithLength:static_cast<NSUInteger>(allocSize) options:options];
         if (nativeBuffer == nil) {
             LOG_E(TAG, "newBufferWithLength failed, size = %llu", desc.size);
             return false;
         }
 
-        buffer     = (__bridge_retained void *)nativeBuffer;
-        descriptor = desc;
+        buffer               = (__bridge_retained void *)nativeBuffer;
+        descriptor           = desc;
+        descriptor.debugName = nullptr;
 
 #if SKY_ENABLE_RESOURCE_NAME
-        if (desc.name != nullptr) {
-            [nativeBuffer setLabel:[NSString stringWithUTF8String:desc.name]];
+        if (desc.debugName != nullptr) {
+            [nativeBuffer setLabel:[NSString stringWithUTF8String:desc.debugName]];
         }
 #endif
 
@@ -74,12 +83,10 @@ namespace sky::aurora {
                 LOG_E(TAG, "MTLHeap newBufferWithLength failed, size=%llu offset=%llu", desc.size, offset);
                 return false;
             }
-            buffer     = (__bridge_retained void *)nativeBuffer;
-            owningHeap = &heap;
-            descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-            descriptor.name = nullptr;
-#endif
+            buffer               = (__bridge_retained void *)nativeBuffer;
+            owningHeap           = &heap;
+            descriptor           = desc;
+            descriptor.debugName = nullptr;
             return true;
         }
         return false;

@@ -79,10 +79,6 @@ namespace sky::aurora {
         D3D12Device                &device;
         ComPtr<ID3D12RootSignature> rootSignature;
 
-        // keep alive for the lifetime of the root signature
-        std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> rangeSets;
-        std::vector<D3D12_ROOT_PARAMETER>                parameters;
-
         struct SetRootParams {
             std::vector<D3D12RootTableBinding>   tables;
             std::vector<D3D12DynamicRootBinding> dynamicRootParams;

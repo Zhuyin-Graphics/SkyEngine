@@ -127,19 +127,6 @@ namespace sky::aurora {
         return TABLE[static_cast<uint32_t>(type)];
     }
 
-    // ---- ImageViewType ----
-    VkImageViewType FromImageViewType(ImageViewType type)
-    {
-        static const VkImageViewType TABLE[] = {
-            VK_IMAGE_VIEW_TYPE_2D,         // VIEW_2D
-            VK_IMAGE_VIEW_TYPE_2D_ARRAY,   // VIEW_2D_ARRAY
-            VK_IMAGE_VIEW_TYPE_CUBE,       // VIEW_CUBE
-            VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, // VIEW_CUBE_ARRAY
-            VK_IMAGE_VIEW_TYPE_3D,         // VIEW_3D
-        };
-        return TABLE[static_cast<uint32_t>(type)];
-    }
-
     // ---- Filter ----
     VkFilter FromFilter(Filter filter)
     {
@@ -220,12 +207,6 @@ namespace sky::aurora {
         return res;
     }
 
-    // ---- IndexType ----
-    VkIndexType FromIndexType(IndexType type)
-    {
-        return type == IndexType::U16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-    }
-
     // ---- LoadOp / StoreOp ----
     VkAttachmentLoadOp FromLoadOp(LoadOp op)
     {
@@ -257,12 +238,6 @@ namespace sky::aurora {
         case ShaderResourceType::END: break;
         }
         return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    }
-
-    // ---- VertexInputRate ----
-    VkVertexInputRate FromVertexInputRate(VertexInputRate rate)
-    {
-        return rate == VertexInputRate::PER_INSTANCE ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
     }
 
     // ---- ShaderStage ----
@@ -399,46 +374,6 @@ namespace sky::aurora {
         return res;
     }
 
-    // ---- PipelineStageFlags ----
-    VkPipelineStageFlags FromPipelineStageFlags(const PipelineStageFlags &flags)
-    {
-        VkPipelineStageFlags res = 0;
-        if (flags & PipelineStageBit::TOP) {
-            res |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        }
-        if (flags & PipelineStageBit::DRAW_INDIRECT) {
-            res |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-        }
-        if (flags & PipelineStageBit::VERTEX_INPUT) {
-            res |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-        }
-        if (flags & PipelineStageBit::VERTEX_SHADER) {
-            res |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-        }
-        if (flags & PipelineStageBit::FRAGMENT_SHADER) {
-            res |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        }
-        if (flags & PipelineStageBit::EARLY_FRAGMENT) {
-            res |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        }
-        if (flags & PipelineStageBit::LATE_FRAGMENT) {
-            res |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        }
-        if (flags & PipelineStageBit::COLOR_OUTPUT) {
-            res |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        }
-        if (flags & PipelineStageBit::COMPUTE_SHADER) {
-            res |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        }
-        if (flags & PipelineStageBit::TRANSFER) {
-            res |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-        }
-        if (flags & PipelineStageBit::BOTTOM) {
-            res |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-        }
-        return res;
-    }
-
     // ---- StencilState ----
     VkStencilOpState FromStencilState(const StencilState &state)
     {
@@ -451,45 +386,6 @@ namespace sky::aurora {
         ret.writeMask        = state.writeMask;
         ret.reference        = state.reference;
         return ret;
-    }
-
-    // ---- QueryType ----
-    VkQueryType FromQueryType(QueryType type)
-    {
-        switch (type) {
-        case QueryType::PIPELINE_STATISTICS: return VK_QUERY_TYPE_PIPELINE_STATISTICS;
-        case QueryType::TIME_STAMP: return VK_QUERY_TYPE_TIMESTAMP;
-        case QueryType::OCCLUSION: return VK_QUERY_TYPE_OCCLUSION;
-        default: return VK_QUERY_TYPE_MAX_ENUM;
-        }
-    }
-
-    // ---- QueryPipelineStatisticFlags ----
-    VkQueryPipelineStatisticFlags FromPipelineStatisticFlags(const PipelineStatisticFlags &flags)
-    {
-        VkQueryPipelineStatisticFlags res = 0;
-        if (flags & PipelineStatisticFlagBits::IA_VERTICES) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::IA_PRIMITIVES) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::VS_INVOCATIONS) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::FS_INVOCATIONS) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::CLIP_INVOCATIONS) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::CLIP_PRIMITIVES) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT;
-        }
-        if (flags & PipelineStatisticFlagBits::CS_INVOCATIONS) {
-            res |= VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
-        }
-        return res;
     }
 
     // ---- PipelineStageFlags2 (sync2) ----
@@ -532,46 +428,6 @@ namespace sky::aurora {
         return res;
     }
 
-    // ---- AccessFlags2 ----
-    VkAccessFlags2 FromAccessFlags2(const AccessFlags &flags)
-    {
-        VkAccessFlags2 res = 0;
-        if (flags & AccessFlagBit::INDIRECT_BUFFER) {
-            res |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
-        }
-        if (flags & AccessFlagBit::INDEX_BUFFER) {
-            res |= VK_ACCESS_2_INDEX_READ_BIT;
-        }
-        if (flags & AccessFlagBit::VERTEX_BUFFER) {
-            res |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
-        }
-        if (flags & AccessFlagBit::CBV) {
-            res |= VK_ACCESS_2_UNIFORM_READ_BIT;
-        }
-        if (flags & AccessFlagBit::SRV) {
-            res |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        }
-        if (flags & AccessFlagBit::UAV) {
-            res |= (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        }
-        if (flags & AccessFlagBit::RTV) {
-            res |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-        }
-        if (flags & AccessFlagBit::DSV) {
-            res |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        }
-        if (flags & AccessFlagBit::DSV_READ) {
-            res |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-        }
-        if (flags & AccessFlagBit::COPY_SRC) {
-            res |= VK_ACCESS_2_TRANSFER_READ_BIT;
-        }
-        if (flags & AccessFlagBit::COPY_DST) {
-            res |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        }
-        return res;
-    }
-
     // ---- ImageLayout ----
     VkImageLayout FromImageLayout(ImageLayout layout)
     {
@@ -585,8 +441,6 @@ namespace sky::aurora {
         case ImageLayout::TRANSFER_SRC: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         case ImageLayout::TRANSFER_DST: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         case ImageLayout::PRESENT: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        case ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT: return VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
-        case ImageLayout::FEEDBACK_LOOP: return VK_IMAGE_LAYOUT_GENERAL;
         default: return VK_IMAGE_LAYOUT_UNDEFINED;
         }
     }
@@ -604,12 +458,6 @@ namespace sky::aurora {
             return depthOnly ? VK_IMAGE_ASPECT_DEPTH_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
         default: return VK_IMAGE_ASPECT_COLOR_BIT;
         }
-    }
-
-    VkImageAspectFlags InferAspectFromLayout(ImageLayout layout, VkFormat format)
-    {
-        (void)layout;
-        return InferImageAspectFlags(format, false);
     }
 
     VkImageCreateInfo BuildVkImageCreateInfo(const Image::Descriptor &desc, VkFormat vkFormat, VkImageCreateFlags extraFlags)
@@ -633,12 +481,6 @@ namespace sky::aurora {
             imageCI.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         }
         return imageCI;
-    }
-
-    // ---- ImageSubresourceLayers ----
-    VkImageSubresourceLayers FromImageSubRangeLayers(const ImageSubRangeLayers &range)
-    {
-        return VkImageSubresourceLayers{FromAspectFlags(range.aspectMask), range.level, range.baseLayer, range.layers};
     }
 
 } // namespace sky::aurora

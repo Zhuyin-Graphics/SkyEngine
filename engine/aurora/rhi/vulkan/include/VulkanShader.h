@@ -15,13 +15,6 @@ namespace sky::aurora {
 
     class VulkanDevice;
 
-    // Packed descriptor write slot (union of buffer/image info). The per-set
-    // VkDescriptorUpdateTemplate reads these with a fixed stride.
-    union DescriptorWriteInfo {
-        VkDescriptorBufferInfo buffer;
-        VkDescriptorImageInfo  image;
-    };
-
     class VulkanShaderFunction : public ShaderFunction {
     public:
         explicit VulkanShaderFunction(VulkanDevice &dev);
@@ -98,10 +91,6 @@ namespace sky::aurora {
         // real set index (may contain holes). Returns VK_NULL_HANDLE if absent.
         VkDescriptorSetLayout GetDescriptorSetLayout(uint32_t set) const;
 
-        // Per-set descriptor update template (Vulkan 1.1 core), queried by real
-        // set index. Returns VK_NULL_HANDLE if absent or creation failed.
-        VkDescriptorUpdateTemplate GetDescriptorUpdateTemplate(uint32_t set) const;
-
         // Canonical descriptor-set layout fingerprint for cross-frame BindingGroupCache keys.
         uint64_t GetSetLayoutFingerprint(uint32_t set) const noexcept;
 
@@ -109,19 +98,17 @@ namespace sky::aurora {
         bool              CreatePipelineLayout();
         VulkanBindingPlan bindingPlan;
 
-        VulkanDevice                                  &device;
-        CounterPtr<VulkanShaderFunction>               vertexFunction;
-        CounterPtr<VulkanShaderFunction>               fragmentFunction;
-        CounterPtr<VulkanShaderFunction>               computeFunction;
-        ShaderReflection                               reflection;
-        ShaderSpecialization                           specialization;
-        std::map<uint32_t, VkDescriptorSetLayout>      descriptorSetLayouts;      // set index -> layout
-        std::map<uint32_t, VkDescriptorUpdateTemplate> descriptorUpdateTemplates; // set index -> template
-        std::map<uint32_t, uint64_t>                   setLayoutFingerprints;     // set index -> layout hash
-        VkPipelineLayout                               layout                 = VK_NULL_HANDLE;
-        VkShaderStageFlags                             pushConstantStages     = 0;
-        uint32_t                                       pushConstantSize       = 0;
-        bool                                           hasBindlessIndexingSet = false;
+        VulkanDevice                             &device;
+        CounterPtr<VulkanShaderFunction>          vertexFunction;
+        CounterPtr<VulkanShaderFunction>          fragmentFunction;
+        CounterPtr<VulkanShaderFunction>          computeFunction;
+        ShaderReflection                          reflection;
+        std::map<uint32_t, VkDescriptorSetLayout> descriptorSetLayouts;  // set index -> layout
+        std::map<uint32_t, uint64_t>              setLayoutFingerprints; // set index -> layout hash
+        VkPipelineLayout                          layout                 = VK_NULL_HANDLE;
+        VkShaderStageFlags                        pushConstantStages     = 0;
+        uint32_t                                  pushConstantSize       = 0;
+        bool                                      hasBindlessIndexingSet = false;
     };
 
 } // namespace sky::aurora

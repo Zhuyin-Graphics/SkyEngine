@@ -42,10 +42,6 @@ namespace sky::aurora {
         {
             return image;
         }
-        VkImageView GetDefaultView() const
-        {
-            return defaultView;
-        }
         VkResult GetOrCreateView(const VulkanImageViewKey &key, VkImageView &outView);
         VkImageViewCreateInfo BuildViewCreateInfo(const VulkanImageViewKey &key) const noexcept;
         VkImageViewCreateInfo BuildDefaultViewCreateInfo(bool depthOnly = false) const noexcept;

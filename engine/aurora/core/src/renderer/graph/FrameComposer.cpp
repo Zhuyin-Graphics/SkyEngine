@@ -208,18 +208,7 @@ namespace sky::aurora {
                 return found->second->second;
             }
         }
-        BackendSamplerDesc bdesc{};
-        bdesc.magFilter        = desc.magFilter;
-        bdesc.minFilter        = desc.minFilter;
-        bdesc.mipmapMode       = desc.mipmapMode;
-        bdesc.addressModeU     = desc.addressModeU;
-        bdesc.addressModeV     = desc.addressModeV;
-        bdesc.addressModeW     = desc.addressModeW;
-        bdesc.minLod           = desc.minLod;
-        bdesc.maxLod           = desc.maxLod;
-        bdesc.maxAnisotropy    = desc.maxAnisotropy;
-        bdesc.anisotropyEnable = desc.anisotropyEnable;
-        auto created           = backend.CreateSampler(bdesc);
+        auto created = backend.CreateSampler(desc);
         if (const auto *error = std::get_if<FrameError>(&created))
             return *error;
         const auto sampler = std::get<SamplerHandle>(created);
@@ -345,16 +334,9 @@ namespace sky::aurora {
             if (const auto *slot = resources->FindTextureReadOnly(texHandle);
                 slot && slot->gpuImage.IsValid() &&
                 slot->state != ResidencyState::EVICTING && slot->state != ResidencyState::FAILED) {
-                Image::Descriptor desc{};
-                desc.imageType   = slot->desc.imageType;
-                desc.format      = slot->desc.format;
-                desc.extent      = slot->desc.extent;
-                desc.mipLevels   = slot->desc.mipLevels;
-                desc.arrayLayers = slot->desc.arrayLayers;
-                desc.samples     = slot->desc.samples;
-                desc.usage       = slot->desc.usage;
-                desc.memory      = slot->desc.memory;
-                auto imported = ImportCachedSampledImage(slot->gpuImage, desc);
+                Image::Descriptor desc = slot->desc;
+                desc.debugName         = nullptr;
+                auto imported          = ImportCachedSampledImage(slot->gpuImage, desc);
                 if (const auto *handle = std::get_if<GraphImageHandle>(&imported)) {
                     resources->RecordTextureUse(texHandle, CurrentSyncPoint());
                     return *handle;
@@ -1117,14 +1099,9 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent buffer requires device-local storage"};
         if (frameContext == nullptr)
             return FrameError{FrameErrorCode::UNSUPPORTED, "Persistent buffer tracking requires an active IFrameContext"};
-        BackendBufferDesc bdesc{};
-        bdesc.size   = desc.size;
-        bdesc.usage  = desc.usage;
-        bdesc.memory = desc.memory;
-#if SKY_ENABLE_RESOURCE_NAME
-        bdesc.debugName = (desc.name != nullptr && *desc.name != '\0') ? desc.name : nullptr;
-#endif
-        auto created = backend.CreateBuffer(bdesc);
+        BackendBufferDesc bdesc = desc;
+        bdesc.debugName         = (desc.debugName != nullptr && *desc.debugName != '\0') ? desc.debugName : nullptr;
+        auto created            = backend.CreateBuffer(bdesc);
         if (const auto *error = std::get_if<FrameError>(&created))
             return *error;
         const auto handle  = std::get<BufferHandle>(created);

@@ -17,11 +17,6 @@ namespace sky::aurora {
 
     struct MetalMSLStageExtent {
         uint32_t bufferCount = 0, textureCount = 0, samplerCount = 0;
-
-        uint32_t PushConstantSlot() const
-        {
-            return bufferCount > 0 ? bufferCount - 1 : 0;
-        }
     };
 
     struct MetalMSLBindingPlan {

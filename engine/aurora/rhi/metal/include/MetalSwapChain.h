@@ -31,9 +31,6 @@ namespace sky::aurora {
         PresentationResult     TryResize(uint32_t width, uint32_t height) noexcept override;
         PresentationResult     TryClose() noexcept override;
 
-        uint32_t AcquireNextImage(Semaphore *signalSema, Fence *fence, uint64_t timeoutNs) override;
-        void     Present(uint32_t imageIndex, uint32_t numWaitSemas, Semaphore *const *waitSemas) override;
-        void     Resize(uint32_t width, uint32_t height) override;
         Image   *GetImage(uint32_t index) const override;
         uint32_t GetImageCount() const override
         {
@@ -47,8 +44,6 @@ namespace sky::aurora {
         {
             return extent;
         }
-        SwapChainStatus GetStatus() const override;
-        Extent2D        GetSurfaceSize() const override;
 
         void *GetLayer() const
         {
@@ -75,14 +70,11 @@ namespace sky::aurora {
         MetalDevice                     &device;
         void                            *layer = nullptr; // CAMetalLayer
         std::array<Slot, IMAGE_COUNT>    slots;
-        uint32_t                         acquireCursor = 0;
-        PixelFormat                      format        = PixelFormat::BGRA8_UNORM;
-        Extent2D                         extent        = {1, 1};
+        PixelFormat                      format = PixelFormat::BGRA8_UNORM;
+        Extent2D                         extent = {1, 1};
         std::unique_ptr<DrawableRequest> request;
         uint64_t                         presentationSerial = 0;
         uint64_t                         surfaceRevision    = 1;
-        bool                             checkedProtocol    = false;
-        bool                             directProtocol     = false;
         bool                             closed             = false;
     };
 

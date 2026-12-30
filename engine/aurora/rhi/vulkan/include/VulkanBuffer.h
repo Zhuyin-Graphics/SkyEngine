@@ -59,6 +59,7 @@ namespace sky::aurora {
         }
         uint8_t *Map() override;
         void     UnMap() override;
+        void     InvalidateHostRange(uint64_t offset, uint64_t size) noexcept override;
 
     private:
         VkResult      createResult = VK_SUCCESS;

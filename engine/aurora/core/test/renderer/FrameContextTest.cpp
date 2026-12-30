@@ -13,11 +13,12 @@ namespace {
             device = gputest::AcquireSharedDevice(GetParam(), true);
             ASSERT_NE(device, nullptr);
             RenderBackendInit info{};
-            info.inflightFrames       = 2;
-            info.maxRecordingsPerSlot = 2;
             backend = CreateTestBackend(*device, info);
             ASSERT_TRUE(backend);
-            frameContext = CreateTestFrameContext(*backend, info);
+            FrameContextInit fcInfo{};
+            fcInfo.inflightFrames       = 2;
+            fcInfo.maxRecordingsPerSlot = 2;
+            frameContext = CreateTestFrameContext(*backend, fcInfo);
             ASSERT_TRUE(frameContext);
         }
         void TearDown() override
@@ -325,15 +326,18 @@ TEST_P(FrameSlots, RejectedRecordingPreservesOwnershipAndDiscardAllowsReuse)
 
 TEST_P(FrameSlots, InvalidCreationAndNullGraphCallsAreExplicit)
 {
-    RenderBackendInit badInflight{};
-    badInflight.inflightFrames = 0;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(device->CreateRenderBackend(badInflight)));
-    RenderBackendInit badRecordings{};
-    badRecordings.maxRecordingsPerSlot = 0;
-    EXPECT_TRUE(std::holds_alternative<FrameError>(device->CreateRenderBackend(badRecordings)));
+    RenderBackendInit badContexts{};
+    badContexts.maxFrameContexts = 0;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(device->CreateRenderBackend(badContexts)));
     RenderBackendInit badAliasing{};
     badAliasing.transientAliasingMode = TransientAliasingMode::END;
     EXPECT_TRUE(std::holds_alternative<FrameError>(device->CreateRenderBackend(badAliasing)));
+    FrameContextInit badInflight{};
+    badInflight.inflightFrames = 0;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(backend->CreateFrameContext(badInflight)));
+    FrameContextInit badRecordings{};
+    badRecordings.maxRecordingsPerSlot = 0;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(backend->CreateFrameContext(badRecordings)));
 
     auto begin = frameContext->BeginSlot();
     ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begin));

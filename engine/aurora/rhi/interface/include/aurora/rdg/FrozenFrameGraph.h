@@ -517,6 +517,7 @@ namespace sky::aurora {
 
     // Declaration order is semantic order; this helper does not choose native barriers or encode units.
     FrameGraphAnalysisResult AnalyzeFrameGraph(const FrozenFrameGraph &graph) noexcept;
+    uint64_t                 GetAnalyzeFrameGraphInvocationCount() noexcept;
 
     std::variant<FrameError, ResolvedRasterAttachmentView> ResolveRasterAttachmentView(const RasterAttachmentView &,
                                                                                        const Image::Descriptor &) noexcept;

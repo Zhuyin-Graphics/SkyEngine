@@ -6,47 +6,9 @@
 
 #import <Metal/Metal.h>
 #include <MetalDevice.h>
-#include <MetalEncoder.h>
-#include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/Core.h>
-#include <aurora/rhi/Image.h>
-#include <core/logger/Logger.h>
 
 namespace sky::aurora {
-
-    namespace {
-        MTLBarrierScope ScopeForBarrierInfo(const BarrierInfo &info)
-        {
-            MTLBarrierScope s = (MTLBarrierScope)0;
-            if (!info.bufferBarriers.empty() || !info.memoryBarriers.empty()) {
-                s |= MTLBarrierScopeBuffers;
-            }
-            if (!info.imageBarriers.empty() || !info.memoryBarriers.empty()) {
-                s |= MTLBarrierScopeTextures;
-            }
-            return s;
-        }
-
-        MTLRenderStages StagesForRender(const PipelineStageFlags &flags)
-        {
-            MTLRenderStages r = (MTLRenderStages)0;
-            if (flags & PipelineStageBit::VERTEX_SHADER) {
-                r |= MTLRenderStageVertex;
-            }
-            if (flags & PipelineStageBit::FRAGMENT_SHADER) {
-                r |= MTLRenderStageFragment;
-            }
-            // top/bottom/color-output etc. roll into both stages
-            if (flags &
-                (PipelineStageBit::TOP | PipelineStageBit::COLOR_OUTPUT | PipelineStageBit::EARLY_FRAGMENT | PipelineStageBit::LATE_FRAGMENT)) {
-                r |= MTLRenderStageFragment;
-            }
-            if (r == (MTLRenderStages)0) {
-                r = MTLRenderStageVertex | MTLRenderStageFragment;
-            }
-            return r;
-        }
-    } // namespace
 
     // ---- MetalCommandBuffer ----
 
@@ -75,20 +37,23 @@ namespace sky::aurora {
         return &device;
     }
 
-    void MetalCommandBuffer::Begin()
+    void MetalCommandBuffer::ResetNativeHandle() noexcept
     {
-        activeEncoder = nullptr;
-        activeKind    = ActiveEncoderKind::None;
-        pendingBarriers.clear();
-        aliasFenceSignaled.clear();
+        activeEncoder      = nullptr;
+        activeKind         = ActiveEncoderKind::None;
         pendingWaitFences.clear();
         pendingSignalFence = UINT32_MAX;
         recordingError     = {};
         if (cmdBuffer != nullptr) {
-            id<MTLCommandBuffer> old = (__bridge_transfer id<MTLCommandBuffer>)cmdBuffer;
-            old                      = nil;
-            cmdBuffer                = nullptr;
+            (void)(__bridge_transfer id<MTLCommandBuffer>)cmdBuffer;
+            cmdBuffer = nullptr;
         }
+    }
+
+    void MetalCommandBuffer::Begin()
+    {
+        ResetNativeHandle();
+        aliasFenceSignaled.clear();
         id<MTLCommandQueue>  mtlQueue = (__bridge id<MTLCommandQueue>)queue;
         id<MTLCommandBuffer> cb       = [mtlQueue commandBuffer];
         cmdBuffer                     = (__bridge_retained void *)cb;
@@ -105,71 +70,6 @@ namespace sky::aurora {
     {
         if (recordingError.code == GpuErrorCode::NONE || error.code == GpuErrorCode::DEVICE_LOST)
             recordingError = error;
-    }
-
-    void MetalCommandBuffer::PipelineBarrier(const BarrierInfo &info)
-    {
-        if (recordingError.code != GpuErrorCode::NONE)
-            return;
-        // Filter null or foreign-device barriers before deferring or computing barrier scope.
-        BarrierInfo owned{};
-        owned.srcStage       = info.srcStage;
-        owned.dstStage       = info.dstStage;
-        owned.memoryBarriers = info.memoryBarriers;
-        owned.bufferBarriers.reserve(info.bufferBarriers.size());
-        for (const auto &bb : info.bufferBarriers) {
-            if (bb.buffer != nullptr && bb.buffer->GetDevice() == &device) {
-                owned.bufferBarriers.push_back(bb);
-            }
-        }
-        owned.imageBarriers.reserve(info.imageBarriers.size());
-        for (const auto &ib : info.imageBarriers) {
-            if (ib.image != nullptr && ib.image->GetDevice() == &device) {
-                owned.imageBarriers.push_back(ib);
-            }
-        }
-        if (owned.imageBarriers.empty() && owned.bufferBarriers.empty() && owned.memoryBarriers.empty()) {
-            return;
-        }
-
-        if (activeEncoder == nullptr) {
-            // No encoder yet; defer until next encoder begins.
-            pendingBarriers.push_back(std::move(owned));
-            return;
-        }
-
-        // Route to active encoder; layout transitions are no-ops on Metal.
-        const MTLBarrierScope scope = ScopeForBarrierInfo(owned);
-
-        switch (activeKind) {
-        case ActiveEncoderKind::Render: {
-            if (@available(macOS 10.14, iOS 16.0, *)) {
-                id<MTLRenderCommandEncoder> e      = (__bridge id<MTLRenderCommandEncoder>)activeEncoder;
-                const MTLRenderStages       after  = StagesForRender(owned.srcStage);
-                const MTLRenderStages       before = StagesForRender(owned.dstStage);
-                [e memoryBarrierWithScope:scope afterStages:after beforeStages:before];
-            } else {
-                // Splitting requires attachment preservation and encoder state replay, which this recorder cannot provide.
-                recordingError = {GpuErrorCode::UNSUPPORTED};
-                LOG_E("AuroraMetal", "render encoder memory barriers require iOS 16 or macOS 10.14; submission will be rejected");
-            }
-            break;
-        }
-        case ActiveEncoderKind::Compute: {
-            if (@available(macOS 10.14, iOS 12.0, *)) {
-                id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)activeEncoder;
-                [e memoryBarrierWithScope:scope];
-            } else {
-                recordingError = {GpuErrorCode::UNSUPPORTED};
-                LOG_E("AuroraMetal", "compute encoder memory barriers require iOS 12 or macOS 10.14; submission will be rejected");
-            }
-            break;
-        }
-        case ActiveEncoderKind::Blit:
-            // Blit encoders rely on implicit between-encoder sync; no API.
-            break;
-        case ActiveEncoderKind::None: break;
-        }
     }
 
     void MetalCommandBuffer::PrepareAliasFences(uint32_t count)
@@ -228,15 +128,6 @@ namespace sky::aurora {
             }
             pendingWaitFences.clear();
         }
-
-        // Flush pending barriers onto the new encoder.
-        if (!pendingBarriers.empty() && encoder != nullptr) {
-            std::vector<BarrierInfo> drained;
-            drained.swap(pendingBarriers);
-            for (const auto &b : drained) {
-                PipelineBarrier(b);
-            }
-        }
     }
 
     void MetalCommandBuffer::NotifyEncoderWillEnd()
@@ -262,11 +153,6 @@ namespace sky::aurora {
         activeKind    = ActiveEncoderKind::None;
     }
 
-    std::unique_ptr<BlitEncoder> MetalCommandBuffer::CreateBlitEncoder()
-    {
-        return std::make_unique<MetalBlitEncoder>(device, this);
-    }
-
     // ---- MetalCommandPool ----
 
     MetalCommandPool::MetalCommandPool(MetalDevice &dev, void *q) : device(dev), queue(q)
@@ -286,18 +172,10 @@ namespace sky::aurora {
         return true;
     }
 
-    void MetalCommandPool::Reset()
-    {
-        // MTLCommandBuffer cannot be reset, but MetalCommandBuffer::Begin()
-        // re-creates the native handle, so wrapper objects are reusable.
-        // Matches CommandPool::Reset semantics: every buffer allocated from
-        // the pool returns to the reusable state.
-        freeList = allocatedBuffers;
-    }
-
     GpuOperationResult MetalCommandPool::TryReset() noexcept
     {
-        Reset();
+        // MTLCommandBuffer cannot be reset, but MetalCommandBuffer::Begin() re-creates the native handle.
+        freeList = allocatedBuffers;
         return {};
     }
 

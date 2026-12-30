@@ -91,11 +91,7 @@ namespace sky::aurora {
         FrameGraphTelemetry                          telemetry;
         std::function<void()>                        onAccepted;
     };
-    using CommandAllocationResult = std::variant<FrameError, CommandBuffer *>;
-    using FrameRecordResult       = std::variant<FrameError, std::unique_ptr<RecordedFrame>>;
-
-    // Checked linear ranges have no frame counter; the owner resets them only after slot retirement.
-    std::optional<uint64_t> FrameRangeOffset(uint64_t cursor, uint64_t capacity, uint64_t size, uint64_t alignment) noexcept;
+    using FrameRecordResult = std::variant<FrameError, std::unique_ptr<RecordedFrame>>;
 
     struct FrameResourceBindings;
     struct FrameTransientPoolStats;

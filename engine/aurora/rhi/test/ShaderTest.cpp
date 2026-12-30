@@ -35,12 +35,8 @@ namespace {
 
     ShaderFunction::Descriptor MakeShaderFuncDesc(ShaderStageFlagBit stage, const BinaryDataPtr &binary)
     {
-        auto *provider       = new ShaderBinaryProvider();
-        provider->binaryData = binary;
-
         ShaderFunction::Descriptor desc = {};
         desc.stage                      = stage;
-        desc.data                       = CounterPtr<ShaderDataProvider>(provider);
         if (binary && binary->Size()) {
             const auto      *bytes  = static_cast<const uint8_t *>(binary->Data());
             const auto       target = binary->Size() >= 4 && bytes[0] == 3 && bytes[1] == 2 && bytes[2] == 35 && bytes[3] == 7 ? ShaderTarget::SPIRV
@@ -780,7 +776,6 @@ TEST_F(ShaderTestMetal, ExplicitCodeFormatRejectsPayloadGuessing)
     ASSERT_TRUE(device);
     auto descriptor = MakeShaderFuncDesc(ShaderStageFlagBit::CS, MakeBinaryFromString(MSL_CS_SRC));
     ASSERT_TRUE(descriptor.artifact);
-    descriptor.data                          = {};
     ShaderStageArtifact artifact             = *descriptor.artifact;
     artifact.identity.environment.codeFormat = ShaderCodeFormat::METALLIB;
     std::string error;

@@ -52,10 +52,10 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.inflightFrames = 2;
+            fcInfo.inflightFrames = 2;
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
             framePool = CreateTestWorkerPool(3);
             ASSERT_TRUE(framePool);
@@ -213,6 +213,7 @@ namespace {
         }
         Device                                *device = nullptr;
         RenderBackendInit                      info;
+        FrameContextInit                       fcInfo;
         std::unique_ptr<IRenderBackend>        context;
         std::unique_ptr<IFrameContext>        frameContext;
         std::unique_ptr<TestRenderWorkerPool> framePool;
@@ -277,7 +278,7 @@ TEST_P(FrameTransient, DevicePoolSharesRetiredObjectsAndIsolatesActiveBorrowers)
     // A second RenderBackend on the same device reuses retired non-borrowed objects from the device pool.
     auto other = CreateTestBackend(*device, info);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, info);
+    auto otherCtx = CreateTestFrameContext(*other, fcInfo);
     ASSERT_TRUE(otherCtx);
     auto otherGraph = Graph(Host(true, 256, other.get()), Host(false, 256, other.get()), true, other.get());
     auto otherSlot  = Begin(*otherCtx);
@@ -298,7 +299,7 @@ TEST_P(FrameTransient, RecordingAndSubmissionKeepPinsUntilPoll)
     ASSERT_TRUE(recording);
     auto other = CreateTestBackend(*device, info);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, info);
+    auto otherCtx = CreateTestFrameContext(*other, fcInfo);
     ASSERT_TRUE(otherCtx);
     EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(otherCtx->Submit(recording)));
     ResetTestFrameContext(otherCtx);
@@ -498,7 +499,7 @@ TEST_P(FrameTransient, DeviceLostSubmitAndQueryFailureReleasePinsOnTeardown)
         ResetTestFrameContext(frameContext);
         context = CreateTestBackend(*device, info);
         ASSERT_TRUE(context);
-        frameContext = CreateTestFrameContext(*context, info);
+        frameContext = CreateTestFrameContext(*context, fcInfo);
         ASSERT_TRUE(frameContext);
         auto recording = Record(Compile(*frameContext, Begin(*frameContext), Graph(Host(true), Host(false), true)));
         ASSERT_TRUE(recording);
@@ -524,7 +525,7 @@ TEST_P(FrameTransient, DeviceLostSubmitAndQueryFailureReleasePinsOnTeardown)
         ResetTestFrameContext(frameContext);
         context = CreateTestBackend(*device, info);
         ASSERT_TRUE(context);
-        frameContext = CreateTestFrameContext(*context, info);
+        frameContext = CreateTestFrameContext(*context, fcInfo);
         ASSERT_TRUE(frameContext);
         auto recording = Record(Compile(*frameContext, Begin(*frameContext), Graph(Host(true), Host(false), true)));
         ASSERT_TRUE(recording);

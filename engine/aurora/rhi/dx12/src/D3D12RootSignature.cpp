@@ -47,8 +47,8 @@ namespace sky::aurora {
     {
         if (rootSignature || desc.sets.size() != desc.setIndices.size())
             return false;
-        rangeSets.clear();
-        parameters.clear();
+        std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> rangeSets;
+        std::vector<D3D12_ROOT_PARAMETER>                parameters;
         setParams.clear();
         pushConstantRootParam = INVALID_INDEX;
         pushConstantDwords    = 0;

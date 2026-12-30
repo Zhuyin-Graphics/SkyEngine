@@ -244,11 +244,6 @@ namespace sky::aurora {
         TRANSFER,
     };
 
-    enum class SubPassContent : uint32_t {
-        INLINE                    = 0,
-        SECONDARY_COMMAND_BUFFERS = 1,
-    };
-
     enum class ImageLayout : uint32_t {
         UNDEFINED,
         GENERAL,
@@ -259,15 +254,7 @@ namespace sky::aurora {
         TRANSFER_SRC,
         TRANSFER_DST,
         PRESENT,
-        FRAGMENT_SHADING_RATE_ATTACHMENT,
-        FEEDBACK_LOOP,
         END
-    };
-
-    enum class QueryType : uint32_t {
-        PIPELINE_STATISTICS = 0,
-        TIME_STAMP,
-        OCCLUSION,
     };
 
     // flag bit
@@ -362,23 +349,6 @@ namespace sky::aurora {
     };
     using PipelineStageFlags = Flags<PipelineStageBit>;
     ENABLE_FLAG_BIT_OPERATOR(PipelineStageBit)
-
-    enum class DescriptorBindFlagBit : uint32_t { NONE = 0x00000000, FEEDBACK_LOOP = 0x00000001 };
-    using DescriptorBindFlags = Flags<DescriptorBindFlagBit>;
-    ENABLE_FLAG_BIT_OPERATOR(DescriptorBindFlagBit)
-
-    enum class PipelineStatisticFlagBits : uint32_t {
-        IA_VERTICES      = 0x00000001,
-        IA_PRIMITIVES    = 0x00000002,
-        VS_INVOCATIONS   = 0x00000004,
-        CLIP_INVOCATIONS = 0x00000008,
-        CLIP_PRIMITIVES  = 0x00000010,
-        FS_INVOCATIONS   = 0x00000020,
-        CS_INVOCATIONS   = 0x00000040,
-        ALL              = IA_VERTICES | IA_PRIMITIVES | VS_INVOCATIONS | CLIP_INVOCATIONS | CLIP_PRIMITIVES | FS_INVOCATIONS | CS_INVOCATIONS
-    };
-    using PipelineStatisticFlags = Flags<PipelineStatisticFlagBits>;
-    ENABLE_FLAG_BIT_OPERATOR(PipelineStatisticFlagBits)
 
     enum class PixelFormatFeatureFlagBit : uint32_t {
         COLOR          = 0x00000001,
@@ -596,11 +566,6 @@ namespace sky::aurora {
         std::vector<VertexAttributeDesc> vertexAttributes;
     };
 
-    struct BufferViewDesc {
-        uint64_t offset = 0;
-        uint64_t range  = 0;
-    };
-
     struct BufferImageCopy {
         uint64_t bufferOffset = 0;
         // Pitch is in texels; zero uses imageExtent. Padding is not copied.
@@ -611,46 +576,10 @@ namespace sky::aurora {
         Extent3D            imageExtent = {0, 0, 0};
     };
 
-    struct PipelineStatisticData {
-        uint64_t iaVertices      = 0;
-        uint64_t iaPrimitives    = 0;
-        uint64_t vsInvocations   = 0;
-        uint64_t clipInvocations = 0;
-        uint64_t clipPrimitives  = 0;
-        uint64_t fsInvocations   = 0;
-        uint64_t csInvocations   = 0;
-    };
-
     struct DeviceFeature {
-        bool sparseBinding              = false;
-        bool descriptorIndexing         = false;
-        bool descriptorHeap             = false;
-        bool variableRateShading        = false;
-        bool multiView                  = false;
-        bool meshShader                 = false;
-        bool framebufferFetch           = false;
-        bool frameBufferFetchDS         = false;
-        bool frameBufferFetchNoCoherent = false;
-        bool multiDrawIndirect          = false;
-        bool firstInstanceIndirect      = false;
-        bool depthStencilResolve        = false;
-    };
-
-    struct MeshShaderProperties {
-        uint32_t maxTaskPayloadSize;      // [16384
-        uint32_t maxMeshOutputVertices;   // [256
-        uint32_t maxMeshOutputPrimitives; // [256
-    };
-
-    struct BufferNameHandler {
-        uint32_t binding;
-        uint32_t offset;
-        uint32_t size;
-    };
-
-    struct BindingHandler {
-        uint32_t binding;
-        uint32_t size;
+        bool framebufferFetch      = false;
+        bool multiDrawIndirect     = false;
+        bool firstInstanceIndirect = false;
     };
 
     struct ShaderVertexInput;
@@ -687,64 +616,10 @@ namespace sky::aurora {
     static constexpr uint32_t MAX_SHADER_SETS       = 4;
     static constexpr uint32_t MAX_VIEWPORTS         = 16;
 
-    // rendering attachment
-    struct ColorAttachment {
-        Image     *image   = nullptr;
-        LoadOp     loadOp  = LoadOp::DONT_CARE;
-        StoreOp    storeOp = StoreOp::STORE;
-        ClearValue clearValue;
-    };
-
-    struct DepthStencilAttachment {
-        Image     *image          = nullptr;
-        LoadOp     depthLoadOp    = LoadOp::DONT_CARE;
-        StoreOp    depthStoreOp   = StoreOp::STORE;
-        LoadOp     stencilLoadOp  = LoadOp::DONT_CARE;
-        StoreOp    stencilStoreOp = StoreOp::DONT_CARE;
-        ClearValue clearValue;
-    };
-
-    struct RenderingInfo {
-        Rect2D                 renderArea                    = {};
-        uint32_t               numColors                     = 0;
-        ColorAttachment        colors[MAX_COLOR_ATTACHMENTS] = {};
-        DepthStencilAttachment depthStencil;
-    };
-
     struct BufferView {
         Buffer  *buffer = nullptr;
         uint64_t offset = 0;
         uint64_t range  = 0;
-    };
-
-    struct ImageBarrierInfo {
-        Image        *image = nullptr;
-        ImageSubRange subRange;
-        AccessFlags   srcAccess;
-        AccessFlags   dstAccess;
-        ImageLayout   oldLayout = ImageLayout::UNDEFINED;
-        ImageLayout   newLayout = ImageLayout::UNDEFINED;
-    };
-
-    struct BufferBarrierInfo {
-        Buffer     *buffer = nullptr;
-        uint64_t    offset = 0;
-        uint64_t    range  = 0;
-        AccessFlags srcAccess;
-        AccessFlags dstAccess;
-    };
-
-    struct MemoryBarrierInfo {
-        AccessFlags srcAccess;
-        AccessFlags dstAccess;
-    };
-
-    struct BarrierInfo {
-        PipelineStageFlags             srcStage = PipelineStageBit::TOP;
-        PipelineStageFlags             dstStage = PipelineStageBit::BOTTOM;
-        std::vector<MemoryBarrierInfo> memoryBarriers;
-        std::vector<BufferBarrierInfo> bufferBarriers;
-        std::vector<ImageBarrierInfo>  imageBarriers;
     };
 
 }; // namespace sky::aurora

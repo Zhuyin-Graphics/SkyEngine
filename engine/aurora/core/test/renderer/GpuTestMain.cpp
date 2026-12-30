@@ -7,7 +7,6 @@
 #include <gtest/gtest.h>
 
 #include "GpuTestSupport.h"
-#include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <D3D12Device.h>
 #include <VulkanDevice.h>

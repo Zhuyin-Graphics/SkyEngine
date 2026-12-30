@@ -387,12 +387,6 @@ namespace sky::aurora {
             uint32_t workerIndex    = 0;
         };
 
-        struct MockContextUploadSpan {
-            uint64_t startOffset   = 0;
-            uint64_t endOffset     = 0;
-            uint64_t timelineValue = 0;
-        };
-
         constexpr uint64_t kMaxMockLocalSlotGeneration = (1ull << 48u) - 1u;
 
         constexpr uint64_t PackMockSlotGeneration(uint16_t contextTag, uint64_t localGen) noexcept
@@ -533,13 +527,13 @@ namespace sky::aurora {
             }
 
             ReclaimUploadRing();
-            const uint64_t inFlight = uploadRingActiveBytes + uploadRingRetiredBytes;
+            const uint64_t inFlight = uploadRing.UsedBytes() + uploadRingRetiredBytes;
             if (inFlight >= uploadRingMaxCapacity || size > uploadRingMaxCapacity - inFlight) {
                 return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Upload allocation exceeds context maxUploadBytes"};
             }
-            auto offset = TryPlaceUploadRing(size, alignment);
-            if (!offset) {
-                const uint64_t cap         = uploadRingCapacity;
+            TimelineRingAllocation alloc{};
+            if (!uploadRing.TryAllocate(size, alignment, alloc)) {
+                const uint64_t cap         = uploadRing.Capacity();
                 const uint64_t maxCap      = uploadRingMaxCapacity;
                 const uint64_t doubled     = (cap > UINT64_MAX / 2u) ? maxCap : (cap * 2u);
                 const uint64_t alignedSize = AlignUpU64(size, 4096u);
@@ -552,16 +546,13 @@ namespace sky::aurora {
                     return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Failed to grow mock upload ring"};
                 }
                 ++s.slotNativeCreated;
-                offset = TryPlaceUploadRing(size, alignment);
-                if (!offset) {
+                if (!uploadRing.TryAllocate(size, alignment, alloc)) {
                     return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Upload alignment exceeds grown upload ring capacity"};
                 }
             }
 
-            uploadRingSpans.push_back(MockContextUploadSpan{*offset, *offset + size, s.timelineValue});
-            uploadRingTail = *offset + size;
-            uploadRingActiveBytes += size;
-            const uint64_t totalInFlight = uploadRingActiveBytes + uploadRingRetiredBytes;
+            uploadRing.Commit(alloc.endOffset, s.timelineValue);
+            const uint64_t totalInFlight = uploadRing.UsedBytes() + uploadRingRetiredBytes;
             if (totalInFlight > uploadRingHighWaterBytes) {
                 uploadRingHighWaterBytes = totalInFlight;
             }
@@ -570,7 +561,7 @@ namespace sky::aurora {
             }
             s.slotUploadPayload += size;
             s.slotUploadCopy += size;
-            return BackendUploadSlice{uploadRingHandle, uploadRingStorage->data() + *offset, *offset, size, uploadRingId};
+            return BackendUploadSlice{uploadRingHandle, uploadRingStorage->data() + alloc.offset, alloc.offset, size, uploadRingId};
         }
 
         FrameCompileResult Compile(BackendFrameSlot slot, std::shared_ptr<const FrozenFrameGraph> graph) noexcept override
@@ -1861,15 +1852,10 @@ namespace sky::aurora {
             }
 
             if (uploadRingHandle.IsValid()) {
-                if (uploadRingActiveBytes > 0u) {
-                    uint64_t retireValue = uploadRingLastUsedValue;
-                    for (const auto &sp : uploadRingSpans) {
-                        if (sp.timelineValue > retireValue) {
-                            retireValue = sp.timelineValue;
-                        }
-                    }
-                    uploadRingRetiredEntries.push_back(MockRetiredUploadRing{retireValue, uploadRingActiveBytes});
-                    uploadRingRetiredBytes += uploadRingActiveBytes;
+                const uint64_t activeBytes = uploadRing.UsedBytes();
+                if (activeBytes > 0u) {
+                    uploadRingRetiredEntries.push_back(MockRetiredUploadRing{uploadRingLastUsedValue, activeBytes});
+                    uploadRingRetiredBytes += activeBytes;
                 }
                 BufferHandle oldHandle  = uploadRingHandle;
                 auto         oldStorage = std::move(uploadRingStorage);
@@ -1886,12 +1872,8 @@ namespace sky::aurora {
 
             uploadRingHandle        = newHandle;
             uploadRingStorage       = std::move(storage);
-            uploadRingCapacity      = bytes;
-            uploadRingHead          = 0u;
-            uploadRingTail          = 0u;
-            uploadRingActiveBytes   = 0u;
+            uploadRing.Init(bytes);
             uploadRingLastUsedValue = 0u;
-            uploadRingSpans.clear();
             ++uploadRingId;
             return true;
         }
@@ -1899,18 +1881,7 @@ namespace sky::aurora {
         void ReclaimUploadRing() noexcept
         {
             const uint64_t completed = CompletedValue();
-            while (!uploadRingSpans.empty() && uploadRingSpans.front().timelineValue <= completed) {
-                const uint64_t spanBytes = uploadRingSpans.front().endOffset - uploadRingSpans.front().startOffset;
-                uploadRingActiveBytes    = uploadRingActiveBytes >= spanBytes ? (uploadRingActiveBytes - spanBytes) : 0u;
-                uploadRingSpans.pop_front();
-            }
-            if (uploadRingSpans.empty()) {
-                uploadRingHead        = 0u;
-                uploadRingTail        = 0u;
-                uploadRingActiveBytes = 0u;
-            } else {
-                uploadRingHead = uploadRingSpans.front().startOffset;
-            }
+            uploadRing.Reclaim(completed);
             size_t writeIdx = 0u;
             for (size_t i = 0; i < uploadRingRetiredEntries.size(); ++i) {
                 if (uploadRingRetiredEntries[i].lastUsedValue <= completed) {
@@ -1921,33 +1892,6 @@ namespace sky::aurora {
                 }
             }
             uploadRingRetiredEntries.resize(writeIdx);
-        }
-
-        std::optional<uint64_t> TryPlaceUploadRing(uint64_t size, uint64_t alignment) const noexcept
-        {
-            if (size > uploadRingCapacity) {
-                return std::nullopt;
-            }
-            if (uploadRingSpans.empty()) {
-                const uint64_t off = AlignUpU64(0u, alignment);
-                return (off <= uploadRingCapacity && size <= uploadRingCapacity - off) ? std::optional<uint64_t>(off) : std::nullopt;
-            }
-            if (uploadRingTail >= uploadRingHead) {
-                const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-                if (alignedTail <= uploadRingCapacity && size <= uploadRingCapacity - alignedTail) {
-                    return alignedTail;
-                }
-                const uint64_t wrapped = AlignUpU64(0u, alignment);
-                if (wrapped <= uploadRingHead && size <= uploadRingHead - wrapped) {
-                    return wrapped;
-                }
-                return std::nullopt;
-            }
-            const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-            if (alignedTail <= uploadRingHead && size <= uploadRingHead - alignedTail) {
-                return alignedTail;
-            }
-            return std::nullopt;
         }
 
         std::variant<FrameError, std::unique_ptr<MockRecordedFrame>>
@@ -2092,16 +2036,12 @@ namespace sky::aurora {
         // Persistent per-context upload ring state.
         BufferHandle                          uploadRingHandle;
         std::shared_ptr<std::vector<uint8_t>> uploadRingStorage;
-        uint64_t                              uploadRingCapacity       = 0u;
+        TimelineRingAllocator                 uploadRing;
         uint64_t                              uploadRingMaxCapacity    = 0u;
-        uint64_t                              uploadRingHead           = 0u;
-        uint64_t                              uploadRingTail           = 0u;
-        uint64_t                              uploadRingActiveBytes    = 0u;
         uint64_t                              uploadRingRetiredBytes   = 0u;
         uint64_t                              uploadRingHighWaterBytes = 0u;
         uint64_t                              uploadRingLastUsedValue  = 0u;
         uint64_t                              uploadRingId             = 0u;
-        std::deque<MockContextUploadSpan>     uploadRingSpans;
         std::vector<MockRetiredUploadRing>    uploadRingRetiredEntries;
 
         // Per-worker ParallelLanes + coordinator lane (last entry).
@@ -2150,9 +2090,10 @@ namespace sky::aurora {
         bindless.Reset(config.capabilities.maxBindlessResources, config.capabilities.maxBindlessSamplers);
         uploadTimelineId = timelines.RegisterTimeline();
 
-        uploadRingCapacity = std::max<uint64_t>(config.deviceUploadRingBytes, kMockUploadRingBaseAlignment);
-        uint64_t ringAllocBytes = uploadRingCapacity;
-        (void)CheckedAddU64(uploadRingCapacity, kMockUploadRingBaseAlignment - 1u, ringAllocBytes);
+        const uint64_t ringCap = std::max<uint64_t>(config.deviceUploadRingBytes, kMockUploadRingBaseAlignment);
+        uploadRing.Init(ringCap);
+        uint64_t ringAllocBytes = ringCap;
+        (void)CheckedAddU64(ringCap, kMockUploadRingBaseAlignment - 1u, ringAllocBytes);
         uploadRingStorage    = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(ringAllocBytes), 0u);
         uploadRingBaseOffset = ComputeAlignedBaseOffset(uploadRingStorage->data(), kMockUploadRingBaseAlignment);
     }
@@ -2695,7 +2636,7 @@ namespace sky::aurora {
         if (!rec->desc.usage.TestBit(requiredUsage)) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless image lacks required SAMPLED or STORAGE usage"};
         }
-        return bindless.Allocate(kind, (static_cast<uint64_t>(image.generation) << 32) | image.index);
+        return bindless.Allocate(kind);
     }
 
     std::variant<FrameError, BindlessHandle>
@@ -2722,7 +2663,7 @@ namespace sky::aurora {
         if (offset > rec->desc.size || (range != 0u && range > rec->desc.size - offset) || (range == 0u && offset == rec->desc.size)) {
             return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Bindless buffer offset/range exceeds buffer bounds"};
         }
-        return bindless.Allocate(kind, (static_cast<uint64_t>(buffer.generation) << 32) | buffer.index);
+        return bindless.Allocate(kind);
     }
 
     std::variant<FrameError, BindlessHandle> MockRenderBackend::RegisterBindlessSampler(SamplerHandle sampler) noexcept
@@ -2736,7 +2677,7 @@ namespace sky::aurora {
         if (!samplers.Lookup(sampler)) {
             return FrameError{FrameErrorCode::STALE_LEASE, "Invalid or stale sampler handle"};
         }
-        return bindless.Allocate(BindlessResourceKind::SAMPLER, (static_cast<uint64_t>(sampler.generation) << 32) | sampler.index);
+        return bindless.Allocate(BindlessResourceKind::SAMPLER);
     }
 
     FrameOperationResult MockRenderBackend::UnregisterBindless(BindlessHandle handle) noexcept
@@ -2785,47 +2726,19 @@ namespace sky::aurora {
     void MockRenderBackend::ReclaimUploadRingLocked() noexcept
     {
         const uint64_t completed = timelines.GetCompleted(uploadTimelineId);
+        uint64_t       lastDone  = 0u;
         while (!uploadRingSpans.empty()) {
             const auto &front = uploadRingSpans.front();
             const bool  done  = front.released || (front.timelineValue > 0u && front.timelineValue <= completed);
             if (!done) {
                 break;
             }
+            lastDone = front.id;
             uploadRingSpans.pop_front();
         }
-        if (uploadRingSpans.empty()) {
-            uploadRingHead = 0u;
-            uploadRingTail = 0u;
-        } else {
-            uploadRingHead = uploadRingSpans.front().startOffset;
+        if (lastDone > 0u) {
+            uploadRing.Reclaim(lastDone);
         }
-    }
-
-    std::optional<uint64_t> MockRenderBackend::TryPlaceUploadRingLocked(uint64_t size, uint64_t alignment) const noexcept
-    {
-        if (size > uploadRingCapacity) {
-            return std::nullopt;
-        }
-        if (uploadRingSpans.empty()) {
-            const uint64_t off = AlignUpU64(0u, alignment);
-            return (off <= uploadRingCapacity && size <= uploadRingCapacity - off) ? std::optional<uint64_t>(off) : std::nullopt;
-        }
-        if (uploadRingTail >= uploadRingHead) {
-            const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-            if (alignedTail <= uploadRingCapacity && size <= uploadRingCapacity - alignedTail) {
-                return alignedTail;
-            }
-            const uint64_t wrapped = AlignUpU64(0u, alignment);
-            if (wrapped <= uploadRingHead && size <= uploadRingHead - wrapped) {
-                return wrapped;
-            }
-            return std::nullopt;
-        }
-        const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-        if (alignedTail <= uploadRingHead && size <= uploadRingHead - alignedTail) {
-            return alignedTail;
-        }
-        return std::nullopt;
     }
 
     uint64_t MockRenderBackend::GetMockStorageCapBytes() const noexcept
@@ -2848,12 +2761,13 @@ namespace sky::aurora {
         if (alignment <= kMockUploadRingBaseAlignment) {
             std::lock_guard ulock(uploadStagingMutex);
             ReclaimUploadRingLocked();
-            if (const auto off = TryPlaceUploadRingLocked(size, alignment)) {
+            TimelineRingAllocation alloc{};
+            if (uploadRing.TryAllocate(size, alignment, alloc)) {
                 const uint64_t spanId    = nextRingSpanId++;
                 const uint64_t token     = nextStagingToken++;
-                const uint64_t absOffset = uploadRingBaseOffset + *off;
-                uploadRingSpans.push_back(MockUploadRingSpan{spanId, *off, *off + size, 0u, false});
-                uploadRingTail = *off + size;
+                const uint64_t absOffset = uploadRingBaseOffset + alloc.offset;
+                uploadRing.Commit(alloc.endOffset, spanId);
+                uploadRingSpans.push_back(MockUploadRingSpan{spanId, 0u, false});
                 MockUploadStagingEntry entry{};
                 entry.storage    = uploadRingStorage;
                 entry.offset     = absOffset;

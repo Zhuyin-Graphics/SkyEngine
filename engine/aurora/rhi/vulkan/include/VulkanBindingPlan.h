@@ -12,21 +12,15 @@ namespace sky::aurora {
         uint32_t           logicalBinding  = 0;
         uint32_t           physicalBinding = 0;
         uint32_t           count           = 0;
-        uint32_t           slotBase        = 0;
-        uint32_t           dynamicBase     = 0;
         ShaderResourceType type            = ShaderResourceType::SAMPLER;
         ShaderStageFlags   stages;
     };
     struct VulkanPlannedSet {
         uint32_t                          logicalSet = 0;
         std::vector<VulkanPlannedBinding> bindings;
-        std::vector<uint32_t>             dynamicOffsets;
     };
     struct VulkanBindingPlan {
-        std::map<uint32_t, VulkanPlannedSet>                  sets;
-        std::map<uint32_t, std::vector<VulkanPlannedBinding>> logicalBindings;
-        std::map<uint32_t, uint32_t>                          logicalSlotCounts;
-        std::map<uint32_t, uint32_t>                          logicalDynamicCounts;
+        std::map<uint32_t, VulkanPlannedSet> sets;
     };
 
     inline bool BuildVulkanBindingPlan(const ShaderReflection &reflection, uint32_t maximumSets, VulkanBindingPlan &out, std::string &error)
@@ -47,24 +41,14 @@ namespace sky::aurora {
             binding.count          = resource.count;
             logical.emplace(std::pair{resource.set, resource.binding}, binding);
         }
-        for (auto &[key, binding] : logical) {
-            auto &slots = plan.logicalSlotCounts[key.first];
+        std::map<uint32_t, uint32_t> logicalSlotCounts;
+        for (const auto &[key, binding] : logical) {
+            auto &slots = logicalSlotCounts[key.first];
             if (binding.count > UINT32_MAX - slots) {
                 error = "Vulkan descriptor slot count overflow";
                 return false;
             }
-            binding.slotBase = slots;
             slots += binding.count;
-            if (binding.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC || binding.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC) {
-                auto &dynamic = plan.logicalDynamicCounts[key.first];
-                if (binding.count > UINT32_MAX - dynamic) {
-                    error = "Vulkan dynamic offset count overflow";
-                    return false;
-                }
-                binding.dynamicBase = dynamic;
-                dynamic += binding.count;
-            }
-            plan.logicalBindings[key.first].push_back(binding);
         }
         std::map<uint32_t, std::map<uint32_t, VulkanPlannedBinding>> physical;
         for (const auto &native : reflection.nativeBindings) {
@@ -100,11 +84,6 @@ namespace sky::aurora {
             for (const auto &[index, binding] : bindings) {
                 destination.logicalSet = binding.logicalSet;
                 destination.bindings.push_back(binding);
-                if (binding.type == ShaderResourceType::UNIFORM_BUFFER_DYNAMIC || binding.type == ShaderResourceType::STORAGE_BUFFER_DYNAMIC) {
-                    for (uint32_t element = 0; element < binding.count; ++element) {
-                        destination.dynamicOffsets.push_back(binding.dynamicBase + element);
-                    }
-                }
             }
         }
         out = std::move(plan);

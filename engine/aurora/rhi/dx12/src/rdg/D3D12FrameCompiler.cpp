@@ -7,12 +7,8 @@ namespace sky::aurora {
     static_assert(sizeof(CmdDrawIndexed) == sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
     static_assert(sizeof(CmdDispatch) == sizeof(D3D12_DISPATCH_ARGUMENTS));
 
-    D3D12CompileResult D3D12FrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph)
+    D3D12CompileResult D3D12FrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph, const FrameGraphAnalysis &analysis)
     {
-        auto analyzed = AnalyzeFrameGraph(*graph);
-        if (auto *error = std::get_if<FrameError>(&analyzed))
-            return std::move(*error);
-        const auto &analysis = std::get<FrameGraphAnalysis>(analyzed);
         if (analysis.livePasses.empty() && analysis.usedBuffers.empty() && analysis.usedImages.empty())
             return FrameNoWork{};
 

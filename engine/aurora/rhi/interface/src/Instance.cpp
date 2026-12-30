@@ -24,15 +24,6 @@ namespace sky::aurora {
         dynModule = nullptr;
     }
 
-    void Instance::Init(const Descriptor &desc)
-    {
-        std::lock_guard lock(mutex);
-        if (impl || claimed) {
-            return;
-        }
-        Load(desc);
-    }
-
     bool Instance::Load(const Descriptor &desc)
     {
         const bool validApi = desc.api == API::DEFAULT || desc.api == API::VULKAN || desc.api == API::METAL || desc.api == API::DX12;
@@ -62,6 +53,9 @@ namespace sky::aurora {
             return false;
         }
         impl.reset(instanceFunc());
+        if (impl) {
+            impl->AttachEnvironment(Environment::Get());
+        }
         if (impl && !impl->Init(desc)) {
             Reset();
             return false;
@@ -73,7 +67,7 @@ namespace sky::aurora {
         return device != nullptr;
     }
 
-    Instance::DeviceSession::DeviceSession(Instance &instance, uint64_t value) : owner(instance), epoch(value)
+    Instance::DeviceSession::DeviceSession(Instance &instance) : owner(instance)
     {
     }
     Instance::DeviceSession::~DeviceSession()
@@ -86,10 +80,6 @@ namespace sky::aurora {
     {
         return owner.device;
     }
-    uint64_t Instance::DeviceSession::GetEpoch() const noexcept
-    {
-        return epoch;
-    }
     std::variant<GpuError, std::unique_ptr<Instance::DeviceSession>> Instance::Acquire(const Descriptor &desc)
     {
         std::lock_guard lock(mutex);
@@ -97,10 +87,10 @@ namespace sky::aurora {
             return GpuError{GpuErrorCode::INVALID_ARGUMENT};
         if (!desc.device.transientPoolBytes || desc.device.transientPoolBytes > DeviceInit::MAX_TRANSIENT_POOL_BYTES)
             return GpuError{GpuErrorCode::INVALID_ARGUMENT};
-        if (!nextEpoch || !Load(desc))
+        if (!Load(desc))
             return GpuError{GpuErrorCode::UNSUPPORTED};
         claimed = true;
-        return std::unique_ptr<DeviceSession>(new DeviceSession(*this, nextEpoch++));
+        return std::unique_ptr<DeviceSession>(new DeviceSession(*this));
     }
 
 } // namespace sky::aurora

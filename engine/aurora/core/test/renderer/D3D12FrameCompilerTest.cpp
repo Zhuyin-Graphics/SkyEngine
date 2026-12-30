@@ -251,13 +251,14 @@ namespace {
             if (workers > 1)
                 ASSERT_TRUE(pool);
             RenderBackendInit info{};
-            info.inflightFrames       = slots;
-            info.maxRecordingsPerSlot = budget;
-            info.renderTargets        = renderTargets;
-            info.gpuProfiling         = gpuProfiling;
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            FrameContextInit fcInfo{};
+            fcInfo.inflightFrames       = slots;
+            fcInfo.maxRecordingsPerSlot = budget;
+            fcInfo.renderTargets        = renderTargets;
+            fcInfo.gpuProfiling         = gpuProfiling;
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
         }
         ShaderHandle ShaderOf(bool green = false)
@@ -1921,11 +1922,12 @@ TEST_F(D3D12FrameCompilerTest, WrongContextRejectsWithoutConsumingParallelRecord
     auto                            recorded = std::move(std::get<std::unique_ptr<RecordedFrame>>(collected));
     const auto                     *original = recorded.get();
     RenderBackendInit               otherInit{};
-    otherInit.inflightFrames       = 1;
-    otherInit.maxRecordingsPerSlot = 32;
     auto other = CreateTestBackend(*device, otherInit);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, otherInit);
+    FrameContextInit                otherFcInit{};
+    otherFcInit.inflightFrames       = 1;
+    otherFcInit.maxRecordingsPerSlot = 32;
+    auto otherCtx = CreateTestFrameContext(*other, otherFcInit);
     ASSERT_TRUE(otherCtx);
     EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(otherCtx->Submit(recorded)));
     ResetTestFrameContext(otherCtx);

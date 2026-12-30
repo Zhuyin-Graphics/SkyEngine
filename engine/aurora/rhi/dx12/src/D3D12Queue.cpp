@@ -7,7 +7,6 @@
 #include <D3D12Fence.h>
 #include <D3D12Queue.h>
 #include <D3D12Semaphore.h>
-#include <algorithm>
 #include <aurora/rhi/SubmitInfo.h>
 #include <core/logger/Logger.h>
 #include <vector>
@@ -39,13 +38,6 @@ namespace sky::aurora {
         return idleEvent != nullptr;
     }
 
-    void D3D12Queue::Submit(const SubmitInfo &info)
-    {
-        const auto result = TrySubmit(info);
-        if (result.status != QueueSubmitStatus::ACCEPTED)
-            LOG_E(TAG, "Queue submission failed: %lld", result.error.nativeCode);
-    }
-
     QueueSubmitResult D3D12Queue::TrySubmit(const SubmitInfo &info) noexcept
     {
         if (info.commandBuffers.size() > UINT32_MAX)
@@ -67,8 +59,9 @@ namespace sky::aurora {
                 if (!entry.semaphore || entry.semaphore->GetDevice() != &device)
                     return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
                 auto *native = static_cast<D3D12Semaphore *>(entry.semaphore);
-                if ((native->GetType() == SemaphoreType::TIMELINE && entry.value == UINT64_MAX) ||
-                    (native->GetType() == SemaphoreType::BINARY && native->GetBinaryWaitValue() >= UINT64_MAX - 1))
+                if (native->GetType() != SemaphoreType::TIMELINE)
+                    return {QueueSubmitStatus::REJECTED, {GpuErrorCode::UNSUPPORTED}};
+                if (entry.value == UINT64_MAX)
                     return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
             }
         }
@@ -116,9 +109,8 @@ namespace sky::aurora {
             return failure(lost, false);
 
         for (const auto &w : info.waitSemaphores) {
-            auto        *sema  = static_cast<D3D12Semaphore *>(w.semaphore);
-            const UINT64 value = (sema->GetType() == SemaphoreType::TIMELINE) ? w.value : sema->GetBinaryWaitValue();
-            const auto   hr    = device.GetFunctions().wait(queue.Get(), sema->GetNativeHandle(), value);
+            auto      *sema = static_cast<D3D12Semaphore *>(w.semaphore);
+            const auto hr   = device.GetFunctions().wait(queue.Get(), sema->GetNativeHandle(), w.value);
             if (FAILED(hr))
                 return failure(hr, false);
         }
@@ -129,9 +121,8 @@ namespace sky::aurora {
         }
 
         for (const auto &s : info.signalSemaphores) {
-            auto        *sema  = static_cast<D3D12Semaphore *>(s.semaphore);
-            const UINT64 value = (sema->GetType() == SemaphoreType::TIMELINE) ? s.value : sema->AdvanceBinarySignalValue();
-            const auto   hr    = device.GetFunctions().signal(queue.Get(), sema->GetNativeHandle(), value);
+            auto      *sema = static_cast<D3D12Semaphore *>(s.semaphore);
+            const auto hr   = device.GetFunctions().signal(queue.Get(), sema->GetNativeHandle(), s.value);
             if (FAILED(hr))
                 return failure(hr, executed);
         }

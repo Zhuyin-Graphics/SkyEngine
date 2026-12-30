@@ -3,8 +3,8 @@ file(GLOB_RECURSE TEST_FILES test/*)
 # Tests here must stay device-free so headless CI can run them.
 set(RHI_CPU_TEST_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/BackendCommonTest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/BarrierInferTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/CoreAndPipelineTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/DedupRhiContractCpuBlindTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/DeviceConcurrencyAndSharedResourceTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/DeviceFrameDispatcherBenchmark.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test/DeviceFrameDispatcherTest.cpp
@@ -54,6 +54,7 @@ if (SKY_BUILD_TEST)
         LIBS
             Aurora.RHI.Static
             Aurora.FrameBackend.Static
+            Aurora.FrameBackend.Mock.Static
             3rdParty::googletest
     )
     if (TARGET Aurora.Vulkan)

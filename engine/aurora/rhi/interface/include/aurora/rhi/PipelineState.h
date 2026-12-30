@@ -51,13 +51,4 @@ namespace sky::aurora {
         }
     };
 
-    class RayTracingPipeline : public RefObject {
-    public:
-        struct Descriptor {
-        };
-
-        RayTracingPipeline() = default;
-        ~RayTracingPipeline() override = default;
-    };
-
 } // namespace sky::aurora

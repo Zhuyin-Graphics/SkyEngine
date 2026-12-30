@@ -63,6 +63,7 @@ if (SKY_BUILD_TEST)
         LIBS
             Aurora.Core.Static
             Aurora.RHI.Static
+            Aurora.FrameBackend.Mock.Static
             3rdParty::googletest
     )
     target_compile_definitions(Aurora.CoreTest PRIVATE
@@ -78,6 +79,7 @@ if (SKY_BUILD_TEST)
         LIBS
             Aurora.Core.Static
             Aurora.RHI.Static
+            Aurora.FrameBackend.Mock.Static
             3rdParty::googletest
         LABELS gpu
     )

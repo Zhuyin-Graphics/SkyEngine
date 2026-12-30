@@ -10,7 +10,6 @@
 #include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Core.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Fence.h>
 #include <aurora/rhi/Image.h>
 #include <aurora/rhi/PipelineState.h>
@@ -61,7 +60,6 @@ namespace sky::aurora {
 
     struct DeviceInit {
         static constexpr uint64_t MAX_TRANSIENT_POOL_BYTES = 4ull * 1024 * 1024 * 1024;
-        uint32_t                  parallelContextNum       = 1;
         // Device-wide logical buffer/texel bytes, including backing still borrowed by GPU work.
         uint64_t              transientPoolBytes    = 256ull * 1024 * 1024;
         TransientAliasingMode transientAliasingMode = TransientAliasingMode::HEAP;
@@ -121,10 +119,16 @@ namespace sky::aurora {
         virtual SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) = 0;
 
         // layout object
-        virtual ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc)  = 0;
-        virtual Shader           *CreateShader(const Shader::Descriptor &desc)                  = 0;
-        virtual GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &desc) = 0;
-        virtual ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &desc)  = 0;
+        virtual ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) = 0;
+        virtual Shader           *CreateShader(const Shader::Descriptor &desc)                 = 0;
+        virtual GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &)
+        {
+            return nullptr;
+        }
+        virtual ComputePipeline *CreatePipelineState(const ComputePipeline::Descriptor &)
+        {
+            return nullptr;
+        }
 
         virtual PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const = 0;
 

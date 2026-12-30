@@ -100,8 +100,6 @@ namespace sky::aurora {
         uint64_t                            bindingGroupCacheHits   = 0;
         uint64_t                            bindingGroupCacheMisses = 0;
         uint32_t                            nativeObjectsCreated    = 0;
-        uint64_t                            uploadPayloadBytes      = 0;
-        uint64_t                            uploadCopyBytes         = 0;
     };
     using VulkanCompileResult = std::variant<FrameError, FrameNoWork, std::unique_ptr<VulkanCompiledFrame>>;
 
@@ -112,6 +110,7 @@ namespace sky::aurora {
                                             VulkanFrameContext &,
                                             BackendFrameSlot,
                                             const ResolvedFrameGraphHandles &,
+                                            const FrameGraphAnalysis &,
                                             VulkanGraphResources *reusableResources = nullptr) noexcept = 0;
     };
 
@@ -124,6 +123,7 @@ namespace sky::aurora {
                                     VulkanFrameContext &,
                                     BackendFrameSlot,
                                     const ResolvedFrameGraphHandles &,
+                                    const FrameGraphAnalysis &,
                                     VulkanGraphResources *reusableResources = nullptr) noexcept override;
 
     private:

@@ -1,7 +1,6 @@
 #include "VulkanGraphResources.h"
 #include "VulkanBindlessTable.h"
 #include "VulkanFrameContext.h"
-#include "VulkanFramebufferCache.h"
 #include "VulkanSync.h"
 
 #include <aurora/rdg/FrameBindings.h>
@@ -84,21 +83,6 @@ namespace sky::aurora {
             return state == ImageLayout::SHADER_READ_ONLY || state == ImageLayout::UNDEFINED || state == ImageLayout::GENERAL ||
                    state == ImageLayout::COLOR_ATTACHMENT || state == ImageLayout::TRANSFER_SRC || state == ImageLayout::TRANSFER_DST ||
                    state == ImageLayout::DEPTH_STENCIL_ATTACHMENT || state == ImageLayout::DEPTH_STENCIL_READ_ONLY || state == ImageLayout::PRESENT;
-        }
-        BackendSamplerDesc ToBackendSamplerDesc(const Sampler::Descriptor &d) noexcept
-        {
-            BackendSamplerDesc out{};
-            out.magFilter        = d.magFilter;
-            out.minFilter        = d.minFilter;
-            out.mipmapMode       = d.mipmapMode;
-            out.addressModeU     = d.addressModeU;
-            out.addressModeV     = d.addressModeV;
-            out.addressModeW     = d.addressModeW;
-            out.minLod           = d.minLod;
-            out.maxLod           = d.maxLod;
-            out.maxAnisotropy    = d.maxAnisotropy;
-            out.anisotropyEnable = d.anisotropyEnable;
-            return out;
         }
         struct VulkanGraphicsBindState {
             VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -772,7 +756,7 @@ namespace sky::aurora {
                                 if (!smpDesc) {
                                     persistentEligible = false;
                                 } else {
-                                    bgKey.samplers.push_back({planned.physicalBinding, ToBackendSamplerDesc(*smpDesc)});
+                                    bgKey.samplers.push_back({planned.physicalBinding, *smpDesc});
                                 }
                             }
                         } else {
@@ -1278,14 +1262,11 @@ namespace sky::aurora {
                                                                                       VulkanFrameContext              &ctx,
                                                                                       const FrozenFrameGraph          &graph,
                                                                                       const ResolvedFrameGraphHandles &resolved,
+                                                                                      const FrameGraphAnalysis        &analysis,
                                                                                       bool                             dynamicRendering,
                                                                                       VulkanGraphResources            *reusableResources) noexcept
     {
-        auto analysis = AnalyzeFrameGraph(graph);
-        if (auto *error = std::get_if<FrameError>(&analysis))
-            return std::move(*error);
-        auto semantic = std::move(std::get<FrameGraphAnalysis>(analysis));
-        if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
+        if (analysis.livePasses.empty() && analysis.usedBuffers.empty() && analysis.usedImages.empty())
             return FrameNoWork{};
         const auto &data = graph.GetData();
 
@@ -1304,7 +1285,7 @@ namespace sky::aurora {
         policy.maxColorAttachments             = MAX_COLOR_ATTACHMENTS;
         policy.maxTotalAttachments             = MAX_VULKAN_RENDER_PASS_ATTACHMENTS;
         policy.maxTileColorBytesPerPixel       = caps.maxTileColorBytesPerPixel;
-        auto planned = PlanRenderPasses(data, semantic, policy);
+        auto planned = PlanRenderPasses(data, analysis, policy);
         if (auto *error = std::get_if<FrameError>(&planned))
             return std::move(*error);
         auto rpPlan = std::move(std::get<RenderPassPlan>(planned));
@@ -1320,19 +1301,19 @@ namespace sky::aurora {
             resources      = ownedResources.get();
         }
         const bool allowDepthResolve = device.IsDepthStencilResolveEnabled() && ctx.GetVulkanBackend().GetCapabilities().supportsDepthStencilResolve;
-        if (auto error = resources->Resolve(semantic, allowDepthResolve, &hints)) {
+        if (auto error = resources->Resolve(analysis, allowDepthResolve, &hints)) {
             resources->ClearFrameState();
             return std::move(*error);
         }
 
         auto plan                  = std::make_unique<VulkanCompiledFrame>();
         plan->livePasses           = rpPlan.scheduledPasses;
-        plan->finalImageContents   = semantic.finalImageContents;
+        plan->finalImageContents   = analysis.finalImageContents;
         plan->mergedRenderPasses   = rpPlan.mergedRenderPasses;
         plan->mergedSubpasses      = rpPlan.mergedSubpasses;
         plan->memorylessImages     = rpPlan.memorylessImageCount;
         plan->memorylessSavedBytes = rpPlan.memorylessSavedBytes;
         plan->elidedStoreOps       = rpPlan.elidedStoreOps;
-        return VulkanPreparedCompile{std::move(semantic), std::move(rpPlan), std::move(ownedResources), resources, std::move(plan)};
+        return VulkanPreparedCompile{std::move(rpPlan), std::move(ownedResources), resources, std::move(plan)};
     }
 } // namespace sky::aurora

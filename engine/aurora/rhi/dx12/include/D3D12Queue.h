@@ -21,7 +21,6 @@ namespace sky::aurora {
 
         bool Init();
 
-        void              Submit(const SubmitInfo &info) override;
         QueueSubmitResult TrySubmit(const SubmitInfo &info) noexcept override;
         void              WaitIdle() override;
         QueueType         GetType() const override

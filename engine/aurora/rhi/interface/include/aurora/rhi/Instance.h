@@ -7,6 +7,7 @@
 #include <aurora/rhi/Device.h>
 #include <aurora/rhi/SubmissionResult.h>
 #include <aurora/rhi/VulkanConfig.h>
+#include <core/environment/Environment.h>
 #include <core/environment/Singleton.h>
 #include <core/util/DynamicModule.h>
 #include <memory>
@@ -35,27 +36,30 @@ namespace sky::aurora {
             Impl()          = default;
             virtual ~Impl() = default;
 
+            // Attaches the host process Environment when the backend DLL carries its own Core copy.
+            virtual void AttachEnvironment(Environment *env)
+            {
+                if (env != nullptr && Environment::TryGet() != env) {
+                    Environment::Attach(env);
+                }
+            }
             virtual bool    Init(const Descriptor &)         = 0;
             virtual Device *CreateDevice(const DeviceInit &) = 0;
         };
 
-        void Init(const Descriptor &);
-
         class DeviceSession {
         public:
             ~DeviceSession();
-            Device  *GetDevice() const noexcept;
-            uint64_t GetEpoch() const noexcept;
+            Device *GetDevice() const noexcept;
             DeviceSession(const DeviceSession &)            = delete;
             DeviceSession &operator=(const DeviceSession &) = delete;
 
         private:
             friend class Instance;
-            DeviceSession(Instance &, uint64_t);
+            explicit DeviceSession(Instance &);
             Instance &owner;
-            uint64_t  epoch;
         };
-        // Exclusive against legacy Init and other sessions; destroy context/resources before releasing the session.
+        // Exclusive against other active sessions; destroy context/resources before releasing the session.
         std::variant<GpuError, std::unique_ptr<DeviceSession>> Acquire(const Descriptor &);
 
         Device *GetDevice() const
@@ -67,7 +71,6 @@ namespace sky::aurora {
         bool                           Load(const Descriptor &);
         void                           Reset();
         std::mutex                     mutex;
-        uint64_t                       nextEpoch = 1;
         bool                           claimed   = false;
         Device                        *device    = nullptr;
         std::unique_ptr<Impl>          impl;

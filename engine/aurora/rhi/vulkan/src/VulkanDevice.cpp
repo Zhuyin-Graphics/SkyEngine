@@ -9,13 +9,12 @@
 #include "VulkanAllocationCallbacks.h"
 #include "VulkanBindlessTable.h"
 #include "VulkanDeviceCapabilities.h"
-#include "rdg/VulkanFramebufferCache.h"
+#include "rdg/VulkanGraphResources.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <VulkanCommandPool.h>
 #include <VulkanConversion.h>
 #include <VulkanFence.h>
 #include <VulkanInstance.h>
-#include <VulkanPipelineState.h>
 #include <VulkanSemaphore.h>
 #include <VulkanSwapChain.h>
 #include <algorithm>
@@ -30,18 +29,106 @@ static const char *PORTABILITY_SUBSET_EXTENSION = "VK_KHR_portability_subset";
 
 namespace sky::aurora {
 
+    VulkanCachedFramebuffer::VulkanCachedFramebuffer(VulkanDevice &device, std::shared_ptr<VulkanCachedRenderPass> pass, VkFramebuffer fb) noexcept
+        : device(device), renderPass(std::move(pass)), handle(fb)
+    {
+    }
+
+    VulkanCachedFramebuffer::~VulkanCachedFramebuffer()
+    {
+        if (handle != VK_NULL_HANDLE) {
+            device.GetDeviceFn().vkDestroyFramebuffer(device.GetNativeHandle(), handle, GetVulkanAllocationCallbacks());
+        }
+    }
+
+    void VulkanFramebufferKey::FinalizeHash() noexcept
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        h          = detail::MixHash64(h, renderPassIdentity);
+        h          = detail::MixHash64(h, static_cast<uint64_t>(std::hash<VkRenderPass>{}(renderPassHandle)));
+        h          = detail::MixHash64(h, (uint64_t(width) << 32) | height);
+        h          = detail::MixHash64(h, (uint64_t(layers) << 32) | attachmentCount);
+        const uint32_t clamped = std::min<uint32_t>(attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
+        for (uint32_t i = 0; i < clamped; ++i) {
+            const auto &att = attachments[i];
+            h               = detail::MixHash64(h, att.imageId);
+            h               = detail::MixHash64(h, (uint64_t(att.view.viewType) << 32) | att.view.aspectMask);
+            h               = detail::MixHash64(h, (uint64_t(att.view.baseMip) << 32) | att.view.mipCount);
+            h               = detail::MixHash64(h, (uint64_t(att.view.baseLayer) << 32) | att.view.layerCount);
+        }
+        hash = h;
+    }
+
+    bool VulkanFramebufferKey::operator==(const VulkanFramebufferKey &other) const noexcept
+    {
+        if (hash != other.hash || renderPassIdentity != other.renderPassIdentity || renderPassHandle != other.renderPassHandle ||
+            width != other.width || height != other.height || layers != other.layers || attachmentCount != other.attachmentCount) {
+            return false;
+        }
+        const uint32_t clamped = std::min<uint32_t>(attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
+        for (uint32_t i = 0; i < clamped; ++i) {
+            if (attachments[i] != other.attachments[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     VulkanDevice::VulkanDevice(VulkanInstance &inst)
         : bindlessTable(std::make_unique<VulkanBindlessTable>(*this)),
           renderPassCache(std::make_unique<VulkanRenderPassCache>(*this)),
-          framebufferCache(std::make_unique<VulkanFramebufferCache>(*this)),
+          framebufferCache(1024),
           instance(inst)
     {
     }
 
+    std::variant<FrameError, VulkanFramebufferEntry> VulkanDevice::AcquireFramebuffer(VulkanFramebufferKey                    key,
+                                                                                      std::shared_ptr<VulkanCachedRenderPass> renderPass,
+                                                                                      std::span<const VkImageView>            views)
+    {
+        if (!renderPass || !renderPass->handle || key.attachmentCount != views.size() || key.attachmentCount > MAX_VULKAN_RENDER_PASS_ATTACHMENTS) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid Vulkan framebuffer cache parameters"};
+        }
+        key.renderPassIdentity = renderPass->identity;
+        key.renderPassHandle   = renderPass->handle;
+        key.FinalizeHash();
+
+        const uint32_t attachmentCount = key.attachmentCount;
+        const uint32_t width           = key.width;
+        const uint32_t height          = key.height;
+        const uint32_t layers          = key.layers;
+        return framebufferCache.Acquire(std::move(key), [&]() -> std::variant<FrameError, VulkanFramebufferEntry> {
+            VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            info.renderPass      = renderPass->handle;
+            info.attachmentCount = attachmentCount;
+            info.pAttachments    = views.data();
+            info.width           = width;
+            info.height          = height;
+            info.layers          = layers;
+            VkFramebuffer fb     = VK_NULL_HANDLE;
+            const auto    status = deviceFn.vkCreateFramebuffer(device, &info, GetVulkanAllocationCallbacks(), &fb);
+            if (status != VK_SUCCESS) {
+                return VulkanFrameError(status, FrameErrorCode::COMPILE_FAILED);
+            }
+            return std::make_shared<VulkanCachedFramebuffer>(*this, renderPass, fb);
+        });
+    }
+
     void VulkanDevice::InvalidateImageFramebuffers(uint64_t imageId) noexcept
     {
-        if (framebufferCache)
-            framebufferCache->InvalidateImage(imageId);
+        if (!imageId) {
+            return;
+        }
+        // FrameObjectCache::EraseIf destroys evicted VkFramebuffers synchronously outside the cache lock.
+        (void)framebufferCache.EraseIf([imageId](const VulkanFramebufferKey &key, const VulkanFramebufferEntry &) noexcept {
+            const uint32_t clamped = std::min<uint32_t>(key.attachmentCount, MAX_VULKAN_RENDER_PASS_ATTACHMENTS);
+            for (uint32_t i = 0; i < clamped; ++i) {
+                if (key.attachments[i].imageId == imageId) {
+                    return true;
+                }
+            }
+            return false;
+        });
     }
 
     VulkanDevice::~VulkanDevice()
@@ -51,11 +138,9 @@ namespace sky::aurora {
             bindlessTable->Shutdown();
         pipelineCache.Clear();
         computePipelineCache.Clear();
-        if (framebufferCache)
-            framebufferCache->Clear();
+        framebufferCache.Clear();
         transientPool.reset();
         bindlessTable.reset();
-        framebufferCache.reset();
         renderPassCache.reset();
         for (auto &q : queues) {
             q.reset();
@@ -159,7 +244,6 @@ namespace sky::aurora {
         capability.supportsDepthTileLocalRead        = tileLocalRead;
         capability.tileLocalReadRequiresAlignedSlots = false;
         feature.framebufferFetch                     = tileLocalRead;
-        feature.frameBufferFetchDS                   = tileLocalRead;
         for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
             const auto flags = memoryProperties.memoryTypes[i].propertyFlags;
             if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
@@ -171,8 +255,6 @@ namespace sky::aurora {
             }
         }
 
-        feature.descriptorIndexing      = descriptorIndexingEnabled;
-        feature.depthStencilResolve     = depthStencilResolveEnabled;
         capability.bindlessCapability   = bindlessTable ? bindlessTable->GetCapability() : BindlessCapability::NONE;
         capability.maxBindlessResources = bindlessTable ? bindlessTable->MaxResources() : 0u;
         capability.maxBindlessSamplers  = bindlessTable ? bindlessTable->MaxSamplers() : 0u;
@@ -725,26 +807,6 @@ namespace sky::aurora {
         return shader;
     }
 
-    GraphicsPipeline *VulkanDevice::CreatePipelineState(const GraphicsPipeline::Descriptor &desc)
-    {
-        auto *pipeline = new VulkanGraphicsPipeline(*this);
-        if (!pipeline->Init(desc)) {
-            delete pipeline;
-            return nullptr;
-        }
-        return pipeline;
-    }
-
-    ComputePipeline *VulkanDevice::CreatePipelineState(const ComputePipeline::Descriptor &desc)
-    {
-        auto *pipeline = new VulkanComputePipeline(*this);
-        if (!pipeline->Init(desc)) {
-            delete pipeline;
-            return nullptr;
-        }
-        return pipeline;
-    }
-
     VkResolveModeFlags VulkanDevice::GetSupportedDepthResolveModes() const
     {
         if (!depthStencilResolveEnabled)
@@ -834,23 +896,6 @@ namespace sky::aurora {
         }
 
         return result;
-    }
-
-    VulkanContext::VulkanContext(VulkanDevice &dev, QueueType type, VkCommandBufferLevel level) : device(dev)
-    {
-        pool = std::make_unique<VulkanCommandPool>(device, device.GetQueueFamilyIndex(type), level);
-        pool->Init();
-    }
-
-    void VulkanContext::OnAttach(uint32_t /*threadIndex*/)
-    {
-    }
-
-    void VulkanContext::OnDetach()
-    {
-        if (pool) {
-            pool->Reset();
-        }
     }
 
 } // namespace sky::aurora

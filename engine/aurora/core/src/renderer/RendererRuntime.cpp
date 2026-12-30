@@ -43,15 +43,9 @@ namespace sky::aurora {
                 const uint32_t r3Sets                   = vulkanDescriptorSetsMode ? (info.descriptorSets - r2Sets) : info.descriptorSets;
 
                 RenderBackendInit rbInit{};
-                rbInit.inflightFrames        = info.inflightFrames;
-                rbInit.maxUploadBytes        = info.maxUploadBytesPerFrame;
-                rbInit.gpuProfiling          = info.gpuProfiling;
                 rbInit.transientAliasingMode = info.transientAliasingMode;
-                rbInit.resourceDescriptors   = info.resourceDescriptors;
-                rbInit.samplerDescriptors    = info.samplerDescriptors;
-                rbInit.descriptorSets        = info.descriptorSets;
                 if (vulkanDescriptorSetsMode) {
-                    rbInit.persistentBindingGroupDescriptors = r2Sets;
+                    rbInit.persistentBindingGroupDescriptors = std::max(1u, r2Sets);
                 }
                 auto createdBackend = device->CreateRenderBackend(rbInit);
                 if (const auto *error = std::get_if<FrameError>(&createdBackend)) {

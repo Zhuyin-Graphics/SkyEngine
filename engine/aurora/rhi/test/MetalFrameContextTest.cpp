@@ -38,13 +38,6 @@ TEST_F(AuroraMetalTest, QueueRejectsUnknownCommandsWithoutSubmittingFence)
         void End() override
         {
         }
-        void PipelineBarrier(const BarrierInfo &) override
-        {
-        }
-        std::unique_ptr<BlitEncoder> CreateBlitEncoder() override
-        {
-            return {};
-        }
     } unknown;
     auto fence = MakeFence(device, true);
     ASSERT_TRUE(fence);
@@ -68,29 +61,16 @@ TEST_F(AuroraMetalTest, QueueRejectsUnknownCommandsWithoutSubmittingFence)
     submission.commandBuffers = {command};
     EXPECT_TRUE(fence->TryReset().Succeeded());
     ASSERT_EQ(queue->TrySubmit(submission).status, QueueSubmitStatus::ACCEPTED);
-    EXPECT_TRUE(fence->WaitFor(2'000'000'000));
+    fence->Wait();
     EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
     EXPECT_EQ(queue->TrySubmit(submission).status, QueueSubmitStatus::REJECTED);
 }
 
 
-TEST_F(AuroraMetalTest, QueueWaitPrecedesAlreadyRecordedCopy)
+TEST_F(AuroraMetalTest, QueueWaitPrecedesAlreadyRecordedCommandBuffer)
 {
     auto *device = GetDevice();
     ASSERT_TRUE(device);
-    Buffer::Descriptor desc;
-    desc.size   = 16;
-    desc.memory = MemoryType::CPU_TO_GPU;
-    desc.usage  = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
-    BufferPtr source(device->CreateBuffer(desc)), target(device->CreateBuffer(desc));
-    ASSERT_TRUE(source && target);
-    auto *sourceBytes = source->Map();
-    auto *targetBytes = target->Map();
-    ASSERT_TRUE(sourceBytes && targetBytes);
-    std::memset(sourceBytes, 0x5a, 16);
-    std::memset(targetBytes, 0, 16);
-    source->UnMap();
-    target->UnMap();
     auto gate  = MakeTimelineSema(device);
     auto fence = MakeFence(device);
     ASSERT_TRUE(gate && fence);
@@ -100,10 +80,6 @@ TEST_F(AuroraMetalTest, QueueWaitPrecedesAlreadyRecordedCopy)
     auto *command = pool->Allocate();
     ASSERT_TRUE(command);
     command->Begin();
-    {
-        auto copy = command->CreateBlitEncoder();
-        copy->CopyBuffer(source.Get(), target.Get(), 16, 0, 0);
-    }
     command->End();
     SubmitInfo submission;
     submission.commandBuffers = {command};
@@ -112,16 +88,12 @@ TEST_F(AuroraMetalTest, QueueWaitPrecedesAlreadyRecordedCopy)
     const auto submitted      = device->GetQueue(QueueType::GRAPHICS)->TrySubmit(submission);
     // Release the gate even after a failed check so test teardown cannot strand GPU work.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const auto              beforeSignal = fence->Query();
-    std::array<uint8_t, 16> before{};
-    std::memcpy(before.data(), targetBytes, 16);
+    const auto beforeSignal = fence->Query();
     gate->Signal(1);
     ASSERT_EQ(submitted.status, QueueSubmitStatus::ACCEPTED);
     EXPECT_EQ(beforeSignal.status, FenceStatus::PENDING);
-    EXPECT_EQ(before, (std::array<uint8_t, 16>{}));
-    ASSERT_TRUE(fence->WaitFor(2'000'000'000));
-    for (uint32_t i = 0; i < 16; ++i)
-        EXPECT_EQ(targetBytes[i], 0x5a);
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 
@@ -147,9 +119,11 @@ TEST_F(AuroraMetalTest, FenceCannotBeRearmedAcrossQueuesWhileSubmitted)
     EXPECT_EQ(reused.status, QueueSubmitStatus::REJECTED);
     EXPECT_FALSE(reset.Succeeded());
     EXPECT_EQ(beforeSignal.status, FenceStatus::PENDING);
-    ASSERT_TRUE(fence->WaitFor(2'000'000'000));
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
     ASSERT_EQ(device->GetQueue(QueueType::TRANSFER)->TrySubmit(second).status, QueueSubmitStatus::ACCEPTED);
-    EXPECT_TRUE(fence->WaitFor(2'000'000'000));
+    fence->Wait();
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
 }
 
 
@@ -176,7 +150,7 @@ TEST_F(AuroraMetalTest, FrameContextClearAndReadback)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -336,7 +310,7 @@ TEST_F(AuroraMetalTest, FrameContextDrawsFullscreenTriangle)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -507,7 +481,7 @@ TEST_F(AuroraMetalTest, SpecializationValuesProducePrivateFunctionsAndPreserveSh
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = uint64_t(imageDesc.extent.width) * imageDesc.extent.height * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
     FrameGraphData data;
@@ -624,7 +598,7 @@ TEST_F(AuroraMetalTest, GraphicsPipelinesReuseAcrossFramesAndRemainPinnedAfterCa
     descriptor.extent = {kSize, kSize, 1};
     descriptor.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
     const auto image    = CreateTestImage(*backend, descriptor);
-    const auto readback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(image.IsValid() && readback.IsValid());
     auto data = BuildClearReadbackGraph(image, descriptor, readback)->GetData();
     RegisterGraphShader(data, *backend, shader);
@@ -722,7 +696,7 @@ kernel void CSMain(constant Params &first [[buffer(0)]], constant Params &second
         const auto output = CreateTestBuffer(*backend, bufferDesc);
         ASSERT_TRUE(output.IsValid());
         bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-        bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+        bufferDesc.memory   = MemoryType::GPU_TO_CPU;
         const auto readback = CreateTestBuffer(*backend, bufferDesc);
         ASSERT_TRUE(readback.IsValid());
         FrameGraphData data;

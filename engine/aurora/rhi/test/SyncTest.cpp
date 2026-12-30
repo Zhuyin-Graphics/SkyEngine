@@ -36,8 +36,10 @@ TEST_F(SyncTestVulkan, CreateFenceSignaled)
     CounterPtr<Fence> guard(fence);
 
     // signaled fence should return immediately
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
     fence->Wait();
-    fence->Reset();
+    EXPECT_TRUE(fence->TryReset().Succeeded());
+    EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
 }
 
 TEST_F(SyncTestVulkan, CreateFenceUnsignaled)
@@ -82,8 +84,10 @@ TEST_F(SyncTestD3D12, CreateFenceSignaled)
     ASSERT_NE(fence, nullptr);
     CounterPtr<Fence> guard(fence);
 
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
     fence->Wait();
-    fence->Reset();
+    EXPECT_TRUE(fence->TryReset().Succeeded());
+    EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
 }
 
 TEST_F(SyncTestD3D12, CreateSemaphore)
@@ -92,11 +96,17 @@ TEST_F(SyncTestD3D12, CreateSemaphore)
     ASSERT_NE(device, nullptr);
 
     aurora::Semaphore::Descriptor desc = {};
+    desc.type                          = SemaphoreType::TIMELINE;
     desc.initialValue                  = 0;
 
     auto *sema = device->CreateSema(desc);
     ASSERT_NE(sema, nullptr);
     CounterPtr<aurora::Semaphore> guard(sema);
+    EXPECT_EQ(sema->GetType(), SemaphoreType::TIMELINE);
+
+    aurora::Semaphore::Descriptor binaryDesc = {};
+    binaryDesc.type                          = SemaphoreType::BINARY;
+    EXPECT_EQ(device->CreateSema(binaryDesc), nullptr);
 }
 #endif
 
@@ -113,8 +123,10 @@ TEST_F(SyncTestMetal, CreateFenceSignaled)
     ASSERT_NE(fence, nullptr);
     CounterPtr<Fence> guard(fence);
 
+    EXPECT_EQ(fence->Query().status, FenceStatus::SIGNALED);
     fence->Wait();
-    fence->Reset();
+    EXPECT_TRUE(fence->TryReset().Succeeded());
+    EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
 }
 
 TEST_F(SyncTestMetal, CreateFenceUnsignaled)
@@ -128,6 +140,7 @@ TEST_F(SyncTestMetal, CreateFenceUnsignaled)
     auto *fence = device->CreateFence(desc);
     ASSERT_NE(fence, nullptr);
     CounterPtr<Fence> guard(fence);
+    EXPECT_EQ(fence->Query().status, FenceStatus::PENDING);
 }
 
 TEST_F(SyncTestMetal, CreateSemaphore)
@@ -136,35 +149,13 @@ TEST_F(SyncTestMetal, CreateSemaphore)
     ASSERT_NE(device, nullptr);
 
     aurora::Semaphore::Descriptor desc = {};
-    desc.initialValue                  = 0;
+    desc.type                          = SemaphoreType::TIMELINE;
+    desc.initialValue                  = 2;
 
     auto *sema = device->CreateSema(desc);
     ASSERT_NE(sema, nullptr);
     CounterPtr<aurora::Semaphore> guard(sema);
-}
-
-TEST_F(SyncTestMetal, TimelineWaitChecksValueAndNanosecondTimeout)
-{
-    auto semaphore = MakeTimelineSema(GetDevice(), 2);
-    ASSERT_TRUE(semaphore);
-    EXPECT_TRUE(semaphore->Wait(2, 0));
-    EXPECT_FALSE(semaphore->Wait(3, 0));
-    EXPECT_FALSE(semaphore->Wait(3, 1));
-
-    std::thread signal([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        semaphore->Signal(3);
-    });
-    const auto  signaled = semaphore->Wait(3, UINT64_MAX);
-    signal.join();
-    EXPECT_TRUE(signaled);
-    EXPECT_EQ(semaphore->GetCurrentValue(), 3);
-}
-
-TEST_F(SyncTestMetal, BinarySemaphoreRejectsHostWait)
-{
-    auto semaphore = MakeBinarySema(GetDevice());
-    ASSERT_TRUE(semaphore);
-    EXPECT_FALSE(semaphore->Wait(0, 0));
+    EXPECT_EQ(sema->GetType(), SemaphoreType::TIMELINE);
+    sema->Signal(3);
 }
 #endif

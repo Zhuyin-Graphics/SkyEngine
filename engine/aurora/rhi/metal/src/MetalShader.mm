@@ -259,7 +259,7 @@ namespace sky::aurora {
                         LOG_E(TAG, "Metal push constant range requires an explicit native buffer slot");
                         return false;
                     }
-                    resolvedSlot = bindingPlan.stages[stageIndex].PushConstantSlot();
+                    resolvedSlot = 0u;
                 }
                 if (pushConstantSlots[stageIndex] != UINT32_MAX && pushConstantSlots[stageIndex] != resolvedSlot) {
                     LOG_E(TAG, "Conflicting Metal push constant slots on one stage");
@@ -294,9 +294,6 @@ namespace sky::aurora {
                 LOG_E(TAG, "invalid graphics resource slots or vertex/bindless buffer slot collision");
                 return false;
             }
-            pushConstantSlot = pushConstantSlots[0] != UINT32_MAX   ? pushConstantSlots[0]
-                               : pushConstantSlots[1] != UINT32_MAX ? pushConstantSlots[1]
-                                                                    : vertex.PushConstantSlot();
             resourceSetPlans = std::move(bindingPlan.sets);
             return SpecializeFunctions();
         }
@@ -313,7 +310,6 @@ namespace sky::aurora {
             LOG_E(TAG, "invalid compute function or bindless buffer slot collision");
             return false;
         }
-        pushConstantSlot = pushConstantSlots[2] != UINT32_MAX ? pushConstantSlots[2] : compute.PushConstantSlot();
         resourceSetPlans = std::move(bindingPlan.sets);
         return SpecializeFunctions();
     }

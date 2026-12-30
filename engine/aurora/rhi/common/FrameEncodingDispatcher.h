@@ -51,7 +51,6 @@ namespace sky::aurora {
         std::vector<std::optional<FrameError>> errors;
         std::function<void()>                  onComplete;
         std::atomic_uint32_t                   nextItem{0};
-        std::atomic_uint32_t                   nextWorker{0};
         std::atomic_uint32_t                   remainingWorkers{0};
         std::atomic_bool                       done{true};
         std::atomic_bool                       cancelled{false};
@@ -88,7 +87,6 @@ namespace sky::aurora {
         batch->workerCount    = poolWorkers;
         batch->poolGeneration = workerPool.GetGeneration();
         batch->nextItem.store(0u, std::memory_order_relaxed);
-        batch->nextWorker.store(0u, std::memory_order_relaxed);
         batch->cancelled.store(false, std::memory_order_relaxed);
         if (count == 0u) {
             batch->done.store(true, std::memory_order_release);

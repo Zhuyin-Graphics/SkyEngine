@@ -1,7 +1,6 @@
 #include "VulkanGraphCompiler.h"
 
 #include "VulkanFrameContext.h"
-#include "VulkanFramebufferCache.h"
 #include "VulkanRenderPassCache.h"
 #include <VulkanDevice.h>
 #include <rdg/VulkanRenderBackend.h>
@@ -18,19 +17,20 @@ namespace sky::aurora {
                                                      VulkanFrameContext                     &ctx,
                                                      BackendFrameSlot                        slot,
                                                      const ResolvedFrameGraphHandles        &resolved,
+                                                     const FrameGraphAnalysis               &analysis,
                                                      VulkanGraphResources                   *reusableResources) noexcept
     {
         const uint64_t rpMissesBefore = device.GetRenderPassCache().GetStats().misses;
         const uint64_t fbMissesBefore = device.GetFramebufferCache().GetStats().misses;
 
-        auto prepared = PrepareVulkanCompile(device, ctx, *graph, resolved, dynamicRendering, reusableResources);
+        auto prepared = PrepareVulkanCompile(device, ctx, *graph, resolved, analysis, dynamicRendering, reusableResources);
         if (auto *error = std::get_if<FrameError>(&prepared))
             return std::move(*error);
         if (std::holds_alternative<FrameNoWork>(prepared))
             return FrameNoWork{};
 
         auto       &compiled  = std::get<VulkanPreparedCompile>(prepared);
-        const auto &semantic  = compiled.semantic;
+        const auto &semantic  = analysis;
         const auto &rpPlan    = compiled.rpPlan;
         auto       &resources = *compiled.resources;
         // Always release per-frame raw graph/binding pointers before returning so reused slot resources stay clean.

@@ -495,11 +495,9 @@ namespace sky::aurora {
                             if (!placed)
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient aliased image placement failed"};
                             PlacedImageEntry entry;
-                            entry.offset     = placement.offset;
-                            entry.descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-                            entry.descriptor.name = nullptr;
-#endif
+                            entry.offset               = placement.offset;
+                            entry.descriptor           = desc;
+                            entry.descriptor.debugName = nullptr;
                             entry.image                       = placed;
                             entry.nativeStates                = std::make_shared<std::vector<uint32_t>>(uint64_t(desc.mipLevels) * desc.arrayLayers, 0u);
                             entry.lastUsedTick                = tick;
@@ -538,11 +536,9 @@ namespace sky::aurora {
                             if (!placed)
                                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient aliased buffer placement failed"};
                             PlacedBufferEntry entry;
-                            entry.offset     = placement.offset;
-                            entry.descriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-                            entry.descriptor.name = nullptr;
-#endif
+                            entry.offset               = placement.offset;
+                            entry.descriptor           = desc;
+                            entry.descriptor.debugName = nullptr;
                             entry.buffer            = placed;
                             entry.lastUsedTick      = tick;
                             bindings.buffers[index] = entry.buffer;
@@ -602,11 +598,9 @@ namespace sky::aurora {
             if (!createdBuffer)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient buffer allocation failed"};
             Entry entry;
-            entry.buffer           = std::move(createdBuffer);
-            entry.bufferDescriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-            entry.bufferDescriptor.name = nullptr;
-#endif
+            entry.buffer                     = std::move(createdBuffer);
+            entry.bufferDescriptor           = desc;
+            entry.bufferDescriptor.debugName = nullptr;
             entry.bytes = desc.size;
             borrow(entry.borrower, entry.lastUsedTick);
             bindings.buffers[index] = entry.buffer;
@@ -654,11 +648,9 @@ namespace sky::aurora {
             if (!createdImage)
                 return FrameError{FrameErrorCode::COMPILE_FAILED, "Transient image allocation failed"};
             Entry entry;
-            entry.image           = std::move(createdImage);
-            entry.imageDescriptor = desc;
-#if SKY_ENABLE_RESOURCE_NAME
-            entry.imageDescriptor.name = nullptr;
-#endif
+            entry.image                     = std::move(createdImage);
+            entry.imageDescriptor           = desc;
+            entry.imageDescriptor.debugName = nullptr;
             entry.bytes        = bytes;
             entry.nativeStates = std::make_shared<std::vector<uint32_t>>(uint64_t(desc.mipLevels) * desc.arrayLayers, 0u);
             borrow(entry.borrower, entry.lastUsedTick);

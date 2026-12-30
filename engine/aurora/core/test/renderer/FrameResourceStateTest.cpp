@@ -72,11 +72,11 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.inflightFrames   = 2;
-            info.trackedResources = 2;
+            fcInfo.inflightFrames   = 2;
+            fcInfo.trackedResources = 2;
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
             anchor    = std::make_shared<BackendLifetimeAnchor>(context.get());
             framePool = CreateTestWorkerPool(2);
@@ -243,6 +243,7 @@ namespace {
         }
         Device                                *device = nullptr;
         RenderBackendInit                      info;
+        FrameContextInit                       fcInfo;
         std::unique_ptr<IRenderBackend>        context;
         std::unique_ptr<IFrameContext>         frameContext;
         std::shared_ptr<BackendLifetimeAnchor> anchor;
@@ -261,9 +262,10 @@ TEST_P(ResourceStates, AcceptedStateFeedsTheNextGraphBeforeGpuCompletion)
     desc.type = SemaphoreType::TIMELINE;
     SemaphorePtr gate(device->CreateSema(desc));
     ASSERT_TRUE(gate);
-    auto      *queue = device->GetQueue(QueueType::GRAPHICS);
+    auto      *queue    = device->GetQueue(QueueType::GRAPHICS);
+    bool       signaled = false;
     Finally    drain{[&] {
-        if (gate->GetCurrentValue() < 1)
+        if (!signaled)
             gate->Signal(1);
         queue->WaitIdle();
     }};
@@ -290,6 +292,7 @@ TEST_P(ResourceStates, AcceptedStateFeedsTheNextGraphBeforeGpuCompletion)
     EXPECT_EQ(frameContext->PollCompleted(completed), 0u);
     EXPECT_FALSE(Ok(frameContext->UntrackBuffer(buffer)));
     gate->Signal(1);
+    signaled = true;
     queue->WaitIdle();
     EXPECT_EQ(frameContext->PollCompleted(completed), 2u);
     EXPECT_EQ(BufferState(buffer).completedSerial, second.serial);
@@ -369,7 +372,7 @@ TEST_P(ResourceStates, RejectedRecordingRetainsCandidateAndCanRetry)
     ASSERT_TRUE(recorded);
     auto other = CreateTestBackend(*device, info);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, info);
+    auto otherCtx = CreateTestFrameContext(*other, fcInfo);
     ASSERT_TRUE(otherCtx);
     EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(otherCtx->Submit(recorded)));
     ResetTestFrameContext(otherCtx);
@@ -446,7 +449,7 @@ TEST_P(ResourceStates, TrackingIsBoundedTypedAndIsolatesGenerations)
     EXPECT_TRUE(Ok(frameContext->TrackBuffer(extra, CopyBufferState::COMMON)));
     auto other = CreateTestBackend(*device, info);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, info);
+    auto otherCtx = CreateTestFrameContext(*other, fcInfo);
     ASSERT_TRUE(otherCtx);
     EXPECT_TRUE(std::holds_alternative<FrameError>(otherCtx->GetBufferState(extra)));
     EXPECT_TRUE(std::holds_alternative<FrameError>(otherCtx->TrackBuffer(extra, CopyBufferState::COMMON)));
@@ -695,9 +698,10 @@ TEST_P(ResourceStates, MixedAcceptedLayoutsRejectOneStaleCellAndFeedAnInflightSu
     desc.type = SemaphoreType::TIMELINE;
     SemaphorePtr gate(device->CreateSema(desc));
     ASSERT_TRUE(gate);
-    auto      *queue = device->GetQueue(QueueType::GRAPHICS);
+    auto      *queue    = device->GetQueue(QueueType::GRAPHICS);
+    bool       signaled = false;
     Finally    drain{[&] {
-        if (gate->GetCurrentValue() < 1)
+        if (!signaled)
             gate->Signal(1);
         queue->WaitIdle();
     }};
@@ -724,6 +728,7 @@ TEST_P(ResourceStates, MixedAcceptedLayoutsRejectOneStaleCellAndFeedAnInflightSu
     EXPECT_EQ(frameContext->PollCompleted(completed), 0u);
     EXPECT_FALSE(Ok(frameContext->UntrackImage(image.image)));
     gate->Signal(1);
+    signaled = true;
     queue->WaitIdle();
     ASSERT_EQ(frameContext->PollCompleted(completed), 2u);
     EXPECT_EQ(ImageState(image.image).completedSerial, b.serial);
@@ -739,11 +744,11 @@ TEST_P(ResourceStates, ImageCellBudgetValidatesActualStorageAndReclaimsBothOwner
     anchor->Detach();
     ResetTestFrameContext(frameContext);
     context.reset();
-    info.trackedResources         = 8;
-    info.trackedImageSubresources = 6;
+    fcInfo.trackedResources         = 8;
+    fcInfo.trackedImageSubresources = 6;
     context = CreateTestBackend(*device, info);
     ASSERT_TRUE(context);
-    frameContext = CreateTestFrameContext(*context, info);
+    frameContext = CreateTestFrameContext(*context, fcInfo);
     ASSERT_TRUE(frameContext);
     anchor           = std::make_shared<BackendLifetimeAnchor>(context.get());
     auto smallImage  = CreateBackendImage(*context, image.descriptor);
@@ -838,7 +843,7 @@ TEST_P(ResourceStatesRaster, AcceptedDiscardInvalidatesPersistentContentsAndReje
     ASSERT_TRUE(recorded);
     auto other = CreateTestBackend(*device, info);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, info);
+    auto otherCtx = CreateTestFrameContext(*other, fcInfo);
     ASSERT_TRUE(otherCtx);
     EXPECT_TRUE(std::holds_alternative<SubmissionRejected>(otherCtx->Submit(recorded)));
     ResetTestFrameContext(otherCtx);

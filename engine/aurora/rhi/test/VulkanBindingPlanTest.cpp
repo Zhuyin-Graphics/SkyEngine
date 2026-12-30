@@ -40,8 +40,8 @@ TEST(VulkanBindingPlan, SparseStageAddressesFanOutFromOneLogicalBinding)
     EXPECT_EQ(plan.sets.at(3).bindings[0].physicalBinding, 7u);
     EXPECT_EQ(plan.sets.at(1).bindings[0].logicalBinding, 4u);
     EXPECT_EQ(plan.sets.at(3).bindings[0].logicalBinding, 4u);
-    EXPECT_EQ(plan.sets.at(1).bindings[0].slotBase, plan.sets.at(3).bindings[0].slotBase);
-    EXPECT_EQ(plan.logicalSlotCounts.at(0), 4u);
+    EXPECT_EQ(plan.sets.at(1).bindings[0].count, 4u);
+    EXPECT_EQ(plan.sets.at(3).bindings[0].count, 4u);
 }
 
 TEST(VulkanBindingPlan, SharedStageAddressMergesAndArraysDoNotOccupyAdjacentBindingNumbers)
@@ -94,8 +94,13 @@ TEST(VulkanBindingPlan, DynamicOffsetsFollowPhysicalOrderWithLogicalSources)
     VulkanBindingPlan plan;
     std::string       error;
     ASSERT_TRUE(BuildVulkanBindingPlan(reflection, 8, plan, error)) << error;
-    EXPECT_EQ(plan.logicalDynamicCounts.at(0), 2u);
-    EXPECT_EQ(plan.sets.at(2).dynamicOffsets, (std::vector<uint32_t>{1, 0}));
+    ASSERT_EQ(plan.sets.at(2).bindings.size(), 2u);
+    EXPECT_EQ(plan.sets.at(2).bindings[0].physicalBinding, 0u);
+    EXPECT_EQ(plan.sets.at(2).bindings[0].logicalBinding, 8u);
+    EXPECT_EQ(plan.sets.at(2).bindings[0].type, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
+    EXPECT_EQ(plan.sets.at(2).bindings[1].physicalBinding, 7u);
+    EXPECT_EQ(plan.sets.at(2).bindings[1].logicalBinding, 1u);
+    EXPECT_EQ(plan.sets.at(2).bindings[1].type, ShaderResourceType::UNIFORM_BUFFER_DYNAMIC);
 }
 
 TEST(VulkanBindingPlan, MissingWrongCategoryOrConflictingAddressIsRejected)

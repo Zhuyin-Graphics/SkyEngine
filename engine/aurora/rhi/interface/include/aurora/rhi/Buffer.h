@@ -22,10 +22,8 @@ namespace sky::aurora {
         struct Descriptor {
             uint64_t                  size = 0;
             Flags<BufferUsageFlagBit> usage;
-            MemoryType                memory = MemoryType::GPU_ONLY;
-#if SKY_ENABLE_RESOURCE_NAME
-            const char *name = nullptr;
-#endif
+            MemoryType                memory    = MemoryType::GPU_ONLY;
+            const char               *debugName = nullptr;
         };
 
         Buffer()           = default;
@@ -39,6 +37,12 @@ namespace sky::aurora {
         }
         virtual void UnMap()
         {
+        }
+        // Ensures GPU writes to host-visible non-coherent buffers are visible to CPU reads.
+        virtual void InvalidateHostRange(uint64_t offset, uint64_t size) noexcept
+        {
+            (void)offset;
+            (void)size;
         }
 
         // Allocated size in bytes; backends override to expose the real size.
