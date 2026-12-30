@@ -43,7 +43,6 @@ namespace sky::aurora {
         ~VulkanRenderBackend() override;
 
         std::variant<FrameError, ImageHandle> CreateImage(const BackendImageDesc &desc) noexcept override;
-        FrameOperationResult                  UnregisterBindless(BindlessHandle handle) noexcept override;
 
         VulkanDevice &GetVulkanDevice() noexcept
         {
@@ -70,10 +69,6 @@ namespace sky::aurora {
         void DrainPendingUploadSyncForGraphics(VulkanPendingGraphicsUploadSync &out) noexcept;
         void RestorePendingUploadSyncFromGraphics(VulkanPendingGraphicsUploadSync &staged) noexcept;
 
-        // Internal registry for per-context upload ring pages excluded from Region 2 caching.
-        void RegisterInternalUploadPageHandle(BufferHandle handle) noexcept;
-        bool IsInternalUploadPage(BufferHandle handle) const noexcept;
-
     private:
         bool InitBackend(const RenderBackendInit &init) override;
         std::variant<FrameError, std::unique_ptr<IFrameContext>>
@@ -82,6 +77,8 @@ namespace sky::aurora {
                                                  const UploadRoutingDecision           &routing,
                                                  uint64_t                               uploadValue) noexcept override;
         void                 OnWaitIdle() noexcept override;
+        FrameOperationResult OnBeginRetireBindless(BindlessHandle handle) noexcept override;
+        void                 OnFinishRetireBindless(BindlessHandle handle) noexcept override;
 
         VulkanDevice          &device;
         struct State;

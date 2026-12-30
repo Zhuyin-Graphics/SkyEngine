@@ -30,15 +30,10 @@ namespace sky::aurora {
         PresentationResult     TryResize(uint32_t width, uint32_t height) noexcept override;
         PresentationResult     TryClose() noexcept override;
 
-        uint32_t    AcquireNextImage(Semaphore *signalSema, Fence *fence, uint64_t timeoutNs) override;
-        void        Present(uint32_t imageIndex, uint32_t numWaitSemas, Semaphore *const *waitSemas) override;
-        void        Resize(uint32_t width, uint32_t height) override;
         Image*      GetImage(uint32_t index) const override;
         uint32_t    GetImageCount() const override { return static_cast<uint32_t>(images.size()); }
         PixelFormat GetFormat() const override { return pixelFormat; }
         Extent2D    GetExtent() const override { return {extent.width, extent.height}; }
-        SwapChainStatus GetStatus() const override;
-        Extent2D    GetSurfaceSize() const override;
 
     private:
         struct PresentationFrame {
@@ -60,8 +55,6 @@ namespace sky::aurora {
         std::vector<RetiredSwapchain>  retiredSwapchains;
         bool                           maintenancePresentation = false;
         uint64_t                       presentationSerial      = 0;
-        bool                           checkedProtocol         = false;
-        bool                           directProtocol          = false;
         VkResult                       creationResult          = VK_SUCCESS;
         bool                           CreateSurface(void *window);
         VkResult                       QueryCapabilities(uint32_t width, uint32_t height, VkSwapchainCreateInfoKHR &) const;
@@ -82,7 +75,7 @@ namespace sky::aurora {
         VkPresentModeKHR         presentMode     = VK_PRESENT_MODE_FIFO_KHR;
         VkExtent2D               extent          = {1, 1};
         PixelFormat              pixelFormat     = PixelFormat::BGRA8_UNORM;
-        SwapChainStatus          status          = SwapChainStatus::OK;
+        PresentationStatus       status          = PresentationStatus::READY;
         void                    *window          = nullptr;
         PresentMode              preferredMode   = PresentMode::IMMEDIATE;
         PixelFormat              preferredFormat = PixelFormat::BGRA8_UNORM;

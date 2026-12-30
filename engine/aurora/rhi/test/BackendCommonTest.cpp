@@ -4,7 +4,6 @@
 #include <common/FrameGraphArena.h>
 #include <common/FrameObjectCache.h>
 #include <common/FrameTransientPool.h>
-#include <common/FrameUploadArena.h>
 #include <common/GraphicsPipelineKey.h>
 
 #include <atomic>
@@ -28,36 +27,6 @@ namespace {
 
     private:
         ShaderReflection reflection;
-    };
-
-    class FakeUploadPageAllocator final : public IUploadPageAllocator {
-    public:
-        std::variant<FrameError, UploadPage> AllocatePage(uint64_t minBytes) noexcept override
-        {
-            auto backing = std::make_unique<uint8_t[]>(static_cast<size_t>(minBytes));
-            if (!backing)
-                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "OOM"};
-            UploadPage page;
-            page.mapped   = backing.get();
-            page.capacity = minBytes;
-            page.pageId   = nextId++;
-            storage.emplace(page.pageId, std::move(backing));
-            ++allocCalls;
-            return page;
-        }
-
-        void ReleasePage(UploadPage &page) noexcept override
-        {
-            storage.erase(page.pageId);
-            page.mapped   = nullptr;
-            page.capacity = 0;
-            ++releaseCalls;
-        }
-
-        uint64_t                                             nextId       = 1;
-        uint32_t                                             allocCalls   = 0;
-        uint32_t                                             releaseCalls = 0;
-        std::unordered_map<uint64_t, std::unique_ptr<uint8_t[]>> storage;
     };
 
     class FakeTransientBuffer final : public Buffer {
@@ -340,45 +309,6 @@ TEST(FrameGraphArenaTest, AlignedAllocationsStringsAndO1Reset)
     EXPECT_EQ(arena.PageCount(), 2u);
 }
 
-TEST(FrameUploadArenaTest, PagedExpansionAlignmentAndIdleReclaim)
-{
-    FakeUploadPageAllocator allocator;
-    FrameUploadArenaConfig  cfg;
-    cfg.defaultPageBytes  = 4096;
-    cfg.maxTotalBytes     = 16384;
-    cfg.idleReclaimFrames = 3;
-
-    FrameUploadArena arena(allocator, cfg);
-    arena.BeginFrame(1);
-
-    auto s1 = arena.Allocate(1000, 256);
-    ASSERT_TRUE(std::holds_alternative<FrameUploadSlice>(s1));
-    EXPECT_EQ(std::get<FrameUploadSlice>(s1).offset, 0u);
-
-    auto s2 = arena.Allocate(1000, 256);
-    ASSERT_TRUE(std::holds_alternative<FrameUploadSlice>(s2));
-    EXPECT_EQ(std::get<FrameUploadSlice>(s2).offset, 1024u);
-
-    // Push past first 4 KiB page to trigger expansion to a second page.
-    auto s3 = arena.Allocate(3000, 256);
-    ASSERT_TRUE(std::holds_alternative<FrameUploadSlice>(s3));
-    EXPECT_EQ(arena.GetStats().totalPages, 2u);
-    EXPECT_EQ(allocator.allocCalls, 2u);
-
-    // Budget cap enforced cleanly.
-    auto tooBig = arena.Allocate(32768, 256);
-    ASSERT_TRUE(std::holds_alternative<FrameError>(tooBig));
-    EXPECT_EQ(std::get<FrameError>(tooBig).code, FrameErrorCode::OUT_OF_MEMORY);
-
-    // Advance 3 idle frames -> trailing second page is reclaimed while keeping warm page 0.
-    arena.BeginFrame(2);
-    EXPECT_EQ(arena.GetStats().totalPages, 2u);
-    arena.BeginFrame(4);
-    EXPECT_EQ(arena.GetStats().totalPages, 1u);
-    EXPECT_EQ(arena.GetStats().pageReclaims, 1u);
-    EXPECT_EQ(allocator.releaseCalls, 1u);
-}
-
 TEST(FrameTransientPoolCacheTest, CachesRequirementsAcrossFramesAndAllocatesWithoutHoldingLock)
 {
     FakeTransientDevice device;
@@ -476,9 +406,9 @@ TEST(BindlessSlotTableTest, DisjointResourceSamplerSpacesGenerationalReuseAndCap
     ASSERT_TRUE(std::holds_alternative<FrameError>(badKind));
     EXPECT_EQ(std::get<FrameError>(badKind).code, FrameErrorCode::INVALID_ARGUMENT);
 
-    const auto r0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLED_IMAGE, 101u));
-    const auto r1 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::STORAGE_BUFFER, 102u));
-    const auto s0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLER, 201u));
+    const auto r0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLED_IMAGE));
+    const auto r1 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::STORAGE_BUFFER));
+    const auto s0 = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::SAMPLER));
     EXPECT_EQ(r0.index, 0u);
     EXPECT_EQ(r0.generation, 1u);
     EXPECT_EQ(r0.kind, BindlessResourceKind::SAMPLED_IMAGE);
@@ -502,13 +432,11 @@ TEST(BindlessSlotTableTest, DisjointResourceSamplerSpacesGenerationalReuseAndCap
     wrongKind.kind = BindlessResourceKind::STORAGE_BUFFER;
     EXPECT_TRUE(std::holds_alternative<FrameError>(table.Free(wrongKind)));
 
-    uint64_t ownerTag = 0;
-    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(table.Free(r0, &ownerTag)));
-    EXPECT_EQ(ownerTag, 101u);
+    ASSERT_TRUE(std::holds_alternative<FrameOperationComplete>(table.Free(r0)));
     EXPECT_TRUE(std::holds_alternative<FrameError>(table.Free(r0)));
 
     // Reusing freed slot bumps generation.
-    const auto r0Reused = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::UNIFORM_BUFFER, 103u));
+    const auto r0Reused = std::get<BindlessHandle>(table.Allocate(BindlessResourceKind::UNIFORM_BUFFER));
     EXPECT_EQ(r0Reused.index, r0.index);
     EXPECT_EQ(r0Reused.generation, r0.generation + 1u);
     EXPECT_EQ(r0Reused.kind, BindlessResourceKind::UNIFORM_BUFFER);

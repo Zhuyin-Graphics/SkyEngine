@@ -112,8 +112,7 @@ namespace sky::aurora {
                              shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
         const bool hasTier = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts))) &&
                              opts.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
-        feature.descriptorHeap = hasSm66 && hasTier;
-        if (feature.descriptorHeap && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
+        if (hasSm66 && hasTier && bindlessTable && bindlessTable->GetCapability() == BindlessCapability::NONE) {
             constexpr uint32_t kMaxBindlessResources = 4096u;
             constexpr uint32_t kMaxBindlessSamplers  = 128u;
             constexpr uint32_t kNonBindlessResources = 262144u;
@@ -257,10 +256,6 @@ namespace sky::aurora {
     {
         if (auto err = ValidateRenderBackendInit(init)) {
             return *err;
-        }
-        if (init.samplerDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
-            init.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1) {
-            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "RenderBackend descriptor budget exceeds DX12 heap limits"};
         }
         auto backend = std::make_unique<D3D12RenderBackend>(*this);
         if (!backend->InitBase(init))
@@ -573,26 +568,6 @@ namespace sky::aurora {
         return shader;
     }
 
-    GraphicsPipeline *D3D12Device::CreatePipelineState(const GraphicsPipeline::Descriptor &desc)
-    {
-        auto *pipeline = new D3D12GraphicsPipeline(*this);
-        if (!pipeline->Init(desc)) {
-            delete pipeline;
-            return nullptr;
-        }
-        return pipeline;
-    }
-
-    ComputePipeline *D3D12Device::CreatePipelineState(const ComputePipeline::Descriptor &desc)
-    {
-        auto *pipeline = new D3D12ComputePipeline(*this);
-        if (!pipeline->Init(desc)) {
-            delete pipeline;
-            return nullptr;
-        }
-        return pipeline;
-    }
-
     std::optional<FrameError> D3D12Device::CheckDepthResolveSupport() const
     {
         const bool unhooked = hasCachedFormatFeatures && functions.options2 == cachedFunctions.options2 &&
@@ -702,21 +677,6 @@ namespace sky::aurora {
         }
 
         return result;
-    }
-
-    D3D12Context::D3D12Context(D3D12Device &dev, QueueType queue) : device(dev)
-    {
-        pool = std::make_unique<D3D12CommandPool>(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-        pool->Init();
-    }
-
-    void D3D12Context::OnAttach(uint32_t threadIndex)
-    {
-    }
-
-    void D3D12Context::OnDetach()
-    {
-        pool = nullptr;
     }
 
 } // namespace sky::aurora

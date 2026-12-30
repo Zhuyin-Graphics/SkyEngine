@@ -1,7 +1,9 @@
 #include "MetalFrameContext.h"
 
+#include <MetalBuffer.h>
 #include <MetalCommandPool.h>
 #include <MetalDevice.h>
+#include <MetalImage.h>
 #include <MetalSwapChain.h>
 #include <MetalSync.h>
 #include <aurora/rhi/SubmitInfo.h>
@@ -106,6 +108,20 @@ namespace sky::aurora {
 
             slots.clear();
             slots.resize(init.inflightFrames);
+            for (auto &slotState : slots) {
+                slotState.commandPool.reset(metalDevice.CreateCommandPool(QueueType::GRAPHICS));
+                if (!slotState.commandPool) {
+                    slots.clear();
+                    return false;
+                }
+                slotState.frameCommand    = static_cast<MetalCommandBuffer *>(slotState.commandPool->Allocate());
+                slotState.readbackCommand = static_cast<MetalCommandBuffer *>(slotState.commandPool->Allocate());
+                slotState.handlerGate     = std::make_shared<HandlerGate>();
+                if (!slotState.frameCommand || !slotState.readbackCommand || !slotState.handlerGate) {
+                    slots.clear();
+                    return false;
+                }
+            }
             encoderPool          = std::make_shared<MetalEncoderPool>();
             wakeupRelay          = std::make_shared<WakeupRelay>();
             wakeupRelay->context = this;
@@ -125,8 +141,10 @@ namespace sky::aurora {
                 }
             }
             slotState.pendingAttachedPresents.clear();
-            slotState.encodedPresentCmd = nullptr;
             slotState.encodedPresents.clear();
+            if (slotState.handlerGate) {
+                slotState.handlerGate->activeGeneration.fetch_add(1u, std::memory_order_acq_rel);
+            }
         }
         slots.clear();
         if (encoderPool) {
@@ -136,35 +154,22 @@ namespace sky::aurora {
         graphicsTimelineSemaphore.Reset(nullptr);
     }
 
-    std::variant<FrameError, BackendUploadSlice>
-    MetalFrameContext::AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept
-    {
-        auto res = RhiFrameContextBase::AllocateFrameUpload(slot, size, alignment);
-        if (const auto *slice = std::get_if<BackendUploadSlice>(&res)) {
-            if (slot.slot < slots.size()) {
-                auto &slotState = slots[slot.slot];
-                slotState.uploadPayloadBytes += slice->size;
-                slotState.uploadCopyBytes += slice->size;
-                if (lastObservedUploadRingId != 0u && slice->pageId != lastObservedUploadRingId) {
-                    ++slotState.nativeObjectsCreated;
-                }
-                lastObservedUploadRingId = slice->pageId;
-            }
-        }
-        return res;
-    }
-
     FrameOperationResult MetalFrameContext::OnResetSlotResources(uint32_t slotIndex) noexcept
     {
         if (slotIndex < slots.size()) {
-            auto &slotState                 = slots[slotIndex];
-            slotState.encodedPresentCmd     = nullptr;
+            auto &slotState = slots[slotIndex];
+            if (slotState.frameCommand != nullptr) {
+                slotState.frameCommand->ResetNativeHandle();
+            }
+            if (slotState.readbackCommand != nullptr) {
+                slotState.readbackCommand->ResetNativeHandle();
+            }
+            if (slotState.handlerGate) {
+                slotState.handlerGate->activeGeneration.fetch_add(1u, std::memory_order_acq_rel);
+            }
             slotState.encodedPresents.clear();
             slotState.handlerAttachedCmd    = nullptr;
             slotState.hadEmptyCommandBuffer = false;
-            slotState.uploadPayloadBytes    = 0u;
-            slotState.uploadCopyBytes       = 0u;
-            slotState.nativeObjectsCreated  = 0u;
             slotState.pendingAttachedPresents.clear();
         }
         return FrameOperationComplete{};
@@ -172,7 +177,8 @@ namespace sky::aurora {
 
     BackendCompileResult MetalFrameContext::OnCompileGraph(BackendFrameSlot                        slot,
                                                            std::shared_ptr<const FrozenFrameGraph> graph,
-                                                           const ResolvedFrameGraphHandles        &resolved)
+                                                           const ResolvedFrameGraphHandles        &resolved,
+                                                           const FrameGraphAnalysis               &analysis)
     {
         @autoreleasepool {
             const auto poolBefore = metalDevice.GetTransientPool().GetStats();
@@ -181,7 +187,7 @@ namespace sky::aurora {
 
             MetalFrameCompilerScratch *scratch = slot.slot < slots.size() ? &slots[slot.slot].compilerScratch : nullptr;
             MetalFrameCompiler         compiler(metalDevice);
-            auto result = compiler.Compile(std::move(graph), resolved, &metalBackend.GetCapabilities(), encoderPool, scratch);
+            auto result = compiler.Compile(std::move(graph), resolved, analysis, &metalBackend.GetCapabilities(), encoderPool, scratch);
             if (auto *error = std::get_if<FrameError>(&result)) {
                 return std::move(*error);
             }
@@ -205,6 +211,133 @@ namespace sky::aurora {
         }
     }
 
+    FrameOperationResult MetalFrameContext::OnRecordReadbacks(uint32_t                              slotIndex,
+                                                              std::span<const PreparedReadbackCopy> copies,
+                                                              CommandBufferPtr                     &outCommandBuffer,
+                                                              std::vector<RefObject *>             &extraPins) noexcept
+    {
+        (void)extraPins;
+        outCommandBuffer = nullptr;
+        @autoreleasepool {
+            if (copies.empty()) {
+                return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal readback copy list is empty");
+            }
+            if (slotIndex >= slots.size() || slots[slotIndex].readbackCommand == nullptr) {
+                return MakeError(FrameErrorCode::INVALID_STATE, "Metal readback command buffer unavailable");
+            }
+            for (const auto &copy : copies) {
+                if (copy.dstStaging == nullptr || copy.dstStaging->GetDevice() != &metalDevice ||
+                    static_cast<const MetalBuffer *>(copy.dstStaging)->GetNativeHandle() == nullptr) {
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal readback staging buffer is invalid or belongs to another device");
+                }
+                id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)static_cast<const MetalBuffer *>(copy.dstStaging)->GetNativeHandle();
+                if (copy.kind == ReadbackKind::BUFFER) {
+                    if (copy.srcBuffer == nullptr || copy.srcBuffer->GetDevice() != &metalDevice ||
+                        static_cast<const MetalBuffer *>(copy.srcBuffer)->GetNativeHandle() == nullptr) {
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal readback source buffer is invalid or belongs to another device");
+                    }
+                    id<MTLBuffer> srcBuf = (__bridge id<MTLBuffer>)static_cast<const MetalBuffer *>(copy.srcBuffer)->GetNativeHandle();
+                    if ((copy.srcOffset % 4u) != 0u || (copy.dstOffset % 4u) != 0u || (copy.byteSize % 4u) != 0u ||
+                        copy.srcOffset > static_cast<uint64_t>(srcBuf.length) ||
+                        copy.byteSize > static_cast<uint64_t>(srcBuf.length) - copy.srcOffset ||
+                        copy.dstOffset > static_cast<uint64_t>(dstBuf.length) ||
+                        copy.byteSize > static_cast<uint64_t>(dstBuf.length) - copy.dstOffset) {
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT,
+                                         "Metal buffer readback requires 4-byte aligned in-bounds source, destination, and size");
+                    }
+                } else if (copy.kind == ReadbackKind::IMAGE) {
+                    if (copy.srcImage == nullptr || copy.srcImage->GetDevice() != &metalDevice ||
+                        static_cast<const MetalImage *>(copy.srcImage)->GetNativeHandle() == nullptr ||
+                        !copy.imageExtent.width || !copy.imageExtent.height || !copy.imageExtent.depth) {
+                        return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Metal readback source image is invalid or belongs to another device");
+                    }
+                } else {
+                    return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid Metal readback copy kind");
+                }
+            }
+
+            MetalCommandBuffer *cmd               = slots[slotIndex].readbackCommand;
+            void               *oldReadbackNative = cmd->GetNativeHandle();
+            if (oldReadbackNative != nullptr) {
+                auto &encoded = slots[slotIndex].encodedPresents;
+                encoded.erase(std::remove_if(encoded.begin(), encoded.end(),
+                                             [oldReadbackNative](const EncodedPresent &entry) { return entry.cmdHandle == oldReadbackNative; }),
+                              encoded.end());
+                if (slots[slotIndex].handlerAttachedCmd == oldReadbackNative) {
+                    slots[slotIndex].handlerAttachedCmd = nullptr;
+                }
+            }
+            cmd->Begin();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd->GetNativeHandle();
+            if (cb == nil) {
+                cmd->End();
+                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal readback command buffer creation failed");
+            }
+
+            if (!copies.empty()) {
+                id<MTLBlitCommandEncoder> encoder = [cb blitCommandEncoder];
+                if (encoder == nil) {
+                    cmd->RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                    cmd->End();
+                    return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal readback blit encoder creation failed");
+                }
+                cmd->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Blit, (__bridge void *)encoder);
+
+                for (const auto &copy : copies) {
+                    id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)static_cast<const MetalBuffer *>(copy.dstStaging)->GetNativeHandle();
+                    if (copy.kind == ReadbackKind::BUFFER) {
+                        if (copy.byteSize > 0u) {
+                            id<MTLBuffer> srcBuf = (__bridge id<MTLBuffer>)static_cast<const MetalBuffer *>(copy.srcBuffer)->GetNativeHandle();
+                            [encoder copyFromBuffer:srcBuf
+                                       sourceOffset:static_cast<NSUInteger>(copy.srcOffset)
+                                           toBuffer:dstBuf
+                                  destinationOffset:static_cast<NSUInteger>(copy.dstOffset)
+                                               size:static_cast<NSUInteger>(copy.byteSize)];
+                        }
+                    } else {
+                        const auto          *metalImg = static_cast<const MetalImage *>(copy.srcImage);
+                        id<MTLTexture>       srcTex   = (__bridge id<MTLTexture>)metalImg->GetNativeHandle();
+                        const MTLTextureType texType  = srcTex.textureType;
+                        const bool           is1D     = (texType == MTLTextureType1D || texType == MTLTextureType1DArray);
+                        const NSUInteger     bytesPerRow   = is1D ? 0u : static_cast<NSUInteger>(copy.alignedRowBytes);
+                        const NSUInteger     bytesPerImage = is1D ? 0u : static_cast<NSUInteger>(copy.alignedRowBytes * copy.rowCount);
+                        const auto          &fmtInfo       = GetImageFormatInfo(copy.imageDesc.format);
+                        const MTLBlitOption  options =
+                            (fmtInfo.hasDepth && fmtInfo.hasStencil)
+                                ? ((copy.imageAspect.TestBit(AspectFlagBit::STENCIL_BIT) &&
+                                    !copy.imageAspect.TestBit(AspectFlagBit::DEPTH_BIT))
+                                       ? MTLBlitOptionStencilFromDepthStencil
+                                       : MTLBlitOptionDepthFromDepthStencil)
+                                : MTLBlitOptionNone;
+                        [encoder copyFromTexture:srcTex
+                                     sourceSlice:static_cast<NSUInteger>(copy.arrayLayer)
+                                     sourceLevel:static_cast<NSUInteger>(copy.mipLevel)
+                                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                                      sourceSize:MTLSizeMake(static_cast<NSUInteger>(copy.imageExtent.width),
+                                                             static_cast<NSUInteger>(copy.imageExtent.height),
+                                                             static_cast<NSUInteger>(copy.imageExtent.depth))
+                                        toBuffer:dstBuf
+                               destinationOffset:static_cast<NSUInteger>(copy.dstOffset)
+                          destinationBytesPerRow:bytesPerRow
+                        destinationBytesPerImage:bytesPerImage
+                                         options:options];
+                    }
+                }
+
+                cmd->NotifyEncoderWillEnd();
+                [encoder endEncoding];
+                cmd->NotifyEncoderEnd();
+            }
+
+            cmd->End();
+            if (const auto err = cmd->GetRecordingError(); err.code != GpuErrorCode::NONE) {
+                return FrameError{FrameErrorCode::ENCODE_FAILED, "Metal readback recording failed", err};
+            }
+            outCommandBuffer = cmd;
+            return FrameOperationComplete{};
+        }
+    }
+
     FrameDispatchResult MetalFrameContext::OnDispatchEncode(std::unique_ptr<BackendCompiledFrame> &compiled,
                                                             const RenderWorkerPool                *workerPool) noexcept
     {
@@ -224,17 +357,16 @@ namespace sky::aurora {
             const uint32_t                      slotIdx = encoding->reservation.identity.slot.slot;
             ClearIssuedPlan(slotIdx);
 
-            auto allocation = AllocatePlanCommand(encoding->reservation, 0u);
-            if (auto *error = std::get_if<FrameError>(&allocation)) {
-                PublishEncoding(ticket, std::move(*error));
+            if (slotIdx >= slots.size() || slots[slotIdx].frameCommand == nullptr) {
+                PublishEncoding(ticket, MakeError(FrameErrorCode::INVALID_STATE, "Metal slot command buffer unavailable"));
                 return ticket;
             }
-            auto *command = static_cast<MetalCommandBuffer *>(std::get<CommandBuffer *>(allocation));
-            if (slotIdx < slots.size()) {
-                slots[slotIdx].encodedPresentCmd  = nullptr;
-                slots[slotIdx].encodedPresents.clear();
-                slots[slotIdx].handlerAttachedCmd = nullptr;
+            auto *command = slots[slotIdx].frameCommand;
+            if (slots[slotIdx].handlerGate) {
+                slots[slotIdx].handlerGate->activeGeneration.fetch_add(1u, std::memory_order_acq_rel);
             }
+            slots[slotIdx].encodedPresents.clear();
+            slots[slotIdx].handlerAttachedCmd = nullptr;
 
             command->Begin();
             auto encodeError = encoding->encoder->Encode(metalDevice, *command, metalBackend.IsBindlessEnabled(), metalBackend.IsResidencySetEnabled());
@@ -249,6 +381,7 @@ namespace sky::aurora {
             }
 
             FrameRecordingInputs inputs;
+            inputs.commands.push_back(command);
             {
                 const auto poolStats = metalDevice.GetTransientPool().GetStats();
                 const auto gfxPso    = metalDevice.GetFramePipelineCache().GetStats();
@@ -268,17 +401,7 @@ namespace sky::aurora {
                 inputs.telemetry.ringHighWaterBytes      = GetUploadRingHighWaterBytes();
                 inputs.telemetry.bindingGroupCacheHits   = encoding->bindingGroupCacheHits;
                 inputs.telemetry.bindingGroupCacheMisses = encoding->bindingGroupCacheMisses;
-
-                uint32_t slotNativeCreated = 0u;
-                if (slotIdx < slots.size()) {
-                    const auto &slotState               = slots[slotIdx];
-                    inputs.telemetry.uploadPayloadBytes = slotState.uploadPayloadBytes;
-                    inputs.telemetry.uploadCopyBytes    = slotState.uploadCopyBytes;
-                    inputs.telemetry.uploadBytes        = slotState.uploadPayloadBytes;
-                    inputs.telemetry.uploadPages        = slotState.uploadPayloadBytes > 0u ? 1u : 0u;
-                    slotNativeCreated                   = slotState.nativeObjectsCreated;
-                }
-                inputs.telemetry.nativeObjectsCreated = encoding->nativeObjectsCreated + slotNativeCreated;
+                inputs.telemetry.nativeObjectsCreated    = encoding->nativeObjectsCreated;
             }
 
             inputs.receipt = {encoding->graph, std::move(encoding->livePasses)};
@@ -330,9 +453,22 @@ namespace sky::aurora {
                 return;
             }
 
-            if (slotState != nullptr && slotState->encodedPresentCmd != nativeCmd) {
-                slotState->encodedPresentCmd = nativeCmd;
-                slotState->encodedPresents.clear();
+            auto isInSubmission = [&](void *handle) noexcept {
+                if (handle == nullptr) {
+                    return false;
+                }
+                for (CommandBuffer *cbPtr : submission.commandBuffers) {
+                    if (cbPtr != nullptr && static_cast<MetalCommandBuffer *>(cbPtr)->GetNativeHandle() == handle) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (slotState != nullptr) {
+                auto &encoded = slotState->encodedPresents;
+                encoded.erase(std::remove_if(encoded.begin(), encoded.end(),
+                                             [&](const EncodedPresent &entry) { return !isInSubmission(entry.cmdHandle); }),
+                              encoded.end());
             }
             for (size_t i = 0; i < presentSwapChains.size(); ++i) {
                 if (presentSwapChains[i] != nullptr && presentSwapChains[i]->GetDevice() == &metalDevice) {
@@ -340,13 +476,14 @@ namespace sky::aurora {
                     const AttachedPresent key{mtlSc, presentSerials[i]};
                     const bool            alreadyEncoded =
                         slotState != nullptr &&
-                        std::find(slotState->encodedPresents.begin(), slotState->encodedPresents.end(), key) != slotState->encodedPresents.end();
+                        std::any_of(slotState->encodedPresents.begin(), slotState->encodedPresents.end(),
+                                    [&](const EncodedPresent &entry) { return entry.swapChain == mtlSc && entry.serial == presentSerials[i]; });
                     if (mtlSc->AttachPresentToCommandBuffer(presentSerials[i], nativeCmd, !alreadyEncoded)) {
                         handledPresents[i] = 1u;
                         if (slotState != nullptr) {
                             slotState->pendingAttachedPresents.push_back(key);
                             if (!alreadyEncoded) {
-                                slotState->encodedPresents.push_back(key);
+                                slotState->encodedPresents.push_back(EncodedPresent{mtlSc, presentSerials[i], nativeCmd});
                             }
                         }
                     }
@@ -356,8 +493,11 @@ namespace sky::aurora {
             if (slotState == nullptr || slotState->handlerAttachedCmd != nativeCmd) {
                 id<MTLCommandBuffer>         cmd       = (__bridge id<MTLCommandBuffer>)nativeCmd;
                 std::shared_ptr<WakeupRelay> relayCopy = wakeupRelay;
+                std::shared_ptr<HandlerGate> gateCopy  = slotState != nullptr ? slotState->handlerGate : nullptr;
+                const uint64_t               gen =
+                    gateCopy ? (gateCopy->activeGeneration.fetch_add(1u, std::memory_order_acq_rel) + 1u) : 0u;
                 [cmd addCompletedHandler:^(id<MTLCommandBuffer> completedCmd) {
-                    if (!relayCopy) {
+                    if (!relayCopy || (gateCopy && gateCopy->activeGeneration.load(std::memory_order_acquire) != gen)) {
                         return;
                     }
                     const bool succeeded = (completedCmd.status != MTLCommandBufferStatusError);
@@ -429,7 +569,9 @@ namespace sky::aurora {
         (void)timelineValue;
         if (slotIndex < slots.size()) {
             auto &slotState                 = slots[slotIndex];
-            slotState.encodedPresentCmd     = nullptr;
+            if (slotState.handlerGate) {
+                slotState.handlerGate->activeGeneration.fetch_add(1u, std::memory_order_acq_rel);
+            }
             slotState.encodedPresents.clear();
             slotState.handlerAttachedCmd    = nullptr;
             slotState.hadEmptyCommandBuffer = false;

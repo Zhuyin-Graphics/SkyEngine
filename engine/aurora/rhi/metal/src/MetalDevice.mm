@@ -27,13 +27,6 @@
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
 
-// Autorelease pool push/pop (the same entry points @autoreleasepool lowers to);
-// not declared by the SDK headers but exported by libobjc.
-extern "C" {
-void *objc_autoreleasePoolPush(void);
-void  objc_autoreleasePoolPop(void *context);
-}
-
 static const char *TAG = "AuroraMetal";
 
 namespace sky::aurora {
@@ -69,29 +62,6 @@ namespace sky::aurora {
             return false;
         }
     } // namespace
-
-    MetalThreadContext::~MetalThreadContext()
-    {
-        OnDetach();
-    }
-
-    void MetalThreadContext::OnAttach(uint32_t threadIndex)
-    {
-        (void)threadIndex;
-        // Autorelease pools are per-thread and are NOT created automatically by
-        // ARC: every worker that can autorelease an Obj-C object needs its own
-        // pool. objc_autoreleasePoolPush/Pop is portable across MRC/ARC (unlike
-        // NSAutoreleasePool, which ARC forbids).
-        poolToken = objc_autoreleasePoolPush();
-    }
-
-    void MetalThreadContext::OnDetach()
-    {
-        if (poolToken != nullptr) {
-            objc_autoreleasePoolPop(poolToken);
-            poolToken = nullptr;
-        }
-    }
 
     MetalDevice::MetalDevice(MetalInstance &inst) : instance(inst), bindlessTable(std::make_unique<MetalBindlessTable>(*this))
     {
@@ -164,12 +134,6 @@ namespace sky::aurora {
         return queues[static_cast<size_t>(type)].get();
     }
 
-    void *MetalDevice::GetCommandQueue() const
-    {
-        const auto &q = queues[static_cast<size_t>(QueueType::GRAPHICS)];
-        return q ? q->GetNativeHandle() : nullptr;
-    }
-
     void MetalDevice::UpdateDeviceCaps()
     {
         capability.maxThreads       = std::max(std::thread::hardware_concurrency(), 1U);
@@ -199,8 +163,6 @@ namespace sky::aurora {
         if (mtlDevice != nil) {
             if (@available(macOS 10.15, iOS 13.0, *))
                 capability.supportsTransientHeapAliasing = true;
-            // object/mesh pipeline requires Apple7 (A15) / Mac2 class GPUs
-            feature.meshShader = SupportsMetalFamily7OrMac2(mtlDevice);
             // framebuffer fetch (programmable blending input) is an Apple-GPU feature
             if (@available(macOS 10.15, iOS 13.0, *)) {
                 feature.framebufferFetch = [mtlDevice supportsFamily:MTLGPUFamilyApple1];
@@ -223,9 +185,7 @@ namespace sky::aurora {
             // MTLDraw*IndirectArguments carry baseInstance
             feature.firstInstanceIndirect = true;
             // Metal loops the requested count through indirect encoders.
-            feature.multiDrawIndirect = true;
-            feature.descriptorHeap        = false;
-            feature.descriptorIndexing    = false;
+            feature.multiDrawIndirect     = true;
             supportsDepthStencilResolve   = false;
             supportedDepthResolveModeMask = 0u;
             if (@available(macOS 10.15, iOS 13.0, *)) {

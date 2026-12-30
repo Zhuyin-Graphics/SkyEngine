@@ -2,7 +2,6 @@
 
 #include "GpuTestSupport.h"
 #include "graph/FrameGraphBuilder.h"
-#include "rdg/VulkanFramebufferCache.h"
 #include "rdg/VulkanRenderPassCache.h"
 #include <VulkanImage.h>
 #include <algorithm>
@@ -513,12 +512,13 @@ namespace {
             if (workers > 1)
                 ASSERT_TRUE(pool);
             RenderBackendInit info{};
-            info.inflightFrames       = slots;
-            info.maxRecordingsPerSlot = budget;
-            info.gpuProfiling         = gpuProfiling;
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            FrameContextInit fcInfo{};
+            fcInfo.inflightFrames       = slots;
+            fcInfo.maxRecordingsPerSlot = budget;
+            fcInfo.gpuProfiling         = gpuProfiling;
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
         }
         ShaderHandle ShaderOf(bool green = false)
@@ -2152,11 +2152,12 @@ TEST_P(VulkanFrameCompilerComputeFixture, ForeignContextRejectsPlanAndCancellati
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(result));
     auto                            plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(result));
     RenderBackendInit               otherInit{};
-    otherInit.inflightFrames       = 2;
-    otherInit.maxRecordingsPerSlot = 2;
     auto other = CreateTestBackend(*device, otherInit);
     ASSERT_TRUE(other);
-    auto otherCtx = CreateTestFrameContext(*other, otherInit);
+    FrameContextInit                otherFcInit{};
+    otherFcInit.inflightFrames       = 2;
+    otherFcInit.maxRecordingsPerSlot = 2;
+    auto otherCtx = CreateTestFrameContext(*other, otherFcInit);
     ASSERT_TRUE(otherCtx);
     const auto foreign = otherCtx->Dispatch(plan, WorkerPoolView(pool));
     ResetTestFrameContext(otherCtx);

@@ -34,11 +34,8 @@ namespace sky::aurora {
 
         virtual SemaphoreType GetType() const = 0;
 
-        // Timeline-only host operations. Calling these on a binary semaphore
-        // is undefined; debug builds may assert.
-        virtual void     Signal(uint64_t value)                   = 0;
-        virtual bool     Wait(uint64_t value, uint64_t timeoutNs) = 0;
-        virtual uint64_t GetCurrentValue() const                  = 0;
+        // Timeline-only host signal; calling on a binary semaphore is invalid.
+        virtual void Signal(uint64_t value) = 0;
     };
 
     using SemaphorePtr = CounterPtr<Semaphore>;

@@ -40,7 +40,7 @@ if (SKY_BUILD_TEST)
     sky_add_test(TARGET Aurora.Renderer.ResourceTest
         SOURCES PreparedSceneTest.cpp RendererCpuTest.cpp FrameGraphCpuTest.cpp ImageSubresourceCpuTest.cpp RenderThreadSystemTest.cpp RenderResourceManagerTest.cpp FrameOrchestratorTest.cpp Stage2OrchestratorAndResourceManagerCpuTest.cpp Stage3ParamPoolAndPrepareCpuTest.cpp Stage4UnifiedFovLodCpuTest.cpp ResourceLastUseAndRrmTest.cpp OrchestratorReuseAndSharedViewTest.cpp SceneGiAndPersistentBufferTest.cpp SimplifyRendererContractTest.cpp
         INCS ../../src ../../src/renderer
-        LIBS Aurora.Core.Static Aurora.FrameBackend.Static Aurora.Pipeline.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
+        LIBS Aurora.Core.Static Aurora.FrameBackend.Static Aurora.FrameBackend.Mock.Static Aurora.Pipeline.Static Aurora.ShaderCompiler.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.ResourceTest>)
     target_compile_definitions(Aurora.Renderer.ResourceTest PRIVATE
         AURORA_SHADER_ASSET_DIR="${PROJECT_SOURCE_DIR}/engine/aurora/assets/shaders")
@@ -76,7 +76,7 @@ if (SKY_BUILD_TEST AND WIN32)
     sky_add_test(TARGET Aurora.Renderer.UploadRoutingGpuTest
         SOURCES UploadQueueRoutingTest.cpp
         INCS ../../src/renderer
-        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 3rdParty::googletest
+        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.FrameBackend.Mock.Static Aurora.Vulkan Aurora.DX12 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.UploadRoutingGpuTest>
         LABELS gpu)
     add_dependencies(Aurora.Renderer.UploadRoutingGpuTest Aurora.Vulkan Aurora.DX12)
@@ -85,7 +85,7 @@ if (SKY_BUILD_TEST AND WIN32)
     sky_add_test(TARGET Aurora.Renderer.DescriptorsTierGpuTest
         SOURCES DescriptorsAndCapabilityTierTest.cpp
         INCS ../../src/renderer
-        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest
+        LIBS Aurora.Core.Static Aurora.RHI.Static Aurora.FrameBackend.Static Aurora.FrameBackend.Mock.Static Aurora.Vulkan Aurora.DX12 Aurora.ShaderCompiler.Static 3rdParty::googletest
         WORKING_DIR $<TARGET_FILE_DIR:Aurora.Renderer.DescriptorsTierGpuTest>
         LABELS gpu)
     add_dependencies(Aurora.Renderer.DescriptorsTierGpuTest Aurora.Vulkan Aurora.DX12)

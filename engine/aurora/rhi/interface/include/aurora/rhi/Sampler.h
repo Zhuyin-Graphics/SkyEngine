@@ -27,6 +27,8 @@ namespace sky::aurora {
             float     maxLod           = 1000.f;
             float     maxAnisotropy    = 1.f;
             bool      anisotropyEnable = false;
+
+            bool operator==(const Descriptor &) const = default;
         };
         virtual const Descriptor *GetDescriptor() const noexcept
         {

@@ -18,7 +18,6 @@ namespace sky::aurora {
 
     // image
     VkImageType           FromImageType(ImageType type);
-    VkImageViewType       FromImageViewType(ImageViewType type);
     VkImageUsageFlags     FromImageUsageFlags(const ImageUsageFlags &flags);
     VkImageAspectFlags    FromAspectFlags(const AspectFlags &flags);
     VkImageCreateInfo     BuildVkImageCreateInfo(const Image::Descriptor &desc, VkFormat vkFormat, VkImageCreateFlags extraFlags = 0);
@@ -44,7 +43,6 @@ namespace sky::aurora {
     VkPolygonMode         FromPolygonMode(PolygonMode mode);
     VkFrontFace           FromFrontFace(FrontFace face);
     VkCullModeFlags       FromCullMode(const CullingModeFlags &flags);
-    VkIndexType           FromIndexType(IndexType type);
     VkStencilOpState      FromStencilState(const StencilState &state);
 
     // render pass
@@ -54,24 +52,13 @@ namespace sky::aurora {
     // descriptor
     VkDescriptorType FromShaderResourceType(ShaderResourceType type);
 
-    // shader / vertex input
-    VkVertexInputRate        FromVertexInputRate(VertexInputRate rate);
+    // shader
     VkShaderStageFlagBits    FromShaderStage(ShaderStageFlagBit stage);
     VkShaderStageFlags       FromShaderStageFlags(const ShaderStageFlags &flags);
 
     // synchronization
-    VkPipelineStageFlags     FromPipelineStageFlags(const PipelineStageFlags &flags);
     VkPipelineStageFlags2    FromPipelineStageFlags2(const PipelineStageFlags &flags);
-    VkAccessFlags2           FromAccessFlags2(const AccessFlags &flags);
     VkImageLayout            FromImageLayout(ImageLayout layout);
     VkImageAspectFlags       InferImageAspectFlags(VkFormat format, bool depthOnly = false);
-    VkImageAspectFlags       InferAspectFromLayout(ImageLayout layout, VkFormat format);
-
-    // query
-    VkQueryType                    FromQueryType(QueryType type);
-    VkQueryPipelineStatisticFlags  FromPipelineStatisticFlags(const PipelineStatisticFlags &flags);
-
-    // subresource
-    VkImageSubresourceLayers FromImageSubRangeLayers(const ImageSubRangeLayers &range);
 
 } // namespace sky::aurora

@@ -283,7 +283,7 @@ TEST_F(AuroraMetalTest, FrameContextResolvesMsaa)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -429,7 +429,7 @@ fragment float4 FSMain(float4 p [[position]], depth2d<float> depth [[texture(0)]
         Buffer::Descriptor bufferDesc;
         bufferDesc.size     = imageBytes * 2;
         bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-        bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+        bufferDesc.memory   = MemoryType::GPU_TO_CPU;
         const auto readback = CreateTestBuffer(*backend, bufferDesc);
         ASSERT_TRUE(readback.IsValid());
         data.buffers.push_back({readback, bufferDesc.usage, bufferDesc.size, CopyBufferState::COMMON, CopyBufferState::HOST_READ, false});
@@ -527,7 +527,7 @@ TEST_F(AuroraMetalTest, FrameContextClearsDepthAttachment)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -610,7 +610,7 @@ TEST_F(AuroraMetalTest, FrameContextKeepsTwoSlotsInFlight)
         Buffer::Descriptor desc;
         desc.size   = kSize * kSize * 4;
         desc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-        desc.memory = MemoryType::CPU_TO_GPU;
+        desc.memory = MemoryType::GPU_TO_CPU;
         return CreateTestBuffer(*backend, desc);
     };
     auto makeGraph = [&](BufferHandle readback) {
@@ -712,7 +712,7 @@ TEST_F(AuroraMetalTest, FrameContextRendersSelectedMipLayer)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -815,7 +815,7 @@ TEST_F(AuroraMetalTest, FrameContextResolvesDepth)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -914,7 +914,7 @@ TEST_F(AuroraMetalTest, FrameContextReusesSlotsAcrossFrames)
     Buffer::Descriptor bufferDesc;
     bufferDesc.size     = kSize * kSize * 4;
     bufferDesc.usage    = BufferUsageFlagBit::TRANSFER_DST;
-    bufferDesc.memory   = MemoryType::CPU_TO_GPU;
+    bufferDesc.memory   = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, bufferDesc);
     ASSERT_TRUE(readback.IsValid());
 
@@ -1015,7 +1015,7 @@ TEST_F(AuroraMetalTest, FrameContextSamplesImageThroughView)
     Buffer::Descriptor readbackDesc;
     readbackDesc.size   = kSize * kSize * 4;
     readbackDesc.usage  = BufferUsageFlagBit::TRANSFER_DST;
-    readbackDesc.memory = MemoryType::CPU_TO_GPU;
+    readbackDesc.memory = MemoryType::GPU_TO_CPU;
     const auto readback = CreateTestBuffer(*backend, readbackDesc);
     ASSERT_TRUE(readback.IsValid());
 

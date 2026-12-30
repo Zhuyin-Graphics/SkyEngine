@@ -2,11 +2,14 @@
 
 #include <VulkanFunctions.h>
 
+#include <span>
 #include <vector>
 
 namespace sky::aurora {
 
     class VulkanDevice;
+    struct VulkanPendingBufferAcquire;
+    struct VulkanPendingImageAcquire;
 
     // Pre-translated Vulkan 1.0/1.1 sync1 barrier payload cached at frame-compile time.
     struct VulkanSync1Barriers {
@@ -60,5 +63,12 @@ namespace sky::aurora {
                                     bool                 hasTimelineWait   = false,
                                     bool                 hasTimelineSignal = false) noexcept;
     };
+
+    void RecordVulkanQfotAcquires(const VulkanDevice                         &device,
+                                  VkCommandBuffer                             cmd,
+                                  uint32_t                                    transferFamily,
+                                  uint32_t                                    gfxFamily,
+                                  std::span<const VulkanPendingBufferAcquire> bufAcquires,
+                                  std::span<const VulkanPendingImageAcquire>  imgAcquires) noexcept;
 
 } // namespace sky::aurora

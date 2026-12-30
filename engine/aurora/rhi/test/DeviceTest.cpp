@@ -38,7 +38,6 @@ TEST_F(DeviceTestVulkan, CreateRenderBackend)
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
     RenderBackendInit init{};
-    init.inflightFrames = 3;
     auto created        = device->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
@@ -77,7 +76,6 @@ TEST_F(DeviceTestD3D12, CreateRenderBackend)
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
     RenderBackendInit init{};
-    init.inflightFrames = 3;
     auto created        = device->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));
@@ -117,7 +115,6 @@ TEST_F(DeviceTestMetal, CreateRenderBackend)
     auto *device = GetDevice();
     ASSERT_NE(device, nullptr);
     RenderBackendInit init{};
-    init.inflightFrames = 3;
     auto created        = device->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));

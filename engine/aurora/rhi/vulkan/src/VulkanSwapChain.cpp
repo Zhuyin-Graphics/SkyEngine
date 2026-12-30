@@ -330,7 +330,7 @@ namespace sky::aurora {
         applied                  = ci;
         presentationOptionsDirty = false;
         ++surfaceRevision;
-        status = SwapChainStatus::OK;
+        status = PresentationStatus::READY;
         return true;
     }
 
@@ -389,127 +389,6 @@ namespace sky::aurora {
         }
     }
 
-    uint32_t VulkanSwapChain::AcquireNextImage(Semaphore *signalSema, Fence *fence, uint64_t timeoutNs)
-    {
-        if (checkedProtocol)
-            return INVALID_INDEX;
-        directProtocol     = true;
-        VkSemaphore vkSema = VK_NULL_HANDLE;
-        if (signalSema != nullptr) {
-            if (signalSema->GetDevice() != &device) {
-                LOG_E(TAG, "AcquireNextImage semaphore belongs to a different device");
-                return INVALID_INDEX;
-            }
-            vkSema = static_cast<VulkanSemaphore *>(signalSema)->GetNativeHandle();
-        }
-        VkFence vkFence = VK_NULL_HANDLE;
-        if (fence != nullptr) {
-            if (fence->GetDevice() != &device) {
-                LOG_E(TAG, "AcquireNextImage fence belongs to a different device");
-                return INVALID_INDEX;
-            }
-            vkFence = static_cast<VulkanFence *>(fence)->GetNativeHandle();
-        }
-
-        uint32_t       index = 0;
-        const VkResult r     = device.GetDeviceFn().vkAcquireNextImageKHR(device.GetNativeHandle(), swapchain, timeoutNs, vkSema, vkFence, &index);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            status = SwapChainStatus::OUT_OF_DATE;
-            return INVALID_INDEX;
-        }
-        if (r == VK_ERROR_SURFACE_LOST_KHR || r == VK_ERROR_DEVICE_LOST) {
-            // The window/surface is gone; mark the swapchain lost so the caller
-            // stops acquiring instead of blocking on a dead surface.
-            status = SwapChainStatus::LOST;
-            return INVALID_INDEX;
-        }
-        if (r == VK_TIMEOUT) {
-            return INVALID_INDEX;
-        }
-        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-            LOG_E(TAG, "vkAcquireNextImageKHR failed: %d", r);
-            return INVALID_INDEX;
-        }
-        return index;
-    }
-
-    void VulkanSwapChain::Present(uint32_t imageIndex, uint32_t numWaitSemas, Semaphore *const *waitSemas)
-    {
-        if (checkedProtocol)
-            return;
-        directProtocol = true;
-        if (numWaitSemas > 0 && waitSemas == nullptr) {
-            LOG_E(TAG, "Present waitSemas is null");
-            return;
-        }
-        std::vector<VkSemaphore> waits;
-        waits.reserve(numWaitSemas);
-        for (uint32_t i = 0; i < numWaitSemas; ++i) {
-            if (waitSemas[i] != nullptr) {
-                if (waitSemas[i]->GetDevice() != &device) {
-                    LOG_E(TAG, "Present semaphore belongs to a different device");
-                    return;
-                }
-                waits.push_back(static_cast<VulkanSemaphore *>(waitSemas[i])->GetNativeHandle());
-            }
-        }
-
-        VkPresentInfoKHR info   = {};
-        info.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        info.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
-        info.pWaitSemaphores    = waits.data();
-        info.swapchainCount     = 1;
-        info.pSwapchains        = &swapchain;
-        info.pImageIndices      = &imageIndex;
-
-        VkQueue        vkQueue = static_cast<VulkanQueue *>(device.GetQueue(QueueType::GRAPHICS))->GetNativeHandle();
-        const VkResult r       = device.GetDeviceFn().vkQueuePresentKHR(vkQueue, &info);
-        if (r == VK_ERROR_SURFACE_LOST_KHR) {
-            status = SwapChainStatus::LOST;
-        } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            status = SwapChainStatus::OUT_OF_DATE;
-        } else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-            LOG_E(TAG, "vkQueuePresentKHR failed: %d", r);
-        }
-    }
-
-    SwapChainStatus VulkanSwapChain::GetStatus() const
-    {
-        if (status == SwapChainStatus::LOST) {
-            return SwapChainStatus::LOST;
-        }
-        const Extent2D surfaceSize = GetSurfaceSize();
-        if (surfaceSize.width != extent.width || surfaceSize.height != extent.height) {
-            return SwapChainStatus::OUT_OF_DATE;
-        }
-        return status;
-    }
-
-    Extent2D VulkanSwapChain::GetSurfaceSize() const
-    {
-        VulkanInstance &inst   = device.GetVulkanInstance();
-        const auto     &instFn = inst.GetInstanceFn();
-
-        VkSurfaceCapabilitiesKHR caps = {};
-        instFn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.GetGpuHandle(), surface, &caps);
-        if (caps.currentExtent.width != UINT32_MAX) {
-            return {caps.currentExtent.width, caps.currentExtent.height};
-        }
-        return {extent.width, extent.height};
-    }
-
-    void VulkanSwapChain::Resize(uint32_t width, uint32_t height)
-    {
-        if (checkedProtocol)
-            return;
-        directProtocol = true;
-        // VulkanDevice::WaitIdle is private; use the device-fn directly.
-        device.GetDeviceFn().vkDeviceWaitIdle(device.GetNativeHandle());
-        DestroySwapchain();
-        // preserve the surface; recreate swapchain only
-        CreateSwapchain(width, height);
-    }
-
     Image *VulkanSwapChain::GetImage(uint32_t index) const
     {
         if (index >= images.size()) {
@@ -544,7 +423,7 @@ namespace sky::aurora {
 
     SurfaceQueryResult VulkanSwapChain::QuerySurface() const noexcept
     {
-        if (status == SwapChainStatus::LOST || !surface)
+        if (status == PresentationStatus::SURFACE_LOST || !surface)
             return {{PresentationStatus::SURFACE_LOST}, {}};
         VkSwapchainCreateInfoKHR desired{};
         auto                     result = QueryCapabilities(0, 0, desired);
@@ -553,7 +432,7 @@ namespace sky::aurora {
         desired.imageFormat     = applied.imageFormat;
         desired.imageColorSpace = applied.imageColorSpace;
         desired.presentMode     = applied.presentMode;
-        if (directProtocol || presentationOptionsDirty || status == SwapChainStatus::OUT_OF_DATE || !swapchain) {
+        if (presentationOptionsDirty || status == PresentationStatus::OUT_OF_DATE || !swapchain) {
             result = QueryPresentationOptions(desired);
             if (result != VK_SUCCESS)
                 return {PresentationResultFromVk(result), {}};
@@ -568,7 +447,7 @@ namespace sky::aurora {
                                            ToPixelFormat(desired.imageFormat),
                                            static_cast<SurfaceTransform>(rotation),
                                            surfaceRevision};
-        const bool           same = swapchain && status == SwapChainStatus::OK && desired.surface == applied.surface &&
+        const bool           same = swapchain && status == PresentationStatus::READY && desired.surface == applied.surface &&
                           desired.imageExtent.width == applied.imageExtent.width && desired.imageExtent.height == applied.imageExtent.height &&
                           desired.imageFormat == applied.imageFormat && desired.imageColorSpace == applied.imageColorSpace &&
                           desired.preTransform == applied.preTransform && desired.compositeAlpha == applied.compositeAlpha &&
@@ -579,12 +458,11 @@ namespace sky::aurora {
 
     SwapChainAcquireResult VulkanSwapChain::TryAcquireFrame(uint64_t timeoutNs) noexcept
     {
-        if (directProtocol || timeoutNs > 1'000'000 || presentationSerial == UINT64_MAX)
+        if (timeoutNs > 1'000'000 || presentationSerial == UINT64_MAX)
             return {{PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}}, {}};
-        checkedProtocol = true;
-        if (status == SwapChainStatus::LOST || !surface || !swapchain)
+        if (status == PresentationStatus::SURFACE_LOST || !surface || !swapchain)
             return {{PresentationStatus::SURFACE_LOST}, {}};
-        if (status == SwapChainStatus::OUT_OF_DATE)
+        if (status == PresentationStatus::OUT_OF_DATE)
             return {{PresentationStatus::OUT_OF_DATE}, {}};
         const auto collected = CollectRetiredSwapchains();
         if (!collected.Succeeded())
@@ -623,9 +501,9 @@ namespace sky::aurora {
         const auto checked = PresentationResultFromVk(result);
         if (checked.status != PresentationStatus::READY) {
             if (checked.status == PresentationStatus::OUT_OF_DATE)
-                status = SwapChainStatus::OUT_OF_DATE;
+                status = PresentationStatus::OUT_OF_DATE;
             if (checked.status == PresentationStatus::SURFACE_LOST)
-                status = SwapChainStatus::LOST;
+                status = PresentationStatus::SURFACE_LOST;
             return {checked, {}};
         }
         frame.serial    = ++presentationSerial;
@@ -678,9 +556,9 @@ namespace sky::aurora {
         if (checked.status == PresentationStatus::FAILED)
             frame.error = checked.error;
         if (checked.status == PresentationStatus::SURFACE_LOST)
-            status = SwapChainStatus::LOST;
+            status = PresentationStatus::SURFACE_LOST;
         if (checked.status == PresentationStatus::OUT_OF_DATE)
-            status = SwapChainStatus::OUT_OF_DATE;
+            status = PresentationStatus::OUT_OF_DATE;
         return checked;
     }
 
@@ -704,8 +582,8 @@ namespace sky::aurora {
             if (abandon) {
                 // No image-release command exists in core WSI. Retire this generation instead of presenting undefined contents.
                 frame.acquired = {};
-                if (status != SwapChainStatus::LOST)
-                    status = SwapChainStatus::OUT_OF_DATE;
+                if (status != PresentationStatus::SURFACE_LOST)
+                    status = PresentationStatus::OUT_OF_DATE;
             }
             // CPU/GPU work is retired; presentation semaphores remain owned by the swapchain generation.
             frame.rendered = {};
@@ -733,12 +611,9 @@ namespace sky::aurora {
 
     PresentationResult VulkanSwapChain::TryResize(uint32_t width, uint32_t height) noexcept
     {
-        if (directProtocol)
-            return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
-        checkedProtocol = true;
         if (!width || !height || std::any_of(presentationFrames.begin(), presentationFrames.end(), [](const auto &frame) { return frame.serial; }))
             return {PresentationStatus::BUSY};
-        if (status == SwapChainStatus::LOST)
+        if (status == PresentationStatus::SURFACE_LOST)
             return {PresentationStatus::SURFACE_LOST};
         const auto collected = CollectRetiredSwapchains();
         if (!collected.Succeeded())
@@ -758,7 +633,7 @@ namespace sky::aurora {
         }
         presentationFrames.clear();
         DestroySwapchain();
-        status = SwapChainStatus::OUT_OF_DATE;
+        status = PresentationStatus::OUT_OF_DATE;
         if (!CreateSwapchain(configuration))
             return PresentationResultFromVk(creationResult);
         return {PresentationStatus::READY};
@@ -766,9 +641,6 @@ namespace sky::aurora {
 
     PresentationResult VulkanSwapChain::TryClose() noexcept
     {
-        if (directProtocol)
-            return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
-        checkedProtocol = true;
         if (std::any_of(presentationFrames.begin(), presentationFrames.end(), [](const auto &frame) { return frame.serial; }))
             return {PresentationStatus::BUSY};
         if (!maintenancePresentation && (swapchain || !retiredSwapchains.empty())) {
@@ -780,7 +652,7 @@ namespace sky::aurora {
         DestroySwapchain();
         DestroyRetiredSwapchains();
         DestroySurface();
-        status = SwapChainStatus::LOST;
+        status = PresentationStatus::SURFACE_LOST;
         return {PresentationStatus::READY};
     }
 } // namespace sky::aurora

@@ -379,11 +379,6 @@ float4 FSMain(VSOut input) : SV_Target {
             ASSERT_NE(session->GetDevice(), nullptr);
 
             RenderBackendInit init{};
-            init.inflightFrames        = 2u;
-            init.resourceDescriptors   = 4096u;
-            init.samplerDescriptors    = desc.api == API::DX12 ? 512u : 2048u;
-            init.descriptorSets        = 1024u;
-            init.renderTargets         = 256u;
             init.transientAliasingMode = TransientAliasingMode::HEAP;
 
             auto bkRes = session->GetDevice()->CreateRenderBackend(init);
@@ -393,11 +388,11 @@ float4 FSMain(VSOut input) : SV_Target {
             ASSERT_NE(backend, nullptr);
 
             FrameContextInit fcInit{};
-            fcInit.inflightFrames               = init.inflightFrames;
-            fcInit.transientResourceDescriptors = init.resourceDescriptors;
-            fcInit.transientSamplerDescriptors  = init.samplerDescriptors;
-            fcInit.descriptorSets               = init.descriptorSets;
-            fcInit.renderTargets                = init.renderTargets;
+            fcInit.inflightFrames               = 2u;
+            fcInit.transientResourceDescriptors = 4096u;
+            fcInit.transientSamplerDescriptors  = desc.api == API::DX12 ? 512u : 2048u;
+            fcInit.descriptorSets               = 1024u;
+            fcInit.renderTargets                = 256u;
             auto ctxRes = backend->CreateFrameContext(fcInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxRes))
                 << (std::holds_alternative<FrameError>(ctxRes) ? std::get<FrameError>(ctxRes).message : "unknown");

@@ -2,23 +2,28 @@
 
 #include "D3D12BindlessTable.h"
 #include "D3D12FrameCompiler.h"
+#include "D3D12GraphInternal.h"
 #include <D3D12Buffer.h>
 #include <D3D12CommandPool.h>
+#include <D3D12Conversion.h>
 #include <D3D12Device.h>
 #include <D3D12Image.h>
 #include <D3D12Queue.h>
 #include <D3D12Semaphore.h>
+#include <common/BackendValidationUtils.h>
 #include <common/FrameEncodingDispatcher.h>
+#include <common/TimelineRingAllocator.h>
 
 #include <algorithm>
 #include <atomic>
-#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace sky::aurora {
     namespace {
+        constexpr uint64_t kDefaultScratchBudgetBytes = 16ull * 1024ull * 1024ull;
+
         struct D3D12QuerySlot {
             ComPtr<ID3D12QueryHeap> heap;
             ComPtr<ID3D12Resource>  readback;
@@ -125,76 +130,36 @@ namespace sky::aurora {
             FrameGpuProfile         profile;
         };
 
-        D3D12_RESOURCE_STATES GraphLayoutToD3D12State(ImageLayout layout) noexcept
-        {
-            switch (layout) {
-            case ImageLayout::SHADER_READ_ONLY:
-                return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            case ImageLayout::COLOR_ATTACHMENT: return D3D12_RESOURCE_STATE_RENDER_TARGET;
-            case ImageLayout::DEPTH_STENCIL_ATTACHMENT: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            case ImageLayout::DEPTH_STENCIL_READ_ONLY: return D3D12_RESOURCE_STATE_DEPTH_READ;
-            case ImageLayout::TRANSFER_SRC: return D3D12_RESOURCE_STATE_COPY_SOURCE;
-            case ImageLayout::TRANSFER_DST: return D3D12_RESOURCE_STATE_COPY_DEST;
-            default: return D3D12_RESOURCE_STATE_COMMON;
-            }
-        }
-
-        struct DescriptorRingSpan {
-            uint32_t start         = 0;
-            uint32_t end           = 0;
-            uint64_t timelineValue = 0;
-        };
-
         // Timeline-reclaimed linear descriptor ring for Region 3 unified slices and fallback heaps.
         struct DescriptorRing {
-            ComPtr<ID3D12DescriptorHeap>   heap;
-            uint32_t                       baseOffset  = 0;
-            uint32_t                       capacity    = 0;
-            uint32_t                       head        = 0;
-            uint32_t                       tail        = 0;
-            uint32_t                       activeCount = 0;
-            std::deque<DescriptorRingSpan> spans;
+            ComPtr<ID3D12DescriptorHeap> heap;
+            uint32_t                     baseOffset       = 0;
+            TimelineRingAllocator        allocator;
+            uint64_t                     lastCommitTicket = 0;
+
+            uint32_t Capacity() const noexcept
+            {
+                return static_cast<uint32_t>(allocator.Capacity());
+            }
+
+            void Init(uint32_t capacity) noexcept
+            {
+                allocator.Init(capacity);
+                lastCommitTicket = 0u;
+            }
+
+            void Reset() noexcept
+            {
+                allocator.Reset();
+                lastCommitTicket = 0u;
+            }
 
             void Reclaim(uint64_t completedValue) noexcept
             {
-                while (!spans.empty() && spans.front().timelineValue <= completedValue) {
-                    const uint32_t count = spans.front().end - spans.front().start;
-                    activeCount          = activeCount >= count ? (activeCount - count) : 0u;
-                    spans.pop_front();
+                allocator.Reclaim(completedValue);
+                if (allocator.Empty()) {
+                    lastCommitTicket = 0u;
                 }
-                if (spans.empty()) {
-                    head        = 0u;
-                    tail        = 0u;
-                    activeCount = 0u;
-                } else {
-                    head = spans.front().start;
-                }
-            }
-
-            std::optional<uint32_t> TryPlace(uint32_t count) const noexcept
-            {
-                if (count == 0u || count > capacity)
-                    return std::nullopt;
-                if (spans.empty())
-                    return 0u;
-                if (tail >= head) {
-                    if (count <= capacity - tail)
-                        return tail;
-                    if (count <= head)
-                        return 0u;
-                    return std::nullopt;
-                }
-                if (count <= head - tail)
-                    return tail;
-                return std::nullopt;
-            }
-
-            uint32_t Commit(uint32_t offset, uint32_t count, uint64_t timelineValue)
-            {
-                spans.push_back({offset, offset + count, timelineValue});
-                tail = offset + count;
-                activeCount += count;
-                return baseOffset + offset;
             }
         };
 
@@ -300,21 +265,17 @@ namespace sky::aurora {
 
     struct D3D12FrameContext::State {
         struct CompileCheckpoint {
-            uint64_t scratch           = 0;
-            uint32_t rtvCursor         = 0;
-            uint32_t dsvCursor         = 0;
-            uint32_t resRingHead       = 0;
-            uint32_t resRingTail       = 0;
-            uint32_t resRingActive     = 0;
-            size_t   resRingSpanCount  = 0;
-            uint32_t smpRingHead       = 0;
-            uint32_t smpRingTail       = 0;
-            uint32_t smpRingActive     = 0;
-            size_t   smpRingSpanCount  = 0;
-            uint32_t slotResUsed       = 0;
-            uint32_t slotSmpUsed       = 0;
-            size_t   seenSamplerTables = 0;
-            uint64_t unifiedSmpAllocId = 0;
+            uint64_t              scratch           = 0;
+            uint32_t              rtvCursor         = 0;
+            uint32_t              dsvCursor         = 0;
+            TimelineRingAllocator resRingAllocator;
+            uint64_t              resRingLastTicket = 0;
+            TimelineRingAllocator smpRingAllocator;
+            uint64_t              smpRingLastTicket = 0;
+            uint32_t              slotResUsed       = 0;
+            uint32_t              slotSmpUsed       = 0;
+            size_t                seenSamplerTables = 0;
+            uint64_t              unifiedSmpAllocId = 0;
         };
 
         struct SlotState {
@@ -324,13 +285,22 @@ namespace sky::aurora {
             D3D12QuerySlot                         querySlot;
             D3D12CompileScratch                    compileScratch;
             CompileCheckpoint                      checkpoint;
+            BufferPtr                              scratchBuffer;
+            uint64_t                               scratchCursor = 0;
+            std::unique_ptr<D3D12CommandPool>      readbackPool;
+            D3D12CommandBuffer                    *readbackCmd       = nullptr;
+            bool                                   readbackPoolDirty = false;
+            TimelineRingAllocator                  preCompileResAllocator;
+            uint64_t                               preCompileResLastTicket  = 0;
+            bool                                   hasPreCompileResSnapshot = false;
+            TimelineRingAllocator                  preCompileSmpAllocator;
+            uint64_t                               preCompileSmpLastTicket  = 0;
+            bool                                   hasPreCompileSmpSnapshot = false;
             std::shared_ptr<EncodingSession>       activeSession;
             std::weak_ptr<D3D12RecycledGpuPayload> pendingSubmitPayload;
             uint32_t                               resUsed              = 0;
             uint32_t                               smpUsed              = 0;
             uint32_t                               nativeObjectsCreated = 0;
-            uint64_t                               uploadPayloadBytes   = 0;
-            uint64_t                               uploadCopyBytes      = 0;
             bool                                   compiledOnceInSlot   = false;
         };
 
@@ -348,8 +318,6 @@ namespace sky::aurora {
         std::vector<SlotState>                         slots;
         std::shared_ptr<D3D12EncoderPool>              encoderPool           = std::make_shared<D3D12EncoderPool>();
         uint64_t                                       timestampFrequency    = 0;
-        std::vector<BufferHandle>                      knownUploadRingHandles;
-        uint64_t                                       lastUploadRingId      = 0;
 
         // Per-context 64-bit graphics timeline fence + OS-native Win32 completion wait.
         SemaphorePtr                                   timelineSemaphore;
@@ -363,6 +331,25 @@ namespace sky::aurora {
         // Per-context ParallelLane sets rebuilt on RenderWorkerPool generation change.
         std::shared_ptr<D3D12LaneSet>                  activeLanes;
         std::vector<std::shared_ptr<D3D12LaneSet>>     retiredLaneSets;
+
+        void DrainActiveSessionsAndWaitCallback() noexcept
+        {
+            destroying.store(true, std::memory_order_release);
+            for (auto &slot : slots) {
+                if (slot.activeSession) {
+                    slot.activeSession->cancelled.store(true, std::memory_order_release);
+                    DrainParallelBatch(slot.activeSession);
+                    slot.activeSession->plan.reset();
+                    slot.activeSession->profile.reset();
+                    slot.activeSession.reset();
+                }
+                slot.pendingSubmitPayload.reset();
+            }
+            if (timelineWaitHandle) {
+                UnregisterWaitEx(timelineWaitHandle, INVALID_HANDLE_VALUE);
+                timelineWaitHandle = nullptr;
+            }
+        }
 
         std::shared_ptr<D3D12LaneSet> CreateLaneSet(D3D12Device &dev, uint32_t workerCount, uint64_t generation, uint32_t inflightFrames)
         {
@@ -472,24 +459,7 @@ namespace sky::aurora {
 
     D3D12FrameContext::~D3D12FrameContext()
     {
-        state->destroying.store(true, std::memory_order_release);
-
-        // Drain all active worker encoding batches before unregistering callbacks or releasing pools.
-        for (auto &slot : state->slots) {
-            if (slot.activeSession) {
-                slot.activeSession->cancelled.store(true, std::memory_order_release);
-                DrainParallelBatch(slot.activeSession);
-                slot.activeSession->plan.reset();
-                slot.activeSession->profile.reset();
-                slot.activeSession.reset();
-            }
-        }
-
-        if (state->timelineWaitHandle) {
-            UnregisterWaitEx(state->timelineWaitHandle, INVALID_HANDLE_VALUE);
-            state->timelineWaitHandle = nullptr;
-        }
-
+        state->DrainActiveSessionsAndWaitCallback();
         ShutdownContext();
     }
 
@@ -525,17 +495,15 @@ namespace sky::aurora {
             state->region3SliceCount  = sliceCnt;
             state->resRing.heap       = bindless->GetResourceHeap();
             state->resRing.baseOffset = sliceBase;
-            state->resRing.capacity   = sliceCnt;
+            state->resRing.Init(sliceCnt);
         } else {
             const uint64_t resCap64   = uint64_t(state->perSlotResBudget) * init.inflightFrames;
             state->resRing.baseOffset = 0u;
-            state->resRing.capacity =
-                static_cast<uint32_t>(std::min<uint64_t>(resCap64, D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1));
+            state->resRing.Init(static_cast<uint32_t>(std::min<uint64_t>(resCap64, D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)));
 
             const uint64_t smpCap64   = uint64_t(state->perSlotSmpBudget) * init.inflightFrames;
             state->smpRing.baseOffset = 0u;
-            state->smpRing.capacity =
-                static_cast<uint32_t>(std::min<uint64_t>(smpCap64, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE));
+            state->smpRing.Init(static_cast<uint32_t>(std::min<uint64_t>(smpCap64, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE)));
         }
 
         // Initialize coordinator-only ParallelLane set (rebuilt lazily on RenderWorkerPool generation change).
@@ -567,31 +535,12 @@ namespace sky::aurora {
             return false;
         }
 
-        backend.RegisterFrameContext(GetContextTag(), this);
         return true;
     }
 
     void D3D12FrameContext::OnShutdownContext() noexcept
     {
-        state->destroying.store(true, std::memory_order_release);
-
-        for (auto &slot : state->slots) {
-            if (slot.activeSession) {
-                slot.activeSession->cancelled.store(true, std::memory_order_release);
-                DrainParallelBatch(slot.activeSession);
-                slot.activeSession->plan.reset();
-                slot.activeSession->profile.reset();
-                slot.activeSession.reset();
-            }
-            slot.pendingSubmitPayload.reset();
-        }
-
-        if (state->timelineWaitHandle) {
-            UnregisterWaitEx(state->timelineWaitHandle, INVALID_HANDLE_VALUE);
-            state->timelineWaitHandle = nullptr;
-        }
-
-        backend.UnregisterFrameContext(GetContextTag());
+        state->DrainActiveSessionsAndWaitCallback();
 
         if (state->region3SliceCount > 0u) {
             backend.ReleaseRegion3Slice(state->region3SliceBase, state->region3SliceCount);
@@ -605,11 +554,10 @@ namespace sky::aurora {
         state->retiredLaneSets.clear();
         state->activeLanes.reset();
         state->slots.clear();
-        state->knownUploadRingHandles.clear();
         state->resRing.heap.Reset();
-        state->resRing.spans.clear();
+        state->resRing.Reset();
         state->smpRing.heap.Reset();
-        state->smpRing.spans.clear();
+        state->smpRing.Reset();
         if (state->encoderPool) {
             std::lock_guard lock(state->encoderPool->mutex);
             state->encoderPool->freeList.clear();
@@ -625,30 +573,6 @@ namespace sky::aurora {
             CloseHandle(state->waitIdleEvent);
             state->waitIdleEvent = nullptr;
         }
-    }
-
-    std::variant<FrameError, BackendUploadSlice>
-    D3D12FrameContext::AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept
-    {
-        const uint64_t prevRingId = state->lastUploadRingId;
-        auto           result     = RhiFrameContextBase::AllocateFrameUpload(slot, size, alignment);
-        if (const auto *slice = std::get_if<BackendUploadSlice>(&result)) {
-            if (state->knownUploadRingHandles.empty() || state->knownUploadRingHandles.back() != slice->buffer) {
-                if (std::find(state->knownUploadRingHandles.begin(), state->knownUploadRingHandles.end(), slice->buffer) ==
-                    state->knownUploadRingHandles.end()) {
-                    state->knownUploadRingHandles.push_back(slice->buffer);
-                    backend.RegisterInternalUploadPageHandle(slice->buffer);
-                }
-            }
-            if (prevRingId != 0u && slice->pageId != prevRingId && slot.slot < state->slots.size())
-                ++state->slots[slot.slot].nativeObjectsCreated;
-            state->lastUploadRingId = slice->pageId;
-            if (slot.slot < state->slots.size()) {
-                state->slots[slot.slot].uploadPayloadBytes += size;
-                state->slots[slot.slot].uploadCopyBytes += size;
-            }
-        }
-        return result;
     }
 
     D3D12Device &D3D12FrameContext::GetD3D12Device() noexcept
@@ -703,22 +627,73 @@ namespace sky::aurora {
         state->ReclaimUnifiedTransientSamplers(backend, completed);
 
         if (slotIndex < state->slots.size()) {
-            auto &s                = state->slots[slotIndex];
-            s.rtv.cursor           = 0u;
-            s.dsv.cursor           = 0u;
-            s.resUsed              = 0u;
-            s.smpUsed              = 0u;
-            s.nativeObjectsCreated = 0u;
-            s.uploadPayloadBytes   = 0u;
-            s.uploadCopyBytes      = 0u;
-            s.compiledOnceInSlot   = false;
+            auto &s = state->slots[slotIndex];
+            if (s.readbackPool && s.readbackPoolDirty) {
+                const auto reset = s.readbackPool->TryReset();
+                if (!reset.Succeeded()) {
+                    return FrameError{reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::ENCODE_FAILED,
+                                      "Failed to reset DX12 readback command pool", reset.error};
+                }
+                s.readbackPoolDirty = false;
+            }
+            s.rtv.cursor               = 0u;
+            s.dsv.cursor               = 0u;
+            s.scratchCursor            = 0u;
+            s.resUsed                  = 0u;
+            s.smpUsed                  = 0u;
+            s.nativeObjectsCreated     = 0u;
+            s.compiledOnceInSlot       = false;
+            s.hasPreCompileResSnapshot = false;
+            s.hasPreCompileSmpSnapshot = false;
             s.samplerCache.Clear();
             s.pendingSubmitPayload.reset();
         }
         return FrameOperationComplete{};
     }
 
-    std::variant<FrameError, RhiFrameContextBase::ScratchSlice> D3D12FrameContext::AllocateCopyScratch(BackendFrameSlot slot, uint64_t size)
+    std::variant<FrameError, D3D12FrameContext::ScratchSlice>
+    D3D12FrameContext::AllocateScratchBuffer(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept
+    {
+        if (auto err = ValidateAllocationSlot(slot))
+            return std::move(*err);
+        if (slot.slot >= state->slots.size())
+            return FrameError{FrameErrorCode::STALE_LEASE};
+        if (size == 0u || !IsPowerOfTwoU64(alignment))
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Scratch buffer allocation requires nonzero size and power-of-two alignment"};
+        auto          &s      = state->slots[slot.slot];
+        const uint64_t offset = AlignUpU64(s.scratchCursor, alignment);
+        if (offset == UINT64_MAX || offset > kDefaultScratchBudgetBytes || size > kDefaultScratchBudgetBytes - offset)
+            return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Per-slot scratch buffer budget exhausted"};
+        if (!s.scratchBuffer) {
+            Buffer::Descriptor desc{};
+            desc.size       = kDefaultScratchBudgetBytes;
+            desc.usage      = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
+            desc.memory     = MemoryType::GPU_ONLY;
+            s.scratchBuffer = BufferPtr(device.CreateBuffer(desc));
+            if (!s.scratchBuffer)
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate per-slot scratch buffer"};
+        }
+        s.scratchCursor = offset + size;
+        return ScratchSlice{s.scratchBuffer, offset, size};
+    }
+
+    uint64_t D3D12FrameContext::GetScratchCursor(BackendFrameSlot slot) const noexcept
+    {
+        return slot.slot < state->slots.size() ? state->slots[slot.slot].scratchCursor : 0u;
+    }
+
+    void D3D12FrameContext::RestoreScratchCursor(BackendFrameSlot slot, uint64_t cursor) noexcept
+    {
+        if (slot.slot < state->slots.size())
+            state->slots[slot.slot].scratchCursor = cursor;
+    }
+
+    uint64_t D3D12FrameContext::GetScratchBudgetBytes() const noexcept
+    {
+        return kDefaultScratchBudgetBytes;
+    }
+
+    std::variant<FrameError, D3D12FrameContext::ScratchSlice> D3D12FrameContext::AllocateCopyScratch(BackendFrameSlot slot, uint64_t size)
     {
         auto allocation = AllocateScratchBuffer(slot, size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         if (auto *error = std::get_if<FrameError>(&allocation); error && error->code == FrameErrorCode::OUT_OF_MEMORY)
@@ -788,14 +763,18 @@ namespace sky::aurora {
         if (slotUsed >= slotCap || count > slotCap - slotUsed)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 per-slot transient descriptor budget exhausted"};
 
-        const auto placed = ring.TryPlace(count);
-        if (!placed)
+        TimelineRingAllocation               alloc{};
+        std::optional<TimelineRingAllocator> savedAllocator;
+        if (!ring.heap)
+            savedAllocator = ring.allocator;
+        if (!ring.allocator.TryAllocate(count, 1u, alloc))
             return FrameError{FrameErrorCode::OUT_OF_MEMORY, "DX12 transient descriptor ring exhausted"};
 
         if (!ring.heap) {
-            const D3D12_DESCRIPTOR_HEAP_DESC desc{type, std::max<uint32_t>(ring.capacity, 1u), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+            const D3D12_DESCRIPTOR_HEAP_DESC desc{type, std::max<uint32_t>(ring.Capacity(), 1u), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
             const auto status = device.GetFunctions().createDescriptorHeap(device.GetNativeHandle(), &desc, ring.heap.GetAddressOf());
             if (FAILED(status)) {
+                ring.allocator = std::move(*savedAllocator);
                 FrameError error{FrameErrorCode::COMPILE_FAILED, {}, D3D12Error(status)};
                 ObserveFailure(error);
                 return error;
@@ -803,7 +782,9 @@ namespace sky::aurora {
             ++s.nativeObjectsCreated;
         }
 
-        const uint32_t        heapIndex = ring.Commit(*placed, count, tlValue);
+        ring.allocator.Commit(alloc.endOffset, tlValue);
+        ring.lastCommitTicket = tlValue;
+        const uint32_t        heapIndex = ring.baseOffset + static_cast<uint32_t>(alloc.offset);
         const uint64_t        byteOff   = static_cast<uint64_t>(heapIndex) * inc;
         D3D12FrameDescriptors result;
         result.heap = ring.heap;
@@ -871,36 +852,31 @@ namespace sky::aurora {
         if (slot.slot < state->slots.size()) {
             auto &s = state->slots[slot.slot];
             if (s.compiledOnceInSlot) {
-                const uint64_t slotVal         = ExpectedValue(slot);
-                auto           reclaimTrailing = [slotVal](DescriptorRing &ring) noexcept -> uint32_t {
-                    uint32_t reclaimed = 0u;
-                    while (slotVal > 0u && !ring.spans.empty() && ring.spans.back().timelineValue == slotVal) {
-                        const uint32_t cnt = ring.spans.back().end - ring.spans.back().start;
-                        ring.activeCount   = ring.activeCount >= cnt ? (ring.activeCount - cnt) : 0u;
-                        reclaimed += cnt;
-                        ring.spans.pop_back();
+                const uint64_t slotVal = ExpectedValue(slot);
+                if (s.hasPreCompileResSnapshot && slotVal > 0u) {
+                    if (state->resRing.lastCommitTicket == slotVal) {
+                        state->resRing.allocator        = s.preCompileResAllocator;
+                        state->resRing.lastCommitTicket = s.preCompileResLastTicket;
+                        state->resRing.Reclaim(completed);
+                        s.resUsed = 0u;
+                    } else if (state->resRing.lastCommitTicket == 0u) {
+                        s.resUsed = 0u;
+                    } else if (s.resUsed > 0u) {
+                        s.hasPreCompileResSnapshot = false;
                     }
-                    if (ring.spans.empty()) {
-                        ring.head        = 0u;
-                        ring.tail        = 0u;
-                        ring.activeCount = 0u;
-                    } else {
-                        ring.tail = ring.spans.back().end;
+                }
+                if (!state->unifiedHeaps && s.hasPreCompileSmpSnapshot && slotVal > 0u) {
+                    if (state->smpRing.lastCommitTicket == slotVal) {
+                        state->smpRing.allocator        = s.preCompileSmpAllocator;
+                        state->smpRing.lastCommitTicket = s.preCompileSmpLastTicket;
+                        state->smpRing.Reclaim(completed);
+                        s.smpUsed = 0u;
+                    } else if (state->smpRing.lastCommitTicket == 0u) {
+                        s.smpUsed = 0u;
+                    } else if (s.smpUsed > 0u) {
+                        s.hasPreCompileSmpSnapshot = false;
                     }
-                    return reclaimed;
-                };
-                auto countLiveForSlot = [slotVal](const DescriptorRing &ring) noexcept -> uint32_t {
-                    if (slotVal == 0u)
-                        return 0u;
-                    uint32_t live = 0u;
-                    for (const auto &span : ring.spans) {
-                        if (span.timelineValue == slotVal)
-                            live += (span.end - span.start);
-                    }
-                    return live;
-                };
-                (void)reclaimTrailing(state->resRing);
-                (void)reclaimTrailing(state->smpRing);
+                }
                 if (slotVal > 0u) {
                     size_t dst = 0u;
                     for (size_t src = 0u; src < state->unifiedSamplerSpans.size(); ++src) {
@@ -915,31 +891,39 @@ namespace sky::aurora {
                     }
                     state->unifiedSamplerSpans.resize(dst);
                 }
-                uint32_t liveUnifiedSmp = 0u;
-                if (slotVal > 0u) {
-                    for (const auto &span : state->unifiedSamplerSpans) {
-                        if (span.timelineValue == slotVal)
-                            liveUnifiedSmp += span.count;
+                if (state->unifiedHeaps) {
+                    uint32_t liveUnifiedSmp = 0u;
+                    if (slotVal > 0u) {
+                        for (const auto &span : state->unifiedSamplerSpans) {
+                            if (span.timelineValue == slotVal)
+                                liveUnifiedSmp += span.count;
+                        }
                     }
+                    s.smpUsed = liveUnifiedSmp;
                 }
-                s.rtv.cursor = 0u;
-                s.dsv.cursor = 0u;
-                s.resUsed    = countLiveForSlot(state->resRing);
-                s.smpUsed    = state->unifiedHeaps ? liveUnifiedSmp : countLiveForSlot(state->smpRing);
+                s.rtv.cursor    = 0u;
+                s.dsv.cursor    = 0u;
+                s.scratchCursor = 0u;
                 s.samplerCache.Clear();
+            }
+            if (!s.compiledOnceInSlot || s.resUsed == 0u) {
+                s.preCompileResAllocator   = state->resRing.allocator;
+                s.preCompileResLastTicket  = state->resRing.lastCommitTicket;
+                s.hasPreCompileResSnapshot = true;
+            }
+            if (!state->unifiedHeaps && (!s.compiledOnceInSlot || s.smpUsed == 0u)) {
+                s.preCompileSmpAllocator   = state->smpRing.allocator;
+                s.preCompileSmpLastTicket  = state->smpRing.lastCommitTicket;
+                s.hasPreCompileSmpSnapshot = true;
             }
             auto &cp               = s.checkpoint;
             cp.scratch             = GetScratchCursor(slot);
             cp.rtvCursor           = s.rtv.cursor;
             cp.dsvCursor           = s.dsv.cursor;
-            cp.resRingHead         = state->resRing.head;
-            cp.resRingTail         = state->resRing.tail;
-            cp.resRingActive       = state->resRing.activeCount;
-            cp.resRingSpanCount    = state->resRing.spans.size();
-            cp.smpRingHead         = state->smpRing.head;
-            cp.smpRingTail         = state->smpRing.tail;
-            cp.smpRingActive       = state->smpRing.activeCount;
-            cp.smpRingSpanCount    = state->smpRing.spans.size();
+            cp.resRingAllocator    = state->resRing.allocator;
+            cp.resRingLastTicket   = state->resRing.lastCommitTicket;
+            cp.smpRingAllocator    = state->smpRing.allocator;
+            cp.smpRingLastTicket   = state->smpRing.lastCommitTicket;
             cp.slotResUsed         = s.resUsed;
             cp.slotSmpUsed         = s.smpUsed;
             cp.seenSamplerTables   = s.samplerCache.order.size();
@@ -953,20 +937,14 @@ namespace sky::aurora {
             auto       &s  = state->slots[slot.slot];
             const auto &cp = s.checkpoint;
             RestoreScratchCursor(slot, cp.scratch);
-            s.rtv.cursor = cp.rtvCursor;
-            s.dsv.cursor = cp.dsvCursor;
-            s.resUsed    = cp.slotResUsed;
-            s.smpUsed    = cp.slotSmpUsed;
-            while (state->resRing.spans.size() > cp.resRingSpanCount)
-                state->resRing.spans.pop_back();
-            state->resRing.head        = cp.resRingHead;
-            state->resRing.tail        = cp.resRingTail;
-            state->resRing.activeCount = cp.resRingActive;
-            while (state->smpRing.spans.size() > cp.smpRingSpanCount)
-                state->smpRing.spans.pop_back();
-            state->smpRing.head        = cp.smpRingHead;
-            state->smpRing.tail        = cp.smpRingTail;
-            state->smpRing.activeCount = cp.smpRingActive;
+            s.rtv.cursor                    = cp.rtvCursor;
+            s.dsv.cursor                    = cp.dsvCursor;
+            s.resUsed                       = cp.slotResUsed;
+            s.smpUsed                       = cp.slotSmpUsed;
+            state->resRing.allocator        = cp.resRingAllocator;
+            state->resRing.lastCommitTicket = cp.resRingLastTicket;
+            state->smpRing.allocator        = cp.smpRingAllocator;
+            state->smpRing.lastCommitTicket = cp.smpRingLastTicket;
             {
                 size_t dst = 0u;
                 for (size_t src = 0u; src < state->unifiedSamplerSpans.size(); ++src) {
@@ -992,10 +970,11 @@ namespace sky::aurora {
 
     BackendCompileResult D3D12FrameContext::OnCompileGraph(BackendFrameSlot                        slot,
                                                            std::shared_ptr<const FrozenFrameGraph> graph,
-                                                           const ResolvedFrameGraphHandles        &resolved)
+                                                           const ResolvedFrameGraphHandles        &resolved,
+                                                           const FrameGraphAnalysis               &analysis)
     {
         D3D12FrameCompiler compiler(device, *this, slot, resolved);
-        auto               result = compiler.Compile(std::move(graph));
+        auto               result = compiler.Compile(std::move(graph), analysis);
         if (auto *error = std::get_if<FrameError>(&result))
             return std::move(*error);
         if (std::holds_alternative<FrameNoWork>(result))
@@ -1005,6 +984,252 @@ namespace sky::aurora {
         if (slot.slot < state->slots.size())
             state->slots[slot.slot].compiledOnceInSlot = true;
         return BackendCompilePlan{std::move(plan), raw->graph.get(), &raw->resources, raw->finalImageContents, &raw->reservation};
+    }
+
+    FrameOperationResult D3D12FrameContext::OnRecordReadbacks(uint32_t                              slotIndex,
+                                                              std::span<const PreparedReadbackCopy> copies,
+                                                              CommandBufferPtr                     &outCommandBuffer,
+                                                              std::vector<RefObject *>             &/*extraPins*/) noexcept
+    {
+        outCommandBuffer = nullptr;
+        if (slotIndex >= state->slots.size() || copies.empty())
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Invalid DX12 readback slot or empty copy list"};
+
+        struct PreparedBufferReadback {
+            D3D12Buffer          *srcBuf      = nullptr;
+            D3D12Buffer          *dstBuf      = nullptr;
+            uint64_t              srcOffset   = 0;
+            uint64_t              dstOffset   = 0;
+            uint64_t              byteSize    = 0;
+            D3D12_RESOURCE_STATES beforeState = D3D12_RESOURCE_STATE_COMMON;
+            bool                  isDefault   = false;
+        };
+        struct PreparedImageReadback {
+            D3D12Image                        *srcImg      = nullptr;
+            D3D12Buffer                       *dstBuf      = nullptr;
+            uint32_t                           subresource = 0;
+            D3D12_RESOURCE_STATES              beforeState = D3D12_RESOURCE_STATE_COMMON;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+            D3D12_BOX                          srcBox{};
+            bool                               useSrcBox = true;
+        };
+
+        std::vector<PreparedBufferReadback> bufCopies;
+        std::vector<PreparedImageReadback>  imgCopies;
+        bufCopies.reserve(copies.size());
+        imgCopies.reserve(copies.size());
+
+        // Validate all copies and footprints before resetting or mutating native command state.
+        for (const auto &copy : copies) {
+            if (!copy.dstStaging || copy.dstStaging->GetDevice() != &device)
+                return FrameError{FrameErrorCode::WRONG_CONTEXT, "DX12 readback staging buffer belongs to another device or is null"};
+            auto *dstBuf = static_cast<D3D12Buffer *>(copy.dstStaging);
+            if (!dstBuf->GetNativeHandle())
+                return FrameError{FrameErrorCode::INVALID_STATE, "DX12 readback staging buffer native handle is null"};
+
+            if (copy.kind == ReadbackKind::BUFFER) {
+                if (!copy.srcBuffer || copy.srcBuffer->GetDevice() != &device)
+                    return FrameError{FrameErrorCode::WRONG_CONTEXT, "DX12 readback source buffer belongs to another device or is null"};
+                auto *srcBuf = static_cast<D3D12Buffer *>(copy.srcBuffer);
+                if (!srcBuf->GetNativeHandle())
+                    return FrameError{FrameErrorCode::INVALID_STATE, "DX12 readback source buffer native handle is null"};
+                if (copy.srcOffset > srcBuf->GetSize() || copy.byteSize > srcBuf->GetSize() - copy.srcOffset ||
+                    copy.dstOffset > dstBuf->GetSize() || copy.byteSize > dstBuf->GetSize() - copy.dstOffset)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 buffer readback range exceeds buffer bounds"};
+
+                PreparedBufferReadback prep{};
+                prep.srcBuf      = srcBuf;
+                prep.dstBuf      = dstBuf;
+                prep.srcOffset   = copy.srcOffset;
+                prep.dstOffset   = copy.dstOffset;
+                prep.byteSize    = copy.byteSize;
+                prep.beforeState =
+                    copy.hasKnownBufferState ? d3d12_rdg::BufferState(copy.knownBufferState) : D3D12_RESOURCE_STATE_COMMON;
+                prep.isDefault = (FromMemoryType(srcBuf->GetDescriptor().memory) == D3D12_HEAP_TYPE_DEFAULT);
+                bufCopies.push_back(prep);
+            } else if (copy.kind == ReadbackKind::IMAGE) {
+                if (!copy.srcImage || copy.srcImage->GetDevice() != &device)
+                    return FrameError{FrameErrorCode::WRONG_CONTEXT, "DX12 readback source image belongs to another device or is null"};
+                auto *srcImg = static_cast<D3D12Image *>(copy.srcImage);
+                if (!srcImg->GetNativeHandle())
+                    return FrameError{FrameErrorCode::INVALID_STATE, "DX12 readback source image native handle is null"};
+
+                const D3D12_RESOURCE_DESC srcDesc = srcImg->GetNativeHandle()->GetDesc();
+                if (srcDesc.SampleDesc.Count > 1u)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 does not support CopyTextureRegion readback from MSAA images"};
+
+                const uint32_t totalMips   = std::max(1u, copy.imageDesc.mipLevels);
+                const uint32_t totalLayers = std::max(1u, copy.imageDesc.arrayLayers);
+                if (copy.mipLevel >= totalMips || copy.arrayLayer >= totalLayers ||
+                    !copy.imageExtent.width || !copy.imageExtent.height || !copy.imageExtent.depth)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 image readback subresource or extent is invalid"};
+
+                const bool     isDepthStencil = (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+                const uint32_t mipW           = std::max(1u, copy.imageDesc.extent.width >> copy.mipLevel);
+                const uint32_t mipH           = std::max(1u, copy.imageDesc.extent.height >> copy.mipLevel);
+                const uint32_t mipD           = std::max(1u, copy.imageDesc.extent.depth >> copy.mipLevel);
+                if (isDepthStencil &&
+                    (copy.imageExtent.width != mipW || copy.imageExtent.height != mipH || copy.imageExtent.depth != mipD))
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 depth/stencil image readback requires full mip extent"};
+
+                const auto    &fmtInfo    = GetImageFormatInfo(copy.imageDesc.format);
+                const uint32_t bw         = std::max(1u, fmtInfo.blockWidth);
+                const uint32_t bh         = std::max(1u, fmtInfo.blockHeight);
+                const uint64_t bx         = (static_cast<uint64_t>(copy.imageExtent.width) + bw - 1u) / bw;
+                const uint64_t by         = (static_cast<uint64_t>(copy.imageExtent.height) + bh - 1u) / bh;
+                uint64_t       alignedW64 = 0u;
+                uint64_t       alignedH64 = 0u;
+                if (!CheckedMulU64(bx, bw, alignedW64) || !CheckedMulU64(by, bh, alignedH64) || alignedW64 > UINT32_MAX ||
+                    alignedH64 > UINT32_MAX)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 image readback aligned extent overflow"};
+                const uint32_t alignedW = static_cast<uint32_t>(alignedW64);
+                const uint32_t alignedH = static_cast<uint32_t>(alignedH64);
+
+                const uint32_t planeSlice =
+                    (fmtInfo.hasStencil && copy.imageAspect.TestBit(AspectFlagBit::STENCIL_BIT) &&
+                     !copy.imageAspect.TestBit(AspectFlagBit::DEPTH_BIT))
+                        ? 1u
+                        : 0u;
+
+                D3D12_RESOURCE_DESC copyDesc = srcDesc;
+                copyDesc.Width               = alignedW;
+                copyDesc.Height              = (copyDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : alignedH;
+                copyDesc.DepthOrArraySize    = static_cast<UINT16>(copy.imageExtent.depth);
+                copyDesc.MipLevels           = 1u;
+
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                UINT                               numRows    = 0;
+                UINT64                             rowBytes   = 0;
+                UINT64                             totalBytes = 0;
+                device.GetNativeHandle()->GetCopyableFootprints(&copyDesc, planeSlice, 1u, 0u, &fp, &numRows, &rowBytes, &totalBytes);
+                if (!totalBytes || totalBytes == UINT64_MAX || !numRows || !rowBytes || !fp.Footprint.RowPitch)
+                    return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 image readback format has no valid native copy footprint"};
+
+                if ((copy.dstOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0u ||
+                    (copy.alignedRowBytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) != 0u ||
+                    copy.alignedRowBytes < fp.Footprint.RowPitch || copy.alignedRowBytes < rowBytes ||
+                    copy.alignedRowBytes > UINT32_MAX)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 image readback staging alignment or row pitch is invalid"};
+
+                uint64_t totalRows   = 0u;
+                uint64_t tailOffset  = 0u;
+                uint64_t neededBytes = 0u;
+                if (!CheckedMulU64(numRows, copy.imageExtent.depth, totalRows) || totalRows == 0u ||
+                    !CheckedMulU64(totalRows - 1u, copy.alignedRowBytes, tailOffset) ||
+                    !CheckedAddU64(tailOffset, rowBytes, neededBytes) || copy.dstOffset > dstBuf->GetSize() ||
+                    neededBytes > dstBuf->GetSize() - copy.dstOffset)
+                    return FrameError{FrameErrorCode::INVALID_ARGUMENT, "DX12 image readback footprint exceeds staging buffer"};
+
+                fp.Offset             = copy.dstOffset;
+                fp.Footprint.RowPitch = static_cast<UINT>(copy.alignedRowBytes);
+
+                PreparedImageReadback prep{};
+                prep.srcImg      = srcImg;
+                prep.dstBuf      = dstBuf;
+                prep.subresource = copy.mipLevel + copy.arrayLayer * totalMips + planeSlice * totalMips * totalLayers;
+                if (planeSlice == 1u) {
+                    prep.beforeState = D3D12_RESOURCE_STATE_COMMON;
+                } else if (copy.hasKnownImageLayout && copy.knownImageLayout != ImageLayout::UNDEFINED) {
+                    prep.beforeState = d3d12_rdg::ImageState(copy.knownImageLayout);
+                } else {
+                    prep.beforeState = srcImg->GetTrackedState(copy.mipLevel + copy.arrayLayer * totalMips);
+                }
+                prep.footprint = fp;
+                prep.srcBox    = {0u, 0u, 0u, alignedW, (copyDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : alignedH,
+                                  copy.imageExtent.depth};
+                prep.useSrcBox = !isDepthStencil;
+                imgCopies.push_back(prep);
+            } else {
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unknown DX12 readback copy kind"};
+            }
+        }
+
+        auto &s = state->slots[slotIndex];
+        if (!s.readbackPool) {
+            auto pool = std::make_unique<D3D12CommandPool>(device, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+            if (!pool->Init())
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Failed to initialize DX12 readback command pool"};
+            auto alloc = pool->AllocateChecked(false);
+            if (const auto *err = std::get_if<GpuError>(&alloc))
+                return FrameError{err->code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::OUT_OF_MEMORY,
+                                  "Failed to allocate DX12 readback command list", *err};
+            s.readbackPool      = std::move(pool);
+            s.readbackCmd       = std::get<D3D12CommandBuffer *>(alloc);
+            s.readbackPoolDirty = false;
+        } else if (s.readbackPoolDirty) {
+            const auto reset = s.readbackPool->TryReset();
+            if (!reset.Succeeded())
+                return FrameError{reset.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::ENCODE_FAILED,
+                                  "Failed to reset DX12 readback command pool", reset.error};
+            s.readbackPoolDirty = false;
+        }
+
+        const HRESULT begun = s.readbackCmd->BeginAfterPoolReset(false);
+        if (FAILED(begun)) {
+            const auto err = D3D12Error(begun);
+            return FrameError{err.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::ENCODE_FAILED,
+                              "Failed to begin DX12 readback command list", err};
+        }
+        s.readbackPoolDirty = true;
+
+        std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+        std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+        preBarriers.reserve(bufCopies.size() + imgCopies.size());
+        postBarriers.reserve(bufCopies.size() + imgCopies.size());
+
+        auto addTransitionOnce = [&](ID3D12Resource *resource, uint32_t subresource, D3D12_RESOURCE_STATES beforeState) {
+            if (beforeState == D3D12_RESOURCE_STATE_COPY_SOURCE)
+                return;
+            for (const auto &existing : preBarriers) {
+                if (existing.Transition.pResource == resource && existing.Transition.Subresource == subresource)
+                    return;
+            }
+            preBarriers.push_back(d3d12_rdg::Transition(resource, beforeState, D3D12_RESOURCE_STATE_COPY_SOURCE, subresource));
+            postBarriers.push_back(d3d12_rdg::Transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE, beforeState, subresource));
+        };
+
+        for (const auto &bc : bufCopies) {
+            if (bc.isDefault)
+                addTransitionOnce(bc.srcBuf->GetNativeHandle(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, bc.beforeState);
+        }
+        for (const auto &ic : imgCopies) {
+            addTransitionOnce(ic.srcImg->GetNativeHandle(), ic.subresource, ic.beforeState);
+        }
+
+        ID3D12GraphicsCommandList *list = s.readbackCmd->GetNativeHandle();
+        if (!preBarriers.empty())
+            list->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
+
+        for (const auto &bc : bufCopies) {
+            if (bc.byteSize > 0u)
+                list->CopyBufferRegion(bc.dstBuf->GetNativeHandle(), bc.dstOffset, bc.srcBuf->GetNativeHandle(), bc.srcOffset, bc.byteSize);
+        }
+        for (const auto &ic : imgCopies) {
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource        = ic.srcImg->GetNativeHandle();
+            srcLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = ic.subresource;
+
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource       = ic.dstBuf->GetNativeHandle();
+            dstLoc.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = ic.footprint;
+
+            list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, ic.useSrcBox ? &ic.srcBox : nullptr);
+        }
+
+        if (!postBarriers.empty())
+            list->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+
+        const HRESULT ended = s.readbackCmd->EndChecked();
+        if (FAILED(ended)) {
+            const auto err = D3D12Error(ended);
+            return FrameError{err.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::ENCODE_FAILED,
+                              "Failed to close DX12 readback command list", err};
+        }
+
+        outCommandBuffer = s.readbackCmd;
+        return FrameOperationComplete{};
     }
 
     FrameRecordResult D3D12FrameContext::Finish(EncodingSession &batch, uint32_t encodeWorkers)
@@ -1033,8 +1258,8 @@ namespace sky::aurora {
             inputs.telemetry.nativeObjectsCreated =
                 s.nativeObjectsCreated + batch.plan->nativeObjectsCreated + batch.nativeObjectsCreated.load(std::memory_order_relaxed);
             inputs.telemetry.ringHighWaterBytes      = GetUploadRingHighWaterBytes();
-            inputs.telemetry.uploadPayloadBytes      = s.uploadPayloadBytes;
-            inputs.telemetry.uploadCopyBytes         = s.uploadCopyBytes;
+            inputs.telemetry.uploadPayloadBytes      = GetSlotUploadPayloadBytes(slotIdx);
+            inputs.telemetry.uploadCopyBytes         = GetSlotUploadCopyBytes(slotIdx);
             inputs.telemetry.bindingGroupCacheHits   = batch.plan->bindingGroupCacheHits;
             inputs.telemetry.bindingGroupCacheMisses = batch.plan->bindingGroupCacheMisses;
         }
@@ -1051,7 +1276,7 @@ namespace sky::aurora {
                     for (uint32_t mip = 0; mip < mips; ++mip) {
                         const uint32_t sub = layer * mips + mip;
                         trackedImageStates.push_back(
-                            {static_cast<uint32_t>(i), sub, GraphLayoutToD3D12State(gImages[i].final.At(sub))});
+                            {static_cast<uint32_t>(i), sub, d3d12_rdg::ImageState(gImages[i].final.At(sub))});
                     }
                 }
             }
@@ -1166,24 +1391,11 @@ namespace sky::aurora {
     {
         const uint32_t slotIdx = ticket.frame.slot.slot;
         if (slotIdx < state->slots.size()) {
-            EncodingSession *rawSession = state->slots[slotIdx].activeSession.get();
             if (PollParallelBatch(
                     state->slots[slotIdx].activeSession, ticket,
                     [this](EncodingSession &session) { return Finish(session, session.encodeWorkers); },
-                    [this, rawSession](const EncodingTicket &t, FrameRecordResult r) {
-                        if (rawSession) {
-                            rawSession->plan.reset();
-                            rawSession->profile.reset();
-                        }
-                        PublishEncoding(t, std::move(r));
-                    },
-                    [this, rawSession](const EncodingTicket &t) {
-                        if (rawSession) {
-                            rawSession->plan.reset();
-                            rawSession->profile.reset();
-                        }
-                        PublishCancelledEncoding(t);
-                    }))
+                    [this](const EncodingTicket &t, FrameRecordResult r) { PublishEncoding(t, std::move(r)); },
+                    [this](const EncodingTicket &t) { PublishCancelledEncoding(t); }))
                 return FramePending{};
         }
         return TryCollectPublishedEncode(ticket);

@@ -76,9 +76,6 @@ namespace sky::aurora {
         for (auto &kv : descriptorSetLayouts) {
             device.GetDeviceFn().vkDestroyDescriptorSetLayout(device.GetNativeHandle(), kv.second, GetVulkanAllocationCallbacks());
         }
-        for (auto &kv : descriptorUpdateTemplates) {
-            device.GetDeviceFn().vkDestroyDescriptorUpdateTemplate(device.GetNativeHandle(), kv.second, GetVulkanAllocationCallbacks());
-        }
     }
 
     bool VulkanShader::CreatePipelineLayout()
@@ -92,8 +89,7 @@ namespace sky::aurora {
             LOG_E(TAG, "%s", error.c_str());
             return false;
         }
-        std::map<uint32_t, std::vector<VkDescriptorSetLayoutBinding>>    setBindings;
-        std::map<uint32_t, std::vector<VkDescriptorUpdateTemplateEntry>> setTemplateEntries;
+        std::map<uint32_t, std::vector<VkDescriptorSetLayoutBinding>> setBindings;
         for (const auto &[set, plan] : bindingPlan.sets) {
             for (const auto &resource : plan.bindings) {
                 VkDescriptorSetLayoutBinding binding{};
@@ -105,13 +101,6 @@ namespace sky::aurora {
                     return false;
                 }
                 setBindings[set].push_back(binding);
-                VkDescriptorUpdateTemplateEntry entry{};
-                entry.dstBinding      = resource.physicalBinding;
-                entry.descriptorCount = resource.count;
-                entry.descriptorType  = binding.descriptorType;
-                entry.offset          = sizeof(DescriptorWriteInfo) * resource.slotBase;
-                entry.stride          = sizeof(DescriptorWriteInfo);
-                setTemplateEntries[set].push_back(entry);
             }
         }
 
@@ -165,30 +154,6 @@ namespace sky::aurora {
             hasBindlessIndexingSet = true;
         }
 
-        // Create one VkDescriptorUpdateTemplate per set; fallback uses vkUpdateDescriptorSets if creation fails.
-        descriptorUpdateTemplates.clear();
-        for (auto &entry : setTemplateEntries) {
-            const uint32_t set      = entry.first;
-            auto           layoutIt = descriptorSetLayouts.find(set);
-            if (layoutIt == descriptorSetLayouts.end() || entry.second.empty()) {
-                continue;
-            }
-            VkDescriptorUpdateTemplateCreateInfo tplInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
-            tplInfo.descriptorUpdateEntryCount           = static_cast<uint32_t>(entry.second.size());
-            tplInfo.pDescriptorUpdateEntries             = entry.second.data();
-            tplInfo.templateType                         = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
-            tplInfo.descriptorSetLayout                  = layoutIt->second;
-
-            VkDescriptorUpdateTemplate tpl = VK_NULL_HANDLE;
-            const VkResult             tr =
-                device.GetDeviceFn().vkCreateDescriptorUpdateTemplate(device.GetNativeHandle(), &tplInfo, GetVulkanAllocationCallbacks(), &tpl);
-            if (tr == VK_SUCCESS) {
-                descriptorUpdateTemplates[set] = tpl;
-            } else {
-                LOG_E(TAG, "vkCreateDescriptorUpdateTemplate failed for set %u: %d", set, static_cast<int>(tr));
-            }
-        }
-
         // Merge stage push-constant ranges into one canonical [0, pushConstantSize) range for VUID compliance.
         pushConstantStages = 0;
         pushConstantSize   = 0;
@@ -232,12 +197,6 @@ namespace sky::aurora {
     {
         auto it = descriptorSetLayouts.find(set);
         return it != descriptorSetLayouts.end() ? it->second : VK_NULL_HANDLE;
-    }
-
-    VkDescriptorUpdateTemplate VulkanShader::GetDescriptorUpdateTemplate(uint32_t set) const
-    {
-        auto it = descriptorUpdateTemplates.find(set);
-        return it != descriptorUpdateTemplates.end() ? it->second : VK_NULL_HANDLE;
     }
 
     uint64_t VulkanShader::GetSetLayoutFingerprint(uint32_t set) const noexcept

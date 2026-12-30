@@ -1,8 +1,6 @@
 #include "VulkanGraphCompiler.h"
 
 #include "VulkanFrameContext.h"
-#include "VulkanFramebufferCache.h"
-#include "VulkanRenderPassApi.h"
 #include "VulkanRenderPassCache.h"
 #include <VulkanConversion.h>
 #include <VulkanDevice.h>
@@ -39,8 +37,13 @@ namespace sky::aurora {
                     info.renderArea.extent = sub.extent;
                     info.clearValueCount   = 1;
                     info.pClearValues      = &sub.clear;
-                    VulkanRenderPassApi::CmdBeginRenderPass(device, command, info, VK_SUBPASS_CONTENTS_INLINE);
-                    VulkanRenderPassApi::CmdEndRenderPass(device, command);
+                    if (fn.vkCmdBeginRenderPass2 && fn.vkCmdEndRenderPass2) {
+                        VkSubpassBeginInfo subBegin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+                        subBegin.contents = VK_SUBPASS_CONTENTS_INLINE;
+                        VkSubpassEndInfo subEnd{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+                        fn.vkCmdBeginRenderPass2(command, &info, &subBegin);
+                        fn.vkCmdEndRenderPass2(command, &subEnd);
+                    }
                 }
                 if (profiled)
                     fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, querySlot + 1);
@@ -84,14 +87,22 @@ namespace sky::aurora {
                     const VkSubpassContents firstContents =
                         fragments.empty() || !raster.fragments.front().count ? VK_SUBPASS_CONTENTS_INLINE
                                                                              : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-                    VulkanRenderPassApi::CmdBeginRenderPass(device, command, info, firstContents);
+                    if (fn.vkCmdBeginRenderPass2) {
+                        VkSubpassBeginInfo subBegin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+                        subBegin.contents = firstContents;
+                        fn.vkCmdBeginRenderPass2(command, &info, &subBegin);
+                    }
                     for (size_t subpass = 0; subpass < raster.subpasses.size(); ++subpass) {
                         const bool              inlineCommands = fragments.empty() || !raster.fragments[subpass].count;
                         const uint32_t          querySlot      = QuerySlot(raster.logicalPasses[subpass]);
                         const VkSubpassContents subContents =
                             inlineCommands ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-                        if (subpass)
-                            VulkanRenderPassApi::CmdNextSubpass(device, command, subContents);
+                        if (subpass && fn.vkCmdNextSubpass2) {
+                            VkSubpassBeginInfo subBegin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO};
+                            subBegin.contents = subContents;
+                            VkSubpassEndInfo subEnd{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+                            fn.vkCmdNextSubpass2(command, &subBegin, &subEnd);
+                        }
                         if (profilePool && inlineCommands && querySlot != UINT32_MAX)
                             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot);
                         if (inlineCommands)
@@ -101,7 +112,10 @@ namespace sky::aurora {
                         if (profilePool && inlineCommands && querySlot != UINT32_MAX)
                             fn.vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profilePool, querySlot + 1);
                     }
-                    VulkanRenderPassApi::CmdEndRenderPass(device, command);
+                    if (fn.vkCmdEndRenderPass2) {
+                        VkSubpassEndInfo subEnd{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+                        fn.vkCmdEndRenderPass2(command, &subEnd);
+                    }
                 }
                 finalBarriers.Encode(device, command);
             }
@@ -292,7 +306,7 @@ namespace sky::aurora {
                         fbKey.attachmentCount = 1;
                         fbKey.attachments[0]  = {image->GetId(), viewKey};
                         const VkImageView viewHandle = std::get<VkImageView>(vkView);
-                        auto              cachedFb   = device.GetFramebufferCache().Acquire(
+                        auto              cachedFb   = device.AcquireFramebuffer(
                             fbKey, std::move(std::get<std::shared_ptr<VulkanCachedRenderPass>>(cachedPass)), std::span{&viewHandle, 1});
                         if (auto *error = std::get_if<FrameError>(&cachedFb))
                             return std::move(*error);
@@ -664,7 +678,7 @@ namespace sky::aurora {
                 if (auto *error = std::get_if<FrameError>(&cached))
                     return std::move(*error);
                 auto cachedPass = std::move(std::get<std::shared_ptr<VulkanCachedRenderPass>>(cached));
-                auto cachedFb   = device.GetFramebufferCache().Acquire(fbKey, cachedPass, std::span{views.data(), attachmentCount});
+                auto cachedFb   = device.AcquireFramebuffer(fbKey, cachedPass, std::span{views.data(), attachmentCount});
                 if (auto *error = std::get_if<FrameError>(&cachedFb))
                     return std::move(*error);
                 step.framebuffer = std::move(std::get<std::shared_ptr<VulkanCachedFramebuffer>>(cachedFb));

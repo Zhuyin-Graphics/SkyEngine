@@ -16,8 +16,6 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <shared_mutex>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -72,7 +70,6 @@ namespace sky::aurora {
     } // namespace
 
     struct D3D12RenderBackend::State {
-        RenderBackendInit initInfo;
         bool              unifiedHeaps    = false;
         uint32_t          region2Base     = 0;
         uint32_t          region2Capacity = 0;
@@ -92,15 +89,6 @@ namespace sky::aurora {
         // Region 3 per-context slice pool carved from the unified CBV/SRV/UAV heap.
         std::mutex         region3AllocMutex;
         D3D12FreeRangeList region3FreeRanges;
-
-        // Active contexts indexed by contextTag for exported AllocateDescriptors compatibility.
-        std::mutex                                        contextsMutex;
-        std::unordered_map<uint16_t, D3D12FrameContext *> activeContexts;
-
-        // Generational handles for per-context internal upload ring pages excluded from Region 2 caching.
-        mutable std::shared_mutex                                            internalUploadPagesMutex;
-        std::unordered_set<BufferHandle, BackendHandleHash<BufferHandleTag>> internalUploadPages;
-        std::atomic_uint32_t                                                 internalUploadPageCount{0u};
 
         // Shared tracked-state lock ordered strictly after graphicsQueueMutex.
         std::shared_ptr<std::mutex> trackedStateMutex = std::make_shared<std::mutex>();
@@ -205,11 +193,6 @@ namespace sky::aurora {
 
         state->bindingGroupCache.Clear();
         state->samplerTableCache.Clear();
-        {
-            std::unique_lock lock(state->internalUploadPagesMutex);
-            state->internalUploadPages.clear();
-            state->internalUploadPageCount.store(0u, std::memory_order_release);
-        }
 
         if (state->uploadFenceEvent) {
             CloseHandle(state->uploadFenceEvent);
@@ -227,11 +210,6 @@ namespace sky::aurora {
 
     bool D3D12RenderBackend::InitBackend(const RenderBackendInit &init)
     {
-        state->initInfo = init;
-        if (init.samplerDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
-            init.resourceDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
-            return false;
-
         // Populate AdapterInfo from DXGI_ADAPTER_DESC1.
         {
             const auto &desc          = device.GetAdapterDesc();
@@ -247,22 +225,17 @@ namespace sky::aurora {
                 info.type = AdapterType::DISCRETE;
         }
 
-        // Populate DX12 capability probes and apply desktop force-downgrade switches.
+        // Populate DX12 capability probes; RhiRenderBackendBase::InitBase applies forceDisable* overrides once.
         {
-            auto &caps              = MutableCapabilities();
+            auto &caps                = MutableCapabilities();
             caps.supportsResidencySet = false;
-            if (!init.forceDisableDepthStencilResolve && !device.CheckDepthResolveSupport().has_value()) {
+            if (!device.CheckDepthResolveSupport().has_value()) {
                 caps.supportsDepthStencilResolve = true;
                 caps.supportedDepthResolveModeMask =
                     static_cast<uint8_t>(DepthResolveModeFlagBit::MINIMUM) | static_cast<uint8_t>(DepthResolveModeFlagBit::MAXIMUM);
             } else {
                 caps.supportsDepthStencilResolve   = false;
                 caps.supportedDepthResolveModeMask = 0u;
-            }
-            if (init.forceDisableBindless) {
-                caps.bindless             = BindlessCapability::NONE;
-                caps.maxBindlessResources = 0u;
-                caps.maxBindlessSamplers  = 0u;
             }
         }
 
@@ -325,40 +298,18 @@ namespace sky::aurora {
         return std::unique_ptr<IFrameContext>(std::move(ctx));
     }
 
-    D3D12DescriptorAllocation
-    D3D12RenderBackend::AllocateDescriptors(BackendFrameSlot slot, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count)
+    FrameOperationResult D3D12RenderBackend::OnBeginRetireBindless(BindlessHandle handle) noexcept
     {
-        const uint16_t     tag = UnpackSlotContextTag(slot.generation);
-        D3D12FrameContext *ctx = nullptr;
-        {
-            std::lock_guard lock(state->contextsMutex);
-            const auto      it = state->activeContexts.find(tag);
-            if (it != state->activeContexts.end())
-                ctx = it->second;
-        }
-        if (!ctx)
-            return FrameError{FrameErrorCode::WRONG_CONTEXT, "Frame slot does not match any active D3D12FrameContext"};
-        return ctx->AllocateDescriptors(slot, type, count);
-    }
-
-    FrameOperationResult D3D12RenderBackend::UnregisterBindless(BindlessHandle handle) noexcept
-    {
-        if (GetCapabilities().bindless == BindlessCapability::NONE)
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless is disabled or unsupported"};
         auto *bindless = device.GetBindlessTable();
         if (!bindless)
             return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table unavailable"};
-        auto res = bindless->BeginRetire(handle);
-        if (std::holds_alternative<FrameError>(res))
-            return res;
+        return bindless->BeginRetire(handle);
+    }
 
-        RetireSet retire = CaptureRetireSet();
-        if (IsRetired(retire)) {
+    void D3D12RenderBackend::OnFinishRetireBindless(BindlessHandle handle) noexcept
+    {
+        if (auto *bindless = device.GetBindlessTable())
             bindless->FinishRetire(handle.kind, handle.index);
-        } else {
-            EnqueueRetire(std::move(retire), [bindless, kind = handle.kind, index = handle.index]() { bindless->FinishRetire(kind, index); });
-        }
-        return FrameOperationComplete{};
     }
 
     bool D3D12RenderBackend::UsesUnifiedHeaps() const noexcept
@@ -519,36 +470,6 @@ namespace sky::aurora {
     std::shared_ptr<std::mutex> D3D12RenderBackend::GetTrackedStateMutex() const noexcept
     {
         return state->trackedStateMutex;
-    }
-
-    void D3D12RenderBackend::RegisterFrameContext(uint16_t contextTag, D3D12FrameContext *context)
-    {
-        std::lock_guard lock(state->contextsMutex);
-        state->activeContexts[contextTag] = context;
-    }
-
-    void D3D12RenderBackend::UnregisterFrameContext(uint16_t contextTag) noexcept
-    {
-        std::lock_guard lock(state->contextsMutex);
-        state->activeContexts.erase(contextTag);
-    }
-
-    void D3D12RenderBackend::RegisterInternalUploadPageHandle(BufferHandle handle) noexcept
-    {
-        if (!handle.IsValid())
-            return;
-        std::unique_lock lock(state->internalUploadPagesMutex);
-        std::erase_if(state->internalUploadPages, [this](const BufferHandle &h) { return !GetBufferDesc(h).has_value(); });
-        state->internalUploadPages.insert(handle);
-        state->internalUploadPageCount.store(static_cast<uint32_t>(state->internalUploadPages.size()), std::memory_order_release);
-    }
-
-    bool D3D12RenderBackend::IsInternalUploadPage(BufferHandle handle) const noexcept
-    {
-        if (!handle.IsValid() || state->internalUploadPageCount.load(std::memory_order_acquire) == 0u)
-            return false;
-        std::shared_lock lock(state->internalUploadPagesMutex);
-        return state->internalUploadPages.contains(handle);
     }
 
     FrameOperationResult D3D12RenderBackend::SubmitNativeUploads(std::span<const ResolvedUploadCommand> commands,

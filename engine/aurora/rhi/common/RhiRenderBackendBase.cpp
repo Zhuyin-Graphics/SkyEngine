@@ -6,6 +6,7 @@
 #include <aurora/rhi/Semaphore.h>
 #include <aurora/rhi/SwapChain.h>
 #include <common/BackendValidationUtils.h>
+#include <common/TimelineRingAllocator.h>
 
 #include <algorithm>
 #include <cstring>
@@ -22,68 +23,6 @@ namespace sky::aurora {
         FrameError MakeError(FrameErrorCode code, std::string message = {}, GpuError cause = {}) noexcept
         {
             return FrameError{code, std::move(message), cause};
-        }
-
-        BackendImageDesc ToBackendImageDesc(const Image::Descriptor &d) noexcept
-        {
-            BackendImageDesc out{};
-            out.imageType   = d.imageType;
-            out.format      = d.format;
-            out.extent      = d.extent;
-            out.mipLevels   = d.mipLevels;
-            out.arrayLayers = d.arrayLayers;
-            out.samples     = d.samples;
-            out.usage       = d.usage;
-            out.viewUsage   = d.viewUsage;
-            out.memory      = d.memory;
-            out.debugName   = nullptr;
-            return out;
-        }
-
-        Image::Descriptor ToRhiImageDesc(const BackendImageDesc &d) noexcept
-        {
-            Image::Descriptor out{};
-            out.imageType   = d.imageType;
-            out.format      = d.format;
-            out.extent      = d.extent;
-            out.mipLevels   = d.mipLevels;
-            out.arrayLayers = d.arrayLayers;
-            out.samples     = d.samples;
-            out.usage       = d.usage;
-            out.viewUsage   = d.viewUsage;
-            out.memory      = d.memory;
-#if SKY_ENABLE_RESOURCE_NAME
-            out.name = d.debugName;
-#endif
-            return out;
-        }
-
-        Buffer::Descriptor ToRhiBufferDesc(const BackendBufferDesc &d) noexcept
-        {
-            Buffer::Descriptor out{};
-            out.size   = d.size;
-            out.usage  = d.usage;
-            out.memory = d.memory;
-#if SKY_ENABLE_RESOURCE_NAME
-            out.name = d.debugName;
-#endif
-            return out;
-        }
-
-        Sampler::Descriptor ToRhiSamplerDesc(const BackendSamplerDesc &d) noexcept
-        {
-            Sampler::Descriptor out{};
-            out.magFilter        = d.magFilter;
-            out.minFilter        = d.minFilter;
-            out.mipmapMode       = d.mipmapMode;
-            out.addressModeU     = d.addressModeU;
-            out.addressModeV     = d.addressModeV;
-            out.addressModeW     = d.addressModeW;
-            out.minLod           = d.minLod;
-            out.maxLod           = d.maxLod;
-            out.maxAnisotropy    = d.maxAnisotropy;
-            out.anisotropyEnable = d.anisotropyEnable;
-            return out;
         }
 
         struct BufferRecord {
@@ -145,8 +84,6 @@ namespace sky::aurora {
 
         struct DeviceRingSpan {
             uint64_t id            = 0;
-            uint64_t startOffset   = 0;
-            uint64_t endOffset     = 0;
             uint64_t timelineValue = 0; // 0 while unsubmitted, >0 once submitted
             bool     released      = false;
         };
@@ -177,56 +114,26 @@ namespace sky::aurora {
                 uploadRingBuffer = {};
                 return false;
             }
-            uploadRingCapacity = bytes;
-            uploadRingHead     = 0u;
-            uploadRingTail     = 0u;
+            uploadRing.Init(bytes);
             return true;
         }
 
         void ReclaimDeviceUploadRingLocked() noexcept
         {
             const uint64_t completed = timelines.GetCompleted(uploadTimelineId);
+            uint64_t       lastDone  = 0u;
             while (!uploadRingSpans.empty()) {
                 const auto &front = uploadRingSpans.front();
                 const bool  done  = front.released || (front.timelineValue > 0u && front.timelineValue <= completed);
                 if (!done) {
                     break;
                 }
+                lastDone = front.id;
                 uploadRingSpans.pop_front();
             }
-            if (uploadRingSpans.empty()) {
-                uploadRingHead = 0u;
-                uploadRingTail = 0u;
-            } else {
-                uploadRingHead = uploadRingSpans.front().startOffset;
+            if (lastDone > 0u) {
+                uploadRing.Reclaim(lastDone);
             }
-        }
-
-        std::optional<uint64_t> TryPlaceDeviceUploadLocked(uint64_t size, uint64_t alignment) const noexcept
-        {
-            if (size > uploadRingCapacity) {
-                return std::nullopt;
-            }
-            if (uploadRingSpans.empty()) {
-                const uint64_t off = AlignUpU64(0u, alignment);
-                return (off <= uploadRingCapacity && size <= uploadRingCapacity - off) ? std::optional<uint64_t>(off) : std::nullopt;
-            }
-            if (uploadRingTail >= uploadRingHead) {
-                const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-                if (alignedTail <= uploadRingCapacity && size <= uploadRingCapacity - alignedTail) {
-                    return alignedTail;
-                }
-                const uint64_t wrapped = AlignUpU64(0u, alignment);
-                if (wrapped <= uploadRingHead && size <= uploadRingHead - wrapped) {
-                    return wrapped;
-                }
-                return std::nullopt;
-            }
-            const uint64_t alignedTail = AlignUpU64(uploadRingTail, alignment);
-            if (alignedTail <= uploadRingHead && size <= uploadRingHead - alignedTail) {
-                return alignedTail;
-            }
-            return std::nullopt;
         }
 
         std::optional<FrameError> ClaimSurfaceOwner(SurfaceRecord &surf, TimelineId contextTimeline) const noexcept
@@ -281,12 +188,10 @@ namespace sky::aurora {
         // Persistent device upload staging ring and active staging tokens.
         std::mutex                                         uploadStagingMutex;
         BufferPtr                                          uploadRingBuffer;
-        uint8_t                                           *uploadRingMapped   = nullptr;
-        uint64_t                                           uploadRingCapacity = 0u;
-        uint64_t                                           uploadRingHead     = 0u;
-        uint64_t                                           uploadRingTail     = 0u;
-        uint64_t                                           nextStagingToken   = 1u;
-        uint64_t                                           nextRingSpanId     = 1u;
+        uint8_t                                           *uploadRingMapped = nullptr;
+        TimelineRingAllocator                              uploadRing;
+        uint64_t                                           nextStagingToken = 1u;
+        uint64_t                                           nextRingSpanId   = 1u;
         std::deque<DeviceRingSpan>                         uploadRingSpans;
         std::unordered_map<uint64_t, DeviceStagingEntry>   stagingEntries;
 
@@ -315,13 +220,15 @@ namespace sky::aurora {
         if (!IsValidUploadQueuePolicy(init.uploadQueuePolicy)) {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT, "RenderBackendInit uploadQueuePolicy is out of range");
         }
-        if (init.inflightFrames == 0u || init.maxRecordingsPerSlot == 0u || init.maxFrameContexts == 0u) {
-            return MakeError(FrameErrorCode::INVALID_ARGUMENT,
-                             "RenderBackendInit requires nonzero inflightFrames, maxRecordingsPerSlot, and maxFrameContexts");
+        if (init.maxFrameContexts == 0u) {
+            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "RenderBackendInit requires nonzero maxFrameContexts");
         }
-        if (init.uploadPageBytes == 0u || init.maxUploadBytes == 0u || init.deviceUploadRingBytes == 0u) {
+        if (init.deviceUploadRingBytes == 0u) {
+            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "RenderBackendInit requires nonzero deviceUploadRingBytes");
+        }
+        if (init.persistentBindingGroupDescriptors == 0u || init.persistentSamplerTableDescriptors == 0u) {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT,
-                             "RenderBackendInit requires nonzero uploadPageBytes, maxUploadBytes, and deviceUploadRingBytes");
+                             "RenderBackendInit requires nonzero persistentBindingGroupDescriptors and persistentSamplerTableDescriptors");
         }
         return std::nullopt;
     }
@@ -426,9 +333,9 @@ namespace sky::aurora {
             if (state->uploadRingBuffer && state->uploadRingMapped) {
                 state->uploadRingBuffer->UnMap();
             }
-            state->uploadRingMapped   = nullptr;
-            state->uploadRingCapacity = 0u;
-            droppedUploadRing         = std::move(state->uploadRingBuffer);
+            state->uploadRingMapped = nullptr;
+            state->uploadRing.Init(0u);
+            droppedUploadRing = std::move(state->uploadRingBuffer);
         }
         for (auto &entry : droppedStaging) {
             if (entry.isOverflow && entry.buffer && entry.cpuPtr) {
@@ -499,7 +406,7 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid buffer descriptor");
         }
 
-        BufferPtr native(state->device.CreateBuffer(ToRhiBufferDesc(desc)));
+        BufferPtr native(state->device.CreateBuffer(desc));
         if (!native) {
             return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Native buffer creation failed");
         }
@@ -581,7 +488,7 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid image descriptor");
         }
 
-        ImagePtr native(state->device.CreateImage(ToRhiImageDesc(desc)));
+        ImagePtr native(state->device.CreateImage(desc));
         if (!native) {
             return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Native image creation failed");
         }
@@ -626,7 +533,7 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::INVALID_ARGUMENT, "Invalid sampler descriptor");
         }
 
-        SamplerPtr native(state->device.CreateSampler(ToRhiSamplerDesc(desc)));
+        SamplerPtr native(state->device.CreateSampler(desc));
         if (!native) {
             return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Native sampler creation failed");
         }
@@ -871,7 +778,8 @@ namespace sky::aurora {
         imgDesc.usage |= ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
 
         auto imgRec                  = std::make_shared<ImageRecord>();
-        imgRec->desc                 = ToBackendImageDesc(imgDesc);
+        imgRec->desc                 = imgDesc;
+        imgRec->desc.debugName       = nullptr;
         imgRec->backing              = FrameImageBacking(rawImage, surf->swapChainPin);
         imgRec->surfaceOwned         = true;
         imgRec->surfaceHandle        = handle;
@@ -1062,7 +970,20 @@ namespace sky::aurora {
 
     FrameOperationResult RhiRenderBackendBase::UnregisterBindless(BindlessHandle handle) noexcept
     {
-        return state->device.UnregisterBindless(handle);
+        if (state->capabilities.bindless == BindlessCapability::NONE) {
+            return MakeError(FrameErrorCode::UNSUPPORTED, "Bindless is disabled or unsupported");
+        }
+        auto res = OnBeginRetireBindless(handle);
+        if (std::holds_alternative<FrameError>(res)) {
+            return res;
+        }
+        auto retire = CaptureRetireSet();
+        if (IsRetired(retire)) {
+            OnFinishRetireBindless(handle);
+        } else {
+            EnqueueRetire(std::move(retire), [this, handle]() { OnFinishRetireBindless(handle); });
+        }
+        return FrameOperationComplete{};
     }
 
     std::variant<FrameError, std::unique_ptr<IFrameContext>>
@@ -1114,21 +1035,22 @@ namespace sky::aurora {
             std::lock_guard ulock(state->uploadStagingMutex);
             if (state->EnsureDeviceUploadRingLocked()) {
                 state->ReclaimDeviceUploadRingLocked();
-                if (const auto off = state->TryPlaceDeviceUploadLocked(size, alignment)) {
+                TimelineRingAllocation alloc{};
+                if (state->uploadRing.TryAllocate(size, alignment, alloc)) {
                     const uint64_t spanId = state->nextRingSpanId++;
                     const uint64_t token  = state->nextStagingToken++;
-                    state->uploadRingSpans.push_back(DeviceRingSpan{spanId, *off, *off + size, 0u, false});
-                    state->uploadRingTail = *off + size;
+                    state->uploadRing.Commit(alloc.endOffset, spanId);
+                    state->uploadRingSpans.push_back(DeviceRingSpan{spanId, 0u, false});
                     DeviceStagingEntry entry{};
                     entry.buffer     = state->uploadRingBuffer;
-                    entry.cpuPtr     = state->uploadRingMapped + *off;
-                    entry.offset     = *off;
+                    entry.cpuPtr     = state->uploadRingMapped + alloc.offset;
+                    entry.offset     = alloc.offset;
                     entry.size       = size;
                     entry.alignment  = alignment;
                     entry.isOverflow = false;
                     entry.ringSpanId = spanId;
                     state->stagingEntries.emplace(token, std::move(entry));
-                    return UploadStaging{token, state->uploadRingMapped + *off, size, alignment};
+                    return UploadStaging{token, state->uploadRingMapped + alloc.offset, size, alignment};
                 }
             }
         }
@@ -1576,6 +1498,12 @@ namespace sky::aurora {
     const TimelineRegistry &RhiRenderBackendBase::GetTimelineRegistry() const noexcept
     {
         return state->timelines;
+    }
+
+    bool RhiRenderBackendBase::IsInternalUploadPage(BufferHandle handle) const noexcept
+    {
+        const auto rec = state->buffers.Lookup(handle);
+        return rec && rec->internalUploadPage;
     }
 
     AdapterInfo &RhiRenderBackendBase::MutableAdapterInfo() noexcept

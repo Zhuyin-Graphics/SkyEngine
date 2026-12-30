@@ -1,15 +1,19 @@
 #pragma once
 
 #include "MetalFrameCompiler.h"
+#include <aurora/rhi/CommandBuffer.h>
 #include <aurora/rhi/Semaphore.h>
 #include <common/RhiFrameContextBase.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace sky::aurora {
 
+    class MetalCommandBuffer;
     class MetalDevice;
     class MetalRenderBackend;
     class MetalSwapChain;
@@ -24,16 +28,22 @@ namespace sky::aurora {
         MetalFrameContext(const MetalFrameContext &)            = delete;
         MetalFrameContext &operator=(const MetalFrameContext &) = delete;
 
-        std::variant<FrameError, BackendUploadSlice>
-        AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment = 256) noexcept override;
-
     protected:
         bool                 InitContext(const FrameContextInit &init) noexcept override;
         void                 OnShutdownContext() noexcept override;
         FrameOperationResult OnResetSlotResources(uint32_t slotIndex) noexcept override;
         BackendCompileResult OnCompileGraph(BackendFrameSlot                        slot,
                                             std::shared_ptr<const FrozenFrameGraph> graph,
-                                            const ResolvedFrameGraphHandles        &resolved) override;
+                                            const ResolvedFrameGraphHandles        &resolved,
+                                            const FrameGraphAnalysis               &analysis) override;
+        uint32_t             BufferReadbackCopyAlignment() const noexcept override
+        {
+            return 4u;
+        }
+        FrameOperationResult OnRecordReadbacks(uint32_t                              slotIndex,
+                                               std::span<const PreparedReadbackCopy> copies,
+                                               CommandBufferPtr                     &outCommandBuffer,
+                                               std::vector<RefObject *>             &extraPins) noexcept override;
         FrameDispatchResult  OnDispatchEncode(std::unique_ptr<BackendCompiledFrame> &compiled,
                                               const RenderWorkerPool                *workerPool) noexcept override;
         void                 OnBeforeQueueSubmit(uint32_t                             slotIndex,
@@ -58,25 +68,34 @@ namespace sky::aurora {
             bool operator==(const AttachedPresent &) const = default;
         };
 
-        struct SlotState {
-            MetalFrameCompilerScratch    compilerScratch;
-            std::vector<AttachedPresent> pendingAttachedPresents;
-            void                        *encodedPresentCmd = nullptr;
-            std::vector<AttachedPresent> encodedPresents;
-            void                        *handlerAttachedCmd    = nullptr;
-            bool                         hadEmptyCommandBuffer = false;
-            uint64_t                     uploadPayloadBytes    = 0;
-            uint64_t                     uploadCopyBytes       = 0;
-            uint32_t                     nativeObjectsCreated  = 0;
+        struct EncodedPresent {
+            MetalSwapChain *swapChain = nullptr;
+            uint64_t        serial    = 0;
+            void           *cmdHandle = nullptr;
         };
 
-        MetalRenderBackend                &metalBackend;
-        MetalDevice                       &metalDevice;
-        SemaphorePtr                       graphicsTimelineSemaphore;
-        std::shared_ptr<WakeupRelay>       wakeupRelay;
-        std::shared_ptr<MetalEncoderPool>  encoderPool;
-        std::vector<SlotState>             slots;
-        uint64_t                           lastObservedUploadRingId = 0;
+        struct HandlerGate {
+            std::atomic<uint64_t> activeGeneration{0u};
+        };
+
+        struct SlotState {
+            std::unique_ptr<CommandPool> commandPool;
+            MetalCommandBuffer          *frameCommand    = nullptr;
+            MetalCommandBuffer          *readbackCommand = nullptr;
+            MetalFrameCompilerScratch    compilerScratch;
+            std::vector<AttachedPresent> pendingAttachedPresents;
+            std::vector<EncodedPresent>  encodedPresents;
+            void                        *handlerAttachedCmd = nullptr;
+            std::shared_ptr<HandlerGate> handlerGate;
+            bool                         hadEmptyCommandBuffer = false;
+        };
+
+        MetalRenderBackend               &metalBackend;
+        MetalDevice                      &metalDevice;
+        SemaphorePtr                      graphicsTimelineSemaphore;
+        std::shared_ptr<WakeupRelay>      wakeupRelay;
+        std::shared_ptr<MetalEncoderPool> encoderPool;
+        std::vector<SlotState>            slots;
     };
 
 } // namespace sky::aurora

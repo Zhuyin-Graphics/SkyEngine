@@ -428,8 +428,8 @@ TEST(Stage1BackendContractCpuTest, AllocateFrameUploadAlignmentsZeroSizePageExpa
 {
     MockRenderBackend backend;
     FrameContextInit  ctxInit{};
-    ctxInit.uploadRingBytes = RenderBackendInit{}.uploadPageBytes;
-    ctxInit.maxUploadBytes  = RenderBackendInit{}.maxUploadBytes;
+    ctxInit.uploadRingBytes = 4ull * 1024 * 1024;
+    ctxInit.maxUploadBytes  = 64ull * 1024 * 1024;
     auto ctx                = MakeReadyContext(backend, ctxInit);
     ASSERT_NE(ctx, nullptr);
     const auto slotRes = ctx->BeginSlot();

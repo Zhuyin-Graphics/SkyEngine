@@ -16,7 +16,6 @@ namespace sky::aurora {
         VulkanQueue(VulkanDevice &dev, QueueType type, VkQueue native, uint32_t familyIndex);
         ~VulkanQueue() override;
 
-        void              Submit(const SubmitInfo &info) override;
         QueueSubmitResult TrySubmit(const SubmitInfo &info) noexcept override;
         void              WaitIdle() override;
         QueueType         GetType() const override

@@ -1008,7 +1008,6 @@ namespace {
         }
 
         RenderBackendInit init{};
-        init.inflightFrames        = 2u;
         init.uploadQueuePolicy     = cfg.policy;
         init.deviceUploadRingBytes = 256ull * 1024;
         auto bkRes                 = session->GetDevice()->CreateRenderBackend(init);
@@ -1191,7 +1190,6 @@ namespace {
         }
 
         RenderBackendInit init{};
-        init.inflightFrames    = 2u;
         init.uploadQueuePolicy = UploadQueuePolicy::AUTO;
         auto bkRes             = session->GetDevice()->CreateRenderBackend(init);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(bkRes));

@@ -15,7 +15,6 @@ namespace sky::aurora {
         MetalQueue(MetalDevice &dev, QueueType type, void *nativeQueue);
         ~MetalQueue() override;
 
-        void              Submit(const SubmitInfo &info) override;
         QueueSubmitResult TrySubmit(const SubmitInfo &info) noexcept override;
         void              WaitIdle() override;
         QueueType         GetType() const override

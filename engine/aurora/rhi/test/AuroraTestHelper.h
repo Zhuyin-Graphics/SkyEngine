@@ -46,15 +46,22 @@ namespace sky::aurora::test {
             desc.engineName       = "SkyEngine";
             desc.enableDebugLayer = true;
             desc.api              = API::VULKAN;
-            Instance::Get()->Init(desc);
+            auto acquired         = Instance::Get()->Acquire(desc);
+            if (auto *s = std::get_if<std::unique_ptr<Instance::DeviceSession>>(&acquired)) {
+                session = std::move(*s);
+            }
         }
 
         static void TearDownTestSuite()
         {
+            session.reset();
             Instance::Destroy();
         }
 
-        Device *GetDevice() const { return Instance::Get()->GetDevice(); }
+        Device *GetDevice() const { return session ? session->GetDevice() : nullptr; }
+
+    private:
+        inline static std::unique_ptr<Instance::DeviceSession> session;
     };
 
 #if defined(SKY_PLATFORM_WINDOWS)
@@ -67,15 +74,22 @@ namespace sky::aurora::test {
             desc.engineName       = "SkyEngine";
             desc.enableDebugLayer = true;
             desc.api              = API::DX12;
-            Instance::Get()->Init(desc);
+            auto acquired         = Instance::Get()->Acquire(desc);
+            if (auto *s = std::get_if<std::unique_ptr<Instance::DeviceSession>>(&acquired)) {
+                session = std::move(*s);
+            }
         }
 
         static void TearDownTestSuite()
         {
+            session.reset();
             Instance::Destroy();
         }
 
-        Device *GetDevice() const { return Instance::Get()->GetDevice(); }
+        Device *GetDevice() const { return session ? session->GetDevice() : nullptr; }
+
+    private:
+        inline static std::unique_ptr<Instance::DeviceSession> session;
     };
 #endif
 
@@ -89,15 +103,22 @@ namespace sky::aurora::test {
             desc.engineName       = "SkyEngine";
             desc.enableDebugLayer = true;
             desc.api              = API::METAL;
-            Instance::Get()->Init(desc);
+            auto acquired         = Instance::Get()->Acquire(desc);
+            if (auto *s = std::get_if<std::unique_ptr<Instance::DeviceSession>>(&acquired)) {
+                session = std::move(*s);
+            }
         }
 
         static void TearDownTestSuite()
         {
+            session.reset();
             Instance::Destroy();
         }
 
-        Device *GetDevice() const { return Instance::Get()->GetDevice(); }
+        Device *GetDevice() const { return session ? session->GetDevice() : nullptr; }
+
+    private:
+        inline static std::unique_ptr<Instance::DeviceSession> session;
     };
 #endif
 

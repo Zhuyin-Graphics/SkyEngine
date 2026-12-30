@@ -4,7 +4,6 @@
 
 #include <D3D12Device.h>
 #include <D3D12Fence.h>
-#include <algorithm>
 #include <core/logger/Logger.h>
 
 static const char *TAG = "AuroraDX12";
@@ -54,18 +53,6 @@ namespace sky::aurora {
         }
     }
 
-    void D3D12Fence::Reset()
-    {
-        const auto result = TryReset();
-        if (!result.Succeeded())
-            LOG_E(TAG, "Fence reset failed: %lld", result.error.nativeCode);
-    }
-
-    bool D3D12Fence::IsSignaled()
-    {
-        return Query().status == FenceStatus::SIGNALED;
-    }
-
     GpuOperationResult D3D12Fence::TryReset() noexcept
     {
         const auto state = Query();
@@ -83,20 +70,6 @@ namespace sky::aurora {
         if (completed == UINT64_MAX)
             return {FenceStatus::FAILED, {GpuErrorCode::DEVICE_LOST, device.GetFunctions().removed(device.GetNativeHandle())}};
         return {completed >= pendingValue ? FenceStatus::SIGNALED : FenceStatus::PENDING};
-    }
-
-    bool D3D12Fence::WaitFor(uint64_t timeoutNs)
-    {
-        const auto state = Query();
-        if (state.status == FenceStatus::FAILED)
-            return false;
-        if (state.status == FenceStatus::SIGNALED) {
-            return true;
-        }
-        if (FAILED(fence->SetEventOnCompletion(pendingValue, event)))
-            return false;
-        const DWORD timeoutMs = static_cast<DWORD>((std::min)(timeoutNs / 1'000'000ULL, uint64_t{INFINITE - 1}));
-        return ::WaitForSingleObject(event, timeoutMs) == WAIT_OBJECT_0 && Query().status == FenceStatus::SIGNALED;
     }
 
 } // namespace sky::aurora

@@ -139,7 +139,7 @@ TEST_F(AuroraMetalTest, DepthOnlyArraySliceIsSampledAfterLoad)
     colorDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
     const auto color = CreateTestImage(*backend, colorDesc);
     ASSERT_TRUE(color.IsValid());
-    const auto readback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(readback.IsValid());
     auto            data = BuildClearReadbackGraph(color, colorDesc, readback)->GetData();
     FrameGraphImage depth;
@@ -222,7 +222,7 @@ fragment float4 FSMain(float4 p [[position]], depth2d_array<float> depth [[textu
     const auto repeatedSample = data.passes[0];
     auto       repeatedCopy   = std::get<BufferImageCopyPass>(data.passes[1]);
     data.passes.insert(data.passes.begin(), {FrameGraphPass{write}, FrameGraphPass{load}});
-    const auto rewrittenReadback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto rewrittenReadback = CreateTestBuffer(*backend, {kSize * kSize * 4, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(rewrittenReadback.IsValid());
     data.buffers.push_back({rewrittenReadback, BufferUsageFlagBit::TRANSFER_DST, kSize * kSize * 4, CopyBufferState::COMMON, CopyBufferState::HOST_READ,
                             false});
@@ -283,7 +283,7 @@ TEST_F(AuroraMetalTest, Bgra8BufferImageCopyRoundTrip)
     ASSERT_TRUE(image.IsValid());
 
     const auto staging  = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_SRC, MemoryType::CPU_TO_GPU});
-    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(staging.IsValid());
     ASSERT_TRUE(readback.IsValid());
 
@@ -362,7 +362,7 @@ TEST_F(AuroraMetalTest, ImportedDescriptorMismatchAndTransientUsageRejected)
     imageDesc.extent    = {kSize, kSize, 1};
     imageDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
     const auto image    = CreateTestImage(*backend, imageDesc);
-    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(image.IsValid());
     ASSERT_TRUE(readback.IsValid());
 
@@ -431,7 +431,7 @@ TEST_F(AuroraMetalTest, SameLeaseCancelRetryAndSlotReuse)
     imageDesc.extent    = {kSize, kSize, 1};
     imageDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
     const auto image    = CreateTestImage(*backend, imageDesc);
-    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(image.IsValid());
     ASSERT_TRUE(readback.IsValid());
 
@@ -489,7 +489,7 @@ TEST_F(AuroraMetalTest, ScissorRejectsNonZeroOffsetWithZeroExtentAndHonorsSubRec
     imageDesc.extent    = {kSize, kSize, 1};
     imageDesc.usage     = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
     const auto image    = CreateTestImage(*backend, imageDesc);
-    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback = CreateTestBuffer(*backend, {imageBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(image.IsValid());
     ASSERT_TRUE(readback.IsValid());
 
@@ -562,8 +562,8 @@ TEST_F(AuroraMetalTest, TransientHeapAliasingUsesFencesAcrossInterveningPasses)
     constexpr uint64_t kBytes0 = uint64_t(kW0) * kH0 * 4;
     constexpr uint64_t kBytes1 = uint64_t(kW1) * kH1 * 8; // RGBA16_SFLOAT = 8 B/px
 
-    const auto readback0 = CreateTestBuffer(*backend, {kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
-    const auto readback1 = CreateTestBuffer(*backend, {kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto readback0 = CreateTestBuffer(*backend, {kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
+    const auto readback1 = CreateTestBuffer(*backend, {kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(readback0.IsValid() && readback1.IsValid());
 
     auto ctx = CreateTestMetalFrameContext(*backend, 2);
@@ -730,8 +730,8 @@ fragment FOut FSMain(VOut in [[stage_in]]) {
 
     const auto rt0 = CreateTestImage(*backend, desc0);
     const auto rt1 = CreateTestImage(*backend, desc1);
-    const auto rb0 = CreateTestBuffer(*backend, {kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
-    const auto rb1 = CreateTestBuffer(*backend, {kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto rb0 = CreateTestBuffer(*backend, {kBytes0, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
+    const auto rb1 = CreateTestBuffer(*backend, {kBytes1, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(rt0.IsValid() && rt1.IsValid() && rb0.IsValid() && rb1.IsValid());
 
     FrameGraphData data;
@@ -874,8 +874,8 @@ fragment float4 FSMain(VOut in [[stage_in]], depth2d<float> depthTex [[texture(0
 
     const auto color0 = CreateTestImage(*backend, colorDesc);
     const auto color1 = CreateTestImage(*backend, colorDesc);
-    const auto rb0    = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
-    const auto rb1    = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto rb0    = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
+    const auto rb1    = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(color0.IsValid() && color1.IsValid() && rb0.IsValid() && rb1.IsValid());
 
     FrameGraphData data;
@@ -1039,8 +1039,8 @@ fragment float4 FSMain() {
 
     const auto rt0 = CreateTestImage(*backend, colorDesc);
     const auto rt1 = CreateTestImage(*backend, colorDesc);
-    const auto rb0 = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
-    const auto rb1 = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto rb0 = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
+    const auto rb1 = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(rt0.IsValid() && rt1.IsValid() && rb0.IsValid() && rb1.IsValid());
 
     FrameGraphData data;
@@ -1197,7 +1197,7 @@ fragment float4 FSMain() { return float4(0.0, 0.5, 0.0, 1.0); }
     resDesc.samples           = SampleCount::X1;
     resDesc.usage             = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_SRC;
 
-    const auto rb = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::CPU_TO_GPU});
+    const auto rb = CreateTestBuffer(*backend, {kBytes, BufferUsageFlagBit::TRANSFER_DST, MemoryType::GPU_TO_CPU});
     ASSERT_TRUE(rb.IsValid());
 
     FrameGraphData data;

@@ -9,7 +9,6 @@
 #include <aurora/backend/IRenderBackend.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rdg/FrozenFrameGraph.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/SubmitInfo.h>
 #include <bit>
@@ -37,10 +36,9 @@ namespace sky::aurora::test {
     inline constexpr uint32_t kSize    = 8;
     inline constexpr uint64_t kGraphId = 1;
 
-    inline std::unique_ptr<IRenderBackend> CreateTestMetalBackend(Device *device, uint32_t inflightFrames = 1)
+    inline std::unique_ptr<IRenderBackend> CreateTestMetalBackend(Device *device, uint32_t /*inflightFrames*/ = 1)
     {
         RenderBackendInit init{};
-        init.inflightFrames = inflightFrames;
         auto created        = device->CreateRenderBackend(init);
         if (!std::holds_alternative<std::unique_ptr<IRenderBackend>>(created))
             return {};

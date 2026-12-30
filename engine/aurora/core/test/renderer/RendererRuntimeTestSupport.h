@@ -1137,8 +1137,10 @@ namespace sky::aurora::test {
         {
             std::lock_guard lock(gateMutex);
             const auto      signal = value == UINT64_MAX ? gateValue : value;
-            if (gate && gate->GetCurrentValue() < signal)
+            if (gate && signaledValue < signal) {
                 gate->Signal(signal);
+                signaledValue = signal;
+            }
         }
         FrameOperationResult BuildFrame(FrameGraphBuildContext &context, const FrameExtensionPayload &) override
         {
@@ -1252,7 +1254,8 @@ namespace sky::aurora::test {
     private:
         Queue       *queue;
         SemaphorePtr gate;
-        uint64_t     gateValue = 0;
+        uint64_t     gateValue     = 0;
+        uint64_t     signaledValue = 0;
         std::mutex   gateMutex;
     };
 

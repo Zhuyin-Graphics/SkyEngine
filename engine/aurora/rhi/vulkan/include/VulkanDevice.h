@@ -13,12 +13,12 @@
 #include <VulkanShader.h>
 #include <aurora/rhi/Device.h>
 #include <common/FrameObjectCache.h>
-#include <core/async/ThreadPool.h>
 
 #include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -26,22 +26,54 @@
 
 namespace sky::aurora {
     class FrameTransientPool;
-    class VulkanFramebufferCache;
+    struct VulkanCachedRenderPass;
     class VulkanRenderPassCache;
     class VulkanBindlessTable;
 
     class VulkanDevice;
     class VulkanInstance;
 
-    struct VulkanContext : ThreadContext {
-        VulkanContext(VulkanDevice &dev, QueueType type, VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    constexpr uint32_t MAX_VULKAN_RENDER_PASS_ATTACHMENTS = MAX_COLOR_ATTACHMENTS * 2 + 2;
 
-        void OnAttach(uint32_t threadIndex) override;
-        void OnDetach() override;
+    struct VulkanCachedFramebuffer {
+        VulkanCachedFramebuffer(VulkanDevice &device, std::shared_ptr<VulkanCachedRenderPass> pass, VkFramebuffer fb) noexcept;
+        ~VulkanCachedFramebuffer();
 
-        VulkanDevice                      &device;
-        std::unique_ptr<VulkanCommandPool> pool; // by QueueType
+        VulkanDevice                           &device;
+        std::shared_ptr<VulkanCachedRenderPass> renderPass;
+        VkFramebuffer                           handle = VK_NULL_HANDLE;
     };
+
+    struct VulkanFramebufferAttachmentKey {
+        uint64_t           imageId = 0;
+        VulkanImageViewKey view{};
+
+        bool operator==(const VulkanFramebufferAttachmentKey &) const noexcept = default;
+    };
+
+    struct VulkanFramebufferKey {
+        uint64_t                                                                       renderPassIdentity = 0;
+        VkRenderPass                                                                   renderPassHandle   = VK_NULL_HANDLE;
+        uint32_t                                                                       width              = 0;
+        uint32_t                                                                       height             = 0;
+        uint32_t                                                                       layers             = 1;
+        uint32_t                                                                       attachmentCount    = 0;
+        std::array<VulkanFramebufferAttachmentKey, MAX_VULKAN_RENDER_PASS_ATTACHMENTS> attachments{};
+        uint64_t                                                                       hash = 0;
+
+        void FinalizeHash() noexcept;
+        bool operator==(const VulkanFramebufferKey &other) const noexcept;
+    };
+
+    struct VulkanFramebufferKeyHash {
+        size_t operator()(const VulkanFramebufferKey &key) const noexcept
+        {
+            return static_cast<size_t>(key.hash);
+        }
+    };
+
+    using VulkanFramebufferEntry = std::shared_ptr<VulkanCachedFramebuffer>;
+    using VulkanFramebufferCache = FrameObjectCache<VulkanFramebufferKey, VulkanFramebufferEntry, VulkanFramebufferKeyHash>;
 
     class VulkanDevice : public Device {
     public:
@@ -56,10 +88,8 @@ namespace sky::aurora {
         Sampler   *CreateSampler(const Sampler::Descriptor &desc) override;
         SwapChain *CreateSwapChain(const SwapChain::Descriptor &desc) override;
 
-        ShaderFunction   *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
-        Shader           *CreateShader(const Shader::Descriptor &desc) override;
-        GraphicsPipeline *CreatePipelineState(const GraphicsPipeline::Descriptor &desc) override;
-        ComputePipeline  *CreatePipelineState(const ComputePipeline::Descriptor &desc) override;
+        ShaderFunction *CreateShaderFunction(const ShaderFunction::Descriptor &desc) override;
+        Shader         *CreateShader(const Shader::Descriptor &desc) override;
 
         PixelFormatFeatureFlags GetFormatFeatureFlags(PixelFormat format) const override;
 
@@ -113,12 +143,6 @@ namespace sky::aurora {
 
         uint32_t GetQueueFamilyIndex(QueueType type) const;
 
-        // monotonic resource id for cached-content identity (never reused)
-        uint64_t AllocResourceId()
-        {
-            return mNextResourceId.fetch_add(1);
-        }
-
         FrameTransientPool &GetTransientPool() noexcept
         {
             return *transientPool;
@@ -137,8 +161,15 @@ namespace sky::aurora {
         }
         VulkanFramebufferCache &GetFramebufferCache() noexcept
         {
-            return *framebufferCache;
+            return framebufferCache;
         }
+        const VulkanFramebufferCache &GetFramebufferCache() const noexcept
+        {
+            return framebufferCache;
+        }
+        std::variant<FrameError, VulkanFramebufferEntry> AcquireFramebuffer(VulkanFramebufferKey                    key,
+                                                                            std::shared_ptr<VulkanCachedRenderPass> renderPass,
+                                                                            std::span<const VkImageView>            views);
         void InvalidateImageFramebuffers(uint64_t imageId) noexcept;
         bool HasIndependentBlend() const noexcept
         {
@@ -216,10 +247,10 @@ namespace sky::aurora {
         bool                                    storeOpNone                = false;
         std::unique_ptr<VulkanBindlessTable>    bindlessTable;
         std::unique_ptr<FrameTransientPool>     transientPool;
-        FramePipelineCache                      pipelineCache;
-        FrameComputePipelineCache               computePipelineCache;
-        std::unique_ptr<VulkanRenderPassCache>  renderPassCache;
-        std::unique_ptr<VulkanFramebufferCache> framebufferCache;
+        FramePipelineCache                     pipelineCache;
+        FrameComputePipelineCache              computePipelineCache;
+        std::unique_ptr<VulkanRenderPassCache> renderPassCache;
+        VulkanFramebufferCache                 framebufferCache;
         bool                                   OnInit(const DeviceInit &init) override;
         void                                   UpdateDeviceCaps() override;
         std::string                            GetDeviceInfo() const override;
@@ -261,8 +292,6 @@ namespace sky::aurora {
 
         // memory properties
         VkPhysicalDeviceMemoryProperties memoryProperties = {};
-
-        std::atomic<uint64_t> mNextResourceId{1};
 
         std::vector<const char *> enabledExtensions;
     };

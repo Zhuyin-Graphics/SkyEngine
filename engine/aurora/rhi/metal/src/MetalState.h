@@ -180,14 +180,4 @@ namespace sky::aurora {
         return mask;
     }
 
-    inline NSString *ToMetalEntryPoint(ShaderStageFlagBit stage)
-    {
-        switch (stage) {
-        case ShaderStageFlagBit::FS: return @"FSMain";
-        case ShaderStageFlagBit::CS: return @"CSMain";
-        case ShaderStageFlagBit::VS:
-        default: return @"VSMain";
-        }
-    }
-
 } // namespace sky::aurora

@@ -1,19 +1,20 @@
 #include "VulkanFrameContext.h"
 
 #include "VulkanFrameCompiler.h"
-#include "VulkanFramebufferCache.h"
 #include "VulkanGraphCompiler.h"
 #include "VulkanGraphResources.h"
 #include "VulkanRenderPassCache.h"
 #include "VulkanSync.h"
 #include <VulkanBuffer.h>
 #include <VulkanCommandPool.h>
+#include <VulkanConversion.h>
 #include <VulkanDevice.h>
 #include <VulkanImage.h>
 #include <VulkanSemaphore.h>
 #include <VulkanShader.h>
 #include <aurora/backend/RenderWorkerContext.h>
 #include <common/FrameEncodingDispatcher.h>
+#include <core/template/SmallVector.h>
 
 #include <algorithm>
 #include <atomic>
@@ -140,9 +141,10 @@ namespace sky::aurora {
             std::unique_ptr<VulkanCommandPool> primaryPool;
             CommandBuffer                     *primaryCmd          = nullptr;
             CommandBuffer                     *qfotAcquireCmd      = nullptr;
+            std::unique_ptr<VulkanCommandPool> readbackPool;
+            CommandBuffer                     *readbackCmd         = nullptr;
+            bool                               readbackPoolDirty   = false;
             VulkanPendingGraphicsUploadSync    stagedUploadSync;
-            uint64_t                           uploadPayloadBytes  = 0;
-            uint64_t                           uploadCopyBytes     = 0;
             uint32_t                           encodeNativeCreated = 0;
         };
 
@@ -163,52 +165,6 @@ namespace sky::aurora {
             uint32_t                            totalResUsed  = 0;
             uint32_t                            totalSmpUsed  = 0;
         };
-
-        void RecordQfotAcquireBarrier(const VulkanDevice                         &device,
-                                      VkCommandBuffer                             cmd,
-                                      uint32_t                                    transferFamily,
-                                      uint32_t                                    gfxFamily,
-                                      std::span<const VulkanPendingBufferAcquire> bufAcquires,
-                                      std::span<const VulkanPendingImageAcquire>  imgAcquires) noexcept
-        {
-            std::vector<VkBufferMemoryBarrier2> bbs;
-            std::vector<VkImageMemoryBarrier2>  ibs;
-            bbs.reserve(bufAcquires.size());
-            ibs.reserve(imgAcquires.size());
-            for (const auto &ba : bufAcquires) {
-                VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
-                bb.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
-                bb.srcAccessMask       = VK_ACCESS_2_NONE;
-                bb.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                bb.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-                bb.srcQueueFamilyIndex = transferFamily;
-                bb.dstQueueFamilyIndex = gfxFamily;
-                bb.buffer              = static_cast<VulkanBuffer *>(ba.buffer.Get())->GetNativeHandle();
-                bb.offset              = ba.offset;
-                bb.size                = ba.size;
-                bbs.push_back(bb);
-            }
-            for (const auto &ia : imgAcquires) {
-                VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-                ib.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
-                ib.srcAccessMask       = VK_ACCESS_2_NONE;
-                ib.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                ib.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-                ib.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                ib.newLayout           = ia.newLayout;
-                ib.srcQueueFamilyIndex = transferFamily;
-                ib.dstQueueFamilyIndex = gfxFamily;
-                ib.image               = static_cast<VulkanImage *>(ia.image.Get())->GetNativeHandle();
-                ib.subresourceRange    = {ia.aspect, ia.mipLevel, 1u, ia.arrayLayer, 1u};
-                ibs.push_back(ib);
-            }
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.bufferMemoryBarrierCount = static_cast<uint32_t>(bbs.size());
-            dep.pBufferMemoryBarriers    = bbs.data();
-            dep.imageMemoryBarrierCount  = static_cast<uint32_t>(ibs.size());
-            dep.pImageMemoryBarriers     = ibs.data();
-            VulkanSync::CmdPipelineBarrier(device, cmd, dep);
-        }
     } // namespace
 
     struct VulkanFrameContext::EncodingSession : FrameEncodingBatch<VulkanCompiledFrame, VkCommandBuffer, VulkanProfile> {
@@ -224,7 +180,6 @@ namespace sky::aurora {
         std::vector<TransientDescSlot>                     descSlots;
         std::vector<std::shared_ptr<EncodingSession>>      sessions;
         std::shared_ptr<VulkanLaneSet>                     activeLaneSet;
-        BufferHandle                                       lastRegisteredUploadPage;
         bool                                               gpuProfiling = false;
 
         // Region 3 Descriptor Set HWM sizing across frames of this context.
@@ -314,8 +269,8 @@ namespace sky::aurora {
 
         void StopWaiter(VulkanDevice &dev) noexcept
         {
-            stoppingWaiter.store(true, std::memory_order_release);
-            if (stopTimelineSema && pfnSignalSemaphore) {
+            const bool alreadyStopping = stoppingWaiter.exchange(true, std::memory_order_acq_rel);
+            if (!alreadyStopping && stopTimelineSema && pfnSignalSemaphore) {
                 VkSemaphoreSignalInfo sig{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
                 sig.semaphore = static_cast<VulkanSemaphore *>(stopTimelineSema.Get())->GetNativeHandle();
                 sig.value     = 1u;
@@ -324,6 +279,22 @@ namespace sky::aurora {
             if (waiterThread.joinable()) {
                 waiterThread.join();
             }
+        }
+
+        void DrainSessionsAndStopWaiter(VulkanDevice &dev) noexcept
+        {
+            for (auto &sess : sessions) {
+                if (sess) {
+                    sess->cancelled.store(true, std::memory_order_release);
+                    DrainParallelBatch(sess);
+                    sess->plan.reset();
+                    sess->profile.reset();
+                    sess->laneSet.reset();
+                    sess.reset();
+                }
+            }
+            sessions.clear();
+            StopWaiter(dev);
         }
 
         bool EncodeSecondaryTask(VulkanDevice              &dev,
@@ -401,18 +372,7 @@ namespace sky::aurora {
 
     VulkanFrameContext::~VulkanFrameContext()
     {
-        for (auto &sess : ctxState->sessions) {
-            if (sess) {
-                sess->cancelled.store(true, std::memory_order_release);
-                DrainParallelBatch(sess);
-                sess->plan.reset();
-                sess->profile.reset();
-                sess->laneSet.reset();
-                sess.reset();
-            }
-        }
-        ctxState->sessions.clear();
-        ctxState->StopWaiter(vkBackend.GetVulkanDevice());
+        ctxState->DrainSessionsAndStopWaiter(vkBackend.GetVulkanDevice());
         ShutdownContext();
     }
 
@@ -429,23 +389,6 @@ namespace sky::aurora {
     uint32_t VulkanFrameContext::GetPlannedParallelWorkers() const noexcept
     {
         return vkBackend.GetPlannedParallelWorkers();
-    }
-
-    std::variant<FrameError, BackendUploadSlice>
-    VulkanFrameContext::AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept
-    {
-        auto result = RhiFrameContextBase::AllocateFrameUpload(slot, size, alignment);
-        if (const auto *slice = std::get_if<BackendUploadSlice>(&result)) {
-            if (slice->buffer.IsValid() && slice->buffer != ctxState->lastRegisteredUploadPage) {
-                vkBackend.RegisterInternalUploadPageHandle(slice->buffer);
-                ctxState->lastRegisteredUploadPage = slice->buffer;
-            }
-            if (slot.slot < ctxState->ownerSlots.size()) {
-                ctxState->ownerSlots[slot.slot].uploadPayloadBytes += size;
-                ctxState->ownerSlots[slot.slot].uploadCopyBytes += size;
-            }
-        }
-        return result;
     }
 
     bool VulkanFrameContext::InitContext(const FrameContextInit &init) noexcept
@@ -536,18 +479,7 @@ namespace sky::aurora {
     void VulkanFrameContext::OnShutdownContext() noexcept
     {
         auto &dev = vkBackend.GetVulkanDevice();
-        for (auto &sess : ctxState->sessions) {
-            if (sess) {
-                sess->cancelled.store(true, std::memory_order_release);
-                DrainParallelBatch(sess);
-                sess->plan.reset();
-                sess->profile.reset();
-                sess->laneSet.reset();
-                sess.reset();
-            }
-        }
-        ctxState->sessions.clear();
-        ctxState->StopWaiter(dev);
+        ctxState->DrainSessionsAndStopWaiter(dev);
 
         for (auto &owner : ctxState->ownerSlots) {
             owner.stagedUploadSync = {};
@@ -580,9 +512,16 @@ namespace sky::aurora {
         auto &dev = vkBackend.GetVulkanDevice();
         if (slotIndex < ctxState->ownerSlots.size()) {
             auto &owner               = ctxState->ownerSlots[slotIndex];
-            owner.uploadPayloadBytes  = 0;
-            owner.uploadCopyBytes     = 0;
             owner.encodeNativeCreated = 0;
+            if (owner.readbackPool && owner.readbackPoolDirty) {
+                const auto resetRes = owner.readbackPool->TryReset();
+                if (!resetRes.Succeeded()) {
+                    return FrameError{resetRes.error.code == GpuErrorCode::DEVICE_LOST ? FrameErrorCode::DEVICE_LOST
+                                                                                       : FrameErrorCode::INVALID_STATE,
+                                      "Failed to reset Vulkan readback command pool", resetRes.error};
+                }
+                owner.readbackPoolDirty = false;
+            }
         }
         if (slotIndex < ctxState->descSlots.size()) {
             auto &descSlot    = ctxState->descSlots[slotIndex];
@@ -757,10 +696,11 @@ namespace sky::aurora {
 
     BackendCompileResult VulkanFrameContext::OnCompileGraph(BackendFrameSlot                        slot,
                                                             std::shared_ptr<const FrozenFrameGraph> graph,
-                                                            const ResolvedFrameGraphHandles        &resolved)
+                                                            const ResolvedFrameGraphHandles        &resolved,
+                                                            const FrameGraphAnalysis               &analysis)
     {
         VulkanGraphResources *reusable = slot.slot < ctxState->slotGraphResources.size() ? ctxState->slotGraphResources[slot.slot].get() : nullptr;
-        auto                  result   = ctxState->compiler->Compile(std::move(graph), *this, slot, resolved, reusable);
+        auto                  result   = ctxState->compiler->Compile(std::move(graph), *this, slot, resolved, analysis, reusable);
         if (auto *error = std::get_if<FrameError>(&result)) {
             return std::move(*error);
         }
@@ -770,6 +710,235 @@ namespace sky::aurora {
         auto  plan = std::move(std::get<std::unique_ptr<VulkanCompiledFrame>>(result));
         auto *raw  = plan.get();
         return BackendCompilePlan{std::move(plan), raw->graph.get(), &raw->resources, raw->finalImageContents, &raw->reservation};
+    }
+
+    FrameOperationResult VulkanFrameContext::OnRecordReadbacks(uint32_t                              slotIndex,
+                                                               std::span<const PreparedReadbackCopy> copies,
+                                                               CommandBufferPtr                     &outCommandBuffer,
+                                                               std::vector<RefObject *>             &extraPins) noexcept
+    {
+        (void)extraPins;
+        if (slotIndex >= ctxState->ownerSlots.size()) {
+            return FrameError{FrameErrorCode::STALE_LEASE, "Invalid Vulkan readback slot index"};
+        }
+        if (copies.empty()) {
+            return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Readback copy list is empty"};
+        }
+
+        auto &dev   = vkBackend.GetVulkanDevice();
+        auto &owner = ctxState->ownerSlots[slotIndex];
+
+        for (const auto &copy : copies) {
+            if (!copy.dstStaging || copy.dstStaging->GetDevice() != &dev) {
+                return FrameError{FrameErrorCode::WRONG_CONTEXT, "Readback staging buffer belongs to another device"};
+            }
+            if (copy.kind == ReadbackKind::BUFFER) {
+                if (!copy.srcBuffer || copy.srcBuffer->GetDevice() != &dev) {
+                    return FrameError{FrameErrorCode::WRONG_CONTEXT, "Readback source buffer belongs to another device"};
+                }
+            } else if (copy.kind == ReadbackKind::IMAGE) {
+                if (!copy.srcImage || copy.srcImage->GetDevice() != &dev) {
+                    return FrameError{FrameErrorCode::WRONG_CONTEXT, "Readback source image belongs to another device"};
+                }
+            } else {
+                return FrameError{FrameErrorCode::INVALID_ARGUMENT, "Unsupported readback kind"};
+            }
+        }
+
+        const auto &fn = dev.GetDeviceFn();
+        if (!owner.readbackPool) {
+            const uint32_t gfxFamily = dev.GetQueueFamilyIndex(QueueType::GRAPHICS);
+            auto           pool      = std::make_unique<VulkanCommandPool>(
+                dev, gfxFamily, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+            if (!pool->Init()) {
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Failed to create Vulkan readback command pool"};
+            }
+            CommandBuffer *cmdBuf = pool->Allocate();
+            if (!cmdBuf) {
+                return FrameError{FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate Vulkan readback command buffer"};
+            }
+            owner.readbackPool      = std::move(pool);
+            owner.readbackCmd       = cmdBuf;
+            owner.readbackPoolDirty = false;
+        } else if (owner.readbackPoolDirty) {
+            if (const VkResult resetRes = fn.vkResetCommandPool(dev.GetNativeHandle(), owner.readbackPool->GetNativeHandle(), 0u);
+                resetRes != VK_SUCCESS) {
+                return VulkanFrameError(resetRes, FrameErrorCode::ENCODE_FAILED);
+            }
+            owner.readbackPoolDirty = false;
+        }
+        if (!owner.readbackCmd) {
+            return FrameError{FrameErrorCode::INVALID_STATE, "Vulkan readback command buffer unavailable"};
+        }
+        owner.readbackPoolDirty = true;
+
+        const VkCommandBuffer    cmd = static_cast<VulkanCommandBuffer *>(owner.readbackCmd)->GetNativeHandle();
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (const VkResult begun = fn.vkBeginCommandBuffer(cmd, &begin); begun != VK_SUCCESS) {
+            return VulkanFrameError(begun, FrameErrorCode::ENCODE_FAILED);
+        }
+
+        struct ReadbackImageTransition {
+            VkImage            image          = VK_NULL_HANDLE;
+            VkImageAspectFlags aspect         = VK_IMAGE_ASPECT_COLOR_BIT;
+            uint32_t           mipLevel       = 0;
+            uint32_t           arrayLayer     = 0;
+            VkImageLayout      originalLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        };
+
+        SmallVector<VkBufferMemoryBarrier2, 8>  preBufBarriers;
+        SmallVector<VkImageMemoryBarrier2, 8>   preImgBarriers;
+        SmallVector<ReadbackImageTransition, 8> imageTransitions;
+
+        for (const auto &copy : copies) {
+            if (copy.kind == ReadbackKind::BUFFER) {
+                VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+                bb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                                  (copy.knownBufferState == CopyBufferState::HOST_WRITE ? VK_PIPELINE_STAGE_2_HOST_BIT : VK_PIPELINE_STAGE_2_NONE);
+                bb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT |
+                                   (copy.knownBufferState == CopyBufferState::HOST_WRITE ? VK_ACCESS_2_HOST_WRITE_BIT : VK_ACCESS_2_NONE);
+                bb.dstStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT;
+                bb.dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT;
+                bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bb.buffer              = static_cast<VulkanBuffer *>(copy.srcBuffer)->GetNativeHandle();
+                bb.offset              = copy.srcOffset;
+                bb.size                = copy.byteSize;
+                preBufBarriers.push_back(bb);
+            } else {
+                auto                  *vkImg         = static_cast<VulkanImage *>(copy.srcImage);
+                const VkImage          nativeImg     = vkImg->GetNativeHandle();
+                const VkImageAspectFlags barrierAspect = InferImageAspectFlags(vkImg->GetVkFormat(), false);
+                const VkImageLayout    oldLayout     = FromImageLayout(copy.knownImageLayout);
+
+                bool alreadyTransitioned = false;
+                for (const auto &tr : imageTransitions) {
+                    if (tr.image == nativeImg && tr.mipLevel == copy.mipLevel && tr.arrayLayer == copy.arrayLayer) {
+                        alreadyTransitioned = true;
+                        break;
+                    }
+                }
+                if (!alreadyTransitioned) {
+                    imageTransitions.push_back({nativeImg, barrierAspect, copy.mipLevel, copy.arrayLayer, oldLayout});
+                    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    ib.srcStageMask        = (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                                                                       : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    ib.srcAccessMask       = (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_ACCESS_2_NONE : VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    ib.dstStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    ib.dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    ib.oldLayout           = oldLayout;
+                    ib.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    ib.image               = nativeImg;
+                    ib.subresourceRange    = {barrierAspect, copy.mipLevel, 1u, copy.arrayLayer, 1u};
+                    preImgBarriers.push_back(ib);
+                }
+            }
+        }
+
+        if (!preBufBarriers.empty() || !preImgBarriers.empty()) {
+            VkDependencyInfo preDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            preDep.bufferMemoryBarrierCount = static_cast<uint32_t>(preBufBarriers.size());
+            preDep.pBufferMemoryBarriers    = preBufBarriers.empty() ? nullptr : preBufBarriers.data();
+            preDep.imageMemoryBarrierCount  = static_cast<uint32_t>(preImgBarriers.size());
+            preDep.pImageMemoryBarriers     = preImgBarriers.empty() ? nullptr : preImgBarriers.data();
+            VulkanSync::CmdPipelineBarrier(dev, cmd, preDep);
+        }
+
+        for (const auto &copy : copies) {
+            const VkBuffer dstBuf = static_cast<VulkanBuffer *>(copy.dstStaging)->GetNativeHandle();
+            if (copy.kind == ReadbackKind::BUFFER) {
+                const VkBufferCopy region{copy.srcOffset, copy.dstOffset, copy.byteSize};
+                fn.vkCmdCopyBuffer(cmd, static_cast<VulkanBuffer *>(copy.srcBuffer)->GetNativeHandle(), dstBuf, 1u, &region);
+            } else {
+                auto             *vkImg = static_cast<VulkanImage *>(copy.srcImage);
+                VkBufferImageCopy region{};
+                region.bufferOffset      = copy.dstOffset;
+                region.bufferRowLength   = copy.rowTexels;
+                region.bufferImageHeight = 0u;
+                region.imageSubresource.aspectMask =
+                    copy.imageAspect ? FromAspectFlags(copy.imageAspect) : InferImageAspectFlags(vkImg->GetVkFormat(), true);
+                region.imageSubresource.mipLevel       = copy.mipLevel;
+                region.imageSubresource.baseArrayLayer = copy.arrayLayer;
+                region.imageSubresource.layerCount     = 1u;
+                region.imageOffset                     = {0, 0, 0};
+                region.imageExtent                     = {copy.imageExtent.width, copy.imageExtent.height, copy.imageExtent.depth};
+                fn.vkCmdCopyImageToBuffer(cmd, vkImg->GetNativeHandle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstBuf, 1u, &region);
+            }
+        }
+
+        SmallVector<VkBufferMemoryBarrier2, 8> postBufBarriers;
+        SmallVector<VkImageMemoryBarrier2, 8>  postImgBarriers;
+
+        for (const auto &copy : copies) {
+            VkBufferMemoryBarrier2 dstBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            dstBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT;
+            dstBarrier.srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            dstBarrier.dstStageMask        = VK_PIPELINE_STAGE_2_HOST_BIT;
+            dstBarrier.dstAccessMask       = VK_ACCESS_2_HOST_READ_BIT;
+            dstBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            dstBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            dstBarrier.buffer              = static_cast<VulkanBuffer *>(copy.dstStaging)->GetNativeHandle();
+            dstBarrier.offset              = copy.dstOffset;
+            dstBarrier.size                = copy.byteSize;
+            postBufBarriers.push_back(dstBarrier);
+
+            if (copy.kind == ReadbackKind::BUFFER) {
+                VkBufferMemoryBarrier2 srcBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+                srcBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_COPY_BIT;
+                srcBarrier.srcAccessMask       = VK_ACCESS_2_NONE;
+                srcBarrier.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                srcBarrier.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                srcBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                srcBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                srcBarrier.buffer              = static_cast<VulkanBuffer *>(copy.srcBuffer)->GetNativeHandle();
+                srcBarrier.offset              = copy.srcOffset;
+                srcBarrier.size                = copy.byteSize;
+                postBufBarriers.push_back(srcBarrier);
+            }
+        }
+
+        for (const auto &tr : imageTransitions) {
+            if (tr.originalLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                continue;
+            }
+            VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask  = VK_PIPELINE_STAGE_2_COPY_BIT;
+            ib.srcAccessMask = VK_ACCESS_2_NONE;
+            if (tr.originalLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                ib.dstStageMask  = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                ib.dstAccessMask = VK_ACCESS_2_NONE;
+            } else {
+                ib.dstStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            }
+            ib.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.newLayout           = tr.originalLayout;
+            ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image               = tr.image;
+            ib.subresourceRange    = {tr.aspect, tr.mipLevel, 1u, tr.arrayLayer, 1u};
+            postImgBarriers.push_back(ib);
+        }
+
+        if (!postBufBarriers.empty() || !postImgBarriers.empty()) {
+            VkDependencyInfo postDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            postDep.bufferMemoryBarrierCount = static_cast<uint32_t>(postBufBarriers.size());
+            postDep.pBufferMemoryBarriers    = postBufBarriers.empty() ? nullptr : postBufBarriers.data();
+            postDep.imageMemoryBarrierCount  = static_cast<uint32_t>(postImgBarriers.size());
+            postDep.pImageMemoryBarriers     = postImgBarriers.empty() ? nullptr : postImgBarriers.data();
+            VulkanSync::CmdPipelineBarrier(dev, cmd, postDep);
+        }
+
+        if (const VkResult ended = fn.vkEndCommandBuffer(cmd); ended != VK_SUCCESS) {
+            return VulkanFrameError(ended, FrameErrorCode::ENCODE_FAILED);
+        }
+
+        outCommandBuffer = owner.readbackCmd;
+        return FrameOperationComplete{};
     }
 
     FrameRecordResult VulkanFrameContext::RecordPrimary(EncodingSession &session, uint32_t encodeWorkers)
@@ -840,8 +1009,8 @@ namespace sky::aurora {
             inputs.telemetry.bindingGroupCacheHits   = plan.bindingGroupCacheHits;
             inputs.telemetry.bindingGroupCacheMisses = plan.bindingGroupCacheMisses;
             inputs.telemetry.nativeObjectsCreated    = plan.nativeObjectsCreated + owner.encodeNativeCreated;
-            inputs.telemetry.uploadPayloadBytes      = owner.uploadPayloadBytes;
-            inputs.telemetry.uploadCopyBytes         = owner.uploadCopyBytes;
+            inputs.telemetry.uploadPayloadBytes      = GetSlotUploadPayloadBytes(slotIdx);
+            inputs.telemetry.uploadCopyBytes         = GetSlotUploadCopyBytes(slotIdx);
             inputs.telemetry.ringHighWaterBytes      = GetUploadRingHighWaterBytes();
         }
         inputs.payload = std::make_shared<VulkanFramePayload>(
@@ -1017,7 +1186,7 @@ namespace sky::aurora {
             begin.flags       = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             bool recordedQfot = false;
             if (fn.vkBeginCommandBuffer(acqCmd, &begin) == VK_SUCCESS) {
-                RecordQfotAcquireBarrier(dev, acqCmd, transferFamily, gfxFamily, owner.stagedUploadSync.bufAcquires,
+                RecordVulkanQfotAcquires(dev, acqCmd, transferFamily, gfxFamily, owner.stagedUploadSync.bufAcquires,
                                          owner.stagedUploadSync.imgAcquires);
                 if (fn.vkEndCommandBuffer(acqCmd) == VK_SUCCESS) {
                     submission.commandBuffers.insert(submission.commandBuffers.begin(), owner.qfotAcquireCmd);

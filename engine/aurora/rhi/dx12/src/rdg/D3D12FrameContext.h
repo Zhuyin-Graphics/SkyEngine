@@ -73,11 +73,14 @@ namespace sky::aurora {
     // Single-owner, lock-free DX12 IFrameContext with dedicated 64-bit timeline fence and ParallelLanes.
     class D3D12FrameContext final : public RhiFrameContextBase {
     public:
+        struct ScratchSlice {
+            BufferPtr buffer;
+            uint64_t  offset = 0;
+            uint64_t  size   = 0;
+        };
+
         D3D12FrameContext(D3D12Device &device, D3D12RenderBackend &backend, TimelineId timelineId) noexcept;
         ~D3D12FrameContext() override;
-
-        std::variant<FrameError, BackendUploadSlice>
-        AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment = 256) noexcept override;
 
         D3D12Device        &GetD3D12Device() noexcept;
         D3D12RenderBackend &GetD3D12Backend() noexcept;
@@ -86,6 +89,10 @@ namespace sky::aurora {
         D3D12DescriptorAllocation AllocateDescriptors(BackendFrameSlot slot, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count);
         std::variant<FrameError, D3D12SamplerTableAllocation>
         AcquireSamplerTable(BackendFrameSlot slot, std::span<const D3D12_SAMPLER_DESC> descs);
+        std::variant<FrameError, ScratchSlice> AllocateScratchBuffer(BackendFrameSlot slot, uint64_t size, uint64_t alignment = 256) noexcept;
+        uint64_t                               GetScratchCursor(BackendFrameSlot slot) const noexcept;
+        void                                   RestoreScratchCursor(BackendFrameSlot slot, uint64_t cursor) noexcept;
+        uint64_t                               GetScratchBudgetBytes() const noexcept;
         std::variant<FrameError, ScratchSlice> AllocateCopyScratch(BackendFrameSlot slot, uint64_t size);
 
         uint32_t                           GetPlannedParallelWorkers() const noexcept;
@@ -102,7 +109,12 @@ namespace sky::aurora {
         std::optional<FrameError> OnRollbackCompileTransaction(BackendFrameSlot slot) noexcept override;
         BackendCompileResult      OnCompileGraph(BackendFrameSlot                        slot,
                                                  std::shared_ptr<const FrozenFrameGraph> graph,
-                                                 const ResolvedFrameGraphHandles        &resolved) override;
+                                                 const ResolvedFrameGraphHandles        &resolved,
+                                                 const FrameGraphAnalysis               &analysis) override;
+        FrameOperationResult      OnRecordReadbacks(uint32_t                              slotIndex,
+                                                    std::span<const PreparedReadbackCopy> copies,
+                                                    CommandBufferPtr                     &outCommandBuffer,
+                                                    std::vector<RefObject *>             &extraPins) noexcept override;
         FrameDispatchResult       OnDispatchEncode(std::unique_ptr<BackendCompiledFrame> &compiled,
                                                    const RenderWorkerPool                *workerPool) noexcept override;
         FrameCollectResult        OnPollEncode(const EncodingTicket &ticket) noexcept override;

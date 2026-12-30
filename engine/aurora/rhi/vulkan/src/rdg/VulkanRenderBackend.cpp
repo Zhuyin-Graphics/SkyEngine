@@ -21,9 +21,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace sky::aurora {
@@ -53,69 +51,17 @@ namespace sky::aurora {
             std::vector<BufferPtr> pinnedBuffers;
             std::vector<ImagePtr>  pinnedImages;
         };
-
-        void RecordQfotAcquires(const VulkanDevice                         &device,
-                                VkCommandBuffer                             cmd,
-                                uint32_t                                    transferFamily,
-                                uint32_t                                    gfxFamily,
-                                std::span<const VulkanPendingBufferAcquire> bufAcquires,
-                                std::span<const VulkanPendingImageAcquire>  imgAcquires) noexcept
-        {
-            std::vector<VkBufferMemoryBarrier2> bbs;
-            std::vector<VkImageMemoryBarrier2>  ibs;
-            bbs.reserve(bufAcquires.size());
-            ibs.reserve(imgAcquires.size());
-            for (const auto &ba : bufAcquires) {
-                VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
-                bb.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
-                bb.srcAccessMask       = VK_ACCESS_2_NONE;
-                bb.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                bb.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-                bb.srcQueueFamilyIndex = transferFamily;
-                bb.dstQueueFamilyIndex = gfxFamily;
-                bb.buffer              = static_cast<VulkanBuffer *>(ba.buffer.Get())->GetNativeHandle();
-                bb.offset              = ba.offset;
-                bb.size                = ba.size;
-                bbs.push_back(bb);
-            }
-            for (const auto &ia : imgAcquires) {
-                VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-                ib.srcStageMask        = VK_PIPELINE_STAGE_2_NONE;
-                ib.srcAccessMask       = VK_ACCESS_2_NONE;
-                ib.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                ib.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-                ib.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                ib.newLayout           = ia.newLayout;
-                ib.srcQueueFamilyIndex = transferFamily;
-                ib.dstQueueFamilyIndex = gfxFamily;
-                ib.image               = static_cast<VulkanImage *>(ia.image.Get())->GetNativeHandle();
-                ib.subresourceRange    = {ia.aspect, ia.mipLevel, 1, ia.arrayLayer, 1};
-                ibs.push_back(ib);
-            }
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.bufferMemoryBarrierCount = static_cast<uint32_t>(bbs.size());
-            dep.pBufferMemoryBarriers    = bbs.data();
-            dep.imageMemoryBarrierCount  = static_cast<uint32_t>(ibs.size());
-            dep.pImageMemoryBarriers     = ibs.data();
-            VulkanSync::CmdPipelineBarrier(device, cmd, dep);
-        }
     } // namespace
 
     struct VulkanRenderBackend::State {
-        RenderBackendInit initInfo;
-        uint64_t          timestampMask   = 0;
-        double            timestampPeriod = 0;
+        uint64_t timestampMask   = 0;
+        double   timestampPeriod = 0;
 
         // Region 2 persistent BindingGroupCache (VkDescriptorPool with FREE_DESCRIPTOR_SET_BIT).
         std::mutex                         r2DescPoolMutex;
         VkDescriptorPool                   r2DescPool          = VK_NULL_HANDLE;
         uint32_t                           r2DescAllocatedSets = 0u;
         BindingGroupCache<VkDescriptorSet> r2DescSetCache{8192u};
-
-        // Generational handles for per-context internal upload ring pages excluded from Region 2 caching.
-        mutable std::shared_mutex                                            internalUploadPagesMutex;
-        std::unordered_set<BufferHandle, BackendHandleHash<BufferHandleTag>> internalUploadPages;
-        std::atomic_uint32_t                                                 internalUploadPageCount{0u};
 
         // Device upload pools (reused under uploadSubmitMutex) and native timeline completion waiter.
         std::vector<UploadCommandSlot> copyUploadSlots;
@@ -254,8 +200,6 @@ namespace sky::aurora {
 
     bool VulkanRenderBackend::InitBackend(const RenderBackendInit &init)
     {
-        state->initInfo = init;
-
         // Populate AdapterInfo from Vulkan physical device properties and VRAM heaps.
         {
             const auto                &instFn = device.GetVulkanInstance().GetInstanceFn();
@@ -282,21 +226,16 @@ namespace sky::aurora {
             adapter.dedicatedVideoMemory = vram;
         }
 
-        // Populate Vulkan 1.2 capability fields on BackendCapabilities.
+        // Populate Vulkan 1.2 capability fields on BackendCapabilities; RhiRenderBackendBase::InitBase applies forceDisable* overrides.
         {
             auto      &caps                  = MutableCapabilities();
-            const bool depthResolveSupported = device.IsDepthStencilResolveEnabled() && !init.forceDisableDepthStencilResolve;
+            const bool depthResolveSupported = device.IsDepthStencilResolveEnabled();
             caps.supportsDepthStencilResolve   = depthResolveSupported;
             caps.supportedDepthResolveModeMask = depthResolveSupported ? device.GetSupportedDepthResolveModeMask() : 0u;
             caps.supportsTransferQueue         = device.HasDedicatedTransferQueue() && device.GetQueue(QueueType::TRANSFER) != nullptr;
             caps.supportsTileLocalRead         = device.GetCapability().supportsTileLocalRead;
             caps.supportsDepthTileLocalRead    = device.GetCapability().supportsDepthTileLocalRead;
             caps.supportsResidencySet          = false;
-            if (init.forceDisableBindless) {
-                caps.bindless             = BindlessCapability::NONE;
-                caps.maxBindlessResources = 0;
-                caps.maxBindlessSamplers  = 0;
-            }
         }
 
         // Cache graphics queue timestamp resolution.
@@ -445,26 +384,6 @@ namespace sky::aurora {
         return true;
     }
 
-    void VulkanRenderBackend::RegisterInternalUploadPageHandle(BufferHandle handle) noexcept
-    {
-        if (!handle.IsValid()) {
-            return;
-        }
-        std::unique_lock lock(state->internalUploadPagesMutex);
-        std::erase_if(state->internalUploadPages, [this](const BufferHandle &h) { return !GetBufferDesc(h).has_value(); });
-        state->internalUploadPages.insert(handle);
-        state->internalUploadPageCount.store(static_cast<uint32_t>(state->internalUploadPages.size()), std::memory_order_release);
-    }
-
-    bool VulkanRenderBackend::IsInternalUploadPage(BufferHandle handle) const noexcept
-    {
-        if (!handle.IsValid() || state->internalUploadPageCount.load(std::memory_order_acquire) == 0u) {
-            return false;
-        }
-        std::shared_lock lock(state->internalUploadPagesMutex);
-        return state->internalUploadPages.contains(handle);
-    }
-
     std::variant<FrameError, ImageHandle> VulkanRenderBackend::CreateImage(const BackendImageDesc &desc) noexcept
     {
         if (IsDeviceLostFlag()) {
@@ -507,28 +426,20 @@ namespace sky::aurora {
         return RhiRenderBackendBase::CreateImage(desc);
     }
 
-    FrameOperationResult VulkanRenderBackend::UnregisterBindless(BindlessHandle handle) noexcept
+    FrameOperationResult VulkanRenderBackend::OnBeginRetireBindless(BindlessHandle handle) noexcept
     {
-        if (!IsBindlessEnabled()) {
-            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless is disabled on this Vulkan backend"};
-        }
         auto *bindless = device.GetBindlessTable();
         if (!bindless) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table unavailable"};
         }
-        auto res = bindless->BeginRetire(handle);
-        if (std::holds_alternative<FrameError>(res)) {
-            return res;
-        }
-        auto retire = CaptureRetireSet();
-        if (IsRetired(retire)) {
+        return bindless->BeginRetire(handle);
+    }
+
+    void VulkanRenderBackend::OnFinishRetireBindless(BindlessHandle handle) noexcept
+    {
+        if (auto *bindless = device.GetBindlessTable()) {
             bindless->FinishRetire(handle.kind, handle.index);
-        } else {
-            EnqueueRetire(std::move(retire), [bindless, kind = handle.kind, index = handle.index]() {
-                bindless->FinishRetire(kind, index);
-            });
         }
-        return FrameOperationComplete{};
     }
 
     uint64_t VulkanRenderBackend::GetTimestampMask() const noexcept
@@ -543,7 +454,7 @@ namespace sky::aurora {
 
     bool VulkanRenderBackend::IsBindlessEnabled() const noexcept
     {
-        return !state->initInfo.forceDisableBindless && GetCapabilities().bindless != BindlessCapability::NONE;
+        return GetCapabilities().bindless != BindlessCapability::NONE;
     }
 
     uint32_t VulkanRenderBackend::GetPlannedParallelWorkers() const noexcept
@@ -870,7 +781,8 @@ namespace sky::aurora {
                     state->RestorePendingAcquiresLocked(preBufAcquires, preImgAcquires);
                     return VulkanFrameError(r, FrameErrorCode::ENCODE_FAILED);
                 }
-                RecordQfotAcquires(device, qfotNative, device.GetQueueFamilyIndex(QueueType::TRANSFER), gfxFamily, preBufAcquires, preImgAcquires);
+                RecordVulkanQfotAcquires(device, qfotNative, device.GetQueueFamilyIndex(QueueType::TRANSFER), gfxFamily, preBufAcquires,
+                                         preImgAcquires);
                 if (const VkResult r = fn.vkEndCommandBuffer(qfotNative); r != VK_SUCCESS) {
                     std::lock_guard qlock(state->qfotListMutex);
                     state->RestorePendingAcquiresLocked(preBufAcquires, preImgAcquires);

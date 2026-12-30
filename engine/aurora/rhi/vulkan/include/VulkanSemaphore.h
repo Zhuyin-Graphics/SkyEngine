@@ -22,9 +22,7 @@ namespace sky::aurora {
         {
             return type;
         }
-        void     Signal(uint64_t value) override;
-        bool     Wait(uint64_t value, uint64_t timeoutNs) override;
-        uint64_t GetCurrentValue() const override;
+        void Signal(uint64_t value) override;
 
         VkSemaphore GetNativeHandle() const
         {

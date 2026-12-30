@@ -97,7 +97,6 @@ namespace {
             if (GetParam().hideFeature)
                 EXPECT_FALSE(native.IsDynamicRenderingSupported());
             RenderBackendInit backendInit{};
-            backendInit.inflightFrames = 2;
             auto backendResult = device->CreateRenderBackend(backendInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
             renderBackend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));

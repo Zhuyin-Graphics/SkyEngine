@@ -36,15 +36,10 @@ namespace sky::aurora {
         PresentationResult     TryResize(uint32_t width, uint32_t height) noexcept override;
         PresentationResult     TryClose() noexcept override;
 
-        uint32_t    AcquireNextImage(Semaphore *signalSema, Fence *fence, uint64_t timeoutNs) override;
-        void        Present(uint32_t imageIndex, uint32_t numWaitSemas, Semaphore *const *waitSemas) override;
-        void        Resize(uint32_t width, uint32_t height) override;
-        Image*      GetImage(uint32_t index) const override;
+        Image      *GetImage(uint32_t index) const override;
         uint32_t    GetImageCount() const override { return static_cast<uint32_t>(images.size()); }
         PixelFormat GetFormat() const override { return pixelFormat; }
         Extent2D    GetExtent() const override { return extent; }
-        SwapChainStatus GetStatus() const override;
-        Extent2D    GetSurfaceSize() const override;
 
     private:
         struct PresentationFrame {
@@ -56,8 +51,6 @@ namespace sky::aurora {
         };
         std::vector<PresentationFrame> presentationFrames;
         uint64_t                       presentationSerial = 0;
-        bool                           checkedProtocol    = false;
-        bool                           directProtocol     = false;
         void DestroySwapchain();
 
         D3D12Device              &device;

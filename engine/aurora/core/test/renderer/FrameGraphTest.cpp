@@ -29,12 +29,13 @@ namespace {
             if (!device)
                 return false;
             RenderBackendInit init{};
-            init.inflightFrames       = 2;
-            init.maxRecordingsPerSlot = 2;
             context = CreateTestBackend(*device, init);
             if (!context)
                 return false;
-            frameContext = CreateTestFrameContext(*context, init);
+            FrameContextInit fcInit{};
+            fcInit.inflightFrames       = 2;
+            fcInit.maxRecordingsPerSlot = 2;
+            frameContext = CreateTestFrameContext(*context, fcInit);
             framePool    = CreateTestWorkerPool(2);
             return frameContext != nullptr && framePool != nullptr;
         }
@@ -166,11 +167,12 @@ TEST_P(CopyGraph, NamedCopiesProfileOnlyLiveWorkAndPreserveContents)
             ResetTestFrameContext(frameContext);
             context.reset();
             RenderBackendInit info{};
-            info.inflightFrames = 2;
-            info.gpuProfiling   = profiling;
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            FrameContextInit fcInfo{};
+            fcInfo.inflightFrames = 2;
+            fcInfo.gpuProfiling   = profiling;
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
             auto upload       = BufferOf(MemoryType::CPU_TO_GPU, BufferUsageFlagBit::TRANSFER_SRC);
             auto deviceBuffer = BufferOf(MemoryType::GPU_ONLY, BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST);
@@ -485,8 +487,11 @@ TEST_P(CopyGraph, NativeBeginFailureProducesFailedEncodingWithoutSubmission)
 TEST_P(CopyGraph, InvalidContextLimitsAndImageGraphAreRejected)
 {
     RenderBackendInit info{};
-    info.inflightFrames = 0;
+    info.maxFrameContexts = 0;
     EXPECT_TRUE(std::holds_alternative<FrameError>(device->CreateRenderBackend(info)));
+    FrameContextInit badCtx{};
+    badCtx.inflightFrames = 0;
+    EXPECT_TRUE(std::holds_alternative<FrameError>(context->CreateFrameContext(badCtx)));
     if (GetParam() == API::DX12) {
         FrameGraphData data;
         data.images.emplace_back();

@@ -22,7 +22,6 @@ namespace sky::aurora {
             return &ownerDevice;
         }
 
-        virtual void Submit(const SubmitInfo &info) = 0;
         // REJECTED guarantees no GPU enqueue.
         // Caller serializes queue access and supplies executable buffers, valid synchronization and live resources.
         virtual QueueSubmitResult TrySubmit(const SubmitInfo &) noexcept

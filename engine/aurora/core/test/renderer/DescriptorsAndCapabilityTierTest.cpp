@@ -1208,7 +1208,6 @@ TEST(DescriptorsAndCapabilityTierBlindTest, NativeVulkan12FallbackTierFullExecut
     ASSERT_NE(session->GetDevice(), nullptr);
 
     RenderBackendInit init{};
-    init.inflightFrames        = 2u;
     init.transientAliasingMode = TransientAliasingMode::HEAP;
     auto bkRes                 = session->GetDevice()->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(bkRes))
@@ -1576,7 +1575,6 @@ TEST(DescriptorsAndCapabilityTierBlindTest, NativeVulkanSteadyState100FramesBind
     auto session = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
 
     RenderBackendInit init{};
-    init.inflightFrames = 2u;
     auto bkRes          = session->GetDevice()->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(bkRes));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(bkRes));
@@ -1611,7 +1609,6 @@ TEST(DescriptorsAndCapabilityTierBlindTest, NativeDx12ForcedFallbackSuite)
     auto session = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
 
     RenderBackendInit init{};
-    init.inflightFrames                  = 2u;
     init.forceDisableBindless            = true;
     init.forceDisableDepthStencilResolve = true;
     init.uploadQueuePolicy               = UploadQueuePolicy::FORCE_GRAPHICS;
@@ -1810,13 +1807,16 @@ TEST(DescriptorsAndCapabilityTierBlindTest, NativeDx12SteadyState100FramesBindin
     auto session = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
 
     RenderBackendInit init{};
-    init.inflightFrames                    = 2u;
-    init.samplerDescriptors                = 512u;
     init.persistentSamplerTableDescriptors = 512u;
     auto bkRes                             = session->GetDevice()->CreateRenderBackend(init);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(bkRes));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(bkRes));
-    auto ctx     = CreateTestContext(*backend, 2u);
+    FrameContextInit fcInit{};
+    fcInit.inflightFrames              = 2u;
+    fcInit.transientSamplerDescriptors = 512u;
+    auto ctxRes                        = backend->CreateFrameContext(fcInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxRes));
+    auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxRes));
     ASSERT_NE(ctx, nullptr);
 
     const ShaderHandle matShader = CreateNativeRasterShader(*backend, kMaterialTexSource);

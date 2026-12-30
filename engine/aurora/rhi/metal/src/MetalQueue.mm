@@ -8,7 +8,6 @@
 #include <MetalDevice.h>
 #include <MetalSync.h>
 #include <aurora/rhi/SubmitInfo.h>
-#include <core/logger/Logger.h>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -30,13 +29,6 @@ namespace sky::aurora {
         }
     }
 
-    void MetalQueue::Submit(const SubmitInfo &info)
-    {
-        const auto result = TrySubmit(info);
-        if (result.status != QueueSubmitStatus::ACCEPTED)
-            LOG_E("AuroraMetal", "queue submission failed: %u (%lld)", static_cast<unsigned>(result.error.code), result.error.nativeCode);
-    }
-
     QueueSubmitResult MetalQueue::TrySubmit(const SubmitInfo &info) noexcept
     {
         @autoreleasepool {
@@ -44,10 +36,10 @@ namespace sky::aurora {
             if (!nativeQueue || (info.fence && info.fence->GetDevice() != &device))
                 return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
             for (const auto &wait : info.waitSemaphores)
-                if (!wait.semaphore || wait.semaphore->GetDevice() != &device)
+                if (!wait.semaphore || wait.semaphore->GetDevice() != &device || wait.semaphore->GetType() != SemaphoreType::TIMELINE)
                     return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
             for (const auto &signal : info.signalSemaphores)
-                if (!signal.semaphore || signal.semaphore->GetDevice() != &device)
+                if (!signal.semaphore || signal.semaphore->GetDevice() != &device || signal.semaphore->GetType() != SemaphoreType::TIMELINE)
                     return {QueueSubmitStatus::REJECTED, {GpuErrorCode::INVALID_ARGUMENT}};
             std::vector<id<MTLCommandBuffer>> commands;
             for (auto *command : info.commandBuffers) {
@@ -94,13 +86,12 @@ namespace sky::aurora {
             for (const auto &wait : info.waitSemaphores) {
                 auto *semaphore = static_cast<MetalSemaphore *>(wait.semaphore);
                 auto  event     = (__bridge id<MTLSharedEvent>)semaphore->GetSharedEvent();
-                [waits encodeWaitForEvent:event value:semaphore->GetType() == SemaphoreType::TIMELINE ? wait.value : semaphore->GetBinaryWaitValue()];
+                [waits encodeWaitForEvent:event value:wait.value];
             }
             for (const auto &signal : info.signalSemaphores) {
                 auto *semaphore = static_cast<MetalSemaphore *>(signal.semaphore);
                 auto  event     = (__bridge id<MTLSharedEvent>)semaphore->GetSharedEvent();
-                [last encodeSignalEvent:event
-                                  value:semaphore->GetType() == SemaphoreType::TIMELINE ? signal.value : semaphore->AdvanceBinarySignalValue()];
+                [last encodeSignalEvent:event value:signal.value];
             }
             auto drainCommitted = [&]() {
                 if (waits) {

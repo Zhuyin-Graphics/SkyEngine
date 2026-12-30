@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <aurora/rhi/Shader.h>
 #include <aurora/rhi/ShaderArtifact.h>
 #include <map>
 #include <numeric>
@@ -391,18 +390,11 @@ namespace sky::aurora {
         }
     } // namespace
 
-    ShaderParameterTransaction::ShaderParameterTransaction(const Shader &source, uint32_t targetSet, const ShaderParameterTransactionState &initial)
-        : reflection(source.GetReflection()), parameters(source.GetParameterTable()), shader(&source), set(targetSet), staged(initial)
-    {
-        if (!parameters.generation)
-            Fail("Parameter transaction requires an initialized shader parameter table");
-    }
-
     ShaderParameterTransaction::ShaderParameterTransaction(const ShaderReflection                &sourceReflection,
                                                            const ShaderParameterTable            &sourceParameters,
                                                            uint32_t                               targetSet,
                                                            const ShaderParameterTransactionState &initial)
-        : reflection(sourceReflection), parameters(sourceParameters), shader(nullptr), set(targetSet), staged(initial)
+        : reflection(sourceReflection), parameters(sourceParameters), set(targetSet), staged(initial)
     {
         if (!parameters.generation)
             Fail("Parameter transaction requires an initialized shader parameter table");
@@ -487,17 +479,10 @@ namespace sky::aurora {
             Fail("CPU block schema or byte range is incompatible");
             return {};
         }
-        if (entry->active && shader) {
-            if (!shader->GetUniformPlan(set, entry->binding, schema, error)) {
-                Fail("CPU block schema is incompatible");
-                return {};
-            }
-        } else {
-            UniformUploadPlan checked;
-            if (!BuildUniformUploadPlan(schema, *block, parameters.generation, checked, error)) {
-                Fail("CPU block schema is incompatible");
-                return {};
-            }
+        UniformUploadPlan checked;
+        if (!BuildUniformUploadPlan(schema, *block, parameters.generation, checked, error)) {
+            Fail("CPU block schema is incompatible");
+            return {};
         }
         if (!Touch(entry->binding, {}, true))
             return {};
@@ -537,10 +522,6 @@ namespace sky::aurora {
             staged.fields.erase(entry->binding);
         staged.resources[{entry->binding, arrayElement}] = {entry->binding, arrayElement, token, resource->type};
         return {ShaderParameterWriteStatus::SUCCESS};
-    }
-    bool ValidateShaderParameterState(const Shader &shader, uint32_t set, const ShaderParameterTransactionState &state, std::string &error)
-    {
-        return ValidateShaderParameterState(shader.GetReflection(), shader.GetParameterTable(), set, state, error);
     }
     bool ValidateShaderParameterState(const ShaderReflection                &reflection,
                                       const ShaderParameterTable            &parameters,
@@ -614,8 +595,7 @@ namespace sky::aurora {
                 std::vector<std::pair<std::string, ShaderDataValue>> values(fields.begin(), fields.end());
                 ShaderParameterUniformWrite                          uniform{
                                              .binding = resource.binding, .type = resource.type, .alignment = std::max(256u, block->alignment)};
-                const bool packed = shader ? shader->PackUniformData(set, resource.binding, values, uniform.bytes, error)
-                                           : (block != nullptr && PackShaderData(*block, values, uniform.bytes, error));
+                const bool packed = block != nullptr && PackShaderData(*block, values, uniform.bytes, error);
                 if (!packed)
                     return Fail("Uniform parameter encoding failed");
                 packet->uniforms.push_back(std::move(uniform));

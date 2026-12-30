@@ -6,12 +6,10 @@
 
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/SubmissionResult.h>
-#include <memory>
 
 namespace sky::aurora {
 
     class Device;
-    class BlitEncoder;
 
     class CommandBuffer {
     public:
@@ -26,21 +24,15 @@ namespace sky::aurora {
 
         virtual void Begin() = 0;
         virtual void End()   = 0;
-
-        // Emit a pipeline barrier. May be called between or within encoder
-        // record blocks; backends route accordingly.
-        virtual void PipelineBarrier(const BarrierInfo &info) = 0;
-
-        virtual std::unique_ptr<BlitEncoder> CreateBlitEncoder() = 0;
     };
+    using CommandBufferPtr = CommandBuffer *;
 
     class CommandPool {
     public:
         CommandPool()          = default;
         virtual ~CommandPool() = default;
 
-        virtual bool               Init()  = 0;
-        virtual void               Reset() = 0;
+        virtual bool               Init() = 0;
         virtual GpuOperationResult TryReset() noexcept
         {
             return {{GpuErrorCode::UNSUPPORTED}};

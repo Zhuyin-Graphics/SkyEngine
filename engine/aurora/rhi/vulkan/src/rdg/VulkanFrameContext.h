@@ -22,9 +22,6 @@ namespace sky::aurora {
         VulkanFrameContext(VulkanRenderBackend &backend, TimelineId timelineId) noexcept;
         ~VulkanFrameContext() override;
 
-        std::variant<FrameError, BackendUploadSlice>
-        AllocateFrameUpload(BackendFrameSlot slot, uint64_t size, uint64_t alignment = 256) noexcept override;
-
         VulkanRenderBackend &GetVulkanBackend() noexcept
         {
             return vkBackend;
@@ -54,7 +51,12 @@ namespace sky::aurora {
         std::optional<FrameError> OnRollbackCompileTransaction(BackendFrameSlot slot) noexcept override;
         BackendCompileResult      OnCompileGraph(BackendFrameSlot                        slot,
                                                  std::shared_ptr<const FrozenFrameGraph> graph,
-                                                 const ResolvedFrameGraphHandles        &resolved) override;
+                                                 const ResolvedFrameGraphHandles        &resolved,
+                                                 const FrameGraphAnalysis               &analysis) override;
+        FrameOperationResult      OnRecordReadbacks(uint32_t                              slotIndex,
+                                                    std::span<const PreparedReadbackCopy> copies,
+                                                    CommandBufferPtr                     &outCommandBuffer,
+                                                    std::vector<RefObject *>             &extraPins) noexcept override;
         FrameDispatchResult       OnDispatchEncode(std::unique_ptr<BackendCompiledFrame> &compiled,
                                                    const RenderWorkerPool                *workerPool) noexcept override;
         FrameCollectResult        OnPollEncode(const EncodingTicket &ticket) noexcept override;

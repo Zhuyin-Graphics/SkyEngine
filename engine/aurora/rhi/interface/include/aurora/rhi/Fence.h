@@ -27,10 +27,7 @@ namespace sky::aurora {
         Fence()           = default;
         ~Fence() override = default;
 
-        virtual void Wait()                      = 0;
-        virtual void Reset()                     = 0;
-        virtual bool IsSignaled()                = 0;
-        virtual bool WaitFor(uint64_t timeoutNs) = 0;
+        virtual void Wait() = 0;
 
         virtual FenceQueryResult Query() noexcept
         {
@@ -40,12 +37,6 @@ namespace sky::aurora {
         virtual GpuOperationResult TryReset() noexcept
         {
             return {{GpuErrorCode::UNSUPPORTED}};
-        }
-
-        void WaitAndReset()
-        {
-            Wait();
-            Reset();
         }
     };
 

@@ -753,7 +753,6 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     EXPECT_EQ(output->TryAcquireFrame(0).status, PresentationStatus::BUSY);
     EXPECT_EQ(output->TryResize(96, 64).status, PresentationStatus::BUSY);
     EXPECT_EQ(output->TryClose().status, PresentationStatus::BUSY);
-    EXPECT_EQ(output->AcquireNextImage(nullptr, nullptr, 0), INVALID_INDEX);
     for (const auto frame : frames) {
         EXPECT_EQ(output->TryPresentFrame(frame.serial, false).status, PresentationStatus::BUSY);
         EXPECT_EQ(output->RetireFrame(frame.serial, false).status, FenceStatus::FAILED);
@@ -765,7 +764,6 @@ TEST(RendererModule, MetalCheckedDrawableRetiresBeforeResizeAndClose)
     EXPECT_GT(frame.frame.serial, frames.back().serial);
     EXPECT_EQ(output->TryPresentFrame(frames.front().serial, true).status, PresentationStatus::FAILED);
     RenderBackendInit backendInit{};
-    backendInit.inflightFrames = 1;
     auto backendResult = device->CreateRenderBackend(backendInit);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(backendResult));
     auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(backendResult));

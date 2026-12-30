@@ -101,6 +101,28 @@ namespace sky::aurora {
             }
             return result;
         }
+        template <class Pred>
+        size_t EraseIf(Pred &&pred)
+        {
+            EntryList removed;
+            size_t    erasedCount = 0;
+            {
+                std::unique_lock lock(mutex);
+                for (auto it = entries.begin(); it != entries.end();) {
+                    auto next = std::next(it);
+                    if (pred(std::as_const(it->key), std::as_const(it->value))) {
+                        index.erase(&it->key);
+                        removed.splice(removed.end(), entries, it);
+                        ++erasedCount;
+                    }
+                    it = next;
+                }
+                evictions += erasedCount;
+            }
+            // Destroy evicted values strictly outside the cache lock.
+            removed.clear();
+            return erasedCount;
+        }
         void Clear()
         {
             EntryList removed;

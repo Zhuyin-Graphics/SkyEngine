@@ -12,10 +12,7 @@
 #include <VulkanSemaphore.h>
 #include <algorithm>
 #include <aurora/rhi/SubmitInfo.h>
-#include <core/logger/Logger.h>
 #include <vector>
-
-static const char *TAG = "AuroraVulkan";
 
 namespace sky::aurora {
 
@@ -25,13 +22,6 @@ namespace sky::aurora {
     }
 
     VulkanQueue::~VulkanQueue() = default;
-
-    void VulkanQueue::Submit(const SubmitInfo &info)
-    {
-        const auto result = TrySubmit(info);
-        if (result.status != QueueSubmitStatus::ACCEPTED)
-            LOG_E(TAG, "Queue submission failed: %lld", static_cast<long long>(result.error.nativeCode));
-    }
 
     QueueSubmitResult VulkanQueue::TrySubmit(const SubmitInfo &info) noexcept
     {

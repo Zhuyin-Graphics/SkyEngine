@@ -7,7 +7,6 @@
 #include "graph/FrameGraphBuilder.h"
 #include <D3D12Device.h>
 #include <d3d12sdklayers.h>
-#include <rdg/D3D12RenderBackend.h>
 
 namespace {
     VkResult allocationFault = VK_SUCCESS;
@@ -25,14 +24,14 @@ namespace {
                 ASSERT_TRUE(SUCCEEDED(static_cast<D3D12Device *>(device)->GetNativeHandle()->QueryInterface(IID_PPV_ARGS(&debug))));
                 debug->ClearStoredMessages();
             }
-            info.inflightFrames      = 2;
-            info.uploadPageBytes     = 4096;
-            info.maxUploadBytes      = 4096;
-            info.resourceDescriptors = 2;
-            info.samplerDescriptors  = 1;
-            info.descriptorSets      = 3;
-            info.renderTargets       = 2;
-            framePool                = CreateTestWorkerPool(2);
+            fcInfo.inflightFrames               = 2;
+            fcInfo.uploadRingBytes              = 4096;
+            fcInfo.maxUploadBytes               = 4096;
+            fcInfo.transientResourceDescriptors = 2;
+            fcInfo.transientSamplerDescriptors  = 1;
+            fcInfo.descriptorSets               = 3;
+            fcInfo.renderTargets                = 2;
+            framePool                           = CreateTestWorkerPool(2);
             ASSERT_TRUE(framePool);
             Reset();
         }
@@ -52,7 +51,7 @@ namespace {
             ResetTestFrameContext(frameContext);
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
         }
         BackendFrameSlot Begin()
@@ -71,22 +70,22 @@ namespace {
             ADD_FAILURE() << "AllocateFrameUpload failed";
             return {};
         }
-        std::variant<FrameError, uint64_t> Descriptor(BackendFrameSlot slot, bool sampler = false, bool forceRtv = false)
+        std::shared_ptr<const FrozenFrameGraph> ClearTargetsGraph(uint32_t passCount)
         {
-            if (GetParam() != 2) {
-                return FrameError{FrameErrorCode::UNSUPPORTED, "Direct descriptor allocation API is DX12-only"};
+            FrameGraphBuilder builder;
+            Image::Descriptor desc{};
+            desc.format      = PixelFormat::RGBA8_UNORM;
+            desc.extent      = {4, 4, 1};
+            desc.usage       = ImageUsageFlagBit::RENDER_TARGET;
+            const auto image = std::get<GraphImageHandle>(builder.CreateTransient(desc));
+            for (uint32_t i = 0; i < passCount; ++i) {
+                FrameRasterPass pass{};
+                pass.color      = image;
+                pass.load       = LoadOp::CLEAR;
+                pass.sideEffect = true;
+                EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(builder.Raster(pass)));
             }
-            const auto heapType = forceRtv  ? D3D12_DESCRIPTOR_HEAP_TYPE_RTV
-                                  : sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-                                            : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            auto       result   = static_cast<D3D12RenderBackend *>(context.get())->AllocateDescriptors(slot, heapType, 1);
-            if (auto *error = std::get_if<FrameError>(&result))
-                return *error;
-            const auto &range = std::get<D3D12FrameDescriptors>(result);
-            EXPECT_NE(range.cpu.ptr, 0u);
-            if (!forceRtv)
-                EXPECT_NE(range.gpu.ptr, 0u);
-            return forceRtv ? static_cast<uint64_t>(range.cpu.ptr) : range.gpu.ptr;
+            return std::get<std::shared_ptr<const FrozenFrameGraph>>(builder.Freeze());
         }
         BufferHandle Readback()
         {
@@ -144,6 +143,7 @@ namespace {
         }
         Device                                *device = nullptr;
         RenderBackendInit                      info;
+        FrameContextInit                       fcInfo;
         std::unique_ptr<IRenderBackend>        context;
         std::unique_ptr<IFrameContext>        frameContext;
         std::unique_ptr<TestRenderWorkerPool> framePool;
@@ -195,9 +195,6 @@ TEST_P(FrameAllocations, UploadOnlyGraphFreezesAllocationsAndOwnsCopiedPayload)
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
     auto plan = std::move(std::get<std::unique_ptr<BackendCompiledFrame>>(compiled));
     EXPECT_EQ(std::get<FrameError>(frameContext->AllocateFrameUpload(slot, data.size(), 16)).code, FrameErrorCode::INVALID_STATE);
-    if (GetParam() == 2) {
-        EXPECT_EQ(std::get<FrameError>(Descriptor(slot)).code, FrameErrorCode::INVALID_STATE);
-    }
     auto dispatched = frameContext->Dispatch(plan, WorkerPoolView(framePool));
     ASSERT_TRUE(std::holds_alternative<EncodingTicket>(dispatched));
     auto       ticket    = std::get<EncodingTicket>(dispatched);
@@ -225,7 +222,6 @@ TEST_P(FrameAllocations, TwoInflightSlotsSurviveEmptyAndSkippedOutputs)
     std::array<BufferHandle, 2>       readbacks;
     std::array<BackendUploadSlice, 2> slices;
     std::array<BackendFrameSlot, 2>   slots;
-    std::array<uint64_t, 2>           descriptors{};
     std::array<std::byte, 64>         data;
     // Hold fence queries PENDING while verifying two simultaneously in-flight slots.
     std::function<void()> restoreFence;
@@ -264,11 +260,6 @@ TEST_P(FrameAllocations, TwoInflightSlotsSurviveEmptyAndSkippedOutputs)
         slices[frame]    = Write(slot, data);
         readbacks[frame] = Readback();
         ASSERT_TRUE(slices[frame].buffer.IsValid() && readbacks[frame].IsValid());
-        if (GetParam() == 2) {
-            auto allocated = Descriptor(slot);
-            ASSERT_TRUE(std::holds_alternative<uint64_t>(allocated));
-            descriptors[frame] = std::get<uint64_t>(allocated);
-        }
         auto recording     = RecordCopy(slot, slices[frame], readbacks[frame]);
         ASSERT_TRUE(recording);
         ReadbackRequest rbReq = MakeBufferReadback(readbacks[frame], 64, 0, frame + 1);
@@ -292,9 +283,6 @@ TEST_P(FrameAllocations, TwoInflightSlotsSurviveEmptyAndSkippedOutputs)
     }
     EXPECT_TRUE(slices[0].buffer != slices[1].buffer || slices[0].offset + slices[0].size <= slices[1].offset ||
                 slices[1].offset + slices[1].size <= slices[0].offset);
-    if (GetParam() == 2) {
-        EXPECT_NE(descriptors[0], descriptors[1]);
-    }
     EXPECT_TRUE(std::holds_alternative<FrameBusy>(frameContext->BeginSlot()));
     std::array<FrameCompletion, 2> pending;
     EXPECT_EQ(frameContext->PollCompleted(pending), 0u);
@@ -316,31 +304,33 @@ TEST_P(FrameAllocations, TwoInflightSlotsSurviveEmptyAndSkippedOutputs)
     EXPECT_GT(reused.generation, slots[reused.slot].generation);
     EXPECT_TRUE(std::holds_alternative<FrameError>(frameContext->AllocateFrameUpload(slots[reused.slot], data.size(), 16)));
     EXPECT_EQ(Write(reused, data).offset, 0u);
-    if (GetParam() == 2) {
-        EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(reused)));
-    }
     EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(frameContext->Discard(reused)));
 }
 
 TEST_P(FrameAllocations, DescriptorBudgetsResetOnlyWithANewLease)
 {
     if (GetParam() != 2) {
-        GTEST_SKIP() << "Direct descriptor allocation API is DX12-only";
+        GTEST_SKIP() << "RTV descriptor heap budget contract is DX12-only";
     }
-    info.inflightFrames = 1;
+    fcInfo.inflightFrames = 1;
     Reset();
+    const auto       overBudget = ClearTargetsGraph(3);
+    const auto       exact      = ClearTargetsGraph(2);
     BackendFrameSlot previous;
     for (uint32_t round = 0; round < 3; ++round) {
         auto slot = Begin();
         EXPECT_GT(slot.generation, previous.generation);
-        if (previous.generation)
-            EXPECT_EQ(std::get<FrameError>(Descriptor(previous)).code, FrameErrorCode::STALE_LEASE);
-        auto first = Descriptor(slot), second = Descriptor(slot);
-        ASSERT_TRUE(std::holds_alternative<uint64_t>(first) && std::holds_alternative<uint64_t>(second));
-        EXPECT_NE(std::get<uint64_t>(first), std::get<uint64_t>(second));
-        EXPECT_EQ(std::get<FrameError>(Descriptor(slot)).code, FrameErrorCode::OUT_OF_MEMORY);
-        EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, true)));
-        EXPECT_EQ(std::get<FrameError>(Descriptor(slot, true)).code, FrameErrorCode::OUT_OF_MEMORY);
+        if (previous.generation) {
+            auto stale = frameContext->Compile(previous, exact);
+            ASSERT_TRUE(std::holds_alternative<FrameError>(stale));
+            EXPECT_EQ(std::get<FrameError>(stale).code, FrameErrorCode::STALE_LEASE);
+        }
+        auto oom = frameContext->Compile(slot, overBudget);
+        ASSERT_TRUE(std::holds_alternative<FrameError>(oom));
+        EXPECT_EQ(std::get<FrameError>(oom).code, FrameErrorCode::OUT_OF_MEMORY);
+        auto compiled = frameContext->Compile(slot, exact);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        std::get<std::unique_ptr<BackendCompiledFrame>>(compiled).reset();
         EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(frameContext->Discard(slot)));
         previous = slot;
     }
@@ -351,33 +341,39 @@ INSTANTIATE_TEST_SUITE_P(NativeModes, FrameAllocations, testing::Values(0u, 2u))
 TEST_P(FrameAllocations, NativeDescriptorFailuresPreserveBudgetsAndCloseLostContexts)
 {
     if (GetParam() != 2) {
-        GTEST_SKIP() << "Direct descriptor allocation API is DX12-only";
+        GTEST_SKIP() << "Native descriptor heap fault injection is DX12-only";
     }
-    info.inflightFrames = 1;
-    // On SM6.6+ DX12, CBV_SRV_UAV uses the pre-allocated unified bindless heap while RTV heaps are created lazily.
-    const bool dxUseRtv = device->GetCapability().bindlessCapability == BindlessCapability::INDEX_HEAP;
+    fcInfo.inflightFrames = 1;
     for (bool lost : {false, true}) {
         Reset();
         const auto slot = Begin();
+        const auto one  = ClearTargetsGraph(1);
+        const auto two  = ClearTargetsGraph(2);
+        const auto three = ClearTargetsGraph(3);
         allocationFault = lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
         {
             auto      &fn    = const_cast<D3D12Functions &>(static_cast<D3D12Device *>(device)->GetFunctions());
             const auto saved = fn.createDescriptorHeap;
             Finally    restore{[&] { fn.createDescriptorHeap = saved; }};
             fn.createDescriptorHeap = FailHeapCreate;
-            const auto result       = Descriptor(slot, false, dxUseRtv);
+            const auto result       = frameContext->Compile(slot, one);
             ASSERT_TRUE(std::holds_alternative<FrameError>(result));
             const auto &error = std::get<FrameError>(result);
             EXPECT_EQ(error.cause.code, lost ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::OUT_OF_MEMORY);
             EXPECT_EQ(error.cause.nativeCode, lost ? DXGI_ERROR_DEVICE_REMOVED : E_OUTOFMEMORY);
         }
         if (!lost) {
-            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, false, dxUseRtv)));
-            EXPECT_TRUE(std::holds_alternative<uint64_t>(Descriptor(slot, false, dxUseRtv)));
-            EXPECT_EQ(std::get<FrameError>(Descriptor(slot, false, dxUseRtv)).code, FrameErrorCode::OUT_OF_MEMORY);
+            auto oom = frameContext->Compile(slot, three);
+            ASSERT_TRUE(std::holds_alternative<FrameError>(oom));
+            EXPECT_EQ(std::get<FrameError>(oom).code, FrameErrorCode::OUT_OF_MEMORY);
+            auto ok = frameContext->Compile(slot, two);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(ok));
+            std::get<std::unique_ptr<BackendCompiledFrame>>(ok).reset();
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(frameContext->Discard(slot)));
         } else {
-            EXPECT_EQ(std::get<FrameError>(Descriptor(slot, false, dxUseRtv)).code, FrameErrorCode::DEVICE_LOST);
+            auto again = frameContext->Compile(slot, one);
+            ASSERT_TRUE(std::holds_alternative<FrameError>(again));
+            EXPECT_EQ(std::get<FrameError>(again).code, FrameErrorCode::DEVICE_LOST);
             EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(frameContext->Discard(slot)));
             EXPECT_EQ(std::get<FrameError>(frameContext->BeginSlot()).code, FrameErrorCode::DEVICE_LOST);
         }

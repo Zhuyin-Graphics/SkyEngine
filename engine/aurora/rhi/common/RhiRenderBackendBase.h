@@ -119,13 +119,12 @@ namespace sky::aurora {
         TransientAliasingMode GetTransientAliasingMode() const noexcept override;
         void                  WaitIdle() noexcept override;
 
-        using ScratchSlice = RhiFrameContextBase::ScratchSlice;
-
         Device                  &GetDevice() noexcept;
         const Device            &GetDevice() const noexcept;
         const RenderBackendInit &GetInitInfo() const noexcept;
         TimelineRegistry        &GetTimelineRegistry() noexcept;
         const TimelineRegistry  &GetTimelineRegistry() const noexcept;
+        bool                     IsInternalUploadPage(BufferHandle handle) const noexcept;
 
     protected:
         // Derived native backend hooks.
@@ -141,6 +140,15 @@ namespace sky::aurora {
                                                          uint64_t                               uploadValue) noexcept = 0;
         virtual void                 OnWaitIdle() noexcept
         {
+        }
+        virtual FrameOperationResult OnBeginRetireBindless(BindlessHandle handle) noexcept
+        {
+            (void)handle;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Bindless unregistration is unsupported on this backend"};
+        }
+        virtual void OnFinishRetireBindless(BindlessHandle handle) noexcept
+        {
+            (void)handle;
         }
         virtual bool                  SetBackendTransientAliasingMode(TransientAliasingMode mode) noexcept;
         virtual TransientAliasingMode GetBackendTransientAliasingMode() const noexcept;

@@ -335,7 +335,7 @@ include("${ENGINE_ROOT}/cmake/functions.cmake")
 enable_testing()
 foreach(dependency Core Framework Content.Assets.Static
         Aurora.RHI.Interface Aurora.RHI.Data.Static Aurora.RHI.Static
-        Aurora.FrameBackend.Static Aurora.ShaderCompiler.Static
+        Aurora.FrameBackend.Static Aurora.FrameBackend.Mock.Static Aurora.ShaderCompiler.Static
         Physics.SoftBody.Interface Aurora.Cook)
     add_library(${dependency} INTERFACE)
 endforeach()

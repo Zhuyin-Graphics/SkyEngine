@@ -82,12 +82,6 @@ namespace sky::aurora {
             const auto found = resourceSetPlans.find(set);
             return found == resourceSetPlans.end() ? nullptr : &found->second;
         }
-        // slang MSL lowers push constants to a plain constant buffer at the
-        // highest [[buffer(N)]] slot (declare-last convention)
-        uint32_t GetPushConstantSlot() const
-        {
-            return pushConstantSlot;
-        }
         uint32_t GetPushConstantSlot(uint32_t stageIndex) const noexcept
         {
             return stageIndex < 3u ? pushConstantSlots[stageIndex] : UINT32_MAX;
@@ -113,7 +107,6 @@ namespace sky::aurora {
         ShaderReflection                                   reflection;
         std::unordered_map<uint32_t, MetalResourceSetPlan> resourceSetPlans;
         std::array<uint32_t, 3>                            pushConstantSlots = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
-        uint32_t                                           pushConstantSlot  = 0;
         uint32_t                                           bufferSlotCount   = 0;
         uint32_t                                           pushConstantSize  = 0;
     };

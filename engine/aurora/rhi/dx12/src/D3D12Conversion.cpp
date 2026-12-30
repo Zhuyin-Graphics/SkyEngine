@@ -236,26 +236,6 @@ namespace sky::aurora {
         return TOPO_TABLE[static_cast<uint32_t>(topo)];
     }
 
-    // Actual command-list topology (IASetPrimitiveTopology), distinct from the
-    // PSO's topology type.
-    static const D3D12_PRIMITIVE_TOPOLOGY TOPO_VALUE_TABLE[] = {
-        D3D_PRIMITIVE_TOPOLOGY_POINTLIST,     // POINT_LIST
-        D3D_PRIMITIVE_TOPOLOGY_LINELIST,      // LINE_LIST
-        D3D_PRIMITIVE_TOPOLOGY_LINESTRIP,     // LINE_STRIP
-        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,  // TRIANGLE_LIST
-        D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, // TRIANGLE_STRIP
-        D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN,   // TRIANGLE_FAN
-    };
-
-    D3D12_PRIMITIVE_TOPOLOGY FromPrimitiveTopologyValue(PrimitiveTopology topo)
-    {
-        const uint32_t idx = static_cast<uint32_t>(topo);
-        if (idx >= (sizeof(TOPO_VALUE_TABLE) / sizeof(TOPO_VALUE_TABLE[0]))) {
-            return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-        }
-        return TOPO_VALUE_TABLE[idx];
-    }
-
     // ---- PolygonMode ----
     D3D12_FILL_MODE FromPolygonMode(PolygonMode mode)
     {
@@ -272,31 +252,6 @@ namespace sky::aurora {
             return D3D12_CULL_MODE_FRONT;
         }
         return D3D12_CULL_MODE_NONE;
-    }
-
-    // ---- IndexType ----
-    DXGI_FORMAT FromIndexType(IndexType type)
-    {
-        return type == IndexType::U16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
-    }
-
-    // ---- ShaderStageFlags ----
-    D3D12_SHADER_VISIBILITY FromShaderStageFlags(const ShaderStageFlags &flags)
-    {
-        const auto gfx = ShaderStageFlagBit::VS | ShaderStageFlagBit::FS;
-        if (flags == ShaderStageFlagBit::VS) {
-            return D3D12_SHADER_VISIBILITY_VERTEX;
-        }
-        if (flags == ShaderStageFlagBit::FS) {
-            return D3D12_SHADER_VISIBILITY_PIXEL;
-        }
-        if (flags == ShaderStageFlagBit::MS) {
-            return D3D12_SHADER_VISIBILITY_MESH;
-        }
-        if (flags == ShaderStageFlagBit::TAS) {
-            return D3D12_SHADER_VISIBILITY_AMPLIFICATION;
-        }
-        return D3D12_SHADER_VISIBILITY_ALL;
     }
 
     // ---- StencilState ----
@@ -343,51 +298,6 @@ namespace sky::aurora {
             D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, // MIRROR_CLAMP_TO_EDGE
         };
         return TABLE[static_cast<uint32_t>(mode)];
-    }
-
-    // ---- access mask -> D3D12_RESOURCE_STATES ----
-    D3D12_RESOURCE_STATES ToD3D12States(const AccessFlags &flags)
-    {
-        D3D12_RESOURCE_STATES s = D3D12_RESOURCE_STATE_COMMON;
-
-        if (flags & AccessFlagBit::INDIRECT_BUFFER) {
-            s |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        }
-        if (flags & AccessFlagBit::INDEX_BUFFER) {
-            s |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
-        }
-        if (flags & AccessFlagBit::VERTEX_BUFFER) {
-            s |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-        }
-        if (flags & AccessFlagBit::CBV) {
-            s |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-        }
-        if (flags & AccessFlagBit::SRV) {
-            s |= (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        if (flags & AccessFlagBit::UAV) {
-            s |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        }
-        if (flags & AccessFlagBit::RTV) {
-            s |= D3D12_RESOURCE_STATE_RENDER_TARGET;
-        }
-        if (flags & AccessFlagBit::DSV_READ) {
-            s |= D3D12_RESOURCE_STATE_DEPTH_READ;
-        }
-        if (flags & AccessFlagBit::DSV) {
-            s |= D3D12_RESOURCE_STATE_DEPTH_WRITE;
-        }
-        if (flags & AccessFlagBit::COPY_SRC) {
-            s |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-        }
-        if (flags & AccessFlagBit::COPY_DST) {
-            s |= D3D12_RESOURCE_STATE_COPY_DEST;
-        }
-        if (flags & AccessFlagBit::PRESENT) {
-            s |= D3D12_RESOURCE_STATE_PRESENT;
-        }
-
-        return s;
     }
 
 } // namespace sky::aurora

@@ -7,7 +7,7 @@
 #include "MetalUtils.h"
 #include <MetalDevice.h>
 #include <MetalImage.h>
-#include <MetalSync.h>
+#include <MetalQueue.h>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -109,7 +109,7 @@ namespace sky::aurora {
     {
         // Join before dropping the layer/device; a timed-out acquire never proves GPU retirement.
         request.reset();
-        if (HasFrames() || (directProtocol && std::any_of(slots.begin(), slots.end(), [](const auto &slot) { return slot.drawable; })))
+        if (HasFrames())
             device.GetQueue(QueueType::GRAPHICS)->WaitIdle();
         for (auto &slot : slots) {
             if (slot.presentation) {
@@ -188,9 +188,8 @@ namespace sky::aurora {
 
     SwapChainAcquireResult MetalSwapChain::TryAcquireFrame(uint64_t timeoutNs) noexcept
     {
-        if (directProtocol || timeoutNs > 1'000'000 || presentationSerial == UINT64_MAX)
+        if (timeoutNs > 1'000'000 || presentationSerial == UINT64_MAX)
             return {{PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}}, {}};
-        checkedProtocol    = true;
         const auto surface = QuerySurface();
         if (surface.status != PresentationStatus::READY)
             return {{surface.status, surface.error}, {}};
@@ -224,7 +223,7 @@ namespace sky::aurora {
 
     bool MetalSwapChain::AttachPresentToCommandBuffer(uint64_t serial, void *mtlCmdBuf, bool encodeDrawable) noexcept
     {
-        if (directProtocol || !serial || !mtlCmdBuf)
+        if (!serial || !mtlCmdBuf)
             return false;
         auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return slot.serial == serial; });
         if (found == slots.end() || !found->drawable || found->presentation)
@@ -241,7 +240,7 @@ namespace sky::aurora {
 
     void MetalSwapChain::DetachPendingPresent(uint64_t serial) noexcept
     {
-        if (directProtocol || !serial)
+        if (!serial)
             return;
         auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return slot.serial == serial; });
         if (found == slots.end() || !found->presentation)
@@ -257,11 +256,14 @@ namespace sky::aurora {
     {
         @autoreleasepool {
             auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return serial && slot.serial == serial; });
-            if (directProtocol || found == slots.end() || found->presentation)
+            if (found == slots.end() || found->presentation)
                 return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
             if (!gpuComplete)
                 return {PresentationStatus::BUSY};
-            auto                 queue   = (__bridge id<MTLCommandQueue>)device.GetCommandQueue();
+            auto               *graphicsQueue = static_cast<MetalQueue *>(device.GetQueue(QueueType::GRAPHICS));
+            id<MTLCommandQueue> queue         = graphicsQueue ? (__bridge id<MTLCommandQueue>)graphicsQueue->GetNativeHandle() : nil;
+            if (!queue)
+                return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
             id<MTLCommandBuffer> command = [queue commandBuffer];
             if (!command)
                 return {PresentationStatus::FAILED, {GpuErrorCode::OUT_OF_MEMORY}};
@@ -277,7 +279,7 @@ namespace sky::aurora {
     FenceQueryResult MetalSwapChain::RetireFrame(uint64_t serial, bool abandon) noexcept
     {
         auto found = std::find_if(slots.begin(), slots.end(), [serial](const auto &slot) { return serial && slot.serial == serial; });
-        if (directProtocol || found == slots.end() || (found->presentation != nullptr) == abandon)
+        if (found == slots.end() || (found->presentation != nullptr) == abandon)
             return {FenceStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
         if (!abandon) {
             auto command = (__bridge id<MTLCommandBuffer>)found->presentation;
@@ -293,9 +295,8 @@ namespace sky::aurora {
 
     PresentationResult MetalSwapChain::TryResize(uint32_t width, uint32_t height) noexcept
     {
-        if (directProtocol || surfaceRevision == UINT64_MAX)
+        if (surfaceRevision == UINT64_MAX)
             return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
-        checkedProtocol = true;
         if (closed || !layer)
             return {PresentationStatus::SURFACE_LOST};
         if (!width || !height || HasFrames() || (request && !request->Cancel()))
@@ -307,97 +308,14 @@ namespace sky::aurora {
     }
     PresentationResult MetalSwapChain::TryClose() noexcept
     {
-        if (directProtocol)
-            return {PresentationStatus::FAILED, {GpuErrorCode::INVALID_ARGUMENT}};
-        checkedProtocol = true;
         if (HasFrames() || (request && !request->Cancel()))
             return {PresentationStatus::BUSY};
         closed = true;
         return {PresentationStatus::READY};
     }
 
-    uint32_t MetalSwapChain::AcquireNextImage(Semaphore *signalSema, Fence *fence, uint64_t)
-    {
-        if (checkedProtocol || closed || (signalSema && signalSema->GetDevice() != &device) || (fence && fence->GetDevice() != &device))
-            return INVALID_INDEX;
-        directProtocol             = true;
-        auto          *nativeFence = fence ? static_cast<MetalFence *>(fence) : nullptr;
-        const uint64_t fenceValue  = nativeFence ? nativeFence->TakeNextValue() : 0;
-        if (nativeFence && !fenceValue)
-            return INVALID_INDEX;
-        const uint32_t index = acquireCursor;
-        acquireCursor        = (acquireCursor + 1) % IMAGE_COUNT;
-        auto &slot           = slots[index];
-        ReleaseSlot(slot);
-        id<CAMetalDrawable> drawable = [(__bridge CAMetalLayer *)layer nextDrawable];
-        if (!drawable)
-            return INVALID_INDEX;
-        slot.drawable = (__bridge_retained void *)drawable;
-        Image::Descriptor borrowedDesc{};
-        borrowedDesc.format = format;
-        borrowedDesc.extent = {static_cast<uint32_t>(drawable.texture.width), static_cast<uint32_t>(drawable.texture.height), 1};
-        borrowedDesc.usage  = ImageUsageFlagBit::RENDER_TARGET | ImageUsageFlagBit::TRANSFER_DST;
-        borrowedDesc.memory = MemoryType::GPU_ONLY;
-        slot.image->RebindBorrowed((__bridge void *)drawable.texture, borrowedDesc);
-        if (signalSema) {
-            auto *sema          = static_cast<MetalSemaphore *>(signalSema);
-            auto  event         = (__bridge id<MTLSharedEvent>)sema->GetSharedEvent();
-            event.signaledValue = sema->GetType() == SemaphoreType::TIMELINE ? 1 : sema->AdvanceBinarySignalValue();
-        }
-        if (nativeFence) {
-            auto event          = (__bridge id<MTLSharedEvent>)nativeFence->GetSharedEvent();
-            event.signaledValue = fenceValue;
-        }
-        return index;
-    }
-    void MetalSwapChain::Present(uint32_t imageIndex, uint32_t numWaitSemas, Semaphore *const *waitSemas)
-    {
-        if (checkedProtocol || closed || imageIndex >= IMAGE_COUNT || !slots[imageIndex].drawable || (numWaitSemas && !waitSemas))
-            return;
-        for (uint32_t i = 0; i < numWaitSemas; ++i)
-            if (!waitSemas[i] || waitSemas[i]->GetDevice() != &device)
-                return;
-        directProtocol               = true;
-        auto                 queue   = (__bridge id<MTLCommandQueue>)device.GetCommandQueue();
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        if (!command)
-            return;
-        for (uint32_t i = 0; i < numWaitSemas; ++i) {
-            auto *sema  = static_cast<MetalSemaphore *>(waitSemas[i]);
-            auto  event = (__bridge id<MTLSharedEvent>)sema->GetSharedEvent();
-            [command encodeWaitForEvent:event
-                                  value:sema->GetType() == SemaphoreType::TIMELINE ? sema->GetCurrentValue() : sema->GetBinaryWaitValue()];
-        }
-        [command presentDrawable:(__bridge id<CAMetalDrawable>)slots[imageIndex].drawable];
-        [command commit];
-        ReleaseSlot(slots[imageIndex]);
-    }
-    void MetalSwapChain::Resize(uint32_t width, uint32_t height)
-    {
-        if (checkedProtocol || closed)
-            return;
-        directProtocol = true;
-        for (auto &slot : slots)
-            ReleaseSlot(slot);
-        extent = {width, height};
-        if (layer && width && height)
-            ((__bridge CAMetalLayer *)layer).drawableSize = CGSizeMake(width, height);
-    }
     Image *MetalSwapChain::GetImage(uint32_t index) const
     {
         return index < IMAGE_COUNT ? slots[index].image.get() : nullptr;
-    }
-    SwapChainStatus MetalSwapChain::GetStatus() const
-    {
-        const auto surface = QuerySurface();
-        return surface.status == PresentationStatus::SURFACE_LOST || surface.status == PresentationStatus::FAILED ? SwapChainStatus::LOST
-               : surface.status == PresentationStatus::OUT_OF_DATE                                                ? SwapChainStatus::OUT_OF_DATE
-                                                                                                                  : SwapChainStatus::OK;
-    }
-    Extent2D MetalSwapChain::GetSurfaceSize() const
-    {
-        const auto surface = QuerySurface();
-        return surface.status == PresentationStatus::READY || surface.status == PresentationStatus::OUT_OF_DATE ? surface.configuration.extent
-                                                                                                                : Extent2D{};
     }
 } // namespace sky::aurora

@@ -11,7 +11,6 @@
 #include <MetalShader.h>
 #include <aurora/rdg/FrameBindingLookup.h>
 #include <aurora/rdg/FrameBindings.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Shader.h>
 #include <common/RenderPassPlanner.h>
 #include <core/platform/Platform.h>
@@ -79,6 +78,26 @@ namespace sky::aurora {
             ComputeEncoderGuard(const ComputeEncoderGuard &)            = delete;
             ComputeEncoderGuard &operator=(const ComputeEncoderGuard &) = delete;
             ~ComputeEncoderGuard()
+            {
+                if (enc != nil) {
+                    cmd->NotifyEncoderWillEnd();
+                    [enc endEncoding];
+                    enc = nil;
+                    cmd->NotifyEncoderEnd();
+                }
+            }
+        };
+
+        struct BlitEncoderGuard {
+            MetalCommandBuffer       *cmd = nullptr;
+            id<MTLBlitCommandEncoder> enc = nil;
+
+            BlitEncoderGuard(MetalCommandBuffer *command, id<MTLBlitCommandEncoder> encoder) noexcept : cmd(command), enc(encoder)
+            {
+            }
+            BlitEncoderGuard(const BlitEncoderGuard &)            = delete;
+            BlitEncoderGuard &operator=(const BlitEncoderGuard &) = delete;
+            ~BlitEncoderGuard()
             {
                 if (enc != nil) {
                     cmd->NotifyEncoderWillEnd();
@@ -976,14 +995,13 @@ namespace sky::aurora {
 
     MetalCompileResult MetalFrameCompiler::Compile(std::shared_ptr<const FrozenFrameGraph> graph,
                                                    const ResolvedFrameGraphHandles        &resolved,
+                                                   const FrameGraphAnalysis               &semantic,
                                                    const BackendCapabilities              *backendCaps,
                                                    std::shared_ptr<MetalEncoderPool>       encoderPool,
                                                    MetalFrameCompilerScratch              *scratch)
     {
-        auto analysis = AnalyzeFrameGraph(*graph);
-        if (auto *error = std::get_if<FrameError>(&analysis))
-            return *error;
-        const auto &semantic = std::get<FrameGraphAnalysis>(analysis);
+        if (!graph)
+            return MakeError(FrameErrorCode::INVALID_ARGUMENT, "FrozenFrameGraph is null");
         if (semantic.livePasses.empty() && semantic.usedBuffers.empty() && semantic.usedImages.empty())
             return FrameNoWork{};
         const auto &data = graph->GetData();
@@ -1165,22 +1183,118 @@ namespace sky::aurora {
                 command->SetStepAliasFences(stepSyncs[stepIndex].waitFences, stepSyncs[stepIndex].signalFence);
             const auto &step = steps[stepIndex];
             if (const auto *copy = std::get_if<MetalCopyBufferStep>(&step)) {
-                auto encoder = command->CreateBlitEncoder();
-                encoder->CopyBuffer(copy->source, copy->destination, copy->size, copy->sourceOffset, copy->destinationOffset);
-            } else if (const auto *copy = std::get_if<MetalCopyImageStep>(&step)) {
-                auto encoder = command->CreateBlitEncoder();
-                if (copy->upload)
-                    encoder->CopyBufferToImage(copy->buffer, copy->image, {copy->region});
-                else
-                    encoder->CopyImageToBuffer(copy->image, copy->buffer, {copy->region});
-            } else if (const auto *copy = std::get_if<MetalSampledDepthCopyStep>(&step)) {
-                const auto native  = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
-                auto       encoder = [native blitCommandEncoder];
-                if (!encoder) {
-                    encodeError = MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled depth copy encoder creation failed");
-                    command->ClearStepAliasFences();
+                if (copy->source == nullptr || copy->destination == nullptr || copy->source->GetDevice() != &device ||
+                    copy->destination->GetDevice() != &device) {
+                    command->RecordError({GpuErrorCode::INVALID_ARGUMENT});
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Invalid Metal buffer copy source or destination");
                     break;
                 }
+                id<MTLBuffer>        srcBuf = (__bridge id<MTLBuffer>)copy->source->GetNativeHandle();
+                id<MTLBuffer>        dstBuf = (__bridge id<MTLBuffer>)copy->destination->GetNativeHandle();
+                id<MTLCommandBuffer> cb     = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                if (srcBuf == nil || dstBuf == nil || cb == nil) {
+                    command->RecordError({GpuErrorCode::INVALID_ARGUMENT});
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Metal buffer copy missing native handle");
+                    break;
+                }
+                id<MTLBlitCommandEncoder> encoder = [cb blitCommandEncoder];
+                if (encoder == nil) {
+                    command->RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                    encodeError = MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal buffer copy blit encoder creation failed");
+                    break;
+                }
+                BlitEncoderGuard encGuard(command, encoder);
+                command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Blit, (__bridge void *)encoder);
+                if (copy->size > 0u) {
+                    [encoder copyFromBuffer:srcBuf
+                               sourceOffset:static_cast<NSUInteger>(copy->sourceOffset)
+                                   toBuffer:dstBuf
+                          destinationOffset:static_cast<NSUInteger>(copy->destinationOffset)
+                                       size:static_cast<NSUInteger>(copy->size)];
+                }
+            } else if (const auto *copy = std::get_if<MetalCopyImageStep>(&step)) {
+                if (copy->buffer == nullptr || copy->image == nullptr || copy->buffer->GetDevice() != &device ||
+                    copy->image->GetDevice() != &device) {
+                    command->RecordError({GpuErrorCode::INVALID_ARGUMENT});
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Invalid Metal image copy source or destination");
+                    break;
+                }
+                const auto &region = copy->region;
+                if (region.imageOffset.x < 0 || region.imageOffset.y < 0 || region.imageOffset.z < 0) {
+                    command->RecordError({GpuErrorCode::INVALID_ARGUMENT});
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Metal image copy offset must be non-negative");
+                    break;
+                }
+                id<MTLBuffer>        buf = (__bridge id<MTLBuffer>)copy->buffer->GetNativeHandle();
+                id<MTLTexture>       tex = (__bridge id<MTLTexture>)copy->image->GetNativeHandle();
+                id<MTLCommandBuffer> cb  = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                if (buf == nil || tex == nil || cb == nil) {
+                    command->RecordError({GpuErrorCode::INVALID_ARGUMENT});
+                    encodeError = MakeError(FrameErrorCode::ENCODE_FAILED, "Metal image copy missing native handle");
+                    break;
+                }
+                id<MTLBlitCommandEncoder> encoder = [cb blitCommandEncoder];
+                if (encoder == nil) {
+                    command->RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                    encodeError = MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal image copy blit encoder creation failed");
+                    break;
+                }
+                BlitEncoderGuard encGuard(command, encoder);
+                command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Blit, (__bridge void *)encoder);
+
+                const MTLSize        sourceSize  = MTLSizeMake(region.imageExtent.width, region.imageExtent.height, region.imageExtent.depth);
+                const MTLOrigin      imageOrigin = MTLOriginMake(static_cast<NSUInteger>(region.imageOffset.x),
+                                                                 static_cast<NSUInteger>(region.imageOffset.y),
+                                                                 static_cast<NSUInteger>(region.imageOffset.z));
+                const uint32_t       rowLength   = region.bufferRowLength > 0 ? region.bufferRowLength : region.imageExtent.width;
+                const uint32_t       imageHeight = region.bufferImageHeight > 0 ? region.bufferImageHeight : region.imageExtent.height;
+                const MTLTextureType texType     = tex.textureType;
+                const bool           is1D        = (texType == MTLTextureType1D || texType == MTLTextureType1DArray);
+                const NSUInteger     bytesPerRow =
+                    is1D ? 0u : static_cast<NSUInteger>(GetImageRowPitch(copy->image->GetPixelFormat(), rowLength));
+                const NSUInteger bytesPerImage =
+                    is1D ? 0u : static_cast<NSUInteger>(GetImageSlicePitch(copy->image->GetPixelFormat(), rowLength, imageHeight));
+                const auto         &fmtInfo = GetImageFormatInfo(copy->image->GetPixelFormat());
+                const MTLBlitOption options =
+                    (fmtInfo.hasDepth && fmtInfo.hasStencil)
+                        ? ((region.subRange.aspectMask.TestBit(AspectFlagBit::STENCIL_BIT) &&
+                            !region.subRange.aspectMask.TestBit(AspectFlagBit::DEPTH_BIT))
+                               ? MTLBlitOptionStencilFromDepthStencil
+                               : MTLBlitOptionDepthFromDepthStencil)
+                        : MTLBlitOptionNone;
+
+                if (copy->upload) {
+                    [encoder copyFromBuffer:buf
+                               sourceOffset:static_cast<NSUInteger>(region.bufferOffset)
+                          sourceBytesPerRow:bytesPerRow
+                        sourceBytesPerImage:bytesPerImage
+                                 sourceSize:sourceSize
+                                  toTexture:tex
+                           destinationSlice:static_cast<NSUInteger>(region.subRange.baseLayer)
+                           destinationLevel:static_cast<NSUInteger>(region.subRange.level)
+                          destinationOrigin:imageOrigin
+                                    options:options];
+                } else {
+                    [encoder copyFromTexture:tex
+                                 sourceSlice:static_cast<NSUInteger>(region.subRange.baseLayer)
+                                 sourceLevel:static_cast<NSUInteger>(region.subRange.level)
+                                sourceOrigin:imageOrigin
+                                  sourceSize:sourceSize
+                                    toBuffer:buf
+                           destinationOffset:static_cast<NSUInteger>(region.bufferOffset)
+                      destinationBytesPerRow:bytesPerRow
+                    destinationBytesPerImage:bytesPerImage
+                                     options:options];
+                }
+            } else if (const auto *copy = std::get_if<MetalSampledDepthCopyStep>(&step)) {
+                const auto native  = (__bridge id<MTLCommandBuffer>)command->GetNativeHandle();
+                auto       encoder = native != nil ? [native blitCommandEncoder] : nil;
+                if (!encoder) {
+                    command->RecordError({GpuErrorCode::OUT_OF_MEMORY});
+                    encodeError = MakeError(FrameErrorCode::OUT_OF_MEMORY, "Metal sampled depth copy encoder creation failed");
+                    break;
+                }
+                BlitEncoderGuard encGuard(command, encoder);
                 command->NotifyEncoderBegin(MetalCommandBuffer::ActiveEncoderKind::Blit, (__bridge void *)encoder);
                 const auto source      = (__bridge id<MTLTexture>)copy->source->GetNativeHandle();
                 const auto destination = (__bridge id<MTLTexture>)copy->destination->GetNativeHandle();
@@ -1195,9 +1309,6 @@ namespace sky::aurora {
                                 destinationSlice:layer
                                 destinationLevel:mip
                                destinationOrigin:MTLOriginMake(0, 0, 0)];
-                command->NotifyEncoderWillEnd();
-                [encoder endEncoding];
-                command->NotifyEncoderEnd();
             } else if (const auto *rasterPtr = std::get_if<MetalRasterStep>(&step)) {
                 const auto &raster = *rasterPtr;
                 auto        fail   = [&](GpuError error) {

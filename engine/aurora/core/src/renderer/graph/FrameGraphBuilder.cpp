@@ -158,7 +158,9 @@ namespace sky::aurora {
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
 #if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = InternName(descriptor.name);
+        descriptor.debugName = InternName(descriptor.debugName);
+#else
+        descriptor.debugName = nullptr;
 #endif
         FrameGraphBuffer buffer;
         buffer.size      = descriptor.size;
@@ -185,7 +187,9 @@ namespace sky::aurora {
         if (!id)
             return FrameError{FrameErrorCode::INVALID_STATE};
 #if SKY_ENABLE_RESOURCE_NAME
-        descriptor.name = InternName(descriptor.name);
+        descriptor.debugName = InternName(descriptor.debugName);
+#else
+        descriptor.debugName = nullptr;
 #endif
         FrameGraphImage image;
         image.descriptor = descriptor;
@@ -300,7 +304,9 @@ namespace sky::aurora {
         if (data.images.size() >= MAX_GRAPH_IMAGES)
             return FrameError{FrameErrorCode::OUT_OF_MEMORY};
 #if SKY_ENABLE_RESOURCE_NAME
-        image.descriptor.name = InternName(image.descriptor.name);
+        image.descriptor.debugName = InternName(image.descriptor.debugName);
+#else
+        image.descriptor.debugName = nullptr;
 #endif
         const uint32_t index = static_cast<uint32_t>(data.images.size());
         if (image.image.IsValid())

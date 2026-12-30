@@ -1,13 +1,13 @@
 #include <common/RhiFrameContextBase.h>
 
 #include <aurora/rhi/CommandBuffer.h>
-#include <aurora/rhi/Encoder.h>
 #include <aurora/rhi/Fence.h>
 #include <aurora/rhi/Queue.h>
 #include <aurora/rhi/Semaphore.h>
 #include <aurora/rhi/SwapChain.h>
 #include <common/BackendValidationUtils.h>
 #include <common/RhiRenderBackendBase.h>
+#include <common/TimelineRingAllocator.h>
 
 #include <algorithm>
 #include <cstring>
@@ -34,8 +34,7 @@ namespace sky::aurora {
     };
 
     namespace {
-        constexpr uint64_t kDefaultScratchBudgetBytes = 16ull * 1024ull * 1024ull;
-        constexpr uint64_t kMaxLocalSlotGeneration    = (1ull << 48u) - 1u;
+        constexpr uint64_t kMaxLocalSlotGeneration = (1ull << 48u) - 1u;
 
         constexpr uint64_t PackSlotGeneration(uint16_t contextTag, uint64_t localGen) noexcept
         {
@@ -45,54 +44,6 @@ namespace sky::aurora {
         FrameError MakeError(FrameErrorCode code, std::string message = {}, GpuError cause = {}) noexcept
         {
             return FrameError{code, std::move(message), cause};
-        }
-
-        AccessFlags ImageLayoutToAccessFlags(ImageLayout layout, API api, ImageUsageFlags usage) noexcept
-        {
-            switch (layout) {
-            case ImageLayout::COLOR_ATTACHMENT: return AccessFlagBit::RTV;
-            case ImageLayout::DEPTH_STENCIL_ATTACHMENT: return AccessFlagBit::DSV;
-            case ImageLayout::DEPTH_STENCIL_READ_ONLY: return AccessFlagBit::DSV_READ;
-            case ImageLayout::SHADER_READ_ONLY: return AccessFlagBit::SRV;
-            case ImageLayout::TRANSFER_SRC: return AccessFlagBit::COPY_SRC;
-            case ImageLayout::TRANSFER_DST: return AccessFlagBit::COPY_DST;
-            case ImageLayout::PRESENT: return AccessFlagBit::PRESENT;
-            case ImageLayout::GENERAL:
-                if (api == API::DX12) {
-                    return AccessFlagBit::NONE;
-                }
-                return usage.TestBit(ImageUsageFlagBit::STORAGE) ? AccessFlags(AccessFlagBit::UAV) : AccessFlags(AccessFlagBit::NONE);
-            default: return AccessFlagBit::NONE;
-            }
-        }
-
-        AccessFlags CopyBufferStateToAccessFlags(CopyBufferState state) noexcept
-        {
-            switch (state) {
-            case CopyBufferState::COPY_SOURCE: return AccessFlagBit::COPY_SRC;
-            case CopyBufferState::COPY_DESTINATION: return AccessFlagBit::COPY_DST;
-            case CopyBufferState::SHADER_READ: return AccessFlagBit::SRV;
-            case CopyBufferState::UNORDERED_ACCESS: return AccessFlagBit::UAV;
-            default: return AccessFlagBit::NONE;
-            }
-        }
-
-        PipelineStageFlags AccessFlagsToStageFlags(AccessFlags access) noexcept
-        {
-            PipelineStageFlags stages{};
-            if (access.TestBit(AccessFlagBit::RTV)) {
-                stages |= PipelineStageBit::COLOR_OUTPUT;
-            }
-            if (access.TestBit(AccessFlagBit::DSV) || access.TestBit(AccessFlagBit::DSV_READ)) {
-                stages |= PipelineStageBit::EARLY_FRAGMENT | PipelineStageBit::LATE_FRAGMENT;
-            }
-            if (access.TestBit(AccessFlagBit::SRV) || access.TestBit(AccessFlagBit::UAV)) {
-                stages |= PipelineStageBit::VERTEX_SHADER | PipelineStageBit::FRAGMENT_SHADER | PipelineStageBit::COMPUTE_SHADER;
-            }
-            if (access.TestBit(AccessFlagBit::COPY_SRC) || access.TestBit(AccessFlagBit::COPY_DST)) {
-                stages |= PipelineStageBit::TRANSFER;
-            }
-            return stages;
         }
 
         bool IsDepthResolveModeSupported(DepthResolveMode mode, uint8_t mask) noexcept
@@ -117,9 +68,11 @@ namespace sky::aurora {
             uint64_t     stagingOffset   = 0;
             uint64_t     tightRowBytes   = 0;
             uint64_t     alignedRowBytes = 0;
-            uint32_t     rowCount        = 0;
-            uint32_t     depthSlices     = 1;
-            uint64_t     payloadBytes    = 0;
+            uint32_t                    rowCount        = 0;
+            uint32_t                    depthSlices     = 1;
+            uint64_t                    payloadBytes    = 0;
+            uint64_t                    stagingBytes    = 0;
+            std::shared_ptr<const void> sourcePin;
         };
 
         struct TrackedBufferEntry {
@@ -174,12 +127,6 @@ namespace sky::aurora {
             TimelineTicketState state = TimelineTicketState::BEGUN;
         };
 
-        struct RingSpan {
-            uint64_t startOffset   = 0;
-            uint64_t endOffset     = 0;
-            uint64_t timelineValue = 0;
-        };
-
         struct RetiredRingBytes {
             uint64_t lastUsedValue  = 0;
             uint64_t allocatedBytes = 0;
@@ -190,52 +137,37 @@ namespace sky::aurora {
             BufferPtr                     buffer;
             BufferHandle                  registeredHandle;
             uint8_t                      *mapped                = nullptr;
-            uint64_t                      capacity              = 0;
             uint64_t                      maxCapacity           = 0;
-            uint64_t                      head                  = 0;
-            uint64_t                      tail                  = 0;
-            uint64_t                      activeBytes           = 0;
             uint64_t                      retiredAllocatedBytes = 0;
             uint64_t                      highWaterBytes        = 0;
             uint64_t                      lastUsedValue         = 0;
             uint64_t                      ringId                = 1;
-            std::deque<RingSpan>          spans;
+            TimelineRingAllocator         allocator;
             std::vector<RetiredRingBytes> retiredBytes;
+
+            uint64_t Capacity() const noexcept
+            {
+                return allocator.Capacity();
+            }
 
             uint64_t InFlightBytes() const noexcept
             {
-                return activeBytes + retiredAllocatedBytes;
+                return allocator.UsedBytes() + retiredAllocatedBytes;
             }
 
             void RecordRetiredCurrent()
             {
-                if (activeBytes == 0u) {
+                const uint64_t used = allocator.UsedBytes();
+                if (used == 0u) {
                     return;
                 }
-                uint64_t retireValue = lastUsedValue;
-                for (const auto &sp : spans) {
-                    if (sp.timelineValue > retireValue) {
-                        retireValue = sp.timelineValue;
-                    }
-                }
-                retiredBytes.push_back(RetiredRingBytes{retireValue, activeBytes});
-                retiredAllocatedBytes += activeBytes;
+                retiredBytes.push_back(RetiredRingBytes{lastUsedValue, used});
+                retiredAllocatedBytes += used;
             }
 
             void Reclaim(uint64_t completedValue) noexcept
             {
-                while (!spans.empty() && spans.front().timelineValue <= completedValue) {
-                    const uint64_t spanBytes = spans.front().endOffset - spans.front().startOffset;
-                    activeBytes              = activeBytes >= spanBytes ? (activeBytes - spanBytes) : 0u;
-                    spans.pop_front();
-                }
-                if (spans.empty()) {
-                    head        = 0u;
-                    tail        = 0u;
-                    activeBytes = 0u;
-                } else {
-                    head = spans.front().startOffset;
-                }
+                allocator.Reclaim(completedValue);
                 size_t writeIdx = 0u;
                 for (size_t i = 0; i < retiredBytes.size(); ++i) {
                     if (retiredBytes[i].lastUsedValue <= completedValue) {
@@ -249,61 +181,29 @@ namespace sky::aurora {
             }
 
             struct Checkpoint {
-                size_t   spanCount     = 0;
-                uint64_t head          = 0;
-                uint64_t tail          = 0;
-                uint64_t activeBytes   = 0;
-                uint64_t lastUsedValue = 0;
+                TimelineRingAllocator allocator;
+                uint64_t              highWaterBytes = 0;
+                uint64_t              lastUsedValue  = 0;
             };
 
-            Checkpoint SaveCheckpoint() const noexcept
+            Checkpoint SaveCheckpoint() const
             {
-                return Checkpoint{spans.size(), head, tail, activeBytes, lastUsedValue};
+                return Checkpoint{allocator, highWaterBytes, lastUsedValue};
             }
 
-            void RestoreCheckpoint(const Checkpoint &cp) noexcept
+            void RestoreCheckpoint(const Checkpoint &cp)
             {
-                while (spans.size() > cp.spanCount) {
-                    spans.pop_back();
-                }
-                head          = cp.head;
-                tail          = cp.tail;
-                activeBytes   = cp.activeBytes;
-                lastUsedValue = cp.lastUsedValue;
+                allocator      = cp.allocator;
+                highWaterBytes = cp.highWaterBytes;
+                lastUsedValue  = cp.lastUsedValue;
             }
 
-            std::optional<uint64_t> TryPlace(uint64_t size, uint64_t alignment) const noexcept
+            bool TryAllocateAndCommit(uint64_t size, uint64_t alignment, uint64_t timelineValue, TimelineRingAllocation &out) noexcept
             {
-                if (size > capacity) {
-                    return std::nullopt;
+                if (!allocator.TryAllocate(size, alignment, out)) {
+                    return false;
                 }
-                if (spans.empty()) {
-                    const uint64_t off = AlignUpU64(0u, alignment);
-                    return (off <= capacity && size <= capacity - off) ? std::optional<uint64_t>(off) : std::nullopt;
-                }
-                if (tail >= head) {
-                    const uint64_t alignedTail = AlignUpU64(tail, alignment);
-                    if (alignedTail <= capacity && size <= capacity - alignedTail) {
-                        return alignedTail;
-                    }
-                    const uint64_t wrapped = AlignUpU64(0u, alignment);
-                    if (wrapped <= head && size <= head - wrapped) {
-                        return wrapped;
-                    }
-                    return std::nullopt;
-                }
-                const uint64_t alignedTail = AlignUpU64(tail, alignment);
-                if (alignedTail <= head && size <= head - alignedTail) {
-                    return alignedTail;
-                }
-                return std::nullopt;
-            }
-
-            void CommitPlacement(uint64_t offset, uint64_t size, uint64_t timelineValue)
-            {
-                spans.push_back(RingSpan{offset, offset + size, timelineValue});
-                tail = offset + size;
-                activeBytes += size;
+                allocator.Commit(out.endOffset, timelineValue);
                 const uint64_t totalInFlight = InFlightBytes();
                 if (totalInFlight > highWaterBytes) {
                     highWaterBytes = totalInFlight;
@@ -311,6 +211,7 @@ namespace sky::aurora {
                 if (timelineValue > lastUsedValue) {
                     lastUsedValue = timelineValue;
                 }
+                return true;
             }
         };
 
@@ -318,31 +219,26 @@ namespace sky::aurora {
 
     struct RhiFrameContextBase::State {
         struct Slot {
-            std::unique_ptr<CommandPool>       pool;
-            std::vector<CommandBuffer *>       commands;
-            std::unique_ptr<CommandPool>       readbackPool;
-            CommandBuffer                     *readbackCommand = nullptr;
             FencePtr                           fence;
-            BufferPtr                          scratchBuffer;
-            uint64_t                           scratchCursor     = 0;
-            uint64_t                           localGeneration   = 0;
-            uint64_t                           generation        = 0;
-            uint64_t                           timelineValue     = 0;
-            uint32_t                           issued            = 0;
-            SlotPhase                          phase             = SlotPhase::IDLE;
+            uint64_t                           localGeneration    = 0;
+            uint64_t                           generation         = 0;
+            uint64_t                           timelineValue      = 0;
+            uint32_t                           issued             = 0;
+            SlotPhase                          phase              = SlotPhase::IDLE;
             SubmissionToken                    token;
             std::weak_ptr<const uint8_t>       borrower;
             std::unique_ptr<RecordedFrame>     retained;
-            const RecordedFrame               *issuedRecording   = nullptr;
-            const BackendCompiledFrame        *issuedPlan        = nullptr;
+            const RecordedFrame               *issuedRecording    = nullptr;
+            const BackendCompiledFrame        *issuedPlan         = nullptr;
             CompiledFrameIdentity              issuedIdentity;
             std::optional<EncodingTicket>      ticket;
-            FrameCollectResult                 encoded           = FramePending{};
-            bool                               encodeCancelled   = false;
-            bool                               reported          = false;
-            bool                               usedForPlan       = false;
-            bool                               needsPoolReset    = false;
-            bool                               readbackPoolDirty = false;
+            FrameCollectResult                 encoded            = FramePending{};
+            bool                               encodeCancelled    = false;
+            bool                               reported           = false;
+            bool                               usedForPlan        = false;
+            uint64_t                           uploadPayloadBytes = 0;
+            uint64_t                           uploadCopyBytes    = 0;
+            uint32_t                           uploadRingGrowths  = 0;
             std::vector<PendingSurfacePresentInfo> pendingPresents;
             std::vector<PendingReadback>       pendingReadbacks;
         };
@@ -496,11 +392,7 @@ namespace sky::aurora {
                           BufferUsageFlagBit::VERTEX | BufferUsageFlagBit::INDEX;
             desc.memory = MemoryType::CPU_TO_GPU;
 
-            Buffer::Descriptor rhiDesc{};
-            rhiDesc.size   = desc.size;
-            rhiDesc.usage  = desc.usage;
-            rhiDesc.memory = desc.memory;
-            BufferPtr buffer(backend.GetDevice().CreateBuffer(rhiDesc));
+            BufferPtr buffer(backend.GetDevice().CreateBuffer(desc));
             if (!buffer) {
                 return false;
             }
@@ -536,12 +428,8 @@ namespace sky::aurora {
             uploadRing.buffer           = std::move(buffer);
             uploadRing.registeredHandle = std::get<BufferHandle>(registered);
             uploadRing.mapped           = mapped;
-            uploadRing.capacity         = bytes;
-            uploadRing.head             = 0u;
-            uploadRing.tail             = 0u;
-            uploadRing.activeBytes      = 0u;
+            uploadRing.allocator.Init(bytes);
             uploadRing.lastUsedValue    = 0u;
-            uploadRing.spans.clear();
             ++uploadRing.ringId;
             return true;
         }
@@ -566,11 +454,8 @@ namespace sky::aurora {
             }
             readbackRing.buffer      = std::move(buffer);
             readbackRing.mapped      = mapped;
-            readbackRing.capacity    = bytes;
             readbackRing.maxCapacity = bytes;
-            readbackRing.head        = 0u;
-            readbackRing.tail        = 0u;
-            readbackRing.activeBytes = 0u;
+            readbackRing.allocator.Init(bytes);
             return true;
         }
 
@@ -627,6 +512,18 @@ namespace sky::aurora {
             retiringPresents.swap(stillPending);
         }
 
+        // Cap readbackRing reclaim below the oldest slot whose CPU readback copy has not finished yet.
+        uint64_t SafeReadbackReclaimValue(uint64_t completed) const noexcept
+        {
+            uint64_t safe = completed;
+            for (const auto &s : slots) {
+                if (!s.pendingReadbacks.empty() && s.timelineValue > 0u) {
+                    safe = std::min(safe, s.timelineValue - 1u);
+                }
+            }
+            return safe;
+        }
+
         void FinalizeReadbacks(std::vector<PendingReadback> &pending, uint64_t serial, bool succeeded, const FrameError &error, bool keepPayload) noexcept
         {
             for (auto &rb : pending) {
@@ -650,6 +547,8 @@ namespace sky::aurora {
                         out.succeeded = false;
                         out.error     = MakeError(FrameErrorCode::INVALID_STATE, "Failed to map completed readback staging buffer");
                     } else {
+                        const uint64_t invalidBytes = rb.stagingBytes > 0u ? rb.stagingBytes : rb.payloadBytes;
+                        rb.staging->InvalidateHostRange(rb.stagingOffset, invalidBytes);
                         out.payload.resize(static_cast<size_t>(rb.payloadBytes));
                         const uint8_t *base = mapped + rb.stagingOffset;
                         if (rb.kind == ReadbackKind::BUFFER || rb.tightRowBytes == rb.alignedRowBytes) {
@@ -837,12 +736,7 @@ namespace sky::aurora {
             slot.ticket.reset();
             slot.encoded         = FramePending{};
             slot.encodeCancelled = false;
-            slot.scratchBuffer   = {};
-            slot.commands.clear();
-            slot.pool.reset();
-            slot.readbackCommand = nullptr;
-            slot.readbackPool.reset();
-            slot.fence = {};
+            slot.fence           = {};
         }
         // Abandon unpresented frames during teardown instead of presenting to a closing surface.
         for (auto &entry : state->retiringPresents) {
@@ -896,35 +790,13 @@ namespace sky::aurora {
         state->PumpRetiringPresents();
         const uint64_t completed = CompletedValue();
         state->uploadRing.Reclaim(completed);
-        state->readbackRing.Reclaim(completed);
+        state->readbackRing.Reclaim(state->SafeReadbackReclaimValue(completed));
 
         for (uint32_t offset = 0; offset < state->slots.size(); ++offset) {
             const uint32_t index = (state->cursor + offset) % static_cast<uint32_t>(state->slots.size());
             auto          &slot  = state->slots[index];
             if (slot.phase != SlotPhase::IDLE || slot.localGeneration == kMaxLocalSlotGeneration) {
                 continue;
-            }
-            if (slot.pool) {
-                const auto reset = slot.pool->TryReset();
-                if (!reset.Succeeded()) {
-                    const bool lost = reset.error.code == GpuErrorCode::DEVICE_LOST;
-                    if (lost) {
-                        state->backend.MarkDeviceLost();
-                    }
-                    return MakeError(lost ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
-                                     "Failed to reset primary command pool", reset.error);
-                }
-            }
-            if (slot.readbackPool) {
-                const auto reset = slot.readbackPool->TryReset();
-                if (!reset.Succeeded()) {
-                    const bool lost = reset.error.code == GpuErrorCode::DEVICE_LOST;
-                    if (lost) {
-                        state->backend.MarkDeviceLost();
-                    }
-                    return MakeError(lost ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
-                                     "Failed to reset readback command pool", reset.error);
-                }
             }
             auto resetRes = OnResetSlotResources(index);
             if (auto *error = std::get_if<FrameError>(&resetRes)) {
@@ -938,23 +810,23 @@ namespace sky::aurora {
             }
             state->RecordTimelineTicketBegun(nextValue);
 
-            slot.scratchCursor     = 0u;
             ++slot.localGeneration;
-            slot.generation        = PackSlotGeneration(state->contextTag, slot.localGeneration);
-            slot.timelineValue     = nextValue;
-            slot.issuedRecording   = nullptr;
-            slot.issuedPlan        = nullptr;
-            slot.issuedIdentity    = {};
-            slot.phase             = SlotPhase::RECORDING;
-            slot.issued            = 0u;
-            slot.reported          = false;
-            slot.usedForPlan       = false;
-            slot.needsPoolReset    = false;
-            slot.readbackPoolDirty = false;
+            slot.generation         = PackSlotGeneration(state->contextTag, slot.localGeneration);
+            slot.timelineValue      = nextValue;
+            slot.issuedRecording    = nullptr;
+            slot.issuedPlan         = nullptr;
+            slot.issuedIdentity     = {};
+            slot.phase              = SlotPhase::RECORDING;
+            slot.issued             = 0u;
+            slot.reported           = false;
+            slot.usedForPlan        = false;
+            slot.uploadPayloadBytes = 0u;
+            slot.uploadCopyBytes    = 0u;
+            slot.uploadRingGrowths  = 0u;
             slot.ticket.reset();
             slot.encoded         = FramePending{};
             slot.encodeCancelled = false;
-            state->cursor = (index + 1u) % static_cast<uint32_t>(state->slots.size());
+            state->cursor        = (index + 1u) % static_cast<uint32_t>(state->slots.size());
             return BackendFrameSlot{index, slot.generation};
         }
 
@@ -982,9 +854,10 @@ namespace sky::aurora {
             return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Upload allocation exceeds context maxUploadBytes");
         }
 
-        auto offset = state->uploadRing.TryPlace(size, alignment);
-        if (!offset) {
-            const uint64_t cap         = state->uploadRing.capacity;
+        const uint64_t slotValue = state->slots[slot.slot].timelineValue;
+        TimelineRingAllocation alloc{};
+        if (!state->uploadRing.TryAllocateAndCommit(size, alignment, slotValue, alloc)) {
+            const uint64_t cap         = state->uploadRing.Capacity();
             const uint64_t maxCap      = state->uploadRing.maxCapacity;
             const uint64_t doubled     = (cap > UINT64_MAX / 2u) ? maxCap : (cap * 2u);
             const uint64_t alignedSize = AlignUpU64(size, 4096u);
@@ -996,15 +869,16 @@ namespace sky::aurora {
             if (!state->AllocateUploadRingBuffer(desired)) {
                 return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to grow per-context upload ring");
             }
-            offset = state->uploadRing.TryPlace(size, alignment);
-            if (!offset) {
+            ++state->slots[slot.slot].uploadRingGrowths;
+            if (!state->uploadRing.TryAllocateAndCommit(size, alignment, slotValue, alloc)) {
                 return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Upload alignment exceeds grown upload ring capacity");
             }
         }
 
-        const uint64_t slotValue = state->slots[slot.slot].timelineValue;
-        state->uploadRing.CommitPlacement(*offset, size, slotValue);
-        return BackendUploadSlice{state->uploadRing.registeredHandle, state->uploadRing.mapped + *offset, *offset, size, state->uploadRing.ringId};
+        state->slots[slot.slot].uploadPayloadBytes += size;
+        state->slots[slot.slot].uploadCopyBytes += size;
+        return BackendUploadSlice{state->uploadRing.registeredHandle, state->uploadRing.mapped + alloc.offset, alloc.offset, size,
+                                  state->uploadRing.ringId};
     }
 
     FrameCompileResult RhiFrameContextBase::Compile(BackendFrameSlot slot, std::shared_ptr<const FrozenFrameGraph> graph) noexcept
@@ -1046,19 +920,7 @@ namespace sky::aurora {
             s.encodeCancelled = false;
         }
         if (s.usedForPlan) {
-            if ((s.issued || s.needsPoolReset) && s.pool) {
-                const auto reset = s.pool->TryReset();
-                if (!reset.Succeeded()) {
-                    const bool lost = reset.error.code == GpuErrorCode::DEVICE_LOST;
-                    if (lost) {
-                        state->backend.MarkDeviceLost();
-                    }
-                    return MakeError(lost ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::INVALID_STATE,
-                                     "Failed to reset command pool on slot recompile", reset.error);
-                }
-            }
-            s.issued         = 0u;
-            s.needsPoolReset = false;
+            s.issued = 0u;
         }
 
         ResolvedFrameGraphHandles resolved;
@@ -1067,7 +929,7 @@ namespace sky::aurora {
         }
 
         OnBeginCompileTransaction(slot);
-        auto compiledResult = OnCompileGraph(slot, std::move(graph), resolved);
+        auto compiledResult = OnCompileGraph(slot, std::move(graph), resolved, analysis);
         if (auto *error = std::get_if<FrameError>(&compiledResult)) {
             ObserveFailure(*error);
             if (auto failure = OnRollbackCompileTransaction(slot); failure && !IsDeviceLostError(*error)) {
@@ -1199,10 +1061,7 @@ namespace sky::aurora {
             auto &s = state->slots[ticket.frame.slot.slot];
             if (s.ticket && *s.ticket == ticket) {
                 s.encodeCancelled = true;
-                if (s.issued) {
-                    s.needsPoolReset = true;
-                    s.issued         = 0u;
-                }
+                s.issued          = 0u;
             }
         }
         return res;
@@ -1221,10 +1080,7 @@ namespace sky::aurora {
             s.ticket.reset();
             s.encoded         = FramePending{};
             s.encodeCancelled = false;
-            if (s.issued) {
-                s.needsPoolReset = true;
-                s.issued         = 0u;
-            }
+            s.issued          = 0u;
         }
         s.issuedRecording = nullptr;
         s.issuedPlan      = nullptr;
@@ -1288,6 +1144,11 @@ namespace sky::aurora {
             BackendImageDesc  imgDesc;
             CopyBufferState   knownBufferState = CopyBufferState::COPY_DESTINATION;
             ImageLayout       knownLayout      = ImageLayout::TRANSFER_SRC;
+            bool              hasKnownState    = false;
+            AspectFlags       imageAspect      = AspectFlagBit::COLOR_BIT;
+            uint32_t          elementBytes     = 0u;
+            uint64_t          copySrcOffset    = 0u;
+            uint64_t          copyLeadBytes    = 0u;
             bool              needsGpuCopy     = true;
             uint64_t          stagingBytes     = 0;
             PendingReadback   pending;
@@ -1315,6 +1176,7 @@ namespace sky::aurora {
                     }
                     prep.srcBuffer               = std::move(nativeBuf);
                     prep.pending.payloadBytes    = req.size;
+                    prep.pending.stagingBytes    = req.size;
                     prep.pending.tightRowBytes   = req.size;
                     prep.pending.alignedRowBytes = req.size;
                     prep.pending.rowCount        = 1u;
@@ -1328,13 +1190,27 @@ namespace sky::aurora {
                         if (!bufDesc.usage.TestBit(BufferUsageFlagBit::TRANSFER_SRC)) {
                             return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "GPU buffer readback requires TRANSFER_SRC usage")};
                         }
-                        prep.needsGpuCopy = true;
-                        anyNeedsGpuCopy   = true;
-                        bool foundInGraph = false;
+                        const uint64_t copyAlign  = std::max<uint64_t>(1u, BufferReadbackCopyAlignment());
+                        const uint64_t alignedSrc = (req.offset / copyAlign) * copyAlign;
+                        const uint64_t lead       = req.offset - alignedSrc;
+                        if (lead > UINT64_MAX - req.size) {
+                            return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Buffer readback aligned range overflow")};
+                        }
+                        const uint64_t alignedCopyBytes = AlignUpU64(req.size + lead, copyAlign);
+                        if (alignedCopyBytes == UINT64_MAX || alignedCopyBytes > UINT64_MAX - alignedSrc) {
+                            return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Buffer readback aligned byte size overflow")};
+                        }
+                        prep.copySrcOffset = alignedSrc;
+                        prep.copyLeadBytes = lead;
+                        prep.stagingBytes  = alignedCopyBytes;
+                        prep.needsGpuCopy  = true;
+                        anyNeedsGpuCopy    = true;
+                        bool foundInGraph  = false;
                         if (receiptGraph) {
                             for (const auto &gBuf : receiptGraph->GetData().buffers) {
                                 if (!gBuf.transient && gBuf.buffer == req.buffer) {
                                     prep.knownBufferState = gBuf.final;
+                                    prep.hasKnownState    = true;
                                     foundInGraph          = true;
                                     break;
                                 }
@@ -1343,6 +1219,7 @@ namespace sky::aurora {
                         if (!foundInGraph) {
                             if (const auto it = state->trackedBuffers.find(req.buffer); it != state->trackedBuffers.end() && !it->second.destroyed) {
                                 prep.knownBufferState = it->second.snapshot.accepted;
+                                prep.hasKnownState    = true;
                             }
                         }
                     }
@@ -1354,6 +1231,9 @@ namespace sky::aurora {
                     }
                     if (!imgDesc.usage.TestBit(ImageUsageFlagBit::TRANSFER_SRC)) {
                         return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image readback requires TRANSFER_SRC usage")};
+                    }
+                    if (imgDesc.samples != SampleCount::X1) {
+                        return SubmissionRejected{MakeError(FrameErrorCode::UNSUPPORTED, "Image readback does not support multisampled images")};
                     }
                     const uint32_t mip    = req.subRange.baseLevel;
                     const uint32_t layer  = req.subRange.baseLayer;
@@ -1378,13 +1258,43 @@ namespace sky::aurora {
                     if (!fmt.blockSize) {
                         return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image format has zero block size")};
                     }
+                    if ((bw > 1u && ext.width != mipW && (ext.width % bw) != 0u) ||
+                        (bh > 1u && ext.height != mipH && (ext.height % bh) != 0u)) {
+                        return SubmissionRejected{
+                            MakeError(FrameErrorCode::INVALID_ARGUMENT, "Partial compressed image readback extent must be block-aligned")};
+                    }
+                    AspectFlags copyAspect{};
+                    uint32_t    elementBytes = fmt.blockSize;
+                    if (fmt.hasDepth || fmt.hasStencil) {
+                        const AspectFlags requested = req.subRange.aspectMask;
+                        if (!requested) {
+                            copyAspect = fmt.hasDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::STENCIL_BIT;
+                        } else if (requested == AspectFlags(AspectFlagBit::DEPTH_BIT) && fmt.hasDepth) {
+                            copyAspect = AspectFlagBit::DEPTH_BIT;
+                        } else if (requested == AspectFlags(AspectFlagBit::STENCIL_BIT) && fmt.hasStencil) {
+                            copyAspect = AspectFlagBit::STENCIL_BIT;
+                        } else {
+                            return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT,
+                                                                "Depth/stencil image readback requires a single valid depth or stencil aspect")};
+                        }
+                        if (copyAspect == AspectFlags(AspectFlagBit::STENCIL_BIT)) {
+                            elementBytes = 1u;
+                        } else if (fmt.hasDepth && fmt.hasStencil) {
+                            elementBytes = 4u;
+                        }
+                    } else {
+                        if (req.subRange.aspectMask && req.subRange.aspectMask != AspectFlags(AspectFlagBit::COLOR_BIT)) {
+                            return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Color image readback requires COLOR_BIT aspect")};
+                        }
+                        copyAspect = AspectFlagBit::COLOR_BIT;
+                    }
                     const uint64_t bx       = (static_cast<uint64_t>(ext.width) + bw - 1u) / bw;
                     const uint64_t by       = (static_cast<uint64_t>(ext.height) + bh - 1u) / bh;
                     uint64_t       tightRow = 0u;
-                    if (!CheckedMulU64(bx, fmt.blockSize, tightRow)) {
+                    if (!CheckedMulU64(bx, elementBytes, tightRow)) {
                         return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image readback row size overflow")};
                     }
-                    const uint64_t rowAlign = LcmU64(256u, fmt.blockSize);
+                    const uint64_t rowAlign = LcmU64(256u, elementBytes);
                     if (rowAlign == 0u || rowAlign == UINT64_MAX) {
                         return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image readback row alignment overflow")};
                     }
@@ -1402,6 +1312,8 @@ namespace sky::aurora {
                     prep.req.extent              = ext;
                     prep.srcImage                = std::move(backing);
                     prep.imgDesc                 = imgDesc;
+                    prep.imageAspect             = copyAspect;
+                    prep.elementBytes            = elementBytes;
                     prep.needsGpuCopy            = true;
                     anyNeedsGpuCopy              = true;
                     prep.stagingBytes            = stagingBytes;
@@ -1410,20 +1322,24 @@ namespace sky::aurora {
                     prep.pending.rowCount        = static_cast<uint32_t>(by);
                     prep.pending.depthSlices     = ext.depth;
                     prep.pending.payloadBytes    = payloadBytes;
+                    prep.pending.stagingBytes    = stagingBytes;
+                    prep.pending.sourcePin       = prep.srcImage.pin;
 
                     bool foundInGraph = false;
                     if (receiptGraph) {
                         for (const auto &gImg : receiptGraph->GetData().images) {
                             if (!gImg.transient && gImg.image == req.image) {
-                                prep.knownLayout = gImg.final.At(layer * imgDesc.mipLevels + mip);
-                                foundInGraph     = true;
+                                prep.knownLayout   = gImg.final.At(layer * imgDesc.mipLevels + mip);
+                                prep.hasKnownState = true;
+                                foundInGraph       = true;
                                 break;
                             }
                         }
                     }
                     if (!foundInGraph) {
                         if (const auto it = state->trackedImages.find(req.image); it != state->trackedImages.end() && !it->second.destroyed) {
-                            prep.knownLayout = it->second.snapshot.accepted.At(layer * imgDesc.mipLevels + mip);
+                            prep.knownLayout   = it->second.snapshot.accepted.At(layer * imgDesc.mipLevels + mip);
+                            prep.hasKnownState = true;
                         }
                     }
                 }
@@ -1431,41 +1347,16 @@ namespace sky::aurora {
             }
         }
 
-        // Allocate staging from persistent readback ring (or overflow buffer) and record readback commands.
+        // Allocate staging from persistent readback ring (or overflow buffer) and delegate GPU copies to backend.
         std::vector<PendingReadback>       slotReadbacks;
         std::vector<CounterPtr<RefObject>> extraPins;
-        CommandBuffer                     *tailReadbackCmd = nullptr;
+        CommandBufferPtr                   tailReadbackCmd = nullptr;
         PersistentRing::Checkpoint         readbackCheckpoint{};
         bool                               hasReadbackCheckpoint = false;
         if (!preparedReadbacks.empty()) {
             slotReadbacks.reserve(preparedReadbacks.size());
             if (anyNeedsGpuCopy) {
-                if (!slot.readbackPool) {
-                    slot.readbackPool.reset(state->backend.GetDevice().CreateCommandPool(QueueType::GRAPHICS));
-                    if (!slot.readbackPool) {
-                        return SubmissionRejected{MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to create readback command pool")};
-                    }
-                    slot.readbackPoolDirty = false;
-                } else if (slot.readbackPoolDirty) {
-                    const auto reset = slot.readbackPool->TryReset();
-                    if (!reset.Succeeded()) {
-                        const bool lost = reset.error.code == GpuErrorCode::DEVICE_LOST;
-                        if (lost) {
-                            state->backend.MarkDeviceLost();
-                        }
-                        return SubmissionRejected{MakeError(lost ? FrameErrorCode::DEVICE_LOST : FrameErrorCode::SUBMIT_REJECTED,
-                                                            "Failed to reset readback command pool before retry", reset.error)};
-                    }
-                    slot.readbackPoolDirty = false;
-                }
-                if (!slot.readbackCommand) {
-                    slot.readbackCommand = slot.readbackPool->Allocate();
-                    if (!slot.readbackCommand) {
-                        return SubmissionRejected{MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate readback command buffer")};
-                    }
-                }
-
-                state->readbackRing.Reclaim(CompletedValue());
+                state->readbackRing.Reclaim(state->SafeReadbackReclaimValue(CompletedValue()));
                 const bool hasRing    = state->EnsureReadbackRing(state->initInfo.readbackRingBytes);
                 readbackCheckpoint    = state->readbackRing.SaveCheckpoint();
                 hasReadbackCheckpoint = true;
@@ -1473,13 +1364,20 @@ namespace sky::aurora {
                     if (!prep.needsGpuCopy) {
                         continue;
                     }
-                    const uint64_t align = (prep.req.kind == ReadbackKind::IMAGE) ? 512u : 256u;
-                    if (hasRing && prep.stagingBytes > 0u) {
-                        if (const auto off = state->readbackRing.TryPlace(prep.stagingBytes, align)) {
-                            state->readbackRing.CommitPlacement(*off, prep.stagingBytes, slot.timelineValue);
-                            prep.pending.staging       = state->readbackRing.buffer;
-                            prep.pending.persistentPtr = state->readbackRing.mapped;
-                            prep.pending.stagingOffset = *off;
+                    const uint64_t ringAlign = (prep.req.kind == ReadbackKind::IMAGE) ? 512u : 256u;
+                    const uint64_t dstAlign  = (prep.req.kind == ReadbackKind::IMAGE && prep.elementBytes > 0u)
+                                                   ? LcmU64(512u, prep.elementBytes)
+                                                   : ringAlign;
+                    const uint64_t extraPad  = (dstAlign > ringAlign && dstAlign != UINT64_MAX) ? (dstAlign - ringAlign) : 0u;
+                    uint64_t       ringReq   = 0u;
+                    if (hasRing && prep.stagingBytes > 0u && dstAlign > 0u && dstAlign != UINT64_MAX &&
+                        CheckedAddU64(prep.stagingBytes, extraPad, ringReq)) {
+                        TimelineRingAllocation alloc{};
+                        if (state->readbackRing.TryAllocateAndCommit(ringReq, ringAlign, slot.timelineValue, alloc)) {
+                            const uint64_t alignedOffset = (dstAlign > ringAlign) ? AlignUpU64(alloc.offset, dstAlign) : alloc.offset;
+                            prep.pending.staging         = state->readbackRing.buffer;
+                            prep.pending.persistentPtr   = state->readbackRing.mapped;
+                            prep.pending.stagingOffset   = alignedOffset + prep.copyLeadBytes;
                             continue;
                         }
                     }
@@ -1489,128 +1387,74 @@ namespace sky::aurora {
                     stDesc.memory              = MemoryType::GPU_TO_CPU;
                     prep.pending.staging       = BufferPtr(state->backend.GetDevice().CreateBuffer(stDesc));
                     prep.pending.persistentPtr = nullptr;
-                    prep.pending.stagingOffset = 0u;
+                    prep.pending.stagingOffset = prep.copyLeadBytes;
                     if (!prep.pending.staging) {
                         state->readbackRing.RestoreCheckpoint(readbackCheckpoint);
                         return SubmissionRejected{MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate readback staging buffer")};
                     }
                 }
 
-                slot.readbackPoolDirty = true;
-                slot.readbackCommand->Begin();
-                {
-                    BarrierInfo preBarrier{};
-                    preBarrier.srcStage = PipelineStageBit::NONE;
-                    preBarrier.dstStage = PipelineStageBit::TRANSFER;
-                    for (const auto &prep : preparedReadbacks) {
-                        if (!prep.needsGpuCopy) {
-                            continue;
+                std::vector<PreparedReadbackCopy> copies;
+                copies.reserve(preparedReadbacks.size());
+                for (const auto &prep : preparedReadbacks) {
+                    if (!prep.needsGpuCopy) {
+                        continue;
+                    }
+                    PreparedReadbackCopy copy{};
+                    copy.kind       = prep.req.kind;
+                    copy.dstStaging = prep.pending.staging.Get();
+                    copy.dstOffset  = prep.pending.stagingOffset - prep.copyLeadBytes;
+                    if (prep.req.kind == ReadbackKind::BUFFER) {
+                        copy.srcBuffer           = prep.srcBuffer.Get();
+                        copy.srcOffset           = prep.copySrcOffset;
+                        copy.byteSize            = prep.stagingBytes;
+                        copy.knownBufferState    = prep.knownBufferState;
+                        copy.hasKnownBufferState = prep.hasKnownState;
+                        extraPins.emplace_back(prep.srcBuffer.Get());
+                    } else {
+                        const auto    &fmt         = GetImageFormatInfo(prep.imgDesc.format);
+                        const uint32_t bw          = std::max(1u, fmt.blockWidth);
+                        const uint64_t rowBlocks   = prep.pending.alignedRowBytes / prep.elementBytes;
+                        uint64_t       rowTexels64 = 0u;
+                        if (!CheckedMulU64(rowBlocks, bw, rowTexels64) || rowTexels64 > UINT32_MAX) {
+                            state->readbackRing.RestoreCheckpoint(readbackCheckpoint);
+                            return SubmissionRejected{MakeError(FrameErrorCode::INVALID_ARGUMENT, "Image readback row texel length overflow")};
                         }
-                        if (prep.req.kind == ReadbackKind::BUFFER) {
-                            const AccessFlags srcAcc = CopyBufferStateToAccessFlags(prep.knownBufferState);
-                            if (srcAcc != AccessFlagBit::COPY_SRC) {
-                                preBarrier.srcStage |= AccessFlagsToStageFlags(srcAcc);
-                                BufferBarrierInfo bb{};
-                                bb.buffer    = prep.srcBuffer.Get();
-                                bb.offset    = prep.req.offset;
-                                bb.range     = prep.req.size;
-                                bb.srcAccess = srcAcc;
-                                bb.dstAccess = AccessFlagBit::COPY_SRC;
-                                preBarrier.bufferBarriers.push_back(bb);
-                            }
-                        } else if (prep.knownLayout != ImageLayout::TRANSFER_SRC) {
-                            const AccessFlags srcAcc = ImageLayoutToAccessFlags(prep.knownLayout, state->backend.GetAPI(), prep.imgDesc.usage);
-                            preBarrier.srcStage |=
-                                (srcAcc == AccessFlagBit::NONE ? PipelineStageFlags(PipelineStageBit::BOTTOM) : AccessFlagsToStageFlags(srcAcc));
-                            const auto       aspect = GetImageFormatInfo(prep.imgDesc.format).hasDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::COLOR_BIT;
-                            ImageBarrierInfo ib{};
-                            ib.image     = prep.srcImage.Get();
-                            ib.oldLayout = prep.knownLayout;
-                            ib.newLayout = ImageLayout::TRANSFER_SRC;
-                            ib.srcAccess = srcAcc;
-                            ib.dstAccess = AccessFlagBit::COPY_SRC;
-                            ib.subRange  = {prep.req.subRange.baseLevel, 1, prep.req.subRange.baseLayer, 1, aspect};
-                            preBarrier.imageBarriers.push_back(ib);
+                        copy.srcImage            = prep.srcImage.Get();
+                        copy.byteSize            = prep.stagingBytes;
+                        copy.imageDesc           = prep.imgDesc;
+                        copy.mipLevel            = prep.req.subRange.baseLevel;
+                        copy.arrayLayer          = prep.req.subRange.baseLayer;
+                        copy.imageExtent         = prep.req.extent;
+                        copy.imageAspect         = prep.imageAspect;
+                        copy.alignedRowBytes     = prep.pending.alignedRowBytes;
+                        copy.rowTexels           = static_cast<uint32_t>(rowTexels64);
+                        copy.rowCount            = prep.pending.rowCount;
+                        copy.knownImageLayout    = prep.knownLayout;
+                        copy.hasKnownImageLayout = prep.hasKnownState;
+                        if (prep.srcImage.owned) {
+                            extraPins.emplace_back(prep.srcImage.owned.Get());
                         }
                     }
-                    if (!preBarrier.bufferBarriers.empty() || !preBarrier.imageBarriers.empty()) {
-                        if (preBarrier.srcStage == PipelineStageFlags{}) {
-                            preBarrier.srcStage = PipelineStageBit::TOP;
-                        }
-                        slot.readbackCommand->PipelineBarrier(preBarrier);
-                    }
+                    copies.push_back(copy);
+                }
 
-                    auto blit = slot.readbackCommand->CreateBlitEncoder();
-                    for (const auto &prep : preparedReadbacks) {
-                        if (!prep.needsGpuCopy) {
-                            continue;
-                        }
-                        if (prep.req.kind == ReadbackKind::BUFFER) {
-                            blit->CopyBuffer(prep.srcBuffer.Get(), prep.pending.staging.Get(), prep.req.size, prep.req.offset,
-                                             prep.pending.stagingOffset);
-                            extraPins.emplace_back(prep.srcBuffer.Get());
-                        } else {
-                            const auto     &fmt       = GetImageFormatInfo(prep.imgDesc.format);
-                            const uint32_t  bw        = std::max(1u, fmt.blockWidth);
-                            const uint32_t  rowTexels = static_cast<uint32_t>((prep.pending.alignedRowBytes / fmt.blockSize) * bw);
-                            const auto      aspect    = fmt.hasDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::COLOR_BIT;
-                            BufferImageCopy region{};
-                            region.bufferOffset      = prep.pending.stagingOffset;
-                            region.bufferRowLength   = rowTexels;
-                            region.bufferImageHeight = prep.req.extent.height;
-                            region.imageOffset       = {0, 0, 0};
-                            region.imageExtent       = prep.req.extent;
-                            region.subRange          = {prep.req.subRange.baseLevel, prep.req.subRange.baseLayer, 1, aspect};
-                            blit->CopyImageToBuffer(prep.srcImage.Get(), prep.pending.staging.Get(), {region});
-                            if (prep.srcImage.owned) {
-                                extraPins.emplace_back(prep.srcImage.owned.Get());
-                            }
-                        }
-                    }
-
-                    BarrierInfo postBarrier{};
-                    postBarrier.srcStage = PipelineStageBit::TRANSFER;
-                    postBarrier.dstStage = PipelineStageBit::NONE;
-                    for (const auto &prep : preparedReadbacks) {
-                        if (!prep.needsGpuCopy) {
-                            continue;
-                        }
-                        if (prep.req.kind == ReadbackKind::BUFFER) {
-                            const AccessFlags dstAcc = CopyBufferStateToAccessFlags(prep.knownBufferState);
-                            if (dstAcc != AccessFlagBit::COPY_SRC) {
-                                postBarrier.dstStage |= AccessFlagsToStageFlags(dstAcc);
-                                BufferBarrierInfo bb{};
-                                bb.buffer    = prep.srcBuffer.Get();
-                                bb.offset    = prep.req.offset;
-                                bb.range     = prep.req.size;
-                                bb.srcAccess = AccessFlagBit::COPY_SRC;
-                                bb.dstAccess = dstAcc;
-                                postBarrier.bufferBarriers.push_back(bb);
-                            }
-                        } else if (prep.knownLayout != ImageLayout::TRANSFER_SRC && prep.knownLayout != ImageLayout::UNDEFINED) {
-                            const AccessFlags dstAcc = ImageLayoutToAccessFlags(prep.knownLayout, state->backend.GetAPI(), prep.imgDesc.usage);
-                            postBarrier.dstStage |=
-                                (dstAcc == AccessFlagBit::NONE ? PipelineStageFlags(PipelineStageBit::TOP) : AccessFlagsToStageFlags(dstAcc));
-                            const auto       aspect = GetImageFormatInfo(prep.imgDesc.format).hasDepth ? AspectFlagBit::DEPTH_BIT : AspectFlagBit::COLOR_BIT;
-                            ImageBarrierInfo ib{};
-                            ib.image     = prep.srcImage.Get();
-                            ib.oldLayout = ImageLayout::TRANSFER_SRC;
-                            ib.newLayout = prep.knownLayout;
-                            ib.srcAccess = AccessFlagBit::COPY_SRC;
-                            ib.dstAccess = dstAcc;
-                            ib.subRange  = {prep.req.subRange.baseLevel, 1, prep.req.subRange.baseLayer, 1, aspect};
-                            postBarrier.imageBarriers.push_back(ib);
-                        }
-                    }
-                    if (!postBarrier.bufferBarriers.empty() || !postBarrier.imageBarriers.empty()) {
-                        if (postBarrier.dstStage == PipelineStageFlags{}) {
-                            postBarrier.dstStage = PipelineStageBit::BOTTOM;
-                        }
-                        slot.readbackCommand->PipelineBarrier(postBarrier);
+                std::vector<RefObject *> hookPins;
+                auto                     rbRes = OnRecordReadbacks(identity.slot.slot, copies, tailReadbackCmd, hookPins);
+                if (auto *err = std::get_if<FrameError>(&rbRes)) {
+                    state->readbackRing.RestoreCheckpoint(readbackCheckpoint);
+                    ObserveFailure(*err);
+                    return SubmissionRejected{std::move(*err)};
+                }
+                if (!tailReadbackCmd) {
+                    state->readbackRing.RestoreCheckpoint(readbackCheckpoint);
+                    return SubmissionRejected{MakeError(FrameErrorCode::INVALID_STATE, "OnRecordReadbacks returned null command buffer")};
+                }
+                for (RefObject *pin : hookPins) {
+                    if (pin != nullptr) {
+                        extraPins.emplace_back(pin);
                     }
                 }
-                slot.readbackCommand->End();
-                tailReadbackCmd = slot.readbackCommand;
             }
 
             for (auto &prep : preparedReadbacks) {
@@ -2080,6 +1924,16 @@ namespace sky::aurora {
         return state->initInfo.maxRecordingsPerSlot;
     }
 
+    uint64_t RhiFrameContextBase::GetSlotUploadPayloadBytes(uint32_t slotIndex) const noexcept
+    {
+        return slotIndex < state->slots.size() ? state->slots[slotIndex].uploadPayloadBytes : 0u;
+    }
+
+    uint64_t RhiFrameContextBase::GetSlotUploadCopyBytes(uint32_t slotIndex) const noexcept
+    {
+        return slotIndex < state->slots.size() ? state->slots[slotIndex].uploadCopyBytes : 0u;
+    }
+
     bool RhiFrameContextBase::IsDeviceLost() const noexcept
     {
         return state->IsLost();
@@ -2136,20 +1990,6 @@ namespace sky::aurora {
         }
     }
 
-    FrameOperationResult RhiFrameContextBase::ValidatePlan(const FramePlanLease &plan) const noexcept
-    {
-        if (plan.ownerState != state.get()) {
-            return MakeError(FrameErrorCode::WRONG_CONTEXT, "Plan lease belongs to a different IFrameContext");
-        }
-        if (auto err = state->ValidateSlot(plan.identity.slot)) {
-            return std::move(*err);
-        }
-        if (!plan.borrower || state->slots[plan.identity.slot.slot].borrower.lock() != plan.borrower) {
-            return MakeError(FrameErrorCode::INVALID_STATE, "Plan lease does not match active slot borrower");
-        }
-        return FrameOperationComplete{};
-    }
-
     FrameOperationResult RhiFrameContextBase::ValidateCancelTicket(const EncodingTicket &ticket) const noexcept
     {
         if (auto err = state->ValidateSlot(ticket.frame.slot, /*allowTerminal=*/true)) {
@@ -2181,39 +2021,6 @@ namespace sky::aurora {
         return ticket;
     }
 
-    CommandAllocationResult RhiFrameContextBase::AllocatePlanCommand(const FramePlanLease &plan, uint32_t ordinal) noexcept
-    {
-        if (plan.ownerState != state.get()) {
-            return MakeError(FrameErrorCode::WRONG_CONTEXT, "Plan lease belongs to a different IFrameContext");
-        }
-        if (auto err = state->ValidateSlot(plan.identity.slot)) {
-            return std::move(*err);
-        }
-        auto &s = state->slots[plan.identity.slot.slot];
-        if (!plan.borrower || s.borrower.lock() != plan.borrower) {
-            return MakeError(FrameErrorCode::INVALID_STATE, "Plan borrower mismatch during command allocation");
-        }
-        if (ordinal != s.issued || ordinal >= state->initInfo.maxRecordingsPerSlot || ordinal > s.commands.size()) {
-            return MakeError(FrameErrorCode::INVALID_STATE, "Invalid command ordinal");
-        }
-        if (!s.pool) {
-            s.pool.reset(state->backend.GetDevice().CreateCommandPool(QueueType::GRAPHICS));
-            if (!s.pool) {
-                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to create slot command pool");
-            }
-        }
-        if (ordinal == s.commands.size()) {
-            s.commands.reserve(s.commands.size() + 1u);
-            auto *command = s.pool->Allocate();
-            if (!command) {
-                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate primary command buffer");
-            }
-            s.commands.push_back(command);
-        }
-        ++s.issued;
-        return s.commands[ordinal];
-    }
-
     FrameRecordResult RhiFrameContextBase::FinishPlanRecording(const FramePlanLease &plan, FrameRecordingInputs inputs) noexcept
     {
         if (plan.ownerState != state.get()) {
@@ -2226,10 +2033,8 @@ namespace sky::aurora {
         if (!plan.borrower || s.borrower.lock() != plan.borrower) {
             return MakeError(FrameErrorCode::INVALID_STATE, "Plan borrower mismatch during FinishPlanRecording");
         }
-        if ((!s.issued && inputs.commands.empty()) || (inputs.commands.empty() && s.issued > s.commands.size()) ||
-            (!inputs.commands.empty() &&
-             (s.issued || inputs.commands.size() > state->initInfo.maxRecordingsPerSlot ||
-              std::any_of(inputs.commands.begin(), inputs.commands.end(), [](const auto *cmd) { return !cmd; })))) {
+        if (s.issued || inputs.commands.empty() || inputs.commands.size() > state->initInfo.maxRecordingsPerSlot ||
+            std::any_of(inputs.commands.begin(), inputs.commands.end(), [](const auto *cmd) { return !cmd; })) {
             return MakeError(FrameErrorCode::INVALID_STATE, "Invalid command buffer list in FinishPlanRecording");
         }
 
@@ -2237,23 +2042,29 @@ namespace sky::aurora {
         frame->identity   = plan.identity;
         frame->ownerState = state.get();
         frame->SetOwnerToken(state.get());
-        frame->borrower   = plan.borrower;
-        frame->states     = plan.states;
-        frame->hasReceipt = (inputs.receipt.graph != nullptr);
-        frame->receipt    = std::move(inputs.receipt);
-        if (inputs.commands.empty()) {
-            frame->submission.commandBuffers.assign(s.commands.begin(), s.commands.begin() + s.issued);
-        } else {
-            frame->submission.commandBuffers = std::move(inputs.commands);
-            s.issued                         = static_cast<uint32_t>(frame->submission.commandBuffers.size());
-        }
+        frame->borrower                    = plan.borrower;
+        frame->states                      = plan.states;
+        frame->hasReceipt                  = (inputs.receipt.graph != nullptr);
+        frame->receipt                     = std::move(inputs.receipt);
+        frame->submission.commandBuffers   = std::move(inputs.commands);
+        s.issued                           = static_cast<uint32_t>(frame->submission.commandBuffers.size());
         frame->submission.waitSemaphores   = std::move(inputs.waits);
         frame->submission.signalSemaphores = std::move(inputs.signals);
         frame->resources                   = std::move(inputs.resources);
         frame->payload                     = std::move(inputs.payload);
         frame->profile                     = std::move(inputs.profile);
         frame->telemetry                   = inputs.telemetry;
-        frame->onAccepted                  = std::move(inputs.onAccepted);
+        frame->telemetry.uploadPayloadBytes = std::max(frame->telemetry.uploadPayloadBytes, s.uploadPayloadBytes);
+        frame->telemetry.uploadCopyBytes    = std::max(frame->telemetry.uploadCopyBytes, s.uploadCopyBytes);
+        if (frame->telemetry.uploadBytes == 0u && s.uploadPayloadBytes > 0u) {
+            frame->telemetry.uploadBytes = s.uploadPayloadBytes;
+        }
+        if (frame->telemetry.uploadPages == 0u && s.uploadPayloadBytes > 0u) {
+            frame->telemetry.uploadPages = 1u;
+        }
+        frame->telemetry.nativeObjectsCreated += s.uploadRingGrowths;
+        frame->telemetry.ringHighWaterBytes = std::max(frame->telemetry.ringHighWaterBytes, state->uploadRing.highWaterBytes);
+        frame->onAccepted                   = std::move(inputs.onAccepted);
         for (const auto &wait : frame->submission.waitSemaphores) {
             if (wait.semaphore) {
                 frame->resources.emplace_back(wait.semaphore);
@@ -2310,8 +2121,7 @@ namespace sky::aurora {
         s.encodeCancelled = false;
         s.ticket.reset();
         if (!std::holds_alternative<std::unique_ptr<RecordedFrame>>(result) && s.issued) {
-            s.needsPoolReset = true;
-            s.issued         = 0u;
+            s.issued = 0u;
         }
         return result;
     }
@@ -2334,48 +2144,6 @@ namespace sky::aurora {
         }
         s.encodeCancelled = true;
         return FrameOperationComplete{};
-    }
-
-    std::variant<FrameError, RhiFrameContextBase::ScratchSlice>
-    RhiFrameContextBase::AllocateScratchBuffer(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept
-    {
-        if (auto err = state->ValidateSlot(slot)) {
-            return std::move(*err);
-        }
-        auto      &s      = state->slots[slot.slot];
-        const auto offset = FrameRangeOffset(s.scratchCursor, kDefaultScratchBudgetBytes, size, alignment);
-        if (!offset) {
-            return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Per-slot scratch buffer budget exhausted");
-        }
-        if (!s.scratchBuffer) {
-            Buffer::Descriptor desc{};
-            desc.size       = kDefaultScratchBudgetBytes;
-            desc.usage      = BufferUsageFlagBit::TRANSFER_SRC | BufferUsageFlagBit::TRANSFER_DST;
-            desc.memory     = MemoryType::GPU_ONLY;
-            s.scratchBuffer = BufferPtr(state->backend.GetDevice().CreateBuffer(desc));
-            if (!s.scratchBuffer) {
-                return MakeError(FrameErrorCode::OUT_OF_MEMORY, "Failed to allocate per-slot scratch buffer");
-            }
-        }
-        s.scratchCursor = *offset + size;
-        return ScratchSlice{s.scratchBuffer, *offset, size};
-    }
-
-    uint64_t RhiFrameContextBase::GetScratchCursor(BackendFrameSlot slot) const noexcept
-    {
-        return slot.slot < state->slots.size() ? state->slots[slot.slot].scratchCursor : 0u;
-    }
-
-    void RhiFrameContextBase::RestoreScratchCursor(BackendFrameSlot slot, uint64_t cursor) noexcept
-    {
-        if (slot.slot < state->slots.size()) {
-            state->slots[slot.slot].scratchCursor = cursor;
-        }
-    }
-
-    uint64_t RhiFrameContextBase::GetScratchBudgetBytes() const noexcept
-    {
-        return kDefaultScratchBudgetBytes;
     }
 
     uint64_t RhiFrameContextBase::GetUploadRingHighWaterBytes() const noexcept

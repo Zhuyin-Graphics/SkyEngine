@@ -143,7 +143,7 @@ namespace {
             }
             context = CreateTestBackend(*device, info);
             ASSERT_TRUE(context);
-            frameContext = CreateTestFrameContext(*context, info);
+            frameContext = CreateTestFrameContext(*context, fcInfo);
             ASSERT_TRUE(frameContext);
             shaders[0] = ShaderOf(false);
             shaders[1] = ShaderOf(true);
@@ -335,6 +335,7 @@ namespace {
         }
         Device                                *device      = nullptr;
         RenderBackendInit                      info;
+        FrameContextInit                       fcInfo;
         uint32_t                               workerCount = 3;
         std::unique_ptr<TestRenderWorkerPool>  pool;
         std::unique_ptr<IRenderBackend>        context;
@@ -413,7 +414,7 @@ TEST_P(IndexedRaster, DepthLoadAcrossScopesPreservesOcclusion)
 
 TEST_P(IndexedRaster, DepthResolveMinMaxPreserveSelectedCellAndDiscardedSource)
 {
-    info.inflightFrames = 1;
+    fcInfo.inflightFrames = 1;
     std::array<std::vector<uint8_t>, 2> serialPixels;
     uint32_t                            supported = 0;
     for (auto samples : {SampleCount::X2, SampleCount::X4, SampleCount::X8}) {
@@ -742,8 +743,8 @@ TEST_P(IndexedRaster, InvalidRangesBindingsAndDepthAreRejected)
 
 TEST_P(IndexedRaster, DescriptorBudgetFailureRollsBackForSameLeaseRetry)
 {
-    info.resourceDescriptors = 3;
-    info.descriptorSets      = 3;
+    fcInfo.transientResourceDescriptors = 3;
+    fcInfo.descriptorSets               = 3;
     ResetContext();
     const auto lease = Begin();
     auto       probe = MakeGraph(lease, IndexType::U16, 4);

@@ -142,7 +142,7 @@ namespace sky::aurora {
         if (capability == BindlessCapability::NONE) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
         }
-        auto allocated = slots.Allocate(kind, vkImage->GetId());
+        auto allocated = slots.Allocate(kind);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
@@ -211,7 +211,7 @@ namespace sky::aurora {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan descriptor indexing device does not support uniform buffer update-after-bind"};
         }
 
-        auto allocated = slots.Allocate(kind, vkBuf->GetId());
+        auto allocated = slots.Allocate(kind);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
@@ -243,7 +243,7 @@ namespace sky::aurora {
         if (capability == BindlessCapability::NONE) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "Vulkan bindless table is not initialized"};
         }
-        auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, vkSmp->GetId());
+        auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }

@@ -54,14 +54,4 @@ namespace sky::aurora {
         return first;
     }
 
-    std::optional<uint64_t> FrameRangeOffset(uint64_t cursor, uint64_t capacity, uint64_t size, uint64_t alignment) noexcept
-    {
-        if (!size || !alignment || (alignment & (alignment - 1)) || cursor > capacity)
-            return {};
-        const auto padding = (alignment - (cursor & (alignment - 1))) & (alignment - 1);
-        if (padding > capacity - cursor || size > capacity - cursor - padding)
-            return {};
-        return cursor + padding;
-    }
-
 } // namespace sky::aurora

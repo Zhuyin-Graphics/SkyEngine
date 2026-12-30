@@ -69,8 +69,10 @@ namespace {
 #else
             constexpr auto api = API::VULKAN;
 #endif
-            Instance::Get()->Init({"FrameGraphComposition", "SkyEngine", true, api});
-            device = Instance::Get()->GetDevice();
+            auto acquired = Instance::Get()->Acquire({"FrameGraphComposition", "SkyEngine", true, api});
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<Instance::DeviceSession>>(acquired));
+            session = std::move(std::get<std::unique_ptr<Instance::DeviceSession>>(acquired));
+            device  = session->GetDevice();
             ASSERT_TRUE(device);
             RenderBackendInit info{};
             auto              created = device->CreateRenderBackend(info);
@@ -100,9 +102,12 @@ namespace {
                 anchor.reset();
             }
             backend.reset();
+            device = nullptr;
+            session.reset();
             Instance::Destroy();
         }
-        Device                                *device = nullptr;
+        std::unique_ptr<Instance::DeviceSession> session;
+        Device                                  *device = nullptr;
         std::unique_ptr<IRenderBackend>        backend;
         std::unique_ptr<IFrameContext>         frameContext;
         std::shared_ptr<BackendLifetimeAnchor> anchor;

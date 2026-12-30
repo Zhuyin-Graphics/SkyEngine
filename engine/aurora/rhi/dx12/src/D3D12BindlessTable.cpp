@@ -236,7 +236,7 @@ namespace sky::aurora {
         if (!initialized || !resourceHeap) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
         }
-        auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(d3dImg->GetNativeHandle()));
+        auto allocated = slots.Allocate(kind);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
@@ -292,7 +292,7 @@ namespace sky::aurora {
         if (!initialized || !resourceHeap) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
         }
-        auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(d3dBuf->GetNativeHandle()));
+        auto allocated = slots.Allocate(kind);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }
@@ -324,7 +324,7 @@ namespace sky::aurora {
         if (!initialized || !samplerHeap) {
             return FrameError{FrameErrorCode::UNSUPPORTED, "DX12 bindless table requires SM6.6+"};
         }
-        auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, reinterpret_cast<uint64_t>(d3dSmp));
+        auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER);
         if (const auto *err = std::get_if<FrameError>(&allocated)) {
             return *err;
         }

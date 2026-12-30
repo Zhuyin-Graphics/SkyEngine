@@ -34,10 +34,26 @@ namespace sky::aurora {
     // Single-owner, lock-free frame execution base for Vulkan/DX12/Metal IFrameContext subclasses.
     class RhiFrameContextBase : public IFrameContext {
     public:
-        struct ScratchSlice {
-            BufferPtr buffer;
-            uint64_t  offset = 0;
-            uint64_t  size   = 0;
+        struct PreparedReadbackCopy {
+            ReadbackKind     kind             = ReadbackKind::BUFFER;
+            Buffer          *srcBuffer        = nullptr;
+            Image           *srcImage         = nullptr;
+            Buffer          *dstStaging       = nullptr;
+            uint64_t         srcOffset        = 0;
+            uint64_t         dstOffset        = 0;
+            uint64_t         byteSize         = 0;
+            BackendImageDesc imageDesc{};
+            uint32_t         mipLevel         = 0;
+            uint32_t         arrayLayer       = 0;
+            Extent3D         imageExtent{};
+            AspectFlags      imageAspect{};
+            uint64_t         alignedRowBytes  = 0;
+            uint32_t         rowTexels        = 0;
+            uint32_t         rowCount            = 0;
+            CopyBufferState  knownBufferState    = CopyBufferState::COPY_DESTINATION;
+            ImageLayout      knownImageLayout    = ImageLayout::TRANSFER_SRC;
+            bool             hasKnownBufferState = false;
+            bool             hasKnownImageLayout = false;
         };
 
         RhiFrameContextBase(RhiRenderBackendBase &backend, TimelineId timelineId) noexcept;
@@ -83,24 +99,18 @@ namespace sky::aurora {
         bool IsGpuProfilingEnabled() const noexcept override;
         void WaitIdle() noexcept override;
 
-        // Plan/recording helpers exposed so legacy bridge and native subclasses share slot tracking.
+        // Plan/recording helpers shared by native subclasses.
         uint16_t                  GetContextTag() const noexcept;
         std::optional<FrameError> ValidateAllocationSlot(BackendFrameSlot slot) const noexcept;
         bool                      MatchesIssuedPlan(const std::unique_ptr<BackendCompiledFrame> &compiled) const noexcept;
         void                      ClearIssuedPlan(uint32_t slotIndex) noexcept;
-        FrameOperationResult      ValidatePlan(const FramePlanLease &plan) const noexcept;
         FrameOperationResult      ValidateCancelTicket(const EncodingTicket &ticket) const noexcept;
         FrameDispatchResult       BeginEncoding(const FramePlanLease &plan) noexcept;
-        CommandAllocationResult   AllocatePlanCommand(const FramePlanLease &plan, uint32_t ordinal) noexcept;
         FrameRecordResult         FinishPlanRecording(const FramePlanLease &plan, FrameRecordingInputs inputs) noexcept;
         void                      PublishEncoding(const EncodingTicket &ticket, FrameRecordResult result) noexcept;
         void                      PublishCancelledEncoding(const EncodingTicket &ticket) noexcept;
         FrameCollectResult        TryCollectPublishedEncode(const EncodingTicket &ticket) noexcept;
         FrameOperationResult      CancelPublishedEncode(const EncodingTicket &ticket) noexcept;
-        std::variant<FrameError, ScratchSlice> AllocateScratchBuffer(BackendFrameSlot slot, uint64_t size, uint64_t alignment) noexcept;
-        uint64_t                  GetScratchCursor(BackendFrameSlot slot) const noexcept;
-        void                      RestoreScratchCursor(BackendFrameSlot slot, uint64_t cursor) noexcept;
-        uint64_t                  GetScratchBudgetBytes() const noexcept;
         uint64_t                  GetUploadRingHighWaterBytes() const noexcept;
         void                      NotifyGpuTimelineCompleted(uint64_t completedValue) noexcept;
         void                      NotifyCompletionCallback() noexcept;
@@ -132,7 +142,23 @@ namespace sky::aurora {
         }
         virtual BackendCompileResult OnCompileGraph(BackendFrameSlot                        slot,
                                                     std::shared_ptr<const FrozenFrameGraph> graph,
-                                                    const ResolvedFrameGraphHandles        &resolved) = 0;
+                                                    const ResolvedFrameGraphHandles        &resolved,
+                                                    const FrameGraphAnalysis               &analysis) = 0;
+        virtual uint32_t BufferReadbackCopyAlignment() const noexcept
+        {
+            return 1u;
+        }
+        virtual FrameOperationResult OnRecordReadbacks(uint32_t                              slotIndex,
+                                                       std::span<const PreparedReadbackCopy> copies,
+                                                       CommandBufferPtr                     &outCommandBuffer,
+                                                       std::vector<RefObject *>             &extraPins) noexcept
+        {
+            (void)slotIndex;
+            (void)copies;
+            (void)outCommandBuffer;
+            (void)extraPins;
+            return FrameError{FrameErrorCode::UNSUPPORTED, "Native readback recording is unsupported on this backend"};
+        }
         virtual FrameDispatchResult  OnDispatchEncode(std::unique_ptr<BackendCompiledFrame> &compiled,
                                                       const RenderWorkerPool                *workerPool) noexcept = 0;
         virtual FrameCollectResult   OnPollEncode(const EncodingTicket &ticket) noexcept
@@ -200,6 +226,8 @@ namespace sky::aurora {
         const FrameContextInit   &GetInitInfo() const noexcept;
         uint32_t                  GetInflightFrames() const noexcept;
         uint32_t                  GetMaxRecordingsPerSlot() const noexcept;
+        uint64_t                  GetSlotUploadPayloadBytes(uint32_t slotIndex) const noexcept;
+        uint64_t                  GetSlotUploadCopyBytes(uint32_t slotIndex) const noexcept;
         bool                      IsDeviceLost() const noexcept;
         void                      ObserveFailure(const FrameError &error) noexcept;
 

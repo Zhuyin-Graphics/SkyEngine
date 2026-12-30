@@ -2,8 +2,10 @@
 
 #include <aurora/backend/BindlessTypes.h>
 #include <aurora/rdg/FrameExecutionTypes.h>
+#include <aurora/rhi/Buffer.h>
 #include <aurora/rhi/Core.h>
 #include <aurora/rhi/Image.h>
+#include <aurora/rhi/Sampler.h>
 #include <aurora/rhi/Shader.h>
 #include <aurora/rhi/ShaderArtifact.h>
 #include <aurora/rhi/ShaderParameters.h>
@@ -301,47 +303,14 @@ namespace sky::aurora {
         bool               tileLocalReadRequiresAlignedSlots = false;
         bool               supportsAsyncCompute              = false;
         bool               supportsTransferQueue             = false;
-        bool               supportsRayTracing                = false;
-        bool               supportsMeshShaders               = false;
         bool               supportsDepthStencilResolve       = false;
         uint8_t            supportedDepthResolveModeMask     = 0;
         bool               supportsResidencySet              = false;
     };
 
-    struct BackendBufferDesc {
-        uint64_t         size      = 0;
-        BufferUsageFlags usage;
-        MemoryType       memory    = MemoryType::GPU_ONLY;
-        const char      *debugName = nullptr;
-    };
-
-    struct BackendImageDesc {
-        ImageType           imageType   = ImageType::IMAGE_2D;
-        PixelFormat         format      = PixelFormat::UNDEFINED;
-        Extent3D            extent{1, 1, 1};
-        uint32_t            mipLevels   = 1;
-        uint32_t            arrayLayers = 1;
-        SampleCount         samples     = SampleCount::X1;
-        ImageUsageFlags     usage;
-        ImageViewUsageFlags viewUsage;
-        MemoryType          memory      = MemoryType::GPU_ONLY;
-        const char         *debugName   = nullptr;
-    };
-
-    struct BackendSamplerDesc {
-        Filter    magFilter        = Filter::LINEAR;
-        Filter    minFilter        = Filter::LINEAR;
-        MipFilter mipmapMode       = MipFilter::LINEAR;
-        WrapMode  addressModeU     = WrapMode::REPEAT;
-        WrapMode  addressModeV     = WrapMode::REPEAT;
-        WrapMode  addressModeW     = WrapMode::REPEAT;
-        float     minLod           = 0.f;
-        float     maxLod           = 1000.f;
-        float     maxAnisotropy    = 1.f;
-        bool      anisotropyEnable = false;
-
-        bool operator==(const BackendSamplerDesc &) const = default;
-    };
+    using BackendBufferDesc  = Buffer::Descriptor;
+    using BackendImageDesc   = Image::Descriptor;
+    using BackendSamplerDesc = Sampler::Descriptor;
 
     struct BackendShaderDesc {
         std::vector<ShaderStageArtifactPtr> stages;
@@ -381,17 +350,6 @@ namespace sky::aurora {
     };
 
     struct RenderBackendInit {
-        uint32_t              inflightFrames           = 2;
-        uint32_t              maxRecordingsPerSlot     = 256;
-        uint32_t              resourceDescriptors      = 1024;
-        uint32_t              samplerDescriptors       = 128;
-        uint32_t              descriptorSets           = 256;
-        uint32_t              renderTargets            = 256;
-        uint64_t              uploadPageBytes          = 4ull * 1024 * 1024;
-        uint64_t              maxUploadBytes           = 128ull * 1024 * 1024;
-        uint32_t              trackedResources         = 2048;
-        uint32_t              trackedImageSubresources = MAX_FRAME_IMAGE_SUBRESOURCES;
-        bool                  gpuProfiling                      = false;
         TransientAliasingMode transientAliasingMode             = TransientAliasingMode::HEAP;
         uint32_t              maxFrameContexts                  = 4;
         UploadQueuePolicy     uploadQueuePolicy                 = UploadQueuePolicy::AUTO;
@@ -420,14 +378,6 @@ namespace sky::aurora {
     };
 
     constexpr uint32_t BACKEND_MAX_PUSH_CONSTANT_BYTES = 128;
-
-    struct PushConstantData {
-        std::array<uint8_t, BACKEND_MAX_PUSH_CONSTANT_BYTES> bytes{};
-        uint32_t                                             size = 0;
-        ShaderStageFlags                                     stages;
-
-        bool operator==(const PushConstantData &) const = default;
-    };
 
     enum class ReadbackKind : uint8_t {
         BUFFER = 0,

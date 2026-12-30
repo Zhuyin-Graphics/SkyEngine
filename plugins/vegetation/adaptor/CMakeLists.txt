@@ -54,6 +54,7 @@ if (SKY_BUILD_TEST)
             Vegetation
             Aurora.Core.Static
             Aurora.FrameBackend.Static
+            Aurora.FrameBackend.Mock.Static
             Aurora.Pipeline.Static
             Aurora.ShaderCompiler.Static
             3rdParty::googletest

@@ -164,7 +164,7 @@ namespace sky::aurora::d3d12_rdg {
             auto allocation = context.AllocateCopyScratch(slot, bytes);
             if (auto *error = std::get_if<FrameError>(&allocation))
                 return std::move(*error);
-            auto &slice           = std::get<RhiFrameContextBase::ScratchSlice>(allocation);
+            auto &slice           = std::get<D3D12FrameContext::ScratchSlice>(allocation);
             step.scratch          = std::move(slice.buffer);
             step.footprint.Offset = slice.offset;
             task.before.push_back(Transition(static_cast<D3D12Buffer *>(step.scratch.Get())->GetNativeHandle(),

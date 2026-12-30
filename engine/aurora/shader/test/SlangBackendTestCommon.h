@@ -116,8 +116,7 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
         ASSERT_NE(shader.Get(), nullptr);
     }
 
-    // shared flow: slang compile (CS) -> RHI shader (with reflection) -> compute PSO.
-    // The native pipeline layout / root signature is derived from the reflection.
+    // shared flow: slang compile (CS) -> RHI shader + graph-compiled compute PSO.
     inline void RunSlangToRhiComputePipelineTest(Device *device, ShaderTarget target)
     {
         ShaderCompilerSlang compiler;
@@ -139,10 +138,75 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
         CounterPtr<Shader> shader(device->CreateShader(shaderDesc));
         ASSERT_NE(shader.Get(), nullptr);
 
-        ComputePipeline::Descriptor psDesc{};
-        psDesc.cs = shader.Get();
-        CounterPtr<ComputePipeline> pipeline(device->CreatePipelineState(psDesc));
-        ASSERT_NE(pipeline.Get(), nullptr);
+        auto createdBackend = device->CreateRenderBackend(RenderBackendInit{});
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(createdBackend));
+        auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(createdBackend));
+        ASSERT_TRUE(backend);
+
+        BackendShaderDesc bShaderDesc{};
+        bShaderDesc.stages = {std::make_shared<const ShaderStageArtifact>(csResult)};
+        auto shRes         = backend->CreateShader(bShaderDesc);
+        ASSERT_TRUE(std::holds_alternative<ShaderHandle>(shRes));
+        const auto sh = std::get<ShaderHandle>(shRes);
+        ASSERT_TRUE(sh.IsValid());
+
+        const auto refl = backend->GetShaderReflection(sh);
+        ASSERT_TRUE(refl);
+
+        FrameGraphData data;
+        data.shaders.push_back({sh, refl});
+        FrameComputePass pass;
+        pass.shader     = sh;
+        pass.dispatch   = CmdDispatch{1u, 1u, 1u};
+        pass.sideEffect = true;
+        if (!refl->resources.empty()) {
+            BackendBufferDesc bufDesc{};
+            bufDesc.size   = 256u;
+            bufDesc.usage  = BufferUsageFlagBit::UNIFORM;
+            bufDesc.memory = MemoryType::GPU_ONLY;
+            auto bufRes    = backend->CreateBuffer(bufDesc);
+            ASSERT_TRUE(std::holds_alternative<BufferHandle>(bufRes));
+            const auto uniformBuf = std::get<BufferHandle>(bufRes);
+            data.buffers.push_back({uniformBuf, bufDesc.usage, bufDesc.size, CopyBufferState::SHADER_READ, CopyBufferState::SHADER_READ, true});
+
+            std::array<FrameBindingGroupData, MAX_SHADER_SETS> groups{};
+            std::array<bool, MAX_SHADER_SETS>                  used{};
+            for (const auto &res : refl->resources) {
+                ASSERT_LT(res.set, MAX_SHADER_SETS);
+                groups[res.set].layoutOwner = sh;
+                groups[res.set].set         = res.set;
+                groups[res.set].buffers.push_back({res.binding, {{1u, 0u}, 0u, bufDesc.size}});
+                pass.groups[res.set].bufferUses.push_back({res.binding, 0u, FrameAccessMode::READ});
+                used[res.set] = true;
+            }
+            for (uint32_t s = 0; s < MAX_SHADER_SETS; ++s) {
+                if (used[s]) {
+                    pass.groups[s].group = std::make_shared<const FrameBindingGroup>(std::move(groups[s]));
+                }
+            }
+        }
+        data.passes.emplace_back(std::move(pass));
+        auto graph = std::make_shared<const FrozenFrameGraph>(1u, std::move(data));
+
+        FrameContextInit ctxInit{};
+        ctxInit.inflightFrames = 1u;
+        auto ctxCreated        = backend->CreateFrameContext(ctxInit);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxCreated));
+        auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxCreated));
+        ASSERT_TRUE(ctx);
+        auto begun = ctx->BeginSlot();
+        ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+        const auto slot     = std::get<BackendFrameSlot>(begun);
+        auto       compiled = ctx->Compile(slot, graph);
+        if (const auto *error = std::get_if<FrameError>(&compiled)) {
+            FAIL() << error->message << " code=" << static_cast<uint32_t>(error->code);
+        }
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+        if (auto *plan = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled)) {
+            plan->reset();
+        }
+        EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->Discard(slot)));
+        ctx->WaitIdle();
     }
 
     inline void RunStageVariantReadback(Device *device, ShaderTarget target)
@@ -179,7 +243,6 @@ struct Vertex { float4 position : SV_Position; float color : TEXCOORD0; };
     return float4(input.color, float(kValue + 4) * 0.1, 0, 1);
 })"};
         RenderBackendInit backendInit{};
-        backendInit.inflightFrames = 1;
         auto createdBackend        = device->CreateRenderBackend(backendInit);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(createdBackend));
         auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(createdBackend));

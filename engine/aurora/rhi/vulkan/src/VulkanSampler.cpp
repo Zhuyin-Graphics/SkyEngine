@@ -17,7 +17,7 @@ namespace sky::aurora {
         return &device;
     }
 
-    VulkanSampler::VulkanSampler(VulkanDevice &dev) : device(dev), mId(dev.AllocResourceId())
+    VulkanSampler::VulkanSampler(VulkanDevice &dev) : device(dev), mId(dev.AllocateObjectUid())
     {
     }
 

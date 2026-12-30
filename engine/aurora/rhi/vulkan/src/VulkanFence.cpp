@@ -49,18 +49,6 @@ namespace sky::aurora {
         device.GetDeviceFn().vkWaitForFences(device.GetNativeHandle(), 1, &fence, VK_TRUE, UINT64_MAX);
     }
 
-    void VulkanFence::Reset()
-    {
-        const auto result = TryReset();
-        if (!result.Succeeded())
-            LOG_E(TAG, "Fence reset failed: %lld", static_cast<long long>(result.error.nativeCode));
-    }
-
-    bool VulkanFence::IsSignaled()
-    {
-        return Query().status == FenceStatus::SIGNALED;
-    }
-
     GpuOperationResult VulkanFence::TryReset() noexcept
     {
         const auto result = device.GetDeviceFn().vkResetFences(device.GetNativeHandle(), 1, &fence);
@@ -77,11 +65,6 @@ namespace sky::aurora {
         if (result == VK_NOT_READY)
             return {FenceStatus::PENDING};
         return {FenceStatus::FAILED, {result == VK_ERROR_DEVICE_LOST ? GpuErrorCode::DEVICE_LOST : GpuErrorCode::NATIVE_ERROR, result}};
-    }
-
-    bool VulkanFence::WaitFor(uint64_t timeoutNs)
-    {
-        return device.GetDeviceFn().vkWaitForFences(device.GetNativeHandle(), 1, &fence, VK_TRUE, timeoutNs) == VK_SUCCESS;
     }
 
 } // namespace sky::aurora

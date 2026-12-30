@@ -258,6 +258,7 @@ namespace sky::aurora {
         }
         MetalCompileResult Compile(std::shared_ptr<const FrozenFrameGraph> graph,
                                    const ResolvedFrameGraphHandles        &resolved,
+                                   const FrameGraphAnalysis               &analysis,
                                    const BackendCapabilities              *backendCaps = nullptr,
                                    std::shared_ptr<MetalEncoderPool>       encoderPool = nullptr,
                                    MetalFrameCompilerScratch              *scratch     = nullptr);

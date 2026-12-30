@@ -24,9 +24,6 @@ namespace sky::aurora {
         const Device *GetDevice() const noexcept override;
 
         void               Wait() override;
-        void               Reset() override;
-        bool               IsSignaled() override;
-        bool               WaitFor(uint64_t timeoutNs) override;
         GpuOperationResult TryReset() noexcept override;
         FenceQueryResult   Query() noexcept override;
 
@@ -64,9 +61,7 @@ namespace sky::aurora {
         {
             return type;
         }
-        void     Signal(uint64_t value) override;
-        bool     Wait(uint64_t value, uint64_t timeoutNs) override;
-        uint64_t GetCurrentValue() const override;
+        void Signal(uint64_t value) override;
 
         // Backend-only:
         void *GetSharedEvent() const
@@ -74,16 +69,10 @@ namespace sky::aurora {
             return sharedEvent;
         }
 
-        // Binary helpers: each Submit-signal advances internal counter by 1;
-        // the matching Submit-wait reads it.
-        uint64_t AdvanceBinarySignalValue();
-        uint64_t GetBinaryWaitValue() const;
-
     private:
-        MetalDevice          &device;
-        void                 *sharedEvent = nullptr; // id<MTLSharedEvent>
-        SemaphoreType         type        = SemaphoreType::BINARY;
-        std::atomic<uint64_t> binaryValue{0}; // implicit value for binary
+        MetalDevice  &device;
+        void         *sharedEvent = nullptr; // id<MTLSharedEvent>
+        SemaphoreType type        = SemaphoreType::BINARY;
     };
 
 } // namespace sky::aurora

@@ -67,10 +67,47 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
     CounterPtr<Shader> shader(GetDevice()->CreateShader(shaderDesc));
     ASSERT_NE(shader.Get(), nullptr);
 
-    ComputePipeline::Descriptor psDesc{};
-    psDesc.cs = shader.Get();
-    CounterPtr<ComputePipeline> pipeline(GetDevice()->CreatePipelineState(psDesc));
-    ASSERT_NE(pipeline.Get(), nullptr);
+    auto createdBackend = GetDevice()->CreateRenderBackend(RenderBackendInit{});
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(createdBackend));
+    auto backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(createdBackend));
+    ASSERT_TRUE(backend);
+
+    BackendShaderDesc bShaderDesc{};
+    bShaderDesc.stages         = {std::make_shared<const ShaderStageArtifact>(csResult)};
+    bShaderDesc.specialization = spec;
+    auto shRes                 = backend->CreateShader(bShaderDesc);
+    ASSERT_TRUE(std::holds_alternative<ShaderHandle>(shRes));
+    const auto sh = std::get<ShaderHandle>(shRes);
+    ASSERT_TRUE(sh.IsValid());
+
+    FrameGraphData data;
+    data.shaders.push_back({sh, backend->GetShaderReflection(sh)});
+    FrameComputePass pass;
+    pass.shader     = sh;
+    pass.dispatch   = CmdDispatch{1u, 1u, 1u};
+    pass.sideEffect = true;
+    data.passes.emplace_back(std::move(pass));
+    auto graph = std::make_shared<const FrozenFrameGraph>(1u, std::move(data));
+
+    FrameContextInit ctxInit{};
+    ctxInit.inflightFrames = 1u;
+    auto ctxCreated        = backend->CreateFrameContext(ctxInit);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IFrameContext>>(ctxCreated));
+    auto ctx = std::move(std::get<std::unique_ptr<IFrameContext>>(ctxCreated));
+    ASSERT_TRUE(ctx);
+    auto begun = ctx->BeginSlot();
+    ASSERT_TRUE(std::holds_alternative<BackendFrameSlot>(begun));
+    const auto slot     = std::get<BackendFrameSlot>(begun);
+    auto       compiled = ctx->Compile(slot, graph);
+    if (const auto *error = std::get_if<FrameError>(&compiled)) {
+        FAIL() << error->message << " code=" << static_cast<uint32_t>(error->code);
+    }
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BackendCompiledFrame>>(compiled));
+    if (auto *plan = std::get_if<std::unique_ptr<BackendCompiledFrame>>(&compiled)) {
+        plan->reset();
+    }
+    EXPECT_TRUE(std::holds_alternative<FrameOperationComplete>(ctx->Discard(slot)));
+    ctx->WaitIdle();
 }
 
 TEST_F(AuroraVulkanTest, StageVariantValuesRemainIndependentOnGpu)
@@ -278,8 +315,6 @@ namespace {
                 GTEST_SKIP() << "GPU does not advertise VK_KHR_dynamic_rendering_local_read";
             }
             RenderBackendInit rbInit{};
-            rbInit.inflightFrames       = 2;
-            rbInit.maxRecordingsPerSlot = 8;
             auto created                = device->CreateRenderBackend(rbInit);
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<IRenderBackend>>(created));
             backend = std::move(std::get<std::unique_ptr<IRenderBackend>>(created));

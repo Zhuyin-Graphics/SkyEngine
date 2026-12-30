@@ -254,7 +254,6 @@ namespace sky::aurora {
     };
 
     struct VulkanPreparedCompile {
-        FrameGraphAnalysis                    semantic;
         RenderPassPlan                        rpPlan;
         std::unique_ptr<VulkanGraphResources> ownedResources;
         VulkanGraphResources                 *resources = nullptr;
@@ -265,6 +264,7 @@ namespace sky::aurora {
                                                                                       VulkanFrameContext              &ctx,
                                                                                       const FrozenFrameGraph          &graph,
                                                                                       const ResolvedFrameGraphHandles &resolved,
+                                                                                      const FrameGraphAnalysis        &analysis,
                                                                                       bool                             dynamicRendering,
                                                                                       VulkanGraphResources            *reusableResources = nullptr) noexcept;
 

@@ -210,7 +210,7 @@ namespace sky::aurora {
             : device(device), context(context), slot(slot), resolved(resolved)
         {
         }
-        D3D12CompileResult Compile(std::shared_ptr<const FrozenFrameGraph>);
+        D3D12CompileResult Compile(std::shared_ptr<const FrozenFrameGraph> graph, const FrameGraphAnalysis &analysis);
 
     private:
         D3D12Device                     &device;

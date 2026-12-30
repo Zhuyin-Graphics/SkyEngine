@@ -274,7 +274,7 @@ namespace sky::aurora {
             if (!initialized || resourceTableBuffer == nullptr) {
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires Metal 3 and ArgumentBuffers Tier 2"};
             }
-            auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(mtlImg->GetNativeHandle()));
+            auto allocated = slots.Allocate(kind);
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }
@@ -331,7 +331,7 @@ namespace sky::aurora {
             if (!initialized || resourceTableBuffer == nullptr) {
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires Metal 3 and ArgumentBuffers Tier 2"};
             }
-            auto allocated = slots.Allocate(kind, reinterpret_cast<uint64_t>(mtlBuf->GetNativeHandle()));
+            auto allocated = slots.Allocate(kind);
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }
@@ -372,7 +372,7 @@ namespace sky::aurora {
             if (!initialized || samplerTableBuffer == nullptr) {
                 return FrameError{FrameErrorCode::UNSUPPORTED, "Metal bindless handle table requires Metal 3 and ArgumentBuffers Tier 2"};
             }
-            auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER, reinterpret_cast<uint64_t>(mtlSmp->GetNativeHandle()));
+            auto allocated = slots.Allocate(BindlessResourceKind::SAMPLER);
             if (const auto *err = std::get_if<FrameError>(&allocated)) {
                 return *err;
             }

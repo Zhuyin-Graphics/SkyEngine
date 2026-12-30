@@ -11,7 +11,6 @@
 #include <aurora/backend/RenderWorkerContext.h>
 #include <aurora/rdg/FrameBindings.h>
 #include <aurora/rhi/Instance.h>
-#include <aurora/shader/ShaderBuild.h>
 #include <aurora/shader/ShaderCompilerSlang.h>
 #include <aurora/shader/ShaderResolver.h>
 #include <chrono>
@@ -290,22 +289,6 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
             return std::move(*ptr);
         return {};
     }
-    inline FrameContextInit ToFrameContextInit(const RenderBackendInit &init) noexcept
-    {
-        FrameContextInit fcInit{};
-        fcInit.inflightFrames               = init.inflightFrames;
-        fcInit.maxRecordingsPerSlot         = init.maxRecordingsPerSlot;
-        fcInit.transientResourceDescriptors = init.resourceDescriptors;
-        fcInit.transientSamplerDescriptors  = init.samplerDescriptors;
-        fcInit.descriptorSets               = init.descriptorSets;
-        fcInit.renderTargets                = init.renderTargets;
-        fcInit.uploadRingBytes              = init.uploadPageBytes;
-        fcInit.maxUploadBytes               = init.maxUploadBytes;
-        fcInit.trackedResources             = init.trackedResources;
-        fcInit.trackedImageSubresources     = init.trackedImageSubresources;
-        fcInit.gpuProfiling                 = init.gpuProfiling;
-        return fcInit;
-    }
     inline std::unique_ptr<IFrameContext> CreateTestFrameContext(IRenderBackend &backend, const FrameContextInit &init = {})
     {
         auto created = backend.CreateFrameContext(init);
@@ -318,10 +301,6 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
             ADD_FAILURE() << "CreateFrameContext returned null frame context";
         }
         return ctx;
-    }
-    inline std::unique_ptr<IFrameContext> CreateTestFrameContext(IRenderBackend &backend, const RenderBackendInit &init)
-    {
-        return CreateTestFrameContext(backend, ToFrameContextInit(init));
     }
     inline void ResetTestFrameContext(std::unique_ptr<IFrameContext> &ctx) noexcept
     {
