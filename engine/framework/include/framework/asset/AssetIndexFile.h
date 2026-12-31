@@ -6,7 +6,7 @@
 
 #include <core/file/FileSystem.h>
 #include <core/util/Uuid.h>
-#include <framework/asset/JsonLines.h>
+#include <framework/asset/AssetProduct.h>
 #include <memory>
 #include <mutex>
 #include <span>

@@ -51,6 +51,6 @@ namespace sky::particle {
             return false;
         if (!RegisterParticleComponentMetadata(context))
             return false;
-        return WorldSubSystemRegistry::Get().RegisterPersistentSchema<ParticleWorldConfig>(Name("Particle"), &ValidateParticleWorldConfig);
+        return WorldSubSystemRegistry::Get().RegisterPersistentSchema<ParticleWorldConfig>(Name("Particle"), &ValidateParticleWorldConfig, true);
     }
 } // namespace sky::particle

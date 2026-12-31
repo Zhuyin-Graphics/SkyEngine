@@ -42,14 +42,13 @@ namespace sky::animation {
 
         bool LoadCheckedString(BinaryInputArchive &ar, std::string &out, uint32_t maxLen = 4096u)
         {
-            uint32_t length = 0;
-            ar.LoadValue(length);
-            if (length == 0 || length > maxLen || !ar.IsValid()) {
+            std::string candidate;
+            if (!ar.LoadStringBounded(candidate, maxLen) || candidate.empty() || candidate.find('\0') != std::string::npos) {
+                ar.Invalidate();
                 return false;
             }
-            out.resize(length);
-            ar.LoadValue(out.data(), length);
-            return ar.IsValid() && out.find('\0') == std::string::npos;
+            out = std::move(candidate);
+            return true;
         }
 
         bool ReadVec3Json(const rapidjson::Value &obj, const char *key, Vector3 &out, const Vector3 &fallback)
@@ -166,89 +165,94 @@ namespace sky::animation {
 
     void SkeletonAssetData::Load(BinaryInputArchive &ar)
     {
-        clear();
-        ar.LoadValue(version);
-        if (version != CURRENT_VERSION && version != LEGACY_VERSION) {
-            validation = AnimationStatus::Error(AnimationError::UnsupportedVersion,
-                                                "unsupported skeleton product version; recook the source");
+        SkeletonAssetData candidate;
+        ar.LoadValue(candidate.version);
+        if (!ar.IsValid() || (candidate.version != CURRENT_VERSION && candidate.version != LEGACY_VERSION)) {
+            ar.Invalidate();
             return;
         }
 
         uint32_t count = 0;
-        ar.LoadValue(count);
-        if (count == 0 || count > ANIM_MAX_BONE || !ar.IsValid()) {
-            validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "skeleton requires 1..256 bones");
+        if (!ar.LoadCheckedCount(count, ANIM_MAX_BONE, sizeof(uint32_t) + 1u + sizeof(BoneIndex)) || count == 0) {
+            ar.Invalidate();
             return;
         }
-        boneData.resize(count);
-        for (auto &bone : boneData) {
+        candidate.boneData.resize(count);
+        for (auto &bone : candidate.boneData) {
             std::string name;
             if (!LoadCheckedString(ar, name)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "invalid skeleton bone name");
+                ar.Invalidate();
                 return;
             }
             bone.name = Name(name.c_str());
             ar.LoadValue(bone.parentIndex);
+            if (!ar.IsValid()) {
+                return;
+            }
         }
 
-        ar.LoadValue(count);
-        if (count != boneData.size() || !ar.IsValid()) {
-            validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "skeleton reference transform count mismatch");
+        const uint64_t minTransformBytes = (candidate.version == LEGACY_VERSION) ? sizeof(Transform) : (sizeof(float) * 10u);
+        uint32_t       refCount          = 0;
+        if (!ar.LoadCheckedCount(refCount, ANIM_MAX_BONE, minTransformBytes) || refCount != candidate.boneData.size()) {
+            ar.Invalidate();
             return;
         }
-        refPos.resize(count);
-        for (auto &t : refPos) {
-            if (version == LEGACY_VERSION) {
+        candidate.refPos.resize(refCount);
+        for (auto &t : candidate.refPos) {
+            if (candidate.version == LEGACY_VERSION) {
                 ar.LoadValue(reinterpret_cast<char *>(&t), sizeof(Transform));
+                if (!ar.IsValid()) {
+                    return;
+                }
             } else if (!LoadTransformScalar(ar, t)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "truncated skeleton reference transforms");
+                ar.Invalidate();
                 return;
             }
         }
 
-        if (version == CURRENT_VERSION) {
-            uint32_t socketCount = 0;
-            ar.LoadValue(socketCount);
-            if (!ar.IsValid() || socketCount > 1024u) {
-                validation = AnimationStatus::Error(AnimationError::InvalidSocket, "invalid skeleton socket count");
+        if (candidate.version == CURRENT_VERSION) {
+            constexpr uint64_t minSocketBytes = (sizeof(uint32_t) + 1u) * 2u + sizeof(uint8_t) + sizeof(float) * 10u;
+            uint32_t           socketCount    = 0;
+            if (!ar.LoadCheckedCount(socketCount, 1024u, minSocketBytes)) {
+                ar.Invalidate();
                 return;
             }
-            sockets.resize(socketCount);
-            for (auto &s : sockets) {
+            candidate.sockets.resize(socketCount);
+            for (auto &s : candidate.sockets) {
                 std::string sName;
                 std::string bName;
                 uint8_t     ruleRaw = 0;
                 if (!LoadCheckedString(ar, sName) || !LoadCheckedString(ar, bName)) {
-                    validation = AnimationStatus::Error(AnimationError::InvalidSocket, "invalid socket name or bone name");
+                    ar.Invalidate();
                     return;
                 }
                 ar.LoadValue(ruleRaw);
                 if (!ar.IsValid() || !IsValidSocketScaleRule(ruleRaw)) {
-                    validation = AnimationStatus::Error(AnimationError::InvalidSocket, "invalid socket scaleRule");
+                    ar.Invalidate();
                     return;
                 }
                 s.name      = Name(sName.c_str());
                 s.boneName  = Name(bName.c_str());
                 s.scaleRule = static_cast<SocketScaleRule>(ruleRaw);
                 if (!LoadTransformScalar(ar, s.localOffset)) {
-                    validation = AnimationStatus::Error(AnimationError::InvalidSocket, "truncated socket transform");
+                    ar.Invalidate();
                     return;
                 }
             }
 
-            uint32_t hCount = 0;
-            ar.LoadValue(hCount);
-            if (!ar.IsValid() || hCount > static_cast<uint32_t>(HumanoidBoneSlot::END)) {
-                validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "invalid humanoid map count");
+            constexpr uint64_t minHumanoidBytes = sizeof(uint8_t) + sizeof(uint32_t) + 1u;
+            uint32_t           hCount           = 0;
+            if (!ar.LoadCheckedCount(hCount, static_cast<uint32_t>(HumanoidBoneSlot::END), minHumanoidBytes)) {
+                ar.Invalidate();
                 return;
             }
-            humanoidMap.resize(hCount);
-            for (auto &m : humanoidMap) {
+            candidate.humanoidMap.resize(hCount);
+            for (auto &m : candidate.humanoidMap) {
                 uint8_t     slotRaw = 0;
                 std::string bName;
                 ar.LoadValue(slotRaw);
                 if (!ar.IsValid() || !IsValidHumanoidBoneSlot(slotRaw) || !LoadCheckedString(ar, bName)) {
-                    validation = AnimationStatus::Error(AnimationError::InvalidSkeleton, "invalid humanoid slot entry");
+                    ar.Invalidate();
                     return;
                 }
                 m.slot     = static_cast<HumanoidBoneSlot>(slotRaw);
@@ -256,8 +260,16 @@ namespace sky::animation {
             }
         }
 
-        validation = ar.IsValid() ? Skeleton::Validate(*this)
-                                  : AnimationStatus::Error(AnimationError::InvalidSkeleton, "truncated skeleton binary product");
+        if (!ar.IsValid()) {
+            ar.Invalidate();
+            return;
+        }
+        candidate.validation = Skeleton::Validate(candidate);
+        if (!candidate.validation) {
+            ar.Invalidate();
+            return;
+        }
+        *this = std::move(candidate);
     }
 
     AnimationStatus ParseSkeletonSource(std::string_view jsonText, SkeletonData &outData)

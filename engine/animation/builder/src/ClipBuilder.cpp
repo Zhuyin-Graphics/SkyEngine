@@ -1,10 +1,10 @@
 #include <animation/builder/ClipBuilder.h>
 
+#include "AnimationBuilderCommon.h"
+
 #include <animation/assets/AnimationAsset.h>
 #include <animation/assets/SkeletonAsset.h>
 #include <animation/authoring/AnimationClipCompressor.h>
-#include <framework/asset/AssetBuilderManager.h>
-#include <framework/asset/AssetDataBase.h>
 #include <framework/asset/AssetManager.h>
 
 namespace sky::animation {
@@ -69,26 +69,10 @@ namespace sky::animation {
 
         // Validate referenced skeleton and resolve synchronously without touching cook/load worker pools.
         if (skeletonUuid) {
-            if (auto *db = AssetDataBase::Get()) {
-                if (const auto skelSrc = db->FindAsset(skeletonUuid)) {
-                    std::string resolvedType;
-                    if (auto *b = AssetBuilderManager::Get()->QueryBuilder(skelSrc->ext)) {
-                        resolvedType = std::string(b->QueryType(skelSrc->ext));
-                    } else if (skelSrc->ext == ".skeleton") {
-                        resolvedType = std::string(AssetTraits<Skeleton>::ASSET_TYPE);
-                    }
-                    if (!resolvedType.empty() && resolvedType != AssetTraits<Skeleton>::ASSET_TYPE) {
-                        result.error = "clip skeleton dependency has wrong asset type: " + resolvedType;
-                        return;
-                    }
-                } else {
-                    GeneratedAssetRecord genRec;
-                    if (db->GetGenerated(skeletonUuid, genRec) && !genRec.type.empty() &&
-                        genRec.type != AssetTraits<Skeleton>::ASSET_TYPE) {
-                        result.error = "clip skeleton dependency has wrong generated asset type: " + genRec.type;
-                        return;
-                    }
-                }
+            std::string actualType;
+            if (!VerifyAnimationAssetDependencyType(skeletonUuid, AssetTraits<Skeleton>::ASSET_TYPE, false, &actualType)) {
+                result.error = "clip skeleton dependency has wrong asset type: " + actualType;
+                return;
             }
 
             SkeletonPtr  skeleton;

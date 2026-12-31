@@ -60,6 +60,11 @@ namespace sky {
         if (handle == INVALID_HANDLE_VALUE) {
             return false;
         }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            CloseHandle(handle);
+            return false;
+        }
         auto owned     = std::make_unique<PlatformHandle>();
         owned->handle  = handle;
         platformHandle = std::move(owned);
@@ -164,6 +169,11 @@ namespace sky {
                                                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
                                                              nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            CloseHandle(handle);
             return false;
         }
         struct HandleGuard {

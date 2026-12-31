@@ -60,29 +60,24 @@ namespace sky::animation {
 
     void GraphAssetData::Load(BinaryInputArchive &archive)
     {
-        clear();
         uint32_t magic = 0;
         uint32_t ver   = 0;
         archive.LoadValue(magic);
         archive.LoadValue(ver);
         if (!archive.IsValid() || magic != kGraphProductMagic || ver != GRAPH_VERSION) {
-            validation.diagnostics.push_back(
-                {AnimationError::UnsupportedVersion, "unsupported AnimationGraph product version; recook source"});
+            archive.Invalidate();
             return;
         }
-        uint32_t jsonSize = 0;
-        archive.LoadValue(jsonSize);
-        if (!archive.IsValid() || jsonSize == 0 || jsonSize > kMaxGraphJsonBytes) {
-            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph JSON payload size"});
+
+        std::string json;
+        if (!archive.LoadStringBounded(json, kMaxGraphJsonBytes) || json.empty()) {
+            archive.Invalidate();
             return;
         }
-        std::string json(jsonSize, '\0');
-        archive.LoadValue(json.data(), jsonSize);
 
         uint32_t topoCount = 0;
-        archive.LoadValue(topoCount);
-        if (!archive.IsValid() || topoCount > 4096u) {
-            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph topological node count"});
+        if (!archive.LoadCheckedCount(topoCount, 4096u, sizeof(uint32_t))) {
+            archive.Invalidate();
             return;
         }
         std::vector<uint32_t> savedTopo(topoCount);
@@ -91,43 +86,40 @@ namespace sky::animation {
         }
 
         uint32_t depCount = 0;
-        archive.LoadValue(depCount);
-        if (!archive.IsValid() || depCount > 4096u) {
-            validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph dependency count"});
+        if (!archive.LoadCheckedCount(depCount, 4096u, sizeof(uint32_t) + 1u)) {
+            archive.Invalidate();
             return;
         }
         std::vector<Uuid> savedDeps(depCount);
         for (auto &dep : savedDeps) {
-            uint32_t len = 0;
-            archive.LoadValue(len);
-            if (!archive.IsValid() || len == 0 || len > 64u) {
-                validation.diagnostics.push_back({AnimationError::InvalidAsset, "invalid graph dependency UUID"});
+            std::string str;
+            if (!archive.LoadStringBounded(str, 64u) || str.empty()) {
+                archive.Invalidate();
                 return;
             }
-            std::string str(len, '\0');
-            archive.LoadValue(str.data(), len);
             dep = Uuid::CreateFromString(str);
         }
         if (!archive.IsValid()) {
-            validation.diagnostics.push_back({AnimationError::InvalidAsset, "truncated AnimationGraph binary product"});
+            archive.Invalidate();
             return;
         }
 
         GraphSource parsed;
-        if (auto parseVal = ParseGraphSource(json, parsed); !parseVal) {
-            validation = std::move(parseVal);
+        if (const auto parseVal = ParseGraphSource(json, parsed); !parseVal) {
+            archive.Invalidate();
             return;
         }
-        CookedGraph compiled;
-        if (auto compVal = CompileGraphDefinition(parsed.definition, compiled); !compVal) {
-            validation = std::move(compVal);
+        GraphAssetData candidate;
+        candidate.validation = CompileGraphDefinition(parsed.definition, candidate.graph);
+        if (!candidate.validation) {
+            archive.Invalidate();
             return;
         }
-        if (compiled.topologicalNodes != savedTopo || compiled.dependencies != savedDeps) {
-            validation.diagnostics.push_back({AnimationError::InvalidAsset, "cooked graph integrity check mismatch"});
+        if (candidate.graph.topologicalNodes != savedTopo || candidate.graph.dependencies != savedDeps) {
+            archive.Invalidate();
             return;
         }
-        graph = std::move(compiled);
+        *this = std::move(candidate);
     }
 
     void RegisterGraphAssets(SerializationContext *context)

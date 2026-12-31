@@ -128,25 +128,21 @@ namespace sky {
             error = "Failed to open source file: " + relPath.GetStr();
             return false;
         }
-        std::vector<uint8_t> raw;
-        if (!file->ReadBin(raw)) {
+        const BinaryDataPtr binary = file->ReadBin();
+        if (!binary) {
             error = "Failed to read source file: " + relPath.GetStr();
             return false;
         }
         diskReads.fetch_add(1, std::memory_order_relaxed);
 
-        const BinaryDataPtr binary = CopyToBinaryData(raw);
-        if (!binary) {
-            error = "Source file exceeds 4 GiB limit: " + relPath.GetStr();
-            return false;
-        }
+        const auto bytesSpan = binary->Size() != 0 ? std::span<const uint8_t>(binary->Data(), binary->Size()) : std::span<const uint8_t>{};
 
         SnapshotFile captured;
         captured.logicalKey        = std::string(logicalKey);
         captured.mountRelativePath = relPath;
         captured.mountId           = std::string(mountId);
         captured.bytes             = binary;
-        captured.sha256            = Sha256Hex(raw);
+        captured.sha256            = Sha256Hex(bytesSpan);
 
         {
             std::lock_guard lock(mutex);
@@ -263,14 +259,19 @@ namespace sky {
 
         std::vector<Uuid> uniqueUpSources;
         for (const auto &upId : snapshot->manifest.upstreamSources) {
-            if (!upId || upId == sourceUuid) {
+            if (!upId) {
+                invalidateTouched();
+                error = "Invalid null UUID in upstream build input sources";
+                return {ProductError::InvalidData, error};
+            }
+            if (upId == sourceUuid) {
                 continue;
             }
             if (std::find(uniqueUpSources.begin(), uniqueUpSources.end(), upId) == uniqueUpSources.end()) {
                 uniqueUpSources.push_back(upId);
             }
         }
-        std::sort(uniqueUpSources.begin(), uniqueUpSources.end(), [](const Uuid &a, const Uuid &b) { return a.ToString() < b.ToString(); });
+        std::sort(uniqueUpSources.begin(), uniqueUpSources.end(), UuidBytesLess);
 
         struct CapturedUpstream {
             Uuid                                   uuid;
@@ -285,7 +286,15 @@ namespace sky {
         for (const auto &upId : uniqueUpSources) {
             const auto upSnap = db.CaptureSource(upId);
             if (!upSnap.source || !upSnap.filesystem) {
-                continue;
+                invalidateTouched();
+                error = "Upstream build input source is not registered: " + upId.ToString();
+                return {ProductError::NotFound, error};
+            }
+            std::string normUp;
+            if (!NormalizeLogicalPath(upSnap.source->path.GetStr(), normUp)) {
+                invalidateTouched();
+                error = "Invalid logical upstream source path: " + upSnap.source->path.GetStr();
+                return {ProductError::InvalidData, error};
             }
             // Capture upstream revision BEFORE reading bytes so mid-capture mutations fail fast as Stale.
             const uint64_t upRevBefore = upSnap.source->revision ? upSnap.source->revision->load(std::memory_order_acquire) : 0;

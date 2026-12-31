@@ -145,15 +145,15 @@ namespace sky::particle {
         {
             ar.LoadValue(e.hash);
             std::string name;
-            ar.LoadValue(name);
-            if (!ar.IsValid() || name.empty() || name.size() > 256u)
+            if (!ar.LoadStringBounded(name, 256u) || name.empty() || name.find('\0') != std::string::npos)
                 return false;
             e.name = Name(name.c_str());
             ar.LoadValue(e.enabled);
             uint32_t simTarget = 0u, simSpace = 0u;
             ar.LoadValue(simTarget);
             ar.LoadValue(simSpace);
-            if (simTarget >= static_cast<uint32_t>(ParticleSimTarget::END) || simSpace >= static_cast<uint32_t>(ParticleSimSpace::END))
+            if (!ar.IsValid() || simTarget >= static_cast<uint32_t>(ParticleSimTarget::END) ||
+                simSpace >= static_cast<uint32_t>(ParticleSimSpace::END))
                 return false;
             e.simTarget = static_cast<ParticleSimTarget>(simTarget);
             e.simSpace  = static_cast<ParticleSimSpace>(simSpace);
@@ -198,10 +198,9 @@ namespace sky::particle {
             ar.LoadValue(c.spawnPerUnitUserParamIndex);
             ar.LoadValue(c.spawnPerUnitScale);
             ar.LoadValue(c.spawnPerUnitBias);
-            ar.LoadValue(burstCount);
             if (!ar.IsValid() || loopMode >= static_cast<uint32_t>(ParticleLoopMode::END) ||
                 compMode >= static_cast<uint32_t>(ParticleCompletionMode::END) || seedMode >= static_cast<uint32_t>(ParticleSeedMode::END) ||
-                burstCount > MAX_PARTICLE_OPS_PER_STAGE)
+                !ar.LoadCheckedCount(burstCount, MAX_PARTICLE_OPS_PER_STAGE, sizeof(float) * 3u + sizeof(uint32_t) * 3u))
                 return false;
             c.loopMode       = static_cast<ParticleLoopMode>(loopMode);
             c.completionMode = static_cast<ParticleCompletionMode>(compMode);
@@ -216,9 +215,10 @@ namespace sky::particle {
                 ar.LoadValue(b.probability);
             }
 
+            constexpr uint64_t minOpBytes =
+                sizeof(GpuStageOp{}.opCode) + sizeof(GpuStageOp{}.flags) + sizeof(GpuStageOp{}.paramOffset) + sizeof(GpuStageOp{}.dynamicSlot);
             uint32_t opCount = 0u, arenaCount = 0u, bindCount = 0u;
-            ar.LoadValue(opCount);
-            if (!ar.IsValid() || opCount > MAX_PARTICLE_OPS_PER_EMITTER)
+            if (!ar.LoadCheckedCount(opCount, MAX_PARTICLE_OPS_PER_EMITTER, minOpBytes))
                 return false;
             e.opStream.resize(opCount);
             for (auto &op : e.opStream) {
@@ -227,15 +227,13 @@ namespace sky::particle {
                 ar.LoadValue(op.paramOffset);
                 ar.LoadValue(op.dynamicSlot);
             }
-            ar.LoadValue(arenaCount);
-            if (!ar.IsValid() || arenaCount > 65536u)
+            if (!ar.LoadCheckedCount(arenaCount, 65536u, sizeof(float) * 4u))
                 return false;
             e.paramArena.resize(arenaCount);
             for (auto &slot : e.paramArena)
                 LoadVec4(ar, slot);
 
-            ar.LoadValue(bindCount);
-            if (!ar.IsValid() || bindCount > 1024u)
+            if (!ar.LoadCheckedCount(bindCount, 1024u, sizeof(uint32_t) * 6u + sizeof(float) * 4u))
                 return false;
             e.dynamicBindings.resize(bindCount);
             for (auto &b : e.dynamicBindings) {
@@ -248,36 +246,35 @@ namespace sky::particle {
                 LoadVec3(ar, b.bias);
                 ar.LoadValue(b.lutRow);
                 ar.LoadValue(b.lutChannel);
-                if (kind >= static_cast<uint32_t>(DynamicBindingKind::END))
+                if (!ar.IsValid() || kind >= static_cast<uint32_t>(DynamicBindingKind::END))
                     return false;
                 b.kind = static_cast<DynamicBindingKind>(kind);
             }
 
             ar.LoadValue(e.lutAtlas.width);
-            ar.LoadValue(e.lutAtlas.rowCount);
-            if (!ar.IsValid() || e.lutAtlas.width != PARTICLE_LUT_WIDTH || e.lutAtlas.rowCount > 512u)
+            if (!ar.IsValid() || e.lutAtlas.width != PARTICLE_LUT_WIDTH ||
+                !ar.LoadCheckedCount(e.lutAtlas.rowCount, 512u, static_cast<uint64_t>(PARTICLE_LUT_WIDTH) * sizeof(float) * 4u))
                 return false;
             e.lutAtlas.texels.resize(static_cast<size_t>(e.lutAtlas.rowCount) * e.lutAtlas.width);
             for (auto &t : e.lutAtlas.texels)
                 LoadVec4(ar, t);
 
             uint32_t rendererCount = 0u;
-            ar.LoadValue(rendererCount);
-            if (!ar.IsValid() || rendererCount > MAX_PARTICLE_RENDERERS)
+            if (!ar.LoadCheckedCount(rendererCount, MAX_PARTICLE_RENDERERS, sizeof(uint32_t) * 5u + sizeof(Uuid) * 2u))
                 return false;
             e.renderers.resize(rendererCount);
             for (auto &r : e.renderers) {
                 std::string rName;
                 uint32_t    rType = 0u, rBlend = 0u, pCount = 0u;
-                ar.LoadValue(rName);
+                if (!ar.LoadStringBounded(rName, 256u) || rName.find('\0') != std::string::npos)
+                    return false;
                 ar.LoadValue(rType);
                 ar.LoadValue(rBlend);
                 ar.LoadValue(r.texture);
                 ar.LoadValue(r.mesh);
                 ar.LoadValue(r.variantKey);
-                ar.LoadValue(pCount);
-                if (!ar.IsValid() || rName.size() > 256u || rType >= static_cast<uint32_t>(ParticleRendererType::END) ||
-                    rBlend >= static_cast<uint32_t>(ParticleBlendMode::END) || pCount > 64u)
+                if (!ar.IsValid() || rType >= static_cast<uint32_t>(ParticleRendererType::END) ||
+                    rBlend >= static_cast<uint32_t>(ParticleBlendMode::END) || !ar.LoadCheckedCount(pCount, 64u, sizeof(float) * 4u))
                     return false;
                 r.name  = Name(rName.c_str());
                 r.type  = static_cast<ParticleRendererType>(rType);
@@ -288,8 +285,7 @@ namespace sky::particle {
             }
 
             uint32_t subCount = 0u;
-            ar.LoadValue(subCount);
-            if (!ar.IsValid() || subCount > MAX_PARTICLE_SUB_EMITTERS)
+            if (!ar.LoadCheckedCount(subCount, MAX_PARTICLE_SUB_EMITTERS, sizeof(uint32_t) * 3u + sizeof(float) * 3u + sizeof(bool)))
                 return false;
             e.subEmitters.resize(subCount);
             for (auto &sub : e.subEmitters) {
@@ -307,24 +303,22 @@ namespace sky::particle {
             }
 
             uint32_t sigCount = 0u;
-            ar.LoadValue(sigCount);
-            if (!ar.IsValid() || sigCount > MAX_PARTICLE_SIGNAL_RULES)
+            if (!ar.LoadCheckedCount(sigCount, MAX_PARTICLE_SIGNAL_RULES, sizeof(uint32_t) * 6u + sizeof(float) * 2u + 1u))
                 return false;
             e.signals.resize(sigCount);
             for (auto &sig : e.signals) {
                 std::string tagStr;
                 uint32_t    trig = 0u, agg = 0u;
-                ar.LoadValue(tagStr);
+                if (!ar.LoadStringBounded(tagStr, 256u) || tagStr.empty() || tagStr.find('\0') != std::string::npos)
+                    return false;
                 ar.LoadValue(trig);
                 ar.LoadValue(agg);
                 ar.LoadValue(sig.minIntervalSeconds);
                 ar.LoadValue(sig.maxSignalsPerFrame);
                 ar.LoadValue(sig.intensityScale);
                 ar.LoadValue(sig.referenceCount);
-                ar.LoadValue(sig.payloadJson);
-                if (!ar.IsValid() || tagStr.empty() || tagStr.size() > 256u ||
-                    trig >= static_cast<uint32_t>(ParticleSignalTrigger::END) ||
-                    agg >= static_cast<uint32_t>(ParticleSignalAggregation::END) || sig.payloadJson.size() > 4096u)
+                if (!ar.LoadStringBounded(sig.payloadJson, 4096u) || trig >= static_cast<uint32_t>(ParticleSignalTrigger::END) ||
+                    agg >= static_cast<uint32_t>(ParticleSignalAggregation::END))
                     return false;
                 sig.tag         = Name(tagStr.c_str());
                 sig.trigger     = static_cast<ParticleSignalTrigger>(trig);
@@ -396,8 +390,8 @@ namespace sky::particle {
         ar.LoadValue(candidate.system.settings.lod.endDistance);
         ar.LoadValue(candidate.system.settings.lod.minRateScale);
         ar.LoadValue(candidate.system.settings.lod.cullDistance);
-        ar.LoadValue(upCount);
-        if (!ar.IsValid() || upCount > MAX_PARTICLE_USER_PARAMETERS) {
+        constexpr uint64_t minUserParamBytes = sizeof(uint32_t) * 2u + 1u + sizeof(float) * 8u + sizeof(bool);
+        if (!ar.IsValid() || !ar.LoadCheckedCount(upCount, MAX_PARTICLE_USER_PARAMETERS, minUserParamBytes)) {
             fail();
             return;
         }
@@ -405,7 +399,10 @@ namespace sky::particle {
         for (auto &p : candidate.system.userParameters) {
             std::string name;
             uint32_t    type = 0u;
-            ar.LoadValue(name);
+            if (!ar.LoadStringBounded(name, 256u) || name.empty() || name.find('\0') != std::string::npos) {
+                fail();
+                return;
+            }
             ar.LoadValue(type);
             ar.LoadValue(p.floatDefault);
             LoadVec3(ar, p.vec3Default);
@@ -414,15 +411,14 @@ namespace sky::particle {
             ar.LoadValue(p.colorDefault.b);
             ar.LoadValue(p.colorDefault.a);
             ar.LoadValue(p.boolDefault);
-            if (!ar.IsValid() || name.empty() || name.size() > 256u || type >= static_cast<uint32_t>(ParticleUserParamType::END)) {
+            if (!ar.IsValid() || type >= static_cast<uint32_t>(ParticleUserParamType::END)) {
                 fail();
                 return;
             }
             p.name = Name(name.c_str());
             p.type = static_cast<ParticleUserParamType>(type);
         }
-        ar.LoadValue(emCount);
-        if (!ar.IsValid() || emCount == 0u || emCount > MAX_PARTICLE_EMITTERS) {
+        if (!ar.LoadCheckedCount(emCount, MAX_PARTICLE_EMITTERS, sizeof(uint64_t) + sizeof(uint32_t) + 1u) || emCount == 0u) {
             fail();
             return;
         }

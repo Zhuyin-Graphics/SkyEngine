@@ -2,7 +2,6 @@
 
 #include <animation/core/Skeleton.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
-#include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
 #include <aurora/cook/mesh/MeshBuildConfig.h>
 #include <aurora/cook/mesh/MeshSource.h>
@@ -11,7 +10,6 @@
 #include <framework/asset/CookConfig.h>
 #include <physics/softbody/IMeshAuthoringCompiler.h>
 
-#include <algorithm>
 #include <unordered_set>
 
 namespace sky::aurora::cook {
@@ -171,10 +169,10 @@ namespace sky::aurora::cook {
                     assembled.primitives.push_back(std::move(converted));
                 }
                 MeshBuildConfig config;
-                config.optimize                = false;
+                config.optimize                 = false;
                 config.mergeSubMeshesByMaterial = false;
                 CookedMesh cooked;
-                if (const auto status = MeshAssembler({&assembled, &config, &cooked}).DoWork(); !status) {
+                if (const auto status = AssembleAndOptimizeMesh(assembled, config, cooked, false); !status) {
                     return Invalid(status.message);
                 }
                 auto      *manager         = AssetManager::Get();
@@ -185,14 +183,10 @@ namespace sky::aurora::cook {
                     return {phy::PhysicsError::InvalidState, "Mesh, Skin or Skeleton asset handler is unavailable"};
                 }
                 const auto meshAsset = std::static_pointer_cast<Asset<Mesh>>(meshProduct);
-                WriteMeshAsset(cooked, meshAsset->Data());
-                if (const auto status = BindMeshMaterials(*meshAsset, binding.materialSlots); !status)
+                if (const auto status = PopulateMeshBuildProduct(*meshAsset, cooked, binding.materialSlots, &candidate.effectiveDependencies);
+                    !status) {
                     return Invalid(status.message);
-                for (const auto &material : meshAsset->Data().materials)
-                    if (std::find(candidate.effectiveDependencies.begin(), candidate.effectiveDependencies.end(), material) ==
-                        candidate.effectiveDependencies.end())
-                        candidate.effectiveDependencies.push_back(material);
-                CommitMeshBulk(*meshAsset);
+                }
                 const auto skinAsset          = std::static_pointer_cast<Asset<Skin>>(skinProduct);
                 skinAsset->Data().sourceOwner = ids.sourceOwner;
                 skinAsset->Data().binding     = std::move(assembled.skin);

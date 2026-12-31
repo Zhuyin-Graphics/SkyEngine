@@ -9,6 +9,7 @@
 #include <framework/asset/AssetManager.h>
 #include <framework/asset/CookConfig.h>
 #include <framework/asset/CookSettingsCodec.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <framework/serialization/SerializationContext.h>
 
 #include <algorithm>
@@ -200,6 +201,24 @@ namespace sky {
             return false;
         }
         return true;
+    }
+
+    FilePtr AssetBuilder::OpenUpstreamSource(const AssetBuildRequest &request, const Uuid &sourceUuid) const
+    {
+        if (!sourceUuid) {
+            return {};
+        }
+        if (request.snapshot) {
+            if (const auto f = request.snapshot->FindUpstreamSourceFile(sourceUuid)) {
+                return f;
+            }
+        }
+        auto *db = AssetDataBase::Get();
+        if (db == nullptr) {
+            return {};
+        }
+        const auto src = db->FindAsset(sourceUuid);
+        return src ? db->OpenFile(src) : FilePtr{};
     }
 
     std::shared_ptr<AssetBase> AssetBuilder::FindOrCreateProduct(const Uuid &uuid, const Name &type, AssetBuildResult &result)

@@ -24,16 +24,9 @@ namespace sky::vegetation {
         bool Init(const StartArguments &args) override
         {
             (void)args;
-            auto       &registry = WorldSubSystemRegistry::Get();
-            const auto schema   = registry.GetPersistentSchema(Name(VegetationSystem::NAME.data()), false);
-            WorldSubSystemRegistration registration = schema ? *schema : WorldSubSystemRegistration{};
-            registration.factory                    = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
-                if (config) {
-                    return {};
-                }
-                return std::make_unique<VegetationSystem>();
-            };
-            worldRegistered = registry.Register(Name(VegetationSystem::NAME.data()), std::move(registration));
+            worldRegistered = WorldSubSystemRegistry::Get().RegisterConfiglessWithSchema(
+                Name(VegetationSystem::NAME.data()),
+                [](World &) -> std::unique_ptr<IWorldSubSystem> { return std::make_unique<VegetationSystem>(); });
             return worldRegistered;
         }
 

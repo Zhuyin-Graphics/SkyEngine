@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <core/archive/MemoryStreamArchive.h>
-#include <core/logger/Logger.h>
 #include <limits>
 #include <mutex>
 #include <rawfile/raw_file.h>
@@ -14,8 +13,6 @@
 namespace sky {
 
     namespace {
-        constexpr const char *TAG = "OHOSRawfile";
-
         struct RawFileCloser {
             void operator()(RawFile64 *file) const
             {
@@ -127,13 +124,6 @@ namespace sky {
                     return {FileReadError::ShortRead, 0};
                 }
                 return {FileReadError::None, size};
-            }
-
-            void ReadData(uint64_t offset, uint64_t size, uint8_t *out) override
-            {
-                if (!ReadRange(offset, size, out)) {
-                    LOG_E(TAG, "Cannot read rawfile range '%s'", path.c_str());
-                }
             }
 
             bool ReadBin(std::vector<uint8_t> &out) override

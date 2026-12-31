@@ -5,6 +5,12 @@
 
 #include <span>
 
+namespace sky {
+    class BinaryInputArchive;
+    class BinaryOutputArchive;
+    class SerializationContext;
+} // namespace sky
+
 namespace sky::softbody {
     inline constexpr std::string_view SOFT_BODY_ASSET_TYPE        = "SoftBody";
     inline constexpr uint32_t         MAX_SOFT_BODY_PARTICLES     = 255;
@@ -23,6 +29,10 @@ namespace sky::softbody {
         // Particle i drives skeleton bone i + 1; bone zero is the identity root.
         std::vector<std::string> controlIds;
         SoftBodyNormalPolicy     normalPolicy = SoftBodyNormalPolicy::TetGradient;
+
+        void        Save(BinaryOutputArchive &archive) const;
+        void        Load(BinaryInputArchive &archive);
+        static void Reflect(SerializationContext *context);
     };
 
     phy::PhysicsStatus ValidateSoftBodyAsset(const SoftBodyAssetData &data);

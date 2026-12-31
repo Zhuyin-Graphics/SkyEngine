@@ -167,11 +167,11 @@ namespace sky::aurora {
 
             uint64_t   minOffset = std::numeric_limits<uint64_t>::max();
             uint64_t   maxEnd    = 0;
-            const auto addRange  = [&](uint64_t offset, uint64_t size) -> bool {
+            const auto addRange = [&](uint64_t offset, uint64_t size) -> bool {
                 if (size == 0) {
                     return true;
                 }
-                if (offset > std::numeric_limits<uint64_t>::max() - size) {
+                if (!BulkSliceFits(offset, size, std::numeric_limits<uint64_t>::max())) {
                     outError = InvalidSceneAsset("Scene mesh bulk slice overflows offset range");
                     return false;
                 }
@@ -227,19 +227,16 @@ namespace sky::aurora {
             }
             const auto    &data          = asset.Data();
             const auto     indexType     = static_cast<IndexType>(data.indexType);
-            const auto     sliceFromBulk = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &out) -> bool {
+            const auto sliceFromBulk = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &out) -> bool {
                 if (size == 0) {
                     out.clear();
                     return true;
                 }
-                if (offset < bulkBaseOffset) {
+                std::span<const uint8_t> sub;
+                if (!SliceRelativeBulk(bulkBytes, bulkBaseOffset, offset, size, sub)) {
                     return false;
                 }
-                const uint64_t rel = offset - bulkBaseOffset;
-                if (rel > bulkBytes.size() || size > bulkBytes.size() - rel) {
-                    return false;
-                }
-                out.assign(bulkBytes.begin() + static_cast<ptrdiff_t>(rel), bulkBytes.begin() + static_cast<ptrdiff_t>(rel + size));
+                out.assign(sub.begin(), sub.end());
                 return true;
             };
 
@@ -280,7 +277,7 @@ namespace sky::aurora {
             if (size == 0u) {
                 return RendererError{.code = RendererErrorCode::UNSUPPORTED, .message = "Scene mesh vertex format is unsupported"};
             }
-            if (attribute.semantic >= kVertexSemanticCount || attribute.offset > data.vertexStride || size > data.vertexStride - attribute.offset ||
+            if (attribute.semantic >= kVertexSemanticCount || !BulkSliceFits(attribute.offset, size, data.vertexStride) ||
                 !semantics.emplace(attribute.semantic, attribute.semanticIndex).second) {
                 return detail::InvalidSceneAsset("Scene mesh vertex attributes are invalid");
             }
@@ -525,7 +522,7 @@ namespace sky::aurora {
         const auto appendFallbackLod = [&](const std::vector<uint8_t> &lodBytes, uint32_t lodIndexCount,
                                            const std::vector<MeshSubMeshData> &lodSubMeshes, float threshold) -> std::optional<RendererError> {
             const uint64_t alignedOffset = (out.indexBytes.size() + 3ull) & ~3ull;
-            if (alignedOffset > detail::MAX_SCENE_MESH_BYTES || lodBytes.size() > detail::MAX_SCENE_MESH_BYTES - alignedOffset ||
+            if (!BulkSliceFits(alignedOffset, lodBytes.size(), detail::MAX_SCENE_MESH_BYTES) ||
                 out.vertexBytes.size() + alignedOffset + lodBytes.size() > detail::MAX_SCENE_MESH_BYTES) {
                 return detail::InvalidSceneAsset("Scene mesh LOD payload exceeds buffer limit");
             }
@@ -542,8 +539,7 @@ namespace sky::aurora {
                 lod.subMeshes.push_back(MeshSubMeshRange{.firstIndex = 0u, .indexCount = lodIndexCount, .vertexOffset = 0u, .materialSlot = 0u});
             } else {
                 for (const auto &section : lodSubMeshes) {
-                    if ((section.indexCount == 0u) || section.indexOffset > lodIndexCount ||
-                        section.indexCount > lodIndexCount - section.indexOffset) {
+                    if ((section.indexCount == 0u) || !BulkSliceFits(section.indexOffset, section.indexCount, lodIndexCount)) {
                         return detail::InvalidSceneAsset("Scene mesh section exceeds its index range");
                     }
                     lod.subMeshes.push_back(MeshSubMeshRange{
@@ -600,47 +596,60 @@ namespace sky::aurora {
     AssetResourceFeeder::Impl::ResolveSkeletalLocked(const Uuid &id, const Uuid &material, const Uuid &skinId, const Uuid &rigId, RendererInfo info)
     {
         const SkeletalKey key{id, material, skinId, rigId, info.backend};
-        if (const auto found = skeletalCache.find(key); found != skeletalCache.end()) {
-            return found->second;
+        const auto        found = skeletalCache.find(key);
+        if (found != skeletalCache.end() && !found->second.dirty && found->second.value) {
+            return found->second.value;
         }
+        const auto failOrErase = [&](RendererError err) -> SceneSkeletalResult {
+            if (found != skeletalCache.end()) {
+                skeletalCache.erase(found);
+                sourceRevision.fetch_add(1u, std::memory_order_release);
+            }
+            return err;
+        };
+
         const auto geometry = ResolveGeometryLocked(id, material, info, true, false);
         if (const auto *error = std::get_if<RendererError>(&geometry)) {
-            return *error;
+            return failOrErase(*error);
         }
         const auto *ready = std::get_if<std::shared_ptr<const SceneMeshResources>>(&geometry);
         if (!ready || !*ready) {
             return {};
         }
+
         const auto skinAsset = LoadAssetLocked(skinId);
         if (!skinAsset || skinAsset->GetType() != Name("AuroraSkin")) {
-            return detail::InvalidSceneAsset("Skeletal mesh requires an explicit AuroraSkin asset");
+            return failOrErase(detail::InvalidSceneAsset("Skeletal mesh requires an explicit AuroraSkin asset"));
         }
         if (skinAsset->GetStatus() == AssetBase::Status::FAILED) {
-            return detail::InvalidSceneAsset("Skeletal mesh Skin failed to load");
+            return failOrErase(detail::InvalidSceneAsset("Skeletal mesh Skin failed to load"));
         }
         if (!skinAsset->IsLoaded()) {
             return {};
         }
         const auto *rigSource = Interface<ISkeletalRigSource>::Get()->GetApi();
         if (!rigSource) {
-            return RendererError{RendererErrorCode::UNSUPPORTED, "Skeletal mesh requires an ISkeletalRigSource provider"};
+            return failOrErase(RendererError{RendererErrorCode::UNSUPPORTED, "Skeletal mesh requires an ISkeletalRigSource provider"});
         }
         auto rig = rigSource->ResolveRig(rigId);
         if (rig.state == SkeletalPoseState::Pending) {
             return {};
         }
         if (rig.state != SkeletalPoseState::Ready) {
-            return detail::InvalidSceneAsset(rig.diagnostic.empty() ? "Skeletal mesh Skeleton failed to resolve" : rig.diagnostic);
+            return failOrErase(detail::InvalidSceneAsset(rig.diagnostic.empty() ? "Skeletal mesh Skeleton failed to resolve" : rig.diagnostic));
         }
         const auto meshAsset = LoadAssetLocked(id);
-        if (!meshAsset || !meshAsset->IsLoaded() || meshAsset->GetType() != AssetTraits<Mesh>::ASSET_TYPE) {
-            return detail::InvalidSceneAsset("Skeletal mesh Mesh asset failed to resolve");
+        if (!meshAsset || meshAsset->GetType() != AssetTraits<Mesh>::ASSET_TYPE || meshAsset->GetStatus() == AssetBase::Status::FAILED) {
+            return failOrErase(detail::InvalidSceneAsset("Skeletal mesh Mesh asset failed to resolve"));
+        }
+        if (!meshAsset->IsLoaded()) {
+            return {};
         }
         const auto mesh = std::static_pointer_cast<Asset<Mesh>>(meshAsset);
         SkinStatus skinStatus;
         const auto skin = FetchOrCreateSkinByAsset(std::static_pointer_cast<Asset<Skin>>(skinAsset), &skinStatus);
         if (!skin) {
-            return detail::InvalidSceneAsset(skinStatus.message);
+            return failOrErase(detail::InvalidSceneAsset(skinStatus.message));
         }
         const auto    &data   = mesh->Data();
         auto           result = std::make_shared<SceneSkeletalResources>();
@@ -656,13 +665,21 @@ namespace sky::aurora {
                                   rig.version.generation};
         skinStatus = skinBindings.Resolve(data.skinInput, *skin, rig.targetLayout, bindingKey, result->binding);
         if (!skinStatus) {
-            return detail::InvalidSceneAsset(skinStatus.message);
+            return failOrErase(detail::InvalidSceneAsset(skinStatus.message));
         }
         result->geometry        = *ready;
         result->skeleton        = {rigId, rig.version.generation, rig.version.revision, rig.targetLayout.signature};
         result->referenceModels = std::move(rig.targetLayout.referenceModels);
         result->slotBounds      = data.slotBounds;
-        skeletalCache.emplace(key, result);
+        if (found != skeletalCache.end()) {
+            const bool hadPrevious = found->second.value != nullptr;
+            found->second          = CachedSkeletalEntry{.value = result, .dirty = false};
+            if (hadPrevious) {
+                sourceRevision.fetch_add(1u, std::memory_order_release);
+            }
+        } else {
+            skeletalCache.emplace(key, CachedSkeletalEntry{.value = result, .dirty = false});
+        }
         return std::shared_ptr<const SceneSkeletalResources>(std::move(result));
     }
 
@@ -670,15 +687,24 @@ namespace sky::aurora {
     AssetResourceFeeder::Impl::ResolveGeometryLocked(const Uuid &id, const Uuid &overrideMaterial, RendererInfo info, bool skeletal, bool instanced)
     {
         const SceneMeshKey key{id, overrideMaterial, info.backend, skeletal, instanced};
-        if (const auto found = sceneMeshCache.find(key); found != sceneMeshCache.end()) {
-            return found->second;
+        const auto         found = sceneMeshCache.find(key);
+        if (found != sceneMeshCache.end() && !found->second.dirty && found->second.value) {
+            return found->second.value;
         }
-        auto meshRes = AcquireMeshLocked(id, info, true, skeletal);
+        const auto failOrErase = [&](RendererError err) -> SceneResourceResult {
+            if (found != sceneMeshCache.end()) {
+                sceneMeshCache.erase(found);
+                sourceRevision.fetch_add(1u, std::memory_order_release);
+            }
+            return err;
+        };
+
+        const auto meshRes = AcquireMeshLocked(id, info, true, skeletal);
         if (std::holds_alternative<std::monostate>(meshRes)) {
             return {};
         }
         if (const auto *error = std::get_if<RendererError>(&meshRes)) {
-            return *error;
+            return failOrErase(*error);
         }
         const CachedMeshEntry  &meshEntry = *std::get<CachedMeshEntry *>(meshRes);
         const RenderResourceKey meshKey{id, meshEntry.revision, 1u};
@@ -692,12 +718,12 @@ namespace sky::aurora {
             mask.Set(VertexSemantic::INSTANCE);
         }
 
-        const size_t                                           count = std::max<size_t>(1u, meshEntry.subMeshMaterialSlots.size());
+        const size_t                                                   count = std::max<size_t>(1u, meshEntry.subMeshMaterialSlots.size());
         std::map<Uuid, std::shared_ptr<const SceneMaterialResources>> resolvedMaterials;
         for (uint32_t part = 0; part < count; ++part) {
             const uint32_t slot = meshEntry.subMeshMaterialSlots.empty() ? 0u : meshEntry.subMeshMaterialSlots[part];
             if (!meshEntry.materials.empty() && slot >= meshEntry.materials.size()) {
-                return detail::InvalidSceneAsset("Scene mesh material slot exceeds its table");
+                return failOrErase(detail::InvalidSceneAsset("Scene mesh material slot exceeds its table"));
             }
             Uuid materialId;
             if (slot == 0u && overrideMaterial) {
@@ -706,13 +732,13 @@ namespace sky::aurora {
                 materialId = meshEntry.materials[slot];
             }
             if (!materialId) {
-                return detail::InvalidSceneAsset("Scene mesh requires cooked material slots or an explicit override; recook this asset");
+                return failOrErase(detail::InvalidSceneAsset("Scene mesh requires cooked material slots or an explicit override; recook this asset"));
             }
             auto matIt = resolvedMaterials.find(materialId);
             if (matIt == resolvedMaterials.end()) {
                 const auto resolved = ResolveMaterialLocked(materialId, info, mask, skeletal);
                 if (const auto *error = std::get_if<RendererError>(&resolved)) {
-                    return *error;
+                    return failOrErase(*error);
                 }
                 const auto *ready = std::get_if<std::shared_ptr<const SceneMaterialResources>>(&resolved);
                 if (!ready || !*ready) {
@@ -741,7 +767,15 @@ namespace sky::aurora {
                 .surface        = matRes.surface,
             });
         }
-        sceneMeshCache.emplace(key, result);
+        if (found != sceneMeshCache.end()) {
+            const bool hadPrevious = found->second.value != nullptr;
+            found->second          = CachedSceneMeshEntry{.value = result, .dirty = false};
+            if (hadPrevious) {
+                sourceRevision.fetch_add(1u, std::memory_order_release);
+            }
+        } else {
+            sceneMeshCache.emplace(key, CachedSceneMeshEntry{.value = result, .dirty = false});
+        }
         return std::shared_ptr<const SceneMeshResources>(std::move(result));
     }
 

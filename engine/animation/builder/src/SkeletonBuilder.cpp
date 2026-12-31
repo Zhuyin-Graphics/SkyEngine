@@ -35,23 +35,14 @@ namespace sky::animation {
             return;
         }
 
-        auto      *manager = AssetManager::Get();
-        const auto product = manager->CreateBuildAsset(request.assetInfo->uuid, Name(AssetTraits<Skeleton>::ASSET_TYPE.data()));
-        if (!product) {
-            result.error = "AuroraSkeleton asset handler unavailable";
+        const auto asset = CreateProduct<Skeleton>(request, result);
+        if (!asset) {
             return;
         }
-        const auto asset = std::static_pointer_cast<Asset<Skeleton>>(product);
         static_cast<SkeletonData &>(asset->Data()) = std::move(parsed);
         asset->Data().version                      = SkeletonAssetData::CURRENT_VERSION;
         asset->Data().validation                   = AnimationStatus::Ok();
-
-        const auto &bundle = request.target;
-        if (const auto status = manager->SaveAsset(product, bundle, request.publication); !status) {
-            result.error = status.Describe();
-            return;
-        }
-        result.retCode = AssetBuildRetCode::SUCCESS;
+        FinishProduct(asset, request, result);
     }
 
 } // namespace sky::animation

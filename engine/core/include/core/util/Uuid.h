@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -117,6 +118,11 @@ namespace sky {
     inline bool operator==(const Uuid &lhs, const Uuid &rhs)
     {
         return (lhs.word[0] == rhs.word[0]) && (lhs.word[1] == rhs.word[1]);
+    }
+
+    inline bool UuidBytesLess(const Uuid &a, const Uuid &b) noexcept
+    {
+        return std::memcmp(a.data, b.data, 16) < 0;
     }
 
     inline std::string MakeShortHexToken(size_t byteCount = 6)

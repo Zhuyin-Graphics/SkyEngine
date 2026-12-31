@@ -21,6 +21,7 @@
 #include <vector>
 
 namespace sky {
+    class AssetDataBase;
     struct AssetSourceInfo;
     struct AssetBuildResult;
     struct GeneratedAssetRecord;
@@ -247,13 +248,17 @@ namespace sky::editor {
             uint64_t       sessionId = 0;
         };
         // Per asset: bundle -> build state.
-        using CookStateMap = std::unordered_map<std::string, BuildState>;
+        using CookStateMap      = std::unordered_map<std::string, BuildState>;
+        using CookStateSnapshot = std::unordered_map<Uuid, CookStateMap>;
+        using MountInfoMap      = std::unordered_map<std::string, std::pair<std::string, bool>>;
 
         // Asset-event listener defined in the implementation (keeps the framework event interface
         // out of this public header).
         struct BuildListener;
 
         static AssetCookState AggregateState(const CookStateMap &states);
+        static MountInfoMap   SnapshotMountMap(const sky::AssetDataBase *db);
+        static void           ApplyCookState(EditorAssetItem &item, const CookStateMap &states);
 
         bool ResolveEditableCookSettings(const Uuid &uuid, const std::string &target, Uuid &schema) const;
         void NotifyObservers();
@@ -261,8 +266,15 @@ namespace sky::editor {
         // Rebuilt only when the revision advances (mutation, build event, refresh).
         std::vector<EditorAssetItem> CollectItems() const;
         std::vector<EditorAssetItem> BuildItems() const;
-        EditorAssetItem              MakeItem(const sky::AssetSourceInfo &source) const;
-        EditorAssetItem              MakeGeneratedItem(const sky::AssetSourceInfo &owner, const sky::GeneratedAssetRecord &child) const;
+        EditorAssetItem              MakeItemWithContext(const sky::AssetSourceInfo &source,
+                                                         sky::AssetDataBase         *db,
+                                                         const MountInfoMap         &mountMap,
+                                                         const CookStateSnapshot    *statesSnapshot) const;
+        EditorAssetItem              MakeGeneratedItemWithContext(const sky::AssetSourceInfo      &owner,
+                                                                  const sky::GeneratedAssetRecord &child,
+                                                                  sky::AssetDataBase              *db,
+                                                                  const MountInfoMap              &mountMap,
+                                                                  const CookStateSnapshot         *statesSnapshot) const;
         BuildState                  *AcceptCookSessionLocked(const Uuid &uuid, const std::string &bundle, uint64_t sessionId);
 
         // Resolved cook targets for a source: asset override, else project targets, else the active

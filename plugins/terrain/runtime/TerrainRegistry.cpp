@@ -24,16 +24,8 @@ namespace sky::terrain {
         bool Init(const StartArguments &args) override
         {
             (void)args;
-            auto       &registry = WorldSubSystemRegistry::Get();
-            const auto schema   = registry.GetPersistentSchema(Name(TerrainSystem::NAME.data()), false);
-            WorldSubSystemRegistration registration = schema ? *schema : WorldSubSystemRegistration{};
-            registration.factory                    = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
-                if (config) {
-                    return {};
-                }
-                return std::make_unique<TerrainSystem>();
-            };
-            worldRegistered = registry.Register(Name(TerrainSystem::NAME.data()), std::move(registration));
+            worldRegistered = WorldSubSystemRegistry::Get().RegisterConfiglessWithSchema(
+                Name(TerrainSystem::NAME.data()), [](World &) -> std::unique_ptr<IWorldSubSystem> { return std::make_unique<TerrainSystem>(); });
             return worldRegistered;
         }
 

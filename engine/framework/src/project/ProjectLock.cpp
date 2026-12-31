@@ -4,24 +4,23 @@
 
 #include <framework/project/ProjectLock.h>
 
+#include "asset/AssetIoInternal.h"
+
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <string>
+#include <system_error>
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
-#include <csignal>
 #include <unistd.h>
 #endif
-
-static const char *TAG = "ProjectLock";
 
 namespace sky {
 
     namespace {
-        uint64_t CurrentPid()
+        uint64_t CurrentPid() noexcept
         {
 #if defined(_WIN32)
             return static_cast<uint64_t>(::GetCurrentProcessId());
@@ -30,33 +29,32 @@ namespace sky {
 #endif
         }
 
-        bool IsProcessAlive(uint64_t pid)
+        std::string ProjectRootIdentity(const std::string &projectDir)
         {
-            if (pid == 0) {
-                return false;
+            if (projectDir.empty()) {
+                return {};
+            }
+            const std::filesystem::path raw(projectDir);
+            std::error_code             ec;
+            std::filesystem::path       resolved = std::filesystem::weakly_canonical(ToNativeFsPath(raw), ec);
+            if (ec) {
+                ec.clear();
+                resolved = std::filesystem::absolute(raw, ec);
+                if (ec) {
+                    resolved = raw;
+                }
+            }
+            std::string key = resolved.lexically_normal().generic_string();
+            while (key.size() > 1u && key.back() == '/') {
+                if (key.size() == 3u && key[1] == ':') {
+                    break;
+                }
+                key.pop_back();
             }
 #if defined(_WIN32)
-            HANDLE handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-            if (handle == nullptr) {
-                return false;
-            }
-            DWORD exitCode = 0;
-            const bool alive = ::GetExitCodeProcess(handle, &exitCode) != 0 && exitCode == STILL_ACTIVE;
-            ::CloseHandle(handle);
-            return alive;
-#else
-            return ::kill(static_cast<pid_t>(pid), 0) == 0;
+            key = ToLowerAscii(key);
 #endif
-        }
-
-        uint64_t ReadPid(const std::string &path)
-        {
-            std::ifstream in(path);
-            uint64_t pid = 0;
-            if (in) {
-                in >> pid;
-            }
-            return pid;
+            return key;
         }
     } // namespace
 
@@ -65,41 +63,68 @@ namespace sky {
         Release();
     }
 
-    bool ProjectLock::Acquire(const std::string &projectDir)
+    bool ProjectLock::IsLockedByAnotherProcess(const std::string &projectDir)
     {
-        if (locked) {
-            return true;
+        if (projectDir.empty()) {
+            return false;
         }
         const std::filesystem::path cacheDir = std::filesystem::path(projectDir) / "cache";
-        std::error_code error;
-        std::filesystem::create_directories(cacheDir, error);
-        lockPath = (cacheDir / "editor.lock").string();
+        const std::filesystem::path lockFile = cacheDir / "editor.lock";
+        std::error_code             ec;
+        if (!std::filesystem::is_regular_file(ToNativeFsPath(lockFile), ec) || ec) {
+            return false;
+        }
+        const NativeFileSystem    cacheFs(FilePath(cacheDir), false);
+        FileLockPtr               probeLock;
+        const FileOperationStatus status = cacheFs.AcquireFileLock(FilePath("editor.lock"), probeLock);
+        return status.error == FileOperationError::Busy;
+    }
 
-        const uint64_t existing = ReadPid(lockPath);
-        if (existing != 0 && existing != CurrentPid() && IsProcessAlive(existing)) {
+    bool ProjectLock::Acquire(const std::string &projectDir)
+    {
+        if (projectDir.empty()) {
+            return false;
+        }
+        const std::string targetKey = ProjectRootIdentity(projectDir);
+        if (fileLock != nullptr) {
+            return !targetKey.empty() && lockedProjectKey == targetKey;
+        }
+
+        const std::filesystem::path rootPath(projectDir);
+        const std::filesystem::path nativeRoot = ToNativeFsPath(rootPath);
+        std::error_code             ec;
+        if (std::filesystem::exists(nativeRoot, ec) && !std::filesystem::is_directory(nativeRoot, ec)) {
             return false;
         }
 
-        std::ofstream out(lockPath, std::ios::trunc);
-        if (!out) {
+        const std::filesystem::path cacheDir       = rootPath / "cache";
+        const std::filesystem::path nativeCacheDir = ToNativeFsPath(cacheDir);
+        ec.clear();
+        std::filesystem::create_directories(nativeCacheDir, ec);
+        ec.clear();
+        if (!std::filesystem::is_directory(nativeCacheDir, ec) || ec) {
             return false;
         }
-        out << CurrentPid();
-        locked = true;
+
+        const NativeFileSystem cacheFs(FilePath(cacheDir), false);
+        FileLockPtr            acquired;
+        if (!cacheFs.AcquireFileLock(FilePath("editor.lock"), acquired) || !acquired) {
+            return false;
+        }
+        (void)acquired->OverwriteText(std::to_string(CurrentPid()) + "\n");
+        fileLock         = std::move(acquired);
+        lockedProjectKey = targetKey;
         return true;
     }
 
     void ProjectLock::Release()
     {
-        if (!locked) {
+        if (!fileLock) {
             return;
         }
-        // Only remove the lock if we still own it.
-        if (ReadPid(lockPath) == CurrentPid()) {
-            std::error_code error;
-            std::filesystem::remove(lockPath, error);
-        }
-        locked = false;
+        (void)fileLock->OverwriteText({});
+        fileLock.reset();
+        lockedProjectKey.clear();
     }
 
 } // namespace sky

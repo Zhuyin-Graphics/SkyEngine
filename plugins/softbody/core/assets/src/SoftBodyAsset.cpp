@@ -1,140 +1,31 @@
 #include <softbody/assets/SoftBodyAsset.h>
 
+#include <core/archive/MemoryStreamArchive.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/serialization/BinaryArchive.h>
+#include <framework/serialization/SerializationContext.h>
 #include <framework/world/ComponentFactory.h>
 #include <softbody/assets/SoftBodyComponentData.h>
 
-#include <framework/asset/AssetManager.h>
-
 #include <algorithm>
-#include <bit>
 #include <set>
+#include <utility>
 
 namespace sky::softbody {
     namespace {
         constexpr uint32_t MAGIC                = 0x31424653;
         constexpr uint32_t MAX_CONSTRAINTS      = 262144;
         constexpr uint32_t MAX_CONTROL_ID_BYTES = 256;
+        constexpr uint64_t MIN_VERTEX_BYTES     = sizeof(float) * 7 + sizeof(uint32_t) * 2;
+        constexpr uint64_t EDGE_BYTES           = sizeof(uint32_t) * 2 + sizeof(float);
+        constexpr uint64_t TETRAHEDRON_BYTES    = sizeof(uint32_t) * 4 + sizeof(float);
+        constexpr uint64_t FACE_BYTES           = sizeof(uint32_t) * 3;
+        constexpr uint64_t ROOT_FOLLOW_BYTES    = sizeof(uint32_t) + sizeof(float);
+
         phy::PhysicsStatus Invalid(const char *message)
         {
             return {phy::PhysicsError::InvalidArgument, message};
         }
-        struct Writer {
-            std::vector<uint8_t> bytes;
-            void                 U32(uint32_t value)
-            {
-                for (unsigned i = 0; i < 4; ++i)
-                    bytes.push_back(static_cast<uint8_t>(value >> (8 * i)));
-            }
-            void U64(uint64_t value)
-            {
-                U32(static_cast<uint32_t>(value));
-                U32(static_cast<uint32_t>(value >> 32));
-            }
-            void Float(float value)
-            {
-                U32(std::bit_cast<uint32_t>(value));
-            }
-            void Vec(const Vector3 &value)
-            {
-                Float(value.x);
-                Float(value.y);
-                Float(value.z);
-            }
-            void Id(const Uuid &id)
-            {
-                bytes.insert(bytes.end(), std::begin(id.data), std::end(id.data));
-            }
-            void Text(const std::string &value)
-            {
-                U32(static_cast<uint32_t>(value.size()));
-                bytes.insert(bytes.end(), value.begin(), value.end());
-            }
-        };
-        struct Reader {
-            std::span<const uint8_t> bytes;
-            size_t                   cursor = 0;
-            bool                     U32(uint32_t &value)
-            {
-                if (bytes.size() - cursor < 4)
-                    return false;
-                value = 0;
-                for (unsigned i = 0; i < 4; ++i)
-                    value |= uint32_t(bytes[cursor++]) << (8 * i);
-                return true;
-            }
-            bool U64(uint64_t &value)
-            {
-                uint32_t a = 0, b = 0;
-                if (!U32(a) || !U32(b))
-                    return false;
-                value = uint64_t(a) | (uint64_t(b) << 32);
-                return true;
-            }
-            bool Float(float &value)
-            {
-                uint32_t bits = 0;
-                if (!U32(bits))
-                    return false;
-                value = std::bit_cast<float>(bits);
-                return true;
-            }
-            bool Vec(Vector3 &value)
-            {
-                return Float(value.x) && Float(value.y) && Float(value.z);
-            }
-            bool Id(Uuid &id)
-            {
-                if (bytes.size() - cursor < 16)
-                    return false;
-                std::copy_n(bytes.data() + cursor, 16, id.data);
-                cursor += 16;
-                return true;
-            }
-            bool Count(uint32_t &count, uint32_t limit)
-            {
-                return U32(count) && count <= limit;
-            }
-            bool Text(std::string &value)
-            {
-                uint32_t size = 0;
-                if (!Count(size, MAX_CONTROL_ID_BYTES) || size > bytes.size() - cursor)
-                    return false;
-                value.assign(reinterpret_cast<const char *>(bytes.data() + cursor), size);
-                cursor += size;
-                return true;
-            }
-        };
-        class SoftBodyHandler final : public AssetHandlerBase {
-        public:
-            AssetPtr CreateAsset() override
-            {
-                return std::make_shared<Asset<SoftBodyAsset>>();
-            }
-            bool Load(IStreamArchive &archive, const AssetPtr &asset) override
-            {
-                std::vector<uint8_t> bytes;
-                auto                &stream = archive.GetStream();
-                char                 buffer[4096];
-                while (stream.read(buffer, sizeof(buffer)) || stream.gcount()) {
-                    const auto count = static_cast<size_t>(stream.gcount());
-                    if (count > MAX_SOFT_BODY_PRODUCT_BYTES - bytes.size())
-                        return false;
-                    bytes.insert(bytes.end(), buffer, buffer + count);
-                }
-                if (stream.bad() || !stream.eof())
-                    return false;
-                stream.clear();
-                return static_cast<bool>(DecodeSoftBodyAsset(bytes, std::static_pointer_cast<Asset<SoftBodyAsset>>(asset)->Data()));
-            }
-            bool SaveChecked(OStreamArchive &archive, const AssetPtr &asset) override
-            {
-                std::vector<uint8_t> bytes;
-                if (!EncodeSoftBodyAsset(std::static_pointer_cast<Asset<SoftBodyAsset>>(asset)->Data(), bytes))
-                    return false;
-                archive.GetStream().write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                return archive.GetStream().good();
-            }
-        };
     } // namespace
 
     phy::PhysicsStatus ValidateSoftBodyAsset(const SoftBodyAssetData &data)
@@ -167,137 +58,260 @@ namespace sky::softbody {
         return {};
     }
 
+    void SoftBodyAssetData::Save(BinaryOutputArchive &archive) const
+    {
+        if (!ValidateSoftBodyAsset(*this)) {
+            archive.Invalidate();
+            return;
+        }
+        archive.SaveValue(MAGIC);
+        archive.SaveValue(version);
+        archive.SaveValue(reinterpret_cast<const char *>(mesh.data), sizeof(mesh.data));
+        archive.SaveValue(reinterpret_cast<const char *>(skin.data), sizeof(skin.data));
+        archive.SaveValue(reinterpret_cast<const char *>(skeleton.data), sizeof(skeleton.data));
+        archive.SaveValue(skeletonLayout);
+
+        archive.SaveValue(body.filter.group);
+        archive.SaveValue(body.filter.mask);
+        archive.SaveValue(body.solverIterations);
+        archive.SaveValue(body.pressure);
+        archive.SaveValue(body.gravityFactor);
+        archive.SaveValue(body.linearDamping);
+        archive.SaveValue(body.maxLinearVelocity);
+        archive.SaveValue(body.vertexRadius);
+        archive.SaveValue(body.friction);
+        archive.SaveValue(body.restitution);
+        archive.SaveValue(static_cast<uint32_t>(body.allowSleeping ? 1u : 0u));
+
+        archive.SaveValue(static_cast<uint32_t>(body.mesh.vertices.size()));
+        for (size_t i = 0; i < body.mesh.vertices.size(); ++i) {
+            const auto &v = body.mesh.vertices[i];
+            SaveVec3(archive, v.position);
+            SaveVec3(archive, v.velocity);
+            archive.SaveValue(v.inverseMass);
+            archive.SaveValue(static_cast<uint32_t>(v.mode));
+            archive.SaveValue(controlIds[i]);
+        }
+
+        archive.SaveValue(static_cast<uint32_t>(body.mesh.edges.size()));
+        for (const auto &e : body.mesh.edges) {
+            archive.SaveValue(e.vertices[0]);
+            archive.SaveValue(e.vertices[1]);
+            archive.SaveValue(e.compliance);
+        }
+
+        archive.SaveValue(static_cast<uint32_t>(body.mesh.tetrahedra.size()));
+        for (const auto &t : body.mesh.tetrahedra) {
+            archive.SaveValue(t.vertices[0]);
+            archive.SaveValue(t.vertices[1]);
+            archive.SaveValue(t.vertices[2]);
+            archive.SaveValue(t.vertices[3]);
+            archive.SaveValue(t.compliance);
+        }
+
+        archive.SaveValue(static_cast<uint32_t>(body.mesh.faces.size()));
+        for (const auto &f : body.mesh.faces) {
+            archive.SaveValue(f[0]);
+            archive.SaveValue(f[1]);
+            archive.SaveValue(f[2]);
+        }
+
+        archive.SaveValue(static_cast<uint32_t>(body.rootFollow.size()));
+        for (const auto &follow : body.rootFollow) {
+            archive.SaveValue(follow.vertex);
+            archive.SaveValue(follow.compliance);
+        }
+
+        if (version >= 2u) {
+            archive.SaveValue(static_cast<uint32_t>(normalPolicy));
+        }
+    }
+
+    void SoftBodyAssetData::Load(BinaryInputArchive &archive)
+    {
+        const uint64_t initialBytes = archive.GetRemainingBytes();
+        if (!archive.IsValid() || initialBytes > MAX_SOFT_BODY_PRODUCT_BYTES) {
+            archive.Invalidate();
+            return;
+        }
+
+        SoftBodyAssetData candidate;
+        candidate.normalPolicy = SoftBodyNormalPolicy::TetGradient;
+        uint32_t magic         = 0;
+        archive.LoadValue(magic);
+        archive.LoadValue(candidate.version);
+        if (!archive.IsValid() || magic != MAGIC || (candidate.version != 1u && candidate.version != 2u)) {
+            archive.Invalidate();
+            return;
+        }
+
+        archive.LoadValue(reinterpret_cast<char *>(candidate.mesh.data), sizeof(candidate.mesh.data));
+        archive.LoadValue(reinterpret_cast<char *>(candidate.skin.data), sizeof(candidate.skin.data));
+        archive.LoadValue(reinterpret_cast<char *>(candidate.skeleton.data), sizeof(candidate.skeleton.data));
+        archive.LoadValue(candidate.skeletonLayout);
+
+        auto    &b        = candidate.body;
+        uint32_t sleeping = 0;
+        archive.LoadValue(b.filter.group);
+        archive.LoadValue(b.filter.mask);
+        archive.LoadValue(b.solverIterations);
+        archive.LoadValue(b.pressure);
+        archive.LoadValue(b.gravityFactor);
+        archive.LoadValue(b.linearDamping);
+        archive.LoadValue(b.maxLinearVelocity);
+        archive.LoadValue(b.vertexRadius);
+        archive.LoadValue(b.friction);
+        archive.LoadValue(b.restitution);
+        archive.LoadValue(sleeping);
+        if (!archive.IsValid() || sleeping > 1u) {
+            archive.Invalidate();
+            return;
+        }
+        b.allowSleeping = (sleeping != 0u);
+
+        uint32_t vertexCount = 0;
+        if (!archive.LoadCheckedCount(vertexCount, MAX_SOFT_BODY_PARTICLES, MIN_VERTEX_BYTES)) {
+            return;
+        }
+        b.mesh.vertices.resize(vertexCount);
+        candidate.controlIds.resize(vertexCount);
+        for (size_t i = 0; i < vertexCount; ++i) {
+            auto    &v    = b.mesh.vertices[i];
+            uint32_t mode = 0;
+            LoadVec3(archive, v.position);
+            LoadVec3(archive, v.velocity);
+            archive.LoadValue(v.inverseMass);
+            archive.LoadValue(mode);
+            if (!archive.IsValid() || mode >= static_cast<uint32_t>(phy::SoftBodyAttachmentMode::END) ||
+                !archive.LoadStringBounded(candidate.controlIds[i], MAX_CONTROL_ID_BYTES)) {
+                archive.Invalidate();
+                return;
+            }
+            v.mode = static_cast<phy::SoftBodyAttachmentMode>(mode);
+        }
+
+        uint32_t edgeCount = 0;
+        if (!archive.LoadCheckedCount(edgeCount, MAX_CONSTRAINTS, EDGE_BYTES)) {
+            return;
+        }
+        b.mesh.edges.resize(edgeCount);
+        for (auto &e : b.mesh.edges) {
+            archive.LoadValue(e.vertices[0]);
+            archive.LoadValue(e.vertices[1]);
+            archive.LoadValue(e.compliance);
+            if (!archive.IsValid()) {
+                return;
+            }
+        }
+
+        uint32_t tetCount = 0;
+        if (!archive.LoadCheckedCount(tetCount, MAX_CONSTRAINTS, TETRAHEDRON_BYTES)) {
+            return;
+        }
+        b.mesh.tetrahedra.resize(tetCount);
+        for (auto &t : b.mesh.tetrahedra) {
+            archive.LoadValue(t.vertices[0]);
+            archive.LoadValue(t.vertices[1]);
+            archive.LoadValue(t.vertices[2]);
+            archive.LoadValue(t.vertices[3]);
+            archive.LoadValue(t.compliance);
+            if (!archive.IsValid()) {
+                return;
+            }
+        }
+
+        uint32_t faceCount = 0;
+        if (!archive.LoadCheckedCount(faceCount, MAX_CONSTRAINTS, FACE_BYTES)) {
+            return;
+        }
+        b.mesh.faces.resize(faceCount);
+        for (auto &f : b.mesh.faces) {
+            archive.LoadValue(f[0]);
+            archive.LoadValue(f[1]);
+            archive.LoadValue(f[2]);
+            if (!archive.IsValid()) {
+                return;
+            }
+        }
+
+        uint32_t followCount = 0;
+        if (!archive.LoadCheckedCount(followCount, static_cast<uint32_t>(b.mesh.vertices.size()), ROOT_FOLLOW_BYTES)) {
+            return;
+        }
+        b.rootFollow.resize(followCount);
+        for (auto &follow : b.rootFollow) {
+            archive.LoadValue(follow.vertex);
+            archive.LoadValue(follow.compliance);
+            if (!archive.IsValid()) {
+                return;
+            }
+        }
+
+        if (candidate.version >= 2u) {
+            uint32_t policy = 0;
+            archive.LoadValue(policy);
+            if (!archive.IsValid() || policy >= static_cast<uint32_t>(SoftBodyNormalPolicy::END)) {
+                archive.Invalidate();
+                return;
+            }
+            candidate.normalPolicy = static_cast<SoftBodyNormalPolicy>(policy);
+        }
+
+        if (!archive.IsValid() || archive.GetRemainingBytes() != 0u || !ValidateSoftBodyAsset(candidate)) {
+            archive.Invalidate();
+            return;
+        }
+        *this = std::move(candidate);
+    }
+
     phy::PhysicsStatus EncodeSoftBodyAsset(const SoftBodyAssetData &data, std::vector<uint8_t> &out)
     {
-        if (const auto status = ValidateSoftBodyAsset(data); !status)
+        if (const auto status = ValidateSoftBodyAsset(data); !status) {
             return status;
-        Writer w;
-        w.U32(MAGIC);
-        w.U32(data.version);
-        w.Id(data.mesh);
-        w.Id(data.skin);
-        w.Id(data.skeleton);
-        w.U64(data.skeletonLayout);
-        const auto &b = data.body;
-        w.U32(b.filter.group);
-        w.U32(b.filter.mask);
-        w.U32(b.solverIterations);
-        w.Float(b.pressure);
-        w.Float(b.gravityFactor);
-        w.Float(b.linearDamping);
-        w.Float(b.maxLinearVelocity);
-        w.Float(b.vertexRadius);
-        w.Float(b.friction);
-        w.Float(b.restitution);
-        w.U32(b.allowSleeping ? 1 : 0);
-        w.U32(static_cast<uint32_t>(b.mesh.vertices.size()));
-        for (size_t i = 0; i < b.mesh.vertices.size(); ++i) {
-            const auto &v = b.mesh.vertices[i];
-            w.Vec(v.position);
-            w.Vec(v.velocity);
-            w.Float(v.inverseMass);
-            w.U32(static_cast<uint32_t>(v.mode));
-            w.Text(data.controlIds[i]);
         }
-        w.U32(static_cast<uint32_t>(b.mesh.edges.size()));
-        for (const auto &e : b.mesh.edges) {
-            for (const auto i : e.vertices)
-                w.U32(i);
-            w.Float(e.compliance);
-        }
-        w.U32(static_cast<uint32_t>(b.mesh.tetrahedra.size()));
-        for (const auto &t : b.mesh.tetrahedra) {
-            for (const auto i : t.vertices)
-                w.U32(i);
-            w.Float(t.compliance);
-        }
-        w.U32(static_cast<uint32_t>(b.mesh.faces.size()));
-        for (const auto &f : b.mesh.faces)
-            for (const auto i : f)
-                w.U32(i);
-        w.U32(static_cast<uint32_t>(b.rootFollow.size()));
-        for (const auto &follow : b.rootFollow) {
-            w.U32(follow.vertex);
-            w.Float(follow.compliance);
-        }
-        if (data.version >= 2)
-            w.U32(static_cast<uint32_t>(data.normalPolicy));
-        if (w.bytes.size() > MAX_SOFT_BODY_PRODUCT_BYTES)
+        OMemoryArchive      stream;
+        BinaryOutputArchive archive(stream);
+        data.Save(archive);
+        if (!archive.IsValid() || stream.Size() > MAX_SOFT_BODY_PRODUCT_BYTES) {
             return Invalid("Soft body product is too large");
-        out = std::move(w.bytes);
+        }
+        const auto *raw = reinterpret_cast<const uint8_t *>(stream.Data());
+        out.assign(raw, raw + stream.Size());
         return {};
     }
 
     phy::PhysicsStatus DecodeSoftBodyAsset(std::span<const uint8_t> bytes, SoftBodyAssetData &out)
     {
-        if (bytes.size() > MAX_SOFT_BODY_PRODUCT_BYTES)
+        if (bytes.size() > MAX_SOFT_BODY_PRODUCT_BYTES) {
             return Invalid("Soft body product is too large");
-        Reader            r{bytes};
-        SoftBodyAssetData next;
-        auto             &b     = next.body;
-        uint32_t          magic = 0, sleeping = 0, count = 0;
-        if (!r.U32(magic) || magic != MAGIC || !r.U32(next.version) || (next.version != 1 && next.version != 2) || !r.Id(next.mesh) ||
-            !r.Id(next.skin) || !r.Id(next.skeleton) || !r.U64(next.skeletonLayout) || !r.U32(b.filter.group) || !r.U32(b.filter.mask) ||
-            !r.U32(b.solverIterations) || !r.Float(b.pressure) || !r.Float(b.gravityFactor) || !r.Float(b.linearDamping) ||
-            !r.Float(b.maxLinearVelocity) || !r.Float(b.vertexRadius) || !r.Float(b.friction) || !r.Float(b.restitution) || !r.U32(sleeping) ||
-            sleeping > 1 || !r.Count(count, MAX_SOFT_BODY_PARTICLES))
-            return Invalid("Invalid or truncated soft body product header");
-        b.allowSleeping = sleeping != 0;
-        b.mesh.vertices.resize(count);
-        next.controlIds.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            auto    &v    = b.mesh.vertices[i];
-            uint32_t mode = 0;
-            if (!r.Vec(v.position) || !r.Vec(v.velocity) || !r.Float(v.inverseMass) || !r.U32(mode) ||
-                mode >= static_cast<uint32_t>(phy::SoftBodyAttachmentMode::END) || !r.Text(next.controlIds[i]))
-                return Invalid("Invalid soft body vertex record");
-            v.mode = static_cast<phy::SoftBodyAttachmentMode>(mode);
         }
-        if (!r.Count(count, MAX_CONSTRAINTS) || count > (bytes.size() - r.cursor) / 12)
-            return Invalid("Invalid soft body edge count");
-        b.mesh.edges.resize(count);
-        for (auto &e : b.mesh.edges)
-            if (!r.U32(e.vertices[0]) || !r.U32(e.vertices[1]) || !r.Float(e.compliance))
-                return Invalid("Truncated soft body edges");
-        if (!r.Count(count, MAX_CONSTRAINTS) || count > (bytes.size() - r.cursor) / 20)
-            return Invalid("Invalid soft body tetrahedron count");
-        b.mesh.tetrahedra.resize(count);
-        for (auto &t : b.mesh.tetrahedra)
-            if (!r.U32(t.vertices[0]) || !r.U32(t.vertices[1]) || !r.U32(t.vertices[2]) || !r.U32(t.vertices[3]) || !r.Float(t.compliance))
-                return Invalid("Truncated soft body tetrahedra");
-        if (!r.Count(count, MAX_CONSTRAINTS) || count > (bytes.size() - r.cursor) / 12)
-            return Invalid("Invalid soft body face count");
-        b.mesh.faces.resize(count);
-        for (auto &f : b.mesh.faces)
-            if (!r.U32(f[0]) || !r.U32(f[1]) || !r.U32(f[2]))
-                return Invalid("Truncated soft body faces");
-        if (!r.Count(count, static_cast<uint32_t>(b.mesh.vertices.size())) || count > (bytes.size() - r.cursor) / 8)
-            return Invalid("Invalid soft body root follow count");
-        b.rootFollow.resize(count);
-        for (auto &follow : b.rootFollow)
-            if (!r.U32(follow.vertex) || !r.Float(follow.compliance))
-                return Invalid("Truncated soft body root follow constraints");
-        if (next.version >= 2) {
-            uint32_t policy = 0;
-            if (!r.U32(policy) || policy >= static_cast<uint32_t>(SoftBodyNormalPolicy::END))
-                return Invalid("Invalid or truncated soft body normal policy");
-            next.normalPolicy = static_cast<SoftBodyNormalPolicy>(policy);
+        IMemoryArchive    stream(bytes.data(), bytes.size());
+        BinaryInputArchive archive(stream);
+        SoftBodyAssetData candidate;
+        candidate.Load(archive);
+        if (!archive.IsValid()) {
+            return Invalid("Invalid or truncated soft body product");
         }
-        if (r.cursor != bytes.size())
-            return Invalid("Trailing soft body product data");
-        if (const auto status = ValidateSoftBodyAsset(next); !status)
-            return status;
-        out = std::move(next);
+        out = std::move(candidate);
         return {};
+    }
+
+    void SoftBodyAssetData::Reflect(SerializationContext *context)
+    {
+        context->Register<SoftBodyAssetData>("SoftBodyAssetData")
+            .BinLoad<&SoftBodyAssetData::Load>()
+            .BinSave<&SoftBodyAssetData::Save>();
     }
 
     void RegisterSoftBodyAssets()
     {
         auto *context = SerializationContext::Get();
+        SoftBodyAssetData::Reflect(context);
         context->Register<SoftBodyComponentData>("SoftBodyComponentData")
             .Member<&SoftBodyComponentData::rig>("rig");
         const bool registered = ComponentFactory::Get()->RegisterPersistentDataType<SoftBodyComponentData>("SoftBodyComponent");
         SKY_ASSERT(registered);
-        AssetManager::Get()->RegisterAssetHandler(SOFT_BODY_ASSET_TYPE, new SoftBodyHandler);
+        (void)registered;
+        AssetManager::Get()->RegisterAssetHandler<SoftBodyAsset>();
     }
 } // namespace sky::softbody

@@ -5,7 +5,6 @@
 #include <editor/core/document/SourceDocumentStorage.h>
 
 #include <core/file/FileSystem.h>
-#include <core/file/FileUtil.h>
 #include <framework/asset/AssetDataBase.h>
 #include <gtest/gtest.h>
 
@@ -14,6 +13,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <string_view>
 
 namespace sky::editor {
     namespace {
@@ -97,7 +97,8 @@ namespace sky::editor {
         std::string resolved;
         ASSERT_TRUE(database->GetAbsoluteSourcePath(source->uuid, resolved));
         std::error_code error;
-        EXPECT_TRUE(fs::equivalent(PathFromUtf8(resolved), target, error));
+        const fs::path  resolvedPath(std::u8string_view(reinterpret_cast<const char8_t *>(resolved.data()), resolved.size()));
+        EXPECT_TRUE(fs::equivalent(resolvedPath, target, error));
         ASSERT_FALSE(error) << error.message();
 
         std::string expected(MAX_BYTES, 'x');

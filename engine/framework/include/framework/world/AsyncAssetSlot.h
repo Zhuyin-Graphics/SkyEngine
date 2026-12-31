@@ -36,6 +36,11 @@ namespace sky {
         {
             return boundGeneration;
         }
+        const Ptr &GetLoaded() const noexcept
+        {
+            static const Ptr empty{};
+            return (asset && asset->IsLoaded()) ? asset : empty;
+        }
 
         ComponentPreparation Prepare(const Uuid &id, std::string &error)
         {

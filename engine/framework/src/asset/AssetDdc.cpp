@@ -560,11 +560,41 @@ namespace sky {
         return true;
     }
 
+    bool AssetDdc::IsProductMaterialized(std::string_view             cookKey,
+                                         const AssetDdcProductRecord &record,
+                                         const FileSystemPtr         &destBundleFs,
+                                         const FilePath              &destRelPath) const
+    {
+        if (!destBundleFs || !IsValidCookKey(cookKey)) {
+            return false;
+        }
+        const auto cfg = GetConfig();
+        if (!cfg.rootDir.GetStr().empty()) {
+            const FilePath              entryDir   = EntryDirPath(cfg.rootDir, cookKey);
+            const std::filesystem::path srcBlobRaw = BlobFilePath(entryDir, record.uuid);
+            const std::filesystem::path srcBlob    = ToNativeFsPath(srcBlobRaw);
+            const FilePath              destRoot   = destBundleFs->GetPath();
+            std::error_code             ec;
+            if (!destRoot.GetStr().empty() && std::filesystem::is_regular_file(srcBlob, ec) && !ec) {
+                const std::filesystem::path destPath = ToNativeFsPath(std::filesystem::path(destRoot.GetStr()) / destRelPath.GetStr());
+                std::error_code             eqEc;
+                if (std::filesystem::equivalent(srcBlob, destPath, eqEc) && !eqEc) {
+                    return FileMatchesProductRecord(FilePtr(new NativeFile(FilePath(srcBlobRaw))), record, false);
+                }
+            }
+        }
+        return DestinationMatchesRecord(destBundleFs, destRelPath, record);
+    }
+
     bool AssetDdc::MaterializeProduct(std::string_view             cookKey,
                                       const AssetDdcProductRecord &record,
                                       const FileSystemPtr         &destBundleFs,
-                                      const FilePath              &destRelPath) const
+                                      const FilePath              &destRelPath,
+                                      bool                        *outChanged) const
     {
+        if (outChanged != nullptr) {
+            *outChanged = false;
+        }
         if (!destBundleFs || destBundleFs->IsReadOnly() || !IsValidCookKey(cookKey)) {
             return false;
         }
@@ -585,7 +615,7 @@ namespace sky {
             const std::filesystem::path destPath = ToNativeFsPath(std::filesystem::path(destRoot.GetStr()) / destRelPath.GetStr());
             std::error_code             eqEc;
             if (std::filesystem::equivalent(srcBlob, destPath, eqEc) && !eqEc) {
-                return FileMatchesProductRecord(FilePtr(new NativeFile(FilePath(srcBlobRaw))), record, true);
+                return FileMatchesProductRecord(FilePtr(new NativeFile(FilePath(srcBlobRaw))), record, false);
             }
         }
         if (DestinationMatchesRecord(destBundleFs, destRelPath, record)) {
@@ -609,6 +639,9 @@ namespace sky {
                     }
                     NativeFileSystem destParentFs{FilePath(destParent)};
                     if (destParentFs.ReplaceFileAtomic(FilePath(rawTmpLink.filename()), FilePath(rawDest.filename()))) {
+                        if (outChanged != nullptr) {
+                            *outChanged = true;
+                        }
                         return true;
                     }
                     std::error_code rmEc;
@@ -626,7 +659,13 @@ namespace sky {
         if (!memFile || !FileMatchesProductRecord(memFile, record, true)) {
             return false;
         }
-        return asset_io::SaveBytesAtomic(destBundleFs, destRelPath, bytes);
+        if (!asset_io::SaveBytesAtomic(destBundleFs, destRelPath, bytes)) {
+            return false;
+        }
+        if (outChanged != nullptr) {
+            *outChanged = true;
+        }
+        return true;
     }
 
     uint32_t AssetDdc::PruneIfNeeded()

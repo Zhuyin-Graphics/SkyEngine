@@ -64,20 +64,32 @@ TEST(PackageFileSystemTest, ReadsMultipleEntriesAndSubViews)
     ASSERT_TRUE(file->ReadString(text));
     EXPECT_EQ(text, "hello world");
 
-    // Positional sub-range, partial OOB zero-fill, and full OOB zero-fill.
+    // Positional sub-range, tail sub-range, and out-of-range ReadRange checks.
     uint8_t slice[8] = {};
-    file->ReadData(6, 5, slice);
+    const auto r1 = file->ReadRange(6, 5, slice);
+    EXPECT_EQ(r1.error, FileReadError::None);
+    EXPECT_EQ(r1.bytesRead, 5u);
     EXPECT_EQ(std::string(reinterpret_cast<char *>(slice), 5), "world");
-    std::memset(slice, 0xFF, sizeof(slice));
-    file->ReadData(9, 4, slice);
+    std::memset(slice, 0, sizeof(slice));
+    const auto r2 = file->ReadRange(9, 2, slice);
+    EXPECT_EQ(r2.error, FileReadError::None);
+    EXPECT_EQ(r2.bytesRead, 2u);
     EXPECT_EQ(slice[0], 'l');
     EXPECT_EQ(slice[1], 'd');
     EXPECT_EQ(slice[2], 0);
     EXPECT_EQ(slice[3], 0);
     std::memset(slice, 0xFF, sizeof(slice));
-    file->ReadData(99, 4, slice);
-    EXPECT_EQ(slice[0], 0);
-    EXPECT_EQ(slice[3], 0);
+    const auto rPartialOob = file->ReadRange(9, 4, slice);
+    EXPECT_EQ(rPartialOob.error, FileReadError::OutOfRange);
+    EXPECT_EQ(rPartialOob.bytesRead, 0u);
+    EXPECT_EQ(slice[0], 0xFF);
+    EXPECT_EQ(slice[3], 0xFF);
+    std::memset(slice, 0xFF, sizeof(slice));
+    const auto rFullOob = file->ReadRange(99, 4, slice);
+    EXPECT_EQ(rFullOob.error, FileReadError::OutOfRange);
+    EXPECT_EQ(rFullOob.bytesRead, 0u);
+    EXPECT_EQ(slice[0], 0xFF);
+    EXPECT_EQ(slice[3], 0xFF);
 
     // Archive and binary reads.
     const auto archive = file->ReadAsArchive();

@@ -25,22 +25,18 @@ namespace sky::curve {
                 result.error = "Curve source file or identity is missing";
                 return;
             }
-            const auto input = request.file->ReadAsArchive();
-            if (!input) {
-                result.error = "Curve source cannot be read";
-                return;
-            }
-            auto &stream = input->GetStream();
-            stream.seekg(0, std::ios::end);
-            const auto length = stream.tellg();
-            if (length <= 0 || length > static_cast<std::streamoff>(MAX_CURVE_SOURCE_BYTES)) {
+            uint64_t sourceSize = 0;
+            if (request.file->GetSize(sourceSize) && (sourceSize == 0 || sourceSize > MAX_CURVE_SOURCE_BYTES)) {
                 result.error = "Curve source size is invalid";
                 return;
             }
-            stream.seekg(0, std::ios::beg);
-            std::string text(static_cast<size_t>(length), '\0');
-            if (!stream || !input->LoadRaw(text.data(), text.size())) {
-                result.error = "Curve source cannot be read completely";
+            std::string text;
+            if (!request.file->ReadString(text)) {
+                result.error = "Curve source cannot be read";
+                return;
+            }
+            if (text.empty() || text.size() > MAX_CURVE_SOURCE_BYTES) {
+                result.error = "Curve source size is invalid";
                 return;
             }
             Curve       curve;
@@ -49,7 +45,7 @@ namespace sky::curve {
                 result.error = std::move(error);
                 return;
             }
-            auto asset = CreateProduct<CurveAsset>(request, result);
+            const auto asset = CreateProduct<CurveAsset>(request, result);
             if (!asset)
                 return;
             asset->Data().sourceHash = Fnv1a64(text);

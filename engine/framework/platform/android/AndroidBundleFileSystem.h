@@ -16,7 +16,6 @@ namespace sky {
 
         bool           GetSize(uint64_t &outSize) const override;
         FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override;
-        void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
 
         IStreamArchivePtr ReadAsArchive() override;
         OStreamArchivePtr WriteAsArchive() override;

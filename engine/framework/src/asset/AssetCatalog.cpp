@@ -17,11 +17,6 @@ namespace sky {
         constexpr uint32_t MAX_CATALOG_DEPS   = 16000000U;
         constexpr uint64_t MAX_STRING_TABLE   = 256ULL * 1024ULL * 1024ULL;
 
-        using asset_io::ReadU32LE;
-        using asset_io::ReadU64LE;
-        using asset_io::WriteU32LE;
-        using asset_io::WriteU64LE;
-
         int CompareUuidBytes(const Uuid &a, const Uuid &b) noexcept
         {
             return std::memcmp(a.data, b.data, sizeof(Uuid));
@@ -75,6 +70,43 @@ namespace sky {
             view.bulkSize        = ReadU64LE(ptr + 56);
             view.contentChecksum = ReadU64LE(ptr + 64);
             return view;
+        }
+
+        AssetCatalogEntry ViewToEntry(const AssetCatalogEntryView &view)
+        {
+            AssetCatalogEntry entry;
+            entry.uuid            = view.uuid;
+            entry.type            = std::string(view.type);
+            entry.path            = std::string(view.path);
+            entry.cookKey         = std::string(view.cookKey);
+            entry.chunkId         = view.chunkId;
+            entry.flags           = view.flags;
+            entry.headerSize      = view.headerSize;
+            entry.bulkSize        = view.bulkSize;
+            entry.contentChecksum = view.contentChecksum;
+            return entry;
+        }
+
+        AssetCatalogSaveResult PrepareCatalogWrite(const FileSystemPtr &fs, const AssetCatalog &catalog, std::vector<uint8_t> &outBytes)
+        {
+            if (!fs) {
+                return {{FileOperationError::InvalidPath, "missing bundle filesystem"}, {}};
+            }
+            if (fs->IsReadOnly()) {
+                return {{FileOperationError::Unsupported, "asset catalog filesystem is read-only"}, {}};
+            }
+            if (!catalog.Serialize(outBytes)) {
+                return {{FileOperationError::IOError, "asset catalog exceeds serialization limits"}, {}};
+            }
+            return {};
+        }
+
+        AssetCatalogSaveResult CommitCatalogBytesAtomic(const FileSystemPtr &fs, std::span<const uint8_t> bytes)
+        {
+            AssetCatalogSaveResult saved;
+            asset_io::SaveBytesAtomic(fs, FilePath(ASSET_CATALOG_FILENAME), bytes, &saved.status, &saved.recovery, "stage-product-catalog",
+                                      "cleanup-product-catalog-staging", true);
+            return saved;
         }
     } // namespace
 
@@ -465,17 +497,8 @@ namespace sky {
 
     AssetCatalogEntry AssetCatalog::DecodeEntryAt(const Layout &layout, uint32_t index) const
     {
-        const AssetCatalogEntryView view = DecodeViewAt(buffer, layout, index);
-        AssetCatalogEntry           entry;
-        entry.uuid            = view.uuid;
-        entry.type            = std::string(view.type);
-        entry.path            = std::string(view.path);
-        entry.cookKey         = std::string(view.cookKey);
-        entry.chunkId         = view.chunkId;
-        entry.flags           = view.flags;
-        entry.headerSize      = view.headerSize;
-        entry.bulkSize        = view.bulkSize;
-        entry.contentChecksum = view.contentChecksum;
+        const AssetCatalogEntryView view  = DecodeViewAt(buffer, layout, index);
+        AssetCatalogEntry           entry = ViewToEntry(view);
         ReadDependenciesAt(layout, view.depOffset, view.depCount, entry.dependencies);
         return entry;
     }
@@ -690,15 +713,7 @@ namespace sky {
         if (!ReadLayout(layout) || !FindUuid(uuid, view)) {
             return false;
         }
-        out.uuid            = view.uuid;
-        out.type            = std::string(view.type);
-        out.path            = std::string(view.path);
-        out.cookKey         = std::string(view.cookKey);
-        out.chunkId         = view.chunkId;
-        out.flags           = view.flags;
-        out.headerSize      = view.headerSize;
-        out.bulkSize        = view.bulkSize;
-        out.contentChecksum = view.contentChecksum;
+        out = ViewToEntry(view);
         ReadDependenciesAt(layout, view.depOffset, view.depCount, out.dependencies);
         return true;
     }
@@ -724,6 +739,42 @@ namespace sky {
         }
         ReadDependenciesAt(layout, view.depOffset, view.depCount, out);
         return true;
+    }
+
+    void AssetCatalog::ForEachDependencyEdge(const std::function<void(const Uuid &assetUuid, std::span<const Uuid> deps)> &visitor) const
+    {
+        if (!visitor) {
+            return;
+        }
+        std::vector<Uuid> scratchDeps;
+        if (!bufferValid) {
+            for (const auto &[uuid, entry] : entries) {
+                scratchDeps.clear();
+                scratchDeps.reserve(entry.dependencies.size());
+                for (const auto &dep : entry.dependencies) {
+                    scratchDeps.push_back(dep.uuid);
+                }
+                visitor(uuid, scratchDeps);
+            }
+            return;
+        }
+        Layout layout;
+        if (!ReadLayout(layout)) {
+            return;
+        }
+        for (uint32_t i = 0; i < layout.assetCount; ++i) {
+            const uint8_t *ptr = buffer.data() + layout.assetOffset + static_cast<uint64_t>(i) * ASSET_CATALOG_ASSET_ENTRY_BYTES;
+            Uuid           uuid;
+            std::memcpy(uuid.data, ptr + 0, sizeof(Uuid));
+            const uint32_t depOff = ReadU32LE(ptr + 28);
+            const uint32_t depCnt = ReadU32LE(ptr + 32);
+            scratchDeps.resize(depCnt);
+            for (uint32_t d = 0; d < depCnt; ++d) {
+                const uint8_t *dPtr = buffer.data() + layout.depOffset + static_cast<uint64_t>(depOff + d) * ASSET_CATALOG_DEP_ENTRY_BYTES;
+                std::memcpy(scratchDeps[d].data, dPtr + 0, sizeof(Uuid));
+            }
+            visitor(uuid, scratchDeps);
+        }
     }
 
     void AssetCatalog::Upsert(const AssetCatalogEntry &entry)
@@ -769,23 +820,6 @@ namespace sky {
         target->second.path = std::move(normalized);
         bufferValid         = false;
         return true;
-    }
-
-    void AssetCatalog::UpsertPath(std::string_view canonicalPath, const Uuid &uuid, std::string_view fallbackType)
-    {
-        std::string normalized;
-        if (!uuid || !ValidTypeName(fallbackType) || !NormalizeLogicalPath(canonicalPath, normalized)) {
-            return;
-        }
-        EnsureEditable();
-        ClearPathConflicts(uuid, normalized);
-        auto &entry = entries[uuid];
-        if (!entry.uuid) {
-            entry.uuid = uuid;
-            entry.type = std::string(fallbackType);
-        }
-        entry.path  = std::move(normalized);
-        bufferValid = false;
     }
 
     bool AssetCatalog::RemovePath(std::string_view canonicalPath)
@@ -907,22 +941,16 @@ namespace sky {
 
     AssetCatalogSaveResult AssetCatalog::SaveAtomic(const FileSystemPtr &fs, const AssetCatalog &catalog)
     {
-        if (!fs || fs->IsReadOnly()) {
-            return {{FileOperationError::Unsupported, "asset catalog filesystem is read-only"}, {}};
-        }
         std::vector<uint8_t> bytes;
-        if (!catalog.Serialize(bytes)) {
-            return {{FileOperationError::IOError, "asset catalog exceeds serialization limits"}, {}};
+        if (const auto prepared = PrepareCatalogWrite(fs, catalog, bytes); !prepared) {
+            return prepared;
         }
-        AssetCatalogSaveResult result;
-        asset_io::SaveBytesAtomic(fs, FilePath(ASSET_CATALOG_FILENAME), bytes, &result.status, &result.recovery, "stage-product-catalog",
-                                  "cleanup-product-catalog-staging", true);
-        return result;
+        return CommitCatalogBytesAtomic(fs, bytes);
     }
 
     std::shared_ptr<AssetCatalogCache::Slot> AssetCatalogCache::GetSlot(const FileSystemPtr &fs)
     {
-        const std::string           key = fs ? fs->GetPath().GetStr() : std::string{};
+        const IFileSystem          *key = fs.Get();
         std::lock_guard<std::mutex> lock(mutex);
         auto                       &slot = slots[key];
         if (!slot) {
@@ -953,28 +981,29 @@ namespace sky {
         if (!fs) {
             return;
         }
-        const auto                  slot = GetSlot(fs);
-        std::lock_guard<std::mutex> lock(slot->mutex);
-        slot->snapshot.reset();
+        std::shared_ptr<Slot> removed;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (const auto it = slots.find(fs.Get()); it != slots.end()) {
+                removed = std::move(it->second);
+                slots.erase(it);
+            }
+        }
+        if (removed) {
+            std::lock_guard<std::mutex> slotLock(removed->mutex);
+            removed->snapshot.reset();
+        }
     }
 
     AssetCatalogSaveResult AssetCatalogCache::Save(const FileSystemPtr &fs, const AssetCatalog &catalog)
     {
-        if (!fs) {
-            return {{FileOperationError::InvalidPath, "missing bundle filesystem"}, {}};
-        }
-        if (fs->IsReadOnly()) {
-            return {{FileOperationError::Unsupported, "asset catalog filesystem is read-only"}, {}};
-        }
         std::vector<uint8_t> serialized;
-        if (!catalog.Serialize(serialized)) {
-            return {{FileOperationError::IOError, "asset catalog exceeds serialization limits"}, {}};
+        if (const auto prepared = PrepareCatalogWrite(fs, catalog, serialized); !prepared) {
+            return prepared;
         }
-        const auto                  slot = GetSlot(fs);
+        const auto                  slot  = GetSlot(fs);
         std::lock_guard<std::mutex> lock(slot->mutex);
-        AssetCatalogSaveResult      saved;
-        asset_io::SaveBytesAtomic(fs, FilePath(ASSET_CATALOG_FILENAME), serialized, &saved.status, &saved.recovery, "stage-product-catalog",
-                                  "cleanup-product-catalog-staging", true);
+        const auto                  saved = CommitCatalogBytesAtomic(fs, serialized);
         if (!saved) {
             return saved;
         }

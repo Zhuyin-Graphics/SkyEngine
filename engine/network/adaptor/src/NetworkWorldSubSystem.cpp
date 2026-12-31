@@ -35,24 +35,12 @@ namespace sky::net {
 
     bool RegisterNetworkWorldSubSystem()
     {
-        auto       &registry = WorldSubSystemRegistry::Get();
-        const auto schema   = registry.GetPersistentSchema(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()), false);
-        WorldSubSystemRegistration registration;
-        if (schema != nullptr) {
-            registration = *schema;
-        } else {
-            registration.configType        = TypeInfoObj<NetworkWorldConfig>::Get()->RtInfo();
-            registration.makeDefaultConfig = []() { return Any(NetworkWorldConfig{}); };
-            registration.validate          = &ValidateNetworkWorldConfig;
-        }
-        registration.factory = [](World &, const Any &cfg) -> std::unique_ptr<IWorldSubSystem> {
-            NetworkWorldConfig resolved;
-            if (const auto *typed = cfg.GetAsConst<NetworkWorldConfig>()) {
-                resolved = *typed;
-            }
-            return std::make_unique<NetworkWorldSubSystem>(resolved);
-        };
-        return registry.Register(Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()), std::move(registration));
+        return WorldSubSystemRegistry::Get().RegisterWithSchema<NetworkWorldConfig>(
+            Name(NETWORK_WORLD_SUBSYSTEM_NAME.data()),
+            [](World &, const NetworkWorldConfig &cfg) -> std::unique_ptr<IWorldSubSystem> {
+                return std::make_unique<NetworkWorldSubSystem>(cfg);
+            },
+            [](const NetworkWorldConfig &cfg, std::string &error) { return ValidateNetworkWorldConfig(Any(cfg), error); });
     }
 
     void UnregisterNetworkWorldSubSystem()

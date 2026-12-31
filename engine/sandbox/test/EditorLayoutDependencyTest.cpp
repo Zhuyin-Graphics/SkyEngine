@@ -632,7 +632,7 @@ TEST(EditorAssetSettingsHistoryTest, ViewerSessionPersistsUndoAfterHeapReloadAnd
 
     form = FindForm(viewer);
     ASSERT_TRUE(form->Form().Edit(*NamedField(*form, "maxSize"), sky::Any(uint32_t(256)), form->Commands()));
-    ASSERT_TRUE(environment.database->RemoveAsset(first.uuid));
+    ASSERT_TRUE(environment.database->DeleteAsset(first.uuid));
     environment.catalog->Refresh();
     viewer.SynchronizeLayout();
     EXPECT_FALSE(viewer.CanUndo());

@@ -11,6 +11,45 @@
 
 namespace sky::builder {
 
+    namespace {
+        bool ValidateVegetationSource(const vegetation::VegetationSourceData &data, std::string &error)
+        {
+            if (data.config.exclusion.boxes.size() > vegetation::MAX_VEGETATION_EXCLUSION_BOXES) {
+                error = "Vegetation exclusion boxes exceed limit";
+                return false;
+            }
+            if (data.config.exclusion.corridors.size() > vegetation::MAX_VEGETATION_EXCLUSION_CORRIDORS) {
+                error = "Vegetation exclusion corridors exceed limit";
+                return false;
+            }
+            for (const auto &corridor : data.config.exclusion.corridors) {
+                if (corridor.points.size() > vegetation::MAX_VEGETATION_CORRIDOR_POINTS) {
+                    error = "Vegetation exclusion corridor point count exceeds limit";
+                    return false;
+                }
+            }
+            if (data.palette.biomes.size() > vegetation::MAX_VEGETATION_BIOMES) {
+                error = "Vegetation biomes exceed limit";
+                return false;
+            }
+            for (const auto &biome : data.palette.biomes) {
+                if (biome.species.size() > vegetation::MAX_VEGETATION_SPECIES) {
+                    error = "Vegetation biome species exceed limit";
+                    return false;
+                }
+            }
+            if (data.densityMaps.size() > vegetation::MAX_VEGETATION_DENSITY_MAPS) {
+                error = "Vegetation densityMaps exceed limit";
+                return false;
+            }
+            if (data.instances.size() > vegetation::MAX_VEGETATION_INSTANCES) {
+                error = "Vegetation instances exceed limit";
+                return false;
+            }
+            return true;
+        }
+    } // namespace
+
     std::string_view VegetationBuilder::QueryType(const std::string &) const
     {
         return AssetTraits<vegetation::VegetationAsset>::ASSET_TYPE;
@@ -25,14 +64,11 @@ namespace sky::builder {
             return;
         }
 
-        std::string jsonText;
-        if (!request.file->ReadString(jsonText)) {
-            result.error = "Failed to read .vegetation source file";
+        vegetation::VegetationSourceData source;
+        if (!LoadJsonValueObject(request, result, source)) {
             return;
         }
-
-        vegetation::VegetationSourceData source;
-        if (!source.ParseJson(jsonText, result.error)) {
+        if (!ValidateVegetationSource(source, result.error)) {
             return;
         }
 

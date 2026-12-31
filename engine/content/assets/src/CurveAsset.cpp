@@ -40,28 +40,33 @@ namespace sky::curve {
 
     void CurveAssetData::Load(BinaryInputArchive &archive)
     {
-        valid          = false;
-        curve          = {};
-        uint32_t magic = 0, fileVersion = 0, count = 0, interpolation = 0, preWrap = 0, postWrap = 0;
+        CurveAssetData candidate;
+        uint32_t       magic         = 0;
+        uint32_t       fileVersion   = 0;
+        uint32_t       interpolation = 0;
+        uint32_t       preWrap       = 0;
+        uint32_t       postWrap      = 0;
+        uint32_t       count         = 0;
         archive.LoadValue(magic);
         archive.LoadValue(fileVersion);
-        archive.LoadValue(version);
-        archive.LoadValue(sourceHash);
-        archive.LoadValue(curve.channels);
+        archive.LoadValue(candidate.version);
+        archive.LoadValue(candidate.sourceHash);
+        archive.LoadValue(candidate.curve.channels);
         archive.LoadValue(interpolation);
         archive.LoadValue(preWrap);
         archive.LoadValue(postWrap);
-        archive.LoadValue(count);
-        if (!archive.IsValid() || magic != MAGIC || fileVersion != VERSION || count == 0 || count > MAX_CURVE_KEYS ||
+        if (!archive.IsValid() || magic != MAGIC || fileVersion != VERSION || candidate.version != CURRENT_VERSION ||
             interpolation >= static_cast<uint32_t>(CurveInterpolation::END) || preWrap >= static_cast<uint32_t>(CurveWrap::END) ||
-            postWrap >= static_cast<uint32_t>(CurveWrap::END)) {
+            postWrap >= static_cast<uint32_t>(CurveWrap::END) ||
+            !archive.LoadCheckedCount(count, MAX_CURVE_KEYS, sizeof(float) * 13u) || count == 0) {
+            archive.Invalidate();
             return;
         }
-        curve.interpolation = static_cast<CurveInterpolation>(interpolation);
-        curve.preWrap       = static_cast<CurveWrap>(preWrap);
-        curve.postWrap      = static_cast<CurveWrap>(postWrap);
-        curve.keys.resize(count);
-        for (auto &key : curve.keys) {
+        candidate.curve.interpolation = static_cast<CurveInterpolation>(interpolation);
+        candidate.curve.preWrap       = static_cast<CurveWrap>(preWrap);
+        candidate.curve.postWrap      = static_cast<CurveWrap>(postWrap);
+        candidate.curve.keys.resize(count);
+        for (auto &key : candidate.curve.keys) {
             archive.LoadValue(key.time);
             archive.LoadValue(key.value.x);
             archive.LoadValue(key.value.y);
@@ -76,16 +81,13 @@ namespace sky::curve {
             archive.LoadValue(key.tangentOut.z);
             archive.LoadValue(key.tangentOut.w);
         }
-        if (!archive.IsValid()) {
-            curve = {};
-            return;
-        }
         std::string error;
-        if (!curve.Validate(error)) {
-            curve = {};
+        if (!archive.IsValid() || !candidate.curve.Validate(error)) {
+            archive.Invalidate();
             return;
         }
-        valid = true;
+        candidate.valid = true;
+        *this           = std::move(candidate);
     }
 
     void RegisterCurveAssets(SerializationContext *context)

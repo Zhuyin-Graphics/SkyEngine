@@ -131,7 +131,7 @@ namespace sky::animation {
         SKY_ASSERT(sockReg);
 
         const bool subsystem =
-            WorldSubSystemRegistry::Get().RegisterPersistentSchema<AnimationWorldConfig>(Name("Animation"), &ValidateAnimationWorldConfig);
+            WorldSubSystemRegistry::Get().RegisterPersistentSchema<AnimationWorldConfig>(Name("Animation"), &ValidateAnimationWorldConfig, true);
         SKY_ASSERT(subsystem);
     }
 

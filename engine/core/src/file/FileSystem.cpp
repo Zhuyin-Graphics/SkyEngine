@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <core/archive/FileArchive.h>
 #include <core/archive/MemoryStreamArchive.h>
-#include <core/file/FileIO.h>
 #include <core/util/String.h>
 #include <cstring>
 #include <filesystem>
@@ -234,7 +233,15 @@ namespace sky {
 
     bool NativeFile::ReadString(std::string &out)
     {
-        return sky::ReadString(filePath, out);
+        std::vector<uint8_t> bytes;
+        if (!ReadBin(bytes)) {
+            return false;
+        }
+        while (!bytes.empty() && bytes.back() == 0u) {
+            bytes.pop_back();
+        }
+        out.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        return true;
     }
 
     void NativeFile::MarkImmutable(uint64_t knownSize)
@@ -257,7 +264,11 @@ namespace sky {
             }
         }
         std::error_code error;
-        const auto      sz = std::filesystem::file_size(ToNativeFsPath(std::filesystem::path(filePath.GetStr())), error);
+        const auto      nativePath = ToNativeFsPath(std::filesystem::path(filePath.GetStr()));
+        if (!std::filesystem::is_regular_file(nativePath, error) || error) {
+            return false;
+        }
+        const auto sz = std::filesystem::file_size(nativePath, error);
         if (error) {
             return false;
         }
@@ -307,11 +318,6 @@ namespace sky {
             }
         }
         return {FileReadError::IOError, 0};
-    }
-
-    void NativeFile::ReadData(uint64_t offset, uint64_t size, uint8_t *out)
-    {
-        (void)ReadRange(offset, size, out);
     }
 
     NativeFileSystem::NativeFileSystem(const FilePath &root, bool isReadOnly)

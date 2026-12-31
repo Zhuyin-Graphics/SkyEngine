@@ -99,6 +99,20 @@ namespace sky {
         bool        isSoft = false;
     };
 
+    struct AssetFileWriteResult {
+        FileOperationStatus             status;
+        std::vector<AssetRecoveryIssue> recovery;
+        explicit                        operator bool() const
+        {
+            return static_cast<bool>(status) && recovery.empty();
+        }
+    };
+
+    // Atomic replacement never publishes a failed candidate; recovery identifies retained temporary files.
+    AssetFileWriteResult SaveAtomic(const FileSystemPtr &fs, const FilePath &path, const std::string &text);
+
+    struct CookBatchProductSink;
+
     class AssetPublicationScope {
     public:
         virtual ~AssetPublicationScope() = default;
@@ -113,6 +127,8 @@ namespace sky {
         {
             return {ProductError::Unsupported, "Publication guard does not validate source mutations"};
         }
+
+        CookBatchProductSink *batchSink = nullptr;
     };
 
     FilePath ProductFilePath(const Uuid &uuid);

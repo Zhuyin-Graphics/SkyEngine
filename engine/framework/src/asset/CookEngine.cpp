@@ -38,15 +38,23 @@ namespace sky {
 
     namespace {
 
-        // Lightweight in-memory revision guard for CookEngine single-read snapshots (zero extra source disk reads).
+        // Revision and live-source guard for CookEngine single-read snapshots.
         class SnapshotRevisionGuard final : public AssetPublicationGuard {
         public:
+            AssetDataBase                         *db = nullptr;
+            std::string                            mount;
+            FilePath                               sourcePath;
+            FileSystemPtr                          sourceFs;
+            uint64_t                               expectedSize = 0;
+            std::string                            expectedSha256;
             std::shared_ptr<std::atomic<uint64_t>> sourceRev;
             uint64_t                               expectedSourceRev = 0;
             std::vector<UpstreamSourceRevision>    upstreamSourceRevisions;
+            std::vector<std::pair<Uuid, std::string>> expectedUpstreamSha256;
             std::shared_ptr<std::atomic<uint64_t>> configRev;
             uint64_t                               expectedConfigRev = 0;
             Uuid                                   expectedUuid;
+            mutable std::atomic<bool>              acquiredOnce{false};
 
             ProductStatus CheckRevision() const
             {
@@ -64,12 +72,72 @@ namespace sky {
                 return {};
             }
 
+            ProductStatus ValidateLiveSource() const
+            {
+                FileSystemPtr fs = sourceFs;
+                if (db != nullptr) {
+                    const auto liveSnap = db->CaptureSource(expectedUuid);
+                    if (!liveSnap.source || liveSnap.source->uuid != expectedUuid || liveSnap.source->mount != mount ||
+                        liveSnap.source->path != sourcePath) {
+                        return {ProductError::Stale, "Cook source was moved or removed"};
+                    }
+                    if (liveSnap.filesystem) {
+                        fs = liveSnap.filesystem;
+                    }
+                }
+                if (!fs) {
+                    return {ProductError::Stale, "Cook source filesystem is unavailable"};
+                }
+                const std::string rootStr = fs->GetPath().GetStr();
+                if (!rootStr.empty()) {
+                    const auto      nativePath = ToNativeFsPath(std::filesystem::path(rootStr) / sourcePath.GetStr());
+                    std::error_code ec;
+                    if (!std::filesystem::is_regular_file(nativePath, ec) || ec) {
+                        return {ProductError::Stale, "Cook source changed on disk during build"};
+                    }
+                    const FilePtr liveFile = new NativeFile(FilePath(nativePath));
+                    uint64_t      liveSize = 0;
+                    if (!liveFile || !liveFile->GetSize(liveSize) || liveSize != expectedSize) {
+                        return {ProductError::Stale, "Cook source changed on disk during build"};
+                    }
+                    std::vector<uint8_t> liveBytes;
+                    if (!liveFile->ReadBin(liveBytes) || liveBytes.size() != expectedSize || AssetDdc::Sha256Hex(liveBytes) != expectedSha256) {
+                        return {ProductError::Stale, "Cook source changed on disk during build"};
+                    }
+                }
+                if (db != nullptr) {
+                    for (const auto &[upId, upSha] : expectedUpstreamSha256) {
+                        const auto upLive = db->CaptureSource(upId);
+                        if (!upLive.source || !upLive.filesystem) {
+                            return {ProductError::Stale, "Upstream cook source was moved or removed"};
+                        }
+                        const std::string upRootStr = upLive.filesystem->GetPath().GetStr();
+                        if (!upRootStr.empty()) {
+                            const auto      upNative = ToNativeFsPath(std::filesystem::path(upRootStr) / upLive.source->path.GetStr());
+                            std::error_code upEc;
+                            if (!std::filesystem::is_regular_file(upNative, upEc) || upEc) {
+                                return {ProductError::Stale, "Upstream cook source changed on disk during build"};
+                            }
+                            const FilePtr        upFile = new NativeFile(FilePath(upNative));
+                            std::vector<uint8_t> upBytes;
+                            if (!upFile || !upFile->ReadBin(upBytes) || AssetDdc::Sha256Hex(upBytes) != upSha) {
+                                return {ProductError::Stale, "Upstream cook source changed on disk during build"};
+                            }
+                        }
+                    }
+                }
+                return {};
+            }
+
             ProductStatus CheckSource(const Uuid &owner, const FileSystemPtr &, const FilePath &) const override
             {
                 if (owner != expectedUuid) {
                     return {ProductError::Stale, "Cook source owner mismatch"};
                 }
-                return CheckRevision();
+                if (const auto status = CheckRevision(); !status) {
+                    return status;
+                }
+                return ValidateLiveSource();
             }
 
             ProductStatus Acquire(std::unique_ptr<AssetPublicationScope> &out) const override
@@ -78,6 +146,10 @@ namespace sky {
                 if (const auto status = CheckRevision(); !status) {
                     return status;
                 }
+                if (const auto status = ValidateLiveSource(); !status) {
+                    return status;
+                }
+                acquiredOnce.store(true, std::memory_order_release);
                 out = std::make_unique<Scope>();
                 return {};
             }
@@ -162,12 +234,58 @@ namespace sky {
             return entry;
         }
 
+        bool CatalogEntryMatches(const AssetCatalog &existingCatalog, const AssetCatalogEntry &desired)
+        {
+            AssetCatalogEntry existing;
+            if (!existingCatalog.GetEntry(desired.uuid, existing)) {
+                return false;
+            }
+            if (existing.type != desired.type || existing.path != desired.path || existing.cookKey != desired.cookKey ||
+                existing.flags != desired.flags || existing.headerSize != desired.headerSize || existing.bulkSize != desired.bulkSize ||
+                existing.contentChecksum != desired.contentChecksum || existing.dependencies.size() != desired.dependencies.size()) {
+                return false;
+            }
+            if (!desired.path.empty() && existingCatalog.FindPath(desired.path) != desired.uuid) {
+                return false;
+            }
+            for (size_t i = 0; i < desired.dependencies.size(); ++i) {
+                if (existing.dependencies[i].uuid != desired.dependencies[i].uuid ||
+                    existing.dependencies[i].flags != desired.dependencies[i].flags) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool VerifySnapshotUpstreamSources(const Uuid &selfUuid, const SourceSnapshot &snap, std::string &outError)
+        {
+            for (const auto &upId : snap.manifest.upstreamSources) {
+                if (!upId) {
+                    outError = "Invalid null UUID in upstream build input sources";
+                    return false;
+                }
+                if (upId == selfUuid) {
+                    continue;
+                }
+                const auto found = std::find_if(snap.upstreamSources.begin(), snap.upstreamSources.end(),
+                                                [&upId](const auto &pair) { return pair.first == upId; });
+                if (found == snap.upstreamSources.end() || !found->second.bytes || found->second.sha256.empty()) {
+                    outError = "Missing or incomplete upstream build input source snapshot: " + upId.ToString();
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool IsExternalDepFreshOnDisk(const AssetCatalog  &existingCatalog,
                                       const FileSystemPtr &targetFs,
                                       AssetDataBase       &db,
                                       const Uuid          &ownerUuid,
                                       std::string_view     expectedCookKey)
         {
+            if (!targetFs) {
+                return false;
+            }
             AssetCatalogEntryView ownerView;
             if (!existingCatalog.FindUuid(ownerUuid, ownerView) || ownerView.cookKey != expectedCookKey) {
                 return false;
@@ -195,87 +313,79 @@ namespace sky {
 
         bool TargetHasProductBinFiles(const FileSystemPtr &targetFs)
         {
-            if (!targetFs) {
-                return false;
-            }
-            const FilePath rootPath = targetFs->GetPath();
-            if (!rootPath.GetStr().empty()) {
-                const std::filesystem::path root = ToNativeFsPath(std::filesystem::path(rootPath.GetStr()));
-                std::error_code             ec;
-                if (!std::filesystem::is_directory(root, ec) || ec) {
+            bool found = false;
+            asset_io::ForEachBundleRegularFile(targetFs, [&](const FilePath &relPath) {
+                if (relPath.FileName() != ASSET_CATALOG_FILENAME && relPath.Extension() == ".bin") {
+                    found = true;
                     return false;
                 }
-                for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-                    std::error_code entryEc;
-                    if (it->is_directory(entryEc) && !entryEc) {
-                        if (it->path().filename() == ".bulk_gen") {
-                            it.disable_recursion_pending();
-                        }
-                        continue;
-                    }
-                    if (!it->is_regular_file(entryEc) || entryEc) {
-                        continue;
-                    }
-                    const auto filename = it->path().filename().string();
-                    if (filename != ASSET_CATALOG_FILENAME && it->path().extension() == ".bin") {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            std::vector<std::string> files;
-            if (targetFs->ListFiles(files)) {
-                for (const auto &file : files) {
-                    if (file != ASSET_CATALOG_FILENAME && file.ends_with(".bin")) {
-                        return true;
-                    }
-                }
-            }
-            return false;
+                return true;
+            });
+            return found;
         }
 
-        uint32_t RemoveOrphanBinFiles(const FileSystemPtr &targetFs, const std::unordered_set<Uuid> &activeProducts)
+        bool HasOrphanBinFiles(const FileSystemPtr &targetFs, const std::unordered_set<Uuid> &activeProducts)
+        {
+            if (!targetFs || targetFs->IsReadOnly()) {
+                return false;
+            }
+            bool found = false;
+            asset_io::ForEachBundleRegularFile(targetFs, [&](const FilePath &relPath) {
+                const std::string filename = relPath.FileName();
+                if (filename == ASSET_CATALOG_FILENAME || relPath.Extension() != ".bin") {
+                    return true;
+                }
+                const Uuid id = Uuid::CreateFromString(std::filesystem::path(filename).stem().string());
+                if (!id || !activeProducts.contains(id)) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            });
+            return found;
+        }
+
+        uint32_t RemoveOrphanBinFiles(AssetManager                   &assets,
+                                      const FileSystemPtr            &targetFs,
+                                      const std::unordered_set<Uuid> &activeProducts,
+                                      std::vector<Uuid>              &outRemovedUuids)
         {
             if (!targetFs || targetFs->IsReadOnly()) {
                 return 0;
             }
-            const FilePath rootPath = targetFs->GetPath();
-            if (rootPath.GetStr().empty()) {
-                return 0;
-            }
-            const std::filesystem::path root = ToNativeFsPath(std::filesystem::path(rootPath.GetStr()));
-            std::error_code             ec;
-            if (!std::filesystem::is_directory(root, ec)) {
-                return 0;
-            }
-            uint32_t                           removed = 0;
+            std::vector<FilePath>              toRemove;
+            std::vector<Uuid>                  replacingIds;
             std::vector<std::filesystem::path> dirsToClean;
-            for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-                const auto &entry = *it;
-                if (entry.is_directory(ec)) {
-                    if (entry.path().filename() == ".bulk_gen") {
-                        it.disable_recursion_pending();
-                        continue;
+            asset_io::ForEachBundleRegularFile(
+                targetFs,
+                [&](const FilePath &relPath) {
+                    const std::string filename = relPath.FileName();
+                    if (filename == ASSET_CATALOG_FILENAME || relPath.Extension() != ".bin") {
+                        return;
                     }
-                    dirsToClean.push_back(entry.path());
-                    continue;
-                }
-                if (!entry.is_regular_file(ec)) {
-                    continue;
-                }
-                const auto filename = entry.path().filename().string();
-                if (filename == ASSET_CATALOG_FILENAME || entry.path().extension() != ".bin") {
-                    continue;
-                }
-                const Uuid id = Uuid::CreateFromString(entry.path().stem().string());
-                if (!id || !activeProducts.contains(id)) {
-                    std::filesystem::remove(entry.path(), ec);
-                    if (!ec) {
-                        ++removed;
+                    const Uuid id = Uuid::CreateFromString(std::filesystem::path(filename).stem().string());
+                    if (!id || !activeProducts.contains(id)) {
+                        toRemove.push_back(relPath);
+                        if (id) {
+                            replacingIds.push_back(id);
+                        }
                     }
+                },
+                &dirsToClean);
+            if (!replacingIds.empty()) {
+                assets.MarkProductsReplacing(replacingIds);
+            }
+            uint32_t removed = 0;
+            for (const auto &rel : toRemove) {
+                if (targetFs->RemoveFile(rel)) {
+                    ++removed;
                 }
+            }
+            for (const auto &id : replacingIds) {
+                outRemovedUuids.push_back(id);
             }
             std::sort(dirsToClean.begin(), dirsToClean.end(), [](const auto &a, const auto &b) { return a.native().size() > b.native().size(); });
+            std::error_code ec;
             for (const auto &dir : dirsToClean) {
                 if (std::filesystem::is_empty(dir, ec) && !ec) {
                     std::filesystem::remove(dir, ec);
@@ -287,7 +397,7 @@ namespace sky {
         bool AcquireCatalogLock(const FileSystemPtr &fs, FileLockPtr &out)
         {
             return static_cast<bool>(asset_io::AcquireFileLockWithRetry(fs, FilePath("product.lock"), out, std::chrono::milliseconds(2000),
-                                                                        std::chrono::milliseconds(10), std::chrono::milliseconds(10)));
+                                                                        std::chrono::milliseconds(2), std::chrono::milliseconds(25)));
         }
 
         void ReportSourceFailure(const CookSessionOptions &options,
@@ -299,28 +409,47 @@ namespace sky {
         {
             report.failedCount++;
             report.errors.push_back(reportMsg);
+            report.sourceResults[uuid] = AssetBuildRetCode::FAILED;
+            report.sourceErrors[uuid]  = callbackErr;
             if (options.onSourceFinished) {
                 options.onSourceFinished(uuid, target, false, false, callbackErr);
             }
             PostBuildEvent(options.emitEvents, uuid, target, AssetBuildRetCode::FAILED, callbackErr, options.sessionId);
         }
 
-        AssetBuildRequest MakeBuildRequest(const std::shared_ptr<SourceSnapshot>        &snap,
+        AssetBuildRequest MakeBuildRequest(AssetDataBase                                *db,
+                                           const std::shared_ptr<SourceSnapshot>        &snap,
                                            const AssetSourcePtr                         &assetInfo,
                                            const std::shared_ptr<std::atomic<uint64_t>> &configRevCounter,
                                            uint64_t                                      configRev,
                                            const std::string                            &cookKey,
                                            const std::string                            &target,
                                            const std::map<std::string, std::string>     &overrideSettings,
-                                           const Any                                    &resolvedSettings)
+                                           const Any                                    &resolvedSettings,
+                                           CookBatchProductSink                         *batchSink    = nullptr,
+                                           std::shared_ptr<SnapshotRevisionGuard>       *outRevGuard  = nullptr)
         {
             auto guard                     = std::make_shared<SnapshotRevisionGuard>();
+            guard->db                      = db;
+            guard->mount                   = snap->source->mount;
+            guard->sourcePath              = snap->source->path;
+            guard->sourceFs                = snap->mountFs ? snap->mountFs : (db != nullptr ? db->CaptureSource(snap->source->uuid).filesystem : FileSystemPtr{});
+            guard->expectedSize            = snap->primary.bytes ? snap->primary.bytes->Size() : 0;
+            guard->expectedSha256          = snap->primary.sha256;
             guard->sourceRev               = snap->source->revision;
             guard->expectedSourceRev       = snap->sourceRevision;
             guard->upstreamSourceRevisions = snap->upstreamSourceRevisions;
+            guard->expectedUpstreamSha256.reserve(snap->upstreamSources.size());
+            for (const auto &[upId, upFile] : snap->upstreamSources) {
+                guard->expectedUpstreamSha256.emplace_back(upId, upFile.sha256);
+            }
             guard->configRev               = configRevCounter;
             guard->expectedConfigRev       = configRev;
             guard->expectedUuid            = snap->source->uuid;
+            guard->batchSink               = batchSink;
+            if (outRevGuard != nullptr) {
+                *outRevGuard = guard;
+            }
 
             AssetBuildRequest req;
             req.file             = snap->MakePrimaryFile();
@@ -346,20 +475,35 @@ namespace sky {
             }
         }
 
-        bool CollectBuiltProducts(AssetDataBase                                    &db,
-                                  const FileSystemPtr                              &targetFs,
-                                  const SourceSnapshot                             &snap,
-                                  const std::string                                &cookKey,
-                                  AssetDdcEntry                                    &outEntry,
-                                  std::unordered_map<Uuid, std::vector<uint8_t>>   &outBlobs,
-                                  std::vector<Uuid>                                &outDeactivatedChildren,
-                                  std::string                                      &error)
+        bool TryTakeCapturedProduct(CookBatchProductSink &batchSink, const Uuid &pid, CapturedCookProduct &out)
+        {
+            std::lock_guard<std::mutex> lock(batchSink.mutex);
+            const auto                  it = batchSink.products.find(pid);
+            if (it == batchSink.products.end()) {
+                return false;
+            }
+            out = std::move(it->second);
+            batchSink.products.erase(it);
+            return true;
+        }
+
+        bool CollectBuiltProducts(AssetDataBase                                  &db,
+                                  const FileSystemPtr                            &targetFs,
+                                  CookBatchProductSink                           &batchSink,
+                                  const SourceSnapshot                           &snap,
+                                  const std::string                              &cookKey,
+                                  AssetDdcEntry                                  &outEntry,
+                                  std::unordered_map<Uuid, std::vector<uint8_t>> &outBlobs,
+                                  std::vector<Uuid>                              &outDeactivatedChildren,
+                                  std::vector<Uuid>                              &outConsumedFromSink,
+                                  std::string                                    &error)
         {
             outEntry            = {};
             outEntry.cookKey    = cookKey;
             outEntry.sourceUuid = snap.source->uuid;
             outBlobs.clear();
             outDeactivatedChildren.clear();
+            outConsumedFromSink.clear();
 
             std::vector<std::pair<Uuid, std::string>> productTargets;
             std::string                               normPrimary;
@@ -383,13 +527,36 @@ namespace sky {
             }
 
             for (const auto &[pid, logicalPath] : productTargets) {
-                const FilePath rel  = ProductFilePath(pid);
-                const auto     file = targetFs->OpenFile(rel);
-                if (!file) {
-                    if (pid == snap.source->uuid) {
-                        error = "Builder succeeded but emitted no product file for " + pid.ToString();
+                (void)logicalPath;
+                CapturedCookProduct captured;
+                if (TryTakeCapturedProduct(batchSink, pid, captured) && !captured.bytes.empty()) {
+                    outConsumedFromSink.push_back(pid);
+                    if (captured.bytes.size() > std::numeric_limits<uint32_t>::max() ||
+                        captured.bytes.size() < ASSET_PRODUCT_HEADER_BYTES) {
+                        error = "Captured cooked product size is invalid for " + pid.ToString();
                         return false;
                     }
+                    const uint64_t bulkCrc = captured.bulkChecksum != 0 ? captured.bulkChecksum : ReadU64LE(captured.bytes.data() + 56);
+                    AssetDdcProductRecord rec;
+                    rec.uuid            = pid;
+                    rec.type            = std::move(captured.type);
+                    rec.logicalPath     = ResolveLiveCatalogPath(db, snap.source->uuid, pid, snap.source->path);
+                    rec.flags           = captured.flags;
+                    rec.headerSize      = captured.headerSize;
+                    rec.bulkSize        = captured.bulkSize;
+                    rec.headerChecksum  = captured.headerChecksum;
+                    rec.bulkChecksum    = bulkCrc;
+                    rec.dependencies    = std::move(captured.dependencies);
+                    rec.dependencyFlags = std::move(captured.dependencyFlags);
+                    outEntry.products.push_back(std::move(rec));
+                    outBlobs.emplace(pid, std::move(captured.bytes));
+                    continue;
+                }
+
+                // Fallback for custom builders writing .bin files directly outside PublishProducts.
+                const FilePath rel  = ProductFilePath(pid);
+                const auto     file = targetFs ? targetFs->OpenFile(rel) : FilePtr{};
+                if (!file) {
                     continue;
                 }
                 std::vector<uint8_t> raw;
@@ -401,7 +568,6 @@ namespace sky {
                     error = "Cooked product exceeds 4 GiB limit for " + pid.ToString();
                     return false;
                 }
-                // Validate the already-read bytes in memory (zero second disk read / no TOCTOU).
                 const FilePtr          memFile = BuildInputFile::FromBytes(rel.GetStr(), raw);
                 AssetProductInspection insp;
                 if (const auto status = ProductCodec::VerifyFullProduct(memFile, pid, insp); !status) {
@@ -422,7 +588,7 @@ namespace sky {
                 outEntry.products.push_back(std::move(rec));
                 outBlobs.emplace(pid, std::move(raw));
             }
-            return !outEntry.products.empty();
+            return true;
         }
 
         void SelectCookSources(AssetDataBase              &db,
@@ -472,17 +638,23 @@ namespace sky {
         }
 
         bool CommitCatalogAndOrphans(const AssetDataBase                               &db,
+                                     AssetManager                                      &assets,
                                      const FileSystemPtr                               &targetFs,
                                      const CookSessionOptions                          &options,
                                      bool                                               isFilteredSubset,
                                      bool                                               selectedEmpty,
                                      const std::string                                 &target,
                                      const std::string                                 &prefixFilter,
+                                     const AssetCatalog                                &existingCatalog,
+                                     bool                                               existingCatalogPresent,
                                      const std::unordered_map<Uuid, AssetCatalogEntry> &catalogEntries,
                                      const std::unordered_set<Uuid>                    &activeProducts,
                                      const std::vector<Uuid>                           &deactivatedChildren,
+                                     std::vector<Uuid>                                 &changedProductUuids,
+                                     bool                                              &outCatalogWritten,
                                      CookSessionReport                                 &report)
         {
+            outCatalogWritten      = false;
             const auto failCatalog = [&](std::string err) {
                 report.catalogCommitted = false;
                 report.catalogError     = err;
@@ -491,40 +663,9 @@ namespace sky {
                 return false;
             };
 
-            const bool isFullCleanCook =
-                !isFilteredSubset && prefixFilter.empty() && report.failedCount == 0 && report.errors.empty();
-            const bool shouldReconcile = isFullCleanCook && options.reconcileOrphans;
-
-            if (shouldReconcile && selectedEmpty && (db.GetMounts().empty() || !db.HasScanned())) {
-                bool         hasExisting = false;
-                AssetCatalog probe;
-                bool         existed = false;
-                if (!AssetCatalog::Load(targetFs, probe, &existed)) {
-                    if (existed) {
-                        hasExisting = true;
-                    }
-                } else if (existed && !probe.Empty()) {
-                    hasExisting = true;
-                }
-                if (!hasExisting) {
-                    hasExisting = TargetHasProductBinFiles(targetFs);
-                }
-                if (hasExisting) {
-                    return failCatalog("Refusing to reconcile orphans with 0 sources on an unmounted or unscanned database for target '" + target +
-                                       "'");
-                }
-            }
-
-            const bool hasChanges = !catalogEntries.empty() || !deactivatedChildren.empty();
-            if (targetFs->IsReadOnly() && (hasChanges || report.totalSources > 0 || shouldReconcile)) {
-                return failCatalog("Target output filesystem is read-only for target '" + target + "'");
-            }
-            if (targetFs->IsReadOnly() || (!hasChanges && !shouldReconcile)) {
-                // Subset or non-reconciling cooks with 0 changes still fail closed if an existing catalog.bin is corrupt.
-                AssetCatalog existing;
-                bool         existed = false;
-                if (!AssetCatalog::Load(targetFs, existing, &existed) && existed) {
-                    return failCatalog("Existing catalog.bin is unreadable or corrupt for target '" + target + "'");
+            if (!targetFs) {
+                if (!catalogEntries.empty() || !deactivatedChildren.empty() || options.reconcileOrphans) {
+                    return failCatalog("Unable to create or mount output directory for target '" + target + "'");
                 }
                 if (report.failedCount > 0 || report.hasCycle || !report.errors.empty()) {
                     report.catalogCommitted = false;
@@ -537,21 +678,65 @@ namespace sky {
                 report.catalogError.clear();
                 return true;
             }
+
+            const bool isFullCleanCook = !isFilteredSubset && prefixFilter.empty() && report.failedCount == 0 && report.errors.empty();
+            const bool shouldReconcile = isFullCleanCook && options.reconcileOrphans;
+
+            if (shouldReconcile && selectedEmpty && (db.GetMounts().empty() || !db.HasScanned())) {
+                bool hasExisting = existingCatalogPresent && !existingCatalog.Empty();
+                if (!hasExisting) {
+                    hasExisting = TargetHasProductBinFiles(targetFs);
+                }
+                if (hasExisting) {
+                    return failCatalog("Refusing to reconcile orphans with 0 sources on an unmounted or unscanned database for target '" + target +
+                                       "'");
+                }
+            }
+
+            const bool catalogNeedsPrune = shouldReconcile && (!existingCatalogPresent || existingCatalog.AssetCount() != activeProducts.size());
+            const bool diskHasOrphans    = shouldReconcile && HasOrphanBinFiles(targetFs, activeProducts);
+            const bool catalogDirty      = !catalogEntries.empty() || !deactivatedChildren.empty() || catalogNeedsPrune;
+
+            if (targetFs->IsReadOnly() && (catalogDirty || diskHasOrphans || report.totalSources > 0 || shouldReconcile)) {
+                return failCatalog("Target output filesystem is read-only for target '" + target + "'");
+            }
+            if (targetFs->IsReadOnly() || (!catalogDirty && !diskHasOrphans)) {
+                if (report.failedCount > 0 || report.hasCycle || !report.errors.empty()) {
+                    report.catalogCommitted = false;
+                    report.catalogError     = !report.errors.empty()
+                                                  ? report.errors.back()
+                                                  : std::string("Catalog was not committed because build or publication failed");
+                    return false;
+                }
+                report.catalogCommitted = true;
+                report.catalogError.clear();
+                return true;
+            }
+
             FileLockPtr catLock;
             if (!AcquireCatalogLock(targetFs, catLock)) {
                 return failCatalog("Failed to acquire catalog lock for target '" + target + "'");
             }
             AssetCatalog catalog;
-            if (!shouldReconcile) {
-                bool existed = false;
-                if (!AssetCatalog::Load(targetFs, catalog, &existed) && existed) {
-                    return failCatalog("Existing catalog.bin is unreadable or corrupt for target '" + target + "'");
+            bool         existed = false;
+            if (!AssetCatalog::Load(targetFs, catalog, &existed) && existed) {
+                return failCatalog("Existing catalog.bin is unreadable or corrupt for target '" + target + "'");
+            }
+
+            bool catalogMutated = !catalogEntries.empty() || !existed;
+            for (const auto &dead : deactivatedChildren) {
+                if (catalog.RemoveUuid(dead)) {
+                    catalogMutated = true;
+                }
+                const FilePath deadPath = ProductFilePath(dead);
+                if (targetFs->FileExist(deadPath)) {
+                    assets.MarkProductsReplacing(std::span<const Uuid>(&dead, 1));
+                    if (targetFs->RemoveFile(deadPath)) {
+                        changedProductUuids.push_back(dead);
+                    }
                 }
             }
-            for (const auto &dead : deactivatedChildren) {
-                catalog.RemoveUuid(dead);
-                (void)targetFs->RemoveFile(ProductFilePath(dead));
-            }
+
             // Sort by UUID for deterministic catalog serialization and path-winner updates.
             std::vector<AssetCatalogEntry> sortedEntries;
             sortedEntries.reserve(catalogEntries.size());
@@ -566,11 +751,16 @@ namespace sky {
                 catalog.Upsert(entry);
             }
             if (shouldReconcile) {
-                catalog.PruneToUuids(activeProducts);
-                report.removedOrphans = RemoveOrphanBinFiles(targetFs, activeProducts);
+                if (catalog.PruneToUuids(activeProducts) > 0) {
+                    catalogMutated = true;
+                }
+                report.removedOrphans = RemoveOrphanBinFiles(assets, targetFs, activeProducts, changedProductUuids);
             }
-            if (!AssetCatalog::SaveAtomic(targetFs, catalog)) {
-                return failCatalog("Failed to write catalog.bin for target '" + target + "'");
+            if (catalogMutated) {
+                if (!AssetCatalog::SaveAtomic(targetFs, catalog)) {
+                    return failCatalog("Failed to write catalog.bin for target '" + target + "'");
+                }
+                outCatalogWritten = true;
             }
             report.catalogCommitted = true;
             report.catalogError.clear();
@@ -581,6 +771,30 @@ namespace sky {
             Uuid              uuid;
             AssetBuildRetCode code = AssetBuildRetCode::SUCCESS;
             std::string       error;
+        };
+
+        struct WaveQueue {
+            std::atomic<size_t>         nextIndex{0};
+            std::atomic<size_t>         completedJobs{0};
+            size_t                      totalJobs = 0;
+            std::mutex                  doneMutex;
+            std::condition_variable     doneCv;
+            std::function<void(size_t)> runJob;
+
+            void Drain()
+            {
+                for (;;) {
+                    const size_t idx = nextIndex.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx >= totalJobs) {
+                        break;
+                    }
+                    runJob(idx);
+                    if (completedJobs.fetch_add(1, std::memory_order_acq_rel) + 1 == totalJobs) {
+                        std::lock_guard<std::mutex> lock(doneMutex);
+                        doneCv.notify_all();
+                    }
+                }
+            }
         };
 
     } // namespace
@@ -603,25 +817,32 @@ namespace sky {
         const CookConfig cookCfg   = builders.GetCookConfig();
         const uint64_t   configRev = builders.GetConfigRevision();
 
-        std::string target = options.target.empty() ? cookCfg.ResolveTarget({}) : cookCfg.ResolveCanonicalTarget(options.target);
-        if (target.empty()) {
-            if (cookCfg.Empty() && !options.target.empty()) {
-                target = options.target;
-            } else {
+        std::string target;
+        if (!cookCfg.Empty()) {
+            target = options.target.empty() ? cookCfg.ResolveTarget({}) : cookCfg.ResolveCanonicalTarget(options.target);
+            if (target.empty()) {
                 return failSession("Cook target '" + options.target + "' is unknown or abstract");
             }
-        }
-        if (!cookCfg.Empty() && !cookCfg.IsConcreteTarget(target)) {
-            return failSession("Cook target '" + target + "' is abstract and cannot be cooked directly");
+            if (!cookCfg.IsConcreteTarget(target)) {
+                return failSession("Cook target '" + target + "' is abstract and cannot be cooked directly");
+            }
+        } else {
+            target = !options.target.empty() ? options.target : cookCfg.GetActivePlatform();
         }
         report.target = target;
 
         // Route all output filesystem resolution and host-target mounting through AssetBuilderManager's atomic gate.
-        FileSystemPtr targetFs = builders.EnsureTargetOutputFs(target, assets, options.outputFs);
+        FileSystemPtr targetFs = target.empty() ? options.outputFs : builders.EnsureTargetOutputFs(target, assets, options.outputFs);
         if (!targetFs && !options.outputFs) {
             targetFs = assets.GetBundleFileSystem(target);
+            if (!targetFs && !target.empty()) {
+                targetFs = assets.GetBundleFileSystem({});
+                if (targetFs && !targetFs->IsReadOnly() && !assets.FindExplicitBundleFs(target)) {
+                    assets.RegisterCookOutputTarget(target, targetFs);
+                }
+            }
         }
-        if (!targetFs) {
+        if (!targetFs && options.reconcileOrphans) {
             return failSession("Unable to create or mount output directory for target '" + target + "'");
         }
 
@@ -632,31 +853,39 @@ namespace sky {
         std::unordered_set<Uuid> requestedSet;
         SelectCookSources(db, builders, options, isFilteredSubset, target, prefixFilter, selected, requestedSet, report);
 
-        report.totalSources = static_cast<uint32_t>(selected.size());
-        if (selected.empty()) {
-            const std::unordered_map<Uuid, AssetCatalogEntry> emptyEntries;
-            const std::unordered_set<Uuid>                    emptyActive;
-            const std::vector<Uuid>                           emptyDeactivated;
-            if (CommitCatalogAndOrphans(db, targetFs, options, isFilteredSubset, true, target, prefixFilter, emptyEntries, emptyActive,
-                                        emptyDeactivated, report)) {
-                assets.NotifyProductsPublished({}, targetFs);
-            }
-            return report;
-        }
-
         AssetCatalog existingCatalog;
         bool         existingCatalogPresent = false;
-        if (!AssetCatalog::Load(targetFs, existingCatalog, &existingCatalogPresent) && existingCatalogPresent) {
+        if (targetFs && !AssetCatalog::Load(targetFs, existingCatalog, &existingCatalogPresent) && existingCatalogPresent) {
             const std::string err = "Existing catalog.bin is unreadable or corrupt for target '" + target + "'";
             report.catalogCommitted = false;
             report.catalogError     = err;
             report.errors.push_back(err);
             report.failedCount++;
             for (const auto &uuid : selected) {
+                report.sourceResults[uuid] = AssetBuildRetCode::FAILED;
+                report.sourceErrors[uuid]  = err;
                 if (options.onSourceFinished) {
                     options.onSourceFinished(uuid, target, false, false, err);
                 }
                 PostBuildEvent(options.emitEvents, uuid, target, AssetBuildRetCode::FAILED, err, options.sessionId);
+            }
+            return report;
+        }
+
+        report.totalSources = static_cast<uint32_t>(selected.size());
+        if (selected.empty()) {
+            const std::unordered_map<Uuid, AssetCatalogEntry> emptyEntries;
+            const std::unordered_set<Uuid>                    emptyActive;
+            const std::vector<Uuid>                           emptyDeactivated;
+            std::vector<Uuid>                                 changedUuids;
+            bool                                              catalogWritten = false;
+            if (CommitCatalogAndOrphans(db, assets, targetFs, options, isFilteredSubset, true, target, prefixFilter, existingCatalog,
+                                        existingCatalogPresent, emptyEntries, emptyActive, emptyDeactivated, changedUuids, catalogWritten, report)) {
+                if (!changedUuids.empty()) {
+                    assets.NotifyProductsPublished(changedUuids, targetFs);
+                } else if (catalogWritten) {
+                    assets.NotifyProductsPublished({}, targetFs);
+                }
             }
             return report;
         }
@@ -679,6 +908,8 @@ namespace sky {
             failureReasons[uuid] = reason;
             if (isRequested) {
                 report.failedCount++;
+                report.sourceResults[uuid] = AssetBuildRetCode::FAILED;
+                report.sourceErrors[uuid]  = reason;
                 if (!reportMsg.empty()) {
                     report.errors.push_back(reportMsg);
                 }
@@ -756,23 +987,24 @@ namespace sky {
         const uint32_t compressionMethod = static_cast<uint32_t>(assets.GetProductCompressionMethod());
 
         std::mutex                                  stateMutex;
+        CookBatchProductSink                        batchSink;
         std::unordered_map<Uuid, AssetCatalogEntry> catalogEntries;
         std::unordered_set<Uuid>                    activeProducts;
-        std::vector<Uuid>                           materializedUuids;
+        std::vector<Uuid>                           changedProductUuids;
         std::vector<Uuid>                           deactivatedChildren;
         std::unordered_map<Uuid, std::string>       computedCookKeys;
         const auto                                  configRevCounter = builders.GetConfigRevisionCounter();
 
-        const auto recordProducts = [&](const Uuid                                 &ownerUuid,
-                                        const FilePath                             &sourcePath,
-                                        const std::string                          &cookKey,
-                                        const std::vector<AssetDdcProductRecord>   &products) {
+        const auto recordBuiltProducts = [&](const Uuid                               &ownerUuid,
+                                             const FilePath                           &sourcePath,
+                                             const std::string                        &cookKey,
+                                             const std::vector<AssetDdcProductRecord> &products) {
             computedCookKeys[ownerUuid] = cookKey;
             for (const auto &prod : products) {
                 std::string livePath      = ResolveLiveCatalogPath(db, ownerUuid, prod.uuid, sourcePath);
                 catalogEntries[prod.uuid] = ToCatalogEntry(prod, std::move(livePath), cookKey);
                 activeProducts.insert(prod.uuid);
-                materializedUuids.push_back(prod.uuid);
+                changedProductUuids.push_back(prod.uuid);
             }
         };
 
@@ -814,6 +1046,12 @@ namespace sky {
                         depErr += " (" + rIt->second + ")";
                     }
                     failSource(uuid, isRequested, depErr, snap->source->path.GetStr() + ": " + depErr);
+                    continue;
+                }
+
+                std::string upstreamSrcErr;
+                if (!VerifySnapshotUpstreamSources(uuid, *snap, upstreamSrcErr)) {
+                    failSource(uuid, isRequested, upstreamSrcErr, snap->source->path.GetStr() + ": " + upstreamSrcErr);
                     continue;
                 }
 
@@ -871,7 +1109,7 @@ namespace sky {
                 }
 
                 AssetDdcEntry hitEntry;
-                if ((!options.forceRecook || !isRequested) && ddc.TryLookup(cookKey, hitEntry, false)) {
+                if (targetFs && (!options.forceRecook || !isRequested) && ddc.TryLookup(cookKey, hitEntry, false)) {
                     bool ok = true;
                     if (hitEntry.hasGeneratedManifest) {
                         if (const auto st = db.RestoreGeneratedManifest(uuid, hitEntry.generatedRecords, hitEntry.generatedDefaults); !st) {
@@ -880,35 +1118,56 @@ namespace sky {
                                   st.Describe().c_str());
                         }
                     }
+                    std::vector<bool> prodFileChanged(hitEntry.products.size(), false);
                     if (ok) {
-                        std::vector<Uuid> replacingIds;
-                        replacingIds.reserve(hitEntry.products.size());
-                        for (const auto &prod : hitEntry.products) {
-                            replacingIds.push_back(prod.uuid);
-                        }
-                        assets.MarkProductsReplacing(replacingIds);
-                        for (const auto &prod : hitEntry.products) {
-                            if (!ddc.MaterializeProduct(cookKey, prod, targetFs, ProductFilePath(prod.uuid))) {
+                        for (size_t pIdx = 0; pIdx < hitEntry.products.size(); ++pIdx) {
+                            const auto    &prod    = hitEntry.products[pIdx];
+                            const FilePath relPath = ProductFilePath(prod.uuid);
+                            if (ddc.IsProductMaterialized(cookKey, prod, targetFs, relPath)) {
+                                continue;
+                            }
+                            assets.MarkProductsReplacing(std::span<const Uuid>(&prod.uuid, 1));
+                            bool fileChanged = false;
+                            if (!ddc.MaterializeProduct(cookKey, prod, targetFs, relPath, &fileChanged)) {
                                 ddc.RecoverCorruptEntry(cookKey);
                                 ok = false;
                                 break;
                             }
+                            prodFileChanged[pIdx] = fileChanged;
+                            if (fileChanged) {
+                                changedProductUuids.push_back(prod.uuid);
+                            }
                         }
                     }
                     if (ok) {
-                        recordProducts(uuid, snap->source->path, cookKey, hitEntry.products);
+                        computedCookKeys[uuid] = cookKey;
+                        for (size_t pIdx = 0; pIdx < hitEntry.products.size(); ++pIdx) {
+                            const auto       &prod    = hitEntry.products[pIdx];
+                            std::string       livePath = ResolveLiveCatalogPath(db, uuid, prod.uuid, snap->source->path);
+                            AssetCatalogEntry desired  = ToCatalogEntry(prod, std::move(livePath), cookKey);
+                            activeProducts.insert(prod.uuid);
+                            if (prodFileChanged[pIdx] || !CatalogEntryMatches(existingCatalog, desired)) {
+                                catalogEntries[prod.uuid] = std::move(desired);
+                            }
+                        }
                         if (hitEntry.hasGeneratedManifest) {
                             for (const auto &rec : hitEntry.generatedRecords) {
                                 if (!rec.active && rec.uuid != uuid) {
-                                    deactivatedChildren.push_back(rec.uuid);
+                                    AssetCatalogEntryView deadView;
+                                    const bool            inCatalog = existingCatalog.FindUuid(rec.uuid, deadView);
+                                    const bool            onDisk    = targetFs->FileExist(ProductFilePath(rec.uuid));
+                                    if (inCatalog || onDisk) {
+                                        deactivatedChildren.push_back(rec.uuid);
+                                    }
                                 }
                             }
                         }
                         if (isRequested) {
-                            report.cookKeys[uuid] = cookKey;
+                            report.cookKeys[uuid]      = cookKey;
+                            report.sourceResults[uuid] = AssetBuildRetCode::SKIPPED;
                             report.ddcHitCount++;
                             if (options.onRequestReady) {
-                                const auto req = MakeBuildRequest(snap, snap->source, configRevCounter, configRev, cookKey, target,
+                                const auto req = MakeBuildRequest(&db, snap, snap->source, configRevCounter, configRev, cookKey, target,
                                                                   cookCfg.GetTargetSettings(snap->cookJson, target), resolvedSettings);
                                 options.onRequestReady(req, true);
                             }
@@ -929,42 +1188,77 @@ namespace sky {
                 continue;
             }
 
-            // Work-stealing wave execution: coordinator participates directly so 1-thread cookPool can never deadlock.
-            std::atomic<size_t> nextIndex{0};
-            const auto          runJob = [&](size_t idx) {
+            // Work-stealing wave execution: coordinator drains directly and completes on job count so saturated cookPools never deadlock.
+            auto queue       = std::make_shared<WaveQueue>();
+            queue->totalJobs = misses.size();
+            queue->runJob    = [&](size_t idx) {
                 const auto &job = misses[idx];
 
                 AssetSourcePtr buildSrc = job.snapshot->source->Clone(false);
                 AppendUniqueDeps(buildSrc->dependencies, job.uuid, job.snapshot->manifest.upstreamProducts);
                 AppendUniqueDeps(buildSrc->dependencies, job.uuid, job.snapshot->manifest.upstreamSources);
 
-                const AssetBuildRequest req = MakeBuildRequest(job.snapshot, buildSrc, configRevCounter, configRev, job.cookKey, target,
-                                                               job.overrideSettings, job.resolvedSettings);
+                std::shared_ptr<SnapshotRevisionGuard> revGuard;
+                const AssetBuildRequest req = MakeBuildRequest(&db, job.snapshot, buildSrc, configRevCounter, configRev, job.cookKey, target,
+                                                               job.overrideSettings, job.resolvedSettings, &batchSink, &revGuard);
 
                 AssetBuildResult res;
                 res.uuid   = job.uuid;
                 res.target = target;
-                job.builder->Request(req, res);
+                {
+                    ScopedCookWavePublication waveScope(targetFs ? targetFs.Get() : nullptr, req.publication);
+                    job.builder->Request(req, res);
+                }
 
                 if (res.retCode == AssetBuildRetCode::SUCCESS) {
-                    (void)db.SetBuildDependencies(req);
+                    if (revGuard && !revGuard->acquiredOnce.load(std::memory_order_acquire)) {
+                        std::unique_ptr<AssetPublicationScope> verifyScope;
+                        if (const auto pubStatus = revGuard->Acquire(verifyScope); !pubStatus) {
+                            res.retCode = AssetBuildRetCode::FAILED;
+                            res.error   = pubStatus.Describe();
+                        }
+                    }
+                    if (res.retCode == AssetBuildRetCode::SUCCESS && !db.SetBuildDependencies(req)) {
+                        res.retCode = AssetBuildRetCode::FAILED;
+                        res.error   = "Cook source changed before dependency publication";
+                    }
+                }
+
+                if (res.retCode == AssetBuildRetCode::SUCCESS) {
                     AssetDdcEntry                                  ddcEntry;
                     std::unordered_map<Uuid, std::vector<uint8_t>> blobs;
                     std::vector<Uuid>                              deactivated;
+                    std::vector<Uuid>                              consumedFromSink;
                     std::string                                    collectErr;
-                    if (!CollectBuiltProducts(db, targetFs, *job.snapshot, job.cookKey, ddcEntry, blobs, deactivated, collectErr)) {
+                    if (!CollectBuiltProducts(db, targetFs, batchSink, *job.snapshot, job.cookKey, ddcEntry, blobs, deactivated, consumedFromSink,
+                                              collectErr)) {
+                        if (!consumedFromSink.empty()) {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            for (const auto &pid : consumedFromSink) {
+                                changedProductUuids.push_back(pid);
+                            }
+                        }
                         res.retCode = AssetBuildRetCode::FAILED;
                         res.error   = collectErr;
                     } else {
-                        (void)ddc.Store(ddcEntry, blobs);
+                        if (!ddcEntry.products.empty()) {
+                            (void)ddc.Store(ddcEntry, blobs);
+                        }
                         {
-                            std::lock_guard lock(stateMutex);
-                            recordProducts(job.uuid, job.snapshot->source->path, job.cookKey, ddcEntry.products);
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            computedCookKeys[job.uuid] = job.cookKey;
+                            if (!ddcEntry.products.empty()) {
+                                recordBuiltProducts(job.uuid, job.snapshot->source->path, job.cookKey, ddcEntry.products);
+                            }
                             for (const auto &dead : deactivated) {
-                                deactivatedChildren.push_back(dead);
+                                AssetCatalogEntryView deadView;
+                                if (existingCatalog.FindUuid(dead, deadView) || (targetFs && targetFs->FileExist(ProductFilePath(dead)))) {
+                                    deactivatedChildren.push_back(dead);
+                                }
                             }
                             if (job.isRequested) {
-                                report.cookKeys[job.uuid] = job.cookKey;
+                                report.cookKeys[job.uuid]      = job.cookKey;
+                                report.sourceResults[job.uuid] = AssetBuildRetCode::SUCCESS;
                                 report.builtCount++;
                                 deferredEvents.push_back({job.uuid, AssetBuildRetCode::SUCCESS, {}});
                             }
@@ -982,7 +1276,7 @@ namespace sky {
                 }
 
                 {
-                    std::lock_guard lock(stateMutex);
+                    std::lock_guard<std::mutex> lock(stateMutex);
                     failSource(job.uuid, job.isRequested, res.error, job.snapshot->source->path.GetStr() + ": " + res.error, false);
                 }
                 if (job.isRequested && options.onSourceFinished) {
@@ -990,67 +1284,58 @@ namespace sky {
                 }
             };
 
-            const size_t            helperCount = misses.size() > 1 ? std::min<size_t>(misses.size() - 1, 7) : 0;
-            std::mutex              doneMutex;
-            std::condition_variable doneCv;
-            std::atomic<size_t>     remainingHelpers{helperCount};
-
-            const auto drainQueue = [&nextIndex, &misses, &runJob]() {
-                while (true) {
-                    const size_t idx = nextIndex.fetch_add(1, std::memory_order_acq_rel);
-                    if (idx >= misses.size()) {
-                        break;
-                    }
-                    runJob(idx);
-                }
-            };
-
+            const size_t helperCount = misses.size() > 1 ? std::min<size_t>(misses.size() - 1, 7) : 0;
             for (size_t h = 0; h < helperCount; ++h) {
                 const std::string taskKey = "cook-wave#" + target + "#" + Uuid::Create().ToString();
-                AssetExecutor::Get()->PushCookTask(taskKey, [&drainQueue, &doneMutex, &doneCv, &remainingHelpers]() {
-                    drainQueue();
-                    if (remainingHelpers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard lock(doneMutex);
-                        doneCv.notify_all();
-                    }
-                });
+                AssetExecutor::Get()->PushCookTask(taskKey, [queue]() { queue->Drain(); });
             }
 
-            drainQueue();
+            queue->Drain();
 
             if (helperCount > 0) {
-                std::unique_lock lock(doneMutex);
-                doneCv.wait(lock, [&remainingHelpers]() { return remainingHelpers.load(std::memory_order_acquire) == 0; });
+                std::unique_lock<std::mutex> lock(queue->doneMutex);
+                queue->doneCv.wait(lock, [&queue]() { return queue->completedJobs.load(std::memory_order_acquire) == queue->totalJobs; });
             }
+        }
+
+        {
+            std::lock_guard<std::mutex> sinkLock(batchSink.mutex);
+            for (const auto &[pid, item] : batchSink.products) {
+                (void)item;
+                changedProductUuids.push_back(pid);
+            }
+            batchSink.products.clear();
         }
 
         report.snapshotDiskReads = fileCache.GetDiskReadCount();
 
         // Phase D: Atomic catalog.bin commit, exact-set orphan reconciliation, publication, and deferred event broadcast.
-        const bool catalogOk = CommitCatalogAndOrphans(db, targetFs, options, isFilteredSubset, false, target, prefixFilter, catalogEntries,
-                                                       activeProducts, deactivatedChildren, report);
+        bool       catalogWritten = false;
+        const bool catalogOk = CommitCatalogAndOrphans(db, assets, targetFs, options, isFilteredSubset, false, target, prefixFilter, existingCatalog,
+                                                       existingCatalogPresent, catalogEntries, activeProducts, deactivatedChildren,
+                                                       changedProductUuids, catalogWritten, report);
 
         report.materializedProducts = static_cast<uint32_t>(activeProducts.size());
-        std::vector<Uuid>        allTouchedUuids;
+        std::vector<Uuid>        uniqueChangedUuids;
         std::unordered_set<Uuid> touchedSet;
-        allTouchedUuids.reserve(materializedUuids.size() + deactivatedChildren.size());
-        for (const auto &id : materializedUuids) {
+        uniqueChangedUuids.reserve(changedProductUuids.size());
+        for (const auto &id : changedProductUuids) {
             if (id && touchedSet.insert(id).second) {
-                allTouchedUuids.push_back(id);
+                uniqueChangedUuids.push_back(id);
             }
         }
-        for (const auto &id : deactivatedChildren) {
-            if (id && touchedSet.insert(id).second) {
-                allTouchedUuids.push_back(id);
-            }
+        if (!uniqueChangedUuids.empty()) {
+            assets.NotifyProductsPublished(uniqueChangedUuids, targetFs);
+        } else if (catalogWritten) {
+            assets.NotifyProductsPublished({}, targetFs);
         }
-        if (!allTouchedUuids.empty() || catalogOk) {
-            assets.NotifyProductsPublished(allTouchedUuids, targetFs);
-        }
+
         const std::string catalogErr =
             !report.catalogError.empty() ? report.catalogError : (!report.errors.empty() ? report.errors.back() : std::string("Catalog commit failed"));
         for (const auto &evt : deferredEvents) {
             if (!catalogOk && (evt.code == AssetBuildRetCode::SUCCESS || evt.code == AssetBuildRetCode::SKIPPED)) {
+                report.sourceResults[evt.uuid] = AssetBuildRetCode::FAILED;
+                report.sourceErrors[evt.uuid]  = catalogErr;
                 PostBuildEvent(options.emitEvents, evt.uuid, target, AssetBuildRetCode::FAILED, catalogErr, options.sessionId);
             } else {
                 PostBuildEvent(options.emitEvents, evt.uuid, target, evt.code, evt.error, options.sessionId);

@@ -1369,14 +1369,12 @@ TEST(RuntimeConcurrencyAndBulkHardening, AssetBuilderManagerAtomicMountGateIsola
         auto *globalAm = AssetManager::Get();
         struct RestoreGlobalAm {
             AssetManager *am;
-            FileSystemPtr prevWork;
             ~RestoreGlobalAm()
             {
                 AssetExecutor::Get()->WaitForAll();
                 am->ResetRuntimeState();
-                am->SetWorkFileSystem(prevWork);
             }
-        } restoreGlobal{globalAm, globalAm->GetWorkSpaceFS()};
+        } restoreGlobal{globalAm};
 
         globalAm->ResetRuntimeState();
         globalAm->RegisterAssetHandler(assetType, new sky_test::Uint32TestHandler());

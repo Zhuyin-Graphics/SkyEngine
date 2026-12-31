@@ -27,6 +27,7 @@ namespace sky {
     class AssetManager;
 
     class AssetBuilderManager : public Singleton<AssetBuilderManager> {
+        friend class AssetDataBase;
         friend class AssetManager;
 
     public:
@@ -73,10 +74,6 @@ namespace sky {
         // onFinished (optional) runs on the cook-pool thread after the result is broadcast.
         using BuildCompletion = std::function<void(const AssetBuildResult &result)>;
 
-        ProductStatus PrepareRequest(const Uuid &uuid, const std::string &target, AssetBuildRequest &out, AssetDataBase *database = nullptr);
-        void          BuildRequest(const AssetBuildRequest &request, BuildCompletion onFinished = {});
-        void          BuildRequest(const Uuid &uuid, const std::string &target, BuildCompletion onFinished = {});
-
         // Single async entry point for cooking one (uuid, target) on the cook pool.
         void RequestCook(const Uuid &uuid, const std::string &target, BuildCompletion onFinished = {});
 
@@ -115,6 +112,11 @@ namespace sky {
         };
 
         void          OnAssetManagerDestroyed(const AssetManager *assetManager);
+        void          RequestCookFor(AssetManager   *requesterAssets,
+                                     AssetDataBase  *requesterDb,
+                                     const Uuid     &uuid,
+                                     const std::string &target,
+                                     BuildCompletion onFinished = {});
         FileSystemPtr EnsureTargetOutputFsLocked(const std::string &target, AssetManager &assetManager, const FileSystemPtr &overrideFs);
         void          ApplyTargetMountLocked(AssetManager        &assetManager,
                                              const std::string   &canonicalTarget,
@@ -135,8 +137,6 @@ namespace sky {
         NativeFileSystemPtr                                           workSpaceFs;
         AssetDdc                                                      assetDdc;
         std::shared_ptr<std::atomic<uint64_t>>                        configRevision = std::make_shared<std::atomic<uint64_t>>(1);
-        std::string                                                   loadedConfigFingerprint;
-        bool                                                          loadedConfigFilesValid = true;
         CookConfig                                                    config;
         std::shared_ptr<std::mutex>                                   configMutex = std::make_shared<std::mutex>();
         std::mutex                                                    pendingMutex;

@@ -4,20 +4,17 @@
 
 #include <aurora/cook/mesh/AuroraMeshBuilder.h>
 
-#include <aurora/adaptor/assets/MeshAsset.h>
 #include <animation/assets/AnimationAsset.h>
 #include <animation/assets/SkeletonAsset.h>
 #include <animation/authoring/AnimationClipCompressor.h>
+#include <aurora/adaptor/assets/MeshAsset.h>
 #include <aurora/adaptor/assets/SkinAsset.h>
-#include <aurora/cook/mesh/MeshAssembler.h>
 #include <aurora/cook/mesh/MeshAssetWriter.h>
-#include <aurora/cook/mesh/MeshOptimizer.h>
 #include <aurora/cook/mesh/MeshSource.h>
 #include <framework/asset/AssetDataBase.h>
 
 #include <framework/asset/AssetManager.h>
 
-#include <algorithm>
 #include <core/logger/Logger.h>
 #include <unordered_set>
 
@@ -67,15 +64,9 @@ namespace sky::aurora {
                     primitive.weights.clear();
                 }
             }
-            if (const auto status = cook::MeshAssembler({&sources[i], &config, &cooked[i]}).DoWork(); !status) {
+            if (const auto status = cook::AssembleAndOptimizeMesh(sources[i], config, cooked[i]); !status) {
                 result.error = status.message;
                 return;
-            }
-            if (config.optimize || config.lodLevels > 1) {
-                if (const auto status = cook::MeshOptimizer({&cooked[i], &config}).DoWork(); !status) {
-                    result.error = status.message;
-                    return;
-                }
             }
         }
         const auto bindingSetting = request.settings.find("materialBindings");
@@ -224,15 +215,10 @@ namespace sky::aurora {
                     return;
                 }
                 const auto asset = std::static_pointer_cast<Asset<Mesh>>(product);
-                cook::WriteMeshAsset(cooked[i], asset->Data());
-                if (const auto status = cook::BindMeshMaterials(*asset, materials[i]); !status) {
+                if (const auto status = cook::PopulateMeshBuildProduct(*asset, cooked[i], materials[i], &dependencies); !status) {
                     result.error = status.message;
                     return;
                 }
-                for (const auto &material : asset->Data().materials)
-                    if (std::find(dependencies.begin(), dependencies.end(), material) == dependencies.end())
-                        dependencies.push_back(material);
-                cook::CommitMeshBulk(*asset);
                 products.push_back(product);
             }
             if (!sources[i].Skinned()) {

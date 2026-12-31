@@ -159,49 +159,74 @@ namespace sky::editor {
         }
     }
 
-    EditorAssetItem EditorAssetCatalog::MakeItem(const sky::AssetSourceInfo &source) const
+    EditorAssetCatalog::MountInfoMap EditorAssetCatalog::SnapshotMountMap(const sky::AssetDataBase *db)
+    {
+        MountInfoMap map;
+        if (db != nullptr) {
+            const auto mounts = db->GetMounts();
+            map.reserve(mounts.size());
+            for (const auto &mount : mounts) {
+                map.emplace(mount.id, std::make_pair(mount.displayName, mount.writable));
+            }
+        }
+        return map;
+    }
+
+    void EditorAssetCatalog::ApplyCookState(EditorAssetItem &item, const CookStateMap &states)
+    {
+        item.state = AggregateState(states);
+        for (const auto &[bundle, state] : states) {
+            if (state.state == AssetCookState::Failed && !state.error.empty()) {
+                item.error = state.error;
+                break;
+            }
+        }
+    }
+
+    EditorAssetItem EditorAssetCatalog::MakeItemWithContext(const sky::AssetSourceInfo &source,
+                                                            sky::AssetDataBase         *db,
+                                                            const MountInfoMap         &mountMap,
+                                                            const CookStateSnapshot    *statesSnapshot) const
     {
         EditorAssetItem item;
         item.uuid = source.uuid;
-        item.name = source.name.empty() ? source.path.FileName() : source.name;
+        item.name = source.path.FileName();
 
         const std::string relative = NormalizeSlashes(source.path.GetStr());
 
-        // Provenance comes from the framework mount record (id -> display name / writable).
         std::string mountName = source.mount;
         bool        writable  = false;
-        if (auto *db = sky::AssetDataBase::Get(); db != nullptr) {
-            for (const auto &mount : db->GetMounts()) {
-                if (mount.id == source.mount) {
-                    mountName = mount.displayName;
-                    writable  = mount.writable;
-                    break;
-                }
-            }
+        if (const auto mountIt = mountMap.find(source.mount); mountIt != mountMap.end()) {
+            mountName = mountIt->second.first;
+            writable  = mountIt->second.second;
+        }
+        if (db != nullptr) {
             db->GetType(source.uuid, item.type);
         }
         item.mount    = mountName;
         item.writable = writable;
         item.path     = JoinDisplay(mountName, relative);
 
-        {
+        if (statesSnapshot != nullptr) {
+            if (const auto iter = statesSnapshot->find(source.uuid); iter != statesSnapshot->end()) {
+                ApplyCookState(item, iter->second);
+            }
+        } else {
             std::lock_guard lock(stateMutex);
-            if (auto iter = cookStates.find(source.uuid); iter != cookStates.end()) {
-                item.state = AggregateState(iter->second);
-                for (const auto &[bundle, state] : iter->second) {
-                    if (state.state == AssetCookState::Failed && !state.error.empty()) {
-                        item.error = state.error;
-                        break;
-                    }
-                }
+            if (const auto iter = cookStates.find(source.uuid); iter != cookStates.end()) {
+                ApplyCookState(item, iter->second);
             }
         }
         return item;
     }
 
-    EditorAssetItem EditorAssetCatalog::MakeGeneratedItem(const sky::AssetSourceInfo &owner, const sky::GeneratedAssetRecord &child) const
+    EditorAssetItem EditorAssetCatalog::MakeGeneratedItemWithContext(const sky::AssetSourceInfo      &owner,
+                                                                     const sky::GeneratedAssetRecord &child,
+                                                                     sky::AssetDataBase              *db,
+                                                                     const MountInfoMap              &mountMap,
+                                                                     const CookStateSnapshot         *statesSnapshot) const
     {
-        EditorAssetItem item = MakeItem(owner);
+        EditorAssetItem item = MakeItemWithContext(owner, db, mountMap, statesSnapshot);
         item.uuid            = child.uuid;
         item.sourceOwner     = child.owner;
         item.generated       = true;
@@ -236,21 +261,26 @@ namespace sky::editor {
             return items;
         }
 
+        const MountInfoMap mountMap = SnapshotMountMap(db);
+        CookStateSnapshot  statesSnapshot;
+        {
+            std::lock_guard lock(stateMutex);
+            statesSnapshot = cookStates;
+        }
+
         db->ForEachSource([&](const sky::AssetSourcePtr &source) {
             if (!source) {
                 return;
             }
-            // List every registered source. Manifest/sidecar files are never registered, so they
-            // do not appear. Type is optional metadata (the editor may not have loaded the builders
-            // that derive it), so it is not used to filter the list.
-            items.push_back(MakeItem(*source));
+            // Manifest/sidecar files are never registered as sources; builder-derived types are optional.
+            items.push_back(MakeItemWithContext(*source, db, mountMap, &statesSnapshot));
         });
         db->ForEachGenerated([&](const sky::GeneratedAssetRecord &child) {
             const auto owner = db->FindAsset(child.owner);
             if (!child.active || !owner) {
                 return;
             }
-            items.emplace_back(MakeGeneratedItem(*owner, child));
+            items.emplace_back(MakeGeneratedItemWithContext(*owner, child, db, mountMap, &statesSnapshot));
         });
 
         std::sort(items.begin(), items.end(), [](const EditorAssetItem &a, const EditorAssetItem &b) {
@@ -297,11 +327,11 @@ namespace sky::editor {
             outName = child.key;
             return true;
         }
-        auto source = db->FindAsset(uuid);
+        const auto source = db->FindAsset(uuid);
         if (!source) {
             return false;
         }
-        outName = source->name.empty() ? source->path.FileName() : source->name;
+        outName = source->path.FileName();
         return true;
     }
 
@@ -463,14 +493,16 @@ namespace sky::editor {
             if (!child.active || !owner) {
                 return false;
             }
-            out = MakeGeneratedItem(*owner, child);
+            const MountInfoMap mountMap = SnapshotMountMap(db);
+            out                         = MakeGeneratedItemWithContext(*owner, child, db, mountMap, nullptr);
             return true;
         }
-        auto source = db->FindAsset(uuid);
+        const auto source = db->FindAsset(uuid);
         if (!source) {
             return false;
         }
-        out = MakeItem(*source);
+        const MountInfoMap mountMap = SnapshotMountMap(db);
+        out                         = MakeItemWithContext(*source, db, mountMap, nullptr);
         return true;
     }
 
@@ -878,14 +910,12 @@ namespace sky::editor {
         std::unordered_map<Uuid, std::vector<Uuid>> reverse;
         graph.ForEach([&](const Uuid &id, const std::vector<Uuid> &deps) {
             for (const auto &dep : deps) {
-                auto &list = reverse[dep];
-                if (std::find(list.begin(), list.end(), id) == list.end()) {
-                    list.push_back(id);
-                }
+                reverse[dep].push_back(id);
             }
         });
         for (auto &[dep, list] : reverse) {
             std::sort(list.begin(), list.end());
+            list.erase(std::unique(list.begin(), list.end()), list.end());
         }
 
         std::lock_guard lock(stateMutex);

@@ -97,18 +97,38 @@ TEST(GraphAssetV3, ProductRoundTripAndCorruptionRejection)
     EXPECT_EQ(decoded.graph.topologicalNodes, data.graph.topologicalNodes);
     EXPECT_EQ(decoded.graph.definition.parameters.size(), 4u);
 
-    // Truncated stream rejected cleanly.
+    // Truncated stream invalidates archive without mutating pre-existing decoded graph.
     IMemoryArchive     shortInput(output.Data(), output.Size() - 2);
     BinaryInputArchive shortReader(shortInput);
     decoded.Load(shortReader);
-    EXPECT_FALSE(decoded.IsLoadValid());
+    EXPECT_FALSE(shortReader.IsValid());
+    EXPECT_TRUE(decoded.IsLoadValid());
+    EXPECT_EQ(decoded.graph.dependencies, data.graph.dependencies);
+    EXPECT_EQ(decoded.graph.topologicalNodes, data.graph.topologicalNodes);
+    EXPECT_EQ(decoded.graph.definition.parameters.size(), 4u);
 
-    // Legacy product binary rejected with recook message.
+    IMemoryArchive     freshShortInput(output.Data(), output.Size() - 2);
+    BinaryInputArchive freshShortReader(freshShortInput);
+    GraphAssetData     freshShort;
+    freshShort.Load(freshShortReader);
+    EXPECT_FALSE(freshShortReader.IsValid());
+    EXPECT_FALSE(freshShort.IsLoadValid());
+
+    // Legacy product binary invalidates archive without mutating pre-existing decoded graph.
     const uint32_t     legacy = 1;
     IMemoryArchive     oldInput(reinterpret_cast<const char *>(&legacy), sizeof(legacy));
     BinaryInputArchive oldReader(oldInput);
     decoded.Load(oldReader);
-    EXPECT_FALSE(decoded.IsLoadValid());
-    ASSERT_FALSE(decoded.validation.diagnostics.empty());
-    EXPECT_NE(decoded.validation.diagnostics[0].message.find("recook"), std::string::npos);
+    EXPECT_FALSE(oldReader.IsValid());
+    EXPECT_TRUE(decoded.IsLoadValid());
+    EXPECT_EQ(decoded.graph.dependencies, data.graph.dependencies);
+    EXPECT_EQ(decoded.graph.topologicalNodes, data.graph.topologicalNodes);
+    EXPECT_EQ(decoded.graph.definition.parameters.size(), 4u);
+
+    IMemoryArchive     freshOldInput(reinterpret_cast<const char *>(&legacy), sizeof(legacy));
+    BinaryInputArchive freshOldReader(freshOldInput);
+    GraphAssetData     freshOld;
+    freshOld.Load(freshOldReader);
+    EXPECT_FALSE(freshOldReader.IsValid());
+    EXPECT_FALSE(freshOld.IsLoadValid());
 }

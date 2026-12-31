@@ -103,12 +103,19 @@ namespace sky {
         // Store all product blobs atomically before committing manifest.json (commit barrier).
         bool Store(const AssetDdcEntry &entry, const std::unordered_map<Uuid, std::vector<uint8_t>> &productBlobs);
 
+        // Check whether destination already holds an up-to-date product matching record without mutating disk.
+        bool IsProductMaterialized(std::string_view             cookKey,
+                                   const AssetDdcProductRecord &record,
+                                   const FileSystemPtr         &destBundleFs,
+                                   const FilePath              &destRelPath) const;
+
         // Materialize a cached product blob into destBundleFs (skips unchanged matching products,
         // prefers O(1) hard-link + atomic rename on native volumes with atomic copy fallback).
         bool MaterializeProduct(std::string_view             cookKey,
                                 const AssetDdcProductRecord &record,
                                 const FileSystemPtr         &destBundleFs,
-                                const FilePath              &destRelPath) const;
+                                const FilePath              &destRelPath,
+                                bool                        *outChanged = nullptr) const;
 
         // Evict oldest entries down to 80% of maxDiskBytes honoring minAgeSeconds.
         uint32_t PruneIfNeeded();

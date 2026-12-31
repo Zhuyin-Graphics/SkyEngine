@@ -144,11 +144,6 @@ namespace sky {
             return {FileReadError::IOError, 0};
         }
 
-        virtual void ReadData(uint64_t offset, uint64_t size, uint8_t *out)
-        {
-            (void)ReadRange(offset, size, out);
-        }
-
         virtual IStreamArchivePtr ReadAsArchive()  = 0;
         virtual OStreamArchivePtr WriteAsArchive() = 0;
 
@@ -169,7 +164,6 @@ namespace sky {
         bool           IsLooseNativeFile() const override { return true; }
         void           MarkImmutable(uint64_t knownSize) override;
         FileReadResult ReadRange(uint64_t offset, uint64_t size, uint8_t *out) const override;
-        void           ReadData(uint64_t offset, uint64_t size, uint8_t *out) override;
         bool           ReadBin(std::vector<uint8_t> &out) override;
         BinaryDataPtr  ReadBin() override;
         bool           ReadString(std::string &out) override;

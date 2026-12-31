@@ -92,7 +92,6 @@ namespace sky::weather {
 
     void WeatherPresetAssetData::Load(BinaryInputArchive &archive)
     {
-        valid          = false;
         uint32_t magic = 0, fileVersion = 0, payloadVersion = 0;
         uint64_t hash = 0;
         archive.LoadValue(magic);

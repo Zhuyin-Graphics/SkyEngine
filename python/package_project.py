@@ -315,10 +315,14 @@ def cmd_apple_distribute(args):
     )
 
 
-def collect_apple_package(engine, project_dir, preset, name, versions=None):
+def collect_apple_package(engine, project_dir, preset, name, versions=None, query_result=None):
+    deploy_fn = deploy_runtime_resources
+    if query_result is not None and deploy_runtime_resources is _ORIG_DEPLOY_RUNTIME_RESOURCES:
+        def deploy_fn(eng, proj, pre, dst, pkg_id):
+            return deploy_runtime_resources(eng, proj, pre, dst, pkg_id, query_result=query_result)
     return _apple.collect_apple_package(
         engine, project_dir, preset, name,
-        deploy_fn=deploy_runtime_resources,
+        deploy_fn=deploy_fn,
         development_preset_fn=development_preset,
         versions=versions,
     )
@@ -605,25 +609,41 @@ def cook_project_shaders(engine, project_dir, descriptor, distribution, targets,
     return ''
 
 
-def prepare_shader_products(engine, project_dir, preset, cook_assets=False):
+def _resolvable_preset_name(project_dir, preset):
+    name = preset.get('name') if isinstance(preset, dict) else None
+    if name and (Path(project_dir) / 'export_presets.json').is_file():
+        try:
+            find_preset(project_dir, name)
+            return name
+        except SystemExit:
+            pass
+    return None
+
+
+def prepare_shader_products(engine, project_dir, preset, cook_assets=False, query_result=None, _query_box=None):
     _, descriptor = load_descriptor(project_dir)
     platform = preset.get('platform') or ''
     distribution = preset.get('name') or platform
-    preset_name = preset.get('name') if (Path(project_dir) / 'export_presets.json').is_file() else None
+    preset_name = _resolvable_preset_name(project_dir, preset)
     if preset.get('shaderCachePackaging') == 'none':
         if cook_assets:
             return run_cook(engine, project_dir, preset.get('cookTarget') or platform, preset=None)
         return True
-    query, error = query_project(
-        engine, project_dir,
-        preset_name=preset_name,
-        target=preset.get('cookTarget') or None,
-        platform=platform or None,
-        shader_targets=preset.get('shaderTargets') or None,
-    )
+    if query_result is not None:
+        query, error = query_result, ''
+    else:
+        query, error = query_project(
+            engine, project_dir,
+            preset_name=preset_name,
+            target=preset.get('cookTarget') or None,
+            platform=platform or None,
+            shader_targets=preset.get('shaderTargets') or None,
+        )
     if error:
         print(error, file=sys.stderr)
         return False
+    if _query_box is not None:
+        _query_box[0] = query
     target_info = query.get('target') or {}
     target = target_info.get('canonical') or platform
     targets = target_info.get('shaderTargets') or []
@@ -638,7 +658,7 @@ def prepare_shader_products(engine, project_dir, preset, cook_assets=False):
     return not error
 
 
-def run_cook(engine, project_dir, platform, preset=None):
+def run_cook(engine, project_dir, platform, preset=None, query_result=None, _query_box=None):
     """Cook into Intermediate/cooked/<cookTarget>/ backed by cache/ddc/v1/ (chained with shader emission when preset is set)."""
     tool = find_asset_tool(engine)
     if tool is None:
@@ -646,14 +666,20 @@ def run_cook(engine, project_dir, platform, preset=None):
         return False
     project_dir = Path(project_dir).resolve()
     if preset is not None and preset.get('shaderCachePackaging') != 'none':
-        if not prepare_shader_products(engine, project_dir, preset, cook_assets=True):
+        if prepare_shader_products is _ORIG_PREPARE_SHADER_PRODUCTS:
+            cooked_ok = prepare_shader_products(engine, project_dir, preset, cook_assets=True,
+                                                query_result=query_result, _query_box=_query_box)
+        else:
+            cooked_ok = prepare_shader_products(engine, project_dir, preset, cook_assets=True)
+        if not cooked_ok:
             print('Asset/shader cook failed', file=sys.stderr)
             return False
         return True
     target = str((preset.get('cookTarget') or preset.get('platform') or platform) if preset is not None else (platform or '')).strip()
     cmd = [str(tool), '--project', str(project_dir), '--engine', str(Path(engine).resolve()), '--cook-all']
-    if preset is not None and preset.get('name') and (project_dir / 'export_presets.json').is_file():
-        cmd.extend(['--preset', str(preset['name'])])
+    preset_name = _resolvable_preset_name(project_dir, preset) if preset is not None else None
+    if preset_name:
+        cmd.extend(['--preset', str(preset_name)])
     if target:
         cmd.extend(['--target', target])
     print('cook: {}'.format(' '.join(cmd)))
@@ -664,7 +690,8 @@ def run_cook(engine, project_dir, platform, preset=None):
     return True
 
 
-def deploy_runtime_resources(engine, project_dir, preset, destination, package_id, development=None, descriptor=None):
+def deploy_runtime_resources(engine, project_dir, preset, destination, package_id, development=None, descriptor=None,
+                             query_result=None):
     """Delegate staging, closure pruning, chunk packing, and Shipping audit to C++ AssetTool."""
     engine = Path(engine).resolve()
     project_dir = Path(project_dir).resolve()
@@ -692,23 +719,20 @@ def deploy_runtime_resources(engine, project_dir, preset, destination, package_i
         return False
 
     # Forward --preset when it exists in export_presets.json; only pass CLI roots when no preset was forwarded.
-    forwarded_preset = False
-    presets_file = project_dir / 'export_presets.json'
-    if preset.get('name') and presets_file.is_file():
-        try:
-            find_preset(project_dir, preset['name'])
-            forwarded_preset = True
-        except SystemExit:
-            pass
+    preset_name = _resolvable_preset_name(project_dir, preset)
+    forwarded_preset = preset_name is not None
 
     platform = preset.get('platform', '')
-    query, error = query_project(
-        engine, project_dir,
-        preset_name=preset['name'] if forwarded_preset else None,
-        target=preset.get('cookTarget') or None,
-        platform=platform or None,
-        asset_tool=tool,
-    )
+    if query_result is not None:
+        query, error = query_result, ''
+    else:
+        query, error = query_project(
+            engine, project_dir,
+            preset_name=preset_name,
+            target=preset.get('cookTarget') or None,
+            platform=platform or None,
+            asset_tool=tool,
+        )
     if error:
         print(error, file=sys.stderr)
         return False
@@ -907,9 +931,16 @@ def retire_package_artifacts(project_dir, platform):
             artifact.unlink()
 
 
+_ORIG_COLLECT_APPLE_PACKAGE = collect_apple_package
+_ORIG_PREPARE_SHADER_PRODUCTS = prepare_shader_products
+_ORIG_RUN_COOK = run_cook
+_ORIG_DEPLOY_RUNTIME_RESOURCES = deploy_runtime_resources
+
+
 def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_resources=False):
     platform = preset['platform']
     orientation = preset_orientation(preset)
+    query_box = [None]
     if platform in ('android', 'harmonyos'):
         if platform == 'android':
             out_dir = project_dir / 'build/android'
@@ -922,10 +953,15 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
             out_dir = prepare_harmonyos_project(engine, project_dir, preset, tokens, credentials)
             resources = out_dir / 'entry/src/main/resources/rawfile'
         retire_package_artifacts(project_dir, platform)
-        if not run_cook(engine, project_dir, platform, preset):
+        cooked_ok = (run_cook(engine, project_dir, platform, preset, _query_box=query_box)
+                     if run_cook is _ORIG_RUN_COOK else run_cook(engine, project_dir, platform, preset))
+        if not cooked_ok:
             return 1
-        if not deploy_runtime_resources(engine, project_dir, preset, resources,
-                                        tokens.get('{{PROJECT_NAME}}', project_dir.name)):
+        pkg_name = tokens.get('{{PROJECT_NAME}}', project_dir.name)
+        deployed_ok = (deploy_runtime_resources(engine, project_dir, preset, resources, pkg_name, query_result=query_box[0])
+                       if query_box[0] is not None and deploy_runtime_resources is _ORIG_DEPLOY_RUNTIME_RESOURCES
+                       else deploy_runtime_resources(engine, project_dir, preset, resources, pkg_name))
+        if not deployed_ok:
             return 1
         if build:
             if platform == 'android':
@@ -953,7 +989,9 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
                                      configuration=configuration)
             if old_app is not None:
                 shutil.rmtree(old_app)
-        if not run_cook(engine, project_dir, platform, preset):
+        cooked_ok = (run_cook(engine, project_dir, platform, preset, _query_box=query_box)
+                     if run_cook is _ORIG_RUN_COOK else run_cook(engine, project_dir, platform, preset))
+        if not cooked_ok:
             return 1
         deployment_args = ['-DSKY_APPLE_ARCHIVE_RESOURCES=' + ('ON' if archive_resources else 'OFF')]
         if archive_resources:
@@ -966,7 +1004,11 @@ def _prepare(engine, project_dir, preset, tokens, credentials, build, archive_re
                          extra_build=preset.get('extraBuildArgs') or [], configuration=configuration)
         if build:
             versions = (tokens.get('{{VERSION_NAME}}', '1.0'), tokens.get('{{VERSION_CODE}}', '1'))
-            if collect_apple_package(engine, project_dir, preset, tokens['{{PROJECT_NAME}}'], versions) is None:
+            collected = (collect_apple_package(engine, project_dir, preset, tokens['{{PROJECT_NAME}}'], versions,
+                                               query_result=query_box[0])
+                         if query_box[0] is not None and collect_apple_package is _ORIG_COLLECT_APPLE_PACKAGE
+                         else collect_apple_package(engine, project_dir, preset, tokens['{{PROJECT_NAME}}'], versions))
+            if collected is None:
                 return 1
     elif platform in ('windows', 'linux'):
         variant_map = {'debug': 'Debug', 'develop': 'Develop', 'release': 'Release'}

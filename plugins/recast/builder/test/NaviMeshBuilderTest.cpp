@@ -76,7 +76,6 @@ namespace {
             productsFs  = new NativeFileSystem(FilePath((root / "products").string()));
 
             AssetDataBase::Get()->SetWorkSpaceFs(workspaceFs);
-            AssetManager::Get()->SetWorkFileSystem(new NativeFileSystem(FilePath(root.string())));
             AssetManager::Get()->AddAssetProductBundle(new AssetProductBundle(productsFs, "test"));
 
             CompressionManager::Get()->SetEnabled(CompressionMethod::LZ4, true);

@@ -10,11 +10,18 @@
 
 namespace sky {
 
+    class AssetDataBase;
+
     // Editor/authoring-side source catalog queried by the loader (D3).
     // The runtime injects an empty implementation, so path lookups only use the product index.
     class ISourceCatalog {
     public:
         virtual ~ISourceCatalog() = default;
+
+        virtual AssetDataBase *AsAssetDataBase() noexcept
+        {
+            return nullptr;
+        }
 
         virtual bool ResolvePath(const std::string &path, Uuid &out) const = 0;
         virtual bool Exists(const Uuid &id) const                          = 0;

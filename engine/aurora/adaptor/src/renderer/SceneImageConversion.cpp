@@ -82,8 +82,8 @@ namespace sky::aurora {
                 const auto     mipBytes = RenderImageMipByteSize(layout, mip);
                 const uint64_t size     = mipBytes ? *mipBytes : 0u;
                 if (found == data.slices.end() || (found->layer != 0u) || (found->depth != 0u) || found->size != size ||
-                    found->offset > data.dataSize || size > data.dataSize - found->offset ||
-                    std::ranges::any_of(ranges, [&](auto range) { return found->offset < range.second && range.first < found->offset + size; })) {
+                    !BulkSliceFits(found->offset, size, data.dataSize) ||
+                    std::ranges::any_of(ranges, [&](const auto &range) { return found->offset < range.second && range.first < found->offset + size; })) {
                     outError = RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
                                              .message = "Environment mip slices are incomplete, overlapping or out of bounds"};
                     return false;
@@ -147,18 +147,14 @@ namespace sky::aurora {
                 entry.bytes.resize(size);
 
                 if (size > 0) {
-                    if (data.rawData.empty()) {
-                        if (found->offset < bulkBaseOffset) {
-                            return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment mip bulk read is incomplete"};
-                        }
-                        const uint64_t rel = found->offset - bulkBaseOffset;
-                        if (rel > bulkBytes.size() || size > bulkBytes.size() - rel) {
-                            return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment mip bulk read is incomplete"};
-                        }
-                        std::memcpy(entry.bytes.data(), bulkBytes.data() + rel, size);
-                    } else {
-                        std::memcpy(entry.bytes.data(), data.rawData.data() + found->offset, size);
+                    std::span<const uint8_t> srcSlice;
+                    const bool               sliceOk = data.rawData.empty()
+                                                           ? SliceRelativeBulk(bulkBytes, bulkBaseOffset, found->offset, size, srcSlice)
+                                                           : SliceRelativeBulk(data.rawData, 0u, found->offset, size, srcSlice);
+                    if (!sliceOk) {
+                        return RendererError{.code = RendererErrorCode::INVALID_ARGUMENT, .message = "Environment mip bulk read is incomplete"};
                     }
+                    std::memcpy(entry.bytes.data(), srcSlice.data(), srcSlice.size());
                 }
 
                 if (usage == SceneImageUsage::ENVIRONMENT && data.format == PixelFormat::RGBA16_SFLOAT) {

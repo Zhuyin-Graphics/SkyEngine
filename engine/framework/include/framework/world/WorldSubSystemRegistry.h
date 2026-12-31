@@ -67,6 +67,65 @@ namespace sky {
             return RegisterPersistentSchema(name, std::move(schema));
         }
 
+        bool RegisterConfiglessWithSchema(const Name &name, std::function<std::unique_ptr<IWorldSubSystem>(World &)> factory)
+        {
+            WorldSubSystemRegistration registration;
+            if (const auto schema = GetPersistentSchema(name, false)) {
+                registration = *schema;
+            } else {
+                registration.validate = [](const Any &config, std::string &error) {
+                    if (config) {
+                        error = "Subsystem does not accept configuration";
+                        return false;
+                    }
+                    return true;
+                };
+            }
+            registration.factory = [factory = std::move(factory)](World &world, const Any &) -> std::unique_ptr<IWorldSubSystem> {
+                return factory ? factory(world) : nullptr;
+            };
+            return Register(name, std::move(registration));
+        }
+
+        template <typename ConfigT>
+        bool RegisterWithSchema(const Name                                                               &name,
+                                std::function<std::unique_ptr<IWorldSubSystem>(World &, const ConfigT &)> factory,
+                                std::function<bool(const ConfigT &, std::string &)>                       fallbackValidator = {},
+                                bool                                                                      allowEmpty        = true)
+        {
+            WorldSubSystemRegistration registration;
+            if (const auto schema = GetPersistentSchema(name, false)) {
+                registration = *schema;
+            } else {
+                registration.configType        = TypeInfo<ConfigT>::RtInfo();
+                registration.makeDefaultConfig = []() { return Any(std::in_place_type<ConfigT>); };
+                registration.validate = [validator = std::move(fallbackValidator), allowEmpty](const Any &config, std::string &error) {
+                    if (!config && allowEmpty) {
+                        const ConfigT defaults{};
+                        error.clear();
+                        return validator ? validator(defaults, error) : true;
+                    }
+                    const auto *typed = config.GetAsConst<ConfigT>();
+                    if (typed == nullptr) {
+                        error = "Subsystem config type mismatch";
+                        return false;
+                    }
+                    return validator ? validator(*typed, error) : true;
+                };
+            }
+            registration.factory = [factory = std::move(factory)](World &world, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
+                if (!factory) {
+                    return nullptr;
+                }
+                if (const auto *typed = config.GetAsConst<ConfigT>()) {
+                    return factory(world, *typed);
+                }
+                const ConfigT defaults{};
+                return factory(world, defaults);
+            };
+            return Register(name, std::move(registration));
+        }
+
         void Unregister(const Name &name);
         bool IsRegistered(const Name &name) const;
 

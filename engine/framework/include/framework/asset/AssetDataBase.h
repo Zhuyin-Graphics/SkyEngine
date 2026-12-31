@@ -125,9 +125,7 @@ namespace sky {
         }
 
         std::vector<AssetSourcePtr> Gather(const std::string_view &category);
-        // Read-only, lock-safe enumeration of the registered sources. The sources are copied under
-        // the asset mutex before the callback runs, so the callback may call back into the database
-        // (and must not mutate it).
+        // Read-only, lock-safe enumeration of registered sources (snapshot copied before invoking fn).
         void          ForEachSource(const std::function<void(const AssetSourcePtr &)> &fn) const;
         void          ForEachGenerated(const std::function<void(const GeneratedAssetRecord &)> &fn) const;
         ProductStatus UpdateGeneratedProducts(const Uuid                                         &owner,
@@ -148,13 +146,11 @@ namespace sky {
 
         // Source fields and their owning filesystem are captured together before any I/O or task submission.
         AssetSourceSnapshot CaptureSource(const Uuid &id) const;
-        ProductStatus       PrepareBuildInput(const Uuid &id, AssetBuildRequest &out);
         AssetMutationResult WriteSource(const Uuid &id, std::string_view text);
         AssetSourcePtr      FindAsset(const Uuid &id);
         AssetSourcePtr      FindAsset(const FilePath &path);
         AssetSourcePtr      FindAsset(const std::string &mount, const FilePath &path);
-        // RemoveAsset unregisters identity; DeleteAsset also removes the source file.
-        [[nodiscard]] AssetMutationResult RemoveAsset(const Uuid &id);
+        // Removes the source file, manifest identity, and writable cooked products/catalog entries.
         [[nodiscard]] AssetMutationResult DeleteAsset(const Uuid &id);
 
         // Source-asset mutation (framework). Move keeps the UUID; duplicate assigns a new one.
@@ -185,8 +181,6 @@ namespace sky {
         // Absolute OS path of a registered source's file (the framework owns the mount roots).
         bool GetAbsoluteSourcePath(const Uuid &id, std::string &out) const;
 
-        [[nodiscard]] FileScanReport Load();
-        void                         Save();
         void                         Reset();
         // Scan all source mounts; only healthy writable directories may acquire new identities.
         [[nodiscard]] FileScanReport RebuildCacheFromScan();
@@ -197,13 +191,15 @@ namespace sky {
         // Build one product per configured target for the given asset (multi-platform output).
         void BuildAllTargets(const Uuid &uuid);
 
-        void Dump(std::ostream &stream);
-
         std::unordered_map<Uuid, AssetSourcePtr> GetSources() const;
         // Build the source dependency graph (editor/authoring side) from registered sources.
         void BuildDependencyGraph(AssetDependencyGraph &graph) const;
 
         // ISourceCatalog
+        AssetDataBase *AsAssetDataBase() noexcept override
+        {
+            return this;
+        }
         bool ResolvePath(const std::string &path, Uuid &out) const override;
         bool Exists(const Uuid &id) const override;
         bool GetType(const Uuid &id, std::string &out) const override;
@@ -231,7 +227,6 @@ namespace sky {
         using SourceScanResult = std::variant<std::vector<MountedPath>, FileScanError>;
         SourceScanResult    ScanSources() const;
         FileScanReport      RegisterScannedSources(const std::vector<MountedPath> &sources);
-        AssetMutationResult RemoveSource(const Uuid &id, bool deleteFile);
         static Uuid         CalculateUuidByPath(const std::string &mount, const FilePath &path);
         std::string         QueryType(const std::string &ext) const;
         std::string         CookJsonFor(const AssetSourceSnapshot &snapshot) const;

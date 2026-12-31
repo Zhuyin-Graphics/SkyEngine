@@ -56,6 +56,35 @@ namespace sky {
             {
                 close(descriptor);
             }
+            bool OverwriteText(std::string_view text) override
+            {
+                if (descriptor < 0) {
+                    return false;
+                }
+                while (ftruncate(descriptor, 0) != 0) {
+                    if (errno != EINTR) {
+                        return false;
+                    }
+                }
+                if (lseek(descriptor, 0, SEEK_SET) < 0) {
+                    return false;
+                }
+                size_t offset = 0;
+                while (offset < text.size()) {
+                    const ssize_t n = write(descriptor, text.data() + offset, text.size() - offset);
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (n == 0) {
+                        return false;
+                    }
+                    offset += static_cast<size_t>(n);
+                }
+                return true;
+            }
 
         private:
             int descriptor;

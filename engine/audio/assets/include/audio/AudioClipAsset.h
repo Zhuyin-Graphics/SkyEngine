@@ -6,9 +6,11 @@
 
 #include <audio/AudioClip.h>
 #include <framework/asset/Asset.h>
+#include <framework/asset/AssetBulkCodec.h>
 #include <framework/asset/AssetCommon.h>
 
 #include <memory>
+#include <span>
 
 namespace sky {
 
@@ -23,9 +25,14 @@ namespace sky {
         uint64_t      encodedOffset = 0;
         uint64_t      encodedSize   = 0;
 
-        bool ValidateBulk(uint64_t bulkSize) const
+        bool ValidateBulk(uint64_t bulkSize) const noexcept
         {
-            return encodedOffset <= bulkSize && encodedSize <= bulkSize - encodedOffset;
+            return BulkSliceFits(encodedOffset, encodedSize, bulkSize);
+        }
+
+        bool SliceEncodedBulk(std::span<const uint8_t> bulkSpan, uint64_t spanBaseOffset, std::span<const uint8_t> &outSlice) const noexcept
+        {
+            return SliceRelativeBulk(bulkSpan, spanBaseOffset, encodedOffset, encodedSize, outSlice);
         }
 
         void Load(BinaryInputArchive &archive);

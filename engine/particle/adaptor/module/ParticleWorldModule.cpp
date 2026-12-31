@@ -18,30 +18,20 @@ namespace sky::particle {
         }
         bool Init(const StartArguments &) override
         {
-            auto       &registry = WorldSubSystemRegistry::Get();
+            auto      &registry = WorldSubSystemRegistry::Get();
             const auto schema   = registry.GetPersistentSchema(Name(ParticleSystem::NAME.data()), false);
             if (registered || registry.IsRegistered(Name(ParticleSystem::NAME.data())) || !schema ||
                 schema->configType != TypeInfoObj<ParticleWorldConfig>::Get()->RtInfo() || !schema->makeDefaultConfig || !schema->validate)
                 return false;
-            auto registration     = *schema;
-            registration.validate = [](const Any &config, std::string &error) {
-                const auto *value = config.GetAsConst<ParticleWorldConfig>();
-                if (config && !value) {
-                    error = "Particle World config requires its exact persistent type";
-                    return false;
-                }
-                return ValidateParticleWorldConfig(value ? *value : ParticleWorldConfig{}, error);
-            };
-            registration.factory = [](World &, const Any &config) -> std::unique_ptr<IWorldSubSystem> {
-                const auto *value = config.GetAsConst<ParticleWorldConfig>();
-                if (config && !value)
-                    return {};
-                auto system = std::make_unique<ParticleSystem>();
-                if (!system->SetConfig(value ? *value : ParticleWorldConfig{}))
-                    return {};
-                return system;
-            };
-            registered = registry.Register(Name(ParticleSystem::NAME.data()), std::move(registration));
+            registered = registry.RegisterWithSchema<ParticleWorldConfig>(
+                Name(ParticleSystem::NAME.data()),
+                [](World &, const ParticleWorldConfig &cfg) -> std::unique_ptr<IWorldSubSystem> {
+                    auto system = std::make_unique<ParticleSystem>();
+                    if (!system->SetConfig(cfg))
+                        return {};
+                    return system;
+                },
+                &ValidateParticleWorldConfig);
             return registered;
         }
         void Shutdown() override

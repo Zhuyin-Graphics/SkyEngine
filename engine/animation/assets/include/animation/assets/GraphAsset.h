@@ -17,7 +17,7 @@ namespace sky::animation {
 
         bool IsLoadValid() const noexcept
         {
-            return static_cast<bool>(validation);
+            return static_cast<bool>(validation) && !graph.topologicalNodes.empty();
         }
         void Load(BinaryInputArchive &archive);
         void Save(BinaryOutputArchive &archive) const;

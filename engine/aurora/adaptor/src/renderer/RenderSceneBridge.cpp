@@ -4,6 +4,7 @@
 
 #include <aurora/adaptor/components/CameraComponent.h>
 #include <aurora/adaptor/components/DirectLightComponent.h>
+#include <aurora/adaptor/components/LodGroupComponent.h>
 #include <aurora/adaptor/renderer/ISceneLightInputProvider.h>
 #include <framework/interface/Interface.h>
 
@@ -45,12 +46,16 @@ namespace sky::aurora {
             environmentActors.erase(actor);
         if (!component || *component == TypeInfo<SkeletalMeshComponent>::RegisteredId())
             skeletalActors.erase(actor);
+        if (!component || *component == TypeInfo<LodGroupComponent>::RegisteredId())
+            lodGroupActors.erase(actor);
         if (!component || *component == TypeInfo<DirectLightComponent>::RegisteredId())
             directLightActors.erase(actor);
         if (observer)
             observer->OnWorldStructureChanged();
         std::erase_if(skeletal, [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
         std::erase_if(instancedBatches, [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
+        std::erase_if(componentMeshResources,
+                      [&](const auto &item) { return item.first.first == actor && (!component || item.first.second == *component); });
         if (const auto keysIt = actorKeys.find(actor); keysIt != actorKeys.end()) {
             if (!component) {
                 for (const auto &key : keysIt->second) {
@@ -103,6 +108,8 @@ namespace sky::aurora {
             environmentActors.insert(id);
         if (actor->GetComponent<SkeletalMeshComponent>() != nullptr)
             skeletalActors.insert(id);
+        if (actor->GetComponent<LodGroupComponent>() != nullptr)
+            lodGroupActors.insert(id);
         if (actor->GetComponent<DirectLightComponent>() != nullptr)
             directLightActors.insert(id);
         if (!watches.contains(id)) {
@@ -130,6 +137,8 @@ namespace sky::aurora {
                     environmentActors.insert(id);
                 else if (type == TypeInfo<SkeletalMeshComponent>::RegisteredId())
                     skeletalActors.insert(id);
+                else if (type == TypeInfo<LodGroupComponent>::RegisteredId())
+                    lodGroupActors.insert(id);
                 else if (type == TypeInfo<DirectLightComponent>::RegisteredId())
                     directLightActors.insert(id);
             }
@@ -158,10 +167,12 @@ namespace sky::aurora {
         active.clear();
         actorKeys.clear();
         actorMeshResources.clear();
+        componentMeshResources.clear();
         retainedEnvironmentImages.clear();
         dirtyActors.clear();
         detachedActors.clear();
         skeletalActors.clear();
+        lodGroupActors.clear();
         directLightActors.clear();
         environmentActors.clear();
         fullSyncNeeded             = true;
@@ -292,6 +303,62 @@ namespace sky::aurora {
         return {};
     }
 
+    bool RenderSceneBridge::Impl::HasActiveComponentKeys(const Uuid &actorId, const Uuid &componentType) const
+    {
+        for (auto it = active.lower_bound(Key{actorId, componentType, 0, 0});
+             it != active.end() && std::get<0>(it->first) == actorId && std::get<1>(it->first) == componentType; ++it) {
+            if (it->second < slots.size()) {
+                const auto &slot = slots[it->second];
+                if (slot.occupied && !slot.retiring && !slot.destroyQueued) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void RenderSceneBridge::Impl::PreservePendingComponent(FramePacket                &packet,
+                                                           SceneId                     scene,
+                                                           const Uuid                 &actorId,
+                                                           const Uuid                 &componentType,
+                                                           const AssetBindingTuple    &binding,
+                                                           const Matrix4              &matrix,
+                                                           const ComponentResourceMap &prevResources,
+                                                           ActorEvalResult            &out)
+    {
+        const auto found = prevResources.find({actorId, componentType});
+        if (found == prevResources.end() || found->second.binding != binding) {
+            return;
+        }
+        bool preservedAny = false;
+        for (auto it = active.lower_bound(Key{actorId, componentType, 0, 0});
+             it != active.end() && std::get<0>(it->first) == actorId && std::get<1>(it->first) == componentType; ++it) {
+            if (it->second >= slots.size()) {
+                continue;
+            }
+            const auto &slot = slots[it->second];
+            if (!slot.occupied || slot.retiring || slot.destroyQueued) {
+                continue;
+            }
+            preservedAny            = true;
+            CreateRenderEntity next = slot.state;
+            next.world              = matrix;
+            out.emittedKeys.push_back(it->first);
+            if (const auto error = Upsert(packet, scene, it->first, std::move(next))) {
+                issues.push_back(*error);
+                out.keepDirty = true;
+            }
+        }
+        if (preservedAny) {
+            auto &dst   = out.componentResources[componentType];
+            dst.binding = binding;
+            for (const auto &res : found->second.resources) {
+                dst.resources.push_back(res);
+                out.retainedResources.push_back(res);
+            }
+        }
+    }
+
     void RenderSceneBridge::Impl::FlushPendingDestroys(FramePacket &packet)
     {
         for (const uint32_t idx : pendingDestroySlots) {
@@ -332,10 +399,13 @@ namespace sky::aurora {
             if (observer) {
                 observer->OnFullSyncBegin(sourceRevision);
             }
-            std::set<Key> seen;
+            std::set<Key>        seen;
+            ComponentResourceMap prevComponentResources = std::move(componentMeshResources);
             actorKeys.clear();
             actorMeshResources.clear();
+            componentMeshResources.clear();
             skeletalActors.clear();
+            lodGroupActors.clear();
             directLightActors.clear();
             environmentActors.clear();
             std::set<Uuid> nextDirtyActors;
@@ -347,7 +417,7 @@ namespace sky::aurora {
                         continue;
                     ++lastEvaluatedActorCount;
                     ActorEvalResult eval;
-                    EvaluateActor(*actor, observer != nullptr, packet, scene, eval);
+                    EvaluateActor(*actor, observer != nullptr, packet, scene, prevComponentResources, eval);
                     for (const auto &key : eval.emittedKeys) {
                         seen.insert(key);
                     }
@@ -357,6 +427,11 @@ namespace sky::aurora {
                     }
                     if (!eval.retainedResources.empty()) {
                         actorMeshResources.emplace(actorId, std::move(eval.retainedResources));
+                    }
+                    for (auto &[compType, compEntry] : eval.componentResources) {
+                        if (!compEntry.resources.empty()) {
+                            componentMeshResources[{actorId, compType}] = std::move(compEntry);
+                        }
                     }
                     if (eval.keepDirty) {
                         nextDirtyActors.insert(actorId);
@@ -400,6 +475,18 @@ namespace sky::aurora {
                 toEvaluate.insert(id);
             }
         }
+        if (world) {
+            for (const auto &id : lodGroupActors) {
+                if (toEvaluate.contains(id)) {
+                    continue;
+                }
+                Actor      *actor   = world->GetActorByUuid(id);
+                const auto *lodComp = actor ? actor->GetComponent<LodGroupComponent>() : nullptr;
+                if (lodComp != nullptr && lodComp->NeedsLodGroupEvaluation()) {
+                    toEvaluate.insert(id);
+                }
+            }
+        }
         std::set<Uuid> removedActors = std::move(detachedActors);
         detachedActors.clear();
         for (const auto &actorId : removedActors) {
@@ -425,7 +512,7 @@ namespace sky::aurora {
                 }
                 ++lastEvaluatedActorCount;
                 ActorEvalResult eval;
-                EvaluateActor(*actor, observer != nullptr, packet, scene, eval);
+                EvaluateActor(*actor, observer != nullptr, packet, scene, componentMeshResources, eval);
                 if (eval.keepDirty) {
                     nextDirtyActors.insert(actorId);
                 }
@@ -449,6 +536,12 @@ namespace sky::aurora {
                     actorMeshResources.erase(actorId);
                 } else {
                     actorMeshResources[actorId] = std::move(eval.retainedResources);
+                }
+                std::erase_if(componentMeshResources, [&](const auto &item) { return item.first.first == actorId; });
+                for (auto &[compType, compEntry] : eval.componentResources) {
+                    if (!compEntry.resources.empty()) {
+                        componentMeshResources[{actorId, compType}] = std::move(compEntry);
+                    }
                 }
                 if (observer) {
                     observer->OnIncrementalActorRecords(actorId, eval.emittedGeometry);

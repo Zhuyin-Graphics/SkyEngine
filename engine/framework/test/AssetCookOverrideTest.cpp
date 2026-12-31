@@ -7,7 +7,9 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetCommon.h>
 #include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetDdc.h>
 #include <framework/asset/AssetManager.h>
+#include <framework/asset/CookEngine.h>
 
 #include <gtest/gtest.h>
 
@@ -88,24 +90,55 @@ TEST(AssetCookOverrideTest, WorkerFingerprintUsesResolvedTargetWhileLocalConfigC
     const auto root = std::filesystem::temp_directory_path() / ("sky-cook-platform-" + Uuid::Create().ToString());
     std::filesystem::create_directories(root);
     std::ofstream(root / "a.txt") << "source";
-    AssetDataBase database;
-    database.SetWorkSpaceFs(new NativeFileSystem(FilePath(root)));
+    NativeFileSystemPtr workFs = new NativeFileSystem(FilePath(root));
+    AssetDataBase       database;
+    database.SetLockFileSystem(workFs->CreateSubSystem(".sky/locks", true));
+    database.SetWorkSpaceFs(workFs);
     const auto source = database.RegisterAsset("a.txt", false);
     ASSERT_TRUE(source);
+    AssetManager assets;
+    assets.SetSourceCatalog(&database);
     AssetBuilderManager manager;
     manager.RegisterBuilder(new CapturingBuilder);
+    AssetDdc           ddc;
+    CookEngine         engine(database, manager, assets, ddc);
+    CookSessionOptions opts;
+    opts.target          = "common";
+    opts.sourceFilter    = {source->uuid};
+    opts.useSourceFilter = true;
+    opts.forceRecook     = true;
+    opts.outputFs        = workFs->CreateSubSystem("cooked", true);
+
     AssetBuildRequest worker, editor;
-    ASSERT_TRUE(manager.PrepareRequest(source->uuid, "common", worker, &database));
+    bool              hasWorker = false;
+    opts.onRequestReady         = [&](const AssetBuildRequest &req, bool) {
+        worker    = req;
+        hasWorker = true;
+    };
+    ASSERT_TRUE(engine.Run(opts).Succeeded());
+    ASSERT_TRUE(hasWorker);
+
     auto config = manager.GetCookConfig();
     config.SetActivePlatform("macos");
     manager.SetCookConfig(config);
-    ASSERT_TRUE(manager.PrepareRequest(source->uuid, "common", editor, &database));
+
+    bool hasEditor      = false;
+    opts.onRequestReady = [&](const AssetBuildRequest &req, bool) {
+        editor    = req;
+        hasEditor = true;
+    };
+    ASSERT_TRUE(engine.Run(opts).Succeeded());
+    ASSERT_TRUE(hasEditor);
+
     EXPECT_EQ(worker.inputFingerprint, editor.inputFingerprint);
     EXPECT_NE(worker.localRevision, editor.localRevision);
+    ASSERT_NE(worker.publication, nullptr);
+    ASSERT_NE(editor.publication, nullptr);
     std::unique_ptr<AssetPublicationScope> scope;
     EXPECT_EQ(worker.publication->Acquire(scope).error, ProductError::Stale);
     EXPECT_TRUE(editor.publication->Acquire(scope));
     scope.reset();
+    assets.SetSourceCatalog(nullptr);
     database.Reset();
     std::filesystem::remove_all(root);
 }

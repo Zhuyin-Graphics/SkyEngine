@@ -42,6 +42,71 @@ namespace sky {
         platformHandle.reset();
     }
 
+    namespace {
+
+#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
+        using PosixOffset = off64_t;
+#else
+        using PosixOffset = off_t;
+#endif
+
+        int OpenRegularReadFd(const char *path, uint64_t *outSize = nullptr)
+        {
+            const int opened = open(path, O_RDONLY | O_CLOEXEC);
+            if (opened < 0) {
+                return -1;
+            }
+#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
+            struct stat64 st {};
+            const int     statRes = fstat64(opened, &st);
+#else
+            struct stat st {};
+            const int   statRes = fstat(opened, &st);
+#endif
+            if (statRes != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+                const int err = statRes != 0 ? errno : (S_ISDIR(st.st_mode) ? EISDIR : EINVAL);
+                close(opened);
+                errno = err;
+                return -1;
+            }
+            if (outSize != nullptr) {
+                *outSize = static_cast<uint64_t>(st.st_size);
+            }
+            return opened;
+        }
+
+        FileReadResult PreadExact(int fd, uint64_t offset, uint64_t size, uint8_t *out)
+        {
+            constexpr uint64_t maxOffset = static_cast<uint64_t>(std::numeric_limits<PosixOffset>::max());
+            if (offset > maxOffset || size > maxOffset - offset) {
+                return {FileReadError::OutOfRange, 0};
+            }
+
+            uint64_t totalRead = 0;
+            while (totalRead < size) {
+                const size_t      chunk = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
+                const PosixOffset readOffset = static_cast<PosixOffset>(offset + totalRead);
+#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
+                const ssize_t n = pread64(fd, out + totalRead, chunk, readOffset);
+#else
+                const ssize_t n = pread(fd, out + totalRead, chunk, readOffset);
+#endif
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return {FileReadError::IOError, totalRead};
+                }
+                if (n == 0) {
+                    return {FileReadError::ShortRead, totalRead};
+                }
+                totalRead += static_cast<uint64_t>(n);
+            }
+            return {FileReadError::None, totalRead};
+        }
+
+    } // namespace
+
     bool NativeFile::EnsureReadHandle() const
     {
         if (handleReady.load(std::memory_order_acquire)) {
@@ -51,7 +116,7 @@ namespace sky {
         if (platformHandle != nullptr) {
             return true;
         }
-        const int fd = open(filePath.GetStr().c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = OpenRegularReadFd(filePath.GetStr().c_str());
         if (fd < 0) {
             return false;
         }
@@ -66,12 +131,12 @@ namespace sky {
     {
 #if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
         struct stat64 st {};
-        if (fstat64(platformHandle->fd, &st) != 0 || st.st_size < 0) {
+        if (fstat64(platformHandle->fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
             return false;
         }
 #else
         struct stat st {};
-        if (fstat(platformHandle->fd, &st) != 0 || st.st_size < 0) {
+        if (fstat(platformHandle->fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
             return false;
         }
 #endif
@@ -81,43 +146,14 @@ namespace sky {
 
     FileReadResult NativeFile::ReadRangeFromHandle(uint64_t offset, uint64_t size, uint8_t *out) const
     {
-#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
-        using PosixOffset = off64_t;
-#else
-        using PosixOffset = off_t;
-#endif
-        constexpr uint64_t maxOffset = static_cast<uint64_t>(std::numeric_limits<PosixOffset>::max());
-        if (offset > maxOffset || size > maxOffset - offset) {
-            return {FileReadError::OutOfRange, 0};
-        }
-
-        uint64_t totalRead = 0;
-        while (totalRead < size) {
-            const size_t      chunk      = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
-            const PosixOffset readOffset = static_cast<PosixOffset>(offset + totalRead);
-#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
-            const ssize_t n = pread64(platformHandle->fd, out + totalRead, chunk, readOffset);
-#else
-            const ssize_t n = pread(platformHandle->fd, out + totalRead, chunk, readOffset);
-#endif
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return {FileReadError::IOError, totalRead};
-            }
-            if (n == 0) {
-                return {FileReadError::ShortRead, totalRead};
-            }
-            totalRead += static_cast<uint64_t>(n);
-        }
-        return {FileReadError::None, totalRead};
+        return PreadExact(platformHandle->fd, offset, size, out);
     }
 
     bool NativeFile::ReadWholeFileScoped(std::vector<uint8_t> &out) const
     {
         out.clear();
-        const int fd = open(filePath.GetStr().c_str(), O_RDONLY | O_CLOEXEC);
+        uint64_t  size = 0;
+        const int fd   = OpenRegularReadFd(filePath.GetStr().c_str(), &size);
         if (fd < 0) {
             return false;
         }
@@ -131,20 +167,6 @@ namespace sky {
             }
         } guard{fd};
 
-#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
-        using PosixOffset = off64_t;
-        struct stat64 st {};
-        if (fstat64(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-            return false;
-        }
-#else
-        using PosixOffset = off_t;
-        struct stat st {};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-            return false;
-        }
-#endif
-        const uint64_t size = static_cast<uint64_t>(st.st_size);
         if (size == 0) {
             return true;
         }
@@ -153,27 +175,10 @@ namespace sky {
             return false;
         }
         out.resize(static_cast<size_t>(size));
-        uint64_t totalRead = 0;
-        while (totalRead < size) {
-            const size_t      chunk      = static_cast<size_t>(std::min<uint64_t>(size - totalRead, static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())));
-            const PosixOffset readOffset = static_cast<PosixOffset>(totalRead);
-#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
-            const ssize_t n = pread64(fd, out.data() + totalRead, chunk, readOffset);
-#else
-            const ssize_t n = pread(fd, out.data() + totalRead, chunk, readOffset);
-#endif
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                out.clear();
-                return false;
-            }
-            if (n == 0) {
-                out.clear();
-                return false;
-            }
-            totalRead += static_cast<uint64_t>(n);
+        const FileReadResult res = PreadExact(fd, 0, size, out.data());
+        if (!res || res.bytesRead != size) {
+            out.clear();
+            return false;
         }
         return true;
     }

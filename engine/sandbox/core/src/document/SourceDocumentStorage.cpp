@@ -5,21 +5,29 @@
 #include <editor/core/document/SourceDocumentStorage.h>
 
 #include <core/file/FileSystem.h>
-#include <core/file/FileUtil.h>
 #include <editor/core/asset/AssetCookService.h>
 #include <framework/asset/AssetDataBase.h>
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 
 namespace sky::editor {
+    namespace {
+        std::filesystem::path Utf8ToFsPath(std::string_view value)
+        {
+            return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(value.data()), value.size()));
+        }
+    } // namespace
+
     SourceDocumentStorage MakeAssetSourceStorage(const Uuid &asset, size_t maxBytes)
     {
         return {[asset, maxBytes](std::string &out) -> FileOperationStatus {
                     std::string path;
                     if (!AssetDataBase::Get()->GetAbsoluteSourcePath(asset, path))
                         return {FileOperationError::InvalidPath, "Asset source is not registered"};
-                    std::ifstream stream(PathFromUtf8(path), std::ios::binary | std::ios::ate);
+                    std::ifstream stream(Utf8ToFsPath(path), std::ios::binary | std::ios::ate);
                     if (!stream)
                         return {FileOperationError::IOError, "Cannot open asset source"};
                     const auto size = stream.tellg();

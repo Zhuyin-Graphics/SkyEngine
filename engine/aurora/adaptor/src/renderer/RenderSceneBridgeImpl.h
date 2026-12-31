@@ -124,9 +124,17 @@ namespace sky::aurora {
             Matrix4                matrix;
         };
 
+        using AssetBindingTuple = std::pair<Uuid, Uuid>;
+        struct ComponentRetentionEntry {
+            AssetBindingTuple                                      binding;
+            std::vector<std::shared_ptr<const SceneMeshResources>> resources;
+        };
+        using ComponentResourceMap = std::map<std::pair<Uuid, Uuid>, ComponentRetentionEntry>;
+
         struct ActorEvalResult {
             std::vector<Key>                                       emittedKeys;
             std::vector<std::shared_ptr<const SceneMeshResources>> retainedResources;
+            std::map<Uuid, ComponentRetentionEntry>                componentResources;
             std::vector<SceneActorGeometryRecord>                  emittedGeometry;
             bool                                                   keepDirty = false;
         };
@@ -143,13 +151,27 @@ namespace sky::aurora {
 
         void                         Bind(World *next);
         std::optional<RendererError> Upsert(FramePacket &packet, SceneId scene, const Key &key, CreateRenderEntity next);
+        bool                         HasActiveComponentKeys(const Uuid &actorId, const Uuid &componentType) const;
+        void                         PreservePendingComponent(FramePacket                &packet,
+                                                              SceneId                     scene,
+                                                              const Uuid                 &actorId,
+                                                              const Uuid                 &componentType,
+                                                              const AssetBindingTuple    &binding,
+                                                              const Matrix4              &matrix,
+                                                              const ComponentResourceMap &prevResources,
+                                                              ActorEvalResult            &out);
         void                         FlushPendingDestroys(FramePacket &packet);
         std::optional<RendererError> Append(FramePacket &packet, SceneId scene, ViewportId output);
 
         // Defined in RenderSceneBridgeActorEval.cpp.
         std::shared_ptr<const SceneMeshResources>
         ResolveSkeletal(Actor &actor, const Uuid &type, const SkeletalMeshComponentData &config, const Matrix4 &matrix, CreateRenderEntity &state);
-        void EvaluateActor(Actor &actor, bool collectGeometry, FramePacket &packet, SceneId scene, ActorEvalResult &out);
+        void EvaluateActor(Actor                      &actor,
+                           bool                        collectGeometry,
+                           FramePacket                &packet,
+                           SceneId                     scene,
+                           const ComponentResourceMap &prevResources,
+                           ActorEvalResult            &out);
         void EvaluateEnvironment(FramePacket &packet, ViewportId output);
 
         RendererInfo                                                               info;
@@ -172,10 +194,12 @@ namespace sky::aurora {
         std::vector<uint32_t>                                                      pendingDestroySlots;
         std::map<Uuid, std::vector<Key>>                                           actorKeys;
         std::map<Uuid, std::vector<std::shared_ptr<const SceneMeshResources>>>     actorMeshResources;
+        ComponentResourceMap                                                       componentMeshResources;
         std::vector<std::shared_ptr<const SceneImageResources>>                    retainedEnvironmentImages;
         std::set<Uuid>                                                             dirtyActors;
         std::set<Uuid>                                                             detachedActors;
         std::set<Uuid>                                                             skeletalActors;
+        std::set<Uuid>                                                             lodGroupActors;
         std::set<Uuid>                                                             directLightActors;
         std::set<Uuid>                                                             environmentActors;
         bool                                                                       fullSyncNeeded             = true;

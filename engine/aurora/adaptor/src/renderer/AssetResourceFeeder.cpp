@@ -71,6 +71,84 @@ namespace sky::aurora {
             return out;
         }
 
+        template <typename JobMapT>
+        void CancelBulkJobMap(JobMapT &jobs)
+        {
+            for (const auto &[key, job] : jobs) {
+                (void)key;
+                if (job && job->cancelToken) {
+                    job->cancelToken->Cancel();
+                }
+            }
+            jobs.clear();
+        }
+
+        template <typename JobMapT>
+        void CancelBulkJobsIf(JobMapT &jobs, const std::unordered_set<Uuid> &affected)
+        {
+            std::erase_if(jobs, [&](const auto &item) {
+                if (!affected.contains(std::get<0>(item.first))) {
+                    return false;
+                }
+                if (item.second && item.second->cancelToken) {
+                    item.second->cancelToken->Cancel();
+                }
+                return true;
+            });
+        }
+
+        template <typename ConvertedT, typename MetaT, typename JobMapT, typename KeyT, typename AssetPtrT, typename ConvertFn>
+        std::optional<std::variant<RendererError, ConvertedT>>
+        PollOrScheduleBulkJob(JobMapT                                       &jobs,
+                              const KeyT                                    &key,
+                              const AssetPtrT                               &asset,
+                              uint64_t                                       spanOff,
+                              uint64_t                                       spanSize,
+                              const char                                    *incompleteMessage,
+                              const std::shared_ptr<std::atomic<uint64_t>>  &completionSerial,
+                              ConvertFn                                    &&convertFn,
+                              MetaT                                         &outMeta)
+        {
+            auto jobIt = jobs.find(key);
+            if (jobIt != jobs.end() && jobIt->second->assetInstance != asset->GetInstanceId()) {
+                if (jobIt->second->cancelToken) {
+                    jobIt->second->cancelToken->Cancel();
+                }
+                jobs.erase(jobIt);
+                jobIt = jobs.end();
+            }
+            if (jobIt == jobs.end()) {
+                auto job           = std::make_shared<AssetResourceFeeder::Impl::PendingBulkJob<ConvertedT, MetaT>>();
+                job->assetInstance = asset->GetInstanceId();
+                job->cancelToken   = std::make_shared<BulkReadToken>();
+                jobs.emplace(key, job);
+                asset->ReadBulkAsync(
+                    spanOff, spanSize,
+                    [job, spanSize, incompleteMessage, completionSerial, convert = std::forward<ConvertFn>(convertFn)](std::vector<uint8_t> bytes) {
+                        if (job->cancelToken && job->cancelToken->IsCancelled()) {
+                            job->ready.store(true, std::memory_order_release);
+                            return;
+                        }
+                        if (bytes.size() != spanSize) {
+                            job->result = detail::InvalidSceneAsset(incompleteMessage);
+                        } else {
+                            job->result = convert(bytes, job->meta);
+                        }
+                        job->ready.store(true, std::memory_order_release);
+                        completionSerial->fetch_add(1u, std::memory_order_release);
+                    },
+                    job->cancelToken);
+                return std::nullopt;
+            }
+            if (!jobIt->second->ready.load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
+            auto converted = std::move(jobIt->second->result);
+            outMeta        = std::move(jobIt->second->meta);
+            jobs.erase(jobIt);
+            return converted;
+        }
+
     } // namespace
 
     AssetResourceFeeder::Impl::Impl(std::shared_ptr<RenderResourceHost>                  hostIn,
@@ -108,20 +186,8 @@ namespace sky::aurora {
 
     void AssetResourceFeeder::Impl::CancelAllPendingBulkLocked()
     {
-        for (auto &[key, job] : pendingMeshJobs) {
-            (void)key;
-            if (job && job->cancelToken) {
-                job->cancelToken->Cancel();
-            }
-        }
-        pendingMeshJobs.clear();
-        for (auto &[key, job] : pendingTextureJobs) {
-            (void)key;
-            if (job && job->cancelToken) {
-                job->cancelToken->Cancel();
-            }
-        }
-        pendingTextureJobs.clear();
+        CancelBulkJobMap(pendingMeshJobs);
+        CancelBulkJobMap(pendingTextureJobs);
     }
 
     uint64_t AssetResourceFeeder::Impl::CurrentRigSerial()
@@ -138,7 +204,8 @@ namespace sky::aurora {
     uint64_t AssetResourceFeeder::Impl::Revision() const
     {
         return sourceRevision.load(std::memory_order_acquire) + manualSerial.load(std::memory_order_acquire) +
-               watchedSerial.load(std::memory_order_acquire) + AssetManager::Get()->GetProductChangeSerial() + CurrentRigSerial();
+               watchedSerial.load(std::memory_order_acquire) + asyncCompletionSerial->load(std::memory_order_acquire) +
+               AssetManager::Get()->GetProductChangeSerial() + CurrentRigSerial();
     }
 
     void AssetResourceFeeder::Impl::MarkWatchedDirty(const Uuid &id)
@@ -168,13 +235,22 @@ namespace sky::aurora {
     AssetPtr AssetResourceFeeder::Impl::LoadAssetLocked(const Uuid &id)
     {
         if (const auto found = assets.find(id); found != assets.end()) {
+            if (!asyncMode && found->second && found->second->GetStatus() == AssetBase::Status::LOADING) {
+                found->second->BlockUntilLoaded();
+            }
             return found->second;
         }
         auto result = loader ? loader(id) : AssetPtr{};
         if (result) {
+            if (!asyncMode && result->GetStatus() == AssetBase::Status::LOADING) {
+                result->BlockUntilLoaded();
+            }
             assets.emplace(id, result);
             if (!watches.contains(id)) {
                 watches.emplace(id, std::make_unique<AssetWatch>(id, *this));
+            }
+            if (asyncMode && !result->IsLoaded()) {
+                result->AddCompletionCallback([cs = asyncCompletionSerial]() { cs->fetch_add(1u, std::memory_order_release); });
             }
         }
         return result;
@@ -210,63 +286,51 @@ namespace sky::aurora {
         for (auto &[key, entry] : meshProxies) {
             if (affected.contains(std::get<0>(key))) {
                 entry.dirty = true;
+                entry.reloadError.reset();
             }
         }
         for (auto &[key, entry] : textureProxies) {
             if (affected.contains(std::get<0>(key))) {
                 entry.dirty = true;
+                entry.reloadError.reset();
             }
         }
         for (auto &[key, entry] : compiledMaterials) {
             if (affected.contains(std::get<0>(key))) {
                 entry.dirty = true;
+                entry.reloadError.reset();
             }
         }
 
-        std::erase_if(pendingMeshJobs, [&](const auto &item) {
-            if (!affected.contains(std::get<0>(item.first))) {
-                return false;
-            }
-            if (item.second && item.second->cancelToken) {
-                item.second->cancelToken->Cancel();
-            }
-            return true;
-        });
-        std::erase_if(pendingTextureJobs, [&](const auto &item) {
-            if (!affected.contains(std::get<0>(item.first))) {
-                return false;
-            }
-            if (item.second && item.second->cancelToken) {
-                item.second->cancelToken->Cancel();
-            }
-            return true;
-        });
+        CancelBulkJobsIf(pendingMeshJobs, affected);
+        CancelBulkJobsIf(pendingTextureJobs, affected);
 
-        std::erase_if(sceneMeshCache, [&](const auto &item) {
-            const auto &meshId = std::get<0>(item.first);
-            const auto &matId  = std::get<1>(item.first);
+        for (auto &[key, entry] : sceneMeshCache) {
+            const auto &meshId = std::get<0>(key);
+            const auto &matId  = std::get<1>(key);
             if (affected.contains(meshId) || affected.contains(matId)) {
-                return true;
+                entry.dirty = true;
+                continue;
             }
-            if (item.second) {
-                for (const auto &part : item.second->parts) {
+            if (entry.value) {
+                for (const auto &part : entry.value->parts) {
                     if (affected.contains(part.material.resource.product)) {
-                        return true;
+                        entry.dirty = true;
+                        break;
                     }
                 }
             }
-            return false;
-        });
+        }
 
-        std::unordered_set<Uuid> affectedGeometry;
-        std::erase_if(skeletalCache, [&](const auto &item) {
-            const auto &meshId = std::get<0>(item.first);
-            const auto &matId  = std::get<1>(item.first);
-            const auto &skinId = std::get<2>(item.first);
-            const auto &rigId  = std::get<3>(item.first);
+        std::unordered_set<Uuid> skeletalAssetWrappersToRefresh;
+        for (auto &[key, entry] : skeletalCache) {
+            const auto &meshId = std::get<0>(key);
+            const auto &matId  = std::get<1>(key);
+            const auto &skinId = std::get<2>(key);
+            const auto &rigId  = std::get<3>(key);
             bool        hit    = affected.contains(meshId) || affected.contains(matId) || affected.contains(skinId) || affected.contains(rigId);
-            if (!hit && item.second && item.second->geometry) {
-                for (const auto &part : item.second->geometry->parts) {
+            if (!hit && entry.value && entry.value->geometry) {
+                for (const auto &part : entry.value->geometry->parts) {
                     if (affected.contains(part.material.resource.product)) {
                         hit = true;
                         break;
@@ -274,31 +338,23 @@ namespace sky::aurora {
                 }
             }
             if (hit) {
-                affectedGeometry.insert(meshId);
-                affectedGeometry.insert(skinId);
-                affectedGeometry.insert(rigId);
+                entry.dirty = true;
+                skeletalAssetWrappersToRefresh.insert(meshId);
+                skeletalAssetWrappersToRefresh.insert(skinId);
             }
-            return hit;
-        });
-
-        for (const auto &id : affectedGeometry) {
-            for (auto &[key, entry] : meshProxies) {
-                if (std::get<0>(key) == id) {
-                    entry.dirty = true;
-                }
-            }
-            assets.erase(id);
-            bounds.erase(id);
         }
 
         bool invalidatePrograms = false;
         for (const auto &rootId : roots) {
-            const bool isKnownMeshOrTex =
-                std::ranges::any_of(meshProxies, [&](const auto &item) { return std::get<0>(item.first) == rootId; }) ||
-                std::ranges::any_of(textureProxies, [&](const auto &item) { return std::get<0>(item.first) == rootId; });
-            const bool isKnownMaterial =
-                std::ranges::any_of(compiledMaterials, [&](const auto &item) { return std::get<0>(item.first) == rootId; });
-            if (isKnownMaterial || !isKnownMeshOrTex) {
+            const bool isBaseMaterial =
+                std::ranges::any_of(compiledMaterials,
+                                    [&](const auto &item) { return std::get<0>(item.first) == rootId && !item.second.isInstance; }) ||
+                std::ranges::any_of(materialParents, [&](const auto &item) { return item.second == rootId; }) ||
+                ([&]() {
+                    const auto assetIt = assets.find(rootId);
+                    return assetIt != assets.end() && assetIt->second && assetIt->second->GetType() == AssetTraits<Material>::ASSET_TYPE;
+                }());
+            if (isBaseMaterial) {
                 invalidatePrograms = true;
                 break;
             }
@@ -309,7 +365,9 @@ namespace sky::aurora {
 
         for (const auto &id : affected) {
             assets.erase(id);
-            bounds.erase(id);
+        }
+        for (const auto &id : skeletalAssetWrappersToRefresh) {
+            assets.erase(id);
         }
         skinBindings.PruneExpired();
     }
@@ -362,10 +420,9 @@ namespace sky::aurora {
 
     void AssetResourceFeeder::Impl::RefreshLocked()
     {
-        const auto *rigSource  = Interface<ISkeletalRigSource>::Get()->GetApi();
-        const auto  rigSerial  = rigSource ? rigSource->GetChangeSerial() : 0u;
-        const bool  rigChanged = rigSource != lastRigSource || rigSerial != lastRigSerial;
-        if (rigChanged) {
+        const auto *rigSource = Interface<ISkeletalRigSource>::Get()->GetApi();
+        const auto  rigSerial = rigSource ? rigSource->GetChangeSerial() : 0u;
+        if (rigSource != lastRigSource) {
             skeletalCache.clear();
             skinBindings.PruneExpired();
             lastRigSource = rigSource;
@@ -373,6 +430,25 @@ namespace sky::aurora {
                 sourceRevision.fetch_add(1u, std::memory_order_release);
             }
             lastRigSerial = rigSerial;
+        } else if (rigSerial != lastRigSerial) {
+            lastRigSerial = rigSerial;
+            skinBindings.PruneExpired();
+            if (rigSource) {
+                for (auto &[key, entry] : skeletalCache) {
+                    if (!entry.dirty && entry.value) {
+                        const auto              &rigId   = std::get<3>(key);
+                        const auto               rig     = rigSource->ResolveRig(rigId);
+                        const SkeletalRigVersion current = {rigId, rig.version.generation, rig.version.revision, rig.targetLayout.signature};
+                        if (rig.state != SkeletalPoseState::Ready || !(current == entry.value->skeleton)) {
+                            entry.dirty = true;
+                            assets.erase(std::get<0>(key));
+                            assets.erase(std::get<2>(key));
+                        }
+                    }
+                }
+            } else {
+                skeletalCache.clear();
+            }
         }
 
         const uint64_t curManual  = manualSerial.load(std::memory_order_acquire);
@@ -388,34 +464,54 @@ namespace sky::aurora {
                 watchedDirty.clear();
             }
             std::vector<Uuid> productChanged;
-            if (AssetManager::Get()->ConsumeProductChanges(lastProductSerial, productChanged)) {
-                dirtyRoots.insert(productChanged.begin(), productChanged.end());
-                ApplyTargetedInvalidationsLocked(dirtyRoots);
+            std::vector<Uuid> directChanged;
+            if (AssetManager::Get()->ConsumeProductChanges(lastProductSerial, productChanged, &directChanged)) {
+                dirtyRoots.insert(directChanged.begin(), directChanged.end());
+                if (!dirtyRoots.empty()) {
+                    ApplyTargetedInvalidationsLocked(dirtyRoots);
+                    ++dirtyEpoch;
+                }
             } else {
                 // Ring buffer overflow fallback: mark cached proxies dirty in place without dropping logical handles.
                 CancelAllPendingBulkLocked();
                 for (auto &[k, e] : meshProxies) {
                     e.dirty = true;
+                    e.reloadError.reset();
                 }
                 for (auto &[k, e] : textureProxies) {
                     e.dirty = true;
+                    e.reloadError.reset();
                 }
                 for (auto &[k, e] : compiledMaterials) {
                     e.dirty = true;
+                    e.reloadError.reset();
                 }
-                sceneMeshCache.clear();
-                skeletalCache.clear();
+                for (auto &[k, e] : sceneMeshCache) {
+                    e.dirty = true;
+                }
+                for (auto &[k, e] : skeletalCache) {
+                    e.dirty = true;
+                }
                 programs.clear();
                 assets.clear();
-                bounds.clear();
                 skinBindings.PruneExpired();
                 lastProductSerial = AssetManager::Get()->GetProductChangeSerial();
+                ++dirtyEpoch;
             }
             lastManualSerial  = curManual;
             lastWatchedSerial = curWatched;
         }
 
-        ReloadDirtyCachesLocked();
+        const uint64_t curAsync = asyncCompletionSerial->load(std::memory_order_acquire);
+        if (curAsync != lastAsyncCompletionSerial) {
+            lastAsyncCompletionSerial = curAsync;
+            ++dirtyEpoch;
+        }
+
+        if (dirtyEpoch != lastReloadedEpoch) {
+            lastReloadedEpoch = dirtyEpoch;
+            ReloadDirtyCachesLocked();
+        }
     }
 
     void AssetResourceFeeder::Impl::Refresh()
@@ -434,18 +530,23 @@ namespace sky::aurora {
             return RendererError{RendererErrorCode::NOT_READY, "RenderResourceHost is unavailable or closed"};
         }
         const MeshCacheKey key{id, info.backend};
-        auto               existingIt = meshProxies.find(key);
+        const auto         existingIt = meshProxies.find(key);
         if (existingIt != meshProxies.end() && !existingIt->second.dirty) {
             if (const auto assetIt = assets.find(id);
                 assetIt != assets.end() && assetIt->second && assetIt->second->IsLoaded() &&
                 assetIt->second->GetType() == AssetTraits<Mesh>::ASSET_TYPE) {
                 const auto   meshAsset = std::static_pointer_cast<Asset<Mesh>>(assetIt->second);
                 const size_t subCount  = std::max<size_t>(1u, meshAsset->Data().subMeshes.size());
-                if (assetIt->second->GetRevision() != existingIt->second.assetRevision || subCount != existingIt->second.subMeshCount) {
+                if (assetIt->second->GetRevision() != existingIt->second.assetRevision ||
+                    (!existingIt->second.reloadError && subCount != existingIt->second.subMeshCount)) {
                     existingIt->second.dirty = true;
+                    existingIt->second.reloadError.reset();
                 }
             }
             if (!existingIt->second.dirty) {
+                if (existingIt->second.reloadError) {
+                    return *existingIt->second.reloadError;
+                }
                 if (checkSkinMode && existingIt->second.hasSkinInputs != expectedSkeletal) {
                     return RendererError{RendererErrorCode::UNSUPPORTED, "Mesh influence layout does not match the component pose mode"};
                 }
@@ -453,15 +554,27 @@ namespace sky::aurora {
             }
         }
 
-        auto asset = LoadAssetLocked(id);
+        uint64_t   loadedAssetRev = existingIt != meshProxies.end() ? existingIt->second.assetRevision : 0u;
+        const auto failReload     = [&](RendererError err) -> RendererError {
+            bounds.erase(id);
+            if (existingIt != meshProxies.end()) {
+                existingIt->second.dirty         = false;
+                existingIt->second.reloadError   = err;
+                existingIt->second.assetRevision = loadedAssetRev;
+            }
+            return err;
+        };
+
+        const auto asset = LoadAssetLocked(id);
         if (!asset) {
-            return detail::InvalidSceneAsset("Scene mesh asset could not be loaded");
+            return failReload(detail::InvalidSceneAsset("Scene mesh asset could not be loaded"));
         }
+        loadedAssetRev = asset->GetRevision();
         if (!(asset->GetType() == AssetTraits<Mesh>::ASSET_TYPE)) {
-            return detail::InvalidSceneAsset("Scene mesh asset type mismatch");
+            return failReload(detail::InvalidSceneAsset("Scene mesh asset type mismatch"));
         }
         if (asset->GetStatus() == AssetBase::Status::FAILED) {
-            return detail::InvalidSceneAsset("Scene mesh asset load failed");
+            return failReload(detail::InvalidSceneAsset("Scene mesh asset load failed"));
         }
         if (!asset->IsLoaded()) {
             return std::monostate{};
@@ -479,53 +592,27 @@ namespace sky::aurora {
             uint64_t      spanSize  = 0;
             RendererError spanErr;
             if (!detail::ComputeSceneMeshBulkSpan(*meshAsset, info, needsBulk, spanOff, spanSize, spanErr)) {
-                return spanErr;
+                return failReload(spanErr);
             }
             if (!needsBulk) {
                 converted = detail::ConvertSceneMeshGeometryWithBulk(*meshAsset, info, {}, 0, &lodDistances);
             } else {
-                auto jobIt = pendingMeshJobs.find(key);
-                if (jobIt != pendingMeshJobs.end() && jobIt->second->assetInstance != meshAsset->GetInstanceId()) {
-                    if (jobIt->second->cancelToken) {
-                        jobIt->second->cancelToken->Cancel();
-                    }
-                    pendingMeshJobs.erase(jobIt);
-                    jobIt = pendingMeshJobs.end();
-                }
-                if (jobIt == pendingMeshJobs.end()) {
-                    auto job           = std::make_shared<PendingMeshBulkJob>();
-                    job->assetInstance = meshAsset->GetInstanceId();
-                    job->cancelToken   = std::make_shared<BulkReadToken>();
-                    pendingMeshJobs.emplace(key, job);
-                    meshAsset->ReadBulkAsync(
-                        spanOff, spanSize,
-                        [job, meshAsset, info, spanOff, spanSize](std::vector<uint8_t> bytes) {
-                            if (job->cancelToken && job->cancelToken->IsCancelled()) {
-                                job->ready.store(true, std::memory_order_release);
-                                return;
-                            }
-                            if (bytes.size() != spanSize) {
-                                job->result = detail::InvalidSceneAsset("Scene mesh bulk read is incomplete");
-                            } else {
-                                job->result = detail::ConvertSceneMeshGeometryWithBulk(*meshAsset, info, bytes, spanOff, &job->lodDistances);
-                            }
-                            job->ready.store(true, std::memory_order_release);
-                        },
-                        job->cancelToken);
+                auto polled = PollOrScheduleBulkJob<MeshGeometryData, std::vector<float>>(
+                    pendingMeshJobs, key, meshAsset, spanOff, spanSize, "Scene mesh bulk read is incomplete", asyncCompletionSerial,
+                    [meshAsset, info, spanOff](std::span<const uint8_t> bytes, std::vector<float> &outLods) {
+                        return detail::ConvertSceneMeshGeometryWithBulk(*meshAsset, info, bytes, spanOff, &outLods);
+                    },
+                    lodDistances);
+                if (!polled) {
                     return std::monostate{};
                 }
-                if (!jobIt->second->ready.load(std::memory_order_acquire)) {
-                    return std::monostate{};
-                }
-                converted    = std::move(jobIt->second->result);
-                lodDistances = std::move(jobIt->second->lodDistances);
-                pendingMeshJobs.erase(jobIt);
+                converted = std::move(*polled);
             }
         } else {
             converted = ConvertSceneMeshGeometry(*meshAsset, info, &lodDistances);
         }
         if (const auto *error = std::get_if<RendererError>(&converted)) {
-            return *error;
+            return failReload(*error);
         }
         auto geom = std::get<MeshGeometryData>(std::move(converted));
 
@@ -552,15 +639,14 @@ namespace sky::aurora {
 
         const uint64_t rawAssetRev = meshAsset->GetRevision();
         const uint64_t assetRev    = rawAssetRev ? rawAssetRev : 1u;
-        bounds[id]                 = assetBounds;
-
         if (existingIt != meshProxies.end()) {
             auto          &entry   = existingIt->second;
             const uint64_t nextRev = (assetRev > entry.revision) ? assetRev : (entry.revision + 1u);
             const auto     hr      = host->HotReloadMesh(entry.proxy, std::move(geom), nextRev, std::move(lodDistances), std::move(cpuLoader));
             if (const auto *err = std::get_if<FrameError>(&hr)) {
-                return RendererError{RendererErrorCode::INTERNAL_ERROR, err->message};
+                return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, err->message});
             }
+            bounds[id]                 = assetBounds;
             entry.revision             = nextRev;
             entry.assetRevision        = rawAssetRev;
             entry.info                 = info;
@@ -571,14 +657,16 @@ namespace sky::aurora {
             entry.materials            = data.materials;
             entry.bounds               = assetBounds;
             entry.dirty                = false;
+            entry.reloadError.reset();
             trackedRevisions[id]       = rawAssetRev;
             return &entry;
         }
 
         auto proxy = host->CreateMeshWithMetadata(std::move(geom), id, assetRev, 1u, std::move(lodDistances), std::move(cpuLoader));
         if (!proxy.IsValid()) {
-            return RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMesh proxy"};
+            return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderMesh proxy"});
         }
+        bounds[id] = assetBounds;
         CachedMeshEntry entry;
         entry.proxy                = std::move(proxy);
         entry.revision             = assetRev;
@@ -592,7 +680,7 @@ namespace sky::aurora {
         entry.bounds               = assetBounds;
         entry.dirty                = false;
         trackedRevisions[id]       = rawAssetRev;
-        auto [it, inserted]        = meshProxies.emplace(key, std::move(entry));
+        const auto [it, inserted]  = meshProxies.emplace(key, std::move(entry));
         return &it->second;
     }
 
@@ -606,22 +694,39 @@ namespace sky::aurora {
             return RendererError{RendererErrorCode::NOT_READY, "RenderResourceHost is unavailable or closed"};
         }
         const TextureCacheKey key{id, info.backend, usage};
-        auto                  existingIt = textureProxies.find(key);
+        const auto            existingIt = textureProxies.find(key);
         if (existingIt != textureProxies.end() && !existingIt->second.dirty) {
             if (const auto assetIt = assets.find(id); assetIt != assets.end() && assetIt->second && assetIt->second->IsLoaded() &&
                                                       assetIt->second->GetRevision() != existingIt->second.assetRevision) {
                 existingIt->second.dirty = true;
+                existingIt->second.reloadError.reset();
+            } else if (existingIt->second.reloadError) {
+                return *existingIt->second.reloadError;
             } else {
                 return &existingIt->second;
             }
         }
 
+        uint64_t   loadedAssetRev = existingIt != textureProxies.end() ? existingIt->second.assetRevision : 0u;
+        const auto failReload     = [&](RendererError err) -> RendererError {
+            if (existingIt != textureProxies.end()) {
+                existingIt->second.dirty         = false;
+                existingIt->second.reloadError   = err;
+                existingIt->second.assetRevision = loadedAssetRev;
+            }
+            return err;
+        };
+
         const auto asset = LoadAssetLocked(id);
-        if (!asset || !(asset->GetType() == AssetTraits<Texture>::ASSET_TYPE)) {
-            return detail::InvalidSceneAsset("Scene image asset type mismatch or missing asset");
+        if (!asset) {
+            return failReload(detail::InvalidSceneAsset("Scene image asset type mismatch or missing asset"));
+        }
+        loadedAssetRev = asset->GetRevision();
+        if (!(asset->GetType() == AssetTraits<Texture>::ASSET_TYPE)) {
+            return failReload(detail::InvalidSceneAsset("Scene image asset type mismatch or missing asset"));
         }
         if (asset->GetStatus() == AssetBase::Status::FAILED) {
-            return detail::InvalidSceneAsset("Scene image asset load failed");
+            return failReload(detail::InvalidSceneAsset("Scene image asset load failed"));
         }
         if (!asset->IsLoaded()) {
             return std::monostate{};
@@ -636,54 +741,27 @@ namespace sky::aurora {
             uint64_t      spanSize  = 0;
             RendererError spanErr;
             if (!detail::ComputeSceneImageBulkSpan(*texAsset, info, usage, needsBulk, spanOff, spanSize, spanErr)) {
-                return spanErr;
+                return failReload(spanErr);
             }
             if (!needsBulk) {
                 converted = detail::ConvertSceneTextureDataWithBulk(*texAsset, info, usage, {}, 0, &layout);
             } else {
-                auto jobIt = pendingTextureJobs.find(key);
-                if (jobIt != pendingTextureJobs.end() && jobIt->second->assetInstance != texAsset->GetInstanceId()) {
-                    if (jobIt->second->cancelToken) {
-                        jobIt->second->cancelToken->Cancel();
-                    }
-                    pendingTextureJobs.erase(jobIt);
-                    jobIt = pendingTextureJobs.end();
-                }
-                if (jobIt == pendingTextureJobs.end()) {
-                    auto job           = std::make_shared<PendingTextureBulkJob>();
-                    job->assetInstance = texAsset->GetInstanceId();
-                    job->cancelToken   = std::make_shared<BulkReadToken>();
-                    pendingTextureJobs.emplace(key, job);
-                    texAsset->ReadBulkAsync(
-                        spanOff, spanSize,
-                        [job, texAsset, info, usage, spanOff, spanSize](std::vector<uint8_t> bytes) {
-                            if (job->cancelToken && job->cancelToken->IsCancelled()) {
-                                job->ready.store(true, std::memory_order_release);
-                                return;
-                            }
-                            if (bytes.size() != spanSize) {
-                                job->result = RendererError{.code    = RendererErrorCode::INVALID_ARGUMENT,
-                                                            .message = "Environment mip bulk read is incomplete"};
-                            } else {
-                                job->result = detail::ConvertSceneTextureDataWithBulk(*texAsset, info, usage, bytes, spanOff, &job->layout);
-                            }
-                            job->ready.store(true, std::memory_order_release);
-                        },
-                        job->cancelToken);
+                auto polled = PollOrScheduleBulkJob<DecodedTextureData, RenderImageLayout>(
+                    pendingTextureJobs, key, texAsset, spanOff, spanSize, "Environment mip bulk read is incomplete", asyncCompletionSerial,
+                    [texAsset, info, usage, spanOff](std::span<const uint8_t> bytes, RenderImageLayout &outLayout) {
+                        return detail::ConvertSceneTextureDataWithBulk(*texAsset, info, usage, bytes, spanOff, &outLayout);
+                    },
+                    layout);
+                if (!polled) {
                     return std::monostate{};
                 }
-                if (!jobIt->second->ready.load(std::memory_order_acquire)) {
-                    return std::monostate{};
-                }
-                converted = std::move(jobIt->second->result);
-                layout    = jobIt->second->layout;
-                pendingTextureJobs.erase(jobIt);
+                converted = std::move(*polled);
             }
         } else {
             converted = ConvertSceneTextureData(*texAsset, info, usage, &layout);
         }
         if (const auto *error = std::get_if<RendererError>(&converted)) {
-            return *error;
+            return failReload(*error);
         }
         auto           decoded      = std::get<DecodedTextureData>(std::move(converted));
         const uint64_t rawAssetRev  = texAsset->GetRevision();
@@ -695,7 +773,7 @@ namespace sky::aurora {
             const uint64_t nextRev = (assetRev > entry.revision) ? assetRev : (entry.revision + 1u);
             const auto     hr      = host->HotReloadTexture(entry.proxy, std::move(decoded), nextRev);
             if (const auto *err = std::get_if<FrameError>(&hr)) {
-                return RendererError{RendererErrorCode::INTERNAL_ERROR, err->message};
+                return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, err->message});
             }
             entry.revision       = nextRev;
             entry.assetRevision  = rawAssetRev;
@@ -703,24 +781,25 @@ namespace sky::aurora {
             entry.usage          = usage;
             entry.layout         = layout;
             entry.dirty          = false;
+            entry.reloadError.reset();
             trackedRevisions[id] = rawAssetRev;
             return &entry;
         }
 
         auto proxy = host->CreateTextureWithMetadata(std::move(decoded), id, assetRev, usageVariant);
         if (!proxy.IsValid()) {
-            return RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderTexture proxy"};
+            return failReload(RendererError{RendererErrorCode::INTERNAL_ERROR, "Failed to allocate RenderTexture proxy"});
         }
         CachedTextureEntry entry;
-        entry.proxy          = std::move(proxy);
-        entry.revision       = assetRev;
-        entry.assetRevision  = rawAssetRev;
-        entry.info           = info;
-        entry.usage          = usage;
-        entry.layout         = layout;
-        entry.dirty          = false;
-        trackedRevisions[id] = rawAssetRev;
-        auto [it, inserted]  = textureProxies.emplace(key, std::move(entry));
+        entry.proxy               = std::move(proxy);
+        entry.revision            = assetRev;
+        entry.assetRevision       = rawAssetRev;
+        entry.info                = info;
+        entry.usage               = usage;
+        entry.layout              = layout;
+        entry.dirty               = false;
+        trackedRevisions[id]      = rawAssetRev;
+        const auto [it, inserted] = textureProxies.emplace(key, std::move(entry));
         return &it->second;
     }
 

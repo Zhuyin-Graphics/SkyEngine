@@ -149,16 +149,20 @@ namespace sky::weather {
             error = "Weather persistent schema is missing; load Weather.Metadata first";
             return false;
         }
-        auto registration    = *schema;
-        registration.factory = [](World &, const Any &value) -> std::unique_ptr<IWorldSubSystem> {
-            auto system = std::make_unique<WeatherSystem>();
-            if (value && !value.GetAsConst<WeatherConfig>())
-                return {};
-            if (const auto *config = value.GetAsConst<WeatherConfig>(); config && system->SetConfig(*config))
-                return {};
-            return system;
-        };
-        if (!registry.Register(Name(WeatherSystem::NAME.data()), std::move(registration))) {
+        const bool ok = registry.RegisterWithSchema<WeatherConfig>(
+            Name(WeatherSystem::NAME.data()),
+            [](World &, const WeatherConfig &cfg) -> std::unique_ptr<IWorldSubSystem> {
+                auto system = std::make_unique<WeatherSystem>();
+                if (system->SetConfig(cfg))
+                    return {};
+                return system;
+            },
+            [](const WeatherConfig &cfg, std::string &reason) {
+                const auto result = ValidateWeatherConfig(cfg);
+                reason            = result ? result->message : std::string{};
+                return !result;
+            });
+        if (!ok) {
             error = "Weather subsystem registration failed";
             return false;
         }

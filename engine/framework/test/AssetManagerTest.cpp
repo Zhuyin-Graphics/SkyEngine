@@ -13,6 +13,7 @@
 #include <framework/asset/AssetProductBundle.h>
 #include <framework/asset/CookConfig.h>
 #include <framework/asset/ISourceCatalog.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <framework/compression/Compressor.h>
 #include <framework/platform/PlatformBase.h>
 #include <framework/serialization/CoreReflection.h>
@@ -97,12 +98,16 @@ TEST(AssetProductPaths, ProductIndexesRejectConflictingLogicalIdentities)
                                                 "worlds:main.world",
                                                 "//server/worlds/main.world",
                                                 std::string("worlds/main.world") + '\0' + "hidden"};
-    const auto                     bundle = [&](const char *name, const Uuid &id) {
+    std::vector<Uuid> invalidIds(invalidPaths.size());
+    for (auto &invalidId : invalidIds) {
+        invalidId = Uuid::Create();
+    }
+    const auto bundle = [&](const char *name, const Uuid &id) {
         const FileSystemPtr filesystem = new NativeFileSystem(FilePath(cleanup.root / name));
         AssetCatalog        catalogFile;
-        catalogFile.UpsertPath("worlds/main.world", id, "World");
-        for (const auto &path : invalidPaths) {
-            catalogFile.UpsertPath(path, id, "World");
+        catalogFile.Upsert(AssetCatalogEntry{.uuid = id, .type = "World", .path = "worlds/main.world"});
+        for (size_t i = 0; i < invalidPaths.size(); ++i) {
+            catalogFile.Upsert(AssetCatalogEntry{.uuid = invalidIds[i], .type = "World", .path = invalidPaths[i]});
         }
         EXPECT_TRUE(AssetCatalog::SaveAtomic(filesystem, catalogFile));
         return new AssetProductBundle(filesystem, name);
@@ -193,18 +198,18 @@ namespace {
         const auto original = database.RegisterAsset("scene.world", false);
         ASSERT_NE(original, nullptr);
         const auto id = original->uuid;
-        database.Save();
+        AssetExecutor::Get()->WaitForAll();
         database.Reset();
         std::error_code error;
         ASSERT_TRUE(std::filesystem::remove(engine, error));
         ASSERT_FALSE(error);
-        const auto failure = database.Load();
+        const auto failure = database.RebuildCacheFromScan();
         ASSERT_FALSE(failure.Succeeded());
         EXPECT_EQ(failure.errors.front().path, FilePath(engine));
         EXPECT_TRUE(database.GetSources().empty());
         ASSERT_TRUE(std::filesystem::create_directory(engine, error));
         ASSERT_FALSE(error);
-        EXPECT_TRUE(database.Load().Succeeded());
+        EXPECT_TRUE(database.RebuildCacheFromScan().Succeeded());
         const auto restored = database.FindAsset(FilePath("scene.world"));
         ASSERT_NE(restored, nullptr);
         EXPECT_EQ(restored->uuid, id);
@@ -246,14 +251,14 @@ namespace {
         FileLockPtr writer;
         ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, writer));
         EXPECT_FALSE(std::filesystem::exists(workspace / "assets.jsonl.lock"));
-        const auto failed = database.Load();
+        const auto failed = database.RebuildCacheFromScan();
         EXPECT_FALSE(failed.Succeeded());
         EXPECT_FALSE(database.Exists(id));
         EXPECT_EQ(database.GetSources().size(), 1U);
         EXPECT_EQ(database.FindAsset(live->uuid).Get(), live.Get());
 
         writer.reset();
-        ASSERT_TRUE(database.Load().Complete());
+        ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
         const auto restored = database.FindAsset(id);
         ASSERT_NE(restored, nullptr);
         EXPECT_EQ(restored->path, FilePath("scene.world"));
@@ -281,7 +286,7 @@ namespace {
         database.SetWorkSpaceFs(new NativeFileSystem(FilePath(workspace)));
         const auto owner = database.RegisterAsset("scene.world", false);
         ASSERT_NE(owner, nullptr);
-        database.Save();
+        AssetExecutor::Get()->WaitForAll();
         database.Reset();
         AssetDataBase worker;
         worker.SetLockFileSystem(new NativeFileSystem(FilePath(root / "project" / ".sky" / "locks")));
@@ -293,7 +298,7 @@ namespace {
             const std::array<GeneratedAssetDescriptor, 1> requested{{{"child", "World"}}};
             ASSERT_TRUE(worker.UpdateGeneratedProducts(owner->uuid, requested, {}, children));
         };
-        ASSERT_TRUE(database.Load().Complete());
+        ASSERT_TRUE(database.RebuildCacheFromScan().Complete());
         ASSERT_EQ(children.records.size(), 1U);
         EXPECT_TRUE(database.Exists(children.records.front().uuid));
     }
@@ -659,10 +664,9 @@ TEST_F(AssetManagerTest, BuilderTest)
     ASSERT_EQ(baseline.GetAsConst<T2CookSettings>()->extVal, expectedExt);
 
     auto *db = AssetDataBase::Get();
-    EXPECT_TRUE(db->Load().Succeeded());
+    EXPECT_TRUE(db->RebuildCacheFromScan().Succeeded());
     auto src = db->RegisterAsset("framework/data/test_asset.t3");
-    db->Save();
-    db->Dump(std::cout);
+    AssetExecutor::Get()->WaitForAll();
 
     auto asset = AssetManager::Get()->LoadAsset<T3Data>(src->uuid);
     ASSERT_NE(asset, nullptr);
@@ -829,8 +833,8 @@ TEST_F(AssetManagerTest, MutationTest)
     ASSERT_NE(dupAsset.source, nullptr);
     EXPECT_FALSE(dupAsset.source->uuid == original);
 
-    // Remove drops identity.
-    ASSERT_TRUE(db->RemoveAsset(original));
+    // Delete drops identity and removes source file.
+    ASSERT_TRUE(db->DeleteAsset(original));
     EXPECT_EQ(db->FindAsset(original), nullptr);
 
     // Cleanup generated sources and the manifest written by this test.
@@ -1037,7 +1041,7 @@ TEST_F(AssetManagerTest, CompressionTest)
 
     auto src = db->RegisterAsset(path, true);
     ASSERT_NE(src, nullptr);
-    db->Save(); // flush the build
+    AssetExecutor::Get()->WaitForAll(); // flush the build
 
     auto asset = AssetManager::Get()->LoadAsset<T1Data>(src->uuid);
     ASSERT_NE(asset, nullptr);
@@ -1121,7 +1125,7 @@ TEST_F(AssetManagerTest, BuildRequestAlwaysCompletes)
     // Unknown asset: the completion still fires FAILED so an on-demand load never hangs waiting.
     bool             called = false;
     AssetBuildResult first{};
-    manager->BuildRequest(Uuid::Create(), "common", [&](const AssetBuildResult &r) {
+    manager->RequestCook(Uuid::Create(), "common", [&](const AssetBuildResult &r) {
         called = true;
         first  = r;
     });
@@ -1140,7 +1144,7 @@ TEST_F(AssetManagerTest, BuildRequestAlwaysCompletes)
     ASSERT_NE(src, nullptr);
 
     bool called2 = false;
-    manager->BuildRequest(src->uuid, "common", [&](const AssetBuildResult &r) { called2 = (r.retCode == AssetBuildRetCode::FAILED); });
+    manager->RequestCook(src->uuid, "common", [&](const AssetBuildResult &r) { called2 = (r.retCode == AssetBuildRetCode::FAILED); });
     AssetExecutor::Get()->WaitForAll();
     EXPECT_TRUE(called2);
 
@@ -1407,7 +1411,7 @@ TEST_F(AssetScanTest, EngineIdentityCannotBeRemovedOrMovedThroughDatabase)
     std::ofstream(engine / "protected.world") << "{}";
     const auto source = database.RegisterAsset("protected.world", false);
     ASSERT_TRUE(source);
-    EXPECT_FALSE(database.RemoveAsset(source->uuid));
+    EXPECT_FALSE(database.DeleteAsset(source->uuid));
     EXPECT_FALSE(database.MoveAsset(source->path, "renamed.world"));
     EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
     EXPECT_EQ(source->path, FilePath("protected.world"));
@@ -1441,9 +1445,9 @@ TEST_F(AssetScanTest, SameRelativePathKeepsBothMountIdentitiesAndOwnedReads)
     EXPECT_FALSE(database.PersistSourceIdentity(engineId));
     EXPECT_FALSE(database.DeleteAsset(engineId));
     const auto projectId = projectSource->uuid;
-    database.Save();
+    AssetExecutor::Get()->WaitForAll();
     database.Reset();
-    ASSERT_TRUE(database.Load().Succeeded());
+    ASSERT_TRUE(database.RebuildCacheFromScan().Succeeded());
     EXPECT_EQ(database.FindAsset("engine", FilePath("scene.world"))->uuid, engineId);
     EXPECT_EQ(database.FindAsset("workspace", FilePath("scene.world"))->uuid, projectId);
     EXPECT_EQ(database.GetSources().size(), 2U);
@@ -1454,11 +1458,11 @@ TEST_F(AssetScanTest, DeletedSourceDoesNotReturnFromStaleDevelopmentCache)
     const auto source = database.RegisterAsset("scene.world", false);
     ASSERT_NE(source, nullptr);
     const auto id = source->uuid;
-    database.Save();
+    AssetExecutor::Get()->WaitForAll();
     ASSERT_TRUE(database.DeleteAsset(id));
     EXPECT_FALSE(database.GetWorkSpaceFs()->FileExist("scene.world"));
     database.Reset();
-    ASSERT_TRUE(database.Load().Succeeded());
+    ASSERT_TRUE(database.RebuildCacheFromScan().Succeeded());
     EXPECT_FALSE(database.FindAsset(id));
     EXPECT_FALSE(database.FindAsset(FilePath("scene.world")));
 }
@@ -1468,7 +1472,7 @@ TEST_F(AssetScanTest, EngineManifestAndWorkspaceOverlayKeepDistinctIdentities)
     const auto engineId = Uuid::Create();
     std::ofstream(engine / "scene.world") << "engine";
     std::ofstream(engine / "assets.jsonl") << "{\"file\":\"scene.world\",\"id\":\"" << engineId.ToString() << "\"}\n";
-    ASSERT_TRUE(database.Load().Succeeded());
+    ASSERT_TRUE(database.RebuildCacheFromScan().Succeeded());
     const auto engineSource  = database.FindAsset("engine", FilePath("scene.world"));
     const auto projectSource = database.FindAsset("workspace", FilePath("scene.world"));
     ASSERT_NE(engineSource, nullptr);
@@ -1484,7 +1488,7 @@ TEST_F(AssetScanTest, DamagedDirectoryRetainsOnlyValidIdentitiesAndNeverSeeds)
     std::ofstream(workspace / "missing.world") << "{}";
     const std::string bytes = "{\"file\":\"scene.world\",\"id\":\"" + id.ToString() + "\"}\ninvalid\n";
     std::ofstream(workspace / "assets.jsonl") << bytes;
-    const auto report = database.Load();
+    const auto report = database.RebuildCacheFromScan();
     EXPECT_TRUE(report.Succeeded());
     ASSERT_EQ(report.blockedDirs.size(), 1U);
     ASSERT_EQ(report.warnings.size(), 1U);
@@ -1638,7 +1642,7 @@ TEST_F(AssetScanTest, EngineOnlyLoadDoesNotRequireWorkspaceOrWriteManifest)
 {
     database.SetWorkSpaceFs({});
     std::ofstream(engine / "engine.world") << "{}";
-    EXPECT_TRUE(database.Load().Complete());
+    EXPECT_TRUE(database.RebuildCacheFromScan().Complete());
     EXPECT_NE(database.FindAsset("engine", "engine.world"), nullptr);
     EXPECT_FALSE(std::filesystem::exists(engine / "assets.jsonl"));
     EXPECT_FALSE(std::filesystem::exists(engine / "assets.jsonl.lock"));
@@ -1705,7 +1709,7 @@ TEST_F(AssetScanTest, StaleCacheCannotHideManifestIdentityInAnotherDirectory)
     AssetIndexFile manifest("file");
     manifest.Set({"current.world", id, {}});
     ASSERT_TRUE(AssetIndexFile::Save(database.GetWorkSpaceFs(), "a/assets.jsonl", manifest));
-    const auto report = database.Load();
+    const auto report = database.RebuildCacheFromScan();
     EXPECT_TRUE(report.Succeeded());
     EXPECT_FALSE(report.blockedDirs.empty());
     const auto current = database.FindAsset(id);
@@ -1749,8 +1753,11 @@ TEST_F(AssetScanTest, ConcurrentGatherPrepareRequestAndRegisterBuilderNoDeadlock
     });
     std::thread prepareThread([&]() {
         for (int i = 0; i < 200; ++i) {
-            AssetBuildRequest req;
-            (void)abm->PrepareRequest(src->uuid, "macos", req);
+            (void)abm->GetBuilderSettings(".locktest", "macos");
+            SnapshotFileCache               cache;
+            std::shared_ptr<SourceSnapshot> snapshot;
+            std::string                     err;
+            (void)CaptureSourceSnapshot(database, abm->QueryBuilder(".locktest"), src->uuid, cache, snapshot, err);
         }
     });
     std::thread builderThread([&]() {

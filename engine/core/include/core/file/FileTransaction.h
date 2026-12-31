@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace sky {
 
@@ -24,6 +25,10 @@ namespace sky {
     class IFileLock {
     public:
         virtual ~IFileLock() = default;
+        virtual bool OverwriteText(std::string_view /*text*/)
+        {
+            return false;
+        }
     };
     using FileLockPtr = std::unique_ptr<IFileLock>;
 

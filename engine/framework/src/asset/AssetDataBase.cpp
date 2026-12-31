@@ -4,10 +4,9 @@
 
 #include <framework/asset/AssetDataBase.h>
 
-#include "AssetBuildGuard.h"
+#include "AssetIoInternal.h"
 #include "SourceManifestTransaction.h"
 
-#include <core/file/FileUtil.h>
 #include <core/file/MultiFileSystem.h>
 #include <core/hash/Hash.h>
 #include <core/logger/Logger.h>
@@ -41,6 +40,19 @@ namespace sky {
                 result.source = source;
             }
             return result;
+        }
+
+        std::vector<Uuid> DeduplicateDependencies(const Uuid &selfId, const std::vector<Uuid> &dependencies)
+        {
+            std::vector<Uuid>        unique;
+            std::unordered_set<Uuid> seen;
+            unique.reserve(dependencies.size());
+            for (const auto &dep : dependencies) {
+                if (dep && dep != selfId && seen.insert(dep).second) {
+                    unique.push_back(dep);
+                }
+            }
+            return unique;
         }
 
         void UpsertBuiltInMountLocked(std::vector<AssetMount>    &mountInfos,
@@ -286,56 +298,6 @@ namespace sky {
         return {found->second->Clone(), ResolveOwningFs(found->second)};
     }
 
-    ProductStatus AssetDataBase::PrepareBuildInput(const Uuid &id, AssetBuildRequest &out)
-    {
-        std::lock_guard writeLock(*mutationMutex);
-        const auto      snapshot = CaptureSource(id);
-        if (!snapshot.source || !snapshot.filesystem)
-            return {ProductError::NotFound, "Cook source is not registered on an available mount"};
-        const auto               &source       = snapshot.source;
-        const FileSystemPtr       activeLockFs = ResolveActiveLockFs(snapshot.filesystem);
-        SourceManifestTransaction transaction(manifests, snapshot.filesystem, source->path.Parent(), SourceCancellation(), activeLockFs);
-        const int                 mount    = FindMountIndexById(source->mount);
-        const bool                writable = mount >= 0 && mountInfos[mount].writable;
-        if (const auto status = transaction.Open(writable); !status)
-            return {status.error == FileOperationError::Busy ? ProductError::Busy : ProductError::IOError, status.message};
-        const auto *entry = transaction.manifest.Find(source->path.FileName());
-        if ((writable && !entry) || (entry && entry->id != id))
-            return {ProductError::Stale, "Cook source manifest identity changed"};
-        const auto           file = snapshot.filesystem->OpenFile(source->path);
-        std::vector<uint8_t> bytes;
-        if (!file || !file->ReadBin(bytes))
-            return {ProductError::IOError, "Cook source could not be captured completely"};
-        const FilePtr memFile = BuildInputFile::FromBytes(file->GetPath(), bytes);
-        if (!memFile)
-            return {ProductError::IOError, "Cook source could not be captured completely"};
-        auto guard                 = std::make_shared<SourcePublicationGuard>();
-        guard->serialization       = mutationMutex;
-        guard->filesystem          = snapshot.filesystem;
-        guard->lockFilesystem      = activeLockFs;
-        guard->path                = source->path;
-        guard->uuid                = source->uuid;
-        guard->cook                = entry ? entry->extra : std::string{};
-        guard->hash                = BuildInputHash(bytes);
-        guard->revision            = source->revision;
-        guard->expectedRevision    = source->revision->load(std::memory_order_acquire);
-        guard->writable            = writable;
-        guard->hadManifestIdentity = entry != nullptr;
-        AssetBuildRequest request;
-        request.assetInfo        = source;
-        request.file             = memFile;
-        request.publication      = guard;
-        request.cookJson         = guard->cook;
-        request.sourceRevision   = guard->expectedRevision;
-        request.inputFingerprint = source->uuid.ToString();
-        AppendBuildKey(request.inputFingerprint, source->mount);
-        AppendBuildKey(request.inputFingerprint, source->path.GetStr());
-        AppendBuildKey(request.inputFingerprint, guard->cook);
-        AppendBuildKey(request.inputFingerprint, std::to_string(guard->hash));
-        out = std::move(request);
-        return {};
-    }
-
     AssetMutationResult AssetDataBase::WriteSource(const Uuid &id, std::string_view text)
     {
         std::lock_guard writeLock(*mutationMutex);
@@ -459,8 +421,6 @@ namespace sky {
 
     void AssetDataBase::BuildDependencyGraph(AssetDependencyGraph &graph) const
     {
-        graph.Clear();
-
         std::lock_guard lock(assetMutex);
         for (const auto &[id, info] : idMap) {
             graph.Add(id, info->dependencies);
@@ -611,15 +571,14 @@ namespace sky {
                 LOG_E(TAG, "Generated catalog refresh failed for %s", info->uuid.ToString().c_str());
         }
         if (build) {
-            const auto id = info->uuid;
+            const auto id         = info->uuid;
+            const auto sourcePath = info->path;
             publish.unlock();
             writeLock.unlock();
-            AssetBuildRequest request;
-            auto             *builder = AssetBuilderManager::Get();
-            if (const auto status = builder->PrepareRequest(id, {}, request, this); status)
-                builder->BuildRequest(request);
-            else
-                LOG_E(TAG, "Cannot prepare cook input: %s", status.Describe().c_str());
+            if (const auto owningFs = CaptureSource(id).filesystem) {
+                (void)owningFs->OpenFile(sourcePath);
+            }
+            AssetBuilderManager::Get()->RequestCookFor(AssetManager::TryGet(), this, id, {});
         }
         return info;
     }
@@ -659,16 +618,6 @@ namespace sky {
         return {FileOperationError::InvalidPath, "Source asset has no owning mount"};
     }
 
-    AssetMutationResult AssetDataBase::RemoveAsset(const Uuid &id)
-    {
-        return RemoveSource(id, false);
-    }
-
-    AssetMutationResult AssetDataBase::DeleteAsset(const Uuid &id)
-    {
-        return RemoveSource(id, true);
-    }
-
     void AssetDataBase::UnpublishSource(const AssetSourcePtr &source)
     {
         std::lock_guard publish(assetMutex);
@@ -682,7 +631,7 @@ namespace sky {
         generatedManifests.erase(source->uuid);
     }
 
-    AssetMutationResult AssetDataBase::RemoveSource(const Uuid &id, bool deleteFile)
+    AssetMutationResult AssetDataBase::DeleteAsset(const Uuid &id)
     {
         std::unique_lock writeLock(*mutationMutex);
         const auto       cancelled = SourceCancellation();
@@ -699,12 +648,12 @@ namespace sky {
         if (!entry || entry->id != id)
             return {FileOperationError::AlreadyExists, "Source manifest identity is missing or belongs to another asset"};
         const FilePath temporary(path.GetStr() + ".deleted-" + Uuid::Create().ToString());
-        if (deleteFile && !fs->Rename(path, temporary))
+        if (!fs->Rename(path, temporary))
             return {{FileOperationError::IOError, "Could not stage source deletion"}, "stage-delete"};
         manifest.Remove(path.FileName());
         auto result = CommitResult(transaction.Commit(manifest));
         if (!result) {
-            if (deleteFile && !fs->Rename(temporary, path)) {
+            if (!fs->Rename(temporary, path)) {
                 result.state = AssetCommitState::RollbackFailed;
                 result.recovery.push_back({"restore-source",
                                            fs->GetPath() / temporary,
@@ -726,15 +675,13 @@ namespace sky {
             }
         }
         UnpublishSource(source);
-        if (deleteFile) {
-            if (const auto cleanup = fs->RemoveFile(temporary); !cleanup) {
-                result.state  = AssetCommitState::CommittedNeedsRepair;
-                result.status = cleanup;
-                result.stage  = "remove-staged-source";
-                result.recovery.push_back({result.stage, fs->GetPath() / temporary, cleanup});
-            }
-            AssetManager::Get()->RemoveProductsFromWritableBundles(removedUuids);
+        if (const auto cleanup = fs->RemoveFile(temporary); !cleanup) {
+            result.state  = AssetCommitState::CommittedNeedsRepair;
+            result.status = cleanup;
+            result.stage  = "remove-staged-source";
+            result.recovery.push_back({result.stage, fs->GetPath() / temporary, cleanup});
         }
+        AssetManager::Get()->RemoveProductsFromWritableBundles(removedUuids);
         return result;
     }
 
@@ -1081,7 +1028,7 @@ namespace sky {
         const auto      entry = idMap.find(id);
         if (entry != idMap.end()) {
             auto updated          = entry->second->Clone();
-            updated->dependencies = dependencies;
+            updated->dependencies = DeduplicateDependencies(id, dependencies);
             entry->second         = std::move(updated);
         }
     }
@@ -1098,7 +1045,7 @@ namespace sky {
              (current->revision != request.assetInfo->revision || current->revision->load(std::memory_order_acquire) != request.sourceRevision)))
             return false;
         auto updated                   = current->Clone();
-        updated->dependencies          = request.assetInfo->dependencies;
+        updated->dependencies          = DeduplicateDependencies(request.assetInfo->uuid, request.assetInfo->dependencies);
         idMap[request.assetInfo->uuid] = std::move(updated);
         return true;
     }
@@ -1113,16 +1060,6 @@ namespace sky {
         }
         generatedManifests.erase(id);
         std::erase_if(generatedAssets, [&](const auto &child) { return child.second.owner == id; });
-    }
-
-    FileScanReport AssetDataBase::Load()
-    {
-        return RebuildCacheFromScan();
-    }
-
-    void AssetDataBase::Save()
-    {
-        AssetExecutor::Get()->WaitForAll();
     }
 
     void AssetDataBase::Reset()
@@ -1420,8 +1357,12 @@ namespace sky {
         }
         const auto cookCfg = AssetBuilderManager::Get()->GetCookConfig();
         const auto targets = cookCfg.GetTargets(CookJsonFor(snapshot), cookCfg.GetActivePlatform());
+        if (targets.empty() && cookCfg.Empty()) {
+            AssetBuilderManager::Get()->RequestCookFor(AssetManager::TryGet(), this, owner, {});
+            return;
+        }
         for (const auto &target : targets) {
-            AssetBuilderManager::Get()->RequestCook(owner, target);
+            AssetBuilderManager::Get()->RequestCookFor(AssetManager::TryGet(), this, owner, target);
         }
     }
 
@@ -1482,14 +1423,6 @@ namespace sky {
             return false;
         out = (snapshot.filesystem->GetPath() / snapshot.source->path).GetStr();
         return true;
-    }
-
-    void AssetDataBase::Dump(std::ostream &stream)
-    {
-        const auto snapshot = GetSources();
-        for (const auto &[id, info] : snapshot) {
-            stream << id.ToString() << "\t" << QueryType(info->ext) << "\t" << info->name << "\t" << info->path.GetStr() << "\n";
-        }
     }
 
 } // namespace sky

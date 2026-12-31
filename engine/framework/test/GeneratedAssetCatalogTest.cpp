@@ -1,11 +1,16 @@
 #include <framework/asset/AssetBuilderManager.h>
 #include <framework/asset/AssetDataBase.h>
+#include <framework/asset/AssetDdc.h>
 #include <framework/asset/AssetDependencyProvider.h>
 #include <framework/asset/AssetExecutor.h>
 #include <framework/asset/AssetIndexFile.h>
+#include <framework/asset/AssetManager.h>
+#include <framework/asset/CookEngine.h>
+#include <framework/asset/SourceSnapshot.h>
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -106,6 +111,7 @@ namespace {
         }
         void TearDown() override
         {
+            cookAssets.SetSourceCatalog(nullptr);
             database.Reset();
             std::error_code error;
             std::filesystem::remove_all(root, error);
@@ -117,10 +123,52 @@ namespace {
             EXPECT_TRUE(database.UpdateGeneratedProducts(source->uuid, descriptors, defaults, result));
             return result;
         }
+        bool PrepareCookRequest(const Uuid &id, AssetBuildRequest &out)
+        {
+            class NoopModelBuilder final : public AssetBuilder {
+            public:
+                const std::vector<std::string> &GetExtensions() const override
+                {
+                    static const std::vector<std::string> exts{".model"};
+                    return exts;
+                }
+                std::string_view QueryType(const std::string &) const override
+                {
+                    return "Model";
+                }
+                void Request(const AssetBuildRequest &, AssetBuildResult &result) override
+                {
+                    result.retCode = AssetBuildRetCode::SUCCESS;
+                }
+            };
+
+            if (!cookBuilders.HasBuilder(".model")) {
+                cookBuilders.RegisterBuilder(new NoopModelBuilder);
+            }
+            cookAssets.SetSourceCatalog(&database);
+            CookEngine         engine(database, cookBuilders, cookAssets, cookDdc);
+            CookSessionOptions opts;
+            opts.target          = "common";
+            opts.sourceFilter    = {id};
+            opts.useSourceFilter = true;
+            opts.forceRecook     = true;
+            opts.emitEvents      = false;
+            opts.outputFs        = NativeFileSystem::Create(FilePath(root / "cooked"));
+            bool captured        = false;
+            opts.onRequestReady  = [&](const AssetBuildRequest &req, bool) {
+                out      = req;
+                captured = true;
+            };
+            const auto report = engine.Run(opts);
+            return report.Succeeded() && captured;
+        }
         std::filesystem::path                   root;
         CounterPtr<ManifestFileSystem>          filesystem;
         CounterPtr<ManifestFileSystem>          lockFs;
         AssetDataBase                           database;
+        AssetManager                            cookAssets;
+        AssetBuilderManager                     cookBuilders;
+        AssetDdc                                cookDdc;
         AssetSourcePtr                          source;
         std::array<GeneratedAssetDescriptor, 2> descriptors{{{"binding/body", "AuroraSkin"}, {"rig/main", "Skeleton"}}};
         std::map<std::string, std::string>      defaults{{"mesh", "$source"}, {"skin", "binding/body"}, {"skeleton", "rig/main"}};
@@ -185,7 +233,7 @@ TEST_F(GeneratedAssetCatalogTest, DuplicateGetsNewChildIdsAndRemovalKeepsTombsto
     EXPECT_TRUE(database.Exists(original.records[1].uuid));
     Uuid owner;
     EXPECT_FALSE(database.GetOwner(old.uuid, owner));
-    ASSERT_TRUE(database.RemoveAsset(copy.source->uuid));
+    ASSERT_TRUE(database.DeleteAsset(copy.source->uuid));
     EXPECT_FALSE(database.Exists(copied["skin"]));
 }
 
@@ -241,12 +289,12 @@ TEST(GeneratedAssetCatalog, ConcurrentOwnerCookRetainsEveryCompletionSubscriber)
 {
     class HeldBuilder : public AssetBuilder {
     public:
-        std::promise<void> started;
-        std::promise<void> release;
-        uint32_t           requests = 0;
-        void               Request(const AssetBuildRequest &, AssetBuildResult &result) override
+        std::promise<void>    started;
+        std::promise<void>    release;
+        std::atomic<uint32_t> requests{0};
+        void                  Request(const AssetBuildRequest &, AssetBuildResult &result) override
         {
-            ++requests;
+            requests.fetch_add(1, std::memory_order_acq_rel);
             started.set_value();
             release.get_future().wait();
             result.retCode = AssetBuildRetCode::SUCCESS;
@@ -256,36 +304,91 @@ TEST(GeneratedAssetCatalog, ConcurrentOwnerCookRetainsEveryCompletionSubscriber)
             static const std::vector<std::string> extensions{".generated-test"};
             return extensions;
         }
+        std::string_view QueryType(const std::string &) const override
+        {
+            return "GeneratedTest";
+        }
     };
+
+    std::error_code   ec;
+    const auto        tempRoot = std::filesystem::temp_directory_path(ec) / ("sky-coalesce-cook-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(std::filesystem::create_directories(tempRoot / "assets", ec));
+    std::ofstream(tempRoot / "assets" / "owner.generated-test") << "payload";
+
+    auto *db  = AssetDataBase::Get();
+    auto *am  = AssetManager::Get();
+    auto *abm = AssetBuilderManager::Get();
+    struct RestoreGlobalState {
+        AssetDataBase        *db;
+        AssetManager         *am;
+        AssetBuilderManager  *abm;
+        NativeFileSystemPtr   prevEngineFs;
+        FileSystemPtr         prevWorkFs;
+        FileSystemPtr         prevLockFs;
+        std::filesystem::path tempRoot;
+        ~RestoreGlobalState()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            am->UnmountProductBundle("common");
+            if (abm->GetWorkSpaceFs()) {
+                const auto active = abm->GetCookConfig().ResolveTarget({});
+                if (!active.empty()) {
+                    (void)abm->EnsureTargetOutputFs(active, *am);
+                }
+            }
+            db->Reset();
+            db->SetLockFileSystem(prevLockFs);
+            if (prevEngineFs) {
+                db->SetEngineFs(prevEngineFs);
+            }
+            if (prevWorkFs) {
+                db->SetWorkSpaceFs(prevWorkFs);
+            }
+            if (prevEngineFs || prevWorkFs) {
+                (void)db->RebuildCacheFromScan();
+            }
+            am->SetSourceCatalog(db);
+            std::error_code err;
+            std::filesystem::remove_all(tempRoot, err);
+        }
+    } restore{db, am, abm, db->GetEngineFs(), db->GetWorkSpaceFs(), db->GetLockFileSystem(), tempRoot};
+
+    NativeFileSystemPtr projFs = new NativeFileSystem(FilePath(tempRoot));
+    db->Reset();
+    db->SetLockFileSystem(projFs->CreateSubSystem(".sky/locks", true));
+    db->SetWorkSpaceFs(projFs->CreateSubSystem("assets", true));
+    am->SetSourceCatalog(db);
+    const auto src = db->RegisterAsset("owner.generated-test", false);
+    ASSERT_NE(src, nullptr);
+
     AssetBuilderManager manager;
-    auto               *builder = new HeldBuilder;
-    auto                started = builder->started.get_future();
+    std::string         wsErr;
+    ASSERT_TRUE(manager.SetWorkSpaceFs(projFs, &wsErr)) << wsErr;
+    auto *builder = new HeldBuilder;
+    auto  started = builder->started.get_future();
     manager.RegisterBuilder(builder);
-    AssetBuildRequest request;
-    request.assetInfo       = new AssetSourceInfo;
-    request.assetInfo->uuid = Uuid::Create();
-    request.assetInfo->ext  = ".generated-test";
     std::promise<AssetBuildRetCode> first, second;
     auto                            firstResult  = first.get_future();
     auto                            secondResult = second.get_future();
-    manager.BuildRequest(request, [&first](const AssetBuildResult &result) { first.set_value(result.retCode); });
+    manager.RequestCook(src->uuid, "common", [&first](const AssetBuildResult &result) { first.set_value(result.retCode); });
     const bool running = started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     EXPECT_TRUE(running);
-    manager.BuildRequest(request, [&second](const AssetBuildResult &result) { second.set_value(result.retCode); });
+    manager.RequestCook(src->uuid, "common", [&second](const AssetBuildResult &result) { second.set_value(result.retCode); });
     builder->release.set_value();
     ASSERT_EQ(firstResult.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     ASSERT_EQ(secondResult.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_EQ(firstResult.get(), AssetBuildRetCode::SUCCESS);
     EXPECT_EQ(secondResult.get(), AssetBuildRetCode::SUCCESS);
     AssetExecutor::Get()->WaitForAll();
-    EXPECT_EQ(builder->requests, 1U);
+    EXPECT_EQ(builder->requests.load(std::memory_order_acquire), 1U);
 }
 
 TEST_F(GeneratedAssetCatalogTest, FailedRemovalRetainsIdentityAndGeneratedProducts)
 {
     const auto children = Generate();
     filesystem->fail    = true;
-    const auto status   = database.RemoveAsset(source->uuid);
+    const auto status   = database.DeleteAsset(source->uuid);
     EXPECT_EQ(status.status.error, FileOperationError::IOError);
     EXPECT_EQ(database.FindAsset(source->uuid).Get(), source.Get());
     EXPECT_EQ(database.FindAsset(source->path).Get(), source.Get());
@@ -293,7 +396,7 @@ TEST_F(GeneratedAssetCatalogTest, FailedRemovalRetainsIdentityAndGeneratedProduc
     ASSERT_TRUE(database.GetGenerated(children.records.front().uuid, child));
     EXPECT_TRUE(child.active);
     filesystem->fail = false;
-    EXPECT_TRUE(database.RemoveAsset(source->uuid));
+    EXPECT_TRUE(database.DeleteAsset(source->uuid));
     EXPECT_FALSE(database.FindAsset(source->uuid));
 }
 
@@ -326,7 +429,7 @@ TEST_F(GeneratedAssetCatalogTest, RemovalRetainsWorkerManifestUpdatesFromIndepen
     GeneratedAssetManifest generated;
     ASSERT_TRUE(worker.UpdateGeneratedProducts(source->uuid, descriptors, defaults, generated));
     ASSERT_TRUE(worker.SetCookJson(source->uuid, R"({"targets":["worker"]})"));
-    ASSERT_TRUE(database.RemoveAsset(other->uuid));
+    ASSERT_TRUE(database.DeleteAsset(other->uuid));
     ASSERT_TRUE(database.RefreshOwner(source->uuid));
     ASSERT_EQ(generated.records.size(), 2U);
     EXPECT_TRUE(database.Exists(generated.records.front().uuid));
@@ -366,7 +469,7 @@ TEST_F(GeneratedAssetCatalogTest, RegistrationRetainsWorkerManifestUpdatesAndDet
     ASSERT_TRUE(database.AcquireDirectoryLock("workspace", {}, writer));
     EXPECT_FALSE(filesystem->FileExist("assets.jsonl.lock"));
     EXPECT_EQ(database.RegisterAsset("other.world", false), nullptr);
-    EXPECT_EQ(database.RemoveAsset(source->uuid).status.error, FileOperationError::Busy);
+    EXPECT_EQ(database.DeleteAsset(source->uuid).status.error, FileOperationError::Busy);
     EXPECT_FALSE(database.MoveAsset(source->path, "moved/character.model"));
     writer.reset();
     ASSERT_NE(database.RegisterAsset("other.world", false), nullptr);
@@ -436,7 +539,6 @@ TEST_F(GeneratedAssetCatalogTest, UnreadableAndMalformedManifestRejectMutationsW
     filesystem->failRead = true;
     EXPECT_FALSE(database.RegisterAsset("other.world", false));
     EXPECT_FALSE(database.PersistSourceIdentity(source->uuid));
-    EXPECT_FALSE(database.RemoveAsset(source->uuid));
     EXPECT_FALSE(database.DeleteAsset(source->uuid));
     EXPECT_FALSE(database.MoveAsset(source->path, "moved/character.model"));
     EXPECT_FALSE(database.SetCookJson(source->uuid, "{}"));
@@ -453,7 +555,7 @@ TEST_F(GeneratedAssetCatalogTest, UnreadableAndMalformedManifestRejectMutationsW
         output << "not-json\n";
     }
     EXPECT_FALSE(database.RegisterAsset("other.world", false));
-    EXPECT_FALSE(database.RemoveAsset(source->uuid));
+    EXPECT_FALSE(database.DeleteAsset(source->uuid));
     EXPECT_FALSE(database.MoveAsset(source->path, "moved/character.model"));
     ASSERT_TRUE(filesystem->OpenFile("assets.jsonl")->ReadString(current));
     EXPECT_EQ(current, original + "not-json\n");
@@ -492,10 +594,11 @@ TEST_F(GeneratedAssetCatalogTest, FailedMoveCompensationNeverPublishesTheOldPath
 TEST_F(GeneratedAssetCatalogTest, MissingManifestOwnerRejectsStaleRemovalAndMove)
 {
     AssetDataBase worker;
+    worker.SetLockFileSystem(lockFs);
     worker.SetWorkSpaceFs(filesystem);
     ASSERT_NE(worker.RegisterAsset(source->path, false), nullptr);
-    ASSERT_TRUE(worker.RemoveAsset(source->uuid));
-    EXPECT_FALSE(database.RemoveAsset(source->uuid));
+    ASSERT_TRUE(worker.DeleteAsset(source->uuid));
+    ASSERT_TRUE(filesystem->WriteFileExclusive(source->path, std::array<uint8_t, 1>{1}));
     EXPECT_FALSE(database.DeleteAsset(source->uuid));
     EXPECT_FALSE(database.MoveAsset(source->path, "moved/character.model"));
     EXPECT_TRUE(filesystem->FileExist(source->path));
@@ -525,7 +628,7 @@ TEST_F(GeneratedAssetCatalogTest, CatalogConflictAfterCommitReportsRepairAndCanR
     ASSERT_EQ(output.records.size(), 2U);
     EXPECT_EQ(output.records.front().uuid, committed.records.front().uuid);
     EXPECT_FALSE(database.RefreshOwner(source->uuid));
-    ASSERT_TRUE(database.RemoveAsset(committed.records.front().uuid));
+    ASSERT_TRUE(database.DeleteAsset(committed.records.front().uuid));
     EXPECT_TRUE(database.RefreshOwner(source->uuid));
     Uuid owner;
     EXPECT_TRUE(database.GetOwner(output.records.front().uuid, owner));
@@ -562,13 +665,14 @@ TEST_F(GeneratedAssetCatalogTest, CapturedSourceFieldsAndFilesystemSurviveMutati
     ASSERT_NE(snapshot.source.Get(), source.Get());
     EXPECT_TRUE(database.MoveAsset(source->path, "moved/character.model"));
     database.SetBuildDependencies(source->uuid, {});
-    EXPECT_TRUE(database.RemoveAsset(source->uuid));
+    EXPECT_TRUE(database.DeleteAsset(source->uuid));
     database.SetWorkSpaceFs({});
     EXPECT_FALSE(database.CaptureSource(source->uuid).source);
     EXPECT_EQ(snapshot.source->path, FilePath("character.model"));
     EXPECT_EQ(snapshot.source->dependencies, std::vector<Uuid>{dependency});
     EXPECT_EQ(snapshot.filesystem.Get(), filesystem.Get());
-    EXPECT_TRUE(snapshot.filesystem->FileExist("moved/character.model"));
+    EXPECT_FALSE(snapshot.filesystem->FileExist("moved/character.model"));
+    EXPECT_TRUE(snapshot.filesystem->FileExist("moved/assets.jsonl"));
 }
 
 TEST_F(GeneratedAssetCatalogTest, RegistrationOpensCookInputWithoutHoldingTheAssetMutex)
@@ -629,7 +733,13 @@ TEST_F(GeneratedAssetCatalogTest, ResetCancelsAWaitingManifestWriter)
 TEST_F(GeneratedAssetCatalogTest, CapturedCookBytesRemainOwnedAndStaleInputsAreRejected)
 {
     AssetBuildRequest request;
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
+    SnapshotFileCache               snapCache;
+    std::shared_ptr<SourceSnapshot> directSnapshot;
+    std::string                     snapErr;
+    ASSERT_TRUE(CaptureSourceSnapshot(database, cookBuilders.QueryBuilder(".model"), source->uuid, snapCache, directSnapshot, snapErr)) << snapErr;
+    ASSERT_NE(directSnapshot, nullptr);
+    EXPECT_EQ(snapCache.GetDiskReadCount(), 1u);
     std::vector<uint8_t> bytes;
     ASSERT_TRUE(request.file->ReadBin(bytes));
     EXPECT_EQ(bytes, (std::vector<uint8_t>{1}));
@@ -639,6 +749,9 @@ TEST_F(GeneratedAssetCatalogTest, CapturedCookBytesRemainOwnedAndStaleInputsAreR
     ASSERT_TRUE(database.WriteSource(source->uuid, "changed"));
     ASSERT_TRUE(request.file->ReadBin(bytes));
     EXPECT_EQ(bytes, (std::vector<uint8_t>{1}));
+    std::vector<uint8_t> snapBytes;
+    ASSERT_TRUE(directSnapshot->MakePrimaryFile()->ReadBin(snapBytes));
+    EXPECT_EQ(snapBytes, (std::vector<uint8_t>{1}));
     EXPECT_EQ(request.publication->Acquire(scope).error, ProductError::Stale);
     EXPECT_FALSE(scope);
 }
@@ -646,7 +759,7 @@ TEST_F(GeneratedAssetCatalogTest, CapturedCookBytesRemainOwnedAndStaleInputsAreR
 TEST_F(GeneratedAssetCatalogTest, CookGuardRejectsSettingsChangesButAllowsGeneratedCatalogUpdates)
 {
     AssetBuildRequest request;
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
     Generate();
     std::unique_ptr<AssetPublicationScope> scope;
     ASSERT_TRUE(request.publication->Acquire(scope));
@@ -658,14 +771,14 @@ TEST_F(GeneratedAssetCatalogTest, CookGuardRejectsSettingsChangesButAllowsGenera
 TEST_F(GeneratedAssetCatalogTest, CookGuardRejectsExternalSourceEditsAndSourceReincarnation)
 {
     AssetBuildRequest request;
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
     {
         std::ofstream stream(root / "assets" / "character.model", std::ios::binary | std::ios::trunc);
         stream << "external edit";
     }
     std::unique_ptr<AssetPublicationScope> scope;
     EXPECT_EQ(request.publication->Acquire(scope).error, ProductError::Stale);
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
     ASSERT_TRUE(database.DeleteAsset(source->uuid));
     EXPECT_EQ(request.publication->Acquire(scope).error, ProductError::Stale);
 }
@@ -673,7 +786,7 @@ TEST_F(GeneratedAssetCatalogTest, CookGuardRejectsExternalSourceEditsAndSourceRe
 TEST_F(GeneratedAssetCatalogTest, GeneratedIdentityCommitRejectsAnOutdatedCookInput)
 {
     AssetBuildRequest request;
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
     ASSERT_TRUE(database.WriteSource(source->uuid, "new source revision"));
     GeneratedAssetManifest rejected;
     EXPECT_EQ(database.UpdateGeneratedProducts(source->uuid, descriptors, defaults, rejected, request.publication).error, ProductError::Stale);
@@ -771,7 +884,7 @@ TEST_F(GeneratedAssetCatalogTest, ConcurrentWorkerPublicationAndWarmScanPreserve
 TEST_F(GeneratedAssetCatalogTest, StaleCookCannotPublishDependenciesIntoNewSourceRevision)
 {
     AssetBuildRequest request;
-    ASSERT_TRUE(database.PrepareBuildInput(source->uuid, request));
+    ASSERT_TRUE(PrepareCookRequest(source->uuid, request));
     const auto dependency           = Uuid::Create();
     request.assetInfo->dependencies = {dependency};
     ASSERT_TRUE(database.SetBuildDependencies(request));
@@ -789,8 +902,12 @@ TEST(GeneratedAssetCatalog, DifferentInputVersionsDoNotCoalesceAndFailuresComple
         std::atomic<uint32_t> requests{0};
         void                  Request(const AssetBuildRequest &request, AssetBuildResult &result) override
         {
-            ++requests;
-            if (request.localRevision == "old") {
+            requests.fetch_add(1, std::memory_order_acq_rel);
+            std::string content;
+            if (request.file) {
+                request.file->ReadString(content);
+            }
+            if (content == "old") {
                 started.set_value();
                 release.get_future().wait();
                 result.retCode = AssetBuildRetCode::FAILED;
@@ -804,23 +921,81 @@ TEST(GeneratedAssetCatalog, DifferentInputVersionsDoNotCoalesceAndFailuresComple
             static const std::vector<std::string> extensions{".versioned-test"};
             return extensions;
         }
+        std::string_view QueryType(const std::string &) const override
+        {
+            return "VersionedTest";
+        }
     };
+
+    std::error_code ec;
+    const auto      tempRoot = std::filesystem::temp_directory_path(ec) / ("sky-versioned-cook-" + Uuid::Create().ToString());
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(std::filesystem::create_directories(tempRoot / "assets", ec));
+    std::ofstream(tempRoot / "assets" / "item.versioned-test") << "old";
+
+    auto *db  = AssetDataBase::Get();
+    auto *am  = AssetManager::Get();
+    auto *abm = AssetBuilderManager::Get();
+    struct RestoreGlobalState {
+        AssetDataBase        *db;
+        AssetManager         *am;
+        AssetBuilderManager  *abm;
+        NativeFileSystemPtr   prevEngineFs;
+        FileSystemPtr         prevWorkFs;
+        FileSystemPtr         prevLockFs;
+        std::filesystem::path tempRoot;
+        ~RestoreGlobalState()
+        {
+            AssetExecutor::Get()->WaitForAll();
+            am->UnmountProductBundle("common");
+            if (abm->GetWorkSpaceFs()) {
+                const auto active = abm->GetCookConfig().ResolveTarget({});
+                if (!active.empty()) {
+                    (void)abm->EnsureTargetOutputFs(active, *am);
+                }
+            }
+            db->Reset();
+            db->SetLockFileSystem(prevLockFs);
+            if (prevEngineFs) {
+                db->SetEngineFs(prevEngineFs);
+            }
+            if (prevWorkFs) {
+                db->SetWorkSpaceFs(prevWorkFs);
+            }
+            if (prevEngineFs || prevWorkFs) {
+                (void)db->RebuildCacheFromScan();
+            }
+            am->SetSourceCatalog(db);
+            std::error_code err;
+            std::filesystem::remove_all(tempRoot, err);
+        }
+    } restore{db, am, abm, db->GetEngineFs(), db->GetWorkSpaceFs(), db->GetLockFileSystem(), tempRoot};
+
+    NativeFileSystemPtr projFs = new NativeFileSystem(FilePath(tempRoot));
+    db->Reset();
+    db->SetLockFileSystem(projFs->CreateSubSystem(".sky/locks", true));
+    db->SetWorkSpaceFs(projFs->CreateSubSystem("assets", true));
+    am->SetSourceCatalog(db);
+    const auto src = db->RegisterAsset("item.versioned-test", false);
+    ASSERT_NE(src, nullptr);
+
     AssetBuilderManager manager;
-    auto               *builder = new VersionedBuilder;
-    auto                started = builder->started.get_future();
+    std::string         wsErr;
+    ASSERT_TRUE(manager.SetWorkSpaceFs(projFs, &wsErr)) << wsErr;
+    CookConfig cfg;
+    ASSERT_TRUE(cfg.Parse(R"({"targets":{"common":{},"macos":{}}})"));
+    manager.SetCookConfig(cfg);
+    auto *builder = new VersionedBuilder;
+    auto  started = builder->started.get_future();
     manager.RegisterBuilder(builder);
-    AssetBuildRequest request;
-    request.assetInfo       = new AssetSourceInfo;
-    request.assetInfo->uuid = Uuid::Create();
-    request.assetInfo->ext  = ".versioned-test";
-    request.localRevision   = "old";
     std::promise<AssetBuildRetCode> first, second, newer;
     auto                            a = first.get_future(), b = second.get_future(), c = newer.get_future();
-    manager.BuildRequest(request, [&](const AssetBuildResult &r) { first.set_value(r.retCode); });
+    manager.RequestCook(src->uuid, "common", [&](const AssetBuildResult &r) { first.set_value(r.retCode); });
     EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    manager.BuildRequest(request, [&](const AssetBuildResult &r) { second.set_value(r.retCode); });
-    request.localRevision = "new";
-    manager.BuildRequest(request, [&](const AssetBuildResult &r) { newer.set_value(r.retCode); });
+    manager.RequestCook(src->uuid, "common", [&](const AssetBuildResult &r) { second.set_value(r.retCode); });
+    ASSERT_TRUE(db->WriteSource(src->uuid, "new"));
+    manager.SetActivePlatform("macos");
+    manager.RequestCook(src->uuid, "common", [&](const AssetBuildResult &r) { newer.set_value(r.retCode); });
     builder->release.set_value();
     AssetExecutor::Get()->WaitForAll();
     ASSERT_EQ(a.wait_for(std::chrono::seconds(1)), std::future_status::ready);
@@ -829,5 +1004,5 @@ TEST(GeneratedAssetCatalog, DifferentInputVersionsDoNotCoalesceAndFailuresComple
     EXPECT_EQ(a.get(), AssetBuildRetCode::FAILED);
     EXPECT_EQ(b.get(), AssetBuildRetCode::FAILED);
     EXPECT_EQ(c.get(), AssetBuildRetCode::SUCCESS);
-    EXPECT_EQ(builder->requests, 2u);
+    EXPECT_EQ(builder->requests.load(std::memory_order_acquire), 2u);
 }
