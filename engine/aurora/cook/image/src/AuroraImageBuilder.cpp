@@ -5,6 +5,7 @@
 #include <aurora/cook/image/AuroraImageBuilder.h>
 
 #include <aurora/adaptor/assets/ImageAsset.h>
+#include <aurora/cook/image/IImageBlockEncoder.h>
 #include <aurora/cook/image/ImageAssetWriter.h>
 #include <aurora/cook/image/ImageCompressor.h>
 #include <aurora/cook/image/ImageConverter.h>
@@ -150,7 +151,8 @@ namespace sky::aurora {
                 if (config.IsCompressed() && !isLdr8) {
                     LOG_I(TAG, "  HDR/non-RGBA8 source preserves uncompressed format=%u", static_cast<uint32_t>(image->format));
                 } else {
-                    LOG_I(TAG, "  emit uncompressed: format=%u mips=%u", static_cast<uint32_t>(pixelFormat), static_cast<uint32_t>(image->mips.size()));
+                    LOG_I(TAG, "  emit uncompressed: format=%u mips=%u", static_cast<uint32_t>(pixelFormat),
+                          static_cast<uint32_t>(image->mips.size()));
                 }
                 cook::WriteImageAsset(*image, assetType, out);
                 if (isLdr8 && (pixelFormat == PixelFormat::RGBA8_UNORM || pixelFormat == PixelFormat::RGBA8_SRGB)) {
@@ -165,6 +167,11 @@ namespace sky::aurora {
     std::string_view AuroraImageBuilder::QueryType(const std::string &) const
     {
         return AssetTraits<Texture>::ASSET_TYPE;
+    }
+
+    uint32_t AuroraImageBuilder::GetVersion() const
+    {
+        return cook::ImageBlockEncoderRegistry::Get()->ComputeFingerprint(2u);
     }
 
     const TypeInfoRT *AuroraImageBuilder::GetSettingsType() const
@@ -247,14 +254,13 @@ namespace sky::aurora {
         cook::ImageObjectPtr image     = source.image;
         const ImageAssetType assetType = source.assetType;
 
-#if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
         const bool isLdr8 = image->format == PixelFormat::RGBA8_UNORM || image->format == PixelFormat::RGBA8_SRGB;
-        if (isLdr8 && config.IsCompressed() && config.encode == cook::ImageEncode::BC7 && assetType == ImageAssetType::TEXTURE_2D) {
-            LOG_E(TAG, "BC7 compression is unavailable on this platform; use ASTC");
-            result.error = "BC7 compression is unavailable on this platform; use ASTC";
+        if (isLdr8 && config.IsCompressed() && assetType == ImageAssetType::TEXTURE_2D &&
+            !cook::ImageBlockEncoderRegistry::Get()->HasEncoder(config.encode)) {
+            result.error = cook::FormatMissingBlockEncoderError(config.encode);
+            LOG_E(TAG, "%s", result.error.c_str());
             return;
         }
-#endif
 
         ResizeToLimit(image, config.maxSize);
         if (config.generateMip) {

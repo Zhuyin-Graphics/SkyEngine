@@ -78,6 +78,18 @@
             "dir": "pcg/city",
             "cmake_var": "SKY_BUILD_PCG_CITY",
             "enabled": true
+        },
+        {
+            "name": "texcomp-bc",
+            "dir": "texcomp/bc",
+            "cmake_var": "SKY_BUILD_TEXCOMP_BC",
+            "enabled": false
+        },
+        {
+            "name": "texcomp-astc",
+            "dir": "texcomp/astc",
+            "cmake_var": "SKY_BUILD_TEXCOMP_ASTC",
+            "enabled": false
         }
     ]
 }

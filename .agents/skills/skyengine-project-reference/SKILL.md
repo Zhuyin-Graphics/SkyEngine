@@ -81,7 +81,7 @@ SkyEngine/
 | `Aurora.Pipeline.Static` | `engine/aurora/pipeline` | `Aurora.Core.Static`, `Aurora.RHI.Static` | `SceneRenderFeature`、CSM/Clustered 光照、GPU-driven 剔除/Hi-Z、Decal/GTAO/SSR、Bloom/GI/TSAA/ToneMap、共享 Pass 声明 |
 | `Aurora.ShaderCompiler.Static` | `engine/aurora/shader` | `Aurora.Core.Static`, `Aurora.RHI.Static`, `slang` | Slang Shader 编译与反射（Win32 下额外解析 `dxcompiler`） |
 | `Aurora.Assets.Static` / `Aurora.Adaptor.Static` | `engine/aurora/adaptor` | `Aurora.Core.Static`, `Aurora.Pipeline.Static`, `Animation.Assets.Static`, `Framework` | 渲染资产、World 组件、RendererHost 与场景桥接 |
-| `AuroraCook.Static` / `AuroraProcedural.Static` | `engine/aurora/cook` | `Aurora.Assets.Static`, `assimp`, `meshoptimizer`, `astc`, `ispc_texcomp` | 离线网格/材质/纹理烘焙与程序化建模 |
+| `AuroraCook.Static` / `AuroraProcedural.Static` | `engine/aurora/cook` | `Aurora.Assets.Static`, `assimp`, `meshoptimizer` | 离线网格/材质/纹理烘焙与程序化建模（块压缩通过 `ImageBlockEncoderRegistry` 委托给可选插件） |
 | `Aurora.Editor.Mcp.Static` | `engine/aurora/editor/mcp` | `Aurora.Assets.Static`, `AuroraProcedural.Static`, `Mcp`, `EditorCore` | Aurora 编辑器场景/程序化模型 MCP 提供方 |
 | `Animation` / `Animation.Assets.Static` / `Animation.World.Static` / `Animation.Builder.Static` / `Animation.Editor.Static` | `engine/animation/*` | `Core` (+ 可选 `acl`), 资产/World 增链 `Framework` | 骨骼/剪辑/动画图核心、资产、World 适配、构建与编辑 |
 | `Audio` / `Audio.Assets.Static` / `Audio.World.Static` | `engine/audio/*` | `Core`（资产/World 增链 `Framework`） | 后端无关音频核心、资产与 World 播放适配 |
@@ -216,8 +216,8 @@ SkyEngine/
 | `assimp` | `v6.0.2` | shared | 模型导入 |
 | `meshoptimizer` | `v0.23` | static | 网格优化与简化 |
 | `stb` | pinned commit | header-only | 图像加载 |
-| `astc` | `5.7.0` | static | ASTC 纹理压缩 (`mobile_base` / `macos` / `linux`) |
-| `ispc_texcomp` | custom (`Win32`/`MacOS-x86`) | shared | BC1–BC7 纹理压缩 (`windows`) |
+| `astc` | `5.7.0` | static | ASTC 纹理压缩插件 (`SKY_BUILD_TEXCOMP_ASTC`, `plugins/texcomp/astc`) |
+| `bc7enc_rdo` | pinned commit | static | BC7 纹理压缩插件 (`SKY_BUILD_TEXCOMP_BC`, `plugins/texcomp/bc`, 默认排除出 prebuilt 验证) |
 | `acl` | `v2.1.0` | header-only | 动画压缩 (`SKY_ANIMATION_ACL`) |
 
 ### 插件与可选依赖
@@ -238,7 +238,7 @@ SkyEngine/
 
 ### Patches (`cmake/patches/`)
 
-当前补丁包：`acl`, `asio`, `astc`, `gns`, `jolt`, `rapidjson`, `recast`, `sfmt`, `slang`, `stb`, `tracy`（另有 `openssl_generated_3.0.18.zip`）。
+当前补丁包：`acl`, `asio`, `astc`, `bc7enc_rdo`, `gns`, `jolt`, `rapidjson`, `recast`, `sfmt`, `slang`, `stb`, `tracy`（另有 `openssl_generated_3.0.18.zip`）。
 
 ---
 
@@ -255,7 +255,7 @@ SkyEngine/
 
 - **资产源码与产物**：每目录 `assets.jsonl` 为唯一身份真源（`assets.db` 已移除）；产物为二进制 `SPRD v3`（`Intermediate/cooked/<target>/<uuid[0:2]>/<uuid>.bin`，64B 前缀 + 独立校验 Header/Bulk，由 `BulkIoService` 提供无句柄分片流式读取）与二进制 `SCAT v1` `catalog.bin`；单资产加载与传递依赖解耦（`LoadAsset` 只加载单资产，传递闭包需显式调用 `LoadAssetClosure`）；`CookConfig` 解析引擎与项目 `configs/cook_targets.jsonc` 反射域配置（含 `extends` 继承）；`CookEngine` + `AssetDdc`（`cache/ddc/v1/`）提供拓扑波次并行烘焙、SHA-256 增量缓存与孤儿产物回收；`AssetExecutor` 使用 `ioPool` / `loaderPool` / 懒启动 `cookPool` 三线程池；`AssetTool pack` / `audit --package` 统一承担闭包裁剪、`SKYPGK2`（`package.meta` + `<group>NNN.pkg`）零临时落盘打包与 Shipping 审计。
 - **Shader 资源与缓存**：Aurora Shader 位于 `engine/aurora/assets/shaders/`（内置 `aurora/materials/{Unlit,Lit,LitPbr,Transparent,Water,BuildingFacade,Shadow,Motion}.slang` 及各类管线 `.slang`/`.slangh`）；`engine/aurora/resources.json` 与插件 `plugin.json` 声明统一资源清单；`ShaderHeaders.Update`/`Check` 维护 `.h` → `.slangh` 导出；`ShaderResources.Stage` 负责开发部署；缓存采用双轨架构（开发期无锁 `ShaderLocalCache` DDC vs 发布期只读 `PRODUCTS` `index.bin` v10）。详见 `docs/features/shader-system.md`。
-- **纹理压缩**：Windows 目标使用 `ispc_texcomp`（BC1–BC7），Mobile/macOS/Linux 目标使用 `astc`，均由 `AuroraCook.Static` 链接。
+- **纹理压缩**：`AuroraCook.Static` 不直链任何压缩库，通过跨 DLL `ImageBlockEncoderRegistry` 委托给可选桌面开发期插件 `plugins/texcomp/bc`（`TexComp.BC` / `bc7enc_rdo`，`SKY_BUILD_TEXCOMP_BC`）与 `plugins/texcomp/astc`（`TexComp.ASTC` / `astc-encoder`，`SKY_BUILD_TEXCOMP_ASTC`）；两插件默认关闭，缺少所需编码器时烘焙 fail-closed 报错。
 
 ---
 

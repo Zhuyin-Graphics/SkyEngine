@@ -5,6 +5,7 @@
 
 #include <aurora/adaptor/assets/ImageAsset.h>
 #include <aurora/cook/image/AuroraImageBuilder.h>
+#include <aurora/cook/image/IImageBlockEncoder.h>
 #include <aurora/cook/image/ImageAssetWriter.h>
 #include <aurora/cook/image/ImageBuildConfig.h>
 #include <aurora/cook/image/ImageCompressor.h>
@@ -214,10 +215,61 @@ namespace {
         return image;
     }
 
+    class StubBlockEncoder : public IImageBlockEncoder {
+    public:
+        explicit StubBlockEncoder(ImageEncode supported) : encode(supported)
+        {
+        }
+
+        std::string_view GetEncoderId() const override
+        {
+            return "stub_encoder";
+        }
+
+        uint32_t GetEncoderVersion() const override
+        {
+            return 1u;
+        }
+
+        bool Supports(ImageEncode target) const override
+        {
+            return target == encode;
+        }
+
+        bool Encode(const ImageBlockEncodeRequest &request, std::string &error) const override
+        {
+            if (request.encode != encode || request.dstBlocks == nullptr || request.dstSize == 0) {
+                error = "invalid stub encode request";
+                return false;
+            }
+            std::memset(request.dstBlocks, 0xA5, request.dstSize);
+            return true;
+        }
+
+    private:
+        ImageEncode encode = ImageEncode::NONE;
+    };
+
+    struct ScopedStubEncoder {
+        ImageEncode                         encode;
+        std::shared_ptr<IImageBlockEncoder> encoder;
+
+        explicit ScopedStubEncoder(ImageEncode target) : encode(target), encoder(std::make_shared<StubBlockEncoder>(target))
+        {
+            EXPECT_TRUE(ImageBlockEncoderRegistry::Get()->Register(encode, encoder));
+        }
+
+        ~ScopedStubEncoder()
+        {
+            EXPECT_TRUE(ImageBlockEncoderRegistry::Get()->Unregister(encode, encoder));
+        }
+    };
+
     uint32_t CompressOne(const PixelFormat format, const ImageBuildConfig &config, uint32_t width, uint32_t height)
     {
-        auto image      = MakeRGBA8(width, height);
-        auto compressed = CompressedImage::CreateFromImageObject(image, format);
+        const ScopedStubEncoder stub(config.encode);
+        auto                    image      = MakeRGBA8(width, height);
+        auto                    compressed = CompressedImage::CreateFromImageObject(image, format);
 
         ImageCompressor::Payload payload;
         payload.image      = image;
@@ -225,7 +277,9 @@ namespace {
         payload.config     = config;
         payload.mip        = 0;
         payload.hasAlpha   = false;
-        ImageCompressor(payload).DoWork();
+        ImageCompressor worker(payload);
+        worker.DoWork();
+        EXPECT_TRUE(worker.HasSucceeded()) << worker.GetError();
 
         EXPECT_EQ(compressed->format, format);
         return compressed->mips[0].dataLength;
@@ -270,7 +324,6 @@ TEST(CookSourceTest, RejectSupercompressedKtx2)
     EXPECT_FALSE(LoadKtx(MakeKtx2(1), source));
 }
 
-#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
 TEST(CookCompressTest, Bc7BlockAlignedSize)
 {
     ImageBuildConfig config;
@@ -281,7 +334,6 @@ TEST(CookCompressTest, Bc7BlockAlignedSize)
     EXPECT_EQ(CompressOne(ResolveImageFormat(config), config, 8, 8), 64u);
     EXPECT_EQ(ResolveImageFormat(config), PixelFormat::BC7_SRGB_BLOCK);
 }
-#endif
 
 TEST(CookCompressTest, AstcBlockAlignedSize)
 {
@@ -335,10 +387,10 @@ TEST(CookAssetWriterTest, WriteCube)
     EXPECT_EQ(data.rawData.size(), 6u * 16u);
 }
 
-#if defined(SKY_COOK_HAS_ISPC_TEXCOMP)
 TEST(CookAssetWriterTest, WriteCompressed)
 {
-    ImageBuildConfig config;
+    const ScopedStubEncoder stub(ImageEncode::BC7);
+    ImageBuildConfig        config;
     config.encode = ImageEncode::BC7;
     config.srgb   = false;
 
@@ -349,7 +401,9 @@ TEST(CookAssetWriterTest, WriteCompressed)
     payload.compressed = compressed;
     payload.config     = config;
     payload.mip        = 0;
-    ImageCompressor(payload).DoWork();
+    ImageCompressor worker(payload);
+    worker.DoWork();
+    ASSERT_TRUE(worker.HasSucceeded()) << worker.GetError();
 
     ImageAssetData data;
     WriteImageAsset(*compressed, ImageAssetType::TEXTURE_2D, data);
@@ -357,11 +411,10 @@ TEST(CookAssetWriterTest, WriteCompressed)
     ASSERT_EQ(data.slices.size(), 1u);
     EXPECT_EQ(data.slices[0].size, 64u);
 }
-#endif
 
 TEST(CookConfigTest, LoadCookTargetsAndResolveInheritedImageSettings)
 {
-    CookConfig cookCfg;
+    CookConfig  cookCfg;
     std::string err;
     ASSERT_TRUE(cookCfg.Parse(R"({
       "targets": {
@@ -369,7 +422,9 @@ TEST(CookConfigTest, LoadCookTargetsAndResolveInheritedImageSettings)
         "windows": { "extends": "base", "image": { "encode": "BC7" } },
         "android": { "extends": "base", "image": { "encode": "ASTC", "block": 8, "maxSize": 1024 } }
       }
-    })", &err)) << err;
+    })",
+                              &err))
+        << err;
 
     AuroraImageBuilder builder;
     Any                resolved;
@@ -559,7 +614,7 @@ TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreser
             std::filesystem::remove_all(path, error);
         }
     } cleanup{directory};
-    NativeFileSystemPtr files = new NativeFileSystem(FilePath(directory));
+    NativeFileSystemPtr files  = new NativeFileSystem(FilePath(directory));
     auto                source = MakeKtx1();
     {
         std::ofstream output(directory / "source.ktx", std::ios::binary);
@@ -623,8 +678,7 @@ TEST(CookAssetWriterTest, BuilderKeepsColorSpaceForUncompressedProductsAndPreser
     EXPECT_EQ(hdr->Data().format, PixelFormat::RGBA32_SFLOAT);
 }
 
-#if !defined(SKY_COOK_HAS_ISPC_TEXCOMP)
-TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
+TEST(CookAssetWriterTest, RejectsBc7WithoutRegisteredEncoder)
 {
     const auto directory = std::filesystem::temp_directory_path() / ("sky_image_bc7_reject_" + Uuid::Create().ToString());
     std::filesystem::create_directories(directory);
@@ -667,7 +721,6 @@ TEST(CookAssetWriterTest, RejectsBc7WithoutIspcTexcomp)
     EXPECT_EQ(result.retCode, AssetBuildRetCode::FAILED);
     EXPECT_FALSE(result.error.empty());
 }
-#endif
 
 TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression)
 {
@@ -753,8 +806,8 @@ TEST(CookAssetWriterTest, ImageBuilderPlatformDependentAndHdrSkipsLdrCompression
     EXPECT_EQ(bc7Cooked->Data().format, PixelFormat::RGBA32_SFLOAT);
 
     // Direct ImageCompressor call on float HDR format fails explicitly instead of emitting garbage blocks.
-    auto hdrObj  = ImageObject::CreateImage2D(4, 4, PixelFormat::RGBA32_SFLOAT);
-    auto compObj = CompressedImage::CreateFromImageObject(hdrObj, PixelFormat::ASTC_4x4_UNORM_BLOCK);
+    auto                     hdrObj  = ImageObject::CreateImage2D(4, 4, PixelFormat::RGBA32_SFLOAT);
+    auto                     compObj = CompressedImage::CreateFromImageObject(hdrObj, PixelFormat::ASTC_4x4_UNORM_BLOCK);
     ImageCompressor::Payload payload;
     payload.image         = hdrObj;
     payload.compressed    = compObj;
@@ -778,15 +831,15 @@ TEST(CookSourceTest, KtxParserRejectsMalformedHeadersAndOverflowingOffsets)
     EXPECT_EQ(existing.asset.width, 42u);
 
     // KTX1 with kvBytes larger than buffer.
-    auto badKv = MakeKtx1();
-    const uint32_t huge = 0x7FFFFFFFu;
+    auto           badKv = MakeKtx1();
+    const uint32_t huge  = 0x7FFFFFFFu;
     std::memcpy(badKv.data() + 60, &huge, sizeof(huge));
     EXPECT_FALSE(LoadKtx(badKv, existing));
     EXPECT_EQ(existing.asset.width, 42u);
 
     // KTX1 with zero height.
-    auto zeroH = MakeKtx1();
-    const uint32_t zero = 0u;
+    auto           zeroH = MakeKtx1();
+    const uint32_t zero  = 0u;
     std::memcpy(zeroH.data() + 40, &zero, sizeof(zero));
     EXPECT_FALSE(LoadKtx(zeroH, existing));
     EXPECT_EQ(existing.asset.width, 42u);

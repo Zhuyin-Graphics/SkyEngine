@@ -277,8 +277,14 @@ packing, and deep payload verification directly to the unified C++ `AssetTool` C
   positional `ReadRange`, while `Platform::GetUserDataFileSystem()` provides an isolated writable directory for saves
   and runtime data.
 - On Android and HarmonyOS, Gradle/Hvigor disable archive compression for `.pkg` and `.meta` (`ZIP_STORED`) so direct
-  random access works without extraction. On Linux, `Aurora.Cook` cooks ASTC textures (`linux` target); BC7 via
-  `ispc_texcomp` is unavailable on Linux.
+  random access works without extraction.
+- LDR GPU block compression is decoupled from `Aurora.Cook` behind `IImageBlockEncoder` and the cross-DLL
+  `ImageBlockEncoderRegistry` (`AuroraImageBuilder::GetVersion()` folds active encoder identities and versions into
+  `AssetDdc` keys). Optional desktop developer builder plugins provide codecs on Windows, Linux, and macOS (x86_64 and
+  arm64): `plugins/texcomp/bc` (`TexComp.BC`, `-DSKY_BUILD_TEXCOMP_BC=ON`, pure-C++ `bc7enc_rdo`, default `OFF`) and
+  `plugins/texcomp/astc` (`TexComp.ASTC`, `-DSKY_BUILD_TEXCOMP_ASTC=ON`, `astc-encoder`, default `OFF`). When no
+  matching encoder plugin is enabled/loaded, compressed RGBA8 2D texture cooks fail closed with a diagnostic pointing to
+  the required plugin switch or `encode=NONE`, while HDR/non-RGBA8 textures continue cooking uncompressed.
 
 ## Cook execution modes
 
@@ -292,4 +298,6 @@ packing, and deep payload verification directly to the unified C++ `AssetTool` C
 ## Limitations
 
 - Engine assets without a committed `assets.jsonl` entry fall back to path-derived identity during mount scans.
-- On Linux, BC7 texture compression via `ispc_texcomp` is unavailable; Linux texture cook uses ASTC (`linux` target).
+- Texture block compression plugins (`SKY_BUILD_TEXCOMP_BC` and `SKY_BUILD_TEXCOMP_ASTC`) default to `OFF` and are
+  desktop developer (`SKY_DEVELOP=ON`) builder-only modules; enable the desired plugin switch when cooking compressed
+  `BC7`/`ASTC` targets or override `image.encode` to `NONE` for uncompressed cooking.
